@@ -284,6 +284,7 @@ pub enum ItemAction {
     ToggleHud,
     ToggleHudSparkline,
     CycleHudCorner,
+    CycleLanguage,
     CycleTheme,
     ToggleImpactCard,
     CycleOpenHotkey,
@@ -1680,6 +1681,11 @@ impl BoostMenuState {
                 self.cfg.hud_corner = self.cfg.hud_corner.next(d);
                 save_auto = true;
             }
+            ItemAction::CycleLanguage => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.language = self.cfg.language.next(d);
+                save_auto = true;
+            }
             ItemAction::CycleTheme => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.theme = self.cfg.theme.next(d);
@@ -3061,6 +3067,14 @@ impl BoostMenuState {
                     ApplyMode::LiveInstant,
                     "Keep clear of minimap or F9 panel",
                     "Moves HUD between all four corners live.",
+                ),
+                MenuItem::value(
+                    "Language / Dil",
+                    c.language.name(),
+                    ItemAction::CycleLanguage,
+                    ApplyMode::LiveInstant,
+                    "Switch UI language live (English / Türkçe)",
+                    "Saved to M0Config.ini and preserved across presets and auto-tune.",
                 ),
                 MenuItem::value(
                     "Menu Theme",

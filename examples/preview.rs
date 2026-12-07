@@ -3,14 +3,26 @@
 
 use std::path::PathBuf;
 
-use m0_mod_menu::config::ThemeId;
+use m0_mod_menu::config::{Language, ThemeId};
 use m0_mod_menu::menu::SubmenuId;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw_args: Vec<String> = std::env::args().collect();
+    let mut lang = Language::English;
+    let mut args = Vec::with_capacity(raw_args.len());
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        if raw_args[i] == "--lang" && i + 1 < raw_args.len() {
+            lang = Language::from_name(&raw_args[i + 1]);
+            i += 2;
+            continue;
+        }
+        args.push(raw_args[i].clone());
+        i += 1;
+    }
     if args.len() >= 3 && args[1] == "--snapshot" {
         let out = PathBuf::from(&args[2]);
-        m0_mod_menu::render_snapshot_png(&out, SubmenuId::Main, ThemeId::M0Neon)
+        m0_mod_menu::render_snapshot_png_lang(&out, SubmenuId::Main, ThemeId::M0Neon, lang)
             .expect("render snapshot PNG");
         println!("Wrote snapshot: {}", out.display());
         return;
@@ -21,13 +33,14 @@ fn main() {
             ("m0_01_main_neon.png", SubmenuId::Main, ThemeId::M0Neon),
             ("m0_02_presets_autotune.png", SubmenuId::Presets, ThemeId::M0Neon),
             ("m0_03_diagnostics_hw.png", SubmenuId::Diagnostics, ThemeId::CyanCyber),
+            ("m0_04_hud_themes.png", SubmenuId::HudThemes, ThemeId::M0Neon),
             ("m0_05_dlss5_engine.png", SubmenuId::Dlss5Engine, ThemeId::M0Neon),
             ("m0_06_trainer_home.png", SubmenuId::TrainerHome, ThemeId::M0Neon),
             ("m0_07_protag_swap.png", SubmenuId::TrainerProtagSwap, ThemeId::ViceMagenta),
         ];
         for (name, sub, theme) in shots {
             let out = dir.join(name);
-            m0_mod_menu::render_snapshot_png(&out, sub, theme).expect("render shot");
+            m0_mod_menu::render_snapshot_png_lang(&out, sub, theme, lang).expect("render shot");
             println!("Wrote {}", out.display());
         }
         let veh_shots = [

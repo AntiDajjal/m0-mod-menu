@@ -1,0 +1,1512 @@
+//! Internationalization (`i18n`) support for `M0 Mod Menu`.
+//!
+//! Defaults to `Language::English` with zero heap allocation (`Cow::Borrowed`).
+//! Switching to `Language::Turkish` (`Türkçe`) translates all Boost & Trainer menus,
+//! descriptions, showroom cards, status badges, telemetry HUD labels, and dynamic readouts
+//! live without restarting the game.
+
+use std::borrow::Cow;
+
+use crate::config::Language;
+use crate::menu::{ApplyMode, SubmenuId};
+
+/// Language-aware uppercase conversion (properly maps Turkish `i` -> `İ` and `ı` -> `I`).
+pub fn uppercase(lang: Language, text: &str) -> String {
+    if lang != Language::Turkish {
+        return text.to_ascii_uppercase();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        match ch {
+            'i' => out.push('İ'),
+            'ı' => out.push('I'),
+            'ç' => out.push('Ç'),
+            'ğ' => out.push('Ğ'),
+            'ö' => out.push('Ö'),
+            'ş' => out.push('Ş'),
+            'ü' => out.push('Ü'),
+            _ => {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn submenu_title(sub: SubmenuId, lang: Language) -> &'static str {
+    if lang == Language::English {
+        return sub.title();
+    }
+    match sub {
+        SubmenuId::Main => "M0 MOD MENÜ",
+        SubmenuId::Presets => "HAZIR AYARLAR",
+        SubmenuId::Dlss5Engine => "DLSS 5 MOTORU",
+        SubmenuId::LiveGovernor => "CPU YÖNETİCİSİ",
+        SubmenuId::EngineSpeedups => "MOTOR & NVME",
+        SubmenuId::VramManager => "VRAM & RT",
+        SubmenuId::VisualsQol => "GÖRSEL & GİRİŞ",
+        SubmenuId::HudThemes => "HUD & TEMALAR",
+        SubmenuId::Diagnostics => "TANILAMA",
+        SubmenuId::TrainerHome => "M0 TRAINER",
+        SubmenuId::TrainerPlayer => "OYUNCU & GÜÇLER",
+        SubmenuId::TrainerProtagSwap => "KARAKTER DEĞİŞİM",
+        SubmenuId::TrainerAnimals => "HAYVAN MODU",
+        SubmenuId::TrainerMoney => "PARA & NAKİT",
+        SubmenuId::TrainerVehicles => "ARAÇ OLUŞTURUCU",
+        SubmenuId::TrainerVehicleCustoms => "ARAÇ MODİFİYE",
+        SubmenuId::TrainerWeapons => "SİLAH & EĞLENCE",
+        SubmenuId::TrainerTeleport => "IŞINLANMA ATLASI",
+        SubmenuId::TrainerWorld => "DÜNYA & HAVA",
+        SubmenuId::TrainerPeds => "EKİP & KAOS",
+        SubmenuId::TrainerStatus => "TRAINER MOTORU",
+    }
+}
+
+pub fn submenu_breadcrumb(sub: SubmenuId, lang: Language) -> &'static str {
+    if lang == Language::English {
+        return sub.breadcrumb();
+    }
+    match sub {
+        SubmenuId::Main => "M0 BOOST ANA MENÜ  •  [TAB] TRAINER",
+        SubmenuId::Presets => "OTO-AYAR, HAZIR PROFİLLER & SLOTLAR",
+        SubmenuId::Dlss5Engine => "DLSS 5 SİNİR AĞI MOTORU",
+        SubmenuId::LiveGovernor => "İŞLEMCİ & İŞ PARÇACIĞI YÖNETİCİSİ",
+        SubmenuId::EngineSpeedups => "MOTOR & DIRECTSTORAGE",
+        SubmenuId::VramManager => "VRAM & IŞIN İZLEME (RT)",
+        SubmenuId::VisualsQol => "GÖRSELLER & KONTROLLER",
+        SubmenuId::HudThemes => "HUD, TEMALAR & DİL",
+        SubmenuId::Diagnostics => "DONANIM & CANLI TANILAMA",
+        SubmenuId::TrainerHome => "M0 TRAINER ANA MENÜ  •  [TAB] BOOST",
+        SubmenuId::TrainerPlayer => "OYUNCU & SÜPER GÜÇLER",
+        SubmenuId::TrainerProtagSwap => "ANA KARAKTER DEĞİŞİMİ  •  DAHİLİ",
+        SubmenuId::TrainerAnimals => "HAYVANA DÖNÜŞ, EVCİL & BİNME",
+        SubmenuId::TrainerMoney => "HİKAYE MODU PARASI",
+        SubmenuId::TrainerVehicles => "CANLI ARAÇ OLUŞTURUCU",
+        SubmenuId::TrainerVehicleCustoms => "ARAÇ MODİFİYE & AYARLAR",
+        SubmenuId::TrainerWeapons => "CEPHANELİK & EĞLENCE SİLAHLARI",
+        SubmenuId::TrainerTeleport => "IŞINLANMA & DÜNYA ATLASI",
+        SubmenuId::TrainerWorld => "SAAT, HAVA DURUMU & FİZİK",
+        SubmenuId::TrainerPeds => "KORUMALAR, NPC'LER & KAOS",
+        SubmenuId::TrainerStatus => "HOOK & MOTOR DURUMU",
+    }
+}
+
+pub fn apply_mode_badge(mode: ApplyMode, lang: Language) -> &'static str {
+    if lang == Language::English {
+        return mode.badge();
+    }
+    match mode {
+        ApplyMode::LiveInstant => "CANLI",
+        ApplyMode::PreDeviceAuto => "AÇILIŞTA OTO",
+        ApplyMode::SyncSettings => "SONRAKİ AÇILIŞ",
+        ApplyMode::Action => "İŞLEM",
+        ApplyMode::Info => "DURUM",
+    }
+}
+
+pub fn toggle_label(on: bool, lang: Language) -> &'static str {
+    match lang {
+        Language::English => {
+            if on {
+                "ON"
+            } else {
+                "OFF"
+            }
+        }
+        Language::Turkish => {
+            if on {
+                "AÇIK"
+            } else {
+                "KAPALI"
+            }
+        }
+    }
+}
+
+pub fn back_label(lang: Language) -> &'static str {
+    match lang {
+        Language::English => "‹ BACK",
+        Language::Turkish => "‹ GERİ",
+    }
+}
+
+pub fn tab_boost_label(_lang: Language) -> &'static str {
+    "BOOST"
+}
+
+pub fn tab_trainer_label(active_cheats: usize, _lang: Language) -> String {
+    if active_cheats > 0 {
+        format!("TRAINER·{active_cheats}")
+    } else {
+        "TRAINER".to_owned()
+    }
+}
+
+pub fn footer_hint(
+    lang: Language,
+    is_trainer: bool,
+    open_k: &str,
+    tr_k: &str,
+    wp_k: &str,
+    has_waypoint: bool,
+) -> String {
+    match lang {
+        Language::English => {
+            if is_trainer {
+                if has_waypoint {
+                    format!(
+                        "[{tr_k}] Trainer   •   [Tab] Boost   •   [{wp_k}] Waypoint   •   RClick: Back"
+                    )
+                } else {
+                    format!("[{tr_k}] Trainer   •   [Tab] Boost   •   RClick: Back")
+                }
+            } else {
+                format!(
+                    "[{open_k}] Boost   •   [{tr_k}] Trainer   •   [Tab] Switch   •   RClick: Back"
+                )
+            }
+        }
+        Language::Turkish => {
+            if is_trainer {
+                if has_waypoint {
+                    format!(
+                        "[{tr_k}] Trainer  •  [Tab] Boost  •  [{wp_k}] İşaret  •  Sağ Tık: Geri"
+                    )
+                } else {
+                    format!("[{tr_k}] Trainer   •   [Tab] Boost   •   Sağ Tık: Geri")
+                }
+            } else {
+                format!(
+                    "[{open_k}] Boost   •   [{tr_k}] Trainer   •   [Tab] Geçiş   •   Sağ Tık: Geri"
+                )
+            }
+        }
+    }
+}
+
+pub fn tr<'a>(lang: Language, text: &'a str) -> Cow<'a, str> {
+    if lang == Language::English || text.is_empty() {
+        return Cow::Borrowed(text);
+    }
+    if let Some(exact) = tr_exact_turkish(text) {
+        return Cow::Borrowed(exact);
+    }
+    if let Some(dynamic) = tr_dynamic_turkish(text) {
+        return Cow::Owned(dynamic);
+    }
+    Cow::Borrowed(text)
+}
+
+fn tr_exact_turkish(s: &str) -> Option<&'static str> {
+    Some(match s {
+        // ---- Dividers (Boost & Trainer) ----
+        "ACTIVE SWITCHES" => "AKTİF ANAHTARLAR",
+        "APPLY CHANGES" => "DEĞİŞİKLİKLERİ UYGULA",
+        "BOOST & FRAME GEN" => "PERFORMANS & KARE ÜRETİMİ",
+        "CAPTURE & PACING" => "YAKALAMA & KARE ZAMANLAMA",
+        "CONTROLS & MODS" => "KONTROLLER & MODLAR",
+        "CUSTOM SLOTS (1-5)" => "ÖZEL SLOTLAR (1-5)",
+        "DIRECTSTORAGE NVME" => "DIRECTSTORAGE NVME",
+        "DISPLAY & FRAME GEN" => "EKRAN & KARE ÜRETİMİ",
+        "MAX RT — SERIES X & S (2K & 4K)" => "MAKS RT — SERIES X & S (2K & 4K)",
+        "MEMORY & RAY TRACING" => "BELLEK & IŞIN İZLEME",
+        "MORE PRESETS" => "DİĞER PROFİLLER",
+        "NAVIGATION & HOTKEYS" => "GEZİNME & KISAYOL TUŞLARI",
+        "PROCESS & PACING" => "SÜREÇ & KARE ZAMANLAMA",
+        "QUICK ACTIONS" => "HIZLI İŞLEMLER",
+        "QUICK PRESETS" => "HIZLI PROFİLLER",
+        "RELIGHTING (LIVE)" => "YENİDEN IŞIKLANDIRMA (CANLI)",
+        "SHADERS & CPU PIPELINE" => "GÖLGELENDİRİCİ & İŞLEMCİ HATTI",
+        "TUNED THREADS" => "AYARLANMIŞ İŞ PARÇACIKLARI",
+        "UPDATES & MAINTENANCE" => "GÜNCELLEME & BAKIM",
+        "WARNINGS" => "UYARILAR",
+        "ADD STORY CASH" => "HİKAYE PARASI EKLE",
+        "COMBAT MODS" => "ÇATIŞMA MODLARI",
+        "JASON" => "JASON",
+        "LIVE VEHICLE MODS" => "CANLI ARAÇ MODLARI",
+        "LUCIA" => "LUCIA",
+        "MAINTENANCE" => "BAKIM",
+        "MOVEMENT & POWERS" => "HAREKET & SÜPER GÜÇLER",
+        "NO MATCHES IN CLASS" => "BU SINIFTA EŞLEŞME YOK",
+        "PAINT, DOORS & SECURITY" => "BOYA, KAPILAR & GÜVENLİK",
+        "PHYSICS & POPULATION" => "FİZİK & YOĞUNLUK",
+        "REMOVE / RESET" => "ÇIKAR / SIFIRLA",
+        "SCENE & ENGINE" => "SAHNE & MOTOR",
+        "SURVIVAL & COMFORT" => "HAYATTA KALMA & KONFOR",
+        "WEATHER & ATMOSPHERE" => "HAVA DURUMU & ATMOSFER",
+        "WORLD CHAOS" => "DÜNYA KAOSU",
+
+        // ---- Status & UI chrome ----
+        "RESTART NEEDED" => "YENİDEN BAŞLATMA GEREKLİ",
+        "RVAS MISSING" => "RVA EKSİK",
+        "HOOK: RVAS MISSING" => "HOOK: RVA EKSİK",
+        "GAME RESOURCE  •  TTDB_UI SHOWROOM" => "OYUN KAYNAĞI  •  TTDB_UI VİTRİN",
+        "GAME RESOURCE  •  TTDB_UI ARMORY" => "OYUN KAYNAĞI  •  TTDB_UI CEPHANELİK",
+        "LOADING FROM TTDB_UI.TTPF..." => "TTDB_UI.TTPF ÜZERİNDEN YÜKLENİYOR...",
+        "NO 2D ARMORY CARD IN TTDB_UI" => "TTDB_UI İÇİNDE 2D SİLAH KARTI YOK",
+        "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW" => "2D KART YOK  •  3D HAYALET ÖNİZLEMEYİ KULLAN",
+        "OPTIMAL" => "OPTİMAL",
+        "OPTIMAL — SMOOTH" => "OPTİMAL — AKICI",
+        "VRAM SPILLOVER" => "VRAM TAŞMASI",
+        "VRAM HEADROOM TIGHT" => "VRAM SINIRDA",
+        "SHADER / CPU SPIKES" => "SHADER / CPU TAKILMA",
+        "RAM PAGING TO SSD" => "RAM SSD'YE TAŞIYOR",
+        "BELOW 15 FPS CLIFF" => "15 FPS ALTI DÜŞÜŞ",
+        "ON" => "AÇIK",
+        "OFF" => "KAPALI",
+        "READY" => "HAZIR",
+        "IDLE" => "BOŞTA",
+        "LIVE" => "CANLI",
+        "WAIT" => "BEKLE",
+        "MISSING" => "EKSİK",
+        "ATTACHED" => "BAĞLI",
+        "STANDBY" => "BEKLEMEDE",
+        "APPLYING" => "UYGULANIYOR",
+        "CONFLICT" => "ÇAKIŞMA",
+        "ACTIVE" => "AKTİF",
+        "SCANNING" => "TARANIYOR",
+        "IN-WORLD" => "DÜNYADA",
+        "FIX" => "DÜZELT",
+        "RELOAD" => "YENİLE",
+        "BUILT-IN" => "DAHİLİ",
+        "ANIMAL" => "HAYVAN",
+        "MORPH" => "DÖNÜŞÜM",
+        "ADD-ON REQUIRED" => "EKLENTİ GEREKLİ",
+        "READY (OFF)" => "HAZIR (KAPALI)",
+        "ACTIVE (NVOFA)" => "AKTİF (NVOFA)",
+        "F10 Off (NS FG Ready)" => "F10 Kapalı (NS FG Hazır)",
+        "MERGED LIVE" => "DAHİLİ CANLI",
+        "MERGED WAIT" => "DAHİLİ BEKLEMEDE",
+        "Pending launch" => "Başlatma bekleniyor",
+        "ON (Default)" => "AÇIK (Varsayılan)",
+        "OFF (0)" => "KAPALI (0)",
+        "ALL 5 ON" => "TÜM 5 AÇIK",
+        "OFF (Fast)" => "KAPALI (Hızlı)",
+        "ACTIVE (SLOW!)" => "AKTİF (YAVAŞ!)",
+        "ON (Resident)" => "AÇIK (Kalıcı)",
+        "OFF (Opted Out)" => "KAPALI",
+        "OFF (LEAKS!)" => "KAPALI (SIZINTI!)",
+        "Default (Off)" => "Varsayılan (Kapalı)",
+        "Probing..." => "Taranıyor...",
+        "Lucia (herself)" => "Lucia (kendisi)",
+        "Jason (himself)" => "Jason (kendisi)",
+        "Trainer standby — load into GTA VI world to execute live" => "Trainer beklemede — canlı çalıştırmak için GTA VI dünyasına gir",
+        // ---- Status Rows (Presets, DLSS 5, Diagnostics, Trainer) ----
+        "Detected PC" => "Algılanan PC",
+        "Auto-detected via DXGI, CPUID & Display API" => "DXGI, CPUID ve Ekran API ile otomatik algılandı",
+        "Active Profile" => "Aktif Profil",
+        "Switches to CUSTOM when you tweak any knob" => "Herhangi bir ayarı değiştirdiğinde ÖZEL moda geçer",
+        "Engine Status" => "Motor Durumu",
+        "DLSS 5 Neural runtime detected & ready" => "DLSS 5 Sinir Ağı çalışma zamanı hazır",
+        "Optional external add-on not installed (HLSL Clarity active)" => "İsteğe bağlı eklenti kurulu değil (HLSL Netlik aktif)",
+        "Click 'DOWNLOAD DLSS 5' in M0-Mod-Menu-Setup.exe to auto-download & install into Larp\\M0ModMenu\\neural\\ (built-in Neural Clarity works without it)." => "Otomatik indirmek için M0-Mod-Menu-Setup.exe içinden 'DOWNLOAD DLSS 5'e tıkla (dahili Neural Clarity onsuz da çalışır).",
+        "Frame Gen Sync" => "Kare Üretimi Eşitleme",
+        "Conflict: turn Larp F10 Frame Gen OFF" => "Çakışma: Larp F10 Kare Üretimi'ni KAPAT",
+        "Clean — no double Frame Gen stacking" => "Temiz — çift Kare Üretimi çakışması yok",
+        "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only)." => "Ya DLSS 5 3x FG (F10 FG Kapalı) ya da Larp F10 FG (Sadece NR) kullan.",
+        "GitHub Update" => "GitHub Güncellemesi",
+        "Auto-checks AntiDajjal/m0-mod-menu releases" => "AntiDajjal/m0-mod-menu sürümlerini otomatik kontrol eder",
+        "Contacting api.github.com/repos/AntiDajjal/m0-mod-menu..." => "api.github.com/repos/AntiDajjal/m0-mod-menu ile iletişim kuruluyor...",
+        "Auto-update check disabled in HUD & Themes (click Check Now below)." => "Otomatik güncelleme kontrolü kapalı (aşağıdan Şimdi Kontrol Et'e tıkla).",
+        "Detected Hardware" => "Algılanan Donanım",
+        "Auto-detected GPU, CPU, RAM & Display" => "Otomatik algılanan GPU, CPU, RAM ve Ekran",
+        "Auto-Tune Profile" => "Oto-Ayar Profili",
+        "Vendor-safe tuning (NVIDIA / AMD / Intel)" => "Üretici güvenli ayar (NVIDIA / AMD / Intel)",
+        "Bottleneck Advisor" => "Darboğaz Danışmanı",
+        "Real-time GPU, VRAM, and RAM check" => "Gerçek zamanlı GPU, VRAM ve RAM kontrolü",
+        "NVIDIA Shader Heap" => "NVIDIA Shader Heap",
+        "2048 MiB prevents Device Removed (0x887A0005)" => "2048 MiB, Device Removed (0x887A0005) çökmesini önler",
+        "NVIDIA shader heap profile is healthy." => "NVIDIA shader heap profili sağlıklı.",
+        "Still at 512 MiB — click Fix NVIDIA Shader Heap below." => "Hala 512 MiB — aşağıdan NVIDIA Shader Heap Düzelt'e tıkla.",
+        "M0 Proxy Hook" => "M0 Proxy Hook",
+        "Update-proof Larp\\bin\\dxgi.dll hook" => "Güncellemeye dayanıklı Larp\\bin\\dxgi.dll kancası",
+        "OS Thread Governor" => "OS İş Parçacığı Yöneticisi",
+        "Live thread priority tuning status" => "Canlı iş parçacığı öncelik durumu",
+        "Warning" => "Uyarı",
+        "Use Apply & Restart Larp to resolve" => "Çözmek için Uygula & Larp'ı Yeniden Başlat kullan",
+        "Active and optimal." => "Aktif ve optimal.",
+        "Enable in menu, then Apply & Restart Larp." => "Menüden aç, ardından Uygula & Larp'ı Yeniden Başlat'a tıkla.",
+        "Active Console Tier" => "Aktif Konsol Modu",
+        "Live Frame Generation" => "Canlı Kare Üretimi",
+        "Engine Fast-Paths" => "Motor Hızlı Yolları",
+        "D3D12 Debug Layer" => "D3D12 Hata Ayıklama Katmanı",
+        "RAM Leak View Cap" => "RAM Sızıntı Görünüm Sınırı",
+        "v1.2.0 Lookup Caches" => "v1.2.0 Arama Önbellekleri",
+        "Built-In Swap Engine" => "Dahili Değişim Motoru",
+        "Alpha 1.4 hooks merged directly into M0 Mod Menu" => "Alpha 1.4 kancaları doğrudan M0 Mod Menu içine eklendi",
+        "Ped Pool Standby" => "Ped Havuzu Beklemede",
+        "Auto-scans live ped models once loaded into world" => "Dünyaya girince canlı ped modellerini otomatik tarar",
+        "Use Clone Self as Bodyguard above or Refresh Catalog in-world." => "Yukarıdan Kendini Koruma Klonla'yı veya dünyada Kataloğu Yenile'yi kullan.",
+        "Animal Database Empty" => "Hayvan Veritabanı Boş",
+        "Engine Hook" => "Motor Hook",
+        "5-byte CALL rel32 main-thread tick dispatcher" => "5 bayt CALL rel32 ana iş parçacığı döngü dağıtıcısı",
+        "RVA Database" => "RVA Veritabanı",
+        "Loaded from Larp\\M0ModMenu\\trainer\\rvas.json" => "Larp\\M0ModMenu\\trainer\\rvas.json dosyasından yüklendi",
+        "Schema v37 verified Xbox 1.0.2.1 title offsets." => "Şema v37 doğrulanmış Xbox 1.0.2.1 ofsetleri.",
+        "Title Base / Ticks" => "Oyun Tabanı / Döngü",
+        "Mapped game_scarlett_master.exe image base" => "Eşlenmiş game_scarlett_master.exe bellek tabanı",
+        "Auto-attaches smoothly once Larp loads GTA VI." => "Larp GTA VI'yı yüklediğinde otomatik bağlanır.",
+        "Player Coords / HP" => "Oyuncu Konumu / Can",
+        "Live world telemetry updated every 250ms" => "Her 250ms güncellenen canlı dünya telemetrisi",
+        "Live Catalogs" => "Canlı Kataloglar",
+        "Vehicles / Weapons / Peds / World Atlas Locations" => "Araçlar / Silahlar / Pedler / Dünya Atlası Konumları",
+        "Vehicles, weapons & peds auto-populate from RAM in-world." => "Araçlar, silahlar ve pedler dünyada RAM'den otomatik dolar.",
+        "Built into [F4] Trainer — no standalone DLL or F5 clash" => "[F4] Trainer'a gömülü — ayrı DLL veya F5 çakışması yok",
+        "Insert=Boost | F4=Trainer+Swap | F6=Waypoint | F7-F10=Larp." => "Insert=Boost | F4=Trainer+Değişim | F6=İşaret | F7-F10=Larp.",
+        "Larp Boost Governor & Engine Injector armed — waiting for frames" => "M0 Yönetici & Motor Enjektörü hazır — kare bekleniyor",
+        "Frame pacing, VRAM, and RAM are within healthy bounds." => "Kare zamanlaması, VRAM ve RAM sağlıklı sınırlarda.",
+        "$2B CAP" => "$2MLR LİMİT",
+        "Reset stutter & hitch counters" => "Takılma ve donma sayaçları sıfırlandı",
+        "Checking GitHub (AntiDajjal/m0-mod-menu) for updates..." => "GitHub (AntiDajjal/m0-mod-menu) güncellemeleri denetleniyor...",
+        "AUTO-TUNED" => "OTO-AYARLI",
+        "CUSTOM" => "ÖZEL",
+        "STOCK A/B" => "VARSAYILAN A/B",
+        "LOW VRAM" => "DÜŞÜK VRAM",
+        "MAX 4K RT" => "MAKS 4K RT",
+        "MAX FPS (S)" => "MAKS FPS (S)",
+        "SERIES X BAL" => "SERIES X DENGELİ",
+        "CUSTOM #1" => "ÖZEL #1",
+        "CUSTOM #2" => "ÖZEL #2",
+        "CUSTOM #3" => "ÖZEL #3",
+        "CUSTOM #4" => "ÖZEL #4",
+        "CUSTOM #5" => "ÖZEL #5",
+
+        // ---- Main Boost Menu Labels & Descriptions ----
+        "Auto-Tune & Presets" => "Oto-Ayar & Hazır Profiller",
+        "Auto-tunes for your PC + Max RT Series X/S 2K & 4K + 5 slots" => "PC'ne göre otomatik ayar + Maks RT 2K/4K + 5 slot",
+        "DLSS 5 Neural Engine" => "DLSS 5 Sinir Ağı Motoru",
+        "Built-in DLSS 5 NR + 3x FG (Shift+Insert)" => "Dahili DLSS 5 NR + 3x FG (Shift+Insert)",
+        "Headless 10-bit DDA capture, NVOFA motion, and 60 FPS pacer." => "10-bit DDA yakalama, NVOFA hareket tahmini ve 60 FPS zamanlayıcı.",
+        "CPU & Thread Governor" => "İşlemci & İş Parçacığı Yöneticisi",
+        "Live thread priority, EcoQoS, 1ms timer, FPS cap" => "Canlı öncelik, EcoQoS, 1ms zamanlayıcı ve FPS sınırı",
+        "Tunes Larp audio, frame pacer, DirectStorage, and compiler threads live." => "Larp ses, kare zamanlayıcı, DirectStorage ve derleyici iş parçacıklarını canlı ayarlar.",
+        "Larp Engine & Storage" => "Larp Motoru & Depolama",
+        "Shader hitches, Hot Drawn PSOs, v1.2.0 caches" => "Shader takılmaları, sıcak PSO'lar ve önbellekler",
+        "Controls pipeline wait cap, drawn PSO residency, lookup caches, and NVMe." => "Pipeline bekleme sınırı, PSO kalıcılığı, doku önbelleği ve NVMe ayarları.",
+        "VRAM & Ray Tracing" => "VRAM & Işın İzleme (RT)",
+        "Live VRAM monitor, mip cap, and sparse RT pool" => "Canlı VRAM izleme, mip sınırı ve seyrek RT havuzu",
+        "Balances GPU streaming, alias pools, kept mips, and DXR triangle memory." => "GPU akış bütçesi, alias havuzları, mip belleği ve DXR üçgen havuzunu dengeler.",
+        "Visuals & Controls" => "Görseller & Kontroller",
+        "Clarity shader, DLSS M, Shadow Fix, HDR & Input" => "Netlik shader'ı, DLSS M, Gölge Düzeltme, HDR ve Giriş",
+        "Adjusts Neural Clarity, shadow/TAA fixes, mouse camera, and flight." => "Neural Clarity, gölge/TAA düzeltmeleri, fare kamerası ve uçuş kontrolünü ayarlar.",
+        "HUD & Themes" => "HUD, Temalar & Dil",
+        "FPS HUD, frametime graph, themes, and hotkeys" => "FPS göstergesi, kare grafiği, temalar, dil ve kısayollar",
+        "Customize overlay corner, glass theme, info card, and mouse navigation." => "HUD konumu, cam tema, dil, bilgi kartı ve fare kontrolünü özelleştir.",
+        "Diagnostics" => "Tanılama & Bakım",
+        "Live bottleneck check, NVIDIA heap, and switches" => "Canlı darboğaz kontrolü, NVIDIA heap ve anahtarlar",
+        "Inspect active v1.2.0 switches, thread priorities, and zip logs." => "Aktif motor anahtarlarını, öncelikleri incele ve temiz günlük paketi oluştur.",
+        "Built-in Trainer, Vehicle Showroom & Protagonist Swap" => "Dahili Trainer, Araç Vitrini ve Ana Karakter Değişimi",
+        "All-in-one trainer with live 2D vehicle renders & crash-shielded swap." => "Canlı 2D araç vitrini ve çökme korumalı karakter değişimli hepsi bir arada trainer.",
+        "Apply & Restart Larp" => "Uygula & Larp'ı Yeniden Başlat",
+        "Saves options.ini / F10 settings and relaunches" => "options.ini / F10 ayarlarını kaydedip yeniden başlatır",
+        "Writes safe backups and cleanly restarts Series X or Series S." => "Güvenli yedek alır ve Series X veya Series S modunu temizce yeniden başlatır.",
+        "Writes configs and restarts Larp cleanly" => "Ayarları yazar ve Larp'ı temiz şekilde yeniden başlatır",
+        "Applies all engine, VRAM, and picture changes immediately." => "Tüm motor, VRAM ve görüntü değişikliklerini hemen uygular.",
+
+        // ---- Presets & Slots ----
+        "Re-Detect & Auto-Tune My PC" => "PC'mi Yeniden Algıla & Oto-Ayarla",
+        "Calibrates VRAM, CPU threads, RAM & GPU vendor automatically" => "VRAM, işlemci, RAM ve ekran kartını otomatik kalibre eder",
+        "Smart Auto-Tuned" => "Akıllı Oto-Ayar",
+        "Hardware-calibrated defaults — keeps current F10 picture" => "Donanıma göre kalibre edilmiş varsayılanlar — F10 görüntüsünü korur",
+        "Max FPS (Series S 1440p)" => "Maks FPS (Series S 1440p)",
+        "Highest base FPS — ideal for 6-8 core CPUs & 8-12 GB GPUs" => "En yüksek temel FPS — 6-8 çekirdek CPU ve 8-12 GB GPU için ideal",
+        "Series X Balanced (1440p)" => "Series X Dengeli (1440p)",
+        "Full Series X RT world at 1440p Quality" => "1440p Kalite'de tam Series X RT dünyası",
+        "Max RT — Series X (2K / 1440p)" => "Maks RT — Series X (2K / 1440p)",
+        "Full Series X RT at 2K (1440p) + sparse RT pool + city-safe" => "2K'da tam Series X RT + seyrek RT havuzu + şehir koruması",
+        "Max RT — Series S (2K / 1440p)" => "Maks RT — Series S (2K / 1440p)",
+        "High-FPS Series S Max RT at 2K (1440p) + city-safe tuning" => "2K'da yüksek FPS Series S Maks RT + şehir ayarı",
+        "Max RT — Series X (4K / 2160p)" => "Maks RT — Series X (4K / 2160p)",
+        "Flagship Series X Max RT at 4K (2160p) + sparse RT pool" => "4K'da amiral gemisi Series X Maks RT + seyrek RT havuzu",
+        "Max RT — Series S (4K / 2160p)" => "Maks RT — Series S (4K / 2160p)",
+        "Crisp 4K (2160p) Series S Max RT with lighter base GPU load" => "Daha hafif GPU yüküyle keskin 4K Series S Maks RT",
+        "Max Visuals (4K + High FG)" => "Maks Görsel (4K + Yüksek FG)",
+        "Series X 4K output for 16-24 GB+ GPUs (clean stock culling)" => "16-24 GB+ GPU'lar için Series X 4K çıkış",
+        "Low-VRAM Safe (6-12 GB)" => "Düşük VRAM Güvenli (6-12 GB)",
+        "Prevents PCIe spillover on 6-12 GB cards" => "6-12 GB ekran kartlarında PCIe bellek taşmasını önler",
+        "Series S 1080p, 2500 MB stream budget, shared alias pools & 512 MiB mips." => "Series S 1080p, 2500 MB akış bütçesi, paylaşımlı havuz ve 512 MiB mip.",
+        "Stock Clean (A/B Compare)" => "Temiz Varsayılan (A/B Karşılaştır)",
+        "Restores stock priorities and disables M0 Engine switches" => "Varsayılan önceliklere döner ve M0 Motor anahtarlarını kapatır",
+        "Clean baseline for comparing performance before and after tuning." => "Ayar öncesi ve sonrası performans karşılaştırması için temiz taban.",
+        "F10 Picture Sync" => "F10 Görüntü Eşitleme",
+        "Optional F10 settings.ini sync on Apply" => "Uygularken isteğe bağlı F10 settings.ini eşitlemesi",
+        "Leave on Keep Current F10 to manage picture settings yourself in F10." => "Görüntüyü F10'dan kendin yönetmek için Mevcut F10'u Koru'da bırak.",
+        "Load Slot #1 (Unleashed)" => "Slot #1 Yükle (Serbest)",
+        "Restores saved slot_1.ini" => "Kayıtlı slot_1.ini ayarlarını geri yükler",
+        "Save -> Slot #1" => "Kaydet -> Slot #1",
+        "Saves current settings to slot_1.ini" => "Mevcut ayarları slot_1.ini dosyasına kaydeder",
+        "Load Slot #2 (Locked Pace)" => "Slot #2 Yükle (Sabit Tempo)",
+        "Restores saved slot_2.ini" => "Kayıtlı slot_2.ini ayarlarını geri yükler",
+        "Save -> Slot #2" => "Kaydet -> Slot #2",
+        "Saves current settings to slot_2.ini" => "Mevcut ayarları slot_2.ini dosyasına kaydeder",
+        "Load Slot #3 (Series S)" => "Slot #3 Yükle (Series S)",
+        "Restores saved slot_3.ini" => "Kayıtlı slot_3.ini ayarlarını geri yükler",
+        "Save -> Slot #3" => "Kaydet -> Slot #3",
+        "Saves current settings to slot_3.ini" => "Mevcut ayarları slot_3.ini dosyasına kaydeder",
+        "Load Slot #4 (Max RT - X)" => "Slot #4 Yükle (Maks RT - X)",
+        "Restores Series X Max RT slot_4.ini" => "Series X Maks RT slot_4.ini ayarlarını yükler",
+        "Save -> Slot #4" => "Kaydet -> Slot #4",
+        "Saves current settings to slot_4.ini" => "Mevcut ayarları slot_4.ini dosyasına kaydeder",
+        "Load Slot #5 (Max RT - S)" => "Slot #5 Yükle (Maks RT - S)",
+        "Restores Series S Max RT slot_5.ini" => "Series S Maks RT slot_5.ini ayarlarını yükler",
+        "Save -> Slot #5" => "Kaydet -> Slot #5",
+        "Saves current settings to slot_5.ini" => "Mevcut ayarları slot_5.ini dosyasına kaydeder",
+        "Sync Only (Next Launch)" => "Sadece Eşitle (Sonraki Açılış)",
+        "Writes options.ini without restarting now" => "Şimdi yeniden başlatmadan options.ini dosyasını yazar",
+        "Changes take effect the next time you start Larp." => "Değişiklikler Larp'ı bir sonraki açışında devreye girer.",
+
+        // ---- DLSS 5 Neural Engine ----
+        "Toggle live anytime with Shift+Menu hotkey" => "Shift+Menü tuşuyla istediğin an açıp kapat",
+        "Requires optional NeuralScreen add-on (built-in Neural Clarity works free!)" => "İsteğe bağlı NeuralScreen eklentisi gerekir (dahili Neural Clarity ücretsiz çalışır!)",
+        "Classic Smooth (3x FG)" => "Klasik Akıcı (3x FG)",
+        "DDA 10-bit + 60 Cap + Faithful + Full 3x FG" => "DDA 10-bit + 60 Sınır + Sadık + Tam 3x FG",
+        "Matches smooth NeuralScreen tuning. Turn Larp F10 Frame Gen OFF." => "Akıcı NeuralScreen ayarına uyar. Larp F10 Kare Üretimi'ni KAPAT.",
+        "Natural + 3x FG" => "Doğal + 3x FG",
+        "Stronger Natural look + DDA 10-bit + Full 3x FG" => "Daha güçlü Doğal görünüm + DDA 10-bit + Tam 3x FG",
+        "Full 100% Natural relighting with 65% Boost. Turn F10 Frame Gen OFF." => "%65 Boost ile %100 Doğal ışıklandırma. F10 Kare Üretimi'ni KAPAT.",
+        "NR Only (Keep F10 FG)" => "Sadece NR (F10 FG Kalsın)",
+        "Pairs cleanly with Larp v1.1.12 F10 2x-6x MFG" => "Larp F10 2x-6x MFG ile sorunsuz çalışır",
+        "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off." => "Dahili DLSS 5 FG kapalıyken DDA 10-bit + Sadık ışıklandırma.",
+        "Cinema HDR (75% + 3x)" => "Sinema HDR (%75 + 3x)",
+        "Richer lighting + 75% Boost + Auto HDR10" => "Daha zengin ışık + %75 Boost + Otomatik HDR10",
+        "Cinematic relighting with Full Quality 3x DLSS-G." => "Tam Kalite 3x DLSS-G ile sinematik ışıklandırma.",
+        "Capture Backend" => "Yakalama Altyapısı",
+        "DDA 10-bit is smoothest; use WGC only for OBS" => "DDA 10-bit en akıcısıdır; WGC'yi sadece OBS için kullan",
+        "DDA captures 10-bit FP16 synced to DWM. WGC allows OBS overlay capture." => "DDA 10-bit FP16 yakalar. WGC, OBS ile katman kaydına izin verir.",
+        "Input Frame Cap" => "Giriş Kare Sınırı",
+        "Recommended: 60 FPS for steady DLSS-G pacing" => "Önerilen: Dengeli DLSS-G temposu için 60 FPS",
+        "Monotonic frame pacer prevents GPU starvation and catch-up bursts." => "Monotonik kare zamanlayıcı GPU tıkanmasını ve ani sıçramaları önler.",
+        "Look Profile" => "Görünüm Profili",
+        "Faithful (subtle), Natural, Cinematic, Overdrive" => "Sadık (hafif), Doğal, Sinematik, Aşırı",
+        "Sets calibrated Style, Intensity, Tone, Structure, and Skin live." => "Stil, Yoğunluk, Ton, Doku ve Cilt ayarlarını canlı uygular.",
+        "Look Style" => "Görünüm Stili",
+        "Changes neural relighting model live in 0ms" => "Sinir ağı ışık modelini 0ms'de canlı değiştirir",
+        "Switch between Sharp, Natural, and Cinematic neural models." => "Keskin, Doğal ve Sinematik modeller arasında geçiş yapar.",
+        "Intensity" => "Yoğunluk",
+        "Overall DLSS 5 neural blend (70% = clean)" => "Genel DLSS 5 karışım oranı (%70 = temiz)",
+        "Lower for subtle realism, raise to 100% for maximum relighting." => "Doğallık için düşür, maksimum ışık etkisi için %100'e çıkar.",
+        "Local Tone" => "Yerel Ton",
+        "Shadow and highlight depth (0.25-0.50 ideal)" => "Gölge ve parlaklık derinliği (0.25-0.50 ideal)",
+        "Lower keeps nights punchy; higher lifts shadows dramatically." => "Düşük değer geceleri canlı tutar; yüksek değer gölgeleri açar.",
+        "Local Structure" => "Yerel Doku",
+        "Material and micro-surface detail (0.75-1.00)" => "Materyal ve mikro yüzey detayı (0.75-1.00)",
+        "Sharpens roads, walls, foliage, and reflections via neural pass." => "Yollar, duvarlar, bitki örtüsü ve yansımaları keskinleştirir.",
+        "Skin Structure" => "Cilt Dokusu",
+        "Portrait and cutscene skin texture detail" => "Portre ve ara sahnelerde cilt detay seviyesi",
+        "Off leaves faces natural; 1.00+ sharpens close-up skin detail." => "Kapalı yüzleri doğal bırakır; 1.00+ yakın çekimleri keskinleştirir.",
+        "Work Scale" => "Çalışma Ölçeği",
+        "65% Boost = 2x faster NR with full 1440p sharpness" => "%65 Boost = tam keskinlikle 2 kat hızlı NR",
+        "Adds the neural delta onto your native frame so UI stays 1:1 sharp." => "Sinir farkını yerel kareye ekler, arayüz 1:1 keskin kalır.",
+        "NR Interval" => "NR Aralığı",
+        "Every Frame is cleanest; 2nd Frame boosts FPS" => "Her Kare en temizidir; 2. Kare FPS'i artırır",
+        "Carries neural edits via NVOFA motion between full evaluations." => "Tam kareler arasında NVOFA hareket verisiyle geçiş yapar.",
+        "Temporal Stabilizer" => "Zamansal Dengeleyici",
+        "Recommended ON — cuts shimmer by ~45%" => "AÇIK önerilir — titremeyi ~%45 azaltır",
+        "Stabilizes neural deltas without delaying native pixels." => "Yerel pikselleri geciktirmeden titremeyi dengeler.",
+        "Split Comparison" => "Bölünmüş Karşılaştırma",
+        "Live Before / After divider on screen" => "Ekranda canlı Öncesi / Sonrası ayırıcı",
+        "Left shows raw Larp; right shows DLSS 5 Neural Rendering." => "Sol ham Larp'ı, sağ DLSS 5 Sinir Görüntülemeyi gösterir.",
+        "DLSS 5 Frame Gen" => "DLSS 5 Kare Üretimi",
+        "Post-NR DLSS-G 2x-6x (turn F10 FG OFF)" => "NR sonrası DLSS-G 2x-6x (F10 FG KAPALI olsun)",
+        "Generates frames after DLSS 5 NR on a dedicated present queue." => "DLSS 5 sonrasında ayrı sunum kuyruğunda ek kareler üretir.",
+        "FG Lite (Preset C)" => "FG Hafif (Profil C)",
+        "Recommended OFF for Full Quality DLSS-G" => "Tam Kalite DLSS-G için KAPALI önerilir",
+        "OFF gives cleaner motion; ON uses lighter Preset C blending." => "KAPALI daha temiz hareket verir; AÇIK daha hafif karıştırır.",
+        "HDR10 Mode" => "HDR10 Modu",
+        "Auto matches Larp SDR or HDR10 swapchain" => "Larp SDR veya HDR10 çıkışına otomatik uyar",
+        "Automatically switches between SDR and 10-bit PQ HDR10." => "SDR ve 10-bit PQ HDR10 arasında otomatik geçiş yapar.",
+        "Auto-Pause Clarity" => "Clarity'yi Otomatik Duraklat",
+        "Recommended ON — avoids double post-processing" => "AÇIK önerilir — çift işlemeyi önler",
+        "Pauses HLSL Clarity while DLSS 5 runs and restores it when off." => "DLSS 5 açıkken HLSL Clarity'yi duraklatır, kapanınca geri açar.",
+
+        // ---- CPU & Thread Governor ----
+        "Live OS Governor" => "Canlı İşletim Sistemi Yöneticisi",
+        "Master switch — cleanly reverts all threads on OFF" => "Ana anahtar — kapanınca tüm iş parçacıklarını eski haline döndürür",
+        "Tunes Larp thread priorities in background at 0.00ms Present cost." => "Arka planda 0.00ms maliyetle Larp iş parçacığı önceliklerini ayarlar.",
+        "Audio Guard (XMA +2)" => "Ses Koruması (XMA +2)",
+        "Stops voice/radio crackle + locks audio heap" => "Ses/radyo cızırtısını durdurur ve ses belleğini kilitler",
+        "Pins XMA audio thread to Highest (+2) and enables audio RAM lock." => "XMA ses iş parçacığını En Yüksek (+2) önceliğe sabitler.",
+        "Render Thread Priority" => "Çizim İş Parçacığı Önceliği",
+        "Recommended: +1 for smoother frame pacing" => "Önerilen: Daha akıcı kare zamanlaması için +1",
+        "Boosts frame pacer, relay, texture, and main game threads live." => "Kare zamanlayıcı, doku ve ana oyun iş parçacıklarını canlı hızlandırır.",
+        "DirectStorage Priority" => "DirectStorage Önceliği",
+        "0 or +1 reduces texture pop-in while driving" => "0 veya +1 sürüş sırasında geç doku yüklenmesini azaltır",
+        "Adjusts NVMe decompression thread priority independently." => "NVMe açma iş parçacığı önceliğini bağımsız olarak ayarlar.",
+        "Shader Compiler Prio" => "Shader Derleyici Önceliği",
+        "Lowest (-2) for driving; Warmup (+1) for builds" => "Sürüş için En Düşük (-2); ilk derleme için Isınma (+1)",
+        "Controls background shader compiler thread priority live." => "Arka plan shader derleyici önceliğini canlı kontrol eder.",
+        "Process Priority" => "Süreç Önceliği",
+        "Above Normal keeps background apps off game cores" => "Normal Üstü arka plan uygulamalarını oyun çekirdeklerinden uzak tutar",
+        "Sets larp.exe Windows CPU priority class safely." => "larp.exe Windows CPU öncelik sınıfını güvenle ayarlar.",
+        "Disable Win11 EcoQoS" => "Win11 EcoQoS'u Kapat",
+        "Stops Windows 11 down-clocking game threads" => "Windows 11'in oyun çekirdeklerini yavaşlatmasını durdurur",
+        "Opts larp.exe out of power throttling and coarse timer demotion." => "larp.exe'yi güç kısıtlaması ve kaba zamanlayıcıdan çıkarır.",
+        "1ms System Timer" => "1ms Sistem Zamanlayıcısı",
+        "Sharper Frame Gen pacing (1ms vs 15.6ms sleeps)" => "Daha keskin Kare Üretimi zamanlaması (1ms vs 15.6ms)",
+        "Enables 1ms Windows timer resolution for tighter frame delivery." => "Daha tutarlı kare teslimatı için 1ms Windows zamanlayıcısını açar.",
+        "Keep Display Awake" => "Ekranı Uyanık Tut",
+        "Prevents monitor sleep during controller play" => "Kontrolcüyle oynarken monitörün kapanmasını önler",
+        "Keeps Windows display and system awake while Larp is open." => "Larp açıkken ekranın ve sistemin uykuya geçmesini engeller.",
+        "Base FPS Limiter" => "Temel FPS Sınırlayıcı",
+        "Auto-scales with F10 Frame Gen (2x-6x)" => "F10 Kare Üretimi (2x-6x) ile otomatik ölçeklenir",
+        "Locks flat base frametimes using hybrid sleep + micro-spin." => "Hibrit bekleme ile düzgün temel kare süresi sabitler.",
+        "RAM Floor Guard" => "RAM Taban Koruması",
+        "12 GB stops Windows paging game assets on 32 GB RAM" => "12 GB, 32 GB RAM'de oyun verilerinin SSD'ye taşınmasını önler",
+        "Holds a safe working-set floor to prevent sudden disk paging hitches." => "Ani disk takılmalarını önlemek için güvenli RAM tabanı tutar.",
+
+        // ---- Larp Engine & Storage ----
+        "Switch Injector" => "Anahtar Enjektörü",
+        "Applies safe Larp defaults automatically on start" => "Başlangıçta güvenli Larp varsayılanlarını otomatik uygular",
+        "Keeps engine switches active even when launching outside scripts." => "Harici başlatmalarda bile motor anahtarlarını aktif tutar.",
+        "Pipeline Wait Cap" => "Pipeline Bekleme Sınırı",
+        "Recommended: 8 ms — stops shader hitches driving" => "Önerilen: 8 ms — sürerken shader takılmalarını durdurur",
+        "Caps per-frame blocking on late graphics pipelines." => "Geciken grafik pipeline'larının kare başına beklemesini sınırlar.",
+        "Hot Drawn PSOs" => "Sıcak Çizilen PSO'lar",
+        "Recommended ON — zero repeat shader hitches" => "AÇIK önerilir — tekrar eden shader takılmasını sıfırlar",
+        "Keeps drawn pipelines resident in RAM with 4 GB headroom OOM guard." => "Çizilen pipeline'ları 4 GB RAM korumasıyla bellekte tutar.",
+        "Texture Lookup Cache" => "Doku Arama Önbelleği",
+        "v1.2.0 opt-in — cuts texture lock contention" => "v1.2.0 isteğe bağlı — doku kilit çakışmasını azaltır",
+        "Per-thread 16K texture cache (~1 MB/thread). Safe to A/B test on Windows." => "İş parçacığı başına 16K doku önbelleği (~1 MB). Güvenle test edilebilir.",
+        "Shadow Copy Memo" => "Gölge Kopya Önbelleği",
+        "v1.2.0 opt-in — caches shadow buffer lookups" => "v1.2.0 isteğe bağlı — gölge arabellek aramalarını önbellekler",
+        "64-slot per-list weak memo for repeated draws. Safe to A/B test." => "Tekrarlanan çizimler için 64 yuvalı önbellek. Güvenle test edilebilir.",
+        "Preload Workers" => "Önyükleme İşçileri",
+        "Auto scales smartly by CPU and RAM" => "İşlemci ve RAM'e göre akıllıca ölçeklenir",
+        "Full cores on menu warmup, lighter count in-world." => "Menü ısınmasında tam çekirdek, oyun içinde daha hafif yük.",
+        "Menu Compile Priority" => "Menü Derleme Önceliği",
+        "Normal speeds up first-launch shader builds" => "Normal ilk açılış shader derlemesini hızlandırır",
+        "Drops automatically to Below Normal once you enter the world." => "Dünyaya girdiğinde otomatik olarak Normal Altına düşer.",
+        "Subrender Workers" => "Alt Çizim İşçileri",
+        "Expands console recording threads up to 8" => "Konsol kayıt iş parçacıklarını 8'e kadar genişletir",
+        "Compare Auto (8) vs 6 on 6-core CPUs for best 1% lows." => "En iyi %1 düşük FPS için 6 çekirdek CPU'da 8 ile 6'yı karşılaştır.",
+        "CPU Core Placement" => "CPU Çekirdek Yerleşimi",
+        "Fast Cores pins one L3 CCD; Free uses Windows" => "Hızlı Çekirdekler tek L3 CCD'ye sabitler; Serbest Windows'a bırakır",
+        "Updated in v1.1.12 for optimal single-CCD Ryzen placement." => "Tek CCD Ryzen yerleşimi için optimize edilmiştir.",
+        "Staging Buffer" => "Hazırlık Arabelleği",
+        "64-256 MiB ideal on 32 GB RAM + NVMe SSD" => "32 GB RAM + NVMe SSD'de 64-256 MiB idealdir",
+        "Speeds up world streaming bursts while driving fast." => "Hızlı sürerken dünya akışı patlamalarını hızlandırır.",
+        "DirectStorage Workers" => "DirectStorage İşçileri",
+        "4-6 workers reduces CPU contention on 6-core rigs" => "4-6 işçi 6 çekirdekli sistemlerde CPU çakışmasını azaltır",
+        "Controls parallel DirectStorage asset decompression threads." => "Paralel DirectStorage veri açma iş parçacıklarını kontrol eder.",
+        "Disk Cache Cap" => "Disk Önbellek Sınırı",
+        "Prevents decoded cache from filling your SSD" => "Açılmış önbelleğin SSD'ni doldurmasını önler",
+        "Caps Larp\\cache\\dstorage size (64-128 GB ideal)." => "Larp\\cache\\dstorage boyutunu sınırlar (64-128 GB ideal).",
+
+        // ---- VRAM & RT ----
+        "Auto-Scale by GPU" => "GPU'ya Göre Oto-Ölçekle",
+        "Picks optimal VRAM pools for your card" => "Ekran kartın için en uygun VRAM havuzlarını seçer",
+        "Stream Budget" => "Akış Bütçesi (Stream)",
+        "Full on 16 GB; 2500-3000 MB on 8-12 GB cards" => "16 GB'ta Tam; 6-12 GB kartlarda 2500-3000 MB",
+        "Limits streamed texture memory via --stream-budget." => "--stream-budget ile akan doku belleğini sınırlar.",
+        "Card Budget" => "Kart Bütçesi",
+        "Leave Auto unless sharing GPU with heavy apps" => "Ağır uygulamalarla GPU paylaşmıyorsan Otomatik bırak",
+        "Overrides total VRAM reported to Larp." => "Larp'a bildirilen toplam VRAM değerini geçersiz kılar.",
+        "Alias Pool Mode" => "Alias Havuz Modu",
+        "Dedicated on 16 GB+; Shared on 8-12 GB" => "16 GB+'ta Adanmış; 8-12 GB'ta Paylaşımlı",
+        "Dedicated avoids alias copy stalls on large VRAM cards." => "Adanmış mod yüksek VRAM'li kartlarda kopyalama takılmasını önler.",
+        "Kept Texture Mips" => "Tutulan Doku Mip'leri",
+        "Auto on 16 GB; 512 MiB relieves 8-12 GB pressure" => "16 GB'ta Oto; 512 MiB 8-12 GB VRAM baskısını azaltır",
+        "Caps cached texture mip-level store (v1.1.9+)." => "Önbelleğe alınan doku mip deposunu sınırlar.",
+        "RT Positions Pool" => "RT Konum Havuzu",
+        "1536-2048 MiB sparse pool prevents RT overflow" => "1536-2048 MiB seyrek havuz RT taşmasını önler",
+        "Commits physical VRAM only for active ray-traced triangles." => "Yalnızca aktif ışın izlenen üçgenler için fiziksel VRAM ayırır.",
+        "Early Orphan Release" => "Erken Bellek Serbest Bırakma",
+        "Experimental RAM trimmer (keep OFF normally)" => "Deneysel RAM kırpıcı (normalde KAPALI tut)",
+        "Frees idle host copies after 8 frames when needed." => "Gerektiğinde boşta kalan kopyaları 8 kare sonra temizler.",
+
+        // ---- Visuals & Controls ----
+        "Neural Clarity" => "Neural Clarity (Netlik)",
+        "Live DX12 clarity + RT reflections (auto-pauses in DLSS 5)" => "Canlı DX12 netlik + RT yansımaları (DLSS 5'te otomatik durur)",
+        "Zero-halo sharpening and contrast across SDR and HDR10." => "SDR ve HDR10'da halelenmesiz keskinlik ve kontrast.",
+        "DLSS Model Preset" => "DLSS Model Profili",
+        "Preset M (DLSS 4.5) = sharpest motion & foliage" => "Profil M (DLSS 4.5) = en keskin hareket ve bitki örtüsü",
+        "Selects the NVIDIA NGX Super Resolution transformer preset." => "NVIDIA NGX Super Resolution dönüştürücü profilini seçer.",
+        "NVIDIA Shadow Fix" => "NVIDIA Gölge Düzeltmesi",
+        "Auto uses Blackwell -Od sidecar on 616-620 drivers" => "Otomatik 616-620 sürücülerde Blackwell -Od yan dosyasını kullanır",
+        "Eliminates blocky shadows without RTX 50 ptxas OOM (v1.1.12)." => "Bloklu gölgeleri RTX 50 bellek hatası olmadan giderir.",
+        "Keep Game TAA" => "Oyun TAA'sını Koru",
+        "Recommended OFF — prevents double blur with DLSS" => "KAPALI önerilir — DLSS ile çift bulanıklığı önler",
+        "Larp v1.1.10+ automatically disables game TAA when DLSS/FSR runs." => "Larp, DLSS/FSR çalışırken oyun TAA'sını otomatik kapatır.",
+        "Reflex CPU Sleep" => "Reflex CPU Uykusu",
+        "ON = lowest input lag; OFF = skip pre-tick sleep" => "AÇIK = en düşük gecikme; KAPALI = ön beklemeyi atla",
+        "Keeps Streamline latency markers active either way." => "Her iki durumda da Streamline gecikme işaretçilerini aktif tutar.",
+        "Display Mode" => "Görüntü Modu",
+        "Borderless is best for overlays and Alt-Tab" => "Çerçevesiz mod arayüz ve Alt-Tab için en iyisidir",
+        "Alt+Enter also toggles fullscreen live in Larp." => "Alt+Enter ile Larp'ta canlı tam ekrana geçebilirsin.",
+        "Borderless Flip" => "Çerçevesiz Sunum (Flip)",
+        "Auto works great; Composed fixes 300Hz DSC blackouts" => "Oto harika çalışır; Birleşik 300Hz DSC kararmasını çözer",
+        "Selects Auto, DWM Composed, or Exact VRR direct flip." => "Otomatik, DWM Birleşik veya Tam VRR doğrudan sunumu seçer.",
+        "Native HDR10" => "Yerel HDR10",
+        "Enable only when Windows HDR is active" => "Yalnızca Windows HDR açıkken etkinleştir",
+        "Outputs 10-bit PQ HDR10 with matching Boost overlay." => "Uyumlu Boost katmanıyla 10-bit PQ HDR10 çıkışı verir.",
+        "Ultrawide Stretch" => "Geniş Ekran (Ultrawide) Uzat",
+        "Keep OFF on 16:9 monitors" => "16:9 monitörlerde KAPALI tut",
+        "Removes pillarbars on ultrawide displays." => "Ultrawide ekranlarda yan siyah şeritleri kaldırır.",
+        "HUD-Free Frame Gen" => "HUD'suz Kare Üretimi",
+        "Recommended ON — keeps UI & minimap sharp" => "AÇIK önerilir — arayüzü ve haritayı keskin tutar",
+        "Excludes HUD elements from Larp F10 Frame Generation." => "HUD öğelerini Larp F10 Kare Üretimi dışında bırakır.",
+        "Smooth FG Make Pacing" => "Akıcı FG Zamanlaması",
+        "Recommended ON — cuts Frame Gen judder" => "AÇIK önerilir — Kare Üretimi titremesini azaltır",
+        "Paces generated frames from GPU completion instead of title Present." => "Üretilen kareleri GPU tamamlanmasına göre zamanlar.",
+        "Button Prompts" => "Tuş Simgeleri",
+        "Auto detects DualSense; choose Keys for PC" => "Oto DualSense'i algılar; PC için PC Tuşları seç",
+        "Controls on-screen controller or keyboard icons." => "Ekrandaki kontrolcü veya klavye simgelerini kontrol eder.",
+        "Mouse Camera" => "Fare Kamerası",
+        "Auto uses raw 1:1 Direct mouse camera" => "Oto ham 1:1 Doğrudan fare kamerası kullanır",
+        "Switch to Classic Stick only if you want console smoothing." => "Yalnızca konsol yumuşatması istiyorsan Klasik Analog'a geç.",
+        "Keyboard Driving" => "Klavye ile Sürüş",
+        "W/S gas & brake, Shift/Ctrl lean, LMB/RMB" => "W/S gaz-fren, Shift/Ctrl eğilme, Sol/Sağ Tık",
+        "Also toggleable live inside Larp F10 Controls." => "Larp F10 Kontroller içinden de canlı değiştirilebilir.",
+        "Mouse Aircraft Flight" => "Fare ile Uçak Kontrolü",
+        "v1.2.0 — mouse steers pitch & roll in aircraft" => "v1.2.0 — uçakta fare ile yunuslama ve yatış kontrolü",
+        "Uses mouse for flight pitch/roll in pilot seat when flight keys are bound." => "Pilot koltuğunda fare ile uçuş yönlendirmesi sağlar.",
+        "DualSense Triggers" => "DualSense Tetikleri",
+        "Native PS5 adaptive trigger resistance" => "Yerel PS5 uyarlanabilir tetik direnci",
+        "Supports DualSense over USB and Bluetooth." => "USB ve Bluetooth üzerinden DualSense destekler.",
+        "External Trainer Share" => "Harici Trainer Paylaşımı",
+        "Optional shared input page for external tools" => "Harici araçlar için isteğe bağlı paylaşımlı giriş sayfası",
+        "Not required for our built-in [F4] GTA VI Trainer." => "Dahili [F4] GTA VI Trainer için gerekli değildir.",
+        "F9 Perf Panel Boot" => "Açılışta F9 Performans Paneli",
+        "Opens Larp F9 stats automatically on launch" => "Oyun açıldığında Larp F9 istatistiklerini otomatik açar",
+        "Keep OFF to toggle F9 manually when needed." => "Gerektiğinde F9'a elle basmak için KAPALI tut.",
+
+        // ---- HUD, Themes & Language ----
+        "Language / Dil" => "Dil / Language",
+        "Switch UI language live (English / Türkçe)" => "Arayüz dilini canlı değiştir (English / Türkçe)",
+        "Saved to M0Config.ini and preserved across presets and auto-tune." => "M0Config.ini dosyasına kaydedilir; hazır ayarlarda korunur.",
+        "Telemetry HUD" => "Telemetri HUD",
+        "Toggle live anytime with Ctrl+Insert" => "Ctrl+Insert ile istediğin an aç/kapat",
+        "Shows FPS, 1% low, VRAM/RAM bars, and active DLSS 5 readout." => "FPS, %1 düşük, VRAM/RAM çubukları ve DLSS 5 durumunu gösterir.",
+        "Frametime Graph" => "Kare Süresi Grafiği",
+        "72-frame live trace to spot micro-stutters" => "Mikro takılmaları görmek için 72 karelik canlı iz",
+        "Displays live frame pacing bars inside the HUD." => "HUD içinde canlı kare zamanlama çubuklarını gösterir.",
+        "HUD Corner" => "HUD Köşesi",
+        "Keep clear of minimap or F9 panel" => "Mini harita veya F9 panelinden uzak tut",
+        "Moves HUD between all four corners live." => "HUD'u dört köşe arasında canlı taşır.",
+        "Menu Theme" => "Menü Teması",
+        "5 signature high-contrast glass themes" => "5 yüksek kontrastlı özel cam tema",
+        "M0 Neon, Cyan Cyber, Vice Magenta, Midnight Violet, Emerald Stealth." => "M0 Neon, Cyan Cyber, Vice Magenta, Midnight Violet, Emerald Stealth.",
+        "Side Info Card" => "Yan Bilgi Kartı",
+        "Shows short description for highlighted option" => "Seçili seçenek için kısa açıklama ve vitrin gösterir",
+        "Turn OFF for an ultra-minimal single-column menu." => "Tek sütunlu sade menü için KAPAT.",
+        "Menu Hotkey" => "Menü Kısayolu",
+        "Default: Insert (also configurable in M0 Setup EXE)" => "Varsayılan: Insert (M0 Setup EXE'den de değişebilir)",
+        "Opens M0 Boost menu. Gamepad LB + D-Pad Right always works too." => "M0 Boost menüsünü açar. Gamepad LB + Sağ Ok her zaman çalışır.",
+        "Trainer Hotkey" => "Trainer Kısayolu",
+        "Default: F4 (opens Built-In GTA VI Trainer directly)" => "Varsayılan: F4 (Dahili GTA VI Trainer'ı doğrudan açar)",
+        "Also configurable in M0-Mod-Menu-Setup.exe before launching." => "Başlatmadan önce M0-Mod-Menu-Setup.exe'den de ayarlanabilir.",
+        "Waypoint TP Hotkey" => "İşaret Işınlanma Tuşu",
+        "Default: F6 (instant teleport to map waypoint, or Off)" => "Varsayılan: F6 (harita işaretine anında ışınlan veya Kapalı)",
+        "Works anytime in-world even with the menu closed." => "Menü kapalıyken bile dünyada istediğin an çalışır.",
+        "Auto-Check GitHub Updates" => "GitHub Güncellemelerini Oto-Kontrol Et",
+        "Checks AntiDajjal/m0-mod-menu on launch (non-blocking)" => "Açılışta AntiDajjal/m0-mod-menu sürümünü kontrol eder",
+        "Quietly checks for newer releases on GitHub; safe when offline." => "GitHub'daki yeni sürümleri sessizce kontrol eder; çevrimdışı güvenlidir.",
+        "Quick Chords" => "Hızlı Tuş Kombinasyonları",
+        "Ctrl=HUD | Alt=Preset | Shift=DLSS 5" => "Ctrl=HUD | Alt=Profil | Shift=DLSS 5",
+        "Combine with your Menu Hotkey for 1-press toggles." => "Tek tuşla geçiş için Menü Kısayolu ile birlikte bas.",
+        "Mouse Navigation" => "Fare ile Gezinme",
+        "Hover, Left/Right click, Wheel — zero camera spin" => "Üzerine gel, Sol/Sağ tık, Tekerlek — kamera dönmez",
+        "Click Back pill or arrow halves to adjust values fast." => "Geri düğmesine veya değer oklarına tıklayarak hızlıca ayarla.",
+        "Reset Stutter Stats" => "Takılma İstatistiklerini Sıfırla",
+        "Clears >50ms stutter and hitch counters" => ">50ms takılma ve gecikme sayaçlarını temizler",
+        "Useful before a fresh driving test." => "Yeni bir sürüş testi öncesinde faydalıdır.",
+        "Check GitHub for Updates Now" => "GitHub Güncellemelerini Şimdi Kontrol Et",
+        "Queries AntiDajjal/m0-mod-menu/releases/latest" => "AntiDajjal/m0-mod-menu/releases/latest sürümünü sorgular",
+        "Runs non-blocking HTTPS check via Windows WinHTTP." => "Windows WinHTTP üzerinden oyunu dondurmadan kontrol eder.",
+        "Open GitHub Releases Page" => "GitHub Sürümler Sayfasını Aç",
+        "Opens M0 Mod Menu downloads in your browser" => "Tarayıcıda M0 Mod Menu indirme sayfasını açar",
+        "Download the latest M0-Mod-Menu-Setup.exe with 1 click." => "En son M0-Mod-Menu-Setup.exe dosyasını tek tıkla indir.",
+        "Fix NVIDIA Shader Heap" => "NVIDIA Shader Heap Düzelt",
+        "Sets 2048 MiB heap via Admin prompt" => "Yönetici izniyle 2048 MiB shader heap ayarlar",
+        "Runs Larp\\fix-nvidia-heap.cmd once to stop 0x887A0005 crashes." => "0x887A0005 çökmelerini durdurmak için fix-nvidia-heap.cmd'yi bir kez çalıştırır.",
+        "Zip Sanitized Logs" => "Temiz Günlükleri Paketle (Zip)",
+        "Creates clean log archive for bug reports" => "Hata bildirimleri için temiz günlük arşivi oluşturur",
+        "Runs larp.exe zip-logs with your Windows username stripped." => "Windows kullanıcı adını gizleyerek larp.exe zip-logs çalıştırır.",
+
+        // ---- Trainer Home & Categories ----
+        "Player & Powers" => "Oyuncu & Süper Güçler",
+        "God Mode, Wanted, Super Run/Jump, No-Clip, Telekinesis" => "Ölümsüzlük, Aranma, Süper Koşu/Zıplama, Uçma, Telekinezi",
+        "Invincibility, movement powers, survival flags, and camera comfort." => "Ölümsüzlük, hareket güçleri, hayatta kalma ve kamera ayarları.",
+        "Protagonist Swap" => "Ana Karakter Değişimi",
+        "Play as Vicki, Mandy, Bae-Luxe, Roxy, Cal, Boobie, Raul & more" => "Vicki, Mandy, Bae-Luxe, Roxy, Cal, Boobie, Raul ve dahası olarak oyna",
+        "Merged alpha 1.4 swap engine w/ outfits, wardrobe, Swap Places & crash guard." => "Kıyafetler, gardırop, Yer Değiştirme ve çökme korumalı alpha 1.4 motoru.",
+        "Play As Animals" => "Hayvan Olarak Oyna",
+        "Transform into Panthers, Alligators, Sharks, Dogs, Eagles & more" => "Panter, Timsah, Köpekbalığı, Köpek, Kartal ve dahasına dönüş",
+        "Play as any GTA VI animal with Jump [Space], Bite [F], Pet Companion & Riding." => "Zıplama [Space], Isırma [F], Evcil Yoldaş ve Binme ile tüm GTA VI hayvanları.",
+        "Money & Cash" => "Para & Nakit",
+        "Pocket, Wallet/ATM, Safe Stash + reversible $2B cap" => "Cep, Cüzdan/ATM, Kasa Zulası + geri alınabilir $2 Milyar limiti",
+        "Add, subtract, or zero Story Mode cash safely without breaking saves." => "Kayıt dosyasını bozmadan Hikaye Modu parası ekle, çıkar veya sıfırla.",
+        "Vehicle Spawner" => "Araç Oluşturucu",
+        "Spawn any GTA VI vehicle by class directly in front of you" => "İstediğin GTA VI aracını sınıfına göre anında önünde oluştur",
+        "Auto-scans live game vehicle pool with class filters and auto-warp." => "Canlı araç havuzunu sınıf filtresi ve otomatik binme ile tarar.",
+        "Vehicle Customs" => "Araç Modifiye & Ayarlar",
+        "Repair, Max Upgrade, God Mode, Nitro, Fly, Paint & Neon" => "Tamir, Maks Yükseltme, Ölümsüzlük, Nitro, Uçma, Boya & Neon",
+        "Tune, paint, repair, and supercharge your current ride live." => "Mevcut aracını canlı tamir et, boya, modifiye et ve güçlendir.",
+        "Weapons & Fun Guns" => "Silahlar & Eğlence Silahları",
+        "Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns" => "Tüm Silahlar, Sınırsız Mermi, Patlayıcı Mermi & 21 Eğlence Silahı",
+        "Full weapon arsenal, damage multiplier, and crosshair Fun Guns." => "Tam silah cephaneliği, hasar çarpanı ve özel efektli silahlar.",
+        "Teleport & FreeCam" => "Işınlanma & Serbest Kamera",
+        "Waypoint TP [F6], FreeCam, Reveal Map & World Atlas" => "İşarete Işınlan [F6], Serbest Kamera, Haritayı Aç & Dünya Atlası",
+        "Instant map waypoint warp, custom bookmarks, and verified landmarks." => "Harita işaretine anında ışınlanma, yer imleri ve doğrulanmış mekanlar.",
+        "World, Time & Weather" => "Dünya, Saat & Hava Durumu",
+        "Clock, Weather, Sky Tint, Wind, Gravity, Flood & Chaos" => "Saat, Hava, Gökyüzü, Rüzgar, Yerçekimi, Sel & Kaos",
+        "Control atmosphere, time-scale, sea level, traffic, and world state." => "Atmosfer, oyun hızı, deniz seviyesi, trafik ve dünya durumunu yönet.",
+        "Bodyguards & NPCs" => "Korumalar & NPC'ler",
+        "Armed Bodyguards, Ped Spawner, Shockwave & Zombies" => "Silahlı Korumalar, Ped Oluşturucu, Şok Dalgası & Zombiler",
+        "Spawn loyal armed guards, crowd chaos, or any live ped model." => "Sadık silahlı korumalar, kalabalık kaosu veya istediğin pedi çağır.",
+        "Engine & Hook Status" => "Motor & Hook Durumu",
+        "RVA schema, main-thread tick health & hot-reload" => "RVA şeması, ana iş parçacığı sağlığı ve canlı yenileme",
+
+        // ---- Trainer Quick Actions & Player ----
+        "Teleport to Waypoint [F6]" => "Harita İşaretine Işınlan [F6]",
+        "Safely ground-snaps you to your active map marker" => "Seni haritadaki aktif işaretine güvenle zemine indirir",
+        "Press [F6] anytime in-world — works even while the menu is closed." => "Menü kapalıyken bile oyunda istediğin an [F6] tuşuna bas.",
+        "Instant ground-safe warp to your map marker" => "Harita işaretine zemine güvenli anında ışınlanma",
+        "Press [F6] anytime even with the overlay closed." => "Arayüz kapalıyken bile istediğin an [F6]'ya bas.",
+        "Heal Player & Repair Vehicle" => "Oyuncuyu İyileştir & Aracı Tamir Et",
+        "Full health, stamina cores, armor & spotless vehicle" => "Tam can, dayanıklılık, zırh ve tertemiz araç",
+        "Instantly restores player and washes/repairs your current vehicle." => "Oyuncuyu anında iyileştirir ve aracını tamir edip yıkar.",
+        "Clear Wanted Level" => "Aranma Seviyesini Temizle",
+        "Drops active police stars and wipes pursuit heat" => "Aktif polis yıldızlarını ve takibi sıfırlar",
+        "Zero impact on world interaction prompts when stars are already 0." => "Yıldızlar zaten 0 ise dünya etkileşim tuşlarına dokunmaz.",
+        "Reset All Cheats to Vanilla" => "Tüm Hileleri Varsayılana Sıfırla",
+        "Cleanly disables every active loop & restores defaults" => "Aktif tüm döngüleri kapatıp varsayılanlara döner",
+        "Safe 1-click return to stock gameplay physics, weather, and flags." => "Tek tıkla orijinal fizik, hava durumu ve oyun ayarlarına döner.",
+        "Turns off every loop and restores stock physics" => "Tüm döngüleri kapatır ve orijinal fiziği geri yükler",
+        "Cleanly resets player, vehicle, weapon, and world overrides." => "Oyuncu, araç, silah ve dünya değişikliklerini temizce sıfırlar.",
+        "God Mode (Invincible)" => "Ölümsüzlük (God Mode)",
+        "Full damage immunity + auto health floor" => "Tam hasar bağışıklığı + otomatik can koruması",
+        "Keeps you alive through explosions, falls, and police shootouts." => "Patlamalar, düşüşler ve polis çatışmalarında hayatta kalırsın.",
+        "Replenish Health & Cores" => "Canı & Çekirdekleri Doldur",
+        "Instant full HP, armor, stamina & clean blood/dirt" => "Anında tam can, zırh, dayanıklılık ve kan/kir temizliği",
+        "Tops off all player cores and removes visible battle grime." => "Tüm oyuncu barlarını doldurur ve üzerindeki kirleri temizler.",
+        "Never Wanted" => "Asla Aranma",
+        "Prevents police stars from ever triggering" => "Polis yıldızlarının hiç tetiklenmemesini sağlar",
+        "Silently suppresses wanted heat without breaking shop prompts." => "Dükkan etkileşimlerini bozmadan aranmayı sessizce engeller.",
+        "Wanted Level" => "Aranma Seviyesi",
+        "Set live police response from 0 to 6 stars" => "Canlı polis tepkisini 0 ile 6 yıldız arasında ayarla",
+        "Step Left/Right or click to immediately set wanted stars." => "Yıldızları anında ayarlamak için Sol/Sağ ok veya tıkla.",
+        "Wipe All Crime & Heat" => "Tüm Suç & Takibi Sil",
+        "Clears active stars, witnesses & regional heat" => "Aktif yıldızları, tanıkları ve bölgesel aranmayı temizler",
+        "Resets law enforcement tracking immediately." => "Polis takibini anında sıfırlar.",
+        "Super Run" => "Süper Koşu",
+        "High-speed sprint multiplier on foot" => "Yaya olarak yüksek hızlı koşu çarpanı",
+        "Sprint across Leonida effortlessly while holding Shift / A." => "Shift / A basılı tutarak Leonida'yı hızla aş.",
+        "Super Jump" => "Süper Zıplama",
+        "Launch onto rooftops in a single leap" => "Tek zıplayışta çatıların üstüne çık",
+        "Pair with God Mode or No Ragdoll for smooth landings." => "Yumuşak iniş için Ölümsüzlük veya Düşmeme ile kullan.",
+        "Super Swim" => "Süper Yüzme",
+        "Fast turbo swimming through bays & canals" => "Koy ve kanallarda turbo hızlı yüzme",
+        "Boosts underwater and surface swim velocity." => "Su altı ve yüzey yüzme hızını artırır.",
+        "No-Clip Flight" => "No-Clip (Duvarlardan Uçma)",
+        "Fly freely through walls with WASD + Shift/Ctrl" => "WASD + Shift/Ctrl ile duvarların içinden özgürce uç",
+        "Uses live camera direction; toggle OFF to drop smoothly onto ground." => "Kamera yönünü izler; kapatınca yumuşakça yere inersin.",
+        "Super Punch" => "Süper Yumruk",
+        "Sends enemies & cars flying on melee impact" => "Yumrukla düşmanları ve araçları havaya uçurur",
+        "High-impulse knockback applied cleanly to struck targets." => "Vurulan hedeflere yüksek itme kuvveti uygular.",
+        "Telekinesis (Aim + Wheel)" => "Telekinezi (Nişan + Tekerlek)",
+        "Grab aimed objects/cars and push/pull with Mouse Wheel" => "Nişan aldığın araç/nesneyi yakala, fare tekeriyle itip çek",
+        "Mouse wheel adjusts hold distance smoothly while menu is closed." => "Menü kapalıyken fare tekeri tutma mesafesini yumuşakça ayarlar.",
+        "Hulk Ground Slam" => "Hulk Yer Sarsıntısı",
+        "Shockwave slam launching nearby vehicles & NPCs" => "Yakındaki araçları ve NPC'leri fırlatan şok dalgası",
+        "Triggers an immediate radial kinetic blast around the player." => "Oyuncunun etrafında anında dairesel kinetik patlama oluşturur.",
+        "Infinite Stamina" => "Sınırsız Dayanıklılık",
+        "Sprint and swim forever without fatigue" => "Yorulmadan sonsuza dek koş ve yüz",
+        "Continuously refills stamina bar on the main game tick." => "Dayanıklılık çubuğunu her karede sürekli doldurur.",
+        "Never Drown" => "Asla Boğulma",
+        "Unlimited underwater oxygen capacity" => "Su altında sınırsız oksijen kapasitesi",
+        "Explore sunken wrecks and deep bays without losing breath." => "Nefes kaybetmeden batıkları ve derin koyları keşfet.",
+        "No Ragdoll" => "Düşmeme (No Ragdoll)",
+        "Stay standing through crashes & knockdowns" => "Çarpışma ve darbelerde ayakta kal",
+        "Prevents stumbling or flying off ledges during chaos." => "Kaos sırasında tökezlemeyi veya savrulmayı önler.",
+        "Unflinchable (No Hit React)" => "Sarsılmaz (Darbe Tepkisi Yok)",
+        "Zero stagger from bullets, melee, or blasts" => "Mermi, yumruk veya patlamalarda hiç sendelemez",
+        "Sets verified ped config flags so animations never interrupt." => "Animasyonların kesilmemesi için doğrulanmış ped bayraklarını ayarlar.",
+        "Seatbelt & Bike Grip" => "Emniyet Kemeri & Motor Tutuşu",
+        "Never eject through windshields or off bikes" => "Ön camdan fırlamaz ve motordan düşmezsin",
+        "Keeps you locked safely inside vehicles during high-speed impacts." => "Yüksek hızlı çarpışmalarda aracın içinde güvende tutar.",
+        "Invisible Player" => "Görünmez Oyuncu",
+        "Makes your character model invisible" => "Karakter modelini tamamen görünmez yapar",
+        "Useful for clean world screenshots and stealth mischief." => "Temiz ekran görüntüleri ve gizli gezinme için idealdir.",
+        "Ignored by Police & NPCs" => "Polis & NPC'ler Görmezden Gelsin",
+        "Hostiles and cops completely ignore your presence" => "Düşmanlar ve polisler varlığını tamamen görmezden gelir",
+        "Walk through restricted bases and gang turf undisturbed." => "Yasak bölgelerde ve çete alanlarında rahatça dolaş.",
+        "Player Scale" => "Oyuncu Boyutu",
+        "Resize character height live (0.50x to 2.00x)" => "Karakter boyunu canlı değiştir (0.50x - 2.00x)",
+        "Set back to 1.00x anytime to restore normal proportions." => "Normal boyuta dönmek için istediğin an 1.00x yap.",
+        "Disable Veh Cam Auto-Center" => "Araç Kamerası Oto-Ortalamayı Kapat",
+        "Stops driving camera from snapping behind your car" => "Sürüş kamerasının otomatik arkaya dönmesini durdurur",
+        "Native engine toggle — leaves on-foot camera untouched." => "Yerel motor ayarı — yaya kamerasına dokunmaz.",
+        "Disable Cinematic Slow-Mo" => "Sinematik Ağır Çekimi Kapat",
+        "Keeps full real-time speed during kills & stunts" => "Öldürme ve akrobasi anlarında tam gerçek zamanlı hızı korur",
+        "Prevents sudden slowdown cameras during action sequences." => "Aksiyon sahnelerinde ani yavaşlama kameralarını önler.",
+        "Max All Player Stats" => "Tüm Oyuncu İstatistiklerini Makslat",
+        "Maxes Driving, Shooting, Stamina, Strength & Flying" => "Sürüş, Nişan, Dayanıklılık, Güç ve Uçuşu makslar",
+        "Instantly unlocks peak proficiency across character skills." => "Tüm karakter yeteneklerini anında en üst seviyeye çıkarır.",
+
+        // ---- Money & Cash ----
+        "Unlock $2B Cash Cap" => "$2 Milyar Para Limitini Aç",
+        "Reversible native Chapter 1 cap unlock up to $2B" => "Bölüm 1 para sınırını $2 Milyar'a kadar geri alınabilir şekilde açar",
+        "Turn OFF anytime to restore original Story Mode cash ceilings." => "Orijinal Hikaye Modu para sınırına dönmek için istediğin an KAPAT.",
+        "Target Account" => "Hedef Hesap",
+        "Choose Pocket, Wallet/ATM, or Safe/Stash" => "Cep, Cüzdan/ATM veya Kasa/Zula seç",
+        "All Add / Remove / Zero buttons below credit this account." => "Aşağıdaki tüm Ekle / Çıkar / Sıfırla düğmeleri bu hesabı etkiler.",
+        "Add +$10,000" => "+$10.000 Ekle",
+        "Credits +$10,000 to selected account" => "Seçili hesaba +$10.000 ekler",
+        "Add +$100,000" => "+$100.000 Ekle",
+        "Credits +$100,000 to selected account" => "Seçili hesaba +$100.000 ekler",
+        "Add +$1,000,000" => "+$1.000.000 Ekle",
+        "Credits +$1,000,000 to selected account" => "Seçili hesaba +$1.000.000 ekler",
+        "Add +$10,000,000" => "+$10.000.000 Ekle",
+        "Credits +$10M (enable Unlock $2B Cap if capped)" => "+$10M ekler (sınıra takılırsa $2B Limitini Aç'ı etkinleştir)",
+        "Add +$100,000,000" => "+$100.000.000 Ekle",
+        "Credits +$100M (enable Unlock $2B Cap first)" => "+$100M ekler (önce $2B Limitini Aç'ı etkinleştir)",
+        "Remove -$100,000" => "-$100.000 Çıkar",
+        "Safely deducts $100k (clamped at $0)" => "Güvenle $100 bin düşer ($0 altına inmez)",
+        "Remove -$1,000,000" => "-$1.000.000 Çıkar",
+        "Safely deducts $1M (clamped at $0)" => "Güvenle $1M düşer ($0 altına inmez)",
+        "Set Account to $0" => "Hesabı $0 Yap",
+        "Resets selected cash account to $0" => "Seçili nakit hesabını $0'a sıfırlar",
+        "Refresh Live Balances" => "Canlı Bakiyeleri Yenile",
+        "Forces HUD wallet & bank balance sync" => "HUD cüzdan ve banka bakiyesini zorla eşitler",
+        "Refreshes in-game Story Mode currency readouts." => "Oyun içi Hikaye Modu para göstergelerini yeniler.",
+
+        // ---- Vehicles & Customs ----
+        "Warp Into Spawned" => "Oluşunca İçine Bin",
+        "Seats you directly in the driver seat on spawn" => "Araç oluştuğu anda seni sürücü koltuğuna oturtur",
+        "Turn OFF to spawn the vehicle parked right in front of you." => "Aracın hemen önünde park halinde doğması için KAPAT.",
+        "Keep Previous Vehicle" => "Önceki Aracı Koru",
+        "Keeps your old spawned car in the world" => "Eski oluşturduğun aracı dünyada bırakır",
+        "Turn OFF to automatically replace the previous spawned car." => "Önceki aracı otomatik silip yenisiyle değiştirmek için KAPAT.",
+        "3D World Ghost Preview" => "3D Hayalet Önizleme",
+        "Floats a live spinning 3D vehicle ahead of camera" => "Kameranın önünde dönen canlı 3D araç gösterir",
+        "Optional companion to the live 2D showroom photo on the right card." => "Sağ karttaki canlı 2D vitrin fotoğrafına isteğe bağlı eşlik eder.",
+        "Vehicle Class" => "Araç Sınıfı",
+        "Filter live GTA VI vehicle pool by class" => "Canlı GTA VI araç havuzunu sınıfa göre filtrele",
+        "Select to spawn — live showroom photo loaded from ttdb_ui.ttpf" => "Oluşturmak için seç — vitrin görseli ttdb_ui.ttpf'den yüklendi",
+        "Refresh Live Catalog" => "Canlı Kataloğu Yenile",
+        "Re-scans vehicle, weapon, and ped pools from game RAM" => "Araç, silah ve ped havuzlarını oyun RAM'inden yeniden tarar",
+        "Populates every streamable GTA VI vehicle automatically." => "Yüklenebilir tüm GTA VI araçlarını otomatik listeler.",
+        "Showroom render loaded directly from data\\ttdb\\ui\\ttdb_ui.ttpf" => "Vitrin görseli doğrudan data\\ttdb\\ui\\ttdb_ui.ttpf dosyasından yüklendi",
+        "Repair & Wash Vehicle" => "Aracı Tamir Et & Yıka",
+        "Fixes engine, bodywork, glass & dirt instantly" => "Motor, gövde, cam ve kiri anında onarır",
+        "Restores your current vehicle to showroom condition." => "Mevcut aracını galeri kondisyonuna getirir.",
+        "Max Performance Upgrade" => "Maksimum Performans Yükseltmesi",
+        "Installs top engine, turbo, brakes, armor & LSC mods" => "En üst motor, turbo, fren, zırh ve modifiye parçalarını takar",
+        "Applies full performance upgrades to your active vehicle." => "Aktif aracına tam performans yükseltmesi uygular.",
+        "Flip Upright" => "Aracı Düzelt (Tekerlere Koy)",
+        "Sets rolled or stuck vehicles cleanly back on wheels" => "Ters dönen veya sıkışan aracı tekerleklerine oturtur",
+        "Zero damage recovery from bad landings." => "Kötü inişlerden hasarsız kurtarır.",
+        "Warp Into Nearest Vehicle" => "En Yakın Araca Işınlan",
+        "Instant driver-seat hijack of closest nearby car" => "En yakın aracın sürücü koltuğuna anında geçer",
+        "Searches nearby traffic or parked cars automatically." => "Yakındaki trafik veya park halindeki araçları otomatik bulur.",
+        "Warp Into Last Spawned" => "Son Oluşturulan Araca Dön",
+        "Teleports directly back into your last spawned ride" => "Son çağırdığın aracın içine anında ışınlar",
+        "Great after walking away or dying during chaos." => "Uzaklaştıktan veya öldükten sonra hızlıca dönmek için harikadır.",
+        "Delete Current Vehicle" => "Mevcut Aracı Sil",
+        "Cleanly removes the vehicle you are inside" => "İçinde bulunduğun aracı temizce siler",
+        "Clears unwanted cars from tight spots." => "Dar alanlardaki istenmeyen araçları temizler.",
+        "Vehicle God Mode" => "Ölümsüz Araç",
+        "Indestructible hull, engine, tires & windows" => "Kırılmaz gövde, motor, lastik ve camlar",
+        "Survive RPG blasts, head-on collisions, and police rams." => "RPG patlamalarına, sert çarpışmalara ve polis darbelerine dayanır.",
+        "Auto-Repair" => "Otomatik Tamir",
+        "Continuously repairs scratches & dents on the fly" => "Çizik ve göçükleri sürerken sürekli onarır",
+        "Keeps bodywork crisp while driving aggressively." => "Agresif sürüşte bile gövdeyi pırıl pırıl tutar.",
+        "Auto-Clean" => "Otomatik Temizleme",
+        "Zero mud, dust, or road grime buildup" => "Çamur, toz veya yol kiri birikmez",
+        "Keeps paint glossy in swamps and dirt roads." => "Bataklık ve toprak yollarda boyayı parlak tutar.",
+        "Horn Boost (Nitro)" => "Korna Nitrosu",
+        "Press Horn (E / L3) for instant rocket acceleration" => "Anında roket hızlanması için Kornaya (E / L3) bas",
+        "Works on cars, bikes, trucks, and boats." => "Araba, motor, kamyon ve teknelerde çalışır.",
+        "Power Multiplier" => "Motor Gücü Çarpanı",
+        "Boosts engine torque & top speed (1.0x to 10.0x)" => "Motor torkunu ve azami hızı artırır (1.0x - 10.0x)",
+        "Applies smoothly on every tick while > 1.0x." => "1.0x üzerindeyken her karede akıcı uygulanır.",
+        "Flying Car" => "Uçan Araba",
+        "Take off and steer any vehicle through the sky" => "Herhangi bir aracı havalandırıp gökyüzünde sür",
+        "Use standard driving + pitch controls to soar over Vice City." => "Vice City üzerinde süzülmek için normal sürüş + eğim tuşlarını kullan.",
+        "Drive on Water" => "Su Üstünde Sür",
+        "Skim across oceans & rivers with zero sinking" => "Batmadan okyanus ve nehirlerin üstünde kay",
+        "Turns any car or bike into a high-speed hydroplane." => "Her araba veya motoru hızlı bir deniz aracına çevirir.",
+        "Car Jump" => "Araba Zıplatma",
+        "Tap Jump / Handbrake to bunny-hop over traffic" => "Trafiğin üstünden atlamak için Zıpla / El Frenine bas",
+        "Hop barriers, police roadblocks, and oncoming trucks." => "Bariyerlerin, polis barikatlarının ve kamyonların üstünden atla.",
+        "Super Brake" => "Süper Fren",
+        "Stops on a dime from 200+ MPH" => "300+ km/s hızdan anında zınk diye durur",
+        "Instant deceleration when hitting brakes." => "Frene bastığın anda sıfır mesafede duruş.",
+        "Sticky Tires (Super Grip)" => "Yapışkan Lastikler (Süper Tutuş)",
+        "Maximum cornering traction on wet or off-road surfaces" => "Islak veya arazide maksimum viraj tutuşu",
+        "Eliminates spinouts during sharp high-speed turns." => "Yüksek hızlı keskin virajlarda savrulmayı ortadan kaldırır.",
+        "Ramp Plow" => "Rampa Küreyici",
+        "Launches oncoming cars cleanly over your roof" => "Karşıdan gelen araçları tavanının üstünden fırlatır",
+        "Blast through downtown gridlock without slowing down." => "Şehir trafiğinde hiç yavaşlamadan yararak geç.",
+        "Infinite Fuel" => "Sınırsız Yakıt",
+        "Gas tank stays permanently at 100%" => "Yakıt deposu kalıcı olarak %100 kalır",
+        "Never stall out on long highway chases." => "Uzun otoyol kovalamacalarında hiç yakıtsız kalma.",
+        "Rainbow Paint" => "Gökkuşağı Boya",
+        "Smooth animated RGB paint cycle" => "Akıcı animasyonlu RGB boya döngüsü",
+        "Continuously shifts your vehicle's live body color." => "Aracının gövde rengini canlı olarak sürekli değiştirir.",
+        "Rainbow Neon" => "Gökkuşağı Neon",
+        "Animated RGB neon underglow cycle" => "Animasyonlu RGB alt neon döngüsü",
+        "Best seen cruising Ocean Beach at night." => "Gece Ocean Beach'te gezerken efsane görünür.",
+        "Primary Paint" => "Birincil Boya",
+        "Apply custom primary RGB finish live" => "Özel birincil RGB boyayı canlı uygula",
+        "Click or press Left/Right to repaint instantly." => "Anında boyamak için tıkla veya Sol/Sağ oka bas.",
+        "Secondary Paint" => "İkincil Boya",
+        "Apply custom secondary trim RGB live" => "Özel ikincil detay RGB boyasını canlı uygula",
+        "Matches accent stripes, roofs, and calipers." => "Şeritler, tavan ve fren kaliperlerini renklendirir.",
+        "Neon Underglow" => "Alt Neon Işığı",
+        "Enables neon kit and applies chosen RGB glow" => "Neon kitini açar ve seçili RGB ışığı uygular",
+        "Instant underbody lighting for night drives." => "Gece sürüşleri için anında araç altı ışıklandırma.",
+        "Toggle Engine On / Off" => "Motoru Aç / Kapat",
+        "Starts or kills engine immediately" => "Motoru anında çalıştırır veya durdurur",
+        "Useful for stealth parking or quick restarts." => "Sessiz park veya hızlı yeniden başlatma için yararlıdır.",
+        "Open All Doors" => "Tüm Kapıları Aç",
+        "Pops doors, hood & trunk for inspection/photos" => "İnceleme ve fotoğraf için kapı, kaput ve bagajı açar",
+        "Works on all cars, SUVs, and trucks." => "Tüm araba, SUV ve kamyonetlerde çalışır.",
+        "Close All Doors" => "Tüm Kapıları Kapat",
+        "Shuts every door, hood & trunk cleanly" => "Tüm kapı, kaput ve bagajı temizce kapatır",
+        "Instant tidy-up before driving off." => "Sürüşe başlamadan önce anında toplar.",
+        "Randomize License Plate" => "Rastgele Plaka Üret",
+        "Generates a fresh randomized Leonida plate" => "Yeni rastgele bir Leonida plakası oluşturur",
+        "Updates physical rear plate text live." => "Arka plaka yazısını canlı olarak günceller.",
+        "Bypass Immobilizer & Tracker" => "İmmobilizer & Takip Cihazını Atla",
+        "Disables keyless clone-key lock & GPS tracker" => "Anahtarsız kilit ve GPS takip cihazını devre dışı bırakır",
+        "Steal and keep high-end security vehicles cleanly." => "Yüksek güvenlikli lüks araçları sorunsuzca çalıp sakla.",
+
+        // ---- Weapons & Fun Guns ----
+        "Give All Weapons" => "Tüm Silahları Ver",
+        "Grants complete firearm & melee loadout with full ammo" => "Tam cephaneli tüm ateşli ve yakın dövüş silahlarını verir",
+        "Uses native inventory award flow cleanly." => "Oyunun yerel envanter sistemini temizce kullanır.",
+        "Refill All Ammo" => "Tüm Mermileri Doldur",
+        "Tops off every owned weapon & active magazine" => "Sahip olduğun tüm silahları ve şarjörü doldurur",
+        "Instant reload across all ammo pools." => "Tüm mermi havuzlarını anında fuller.",
+        "Remove All Weapons" => "Tüm Silahları Sil",
+        "Clears your current weapon inventory" => "Mevcut silah envanterini tamamen temizler",
+        "Useful for clean roleplay resets." => "Temiz rol yapma başlangıçları için kullanışlıdır.",
+        "Infinite Ammo" => "Sınırsız Mermi",
+        "Reserve ammo never runs out" => "Yedek mermin asla bitmez",
+        "Fire continuously without visiting gun shops." => "Silahçıya uğramadan kesintisiz ateş et.",
+        "No Reload (Bottomless Clip)" => "Şarjör Değiştirmeme",
+        "Never stop firing to swap magazines" => "Şarjör değiştirmek için hiç durmadan ateş et",
+        "Keeps active clip topped up automatically." => "Aktif şarjörü otomatik olarak dolu tutar.",
+        "One-Hit Kill" => "Tek Vuruşta Öldür",
+        "Instant takedown on any target hit" => "İsabet alan her hedefi tek seferde indirir",
+        "Applies lethal multiplier to bullets and melee." => "Mermilere ve yakın dövüşe ölümcül çarpan uygular.",
+        "Damage Multiplier" => "Hasar Çarpanı",
+        "Scale bullet damage from 1x up to 10x" => "Mermi hasarını 1x'ten 10x'e kadar ölçekle",
+        "Fine-tuned alternative to One-Hit Kill." => "Tek Vuruşta Öldür yerine ince ayarlı alternatif.",
+        "Explosive Ammo" => "Patlayıcı Mermi",
+        "Every shot detonates on impact" => "Her atış isabet ettiği yerde patlar",
+        "Turns pistols and SMGs into rapid-fire launchers." => "Tabanca ve hafif makineli silahları roketatara çevirir.",
+        "Fire Ammo" => "Yakıcı Mermi",
+        "Incendiary rounds ignite targets & vehicles" => "Yakıcı mermiler hedefleri ve araçları tutuşturur",
+        "Sparks flames wherever your bullets land." => "Mermilerinin düştüğü her yerde alev çıkarır.",
+        "Explosive Melee" => "Patlayıcı Yumruk",
+        "Punches trigger explosive blasts on contact" => "Yumrukların temas anında patlama tetikler",
+        "Best paired with God Mode!" => "Ölümsüzlük ile birlikte kullanılması önerilir!",
+        "Never Degrade Weapons" => "Silahlar Asla Yıpranmasın",
+        "Zero dirt, soot, rust, or jam wear" => "Kir, is, pas veya tutukluk yıpranması olmaz",
+        "Keeps every firearm in pristine factory condition." => "Tüm silahları fabrika çıkışı tertemiz durumda tutar.",
+        "Fun Gun Mode" => "Eğlence Silahı Modu",
+        "21 crosshair bullet effects (Teleport, Magnet, Airstrike...)" => "21 özel mermi efekti (Işınlanma, Mıknatıs, Hava Saldırısı...)",
+        "Select any mode other than Off and shoot at any surface or target!" => "Kapalı dışında bir mod seç ve istediğin yüzeye veya hedefe ateş et!",
+        "Weapon Category" => "Silah Kategorisi",
+        "Filter live GTA VI weapons by type" => "Canlı GTA VI silahlarını türüne göre filtrele",
+        "Equips weapon with full ammo — live photo loaded from ttdb_ui.ttpf" => "Silahı tam mermiyle kuşanır — canlı görsel ttdb_ui.ttpf'den yüklendi",
+        "Live game-resource weapon render from ttdb_ui.ttpf" => "ttdb_ui.ttpf'den canlı oyun içi silah görseli",
+
+        // ---- Teleport & World ----
+        "Auto-TP on Waypoint" => "İşaret Koyunca Oto-Işınlan",
+        "Automatically warps the moment you place a map pin" => "Haritada işaret koyduğun anda otomatik ışınlar",
+        "Zero extra keypresses — open map, click anywhere, arrive." => "Ek tuş yok — haritayı aç, tıkla, anında oradasın.",
+        "FreeCam / No-Clip" => "Serbest Kamera / Uçma",
+        "Roam anywhere freely with WASD + Mouse look" => "WASD + Fare ile her yerde özgürce dolaş",
+        "Explore interiors, rooftops, and off-map areas." => "İç mekanları, çatıları ve harita dışı bölgeleri keşfet.",
+        "Reveal Full Map (No Fog)" => "Tüm Haritayı Aç (Sis Yok)",
+        "Unlocks full Leonida pause map fog-of-war" => "Leonida haritasındaki tüm sisleri kaldırır",
+        "Turn OFF to restore vanilla exploration fog." => "Orijinal keşif sisine dönmek için KAPAT.",
+        "Skyfall Drop" => "Gökyüzünden Serbest Düşüş",
+        "Launches you high into the sky for freefall" => "Serbest düşüş için seni gökyüzüne fırlatır",
+        "Pair with God Mode for cinematic rooftop landings." => "Sinematik çatı inişleri için Ölümsüzlük ile kullan.",
+        "Save Current Spot" => "Mevcut Konumu Kaydet",
+        "Bookmarks your current XYZ to Favourites.ini" => "Mevcut XYZ koordinatını Favourites.ini dosyasına kaydeder",
+        "Saved spots appear immediately below for 1-click return." => "Kayıtlı noktalar tek tıkla dönüş için hemen aşağıda görünür.",
+        "1-click warp to your saved coordinate" => "Kayıtlı koordinatına tek tıkla ışınlan",
+        "Region Filter" => "Bölge Filtresi",
+        "Filter verified GTA VI landmarks by region" => "Doğrulanmış GTA VI mekanlarını bölgeye göre filtrele",
+        "Verified GTA VI World Atlas landmark" => "Doğrulanmış GTA VI Dünya Atlası mekanı",
+        "Clock Hour" => "Günün Saati",
+        "Scrub time of day live (00:00 to 23:00)" => "Günün saatini canlı kaydır (00:00 - 23:00)",
+        "Instant sunlight & shadow lighting preview." => "Anında güneş ışığı ve gölge önizlemesi.",
+        "Freeze Clock" => "Saati Dondur",
+        "Locks current time of day permanently" => "Mevcut gün saatini kalıcı olarak sabitler",
+        "Great for permanent golden hour or neon midnight." => "Kalıcı gün batımı veya neon gece yarısı için harikadır.",
+        "Set Sunrise (06:30)" => "Gün Doğumu (06:30)",
+        "Warm morning Vice Beach lighting" => "Sıcak sabah Vice Beach ışığı",
+        "Sets world clock to 06:30 immediately." => "Dünya saatini hemen 06:30 yapar.",
+        "Set High Noon (12:00)" => "Öğle Güneşi (12:00)",
+        "Bright midday sun for clear visibility" => "Net görüş için parlak öğle güneşi",
+        "Sets world clock to 12:00 immediately." => "Dünya saatini hemen 12:00 yapar.",
+        "Set Golden Hour (18:30)" => "Altın Saat / Gün Batımı (18:30)",
+        "Deep sunset reflections for RT & DLSS 5" => "RT ve DLSS 5 için derin gün batımı yansımaları",
+        "Sets world clock to 18:30 immediately." => "Dünya saatini hemen 18:30 yapar.",
+        "Set Midnight (00:00)" => "Gece Yarısı (00:00)",
+        "Neon night glow across Ocean Beach" => "Ocean Beach boyunca neon gece parıltısı",
+        "Sets world clock to 00:00 immediately." => "Dünya saatini hemen 00:00 yapar.",
+        "Cycle Next Weather" => "Sonraki Hava Durumuna Geç",
+        "Steps cleanly to the next weather state" => "Temizce bir sonraki hava durumuna geçer",
+        "Smooth transition through sun, clouds, rain, and storms." => "Güneş, bulut, yağmur ve fırtınalar arasında yumuşak geçiş.",
+        "Force Weather" => "Hava Durumunu Zorla",
+        "Pick any live GTA VI weather type directly" => "İstediğin GTA VI hava durumunu doğrudan seç",
+        "Applies immediately with optional Weather Lock below." => "Anında uygulanır; alttaki Havayı Kilitle ile sabitlenebilir.",
+        "Lock Weather" => "Hava Durumunu Kilitle",
+        "Prevents dynamic weather drift" => "Dinamik hava değişimini engeller",
+        "Keeps your chosen weather active indefinitely." => "Seçtiğin hava durumunu süresiz aktif tutar.",
+        "Sky Atmosphere Tint" => "Gökyüzü Atmosfer Tonu",
+        "Reversible live CTimeCycle sky tint (9 moods)" => "Geri alınabilir canlı gökyüzü tonu (9 atmosfer)",
+        "Select Vanilla anytime to restore stock sky lighting." => "Orijinal gökyüzü için istediğin an Varsayılan'ı seç.",
+        "Wind Speed" => "Rüzgar Hızı",
+        "Live wind physics from Calm to Hurricane (40 m/s)" => "Sakin'den Kasırga'ya (40 m/s) canlı rüzgar fiziği",
+        "Sways palm trees, rain sheets, and airborne debris." => "Palmiyeleri, yağmur perdelerini ve havadaki parçaları savurur.",
+        "Game Speed (TimeScale)" => "Oyun Hızı (Zaman Ölçeği)",
+        "Slow-mo action (0.25x) up to 2.00x turbo" => "Ağır çekimden (0.25x) 2.00x turbo hıza kadar",
+        "Controls global simulation clock speed." => "Genel simülasyon zaman hızını kontrol eder.",
+        "World Gravity" => "Dünya Yerçekimi",
+        "Normal, Moon, Low, Zero-G, or Heavy gravity" => "Normal, Ay, Düşük, Sıfır-G veya Ağır yerçekimi",
+        "Affects vehicles, ragdolls, jumps, and explosions." => "Araçları, ragdoll'ları, zıplamaları ve patlamaları etkiler.",
+        "Sea Level Flood" => "Deniz Seviyesi / Sel",
+        "Raise Leonida water height up to +80m" => "Leonida su seviyesini +80m'ye kadar yükselt",
+        "Select Normal to drain the map back to vanilla sea level." => "Suyu orijinal deniz seviyesine indirmek için Normal'i seç.",
+        "Disable Traffic" => "Trafiği Kapat",
+        "Empties roads for clean high-speed runs & FPS tests" => "Yüksek hızlı sürüş ve FPS testi için yolları boşaltır",
+        "Stops ambient traffic spawns around the player." => "Oyuncunun etrafında trafik oluşumunu durdurur.",
+        "Disable NPCs" => "Yayaları (NPC) Kapat",
+        "Clears pedestrian crowds for quiet exploration" => "Sakin keşif için yaya kalabalığını temizler",
+        "Stops ambient street pedestrians from spawning." => "Sokaktaki yayaların oluşmasını durdurur.",
+        "Freeze World" => "Dünyayı Dondur",
+        "Freezes nearby vehicles & NPCs in place" => "Yakındaki araçları ve NPC'leri olduğu yerde dondurur",
+        "Ideal for cinematic action shots." => "Sinematik aksiyon çekimleri için idealdir.",
+        "Ped Riot Mode" => "İsyan Modu (Ped Riot)",
+        "Turns nearby street crowds into chaotic brawls" => "Yakındaki kalabalığı kaotik sokak kavgasına çevirir",
+        "Classic GTA mayhem toggle." => "Klasik GTA kaos anahtarı.",
+        "Zombie Apocalypse" => "Zombi Kıyameti",
+        "Hostile zombie waves hunt you down across town" => "Saldırgan zombi dalgaları şehir boyunca seni avlar",
+        "Turn OFF anytime to end the outbreak." => "Salgını bitirmek için istediğin an KAPAT.",
+        "Rainbomizer Traffic" => "Gökkuşağı Trafiği (Rainbomizer)",
+        "Randomizes street vehicle models & wild RGB paints" => "Sokak araçlarını ve çılgın RGB boyaları rastgele karıştırır",
+        "Spawns unexpected cars, boats, and rare rides on every block." => "Her köşede sürpriz arabalar, tekneler ve nadir araçlar doğurur.",
+        "Clear Nearby Area" => "Yakın Alanı Temizle",
+        "Removes nearby vehicles & peds within 120m" => "120m içindeki yakındaki araç ve yayaları siler",
+        "Instant clean street around your character." => "Karakterinin etrafını anında tertemiz yapar.",
+
+        // ---- Bodyguards, Peds, Protagonist Swap, Animals & Engine Status ----
+        "Clone Self as Bodyguard" => "Kendini Koruma Olarak Klonla",
+        "Spawns an invincible armed bodyguard that rides with you" => "Seninle araca binen ölümsüz silahlı koruma oluşturur",
+        "Defends you from cops and hostile NPCs automatically." => "Seni polislere ve düşman NPC'lere karşı otomatik korur.",
+        "Bodyguards: Follow Me" => "Korumalar: Beni Takip Et",
+        "Calls all spawned bodyguards to your side" => "Oluşturulan tüm korumaları yanına çağırır",
+        "Regroups squad members quickly." => "Ekip üyelerini hızlıca toplar.",
+        "Bodyguards: Attack Threats" => "Korumalar: Tehditlere Saldır",
+        "Orders squad to engage nearest hostiles" => "Ekibe en yakın düşmanlara saldırma emri verir",
+        "Bodyguards open fire on active threats." => "Korumalar aktif tehditlere ateş açar.",
+        "Clear All Bodyguards" => "Tüm Korumaları Dağıt",
+        "Dismisses all spawned guards cleanly" => "Oluşturulan tüm korumaları temizce siler",
+        "Frees ped pool slots immediately." => "Ped havuzu yuvalarını anında boşaltır.",
+        "Force Push Shockwave" => "İtme Şok Dalgası",
+        "Blasts everything within 35m outward" => "35m içindeki her şeyi dışa doğru fırlatır",
+        "Massive kinetic wave around the player." => "Oyuncunun etrafında devasa kinetik dalga.",
+        "Explode Nearby Vehicles" => "Yakındaki Araçları Patlat",
+        "Detonates all nearby cars (except yours!)" => "Seninki hariç yakındaki tüm araçları patlatır!",
+        "Instant Hollywood chain reaction within 60m." => "60m içinde anında zincirleme patlama.",
+        "Launch Nearby Peds" => "Yakındaki Yayaları Fırlat",
+        "Sends nearby NPCs skyward within 45m" => "45m içindeki NPC'leri gökyüzüne fırlatır",
+        "Instant crowd launch." => "Anında kalabalık fırlatma.",
+        "Meteor Shower" => "Meteor Yağmuru",
+        "Rains explosive meteors around your position" => "Konumunun etrafına patlayıcı meteorlar yağdırır",
+        "Enable God Mode before unleashing the sky!" => "Gökyüzünü boşaltmadan önce Ölümsüzlük aç!",
+        "Spawn Zombie Horde (10)" => "Zombi Sürüsü Çağır (10)",
+        "Drops 10 hostile zombies right around your location" => "Hemen etrafına 10 saldırgan zombi bırakır",
+        "Use Clear Zombie Horde below to despawn them." => "Temizlemek için alttaki Zombi Sürüsünü Temizle'yi kullan.",
+        "Clear Zombie Horde" => "Zombi Sürüsünü Temizle",
+        "Removes spawned zombie waves immediately" => "Oluşturulan zombi dalgalarını anında siler",
+        "Restores peace on the street." => "Sokakta huzuru geri getirir.",
+        "Spawn Role" => "Oluşturma Rolü",
+        "Choose Bodyguard, Neutral, or Hostile Attacker" => "Koruma, Tarafsız veya Saldırgan seç",
+        "Applied when spawning any ped from the catalog below." => "Aşağıdaki katalogdan herhangi bir ped çağırırken uygulanır.",
+        "Ped Filter" => "Ped Filtresi",
+        "Filter live GTA VI ped pool by category" => "Canlı GTA VI ped havuzunu kategoriye göre filtrele",
+        "Spawns ped ahead of you with chosen role" => "Seçili rolle hemen önünde ped oluşturur",
+        "Protagonist Swap Mod" => "Ana Karakter Değişim Modu",
+        "Master switch — OFF restores both leads to vanilla immediately" => "Ana anahtar — KAPALI her iki karakteri anında orijinale döndürür",
+        "Merged alpha 1.4 engine w/ 450ms rapid-swap crash guard & zero F5 conflict." => "450ms hızlı değişim çökme korumalı ve F5 çakışmasız alpha 1.4 motoru.",
+        "Lucia Plays As" => "Lucia Olarak Oyna",
+        "Lucia, Vicki, Mandy, Bae-Luxe, or Roxy (debounced 450ms)" => "Lucia, Vicki, Mandy, Bae-Luxe veya Roxy (450ms korumalı)",
+        "Scroll freely — waits 450ms after your last click before streaming look files." => "Rahatça gez — görünüm dosyalarını yüklemeden önce son tıkından sonra 450ms bekler.",
+        "Cycles that character's built-in story outfits (0..N)" => "O karakterin dahili hikaye kıyafetleri arasında gezer (0..N)",
+        "Picking an outfit turns Lucia's Wardrobe OFF so the game keeps this look." => "Kıyafet seçmek Lucia'nın Gardırobunu kapatır, böylece oyun bu görünümü korur.",
+        "Lucia's Wardrobe" => "Lucia'nın Gardırobu",
+        "ON = in-game wardrobe/shops apply; OFF = keep outfit above" => "AÇIK = oyun içi gardırop/mağaza uygulanır; KAPALI = üstteki kıyafet kalır",
+        "Save & load once after swapping character before using in-game wardrobe/armor." => "Oyun içi gardırop/zırh kullanmadan önce karakter değiştirip bir kez kaydet ve yükle.",
+        "Jason Plays As" => "Jason Olarak Oyna",
+        "Jason, Cal, Boobie Ike, Dre'Quan, Raul, or Brian Heder" => "Jason, Cal, Boobie Ike, Dre'Quan, Raul veya Brian Heder",
+        "Includes alpha 1.4 return-to-self body guard & deduplicated look streaming." => "Alpha 1.4 kendine dönüş koruması ve tekrar önleyici görünüm akışı içerir.",
+        "Picking an outfit turns Jason's Wardrobe OFF so the game keeps this look." => "Kıyafet seçmek Jason'ın Gardırobunu kapatır, böylece oyun bu görünümü korur.",
+        "Jason's Wardrobe" => "Jason'ın Gardırobu",
+        "Swap Places (No Doubles)" => "Yer Değiştir (Çift Karakter Yok)",
+        "NPC you play as appears as Lucia/Jason in story scenes" => "Oynadığın NPC, hikaye sahnelerinde Lucia/Jason olarak görünür",
+        "Prevents duplicate characters in cutscenes; activates next time scene loads." => "Ara sahnelerde ikiz karakter oluşmasını önler; sonraki sahnede aktif olur.",
+        "Reset Both to Default" => "İkisini de Varsayılana Sıfırla",
+        "Sets Lucia & Jason back to themselves cleanly" => "Lucia ve Jason'ı temizce kendi modellerine döndürür",
+        "Saves defaults to Larp\\M0ModMenu\\trainer\\protagonist-swap.ini." => "Varsayılanları Larp\\M0ModMenu\\trainer\\protagonist-swap.ini'ye kaydeder.",
+        "Restore Human (Jason / Lucia)" => "İnsana Dön (Jason / Lucia)",
+        "Currently morphed as an animal — click to turn back human!" => "Şu an hayvan formundasın — insana dönmek için tıkla!",
+        "Instantly restores your original human protagonist skin" => "Orijinal insan ana karakterini anında geri yükler",
+        "Clears animal morph and returns cleanly to Jason or Lucia." => "Hayvan dönüşümünü temizleyip Jason veya Lucia'ya döner.",
+        "Click Action Mode" => "Tıklama İşlem Modu",
+        "Choose whether selecting an animal transforms YOU or spawns a loyal pet" => "Hayvan seçince SENİN mi dönüşeceğini yoksa evcil mi çağrılacağını seç",
+        "Play As (Morph) turns you into the animal; Summon Pet spawns an invincible companion." => "Hayvana Dönüş seni hayvana çevirir; Evcil Çağır ölümsüz yoldaş doğurur.",
+        "Animal Jump [Space / A]" => "Hayvan Zıplaması [Space / A]",
+        "Enables responsive jumping while playing as any land animal" => "Herhangi bir kara hayvanı olarak oynarken zıplamayı açar",
+        "Press Spacebar or Gamepad A/Cross to leap while in Animal Mode." => "Hayvan Modunda zıplamak için Space veya Gamepad A/Çarpı tuşuna bas.",
+        "Bite / Attack & Call [F / LMB]" => "Isır / Saldır & Ses Çıkar [F / Sol Tık]",
+        "Enables animal melee bite/lunge + vocalization hotkey while transformed" => "Hayvan formundayken ısırma/saldırı ve kükreme/havlama tuşunu açar",
+        "Press F, Gamepad B, or Left-Click to bite/attack and roar/bark." => "Saldırmak ve ses çıkarmak için F, Gamepad B veya Sol Tık'a bas.",
+        "Ride Nearest Animal / Ped" => "En Yakın Hayvana / Pede Bin",
+        "Mounts the closest animal or ped within 18m (WASD + Shift to steer)" => "18m içindeki en yakın hayvana veya pede biner (WASD + Shift ile yönlendir)",
+        "Click again anytime to dismount cleanly." => "İnmek için istediğin an tekrar tıkla.",
+        "Randomize Fur / Coat Variation" => "Kürk / Renk Varyasyonunu Değiştir",
+        "Cycles coat color, pattern, or texture variant on your current animal" => "Mevcut hayvanındaki kürk rengi, desen veya doku çeşidini değiştirir",
+        "Works on both animals and human peds live." => "Hem hayvanlarda hem insan pedlerinde canlı çalışır.",
+        "Species Category" => "Tür Kategorisi",
+        "Filter GTA VI animals by species group (Predators, Dogs, Birds, Sharks...)" => "GTA VI hayvanlarını türe göre filtrele (Yırtıcılar, Köpekler, Kuşlar, Köpekbalıkları...)",
+        "Reload rvas.json & names.json" => "rvas.json & names.json Yeniden Yükle",
+        "Hot-reloads RVAs, names, and re-scans live pools" => "RVA'ları ve isimleri canlı yeniler, havuzları tekrar tarar",
+        "No game restart required after updating trainer data files." => "Veri dosyalarını güncelledikten sonra oyunu yeniden başlatmak gerekmez.",
+        "Fix World Interaction Prompts" => "Dünya Etkileşim Tuşlarını Düzelt",
+        "Recovers stuck door/shop/car prompts instantly" => "Takılan kapı/dükkan/araç etkileşim tuşlarını anında kurtarır",
+        "Safe 1-click prompt recovery if a mission script hangs." => "Görev betiği takılırsa tek tıkla güvenli kurtarma.",
+
+        // ---- Common Value Strings & Choices ----
+        "Off" => "Kapalı",
+        "Auto" => "Otomatik",
+        "Auto (8)" => "Otomatik (8)",
+        "Auto (Direct)" => "Oto (Doğrudan)",
+        "Auto (Smart)" => "Oto (Akıllı)",
+        "Auto (DXGI)" => "Otomatik (DXGI)",
+        "Full (Auto)" => "Tam (Oto)",
+        "Default (512M)" => "Varsayılan (512M)",
+        "Uncapped" => "Sınırsız",
+        "Every Frame" => "Her Kare",
+        "Every 2nd" => "Her 2. Kare",
+        "Every 3rd" => "Her 3. Kare",
+        "100% Native" => "%100 Yerel",
+        "Normal" => "Normal",
+        "Above Normal" => "Normal Üstü",
+        "High" => "Yüksek",
+        "Lowest (-2)" => "En Düşük (-2)",
+        "Below (-1)" => "Düşük (-1)",
+        "Below (Smooth PC)" => "Düşük (Akıcı PC)",
+        "Warmup (+1)" => "Isınma (+1)",
+        "Normal (+3% Warmup)" => "Normal (+%3 Isınma)",
+        "Dedicated" => "Adanmış",
+        "Shared" => "Paylaşımlı",
+        "Borderless" => "Çerçevesiz",
+        "Fullscreen" => "Tam Ekran",
+        "Windowed" => "Pencereli",
+        "Composed (DSC)" => "Birleşik (DSC)",
+        "Exact (VRR)" => "Tam (VRR)",
+        "PC Keys" => "PC Tuşları",
+        "Classic Stick" => "Klasik Analog",
+        "Force Direct" => "Doğrudan Zorla",
+        "Force HDR10" => "HDR10 Zorla",
+        "Force SDR" => "SDR Zorla",
+        "Fast Cores" => "Hızlı Çekirdekler",
+        "OS Scheduler" => "İS Zamanlayıcı",
+        "Console Masks" => "Konsol Maskeleri",
+        "Keep Current F10" => "Mevcut F10'u Koru",
+        "Faithful" => "Sadık",
+        "Natural" => "Doğal",
+        "Cinematic" => "Sinematik",
+        "Overdrive" => "Aşırı (Overdrive)",
+        "Sharp" => "Keskin",
+        "Crisp" => "Net (Crisp)",
+        "Ultra Detail" => "Ultra Detay",
+        "RT Realism" => "RT Gerçekçilik",
+        "Bottom-Left" => "Sol Alt",
+        "Top-Right" => "Sağ Üst",
+        "Bottom-Right" => "Sağ Alt",
+        "Top-Left" => "Sol Üst",
+        "Pocket Cash" => "Cüzdan Nakit",
+        "Wallet / ATM" => "Banka / ATM",
+        "Safe / Stash" => "Kasa / Zula",
+        "Bodyguard" => "Koruma",
+        "Neutral" => "Tarafsız",
+        "Attacker" => "Saldırgan",
+        "All Peds" => "Tüm Pedler",
+        "NPCs" => "NPC'ler",
+        "Animals" => "Hayvanlar",
+        "Players" => "Oyuncular",
+        "All Animals" => "Tüm Hayvanlar",
+        "Predators & Reptiles" => "Yırtıcılar & Sürüngenler",
+        "Dogs & Cats" => "Köpekler & Kediler",
+        "Wildlife & Farm" => "Yaban & Çiftlik",
+        "Birds & Flying" => "Kuşlar & Uçanlar",
+        "Sharks & Aquatic" => "Köpekbalıkları & Deniz",
+        "Play As (Morph)" => "Hayvana Dönüş",
+        "Summon Invincible Pet" => "Ölümsüz Evcil Çağır",
+        "1.00x (Normal)" => "1.00x (Normal)",
+        "0.25x (Ultra Slow)" => "0.25x (Çok Yavaş)",
+        "0.50x (Slow-Mo)" => "0.50x (Ağır Çekim)",
+        "0.75x (Cinematic)" => "0.75x (Sinematik)",
+        "1.25x (Brisk)" => "1.25x (Hızlıca)",
+        "1.50x (Fast)" => "1.50x (Hızlı)",
+        "2.00x (Turbo)" => "2.00x (Turbo)",
+        "Normal (1.00)" => "Normal (1.00)",
+        "Moon (0.16)" => "Ay (0.16)",
+        "Low (0.40)" => "Düşük (0.40)",
+        "Zero-G (0.00)" => "Sıfır-G (0.00)",
+        "Heavy (2.00)" => "Ağır (2.00)",
+        "Vanilla" => "Varsayılan",
+        "Calm (0 m/s)" => "Sakin (0 m/s)",
+        "Breeze (8 m/s)" => "Esinti (8 m/s)",
+        "Gale (20 m/s)" => "Fırtına (20 m/s)",
+        "Hurricane (40 m/s)" => "Kasırga (40 m/s)",
+        "Flood +5m" => "Sel +5m",
+        "Flood +15m" => "Sel +15m",
+        "Flood +35m" => "Sel +35m",
+        "Atlantis +80m" => "Atlantis +80m",
+        "Low (25%)" => "Düşük (%25)",
+        "Medium (50%)" => "Orta (%50)",
+        "High (75%)" => "Yüksek (%75)",
+        "Max (100%)" => "Maks (%100)",
+        "2 Workers" => "2 İşçi",
+        "4 Workers" => "4 İşçi",
+        "7 Workers" => "7 İşçi",
+        "5 (Stock)" => "5 (Varsayılan)",
+        "6 (6C Fit)" => "6 (6 Çekirdek)",
+        "8 (Max)" => "8 (Maks)",
+        "Window WGC" => "Pencere WGC",
+        _ => return None,
+    })
+}
+
+fn tr_dynamic_turkish(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix("M0 GTA VI Trainer [") {
+        return Some(format!("M0 GTA VI Trainer [{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Target: ") {
+        let acct = rest.trim_end_matches('.');
+        let tr_acct = tr_exact_turkish(acct).unwrap_or(acct);
+        return Some(format!("Hedef: {tr_acct}."));
+    }
+    if let Some(rest) = s.strip_prefix("Status: ") {
+        let st = rest.replace("Empty", "Boş").replace("Saved", "Kayıtlı");
+        return Some(format!("Durum: {st}"));
+    }
+    if let Some(rest) = s.strip_prefix("Current slot status: ") {
+        let st = rest.replace("Empty", "Boş").replace("Saved", "Kayıtlı");
+        return Some(format!("Mevcut slot durumu: {st}"));
+    }
+    if let Some(rest) = s.strip_prefix("Asset ID: ") {
+        return Some(format!(
+            "Varlık ID: {}",
+            rest.replace("Spawns in-world.", "Dünyada oluşturulur.")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Category: ") {
+        return Some(format!("Kategori: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Armory Weapon  •  Hash: ") {
+        return Some(format!("Cephanelik Silahı  •  Hash: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Active: ") {
+        return Some(format!(
+            "Aktif: {}",
+            rest.replace("AUTO-TUNED", "OTO-AYARLI")
+                .replace("CUSTOM", "ÖZEL")
+                .replace("STOCK A/B", "VARSAYILAN A/B")
+                .replace("Detected:", "Algılanan:")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("F10 Sync: ") {
+        let name = rest.trim_end_matches('.');
+        let tr_name = tr_exact_turkish(name).unwrap_or(name);
+        return Some(format!("F10 Eşitleme: {tr_name}."));
+    }
+    if let Some(who) = s.strip_suffix("'s Outfit") {
+        return Some(format!("{who} Kıyafeti"));
+    }
+    if s.starts_with("M0 Mod Menu v") || s.starts_with("M0 v") {
+        return Some(
+            s.replace("Auto-Tuned:", "Oto-Ayarlı:")
+                .replace("] Menu", "] Menü")
+                .replace("] Waypoint", "] İşaret"),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Vendor: ") {
+        return Some(format!(
+            "Üretici: {}",
+            rest.replace("Max Native FG:", "Maks Yerel FG:")
+                .replace("Console Rec:", "Konsol Önerisi:")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("ANIMAL CATALOG (") {
+        return Some(format!("HAYVAN KATALOĞU ({rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("PED SPAWNER (") {
+        return Some(format!("PED OLUŞTURUCU ({rest}"));
+    }
+    if s.ends_with(" tuned") {
+        return Some(
+            s.replace("Normal |", "Normal |")
+                .replace("High |", "Yüksek |")
+                .replace("Above Normal |", "Normal Üstü |")
+                .replace(" tuned", " ayarlı"),
+        );
+    }
+    if s.starts_with("Audio ") && s.contains(" | Render ") {
+        return Some(
+            s.replace("Audio ", "Ses ")
+                .replace(" | Shaders ", " | Shader ")
+                .replace("1ms: ON", "1ms: AÇIK")
+                .replace("1ms: OFF", "1ms: KAPALI"),
+        );
+    }
+    if let Some(rest) = s.strip_prefix("Showing ") {
+        if rest.contains("live vehicles") {
+            return Some(format!(
+                "Gösterilen: {}",
+                rest.replace(" of ", " / ")
+                    .replace("live vehicles", "canlı araç")
+                    .replace("showroom photos ready", "vitrin fotoğrafı hazır")
+            ));
+        }
+        if rest.contains("live weapons") {
+            return Some(format!(
+                "Gösterilen: {}",
+                rest.replace(" of ", " / ")
+                    .replace("live weapons", "canlı silah")
+                    .replace("armory photos ready", "cephanelik fotoğrafı hazır")
+            ));
+        }
+        if rest.contains("live ped models") {
+            return Some(format!(
+                "Gösterilen: {}",
+                rest.replace(" of ", " / ")
+                    .replace("live ped models", "canlı ped modeli")
+            ));
+        }
+        if rest.contains("GTA VI animals") {
+            return Some(format!(
+                "Gösterilen: {}",
+                rest.replace(" of ", " / ")
+                    .replace("GTA VI animals from names.json & live pool", "GTA VI hayvanı (names.json & canlı havuz)")
+            ));
+        }
+    }
+    if let Some(rest) = s.strip_suffix(" ON") {
+        return Some(format!("{rest} AÇIK"));
+    }
+    if let Some(rest) = s.strip_suffix(" ACTIVE") {
+        return Some(format!("{rest} AKTİF"));
+    }
+    if let Some(rest) = s.strip_suffix("% Split") {
+        return Some(format!("%{rest} Bölünmüş"));
+    }
+    if let Some(rest) = s.strip_suffix("% Boost") {
+        return Some(format!("%{rest} Boost"));
+    }
+    if let Some(rest) = s.strip_suffix(" Workers") {
+        return Some(format!("{rest} İşçi"));
+    }
+    if let Some(rest) = s.strip_prefix("LIVE • ") {
+        return Some(format!("CANLI • {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("READY • ") {
+        return Some(format!("HAZIR • {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("HOOK: ATTACHED (") {
+        return Some(format!("HOOK: BAĞLI ({rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("HOOK: STANDBY (") {
+        return Some(format!("HOOK: BEKLEMEDE ({rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Auto-tunes for ") {
+        return Some(format!(
+            "Şunun için otomatik ayarlar: {}",
+            rest.replace("while keeping your UI & controls.", "(arayüz ve kontrollerin korunur).")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Tuned for ") {
+        return Some(format!(
+            "Şunun için ayarlandı: {}",
+            rest.replace("DS workers.", "DS işçisi.")
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Auto: stream=") {
+        return Some(format!("Otomatik: akış={rest}"));
+    }
+    if s.contains("total verified spots loaded from names.json") {
+        return Some(s.replace(
+            "total verified spots loaded from names.json.",
+            "doğrulanmış mekan names.json'dan yüklendi.",
+        ));
+    }
+    if s.contains("— Protagonist Swap built-in.") {
+        return Some(s.replace(
+            "— Protagonist Swap built-in.",
+            "— Ana Karakter Değişimi dahili.",
+        ));
+    }
+    if let Some(rest) = s.strip_prefix("Lucia Outfit") {
+        return Some(format!("Lucia Kıyafet{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Jason Outfit") {
+        return Some(format!("Jason Kıyafet{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Saved ") {
+        return Some(format!("Kaydedildi: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Loaded ") {
+        return Some(format!("Yüklendi: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Applied ") {
+        return Some(format!("Uygulandı: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Spawned ") {
+        return Some(format!("Oluşturuldu: {rest}"));
+    }
+    if let Some(rest) = s.strip_prefix("Teleported to ") {
+        return Some(format!("Işınlanıldı: {rest}"));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn english_returns_borrowed_unchanged() {
+        let orig = "Auto-Tune & Presets";
+        let res = tr(Language::English, orig);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), orig);
+    }
+
+    #[test]
+    fn turkish_translates_core_menus_and_dynamic_strings() {
+        assert_eq!(submenu_title(SubmenuId::Main, Language::Turkish), "M0 MOD MENÜ");
+        assert_eq!(submenu_title(SubmenuId::TrainerVehicles, Language::Turkish), "ARAÇ OLUŞTURUCU");
+        assert_eq!(toggle_label(true, Language::Turkish), "AÇIK");
+        assert_eq!(toggle_label(false, Language::Turkish), "KAPALI");
+        assert_eq!(tr(Language::Turkish, "God Mode (Invincible)"), "Ölümsüzlük (God Mode)");
+        assert_eq!(
+            tr(Language::Turkish, "Asset ID: 0x1234  •  Spawns in-world."),
+            "Varlık ID: 0x1234  •  Dünyada oluşturulur."
+        );
+        assert_eq!(uppercase(Language::Turkish, "Hızlı İşlemler"), "HIZLI İŞLEMLER");
+    }
+}

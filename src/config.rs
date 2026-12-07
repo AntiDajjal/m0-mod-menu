@@ -147,6 +147,42 @@ pub struct ThemePalette {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    English = 0,
+    Turkish = 1,
+}
+
+impl Language {
+    pub const ALL: [Language; 2] = [Language::English, Language::Turkish];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::English => "English",
+            Self::Turkish => "Türkçe",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::English => "en",
+            Self::Turkish => "tr",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "tr" | "turkish" | "türkçe" | "turkce" | "1" => Self::Turkish,
+            _ => Self::English,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let idx = (self as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
+        Self::ALL[idx]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HudCorner {
     BottomLeft = 0,
     TopRight = 1,
@@ -2009,6 +2045,7 @@ pub struct BoostConfig {
     pub auto_check_updates: bool,
     pub quick_hotkeys: bool,
     pub mouse_nav: bool,
+    pub language: Language,
     pub theme: ThemeId,
     pub hud_enabled: bool,
     pub hud_sparkline: bool,
@@ -2117,6 +2154,7 @@ impl BoostConfig {
             auto_check_updates: true,
             quick_hotkeys: true,
             mouse_nav: true,
+            language: Language::English,
             theme: ThemeId::M0Neon,
             hud_enabled: true,
             hud_sparkline: true,
@@ -2205,6 +2243,7 @@ impl BoostConfig {
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
+        let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
@@ -2224,6 +2263,7 @@ impl BoostConfig {
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
+        self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
@@ -2250,6 +2290,7 @@ impl BoostConfig {
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
+        let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
@@ -2292,6 +2333,7 @@ impl BoostConfig {
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
+        self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
@@ -2589,6 +2631,9 @@ impl BoostConfig {
         cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
         cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
         cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
+        if let Some(l) = map.get("language") {
+            cfg.language = Language::from_name(l);
+        }
         if let Some(t) = map.get("theme") {
             cfg.theme = ThemeId::from_name(t);
         }
@@ -2737,6 +2782,7 @@ impl BoostConfig {
              auto_check_updates={}\r\n\
              quick_hotkeys={}\r\n\
              mouse_nav={}\r\n\
+             language={}\r\n\
              theme={}\r\n\
              hud_enabled={}\r\n\
              hud_sparkline={}\r\n\
@@ -2830,6 +2876,7 @@ impl BoostConfig {
             b_u8(self.auto_check_updates),
             b_u8(self.quick_hotkeys),
             b_u8(self.mouse_nav),
+            self.language.ini_val(),
             self.theme.name(),
             b_u8(self.hud_enabled),
             b_u8(self.hud_sparkline),
@@ -3436,5 +3483,39 @@ mod tests {
         assert_eq!(stock.dstorage_cache_gb, 256);
         assert_eq!(stock.alias_share, AliasShareMode::Auto);
         assert!(!stock.trainer_compat);
+    }
+
+    #[test]
+    fn language_ini_roundtrip_and_preset_preservation() {
+        let dir = std::env::temp_dir().join(format!("m0_mod_lang_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        assert_eq!(cfg.language, Language::English);
+
+        cfg.language = cfg.language.next(1);
+        assert_eq!(cfg.language, Language::Turkish);
+        assert_eq!(cfg.language.ini_val(), "tr");
+        assert_eq!(Language::from_name("Türkçe"), Language::Turkish);
+        assert_eq!(Language::from_name("turkish"), Language::Turkish);
+        assert_eq!(Language::from_name("tr"), Language::Turkish);
+        assert_eq!(Language::from_name("en"), Language::English);
+
+        // Must survive hardware auto-tune and preset changes.
+        cfg.apply_hardware_auto_tune(&hw);
+        assert_eq!(cfg.language, Language::Turkish);
+        cfg.apply_preset(SmartPreset::StockClean, &hw);
+        assert_eq!(cfg.language, Language::Turkish);
+        cfg.apply_preset(SmartPreset::MaxFpsSeriesS, &hw);
+        assert_eq!(cfg.language, Language::Turkish);
+
+        // Must round-trip through M0Config.ini.
+        cfg.save(&dir).expect("save M0Config.ini");
+        let loaded = BoostConfig::load(&dir, &hw);
+        assert_eq!(loaded.language, Language::Turkish);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

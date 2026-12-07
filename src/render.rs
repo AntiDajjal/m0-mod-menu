@@ -18,8 +18,9 @@ fn m0_badge_pixels() -> &'static [u32] {
     })
 }
 
-use crate::config::{HudCorner, Rgba};
+use crate::config::{HudCorner, Language, Rgba};
 use crate::governor;
+use crate::i18n;
 use crate::injector;
 use crate::menu::{
     ApplyMode, BoostMenuState, INFO_W, INFO_X, ItemRight, MAX_VISIBLE_ROWS, MENU_BANNER_H,
@@ -255,7 +256,7 @@ impl GdiTextEngine {
                 italic,
                 0,
                 0,
-                FONT_CHARSET(0),
+                FONT_CHARSET(1), // DEFAULT_CHARSET: full Unicode support (Turkish Ç Ğ İ Ö Ş Ü, etc.)
                 FONT_OUTPUT_PRECISION(0),
                 FONT_CLIP_PRECISION(0),
                 FONT_QUALITY(ANTIALIASED_QUALITY.0),
@@ -378,8 +379,9 @@ impl BoostRenderer {
         }
 
         if let Some(ref toast) = state.toast {
+            let toast_txt = i18n::tr(state.cfg.language, toast.text.as_str());
             self.draw_toast(
-                toast.text.as_str(),
+                toast_txt.as_ref(),
                 toast.accent_ok,
                 hud_bottom_right_top,
                 &pal,
@@ -413,6 +415,7 @@ impl BoostRenderer {
         );
         self.fill_rect(x, y, w, 2, Rgba::new(255, 255, 255, 115));
 
+        let lang = state.cfg.language;
         let is_trainer = state.submenu.is_trainer();
         let tr_st = m0_trainer_engine::status();
 
@@ -462,7 +465,7 @@ impl BoostRenderer {
             TAB_SWITCH_H,
             Rgba::new(255, 255, 255, 130),
         );
-        let boost_tab_txt = "BOOST";
+        let boost_tab_txt = i18n::tab_boost_label(lang);
         let btw = self.measure_width(FontKind::MonoBold, 12, boost_tab_txt);
         self.draw_text_clipped(
             TAB_SWITCH_X + ((TAB_BOOST_W - btw) / 2).max(4),
@@ -478,11 +481,7 @@ impl BoostRenderer {
             },
             false,
         );
-        let trainer_tab_txt = if tr_st.active_cheats > 0 {
-            format!("TRAINER·{}", tr_st.active_cheats)
-        } else {
-            "TRAINER".to_owned()
-        };
+        let trainer_tab_txt = i18n::tab_trainer_label(tr_st.active_cheats, lang);
         let ttw = self.measure_width(FontKind::MonoBold, 12, &trainer_tab_txt);
         let tx = TAB_SWITCH_X + TAB_BOOST_W;
         self.draw_text_clipped(
@@ -505,7 +504,7 @@ impl BoostRenderer {
         // Crisp embedded M0 carbon-glass squircle emblem inside top-left of banner
         self.blit_premul_image(x + 12, y + 12, M0_BADGE_SZ, M0_BADGE_SZ, m0_badge_pixels());
 
-        let title_str = state.submenu.title();
+        let title_str = i18n::submenu_title(state.submenu, lang);
         let avail_title_w = (TAB_SWITCH_X - 8) - (x + 74);
         let mut title_px = 30;
         for cand in [30, 27, 24, 22] {
@@ -526,7 +525,7 @@ impl BoostRenderer {
             true,
         );
 
-        let (status_txt, status_col) = if is_trainer {
+        let (status_raw, status_col) = if is_trainer {
             if tr_st.attached {
                 (
                     format!("LIVE • {} RVAs", tr_st.rva_count),
@@ -551,6 +550,7 @@ impl BoostRenderer {
                 Rgba::new(236, 248, 255, 242),
             )
         };
+        let status_txt = i18n::tr(lang, &status_raw);
         let status_w = self.measure_width(FontKind::MonoBold, 12, &status_txt);
         let subtitle = if is_trainer {
             format!("GTA VI 1.0.2.1  •  v{}", env!("CARGO_PKG_VERSION"))
@@ -598,7 +598,7 @@ impl BoostRenderer {
                 bh,
                 Rgba::new(pal.accent.r, pal.accent.g, pal.accent.b, 165),
             );
-            let back_txt = "‹ BACK";
+            let back_txt = i18n::back_label(lang);
             let btw = self.measure_width(FontKind::UiBold, 13, back_txt);
             self.draw_text_clipped(
                 bx + ((bw - btw) / 2).max(4),
@@ -616,7 +616,7 @@ impl BoostRenderer {
                 crumb_max_x,
                 FontKind::UiBold,
                 14,
-                state.submenu.breadcrumb(),
+                i18n::submenu_breadcrumb(state.submenu, lang),
                 Rgba::new(216, 232, 248, 245),
                 false,
             );
@@ -627,7 +627,7 @@ impl BoostRenderer {
                 crumb_max_x,
                 FontKind::UiBold,
                 14,
-                state.submenu.breadcrumb(),
+                i18n::submenu_breadcrumb(state.submenu, lang),
                 pal.accent,
                 false,
             );
@@ -658,7 +658,8 @@ impl BoostRenderer {
             let selected = idx == state.cursor;
 
             if item.is_divider {
-                let div_txt = item.label.to_ascii_uppercase();
+                let tr_div = i18n::tr(lang, &item.label);
+                let div_txt = i18n::uppercase(lang, tr_div.as_ref());
                 let tw = self.measure_width(FontKind::MonoBold, 12, &div_txt).min(w - 56);
                 self.draw_text_clipped(
                     x + 18,
@@ -696,20 +697,24 @@ impl BoostRenderer {
                 );
             }
 
+            let toggle_pw = if lang == Language::Turkish { 58 } else { 48 };
             let right_reserve = match &item.right {
                 ItemRight::None => 22,
                 ItemRight::Submenu => 38,
                 ItemRight::SubmenuBadge(tag, _) => {
-                    let tw = (self.measure_width(FontKind::MonoBold, 12, tag) + 14).max(40);
+                    let ttag = i18n::tr(lang, tag);
+                    let tw = (self.measure_width(FontKind::MonoBold, 12, ttag.as_ref()) + 14).max(40);
                     tw + 40
                 }
-                ItemRight::Toggle(_) => 74,
+                ItemRight::Toggle(_) => toggle_pw + 26,
                 ItemRight::Value(val) => {
-                    let f = format!("‹  {}  ›", val);
+                    let tval = i18n::tr(lang, val);
+                    let f = format!("‹  {}  ›", tval);
                     (self.measure_width(FontKind::UiBold, 16, &f) + 28).min(246)
                 }
                 ItemRight::StatusOk(val, _) => {
-                    (self.measure_width(FontKind::MonoBold, 14, val) + 28).min(246)
+                    let tval = i18n::tr(lang, val);
+                    (self.measure_width(FontKind::MonoBold, 14, tval.as_ref()) + 28).min(246)
                 }
             };
 
@@ -718,13 +723,14 @@ impl BoostRenderer {
             } else {
                 Rgba::new(236, 242, 250, 248)
             };
+            let tr_label = i18n::tr(lang, &item.label);
             self.draw_text_clipped(
                 x + 18,
                 ry + 9,
                 right_pad_x - right_reserve + 10,
                 FontKind::UiBold,
                 17,
-                &item.label,
+                tr_label.as_ref(),
                 fg,
                 false,
             );
@@ -744,7 +750,8 @@ impl BoostRenderer {
                     );
                 }
                 ItemRight::SubmenuBadge(tag, ok) => {
-                    let tag_w = (self.measure_width(FontKind::MonoBold, 12, tag) + 14).max(40);
+                    let ttag = i18n::tr(lang, tag);
+                    let tag_w = (self.measure_width(FontKind::MonoBold, 12, ttag.as_ref()) + 14).max(40);
                     let px = right_pad_x - 18 - tag_w;
                     let py = ry + 9;
                     let ph = 20;
@@ -773,14 +780,14 @@ impl BoostRenderer {
                     };
                     self.fill_rect(px, py, tag_w, ph, bg);
                     self.stroke_rect(px, py, tag_w, ph, border);
-                    let tw = self.measure_width(FontKind::MonoBold, 12, tag);
+                    let tw = self.measure_width(FontKind::MonoBold, 12, ttag.as_ref());
                     self.draw_text_clipped(
                         px + ((tag_w - tw) / 2).max(4),
                         py + 3,
                         px + tag_w - 3,
                         FontKind::MonoBold,
                         12,
-                        tag,
+                        ttag.as_ref(),
                         txt_col,
                         false,
                     );
@@ -796,23 +803,22 @@ impl BoostRenderer {
                     );
                 }
                 ItemRight::Toggle(on) => {
-                    let pw = 48;
+                    let pw = toggle_pw;
                     let ph = 22;
                     let px = right_pad_x - pw;
                     let py = ry + 8;
-                    let (bg, border, txt_col, tag) = if *on {
+                    let tag = i18n::toggle_label(*on, lang);
+                    let (bg, border, txt_col) = if *on {
                         (
                             Rgba::new(22, 138, 78, 248),
                             Rgba::new(98, 248, 170, 255),
                             Rgba::new(255, 255, 255, 255),
-                            "ON",
                         )
                     } else {
                         (
                             Rgba::new(34, 38, 48, 242),
                             Rgba::new(152, 86, 94, 195),
                             Rgba::new(240, 152, 158, 245),
-                            "OFF",
                         )
                     };
                     self.fill_rect(px, py, pw, ph, bg);
@@ -830,7 +836,8 @@ impl BoostRenderer {
                     );
                 }
                 ItemRight::Value(val) => {
-                    let formatted = format!("‹  {}  ›", val);
+                    let tval = i18n::tr(lang, val);
+                    let formatted = format!("‹  {}  ›", tval);
                     let val_col = if selected { pal.selection_text } else { pal.accent };
                     self.draw_text_right(
                         right_pad_x,
@@ -843,6 +850,7 @@ impl BoostRenderer {
                     );
                 }
                 ItemRight::StatusOk(val, ok) => {
+                    let tval = i18n::tr(lang, val);
                     let col = if selected {
                         pal.selection_text
                     } else if *ok {
@@ -856,7 +864,7 @@ impl BoostRenderer {
                         right_pad_x - right_reserve + 18,
                         FontKind::MonoBold,
                         14,
-                        val,
+                        tval.as_ref(),
                         col,
                     );
                 }
@@ -884,15 +892,14 @@ impl BoostRenderer {
         let open_k = crate::config::vk_display_name(state.cfg.open_vk);
         let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
         let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
-        let hint = if is_trainer {
-            if state.cfg.waypoint_vk != 0 {
-                format!("[{tr_k}] Trainer   •   [Tab] Boost   •   [{wp_k}] Waypoint   •   RClick: Back")
-            } else {
-                format!("[{tr_k}] Trainer   •   [Tab] Boost   •   RClick: Back")
-            }
-        } else {
-            format!("[{open_k}] Boost   •   [{tr_k}] Trainer   •   [Tab] Switch   •   RClick: Back")
-        };
+        let hint = i18n::footer_hint(
+            lang,
+            is_trainer,
+            &open_k,
+            &tr_k,
+            &wp_k,
+            state.cfg.waypoint_vk != 0,
+        );
         let hw = self.measure_width(FontKind::UiBold, 13, &hint);
         let hx = (x + (w - hw) / 2).max(x + 10);
         self.draw_text_clipped(
@@ -920,15 +927,17 @@ impl BoostRenderer {
         let Some(item) = state.selected_item() else {
             return;
         };
+        let lang = state.cfg.language;
         let x = INFO_X;
         let y = MENU_Y;
         let w = INFO_W;
         let max_text_x = x + w - 14;
 
-        let impact_lines = if item.impact.is_empty() {
+        let tr_impact = i18n::tr(lang, item.impact);
+        let impact_lines = if tr_impact.is_empty() {
             Vec::new()
         } else {
-            wrap_text(item.impact, 46)
+            wrap_text(tr_impact.as_ref(), 46)
         };
         let impact_box_h = if impact_lines.is_empty() {
             0
@@ -952,7 +961,8 @@ impl BoostRenderer {
             Some(crate::veh_preview::PreviewLookup::Unavailable) => (38, 10),
             None => (0, 0),
         };
-        let detail_lines = wrap_text(&item.detail, 50);
+        let tr_detail = i18n::tr(lang, &item.detail);
+        let detail_lines = wrap_text(tr_detail.as_ref(), 50);
         let detail_h = (detail_lines.len().min(3) as i32) * 19;
         let footer_extra = if is_trainer { 22 } else { 0 };
         let h = (118 + preview_box_h + preview_gap + impact_box_h + detail_h + footer_extra)
@@ -969,7 +979,7 @@ impl BoostRenderer {
             ApplyMode::Action => Rgba::new(186, 138, 255, 255),
             ApplyMode::Info => Rgba::new(152, 182, 212, 255),
         };
-        let badge_txt = item.mode.badge();
+        let badge_txt = i18n::apply_mode_badge(item.mode, lang);
         let badge_w = (self.measure_width(FontKind::MonoBold, 12, badge_txt) + 26).min(w - 28);
         self.fill_rect(x + 14, y + 12, badge_w, 20, Rgba::new(255, 255, 255, 14));
         self.stroke_rect(
@@ -1004,13 +1014,14 @@ impl BoostRenderer {
             );
         }
 
+        let tr_card_label = i18n::tr(lang, &item.label);
         self.draw_text_clipped(
             x + 14,
             y + 40,
             max_text_x,
             FontKind::UiBold,
             19,
-            &item.label,
+            tr_card_label.as_ref(),
             Rgba::new(246, 250, 255, 255),
             false,
         );
@@ -1029,18 +1040,21 @@ impl BoostRenderer {
                         21,
                         Rgba::new(8, 12, 20, 152),
                     );
-                    let src_badge = if is_weapon_preview {
-                        "GAME RESOURCE  •  TTDB_UI ARMORY"
-                    } else {
-                        "GAME RESOURCE  •  TTDB_UI SHOWROOM"
-                    };
+                    let src_badge = i18n::tr(
+                        lang,
+                        if is_weapon_preview {
+                            "GAME RESOURCE  •  TTDB_UI ARMORY"
+                        } else {
+                            "GAME RESOURCE  •  TTDB_UI SHOWROOM"
+                        },
+                    );
                     self.draw_text_clipped(
                         x + 22,
                         cy + thumb.h as i32 - 18,
                         x + 14 + pw - 8,
                         FontKind::MonoBold,
                         11,
-                        src_badge,
+                        src_badge.as_ref(),
                         Rgba::new(232, 246, 255, 240),
                         false,
                     );
@@ -1063,15 +1077,15 @@ impl BoostRenderer {
                         ph,
                         Rgba::new(pal.accent.r, pal.accent.g, pal.accent.b, 120),
                     );
-                    let msg = "LOADING FROM TTDB_UI.TTPF...";
-                    let mw = self.measure_width(FontKind::MonoBold, 12, msg);
+                    let msg = i18n::tr(lang, "LOADING FROM TTDB_UI.TTPF...");
+                    let mw = self.measure_width(FontKind::MonoBold, 12, msg.as_ref());
                     self.draw_text_clipped(
                         x + 14 + ((pw - mw) / 2).max(8),
                         cy + (ph / 2) - 7,
                         x + 14 + pw - 8,
                         FontKind::MonoBold,
                         12,
-                        msg,
+                        msg.as_ref(),
                         pal.accent,
                         false,
                     );
@@ -1081,19 +1095,22 @@ impl BoostRenderer {
                     let ph = 38;
                     self.fill_rect(x + 14, cy, pw, ph, Rgba::new(16, 20, 30, 224));
                     self.stroke_rect(x + 14, cy, pw, ph, Rgba::new(130, 150, 178, 110));
-                    let msg = if is_weapon_preview {
-                        "NO 2D ARMORY CARD IN TTDB_UI"
-                    } else {
-                        "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW"
-                    };
-                    let mw = self.measure_width(FontKind::MonoBold, 11, msg);
+                    let msg = i18n::tr(
+                        lang,
+                        if is_weapon_preview {
+                            "NO 2D ARMORY CARD IN TTDB_UI"
+                        } else {
+                            "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW"
+                        },
+                    );
+                    let mw = self.measure_width(FontKind::MonoBold, 11, msg.as_ref());
                     self.draw_text_clipped(
                         x + 14 + ((pw - mw) / 2).max(6),
                         cy + 12,
                         x + 14 + pw - 6,
                         FontKind::MonoBold,
                         11,
-                        msg,
+                        msg.as_ref(),
                         Rgba::new(186, 204, 224, 230),
                         false,
                     );
@@ -1136,7 +1153,7 @@ impl BoostRenderer {
         self.fill_rect(x + 14, sep_y, w - 28, 1, Rgba::new(255, 255, 255, 24));
         if is_trainer {
             let tr = m0_trainer_engine::status();
-            let (hook_txt, hook_col) = if tr.attached {
+            let (hook_raw, hook_col) = if tr.attached {
                 (
                     format!("HOOK: ATTACHED ({} RVAs)", tr.rva_count),
                     Rgba::new(82, 246, 158, 255),
@@ -1152,20 +1169,22 @@ impl BoostRenderer {
                     Rgba::new(255, 118, 122, 255),
                 )
             };
-            let cheats_txt = format!("{} ACTIVE", tr.active_cheats);
+            let hook_txt = i18n::tr(lang, &hook_raw);
+            let cheats_raw = format!("{} ACTIVE", tr.active_cheats);
+            let cheats_txt = i18n::tr(lang, &cheats_raw);
             let cheats_col = if tr.active_cheats > 0 {
                 Rgba::new(108, 252, 174, 255)
             } else {
                 Rgba::new(172, 192, 212, 225)
             };
-            let cw = self.measure_width(FontKind::MonoBold, 12, &cheats_txt);
+            let cw = self.measure_width(FontKind::MonoBold, 12, cheats_txt.as_ref());
             self.draw_text_clipped(
                 x + 14,
                 sep_y + 8,
                 max_text_x - cw - 8,
                 FontKind::MonoBold,
                 12,
-                &hook_txt,
+                hook_txt.as_ref(),
                 hook_col,
                 false,
             );
@@ -1175,7 +1194,7 @@ impl BoostRenderer {
                 x + 14,
                 FontKind::MonoBold,
                 12,
-                &cheats_txt,
+                cheats_txt.as_ref(),
                 cheats_col,
             );
             let line2 = if let Some(xyz) = tr.world.player_xyz {
@@ -1190,10 +1209,20 @@ impl BoostRenderer {
                         format!("HP {pct:.0}%")
                     })
                     .unwrap_or_else(|| "HP --".into());
-                let veh_s = if tr.world.in_vehicle { "VEH" } else { "FOOT" };
+                let veh_s = match (lang, tr.world.in_vehicle) {
+                    (Language::Turkish, true) => "ARAÇ",
+                    (Language::Turkish, false) => "YAYA",
+                    (_, true) => "VEH",
+                    (_, false) => "FOOT",
+                };
                 format!(
                     "XYZ {:.0},{:.0},{:.0}  •  {}  •  {}★  •  {}",
                     xyz[0], xyz[1], xyz[2], hp_s, tr.wanted_level, veh_s
+                )
+            } else if lang == Language::Turkish {
+                format!(
+                    "ATLAS {}  •  [F6] İŞARET  •  [F5] GÜVENLİ DEĞİŞİM",
+                    tr.location_count
                 )
             } else {
                 format!(
@@ -1332,8 +1361,10 @@ impl BoostRenderer {
                 (Rgba::new(124, 24, 30, 235), Rgba::new(255, 118, 122, 255))
             }
         };
+        let lang = state.cfg.language;
+        let b_badge = i18n::tr(lang, t.bottleneck.badge);
         let badge_w =
-            (self.measure_width(FontKind::MonoBold, 12, t.bottleneck.badge) + 14).min(176);
+            (self.measure_width(FontKind::MonoBold, 12, b_badge.as_ref()) + 14).min(176);
         let bx = x + w - badge_w - 10;
         self.fill_rect(bx, y + 36, badge_w, 19, b_bg);
         self.draw_text_clipped(
@@ -1342,24 +1373,24 @@ impl BoostRenderer {
             bx + badge_w - 4,
             FontKind::MonoBold,
             12,
-            t.bottleneck.badge,
+            b_badge.as_ref(),
             b_fg,
             false,
         );
 
         let restart_req = state.needs_restart();
+        let prof_badge = i18n::tr(lang, state.cfg.active_profile.badge());
         let stut = if restart_req {
-            format!(
-                "[{} • RESTART]  p95:{:.0}ms",
-                state.cfg.active_profile.badge(),
-                t.p95_ms
-            )
+            let rst = if lang == Language::Turkish {
+                "YENİDEN BAŞLAT"
+            } else {
+                "RESTART"
+            };
+            format!("[{} • {}]  p95:{:.0}ms", prof_badge, rst, t.p95_ms)
         } else {
             format!(
                 "[{}]  p95:{:.0}ms  >50ms:{}",
-                state.cfg.active_profile.badge(),
-                t.p95_ms,
-                t.stutters_50ms
+                prof_badge, t.p95_ms, t.stutters_50ms
             )
         };
         self.draw_text_clipped(
@@ -1849,14 +1880,19 @@ fn blit_alpha_mask_clipped(
 fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize;
     for word in s.split_whitespace() {
-        if !cur.is_empty() && cur.len() + 1 + word.len() > max_chars {
+        let word_chars = word.chars().count();
+        if !cur.is_empty() && cur_chars + 1 + word_chars > max_chars {
             lines.push(std::mem::take(&mut cur));
+            cur_chars = 0;
         }
         if !cur.is_empty() {
             cur.push(' ');
+            cur_chars += 1;
         }
         cur.push_str(word);
+        cur_chars += word_chars;
     }
     if !cur.is_empty() {
         lines.push(cur);
@@ -1867,7 +1903,7 @@ fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{BoostConfig, HardwareProfile};
+    use crate::config::{BoostConfig, HardwareProfile, Language};
 
     #[test]
     fn dirty_rect_bounds_and_zero_ghost_pixels_on_close() {
@@ -1887,6 +1923,37 @@ mod tests {
         assert!(
             r.pixels.iter().all(|&p| p == 0),
             "found un-erased ghost pixels outside DirtyRect!"
+        );
+    }
+
+    #[test]
+    fn turkish_language_renders_cleanly_across_boost_and_trainer() {
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.language = Language::Turkish;
+        cfg.hud_enabled = true;
+        cfg.auto_open_banner_toast = false;
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.toggle_open();
+        let mut r = BoostRenderer::new();
+
+        let d1 = r.render(&menu);
+        assert!(!d1.is_empty());
+        assert!(r.pixels.iter().any(|&p| p != 0));
+
+        menu.switch_mode_tab(true);
+        let d2 = r.render(&menu);
+        assert!(!d2.is_empty());
+
+        // From Trainer tab, toggle_trainer() closes the menu cleanly.
+        menu.toggle_trainer();
+        assert!(!menu.open);
+        menu.cfg.hud_enabled = false;
+        menu.toast = None;
+        let _d3 = r.render(&menu);
+        assert!(
+            r.pixels.iter().all(|&p| p == 0),
+            "found un-erased ghost pixels after closing Turkish UI!"
         );
     }
 }

@@ -9,6 +9,7 @@ pub mod config;
 pub mod d3d12_quad;
 pub mod governor;
 pub mod gpu;
+pub mod i18n;
 pub mod injector;
 pub mod menu;
 pub mod neural_engine;
@@ -615,6 +616,15 @@ pub fn render_snapshot_png(
     submenu: menu::SubmenuId,
     theme: config::ThemeId,
 ) -> std::io::Result<()> {
+    render_snapshot_png_lang(path, submenu, theme, config::Language::English)
+}
+
+pub fn render_snapshot_png_lang(
+    path: &std::path::Path,
+    submenu: menu::SubmenuId,
+    theme: config::ThemeId,
+    lang: config::Language,
+) -> std::io::Result<()> {
     m0_trainer_engine::init(resolve_trainer_data_dir());
     let sample_ms = [
         24.2, 25.0, 23.8, 24.6, 25.5, 24.1, 24.8, 26.0, 24.4, 23.9, 24.0, 25.2, 28.1, 24.0,
@@ -643,6 +653,7 @@ pub fn render_snapshot_png(
     );
     let hw_clone = rt.menu.hw.clone();
     rt.menu.cfg.apply_hardware_auto_tune(&hw_clone);
+    rt.menu.cfg.language = lang;
     rt.menu.cfg.theme = theme;
     rt.menu.cfg.hud_enabled = true;
     rt.menu.cfg.hud_sparkline = true;
