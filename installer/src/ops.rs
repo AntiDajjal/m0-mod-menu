@@ -887,6 +887,15 @@ pub fn install_m0(
         }
     }
 
+    // Auto-repair options.ini if this Larp build uses strict bin\options.ps1 (cleans card_budget etc.)
+    if let Ok(cleaned) = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"))
+        && cleaned > 0
+    {
+        log.push(format!(
+            "Auto-repaired options.ini: cleaned {cleaned} unsupported key(s) for this Larp version"
+        ));
+    }
+
     // Write configured hotkeys + hardware-auto-tuned M0Config.ini (preserving any existing user config!)
     let (saved_hk, hk_msg) = save_hotkeys_to_larp(&larp_dir, hw, hk)?;
     log.push(hk_msg);

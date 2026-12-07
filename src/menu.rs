@@ -68,6 +68,7 @@ pub enum SubmenuId {
     TrainerHome,
     TrainerPlayer,
     TrainerProtagSwap,
+    TrainerAnimals,
     TrainerMoney,
     TrainerVehicles,
     TrainerVehicleCustoms,
@@ -86,6 +87,7 @@ impl SubmenuId {
             Self::TrainerHome
                 | Self::TrainerPlayer
                 | Self::TrainerProtagSwap
+                | Self::TrainerAnimals
                 | Self::TrainerMoney
                 | Self::TrainerVehicles
                 | Self::TrainerVehicleCustoms
@@ -116,6 +118,7 @@ impl SubmenuId {
             Self::TrainerHome => "M0 TRAINER",
             Self::TrainerPlayer => "PLAYER & POWERS",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP",
+            Self::TrainerAnimals => "PLAY AS ANIMALS",
             Self::TrainerMoney => "MONEY & CASH",
             Self::TrainerVehicles => "VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS",
@@ -141,6 +144,7 @@ impl SubmenuId {
             Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
             Self::TrainerPlayer => "PLAYER & SUPERPOWERS",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  BUILT-IN",
+            Self::TrainerAnimals => "ANIMAL MORPH, PETS & RIDING",
             Self::TrainerMoney => "STORY MODE CASH",
             Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS & MODS",
@@ -1873,6 +1877,7 @@ impl BoostMenuState {
                     self.submenu,
                     SubmenuId::TrainerHome
                         | SubmenuId::TrainerProtagSwap
+                        | SubmenuId::TrainerAnimals
                         | SubmenuId::TrainerStatus
                         | SubmenuId::TrainerVehicles
                         | SubmenuId::TrainerWeapons
@@ -3401,6 +3406,14 @@ mod tests {
         let _ = menu.activate(0);
         assert_eq!(menu.submenu, SubmenuId::TrainerPlayer);
         assert!(!menu.submenu.is_root());
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // Entering Play As Animals (index 2 on TrainerHome) opens TrainerAnimals cleanly
+        menu.cursor = 2;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerAnimals);
+        assert!(menu.items.iter().any(|i| i.label.contains("Restore Human")));
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }

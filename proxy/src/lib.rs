@@ -385,6 +385,10 @@ pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, _reserved: *mut 
         unsafe {
             let _ = DisableThreadLibraryCalls(hinst);
         }
+    } else if reason == 0 {
+        // DLL_PROCESS_DETACH: lock-free kernel32 TerminateJobObject so nvngx.dll --live exits
+        // immediately before launch.ps1 accesses logs\play.log!
+        m0_mod_menu::neural_engine::terminate_worker_job_on_process_exit();
     }
     1
 }

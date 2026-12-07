@@ -653,6 +653,15 @@ pub fn shutdown() {
     ctl().1.notify_all();
 }
 
+/// Lock-free, allocation-free immediate termination of the DLSS 5 worker Job Object.
+/// Safe to invoke directly from `DllMain(DLL_PROCESS_DETACH)` so `nvngx.dll --live` never lingers
+/// for even a millisecond after `larp.exe` exits.
+pub fn terminate_worker_job_on_process_exit() {
+    STOP_REQUESTED.store(true, Ordering::Release);
+    #[cfg(windows)]
+    win_impl::terminate_job_now();
+}
+
 // ---------------------------------------------------------------------------
 // Windows Implementation: Job Object, Shared Gray Section, Wire Session
 // ---------------------------------------------------------------------------
@@ -661,10 +670,9 @@ pub fn shutdown() {
 mod win_impl {
     use super::*;
     use std::ffi::c_void;
+    use std::fs::File;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
-    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::os::windows::io::FromRawHandle;
     use std::sync::mpsc::{self, Receiver};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, RECT};
@@ -679,8 +687,15 @@ mod win_impl {
         GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
     };
 
+    const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
@@ -688,6 +703,56 @@ mod win_impl {
     const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
     const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
     const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    #[repr(C)]
+    pub(super) struct SecurityAttributes {
+        pub n_length: u32,
+        pub lp_security_descriptor: *mut c_void,
+        pub b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: HANDLE,
+        h_std_output: HANDLE,
+        h_std_error: HANDLE,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: HANDLE,
+        h_thread: HANDLE,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    const _: () = {
+        assert!(std::mem::size_of::<StartupInfoW>() == 104);
+        assert!(std::mem::size_of::<StartupInfoExW>() == 112);
+        assert!(std::mem::size_of::<ProcessInformation>() == 24);
+    };
 
     #[repr(C)]
     struct ProcessPowerThrottlingState {
@@ -742,12 +807,52 @@ mod win_impl {
             cb_info_len: u32,
         ) -> i32;
         fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+        fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
         fn SetProcessInformation(
             h_process: HANDLE,
             process_information_class: u32,
             process_information: *const c_void,
             process_information_size: u32,
         ) -> i32;
+        fn CreatePipe(
+            h_read_pipe: *mut HANDLE,
+            h_write_pipe: *mut HANDLE,
+            lp_pipe_attributes: *const SecurityAttributes,
+            n_size: u32,
+        ) -> i32;
+        fn SetHandleInformation(h_object: HANDLE, dw_mask: u32, dw_flags: u32) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const c_void,
+            lp_thread_attributes: *const c_void,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoExW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn ResumeThread(h_thread: HANDLE) -> u32;
+        fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+        fn GetLastError() -> u32;
     }
 
     #[link(name = "dwmapi")]
@@ -760,13 +865,17 @@ mod win_impl {
         ) -> i32;
     }
 
-    static WORKER_JOB: OnceLock<usize> = OnceLock::new();
+    static WORKER_JOB: AtomicUsize = AtomicUsize::new(0);
 
     fn ensure_kill_on_close_job() -> HANDLE {
-        *WORKER_JOB.get_or_init(|| unsafe {
+        let existing = WORKER_JOB.load(Ordering::Acquire);
+        if existing != 0 {
+            return existing as HANDLE;
+        }
+        unsafe {
             let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
             if job.is_null() {
-                return 0;
+                return std::ptr::null_mut();
             }
             let mut info = JobObjectExtendedLimitInfo::default();
             info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -778,25 +887,39 @@ mod win_impl {
             );
             if ok == 0 {
                 let _ = CloseHandle(job);
-                return 0;
+                return std::ptr::null_mut();
             }
-            job as usize
-        }) as HANDLE
+            match WORKER_JOB.compare_exchange(0, job as usize, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => job,
+                Err(prev) => {
+                    let _ = CloseHandle(job);
+                    prev as HANDLE
+                }
+            }
+        }
     }
 
-    fn assign_to_job(child: &Child) {
-        let job = ensure_kill_on_close_job();
+    pub(super) fn terminate_job_now() {
+        let job = WORKER_JOB.load(Ordering::Acquire) as HANDLE;
         if !job.is_null() {
             unsafe {
-                let _ = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+                let _ = TerminateJobObject(job, 0);
+            }
+        }
+    }
+
+    fn assign_handle_to_job(process_handle: HANDLE) {
+        let job = ensure_kill_on_close_job();
+        if !job.is_null() && !process_handle.is_null() {
+            unsafe {
+                let _ = AssignProcessToJobObject(job, process_handle);
             }
         }
     }
 
     /// Opts the hidden `nvngx.dll` worker out of Windows 11 EcoQoS background CPU throttling
     /// and coarse 15.6 ms timer demotion (exact match to NeuralScreen `app/power.py`).
-    fn disable_worker_power_throttling(child: &Child) {
-        let handle = child.as_raw_handle() as HANDLE;
+    fn disable_worker_power_throttling_handle(handle: HANDLE) {
         if handle.is_null() {
             return;
         }
@@ -824,6 +947,239 @@ mod win_impl {
                     (&state as *const ProcessPowerThrottlingState).cast(),
                     std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
                 );
+            }
+        }
+    }
+
+    fn encode_wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn build_unicode_env_block(overrides: &[(&str, Option<String>)]) -> Vec<u16> {
+        let mut pairs: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        for (k, val_opt) in overrides {
+            pairs.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+            if let Some(v) = val_opt {
+                pairs.push(((*k).to_owned(), v.clone()));
+            }
+        }
+        pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+
+        let mut block = Vec::<u16>::with_capacity(4096);
+        for (k, v) in pairs {
+            block.extend(k.encode_utf16());
+            block.push(b'=' as u16);
+            block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    /// Child process spawned with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY its 3 private
+    /// stdin/stdout/stderr pipes.
+    ///
+    /// Critical fix: prevents `nvngx.dll --live` from inheriting `larp.exe`'s redirected
+    /// `logs\play.log` / `logs\play.log.err` file handles (which otherwise raced with
+    /// `launch.ps1:60` `Add-Content` and threw "file is being used by another process" on exit!).
+    pub(super) struct IsolatedChild {
+        process_handle: HANDLE,
+    }
+
+    impl IsolatedChild {
+        pub fn spawn(
+            exe: &Path,
+            args: &str,
+            cwd: &Path,
+            env_overrides: &[(&str, Option<String>)],
+            creation_flags: u32,
+            assign_job: bool,
+        ) -> Result<(Self, File, File, File), String> {
+            unsafe {
+                let sa = SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: std::ptr::null_mut(),
+                    b_inherit_handle: 1,
+                };
+                let mut stdin_r: HANDLE = std::ptr::null_mut();
+                let mut stdin_w: HANDLE = std::ptr::null_mut();
+                let mut stdout_r: HANDLE = std::ptr::null_mut();
+                let mut stdout_w: HANDLE = std::ptr::null_mut();
+                let mut stderr_r: HANDLE = std::ptr::null_mut();
+                let mut stderr_w: HANDLE = std::ptr::null_mut();
+
+                let close_if = |h: HANDLE| {
+                    if !h.is_null() {
+                        let _ = CloseHandle(h);
+                    }
+                };
+
+                if CreatePipe(&mut stdin_r, &mut stdin_w, &sa, 0) == 0
+                    || CreatePipe(&mut stdout_r, &mut stdout_w, &sa, 0) == 0
+                    || CreatePipe(&mut stderr_r, &mut stderr_w, &sa, 0) == 0
+                {
+                    let err = GetLastError();
+                    close_if(stdin_r);
+                    close_if(stdin_w);
+                    close_if(stdout_r);
+                    close_if(stdout_w);
+                    close_if(stderr_r);
+                    close_if(stderr_w);
+                    return Err(format!("CreatePipe failed (win32={err})"));
+                }
+
+                // Parent ends MUST NOT be inherited; child ends MUST be explicitly allowlisted.
+                let _ = SetHandleInformation(stdin_w, HANDLE_FLAG_INHERIT, 0);
+                let _ = SetHandleInformation(stdout_r, HANDLE_FLAG_INHERIT, 0);
+                let _ = SetHandleInformation(stderr_r, HANDLE_FLAG_INHERIT, 0);
+
+                let mut attr_size = 0usize;
+                let _ = InitializeProcThreadAttributeList(
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    &mut attr_size,
+                );
+                let mut attr_buf = vec![0u64; (attr_size + 7) / 8 + 1];
+                let attr_list = attr_buf.as_mut_ptr().cast::<c_void>();
+                if attr_size == 0
+                    || InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0
+                {
+                    let err = GetLastError();
+                    close_if(stdin_r);
+                    close_if(stdin_w);
+                    close_if(stdout_r);
+                    close_if(stdout_w);
+                    close_if(stderr_r);
+                    close_if(stderr_w);
+                    return Err(format!("InitializeProcThreadAttributeList failed (win32={err})"));
+                }
+
+                let mut inherit_list: [HANDLE; 3] = [stdin_r, stdout_w, stderr_w];
+                if UpdateProcThreadAttribute(
+                    attr_list,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    inherit_list.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&inherit_list),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    let err = GetLastError();
+                    DeleteProcThreadAttributeList(attr_list);
+                    close_if(stdin_r);
+                    close_if(stdin_w);
+                    close_if(stdout_r);
+                    close_if(stdout_w);
+                    close_if(stderr_r);
+                    close_if(stderr_w);
+                    return Err(format!("UpdateProcThreadAttribute failed (win32={err})"));
+                }
+
+                let exe_s = exe.to_string_lossy();
+                let mut cmdline_w = encode_wide_z(&if args.is_empty() {
+                    format!("\"{exe_s}\"")
+                } else {
+                    format!("\"{exe_s}\" {args}")
+                });
+                let app_w = encode_wide_z(&exe_s);
+                let cwd_w = encode_wide_z(&cwd.to_string_lossy());
+                let env_w = build_unicode_env_block(env_overrides);
+
+                let mut si: StartupInfoExW = std::mem::zeroed();
+                si.startup_info.cb = std::mem::size_of::<StartupInfoExW>() as u32;
+                si.startup_info.dw_flags = STARTF_USESTDHANDLES;
+                si.startup_info.h_std_input = stdin_r;
+                si.startup_info.h_std_output = stdout_w;
+                si.startup_info.h_std_error = stderr_w;
+                si.lp_attribute_list = attr_list;
+
+                let mut pi: ProcessInformation = std::mem::zeroed();
+                let flags = creation_flags
+                    | EXTENDED_STARTUPINFO_PRESENT
+                    | CREATE_UNICODE_ENVIRONMENT
+                    | CREATE_SUSPENDED;
+                let ok = CreateProcessW(
+                    app_w.as_ptr(),
+                    cmdline_w.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // bInheritHandles = TRUE, strictly filtered by PROC_THREAD_ATTRIBUTE_HANDLE_LIST!
+                    flags,
+                    env_w.as_ptr().cast(),
+                    cwd_w.as_ptr(),
+                    &si,
+                    &mut pi,
+                );
+                let err = if ok == 0 { GetLastError() } else { 0 };
+                DeleteProcThreadAttributeList(attr_list);
+
+                // Parent immediately closes child ends so EOF works cleanly on exit.
+                close_if(stdin_r);
+                close_if(stdout_w);
+                close_if(stderr_w);
+
+                if ok == 0 {
+                    close_if(stdin_w);
+                    close_if(stdout_r);
+                    close_if(stderr_r);
+                    return Err(format!("CreateProcessW failed (win32={err})"));
+                }
+
+                if assign_job {
+                    assign_handle_to_job(pi.h_process);
+                }
+                disable_worker_power_throttling_handle(pi.h_process);
+                let _ = ResumeThread(pi.h_thread);
+                let _ = CloseHandle(pi.h_thread);
+
+                let child = Self {
+                    process_handle: pi.h_process,
+                };
+                let stdin = File::from_raw_handle(stdin_w as *mut c_void);
+                let stdout = File::from_raw_handle(stdout_r as *mut c_void);
+                let stderr = File::from_raw_handle(stderr_r as *mut c_void);
+                Ok((child, stdin, stdout, stderr))
+            }
+        }
+
+        pub fn raw_handle(&self) -> HANDLE {
+            self.process_handle
+        }
+
+        pub fn has_exited(&self) -> bool {
+            if self.process_handle.is_null() {
+                return true;
+            }
+            unsafe { WaitForSingleObject(self.process_handle, 0) == WAIT_OBJECT_0 }
+        }
+
+        pub fn kill(&mut self) {
+            if !self.process_handle.is_null() {
+                unsafe {
+                    let _ = TerminateProcess(self.process_handle, 1);
+                }
+            }
+        }
+
+        pub fn wait_timeout(&self, ms: u32) -> bool {
+            if self.process_handle.is_null() {
+                return true;
+            }
+            unsafe { WaitForSingleObject(self.process_handle, ms) == WAIT_OBJECT_0 }
+        }
+    }
+
+    impl Drop for IsolatedChild {
+        fn drop(&mut self) {
+            if !self.process_handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.process_handle);
+                }
+                self.process_handle = std::ptr::null_mut();
             }
         }
     }
@@ -1215,8 +1571,8 @@ mod win_impl {
     }
 
     pub(super) struct WorkerSession {
-        child: Child,
-        stdin: Option<ChildStdin>,
+        child: IsolatedChild,
+        stdin: Option<File>,
         rx: Receiver<WorkerReply>,
         gray: Option<GraySection>,
         gray_seq: u64,
@@ -1251,55 +1607,43 @@ mod win_impl {
             let (work_w, work_h) = compute_work_size(init_w, init_h, params.work_scale_pct);
             let nr_small = work_w < init_w || work_h < init_h;
 
-            let mut cmd = Command::new(&exe);
-            cmd.arg("--live")
-                .current_dir(runtime_dir)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                // Match larp.exe AboveNormal CPU class so larp never starves FgPresenter!
-                .creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS)
-                .env("NS_GPU", "0")
-                .env("NS_GPU_PRIORITY", "above_normal")
-                .env("NS_MOTION_BACKEND", "nvofa")
-                .env("NS_NR_SMALL", if nr_small { "1" } else { "0" })
-                .env("NS_NR_RESIDUAL", "1")
-                .env("NS_STAB", if params.stabilizer { "1" } else { "0" })
-                .env("NS_HDR", if effective_hdr { "1" } else { "0" })
-                .env("NS_ARCH_SPOOF", "0")
-                .env("NS_DRED", "0")
-                .env("NS_SPOUT", "0")
-                .env("NS_CLIENT_WATCHDOG_MS", "10000")
-                .env("NS_WINDOW_POS", format!("{},{}", mon_origin.0, mon_origin.1));
-
+            let mut env_overrides: Vec<(&str, Option<String>)> = vec![
+                ("NS_GPU", Some("0".into())),
+                ("NS_GPU_PRIORITY", Some("above_normal".into())),
+                ("NS_MOTION_BACKEND", Some("nvofa".into())),
+                ("NS_NR_SMALL", Some(if nr_small { "1" } else { "0" }.into())),
+                ("NS_NR_RESIDUAL", Some("1".into())),
+                ("NS_STAB", Some(if params.stabilizer { "1" } else { "0" }.into())),
+                ("NS_HDR", Some(if effective_hdr { "1" } else { "0" }.into())),
+                ("NS_ARCH_SPOOF", Some("0".into())),
+                ("NS_DRED", Some("0".into())),
+                ("NS_SPOUT", Some("0".into())),
+                ("NS_CLIENT_WATCHDOG_MS", Some("10000".into())),
+                (
+                    "NS_WINDOW_POS",
+                    Some(format!("{},{}", mon_origin.0, mon_origin.1)),
+                ),
+            ];
             if params.nr_interval > 1 {
-                cmd.env("NS_NR_INTERVAL", params.nr_interval.to_string());
+                env_overrides.push(("NS_NR_INTERVAL", Some(params.nr_interval.to_string())));
             } else {
-                cmd.env_remove("NS_NR_INTERVAL");
+                env_overrides.push(("NS_NR_INTERVAL", None));
             }
             if let Some(m) = mon_name {
-                cmd.env("NS_OUTPUT", m);
+                env_overrides.push(("NS_OUTPUT", Some(m.to_owned())));
             }
 
-            let mut child = cmd
-                .spawn()
-                .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
-            assign_to_job(&child);
-            // Critical on Windows 11: prevent EcoQoS / coarse timer demotion of hidden overlay worker!
-            disable_worker_power_throttling(&child);
-
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| "Worker stdin pipe unavailable".to_owned())?;
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "Worker stdout pipe unavailable".to_owned())?;
-            let stderr = child
-                .stderr
-                .take()
-                .ok_or_else(|| "Worker stderr pipe unavailable".to_owned())?;
+            // Spawn with PROC_THREAD_ATTRIBUTE_HANDLE_LIST so nvngx.dll ONLY inherits our 3 pipes
+            // and NEVER inherits larp.exe's redirected logs\play.log handle!
+            let (mut child, mut stdin, stdout, stderr) = IsolatedChild::spawn(
+                &exe,
+                "--live",
+                runtime_dir,
+                &env_overrides,
+                CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+                true,
+            )
+            .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
 
             let rx = spawn_stdout_reader(stdout);
             spawn_stderr_drain(stderr);
@@ -1315,7 +1659,7 @@ mod win_impl {
             if cack.field1 == 0 {
                 let code = cack.field2;
                 let cat = cack.field3;
-                let _ = child.kill();
+                child.kill();
                 return Err(format!(
                     "NGX DLSS 5 CreateFeature refused (0x{code:08X}, cat={cat})"
                 ));
@@ -1351,7 +1695,7 @@ mod win_impl {
         }
 
         pub fn reassert_worker_power(&self) {
-            disable_worker_power_throttling(&self.child);
+            disable_worker_power_throttling_handle(self.child.raw_handle());
         }
 
         /// Arms `GRAY` (320x180 luminance mapping -> enables Blackwell hardware NVOFA) and
@@ -1623,25 +1967,20 @@ mod win_impl {
         pub fn close_gracefully(mut self) {
             self.suspend_for_idle();
             drop(self.stdin.take());
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(2500) {
-                match self.child.try_wait() {
-                    Ok(Some(_)) => return,
-                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(_) => break,
-                }
+            if self.child.wait_timeout(2500) {
+                return;
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            self.child.kill();
+            let _ = self.child.wait_timeout(1500);
         }
     }
 
     impl Drop for WorkerSession {
         fn drop(&mut self) {
             drop(self.stdin.take());
-            if let Ok(None) = self.child.try_wait() {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
+            if !self.child.has_exited() {
+                self.child.kill();
+                let _ = self.child.wait_timeout(1500);
             }
         }
     }
@@ -2104,6 +2443,79 @@ mod tests {
         assert_eq!(resolve_runtime_dir_from(&stuff, &larp), Some(primary));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_child_does_not_inherit_parent_inheritable_file_handles() {
+        use std::ffi::c_void;
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_ALWAYS, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+        };
+
+        let tmp_log = std::env::temp_dir().join(format!(
+            "m0_play_log_lock_test_{}.log",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp_log);
+        let wide: Vec<u16> = tmp_log
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+
+        // Simulate launch.ps1 opening `logs\play.log` as an INHERITABLE handle on larp.exe!
+        let sa = win_impl::SecurityAttributes {
+            n_length: std::mem::size_of::<win_impl::SecurityAttributes>() as u32,
+            lp_security_descriptor: std::ptr::null_mut(),
+            b_inherit_handle: 1,
+        };
+        let fh: HANDLE = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_WRITE,
+                FILE_SHARE_READ, // exclusive write — mirrors PowerShell -RedirectStandardOutput!
+                (&sa as *const win_impl::SecurityAttributes).cast(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(fh, INVALID_HANDLE_VALUE);
+
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let cmd_exe = PathBuf::from(&sys_root).join("System32").join("cmd.exe");
+        let (mut child, _stdin, _stdout, _stderr) = win_impl::IsolatedChild::spawn(
+            &cmd_exe,
+            "/C ping -n 6 127.0.0.1 >nul",
+            &std::env::temp_dir(),
+            &[],
+            0x0800_0000, // CREATE_NO_WINDOW
+            false,
+        )
+        .expect("IsolatedChild::spawn must launch cmd.exe cleanly");
+
+        // Close parent's file handle while child is STILL running:
+        // If handle leaked (old std::process::Command bug), writing/deleting tmp_log FAILS with sharing violation!
+        unsafe {
+            let _ = CloseHandle(fh);
+        }
+        assert!(
+            !child.has_exited(),
+            "child should still be running when testing handle isolation"
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&tmp_log)
+            .expect("play.log MUST NOT be locked by isolated DLSS 5 child process!");
+        std::fs::remove_file(&tmp_log)
+            .expect("play.log MUST be removable while isolated child is alive!");
+
+        child.kill();
+        let _ = child.wait_timeout(2000);
+        let _ = std::ptr::null::<c_void>();
     }
 
     #[cfg(windows)]

@@ -45,6 +45,15 @@ pub const SEA_FLOOD_VALS: &[(&str, Option<f32>)] = &[
 ];
 pub const PED_ROLES: &[&str] = &["Bodyguard", "Neutral", "Attacker"];
 pub const PED_FILTERS: &[&str] = &["All Peds", "NPCs", "Animals", "Players"];
+pub const ANIMAL_FILTERS: &[&str] = &[
+    "All Animals",
+    "Predators & Reptiles",
+    "Dogs & Cats",
+    "Wildlife & Farm",
+    "Birds & Flying",
+    "Sharks & Aquatic",
+];
+pub const ANIMAL_ACTION_MODES: &[&str] = &["Play As (Morph)", "Summon Invincible Pet"];
 
 #[derive(Clone, Debug)]
 pub struct TrainerUiState {
@@ -76,6 +85,8 @@ pub struct TrainerUiState {
     pub rainbo_traffic: bool,
     pub ped_role_idx: usize,
     pub ped_filter_idx: usize,
+    pub animal_filter_idx: usize,
+    pub animal_mode_idx: usize,
 }
 
 impl Default for TrainerUiState {
@@ -109,6 +120,8 @@ impl Default for TrainerUiState {
             rainbo_traffic: false,
             ped_role_idx: 0, // Bodyguard
             ped_filter_idx: 0,
+            animal_filter_idx: 0,
+            animal_mode_idx: 0, // Play As (Morph)
         }
     }
 }
@@ -260,6 +273,16 @@ pub enum TrainerAction {
     ToggleProtagSwapPlaces,
     ResetProtagSwapDefaults,
 
+    // Play As Animals & Pet Companions (261 GTA VI Wildlife / Predators / Dogs / Birds / Sharks)
+    RestoreHumanSkin,
+    CycleAnimalActionMode,
+    CycleAnimalFilter,
+    ToggleAnimalJump,
+    ToggleAnimalBiteHotkey,
+    ToggleRideNearestAnimal,
+    RandomizeAnimalVariation,
+    SelectAnimal(u64, bool),
+
     // Engine & Status
     ReloadTrainerFiles,
     FixWorldPrompts,
@@ -267,6 +290,119 @@ pub enum TrainerAction {
 
 fn act(a: TrainerAction) -> ItemAction {
     ItemAction::Trainer(a)
+}
+
+#[derive(Clone, Debug)]
+struct AnimalEntry {
+    hash64: u64,
+    label: String,
+    model: String,
+    group_idx: usize, // 1=Predators/Reptiles, 2=Dogs/Cats, 3=Wildlife/Farm, 4=Birds, 5=Aquatic
+    aquatic: bool,
+}
+
+fn classify_animal(label: &str, model: &str) -> (usize, bool) {
+    let s = format!("{} {}", label.to_ascii_lowercase(), model.to_ascii_lowercase());
+    // 5 = Sharks & Aquatic (sets `aquatic = true` for swimming morphs!)
+    const AQUATIC_KW: &[&str] = &[
+        "shark", "whale", "dolphin", "manatee", "stingray", " ray", "fish", "bass", "tuna",
+        "grouper", "snapper", "barracuda", "eel", "jellyfish", "crab", "mermaid", "carp",
+        "drum", "cobia", "snook", "tarpon", "permit", "porgy", "pickerel", "chubsucker",
+        "bluegill", "mackerel", "herring", "grunt", " jack", "seagreen turtle", " gar",
+    ];
+    if AQUATIC_KW.iter().any(|k| s.contains(k)) {
+        return (5, true);
+    }
+    // 1 = Predators & Reptiles
+    const PRED_KW: &[&str] = &[
+        "panther", "tiger", "bear", "bobcat", "alligator", "crocodile", "caiman", "coyote",
+        "snake", "python", "iguana", "monitor", "tortoise", "turtle", "frog", "toad",
+    ];
+    if PRED_KW.iter().any(|k| s.contains(k)) {
+        return (1, false);
+    }
+    // 2 = Dogs & Cats
+    const PET_KW: &[&str] = &[
+        "dog", "terrier", "shepherd", "doberman", "rottweiler", "malinois", "retriever",
+        "collie", "bulldog", "chihuahua", "boxer", "poodle", "foxhound", "cat",
+    ];
+    if PET_KW.iter().any(|k| s.contains(k)) {
+        return (2, false);
+    }
+    // 4 = Birds & Flying
+    const BIRD_KW: &[&str] = &[
+        "eagle", "hawk", "falcon", "owl", "parrot", "macaw", "cockatoo", "parakeet",
+        "flamingo", "heron", "egret", "pelican", "crow", "vulture", "duck", "goose", "swan",
+        "chicken", "turkey", "pigeon", "gull", "crane", "ibis", "stork", "cardinal", "robin",
+        "jay", "finch", "sparrow", "oriole", "woodpecker", "chickadee", "mockingbird",
+        "caracara", "anhinga", "cormorant", "tern", "frigatebird", "gannet", "loon",
+        "killdeer", "sanderling", "sandpiper", "spoonbill", "gallinule", "peafowl", "dodo",
+        "bat", "fly",
+    ];
+    if BIRD_KW.iter().any(|k| s.contains(k)) {
+        return (4, false);
+    }
+    // 3 = Wildlife & Farm
+    (3, false)
+}
+
+fn collect_animal_catalog() -> Vec<AnimalEntry> {
+    let mut map = std::collections::HashMap::<u64, AnimalEntry>::new();
+
+    // 1. All named animals from external `names.json` (261 GTA VI animals ready immediately!)
+    for (hash64, info) in eng::names::peds() {
+        if hash64 == 0 || info.category != PedCatalogCategory::Animal {
+            continue;
+        }
+        let label = if !info.name.is_empty() {
+            info.name
+        } else {
+            info.model.clone()
+        };
+        let (group_idx, aquatic) = classify_animal(&label, &info.model);
+        map.insert(
+            hash64,
+            AnimalEntry {
+                hash64,
+                label,
+                model: info.model,
+                group_idx,
+                aquatic,
+            },
+        );
+    }
+
+    // 2. Merge any additional live-scanned pool animals discovered in-world
+    for p in eng::peds() {
+        if p.hash64 == 0 || p.category != PedCatalogCategory::Animal {
+            continue;
+        }
+        map.entry(p.hash64).or_insert_with(|| {
+            let label = if !p.display_name.is_empty() {
+                p.display_name
+            } else if !p.name.is_empty() {
+                p.name
+            } else {
+                p.model_name.clone()
+            };
+            let (group_idx, aquatic) = classify_animal(&label, &p.model_name);
+            AnimalEntry {
+                hash64: p.hash64,
+                label,
+                model: p.model_name,
+                group_idx,
+                aquatic,
+            }
+        });
+    }
+
+    let mut out: Vec<AnimalEntry> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    out
 }
 
 fn count_bits(mask: u64, bits: &[u64]) -> usize {
@@ -423,6 +559,24 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Merged alpha 1.4 swap engine w/ outfits, wardrobe, Swap Places & crash guard.",
                 )
             });
+
+            let w3 = hook::wave3_status();
+            let animal_count = collect_animal_catalog().len();
+            rows.push(MenuItem::submenu_badge(
+                "Play As Animals",
+                SubmenuId::TrainerAnimals,
+                if w3.is_animal_player {
+                    "ANIMAL".into()
+                } else if animal_count > 0 {
+                    format!("{animal_count}")
+                } else {
+                    "MORPH".into()
+                },
+                w3.is_animal_player,
+                ApplyMode::LiveInstant,
+                "Transform into Panthers, Alligators, Sharks, Dogs, Eagles & more",
+                "Play as any GTA VI animal with Jump [Space], Bite [F], Pet Companion & Riding.",
+            ));
 
             rows.push(if cash_cap {
                 MenuItem::submenu_badge(
@@ -1940,6 +2094,122 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ]
         }
 
+        SubmenuId::TrainerAnimals => {
+            let w3 = hook::wave3_status();
+            let all_animals = collect_animal_catalog();
+            let filt_idx = tr.animal_filter_idx.min(ANIMAL_FILTERS.len() - 1);
+            let mode_idx = tr.animal_mode_idx.min(ANIMAL_ACTION_MODES.len() - 1);
+            let filt_name = ANIMAL_FILTERS[filt_idx];
+            let mode_name = ANIMAL_ACTION_MODES[mode_idx];
+            let filtered: Vec<&AnimalEntry> = all_animals
+                .iter()
+                .filter(|a| filt_idx == 0 || a.group_idx == filt_idx)
+                .collect();
+
+            let mut rows = vec![
+                MenuItem::action_btn(
+                    "Restore Human (Jason / Lucia)",
+                    act(TrainerAction::RestoreHumanSkin),
+                    ApplyMode::Action,
+                    if w3.is_animal_player {
+                        "Currently morphed as an animal — click to turn back human!"
+                    } else {
+                        "Instantly restores your original human protagonist skin"
+                    },
+                    "Clears animal morph and returns cleanly to Jason or Lucia.",
+                ),
+                MenuItem::value(
+                    "Click Action Mode",
+                    mode_name,
+                    act(TrainerAction::CycleAnimalActionMode),
+                    ApplyMode::LiveInstant,
+                    "Choose whether selecting an animal transforms YOU or spawns a loyal pet",
+                    "Play As (Morph) turns you into the animal; Summon Pet spawns an invincible companion.",
+                ),
+                MenuItem::toggle(
+                    "Animal Jump [Space / A]",
+                    hook::animal_jump_enabled(),
+                    act(TrainerAction::ToggleAnimalJump),
+                    ApplyMode::LiveInstant,
+                    "Enables responsive jumping while playing as any land animal",
+                    "Press Spacebar or Gamepad A/Cross to leap while in Animal Mode.",
+                ),
+                MenuItem::toggle(
+                    "Bite / Attack & Call [F / LMB]",
+                    hook::npc_animal_attack_hotkey(),
+                    act(TrainerAction::ToggleAnimalBiteHotkey),
+                    ApplyMode::LiveInstant,
+                    "Enables animal melee bite/lunge + vocalization hotkey while transformed",
+                    "Press F, Gamepad B, or Left-Click to bite/attack and roar/bark.",
+                ),
+                MenuItem::toggle(
+                    "Ride Nearest Animal / Ped",
+                    eng::is_loop_ex(hook::LOOP_EX_ANIMAL_RIDE),
+                    act(TrainerAction::ToggleRideNearestAnimal),
+                    ApplyMode::LiveInstant,
+                    "Mounts the closest animal or ped within 18m (WASD + Shift to steer)",
+                    "Click again anytime to dismount cleanly.",
+                ),
+                MenuItem::action_btn(
+                    "Randomize Fur / Coat Variation",
+                    act(TrainerAction::RandomizeAnimalVariation),
+                    ApplyMode::Action,
+                    "Cycles coat color, pattern, or texture variant on your current animal",
+                    "Works on both animals and human peds live.",
+                ),
+                MenuItem::divider(&format!("ANIMAL CATALOG ({})", filtered.len())),
+                MenuItem::value(
+                    "Species Category",
+                    filt_name,
+                    act(TrainerAction::CycleAnimalFilter),
+                    ApplyMode::LiveInstant,
+                    "Filter GTA VI animals by species group (Predators, Dogs, Birds, Sharks...)",
+                    format!(
+                        "Showing {} of {} GTA VI animals from names.json & live pool.",
+                        filtered.len(),
+                        all_animals.len()
+                    ),
+                ),
+            ];
+
+            if filtered.is_empty() {
+                rows.push(MenuItem::status(
+                    "Animal Database Empty",
+                    "RELOAD",
+                    false,
+                    "names.json not loaded yet — check Larp\\M0ModMenu\\trainer\\names.json",
+                    "Run M0-Mod-Menu-Setup.exe or open Engine & Hook Status -> Reload.",
+                ));
+            } else {
+                for a in filtered.iter().take(280) {
+                    let subtitle = if mode_idx == 1 {
+                        "Summons an invincible pet companion beside you"
+                    } else if a.aquatic {
+                        "Aquatic animal morph — enter water for sharks, whales & fish"
+                    } else {
+                        "Transform live into this animal • Space=Jump • F/LMB=Bite"
+                    };
+                    let tag = ANIMAL_FILTERS[a.group_idx.min(ANIMAL_FILTERS.len() - 1)];
+                    rows.push(MenuItem::action_btn(
+                        &a.label,
+                        act(TrainerAction::SelectAnimal(a.hash64, a.aquatic)),
+                        ApplyMode::Action,
+                        subtitle,
+                        format!(
+                            "{tag}{}  •  Hash: 0x{:016X}",
+                            if a.model.is_empty() {
+                                String::new()
+                            } else {
+                                format!("  •  {}", a.model)
+                            },
+                            a.hash64
+                        ),
+                    ));
+                }
+            }
+            rows
+        }
+
         SubmenuId::TrainerStatus => {
             let coords = st
                 .world
@@ -3031,6 +3301,89 @@ pub fn execute_trainer_action(
         ResetProtagSwapDefaults => {
             eng::protag_swap::reset_both_to_default();
             return Some(("Reset Lucia & Jason to default protagonists".into(), true));
+        }
+
+        // --- Play As Animals & Pet Companions ---
+        RestoreHumanSkin => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ClearPermanentSkinAndRestore);
+            return Some(("Restoring original human protagonist (Jason / Lucia)...".into(), true));
+        }
+        CycleAnimalActionMode => {
+            tr.animal_mode_idx = step_idx(tr.animal_mode_idx, ANIMAL_ACTION_MODES.len(), delta);
+            return Some((
+                format!("Animal Mode -> {}", ANIMAL_ACTION_MODES[tr.animal_mode_idx]),
+                true,
+            ));
+        }
+        CycleAnimalFilter => {
+            tr.animal_filter_idx = step_idx(tr.animal_filter_idx, ANIMAL_FILTERS.len(), delta);
+        }
+        ToggleAnimalJump => {
+            let next = !hook::animal_jump_enabled();
+            hook::set_animal_jump(next);
+            return Some((
+                format!("Animal Jump [Space / A] {}", if next { "ON" } else { "OFF" }),
+                true,
+            ));
+        }
+        ToggleAnimalBiteHotkey => {
+            let next = !hook::npc_animal_attack_hotkey();
+            hook::set_npc_animal_attack_hotkey(next);
+            return Some((
+                format!(
+                    "Animal Bite & Call [F / LMB] {}",
+                    if next { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
+        }
+        ToggleRideNearestAnimal => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let was_riding = eng::is_loop_ex(hook::LOOP_EX_ANIMAL_RIDE);
+            eng::enqueue(MainThreadCmd::ToggleRideNearestPed);
+            return Some((
+                if was_riding {
+                    "Dismounted animal".into()
+                } else {
+                    "Mounting nearest animal/ped within 18m (WASD + Shift)...".into()
+                },
+                true,
+            ));
+        }
+        RandomizeAnimalVariation => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RandomizePedVariation);
+            return Some(("Randomized fur / coat variation".into(), true));
+        }
+        SelectAnimal(hash64, aquatic) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let name = eng::names::lookup_ped(hash64)
+                .map(|e| e.name)
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| format!("0x{hash64:016X}"));
+            if tr.animal_mode_idx == 1 {
+                eng::enqueue(MainThreadCmd::SummonPetCompanion { ped_hash64: hash64 });
+                eng::set_loop(hook::LOOP_BODYGUARD_FOLLOW, true);
+                return Some((format!("Summoned invincible pet: {name}"), true));
+            }
+            eng::enqueue(MainThreadCmd::BecomeAnimalSkin { hash64, aquatic });
+            return Some((
+                if aquatic {
+                    format!("Morphing into {name} (Aquatic) — dive into water to swim!")
+                } else {
+                    format!("Morphing into {name} — Space=Jump, F/LMB=Bite!")
+                },
+                true,
+            ));
         }
 
         // --- Engine & Status ---

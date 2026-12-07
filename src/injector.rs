@@ -1157,6 +1157,262 @@ fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, val
     }
 }
 
+/// Extracts valid `options.ini` keys from Larp's strict `bin\options.ps1` (e.g. `larpv2026.12.05+`),
+/// which throws `"not an option"` on any key not present in its `$opt = @{ ... }` schema table.
+pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashSet<String> {
+    let mut keys = std::collections::HashSet::new();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+
+    // 1. Scan every `@{ ... }` hashtable literal in options.ps1 and capture top-level `key =` entries
+    //    from any hashtable assigned to `$opt` or containing known Larp option names.
+    let mut i = 0usize;
+    while i + 1 < len {
+        if bytes[i] == b'@' && bytes[i + 1] == b'{' {
+            // Check if preceded on the same statement by `$opt` (case-insensitive)
+            let pre_start = i.saturating_sub(40);
+            let pre = src[pre_start..i].to_ascii_lowercase();
+            let is_opt_table = pre.contains("$opt") || pre.contains("$default");
+
+            let body_start = i + 2;
+            let mut depth = 1i32;
+            let mut j = body_start;
+            let mut in_sq = false;
+            let mut in_dq = false;
+            let mut in_comment = false;
+            let mut block_keys = Vec::new();
+            let mut line_start = body_start;
+
+            let flush_entry = |seg: &str, out: &mut Vec<String>| {
+                // Split statements separated by `;` inside a single line
+                for stmt in seg.split(';') {
+                    let s = stmt.trim();
+                    if s.is_empty() || s.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((lhs, _)) = s.split_once('=') {
+                        let k = lhs
+                            .trim()
+                            .trim_matches(|c| c == '\'' || c == '"')
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !k.is_empty()
+                            && k.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                        {
+                            out.push(k);
+                        }
+                    }
+                }
+            };
+
+            while j < len && depth > 0 {
+                let b = bytes[j];
+                if in_comment {
+                    if b == b'\n' {
+                        in_comment = false;
+                        line_start = j + 1;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if in_sq {
+                    if b == b'\'' {
+                        in_sq = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if in_dq {
+                    if b == b'`' && j + 1 < len {
+                        j += 2;
+                        continue;
+                    }
+                    if b == b'"' {
+                        in_dq = false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                match b {
+                    b'#' => {
+                        if depth == 1 && j > line_start {
+                            flush_entry(&src[line_start..j], &mut block_keys);
+                        }
+                        in_comment = true;
+                    }
+                    b'\'' => in_sq = true,
+                    b'"' => in_dq = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        if depth == 1 && j > line_start {
+                            flush_entry(&src[line_start..j], &mut block_keys);
+                        }
+                        depth -= 1;
+                    }
+                    b'\n' => {
+                        if depth == 1 && j > line_start {
+                            flush_entry(&src[line_start..j], &mut block_keys);
+                        }
+                        line_start = j + 1;
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+
+            let looks_like_schema = is_opt_table
+                || block_keys.iter().any(|k| {
+                    matches!(
+                        k.as_str(),
+                        "stream_budget" | "frame_rate" | "output_size" | "resolution" | "upscaler"
+                    )
+                });
+            if looks_like_schema {
+                for k in block_keys {
+                    keys.insert(k);
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+
+    // 2. Also pick up explicit `$opt['foo']` / `$opt["foo"]` lookups/assignments.
+    for line in src.lines() {
+        let code = line.split('#').next().unwrap_or("");
+        let low = code.to_ascii_lowercase();
+        let mut rest = low.as_str();
+        while let Some(pos) = rest.find("$opt[") {
+            let after = &rest[pos + 5..];
+            if let Some(end) = after.find(']') {
+                let k = after[..end]
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .trim();
+                if !k.is_empty()
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                {
+                    keys.insert(k.to_owned());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+
+    keys
+}
+
+enum OptionsIniSchema {
+    /// Strict `bin\options.ps1` detected — ONLY these keys are accepted by Larp's launcher.
+    StrictAllowed(std::collections::HashSet<String>),
+    /// Strict `bin\options.ps1` detected, but schema couldn't be parsed — never append new keys.
+    StrictPreserveExistingOnly,
+    /// Legacy / custom `launch.ps1` without strict `options.ps1`.
+    Permissive { allow_card_budget: bool },
+}
+
+fn detect_options_ini_schema(options_ini_path: &Path) -> OptionsIniSchema {
+    let Some(larp_root) = options_ini_path.parent() else {
+        return OptionsIniSchema::Permissive {
+            allow_card_budget: true,
+        };
+    };
+    let bin_dir = larp_root.join("bin");
+    let opts_ps1 = bin_dir.join("options.ps1");
+    if let Ok(src) = std::fs::read_to_string(&opts_ps1) {
+        let allowed = parse_allowed_keys_from_options_ps1(&src);
+        if !allowed.is_empty() {
+            return OptionsIniSchema::StrictAllowed(allowed);
+        }
+        return OptionsIniSchema::StrictPreserveExistingOnly;
+    }
+    let launch_ps1 = bin_dir.join("launch.ps1");
+    if let Ok(src) = std::fs::read_to_string(&launch_ps1) {
+        let low = src.to_ascii_lowercase();
+        if low.contains("not an option") {
+            let allowed = parse_allowed_keys_from_options_ps1(&src);
+            if !allowed.is_empty() {
+                return OptionsIniSchema::StrictAllowed(allowed);
+            }
+            return OptionsIniSchema::StrictPreserveExistingOnly;
+        }
+        return OptionsIniSchema::Permissive {
+            allow_card_budget: low.contains("card_budget"),
+        };
+    }
+    OptionsIniSchema::Permissive {
+        allow_card_budget: true,
+    }
+}
+
+fn sanitize_unsupported_options_lines(
+    lines: &mut [String],
+    allowed: &std::collections::HashSet<String>,
+) -> usize {
+    let mut cleaned = 0usize;
+    for line in lines.iter_mut() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        if let Some((k_raw, _)) = t.split_once('=') {
+            let k = k_raw.trim().to_ascii_lowercase();
+            if !k.is_empty() && !allowed.contains(&k) {
+                *line = format!("; [M0-cleaned unsupported key] {t}");
+                cleaned += 1;
+            }
+        }
+    }
+    cleaned
+}
+
+/// Auto-repairs `Larp\options.ini` against `Larp\bin\options.ps1` (if strict Larp `2026.12.05+`),
+/// commenting out any unsupported keys (such as `card_budget = default`) that would cause
+/// `options.ps1` to throw `"not an option"` on launch. Returns the number of cleaned lines.
+pub fn repair_options_ini_at(path: &Path) -> Result<usize, String> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let schema = detect_options_ini_schema(path);
+    let existing =
+        std::fs::read_to_string(path).map_err(|e| format!("read options.ini failed: {e}"))?;
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    let cleaned = match schema {
+        OptionsIniSchema::StrictAllowed(ref allowed) => {
+            sanitize_unsupported_options_lines(&mut lines, allowed)
+        }
+        OptionsIniSchema::StrictPreserveExistingOnly => {
+            let mut n = 0usize;
+            for line in lines.iter_mut() {
+                let t = line.trim();
+                if !t.starts_with(';')
+                    && !t.starts_with('#')
+                    && t.split_once('=')
+                        .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("card_budget"))
+                {
+                    *line = format!("; [M0-cleaned unsupported key] {t}");
+                    n += 1;
+                }
+            }
+            n
+        }
+        OptionsIniSchema::Permissive { .. } => 0,
+    };
+
+    if cleaned > 0 {
+        let mut out = lines.join("\r\n");
+        out.push_str("\r\n");
+        atomic_write_text(path, &out).map_err(|e| format!("write options.ini failed: {e}"))?;
+    }
+    Ok(cleaned)
+}
+
 pub fn sync_options_ini_at(
     path: &Path,
     cfg: &BoostConfig,
@@ -1174,6 +1430,7 @@ pub fn sync_options_ini_at(
         }
     }
 
+    let schema = detect_options_ini_schema(path);
     let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
 
     let eff_stream = if cfg.auto_vram_tuning {
@@ -1354,8 +1611,47 @@ pub fn sync_options_ini_at(
         ]
     };
 
-    for (k, v) in pairs {
-        upsert_ini_key(&mut lines, None, k, &v);
+    match &schema {
+        OptionsIniSchema::StrictAllowed(allowed) => {
+            let cleaned = sanitize_unsupported_options_lines(&mut lines, allowed);
+            if cleaned > 0 {
+                crate::config::append_boost_log(&format!(
+                    "[M0 Mod Menu] Cleaned {cleaned} unsupported options.ini key(s) for strict Larp options.ps1"
+                ));
+            }
+            for (k, v) in pairs {
+                if allowed.contains(&k.to_ascii_lowercase()) {
+                    upsert_ini_key(&mut lines, None, k, &v);
+                }
+            }
+        }
+        OptionsIniSchema::StrictPreserveExistingOnly => {
+            // Defensive fallback: only update active keys already present in options.ini (never append unknown keys!)
+            let present: std::collections::HashSet<String> = lines
+                .iter()
+                .filter_map(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+                        return None;
+                    }
+                    t.split_once('=').map(|(k, _)| k.trim().to_ascii_lowercase())
+                })
+                .collect();
+            for (k, v) in pairs {
+                let kl = k.to_ascii_lowercase();
+                if kl != "card_budget" && present.contains(&kl) {
+                    upsert_ini_key(&mut lines, None, k, &v);
+                }
+            }
+        }
+        OptionsIniSchema::Permissive { allow_card_budget } => {
+            for (k, v) in pairs {
+                if !allow_card_budget && k.eq_ignore_ascii_case("card_budget") {
+                    continue;
+                }
+                upsert_ini_key(&mut lines, None, k, &v);
+            }
+        }
     }
 
     let mut out = lines.join("\r\n");
@@ -1882,6 +2178,68 @@ mod tests {
         assert!(set_amd.contains("upscaler = fsr"));
         assert!(set_amd.contains("frame_generator = fsr"));
         assert!(set_amd.contains("reflex = off"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_options_ps1_blocks_card_budget_and_repairs_broken_ini() {
+        let dir = std::env::temp_dir().join(format!(
+            "m0_strict_opt_ps1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Simulate upstream Larp 2026.12.05+ bin\options.ps1 with strict whitelist (no card_budget/alias_share/etc.)
+        let strict_ps1 = r#"
+$opt = @{
+    frame_rate    = '60'
+    output_size   = '3840x2160'
+    stream_budget = 'default'
+    add_ons       = 'none'
+}
+foreach ($line in Get-Content $Ini) {
+    if (-not $opt.ContainsKey($k)) { throw "${Ini}: not an option: $line" }
+}
+"#;
+        std::fs::write(bin_dir.join("options.ps1"), strict_ps1).unwrap();
+
+        // Simulate a user's options.ini previously polluted with card_budget = default & alias_share = 0
+        let opt_path = dir.join("options.ini");
+        std::fs::write(
+            &opt_path,
+            "; Larp options\r\nframe_rate = 60\r\noutput_size = 3840x2160\r\nstream_budget = default\r\ncard_budget = default\r\nalias_share = 0\r\n",
+        )
+        .unwrap();
+
+        let cleaned = repair_options_ini_at(&opt_path).unwrap();
+        assert_eq!(cleaned, 2);
+        let repaired = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(repaired.contains("frame_rate = 60"));
+        assert!(repaired.contains("; [M0-cleaned unsupported key] card_budget = default"));
+        assert!(repaired.contains("; [M0-cleaned unsupported key] alias_share = 0"));
+
+        // Now run sync_options_ini_at with Cinema/MaxRT preset: must ONLY touch stream_budget and NEVER re-add card_budget/alias_share!
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 5090".into(), 32_600);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw);
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+
+        let after = std::fs::read_to_string(&opt_path).unwrap();
+        for line in after.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+                continue;
+            }
+            let k = t.split_once('=').unwrap().0.trim().to_ascii_lowercase();
+            assert!(
+                matches!(k.as_str(), "frame_rate" | "output_size" | "stream_budget" | "add_ons"),
+                "Unexpected unsupported key written to strict options.ini: {line}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
