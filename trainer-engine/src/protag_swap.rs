@@ -112,6 +112,12 @@ static PENDING_RETRY_COUNT: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new
 static PENDING_RETRY_AT_MS: [AtomicU64; LEADS] = [AtomicU64::new(0), AtomicU64::new(0)];
 static PENDING_FILES_SYNC: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 static PENDING_STANDIN_SYNC: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Explicit reapply request set by UI toggles/resets so toggling Mod OFF or picking
+/// "Lucia (herself)" / "Reset Both to Default" NEVER gets skipped by `seen` deduplication!
+static FORCE_REAPPLY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Worker-thread `BUILD_PED` deferred revert check: when a reverted lead spawns on a worker
+/// thread with an uncached composed outfit, stores the 12B handle for main-thread inspection.
+static PENDING_REVERT_CHECK: [Mutex<Option<[u8; 12]>>; LEADS] = [Mutex::new(None), Mutex::new(None)];
 
 fn now_ms() -> u64 {
     let t0 = START_EPOCH.get_or_init(Instant::now);
@@ -320,6 +326,8 @@ pub fn init(trainer_dir: &Path) {
 pub fn set_enabled(on: bool) {
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     RESTORE.store(!on, Relaxed);
+    FORCE_REAPPLY[0].store(true, Relaxed);
+    FORCE_REAPPLY[1].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
     log_line(&format!("ui: mod {}", if on { "ON" } else { "OFF" }));
@@ -336,6 +344,7 @@ pub fn cycle_character(lead: usize, delta: i32) -> &'static str {
     if r[next].key != 0 {
         SWAPPED[l].store(true, Relaxed);
     }
+    FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
     log_line(&format!("ui: {} plays as {}", ["Lucia", "Jason"][l], r[next].name));
@@ -355,6 +364,7 @@ pub fn cycle_look(lead: usize, delta: i32) -> Option<(usize, usize)> {
     LOOK[l].store(next, Relaxed);
     // Keeping a picked outfit switches that lead's wardrobe OFF so the game doesn't overwrite it.
     WARDROBE[l].store(0, Relaxed);
+    FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
     log_line(&format!("ui: {}'s outfit -> {next}", ["Lucia", "Jason"][l]));
@@ -397,6 +407,8 @@ pub fn reset_both_to_default() {
     LOOK[1].store(0, Relaxed);
     PLACES.store(false, Relaxed);
     RESTORE.store(false, Relaxed);
+    FORCE_REAPPLY[0].store(true, Relaxed);
+    FORCE_REAPPLY[1].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
     log_line("ui: reset both protagonists to default");
@@ -860,6 +872,7 @@ mod win_impl {
     const NO_MODEL: u32 = 0x3f_ffff;
 
     const LOCAL_PLAYER: usize = 0x0ab5_6e38;
+    const PED_POOL: usize = 0x0abb_6918;
     const CREATE_PLAYER: usize = 0x0267_38d0;
     const CREATE_PLAYER_PROLOGUE: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00];
     const APPLY_OUTFIT: usize = 0x0277_8520;
@@ -1019,6 +1032,65 @@ mod win_impl {
 
     fn local_player() -> u64 {
         mem_u64(at(LOCAL_PLAYER)).unwrap_or(0)
+    }
+
+    /// Scans both `local_player()` AND `ped_pool` (`0x0abb_6918`) for EVERY live `CPed*` whose
+    /// `CModelInfo*` (`[ped + 0x20]`) equals `record` — so reverting or restyling companion Lucia
+    /// while playing as Jason (or companion Jason while playing as Lucia) takes effect LIVE!
+    fn find_live_lead_peds(record: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        if record < 0x1_0000 {
+            return out;
+        }
+        let player = local_player();
+        if player >= 0x1_0000 && mem_u64(player as usize + 0x20) == Some(record) {
+            out.push(player);
+        }
+        let Some(pool) = mem_u64(at(PED_POOL)).filter(|&p| p >= 0x1_0000) else {
+            return out;
+        };
+        let (Some(storage), Some(elem_size), Some(max_count), Some(flags_ptr)) = (
+            mem_u64(pool as usize),
+            mem_u32(pool as usize + 0x08),
+            mem_u32(pool as usize + 0x0c),
+            mem_u64(pool as usize + 0x28),
+        ) else {
+            return out;
+        };
+        if storage < 0x1_0000
+            || flags_ptr < 0x1_0000
+            || !(64..=32_768).contains(&elem_size)
+            || max_count == 0
+            || max_count > 4096
+        {
+            return out;
+        }
+        let valid_mask = mem_u32(pool as usize + 0x30).unwrap_or(0);
+        let elem = u64::from(elem_size);
+        for idx in 0..u64::from(max_count) {
+            let Some(fl) = mem_u32((flags_ptr + idx * 4) as usize) else {
+                continue;
+            };
+            let live = if valid_mask != 0 {
+                (fl & valid_mask) == valid_mask
+            } else {
+                fl != 0
+            };
+            if !live {
+                continue;
+            }
+            let ped = storage + idx * elem;
+            if ped == player || out.contains(&ped) {
+                continue;
+            }
+            if mem_u64(ped as usize + 0x20) == Some(record) {
+                out.push(ped);
+                if out.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     type DefaultLook = unsafe extern "C" fn(*mut u8, u32, u32);
@@ -1194,10 +1266,8 @@ mod win_impl {
             if !is_main_thread() {
                 return false;
             }
-            let player = local_player();
-            if player == 0
-                || mem_u64(player as usize + 0x20) != Some(self.record.load(Relaxed) as u64)
-            {
+            let targets = find_live_lead_peds(self.record.load(Relaxed) as u64);
+            if targets.is_empty() {
                 return true;
             }
             let (record_of_fn, dress_fn): (OutfitRecordOf, Dress) = unsafe {
@@ -1210,24 +1280,38 @@ mod win_impl {
             let Some(token) = mem_u64(record + 0x3d8).filter(|_| record >= 0x1_0000) else {
                 return false;
             };
-            let blocks = [[0u8; 32]; 2];
-            let done = unsafe {
-                dress_fn(
-                    player,
-                    look_ptr as *const u8,
-                    2,
-                    token,
-                    blocks[0].as_ptr(),
-                    blocks[1].as_ptr(),
-                )
-            };
-            let taken = done != 0;
+            #[repr(C, align(32))]
+            struct Zero32([u8; 32]);
+            let block0 = Zero32([0u8; 32]);
+            let block1 = Zero32([0u8; 32]);
+            let player = local_player();
+            let mut all_taken = true;
+            let mut world_hits = 0usize;
+            for ped in targets {
+                if ped != player {
+                    world_hits += 1;
+                }
+                let done = unsafe {
+                    dress_fn(
+                        ped,
+                        look_ptr as *const u8,
+                        2,
+                        token,
+                        block0.0.as_ptr(),
+                        block1.0.as_ptr(),
+                    )
+                };
+                if done == 0 {
+                    all_taken = false;
+                }
+            }
+            let scope = if world_hits > 0 { " (incl. world ped)" } else { "" };
             log_line(&format!(
-                "dress {} ({what}): {}",
+                "dress {} ({what}){scope}: {}",
                 self.name,
-                if taken { "taken" } else { "deferred" }
+                if all_taken { "taken" } else { "deferred" }
             ));
-            taken
+            all_taken
         }
 
         fn put_on(&self) {
@@ -1297,7 +1381,20 @@ mod win_impl {
                 if !composed || own == 0 || !swapped(self.index) {
                     return None;
                 }
-                let pieces = look_pieces(appearance)?;
+                let Some(pieces) = look_pieces(appearance) else {
+                    // Worker thread (`BUILD_PED`) cannot allocate RAGE9 outfit state to inspect an
+                    // uncached composed look — hand the 12B handle to main-thread `tick()` so a
+                    // saved swapped NPC outfit (e.g. Mandy on Lucia) is still cleanly reverted!
+                    if !is_main_thread() {
+                        let mut h12 = [0u8; 12];
+                        if mem_bytes(appearance as usize, &mut h12)
+                            && let Ok(mut slot) = PENDING_REVERT_CHECK[self.index].try_lock()
+                        {
+                            *slot = Some(h12);
+                        }
+                    }
+                    return None;
+                };
                 if self.index == 0 {
                     if lucias_body(&pieces) || part_of_hers(&pieces) {
                         return None;
@@ -1663,6 +1760,35 @@ mod win_impl {
             if PENDING_STANDIN_SYNC[i].swap(false, Relaxed) && lead.played() {
                 lead.stand_in_files();
             }
+            // Inspect any uncached composed appearance seen by `BUILD_PED` on a worker thread
+            // while this lead is reverted to default; if it's an old swapped NPC outfit (e.g. Mandy),
+            // force a clean main-thread `take_off()` revert!
+            let deferred_h12 = PENDING_REVERT_CHECK[i]
+                .try_lock()
+                .ok()
+                .and_then(|mut slot| slot.take());
+            if let Some(h12) = deferred_h12
+                && !lead.is_ready_to_wear()
+                && swapped(i)
+                && lead.known()
+            {
+                let own = lead.own_look.load(Relaxed) as u64;
+                if own != 0
+                    && let Some(pieces) = look_pieces(h12.as_ptr() as u64)
+                {
+                    let needs_revert = if i == 0 {
+                        !lucias_body(&pieces) && !part_of_hers(&pieces)
+                    } else {
+                        look_pieces(own).is_some_and(|whole| {
+                            let held = whole.iter().filter(|p| pieces.contains(p)).count();
+                            !whole.is_empty() && held * 3 < whole.len() * 2
+                        })
+                    };
+                    if needs_revert {
+                        FORCE_REAPPLY[i].store(true, Relaxed);
+                    }
+                }
+            }
         }
 
         let last_edit = LAST_UI_EDIT_MS.load(Relaxed);
@@ -1681,31 +1807,40 @@ mod win_impl {
             let i = lead.index;
             let key = character(i).key;
             let now_tuple = (key, look(i), restore() || key == 0);
+            let forced = FORCE_REAPPLY[i].load(Relaxed);
             let before = {
                 let Ok(mut seen) = lead.seen.lock() else {
                     continue;
                 };
                 if seen.is_none() {
-                    // Initial session startup: prepare saved INI character on main thread cleanly.
+                    // Initial session startup: ALWAYS resolve `own_look`/`record` for BOTH leads
+                    // so `worn()` and live reverts work immediately even when booting with `mod=off`
+                    // or `lucia=lucia` on a savegame that saved a swapped NPC outfit!
                     *seen = Some(now_tuple);
                     drop(seen);
-                    if !now_tuple.2 && lead.other.load(Relaxed) != key && lead.known() {
+                    let known = lead.known();
+                    if !now_tuple.2 && lead.other.load(Relaxed) != key && known {
                         let _ = lead.prepare_on_main_thread();
+                        applied_any = true;
+                        break;
+                    } else if now_tuple.2 && swapped(i) && known {
+                        lead.take_off();
                         applied_any = true;
                         break;
                     }
                     continue;
                 }
-                if *seen == Some(now_tuple) {
+                if *seen == Some(now_tuple) && !forced {
                     continue;
                 }
                 seen.replace(now_tuple)
             };
             let Some(before) = before else { continue };
+            FORCE_REAPPLY[i].store(false, Relaxed);
             applied_any = true;
             PENDING_RETRY_COUNT[i].store(0, Relaxed);
             if now_tuple.2 {
-                if !before.2 {
+                if !before.2 || forced {
                     lead.take_off();
                 }
             } else if lead.prepare_on_main_thread() {
@@ -1896,6 +2031,16 @@ mod tests {
         assert_eq!(character(0).id, "lucia");
         assert_eq!(character(1).id, "jason");
         assert!(!swap_places());
+        // Explicit revert/toggle actions must arm `FORCE_REAPPLY` so live world companion peds
+        // (e.g. Lucia standing next to Jason) are ALWAYS redressed even if `seen` already matched!
+        assert!(FORCE_REAPPLY[0].swap(false, Relaxed));
+        assert!(FORCE_REAPPLY[1].swap(false, Relaxed));
+        set_enabled(false);
+        assert!(FORCE_REAPPLY[0].swap(false, Relaxed));
+        assert!(FORCE_REAPPLY[1].swap(false, Relaxed));
+        set_enabled(true);
+        assert!(FORCE_REAPPLY[0].swap(false, Relaxed));
+        assert!(FORCE_REAPPLY[1].swap(false, Relaxed));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

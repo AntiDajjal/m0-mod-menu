@@ -4194,6 +4194,20 @@ static PED_FACTORY_IS_LOADED_RVA: AtomicU64 = AtomicU64::new(0);
 static PED_FACTORY_PICK_OUTFIT_RVA: AtomicU64 = AtomicU64::new(0);
 static PED_FACTORY_PROTAG0: AtomicU64 = AtomicU64::new(0);
 static PED_FACTORY_PROTAG1: AtomicU64 = AtomicU64::new(0);
+/// v1.3.7: Self-validating null-guard inline hook on `0x67E470` (prevents `0xC0000005` at
+/// `0x67E4A7: test byte ptr [rax+10h], 10h` when ECS ped component `0x12` (`0x4E59150`) returns NULL).
+static PED_COMP12_GUARD_HOOK: Mutex<Option<ActiveInlineHook14>> = Mutex::new(None);
+static PED_COMP12_GUARD_TRAMP: AtomicUsize = AtomicUsize::new(0);
+static PED_COMP12_GUARD_FN1: AtomicUsize = AtomicUsize::new(0);
+static PED_COMP12_GUARD_FN2: AtomicUsize = AtomicUsize::new(0);
+static DIAG_PED_COMP12_NULL_PREVENTED: AtomicU64 = AtomicU64::new(0);
+/// v1.3.7: Preserved original story protagonist `CPed*` while morphed into an animal or NPC skin,
+/// preventing `destroy(orig_ped, 0)` from nulling Mobile Phone / story script protagonist handles!
+static SAVED_ORIG_HUMAN_PED: AtomicU64 = AtomicU64::new(0);
+/// v1.3.7: Deferred temporary ped destruction queue `(ped_ptr, ticks_remaining)` so old swapped peds
+/// are hidden immediately and torn down safely 35 ticks later after post-swap callbacks finish.
+static DEFERRED_DESTROY_PEDS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+static HAS_DEFERRED_DESTROY_PEDS: AtomicBool = AtomicBool::new(false);
 static INSPECTED_PARTS: Mutex<Vec<trainer::SavedMetaPedPart>> = Mutex::new(Vec::new());
 static INSPECTED_PARTS_COUNT: AtomicUsize = AtomicUsize::new(0);
 static INSPECTED_PARTS_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -5213,6 +5227,9 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     install_skin_mtx_hook(base, rvas);
     // Install optional reversible `CTimeCycle` Sky Color hook (`sky_tc_apply_callsite`).
     install_sky_tc_hook(base, rvas);
+    // v1.3.7: Install self-validating null-guard on ECS ped comp `0x12` mode query (`0x67E470`)
+    // so animal swaps (e.g. Alpine Goat) and deferred ped teardowns never crash at `0x67E4A7`.
+    install_ped_comp12_guard(base);
     Ok(())
 }
 
@@ -6581,6 +6598,12 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_METAPED_WORK.store(false, Ordering::Relaxed);
     PERM_SKIN_ACTIVE.store(false, Ordering::Relaxed);
     uninstall_ped_factory_hook();
+    uninstall_ped_comp12_guard();
+    SAVED_ORIG_HUMAN_PED.store(0, Ordering::Release);
+    HAS_DEFERRED_DESTROY_PEDS.store(false, Ordering::Release);
+    if let Ok(mut q) = DEFERRED_DESTROY_PEDS.lock() {
+        q.clear();
+    }
     uninstall_appearance_swap_hooks(h.base, &h.rvas);
     release_all_pinned_anim_dicts(h.base, &h.rvas);
     let mut pin_tok = PERM_SKIN_PIN_TOKEN.swap(0, Ordering::AcqRel);
@@ -7090,6 +7113,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || (REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) && tick % 120 == 0)
         || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
         || ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
+        || HAS_DEFERRED_DESTROY_PEDS.load(Ordering::Relaxed)
         || (R3_RANDOM_VOICE_ON.load(Ordering::Relaxed)
             && !BRIDGE.menu_open.load(Ordering::Relaxed)
             && ((BRIDGE.pad_buttons.load(Ordering::Relaxed) & PAD_R3) != 0
@@ -8569,6 +8593,9 @@ fn step_extra_powers_and_photo_freeze(
                 apply_instant_refill_weapon_ammo(base, rvas);
             }
         }
+    }
+    if HAS_DEFERRED_DESTROY_PEDS.load(Ordering::Relaxed) {
+        step_deferred_destroy_peds(base, rvas);
     }
     let paint_left = VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed);
     if paint_left > 0 {
@@ -14997,6 +15024,10 @@ fn apply_clear_area_budgeted(
     if let Ok(bgs) = BODYGUARDS.try_lock() {
         exclude.extend(bgs.iter().copied());
     }
+    let stashed_orig = SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire);
+    if stashed_orig > 0x10000 {
+        exclude.push(stashed_orig);
+    }
     let destroy: extern "system" fn(u64, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
     let mut deleted = 0u64;
@@ -17721,6 +17752,14 @@ fn finish_ped_spawn_now(
 
     if role == 5 || role == 7 {
         // Live Player Skin / Animal Model Swap (`change_player_ped_mgr` / `ChangePlayerPed`)!
+        // Clear any stale stashed protagonist pointer if a mission/reload already despawned it.
+        let prev_stashed = SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire);
+        if prev_stashed > 0x10000
+            && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, prev_stashed)
+        {
+            SAVED_ORIG_HUMAN_PED.store(0, Ordering::Release);
+        }
+        let was_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
         // Capture & cache the original protagonist interaction profile ID once BEFORE any swap
         // (both human AND animal!) so `Protagonist -> Animal -> Human NPC` preserves Greetings & Taunts!
         let live_protag_id = if rvas.fn_get_protag_mgr != 0 {
@@ -17743,9 +17782,7 @@ fn finish_ped_spawn_now(
         } else {
             ORIG_PROTAG_ID.load(Ordering::Relaxed)
         };
-        if KEEP_WEAPONS_ON_SWAP.load(Ordering::Relaxed)
-            && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
-        {
+        if KEEP_WEAPONS_ON_SWAP.load(Ordering::Relaxed) && !was_animal {
             snapshot_player_weapons_before_swap(base, rvas);
         }
         if rvas.fn_clear_ped_tasks != 0 {
@@ -17759,6 +17796,7 @@ fn finish_ped_spawn_now(
             set_own(new_ped, 6);
         }
         let mut ok = 0u8;
+        let mut used_mgr = false;
         if role == 7
             && rvas.fn_get_player_swap_mgr != 0
             && rvas.fn_change_player_ped_mgr != 0
@@ -17772,6 +17810,9 @@ fn finish_ped_spawn_now(
                     std::mem::transmute((base + rvas.fn_change_player_ped_mgr) as usize)
                 };
                 ok = change_mgr(swap_mgr, new_ped, 0, 1, 0);
+                if ok != 0 {
+                    used_mgr = true;
+                }
             }
         }
         if ok == 0 && rvas.fn_change_player_ped != 0 {
@@ -17780,24 +17821,29 @@ fn finish_ped_spawn_now(
                 unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
             ok = change_fn(ped, new_ped, 0, 1);
         }
-        if rvas.fn_post_swap_flag != 0 {
-            let flag_fn: extern "system" fn() =
-                unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
-            flag_fn();
-        }
-        if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
-            let get_mgr: extern "system" fn() -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
-            let mgr = get_mgr();
-            if mgr > 0x10000 {
-                let commit_mgr: extern "system" fn(u64) = unsafe {
-                    std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize)
-                };
-                commit_mgr(mgr);
+        // `change_player_ped_mgr` (`0x284a940` -> `0x1eba830`) already invokes `post_swap_flag`,
+        // `post_swap_mgr_commit`, and `ped_refresh_post_swap` internally — skip duplicate calls!
+        if !used_mgr {
+            if rvas.fn_post_swap_flag != 0 {
+                let flag_fn: extern "system" fn() =
+                    unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
+                flag_fn();
+            }
+            if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
+                let get_mgr: extern "system" fn() -> u64 =
+                    unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
+                let mgr = get_mgr();
+                if mgr > 0x10000 {
+                    let commit_mgr: extern "system" fn(u64) = unsafe {
+                        std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize)
+                    };
+                    commit_mgr(mgr);
+                }
             }
         }
         if ok != 0 {
-            if rvas.fn_ped_refresh_post_swap != 0
+            if !used_mgr
+                && rvas.fn_ped_refresh_post_swap != 0
                 && let Some(new_eid) =
                     trainer::safe_read::<u32>((new_ped + rvas.ped_entity_id) as usize)
             {
@@ -17855,13 +17901,20 @@ fn finish_ped_spawn_now(
             }
             CURRENT_PLAYER_SKIN_HASH64.store(hash64, Ordering::Relaxed);
             sync_ped_default_unarmed_weapon(base, rvas, new_ped);
-            if rvas.fn_destroy_entity != 0
-                && ped != new_ped
-                && read_local_ped(base, rvas) == Some(new_ped)
-            {
-                let destroy: extern "system" fn(u64, u8) =
-                    unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
-                destroy(ped, 0);
+            // NEVER destroy the original story protagonist `CPed*` (destroying it nulls Mobile Phone
+            // script `0x5b5eeffe` handles -> `0x3de5770` and breaks protagonist-swap dressing!), and
+            // NEVER synchronously destroy replaced animal/NPC peds on the swap tick (which tears down
+            // ECS Component `0x12` while post-swap callbacks are still pending!).
+            if ped != new_ped && read_local_ped(base, rvas) == Some(new_ped) {
+                let preserve_story_human = !was_animal
+                    && SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) == 0
+                    && ped_has_metaped(base, rvas, ped);
+                if preserve_story_human {
+                    SAVED_ORIG_HUMAN_PED.store(ped, Ordering::Release);
+                    stash_ped_safely(base, rvas, ped);
+                } else {
+                    schedule_deferred_ped_destroy(base, rvas, ped, 35);
+                }
             }
             PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
         }
@@ -26753,6 +26806,398 @@ fn uninstall_ped_factory_hook() {
     }
 }
 
+/// RVA of the unguarded ECS ped component `0x12` mode query in `game_scarlett_master`:
+/// `0x67E470` NULL-checks `0x501D0A0`, then calls `0x4E59150` WITHOUT a NULL check and executes
+/// `0x67E4A7: test byte ptr [rax+10h], 10h` -> `0xC0000005` on animal swaps (e.g. Alpine Goat)
+/// or freshly torn-down peds!
+const PED_COMP12_MODE_FN_RVA: u64 = 0x67E470;
+const PED_COMP12_EXPECTED_PROLOGUE: [u8; 14] = [
+    0x56, // push rsi
+    0x48, 0x83, 0xEC, 0x20, // sub rsp, 0x20
+    0x80, 0x79, 0x30, 0x03, // cmp byte ptr [rcx+0x30], 3
+    0x74, 0x08, // je +8
+    0xB0, 0x01, // mov al, 1
+    0x48, // first byte of `add rsp, 0x20`
+];
+const PED_COMP12_CALL1_OFF: usize = 0x1C; // E8 rel32 -> 0x501D0A0
+const PED_COMP12_CALL2_OFF: usize = 0x32; // E8 rel32 -> 0x4E59150
+const PED_COMP12_TEST_OFF: usize = 0x37; // F6 40 10 10: test byte ptr [rax+10h], 10h
+const PED_COMP12_EXPECTED_TEST: [u8; 4] = [0xF6, 0x40, 0x10, 0x10];
+
+/// Zero-syscall null-safe replacement for `0x67E470`: identical behavior for all live peds with
+/// ECS component `0x12`, and returns `1` cleanly instead of faulting `[0x10]` when `0x4E59150`
+/// returns NULL!
+extern "system" fn safe_ped_comp12_mode_detour(ent: u64) -> u8 {
+    if ent <= 0x10000 {
+        return 1;
+    }
+    // SAFETY: Caller passes a live `CEntity*`; matches vanilla `cmp byte ptr [rcx+30h], 3`.
+    let ent_type = unsafe { *((ent + 0x30) as *const u8) };
+    if ent_type != 3 {
+        return 1;
+    }
+    // SAFETY: Matches vanilla `mov ecx, dword ptr [rcx+9Ch]`.
+    let ent_id = unsafe { *((ent + 0x9C) as *const u32) };
+    let fn1 = PED_COMP12_GUARD_FN1.load(Ordering::Relaxed);
+    if fn1 > 0x10000 {
+        let lookup1: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(fn1) };
+        let c1 = lookup1(ent_id);
+        if c1 > 0x10000 {
+            let flag1 = unsafe { *((c1 + 0x6A) as *const u8) };
+            if flag1 != 0 {
+                return 3;
+            }
+        }
+    }
+    let fn2 = PED_COMP12_GUARD_FN2.load(Ordering::Relaxed);
+    if fn2 <= 0x10000 {
+        return 1;
+    }
+    let lookup2: extern "system" fn(u32) -> u64 = unsafe { std::mem::transmute(fn2) };
+    let c2 = lookup2(ent_id);
+    if c2 <= 0x10000 {
+        DIAG_PED_COMP12_NULL_PREVENTED.fetch_add(1, Ordering::Relaxed);
+        return 1;
+    }
+    let flags2 = unsafe { *((c2 + 0x10) as *const u8) };
+    if (flags2 & 0x10) != 0 { 3 } else { 1 }
+}
+
+/// Self-validating installer for the ECS component `0x12` null-guard hook.
+/// Verifies all 14 prologue bytes, both `E8 rel32` call opcodes, and `F6 40 10 10` at `+0x37`
+/// before touching executable memory; safely skips on any unrecognized build.
+fn install_ped_comp12_guard_at(target: usize) -> Result<(), &'static str> {
+    if target <= 0x10000 {
+        return Err("Invalid ped comp12 target");
+    }
+    let Some(prol) = trainer::safe_read::<[u8; 14]>(target) else {
+        return Err("Ped comp12 prologue unreadable");
+    };
+    if prol != PED_COMP12_EXPECTED_PROLOGUE {
+        return Err("Ped comp12 prologue mismatch");
+    }
+    if trainer::safe_read::<u8>(target + PED_COMP12_CALL1_OFF) != Some(0xE8)
+        || trainer::safe_read::<u8>(target + PED_COMP12_CALL2_OFF) != Some(0xE8)
+    {
+        return Err("Ped comp12 call opcodes mismatch");
+    }
+    let Some(test_ins) = trainer::safe_read::<[u8; 4]>(target + PED_COMP12_TEST_OFF) else {
+        return Err("Ped comp12 test instruction unreadable");
+    };
+    if test_ins != PED_COMP12_EXPECTED_TEST {
+        return Err("Ped comp12 test instruction mismatch");
+    }
+    let Some(rel1) = trainer::safe_read::<i32>(target + PED_COMP12_CALL1_OFF + 1) else {
+        return Err("Ped comp12 call1 rel32 unreadable");
+    };
+    let Some(rel2) = trainer::safe_read::<i32>(target + PED_COMP12_CALL2_OFF + 1) else {
+        return Err("Ped comp12 call2 rel32 unreadable");
+    };
+    let fn1 = ((target + PED_COMP12_CALL1_OFF + 5) as isize + rel1 as isize) as usize;
+    let fn2 = ((target + PED_COMP12_CALL2_OFF + 5) as isize + rel2 as isize) as usize;
+    if fn1 <= 0x10000 || fn2 <= 0x10000 {
+        return Err("Ped comp12 resolved call targets invalid");
+    }
+    PED_COMP12_GUARD_FN1.store(fn1, Ordering::Release);
+    PED_COMP12_GUARD_FN2.store(fn2, Ordering::Release);
+    let mut slot = PED_COMP12_GUARD_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+    let res = install_inline_hook_14(
+        target,
+        &PED_COMP12_EXPECTED_PROLOGUE,
+        safe_ped_comp12_mode_detour as *const () as usize,
+        &mut slot,
+        &PED_COMP12_GUARD_TRAMP,
+    );
+    if res.is_err() {
+        PED_COMP12_GUARD_FN1.store(0, Ordering::Release);
+        PED_COMP12_GUARD_FN2.store(0, Ordering::Release);
+    }
+    res
+}
+
+fn install_ped_comp12_guard(base: u64) {
+    if base > 0x10000 {
+        let _ = install_ped_comp12_guard_at((base + PED_COMP12_MODE_FN_RVA) as usize);
+    }
+}
+
+fn uninstall_ped_comp12_guard() {
+    if let Ok(mut slot) = PED_COMP12_GUARD_HOOK.lock() {
+        uninstall_inline_hook_14(&mut slot, &PED_COMP12_GUARD_TRAMP);
+    }
+    PED_COMP12_GUARD_FN1.store(0, Ordering::Release);
+    PED_COMP12_GUARD_FN2.store(0, Ordering::Release);
+}
+
+/// Stashes the original story protagonist `CPed*` invisibly, collision-free, invincible, frozen,
+/// and mission-owned while the player is morphed into an animal or NPC skin so Mobile Phone and
+/// story scripts never lose their live protagonist entity handle!
+fn stash_ped_safely(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped <= 0x10000 {
+        return;
+    }
+    if rvas.fn_ped_set_mission_owner != 0 {
+        let set_own: extern "system" fn(u64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_set_mission_owner) as usize) };
+        set_own(ped, 6);
+    }
+    let _ = call_damage_proof(base, rvas, ped, true);
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(ped, 0, 1, 1);
+    }
+    if rvas.fn_set_entity_alpha != 0 {
+        let set_alpha: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        set_alpha(ped, 0, 0);
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(ped);
+    }
+}
+
+/// Restores physics, collision, visibility, position/facing, and god-mode flag on a stashed
+/// story protagonist `CPed*` before swapping player control back into it.
+fn unstash_ped_safely(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    dest: Option<([f32; 3], ([f32; 3], [f32; 3]))>,
+    god_on: bool,
+) {
+    if ped <= 0x10000 {
+        return;
+    }
+    if rvas.fn_phys_unfreeze != 0 {
+        let unfreeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+        unfreeze(ped);
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(ped, 1, 1, 1);
+    }
+    if rvas.fn_reset_entity_alpha != 0 {
+        let reset_alpha: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+        reset_alpha(ped);
+    }
+    if let Some((pos, basis)) = dest {
+        let _ = teleport_entity_native(base, rvas, ped, pos, Some(basis), true);
+    }
+    let _ = call_damage_proof(base, rvas, ped, god_on);
+}
+
+/// Pure helper advancing deferred ped-destroy timers and returning ready-to-destroy pointers
+/// while guaranteeing `protected_ped` (the stashed story protagonist) is NEVER returned!
+fn tick_deferred_destroy_queue(
+    queue: &mut Vec<(u64, u32)>,
+    protected_ped: u64,
+    local_ped: Option<u64>,
+) -> Vec<u64> {
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < queue.len() {
+        let (ped, ticks) = queue[i];
+        if ped <= 0x10000 || ped == protected_ped || local_ped == Some(ped) {
+            queue.swap_remove(i);
+            continue;
+        }
+        if ticks <= 1 {
+            ready.push(ped);
+            queue.swap_remove(i);
+        } else {
+            queue[i].1 = ticks - 1;
+            i += 1;
+        }
+    }
+    ready
+}
+
+/// Immediately hides, freezes, and disables collision on a replaced temporary ped, then schedules
+/// `destroy(ped, 0)` after `delay_ticks` so pending post-swap engine callbacks complete cleanly.
+fn schedule_deferred_ped_destroy(base: u64, rvas: &RvaTable, ped: u64, delay_ticks: u32) {
+    if ped <= 0x10000 || ped == SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) {
+        return;
+    }
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(ped);
+    }
+    if rvas.fn_set_entity_collision != 0 {
+        let set_col: extern "system" fn(u64, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_collision) as usize) };
+        set_col(ped, 0, 1, 1);
+    }
+    if rvas.fn_set_entity_alpha != 0 {
+        let set_alpha: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_alpha) as usize) };
+        set_alpha(ped, 0, 0);
+    }
+    if rvas.fn_phys_freeze != 0 {
+        let freeze: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
+        freeze(ped);
+    }
+    if let Ok(mut q) = DEFERRED_DESTROY_PEDS.lock() {
+        if !q.iter().any(|&(p, _)| p == ped) {
+            q.push((ped, delay_ticks.max(1)));
+        }
+        HAS_DEFERRED_DESTROY_PEDS.store(true, Ordering::Release);
+    }
+}
+
+fn step_deferred_destroy_peds(base: u64, rvas: &RvaTable) {
+    let protected = SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire);
+    let local_ped = read_local_ped(base, rvas);
+    let ready = match DEFERRED_DESTROY_PEDS.try_lock() {
+        Ok(mut q) => {
+            let ready = tick_deferred_destroy_queue(&mut q, protected, local_ped);
+            if q.is_empty() {
+                HAS_DEFERRED_DESTROY_PEDS.store(false, Ordering::Release);
+            }
+            ready
+        }
+        Err(_) => return,
+    };
+    if ready.is_empty() || rvas.fn_destroy_entity == 0 {
+        return;
+    }
+    let destroy: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+    for ped in ready {
+        if ped != protected
+            && read_local_ped(base, rvas) != Some(ped)
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        {
+            destroy(ped, 0);
+        }
+    }
+}
+
+/// Swaps player control straight back into the preserved original story protagonist `CPed*`
+/// (if still live in `ped_pool`), avoiding spawning a disconnected clone that breaks Mobile Phone
+/// and Protagonist Swap scripts!
+fn restore_stashed_original_human_ped(base: u64, rvas: &RvaTable) -> bool {
+    let saved = SAVED_ORIG_HUMAN_PED.swap(0, Ordering::AcqRel);
+    if saved <= 0x10000 {
+        return false;
+    }
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, saved) {
+        return false;
+    }
+    let Some(cur_ped) = read_local_ped(base, rvas) else {
+        return false;
+    };
+    let god_on = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) != 0;
+    if cur_ped == saved {
+        unstash_ped_safely(base, rvas, saved, None, god_on);
+        IS_ANIMAL_PLAYER.store(false, Ordering::Relaxed);
+        return true;
+    }
+    let dest = trainer::read_entity_basis_and_pos(cur_ped, rvas)
+        .map(|(r, f, _u, p)| ([p[0], p[1], p[2] + 0.05], (r, f)));
+    unstash_ped_safely(base, rvas, saved, dest, god_on);
+
+    if rvas.fn_clear_ped_tasks != 0 {
+        let clr: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
+        clr(cur_ped);
+    }
+    let mut ok = 0u8;
+    let mut used_mgr = false;
+    if rvas.fn_get_player_swap_mgr != 0 && rvas.fn_change_player_ped_mgr != 0 {
+        let get_mgr: extern "system" fn() -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_player_swap_mgr) as usize) };
+        let swap_mgr = get_mgr();
+        if swap_mgr > 0x10000 {
+            let change_mgr: extern "system" fn(u64, u64, u8, u8, u8) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_change_player_ped_mgr) as usize) };
+            ok = change_mgr(swap_mgr, saved, 0, 1, 0);
+            if ok != 0 {
+                used_mgr = true;
+            }
+        }
+    }
+    if ok == 0 && rvas.fn_change_player_ped != 0 {
+        let change_fn: extern "system" fn(u64, u64, u8, u8) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_change_player_ped) as usize) };
+        ok = change_fn(cur_ped, saved, 0, 1);
+    }
+    if !used_mgr {
+        if rvas.fn_post_swap_flag != 0 {
+            let flag_fn: extern "system" fn() =
+                unsafe { std::mem::transmute((base + rvas.fn_post_swap_flag) as usize) };
+            flag_fn();
+        }
+        if rvas.fn_get_post_swap_mgr != 0 && rvas.fn_post_swap_mgr_commit != 0 {
+            let get_mgr: extern "system" fn() -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_post_swap_mgr) as usize) };
+            let mgr = get_mgr();
+            if mgr > 0x10000 {
+                let commit_mgr: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_post_swap_mgr_commit) as usize) };
+                commit_mgr(mgr);
+            }
+        }
+    }
+    if ok == 0 {
+        stash_ped_safely(base, rvas, saved);
+        SAVED_ORIG_HUMAN_PED.store(saved, Ordering::Release);
+        return false;
+    }
+    if !used_mgr
+        && rvas.fn_ped_refresh_post_swap != 0
+        && let Some(new_eid) = trainer::safe_read::<u32>((saved + rvas.ped_entity_id) as usize)
+    {
+        let ref_fn: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_refresh_post_swap) as usize) };
+        ref_fn(new_eid);
+    }
+    if rvas.fn_replenish_ped_health != 0 {
+        let heal: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_replenish_ped_health) as usize) };
+        heal(saved);
+    }
+    if rvas.fn_ped_replenish_special_cores != 0 {
+        let cores: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
+        cores(saved);
+    }
+    if rvas.fn_reset_entity_alpha != 0 {
+        let reset_alpha: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_reset_entity_alpha) as usize) };
+        reset_alpha(saved);
+    }
+    POST_SWAP_SETTLE_TICKS.store(15, Ordering::Relaxed);
+    let saved_protag_id = ORIG_PROTAG_ID.load(Ordering::Relaxed);
+    if saved_protag_id != 0 {
+        restore_player_greetings_and_taunts(base, rvas, saved_protag_id);
+    }
+    IS_ANIMAL_PLAYER.store(false, Ordering::Relaxed);
+    let want_no_ragdoll = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NO_RAGDOLL) != 0;
+    apply_ped_no_ragdoll(base, rvas, want_no_ragdoll);
+    if let Some(h64) = read_ped_model_hash64(saved) {
+        CURRENT_PLAYER_SKIN_HASH64.store(h64, Ordering::Relaxed);
+    }
+    sync_ped_default_unarmed_weapon(base, rvas, saved);
+    if read_local_ped(base, rvas) == Some(saved) {
+        schedule_deferred_ped_destroy(base, rvas, cur_ped, 35);
+    }
+    PLAYER_SKIN_SWAP_SEQ.fetch_add(1, Ordering::Release);
+    true
+}
+
 fn apply_set_permanent_skin(
     base: u64,
     rvas: &RvaTable,
@@ -26854,6 +27299,11 @@ fn apply_clear_permanent_skin_and_restore(base: u64, rvas: &RvaTable) {
     ANIMAL_PREV_PED.store(0, Ordering::Relaxed);
     if ANIMAL_AUTO_BIRD_BOOST.swap(false, Ordering::Relaxed) {
         LOOP_MASK_EX.fetch_and(!LOOP_EX_BIRD_FLIGHT_BOOST, Ordering::AcqRel);
+    }
+    // Prefer swapping straight back into the exact preserved original story protagonist `CPed*`
+    // so Mobile Phone scripts and Protagonist Swap stay 100% intact!
+    if restore_stashed_original_human_ped(base, rvas) {
+        return;
     }
     let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if orig_h != 0 {
@@ -28848,7 +29298,7 @@ fn apply_vehicle_paint_preset_id(base: u64, rvas: &RvaTable, slot: u8, id: u8) {
 /// Strictly validates that `ped` is a live, alive, human/MetaPed world NPC with an inventory
 /// (never the local player, never dead, never an animal or non-human skeleton).
 fn is_safe_human_npc(base: u64, rvas: &RvaTable, ped: u64, local_ped: u64) -> bool {
-    if ped <= 0x10000 || ped == local_ped {
+    if ped <= 0x10000 || ped == local_ped || ped == SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) {
         return false;
     }
     if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
@@ -37257,6 +37707,10 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     let (mut fx, mut fy) = (aim_fwd[0] / flen, aim_fwd[1] / flen);
 
     let mut excl = vec![ped];
+    let stashed = SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire);
+    if stashed > 0x10000 {
+        excl.push(stashed);
+    }
     if let Ok(bg) = BODYGUARDS.try_lock() {
         excl.extend_from_slice(&bg);
     }
@@ -42614,5 +43068,149 @@ mod tests {
         assert!(!animal_control_assist_enabled());
         set_animal_control_assist(true);
         assert!(animal_control_assist_enabled());
+    }
+
+    #[test]
+    fn v137_ped_comp12_guard_and_deferred_destroy() {
+        // 1. Build a synthetic executable page matching `0x67E470..0x67E4B1` byte-for-byte,
+        //    with its two `E8 rel32` calls targeting mock ECS lookup functions (where `comp2`
+        //    returns NULL for entity ID `0xA11A` — the exact Alpine Goat crash trigger!).
+        #[repr(C)]
+        struct FakeEnt {
+            pad0: [u8; 0x30],
+            ent_type: u8,
+            pad1: [u8; 0x6B],
+            ent_id: u32,
+        }
+        #[repr(C)]
+        struct FakeComp1 {
+            pad: [u8; 0x6A],
+            flag: u8,
+        }
+        #[repr(C)]
+        struct FakeComp2 {
+            pad: [u8; 0x10],
+            bits: u8,
+        }
+        static mut MOCK_C1: FakeComp1 = FakeComp1 { pad: [0; 0x6A], flag: 0 };
+        static mut MOCK_C2: FakeComp2 = FakeComp2 { pad: [0; 0x10], bits: 0 };
+
+        extern "system" fn mock_lookup1(ent_id: u32) -> u64 {
+            if ent_id == 1 {
+                std::ptr::addr_of!(MOCK_C1) as u64
+            } else {
+                0
+            }
+        }
+        extern "system" fn mock_lookup2(ent_id: u32) -> u64 {
+            match ent_id {
+                0xA11A => 0, // NULL comp 0x12 (would crash vanilla `0x67E4A7: test [rax+10h], 10h`!)
+                2 | 3 => std::ptr::addr_of!(MOCK_C2) as u64,
+                _ => 0,
+            }
+        }
+
+        // Allocate RWX page near our Rust binary if possible; otherwise allocate an executable
+        // jump-stub inside the same page so `E8 rel32` always fits in signed i32!
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                0x1000,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            ) as *mut u8
+        };
+        assert!(!page.is_null());
+
+        // Write two 14-byte absolute-jump stubs at page+0x100 and page+0x120 so rel32 always fits.
+        let stub1 = unsafe { page.add(0x100) };
+        let stub2 = unsafe { page.add(0x120) };
+        for (stub, target_fn) in [
+            (stub1, mock_lookup1 as *const () as usize as u64),
+            (stub2, mock_lookup2 as *const () as usize as u64),
+        ] {
+            let mut j = [0u8; 14];
+            j[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
+            j[6..14].copy_from_slice(&target_fn.to_le_bytes());
+            unsafe { std::ptr::copy_nonoverlapping(j.as_ptr(), stub, 14) };
+        }
+
+        // Assemble exact vanilla `0x67E470` bytes at `page+0x00`..`page+0x41`:
+        let rel1 = ((stub1 as isize) - ((page as isize) + PED_COMP12_CALL1_OFF as isize + 5)) as i32;
+        let rel2 = ((stub2 as isize) - ((page as isize) + PED_COMP12_CALL2_OFF as isize + 5)) as i32;
+        let mut fn_bytes = [0x90u8; 0x41];
+        fn_bytes[0x00..0x0E].copy_from_slice(&PED_COMP12_EXPECTED_PROLOGUE);
+        // Complete `add rsp, 0x20; pop rsi; ret` (starts at 0x0D where byte 0x48 is already placed).
+        fn_bytes[0x0E..0x13].copy_from_slice(&[0x83, 0xC4, 0x20, 0x5E, 0xC3]);
+        // 0x13: mov rsi, rcx; mov ecx, [rcx+0x9C]
+        fn_bytes[0x13..0x1C].copy_from_slice(&[0x48, 0x89, 0xCE, 0x8B, 0x89, 0x9C, 0x00, 0x00, 0x00]);
+        // 0x1C: call stub1
+        fn_bytes[0x1C] = 0xE8;
+        fn_bytes[0x1D..0x21].copy_from_slice(&rel1.to_le_bytes());
+        // 0x21: test rax, rax; je +6; cmp byte ptr [rax+6Ah], 0; jne +11h
+        fn_bytes[0x21..0x2C].copy_from_slice(&[0x48, 0x85, 0xC0, 0x74, 0x06, 0x80, 0x78, 0x6A, 0x00, 0x75, 0x11]);
+        // 0x2C: mov ecx, [rsi+0x9C]
+        fn_bytes[0x2C..0x32].copy_from_slice(&[0x8B, 0x8E, 0x9C, 0x00, 0x00, 0x00]);
+        // 0x32: call stub2
+        fn_bytes[0x32] = 0xE8;
+        fn_bytes[0x33..0x37].copy_from_slice(&rel2.to_le_bytes());
+        // 0x37: test byte ptr [rax+10h], 10h; je -0x32; mov al, 3; jmp -0x34
+        fn_bytes[0x37..0x3B].copy_from_slice(&PED_COMP12_EXPECTED_TEST);
+        fn_bytes[0x3B..0x41].copy_from_slice(&[0x74, 0xCE, 0xB0, 0x03, 0xEB, 0xCC]);
+        unsafe {
+            std::ptr::copy_nonoverlapping(fn_bytes.as_ptr(), page, fn_bytes.len());
+            let _ = FlushInstructionCache(GetCurrentProcess(), page.cast(), 0x140);
+        }
+
+        // Guard rejects mismatched bytes cleanly.
+        assert!(install_ped_comp12_guard_at(unsafe { page.add(0x40) } as usize).is_err());
+
+        // Guard installs cleanly on the exact signature!
+        install_ped_comp12_guard_at(page as usize).expect("install ped comp12 guard");
+        let query_fn: extern "system" fn(u64) -> u8 = unsafe { std::mem::transmute(page) };
+
+        let non_ped = FakeEnt { pad0: [0; 0x30], ent_type: 2, pad1: [0; 0x6B], ent_id: 0xA11A };
+        assert_eq!(query_fn(std::ptr::addr_of!(non_ped) as u64), 1);
+
+        // Goat / torn-down ped with NULL ECS comp 0x12 MUST return 1 instead of crashing!
+        let prev_prevented = DIAG_PED_COMP12_NULL_PREVENTED.load(Ordering::Relaxed);
+        let goat = FakeEnt { pad0: [0; 0x30], ent_type: 3, pad1: [0; 0x6B], ent_id: 0xA11A };
+        assert_eq!(query_fn(std::ptr::addr_of!(goat) as u64), 1);
+        assert!(DIAG_PED_COMP12_NULL_PREVENTED.load(Ordering::Relaxed) > prev_prevented);
+
+        // Comp1 flag != 0 -> returns 3.
+        unsafe { MOCK_C1.flag = 1 };
+        let ped_c1 = FakeEnt { pad0: [0; 0x30], ent_type: 3, pad1: [0; 0x6B], ent_id: 1 };
+        assert_eq!(query_fn(std::ptr::addr_of!(ped_c1) as u64), 3);
+
+        // Comp2 bit 0x10 clear -> 1; bit 0x10 set -> 3.
+        let ped_c2 = FakeEnt { pad0: [0; 0x30], ent_type: 3, pad1: [0; 0x6B], ent_id: 2 };
+        unsafe { MOCK_C2.bits = 0x00 };
+        assert_eq!(query_fn(std::ptr::addr_of!(ped_c2) as u64), 1);
+        unsafe { MOCK_C2.bits = 0x10 };
+        assert_eq!(query_fn(std::ptr::addr_of!(ped_c2) as u64), 3);
+
+        // Uninstall restores exact 14 original prologue bytes cleanly!
+        uninstall_ped_comp12_guard();
+        let restored = trainer::safe_read::<[u8; 14]>(page as usize).unwrap();
+        assert_eq!(restored, PED_COMP12_EXPECTED_PROLOGUE);
+        // Unhooked vanilla function still works on valid comp2!
+        assert_eq!(query_fn(std::ptr::addr_of!(ped_c2) as u64), 3);
+
+        unsafe {
+            let _ = VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+
+        // 2. Verify deferred ped destruction countdown & story protagonist protection.
+        let mut q = vec![(0x1111_0000u64, 2u32), (0x2222_0000u64, 1u32), (0x3333_0000u64, 3u32)];
+        // Protected protagonist `0x2222_0000` is pruned immediately and NEVER returned for destroy!
+        let r1 = tick_deferred_destroy_queue(&mut q, 0x2222_0000, Some(0x9999_0000));
+        assert!(r1.is_empty());
+        assert_eq!(q.len(), 2);
+        let r2 = tick_deferred_destroy_queue(&mut q, 0x2222_0000, Some(0x9999_0000));
+        assert_eq!(r2, vec![0x1111_0000]);
+        let r3 = tick_deferred_destroy_queue(&mut q, 0x2222_0000, Some(0x9999_0000));
+        assert_eq!(r3, vec![0x3333_0000]);
+        assert!(q.is_empty());
     }
 }
