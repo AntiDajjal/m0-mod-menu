@@ -1019,7 +1019,7 @@ impl BoostMenuState {
             ItemAction::ToggleDlss5Enabled => {
                 if !self.cfg.dlss5_enabled && neural_engine::resolve_runtime_dir().is_none() {
                     self.push_toast(
-                        "Optional DLSS 5 add-on not installed — use 'Import DLSS 5...' in Setup EXE or drop NeuralScreen DLLs into Larp\\M0ModMenu\\neural\\!",
+                        "DLSS 5 add-on not installed — open M0-Mod-Menu-Setup.exe and click 'DOWNLOAD DLSS 5' (1-click GitHub download)!",
                         false,
                     );
                 } else {
@@ -2329,7 +2329,7 @@ impl BoostMenuState {
                         dir.display()
                     )
                 } else {
-                    "External NeuralScreen DLLs (nvngx.dll + nvngx_dlssnr.dll, 166 MB) are not bundled. Click 'Import DLSS 5' in Setup EXE or copy to Larp\\M0ModMenu\\neural\\.".to_owned()
+                    "Click 'DOWNLOAD DLSS 5' in M0-Mod-Menu-Setup.exe to auto-download & install into Larp\\M0ModMenu\\neural\\ (built-in Neural Clarity works without it).".to_owned()
                 };
                 vec![
                     MenuItem::toggle(

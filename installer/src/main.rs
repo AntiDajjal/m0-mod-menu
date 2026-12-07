@@ -100,6 +100,33 @@ fn main() {
         }
     }
 
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--download-dlss5") {
+        let p = PathBuf::from(&args[2]);
+        match ops::download_and_install_dlss5_runtime(&p, |done, total, stage| {
+            if total > 0 {
+                let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
+                println!(
+                    "[M0 DLSS5] {stage}: {pct:.0}% ({:.1} / {:.1} MB)",
+                    done as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                );
+            } else {
+                println!("[M0 DLSS5] {stage}");
+            }
+        }) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Optional drag-and-drop onto M0-Mod-Menu-Setup.exe icon
     let initial_arg = args.get(1).map(PathBuf::from);
     #[cfg(windows)]
@@ -139,6 +166,19 @@ mod win_gui {
     }
 
     const WM_APP_UPDATE_DONE: u32 = WM_APP + 1;
+    const WM_APP_DLSS5_PROGRESS: u32 = WM_APP + 2;
+    const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
+
+    static DLSS5_PROGRESS: OnceLock<Mutex<(String, String)>> = OnceLock::new();
+    static DLSS5_RESULT: OnceLock<Mutex<Option<Result<Vec<String>, String>>>> = OnceLock::new();
+
+    fn dlss5_progress_lock() -> &'static Mutex<(String, String)> {
+        DLSS5_PROGRESS.get_or_init(|| Mutex::new((String::new(), String::new())))
+    }
+
+    fn dlss5_result_lock() -> &'static Mutex<Option<Result<Vec<String>, String>>> {
+        DLSS5_RESULT.get_or_init(|| Mutex::new(None))
+    }
 
     const ID_EDIT_PATH: i32 = 101;
     const ID_BTN_BROWSE: i32 = 102;
@@ -192,6 +232,7 @@ mod win_gui {
         path_valid: Cell<bool>,
         already_installed: Cell<bool>,
         dlss5_ready: Cell<bool>,
+        dlss5_downloading: Cell<bool>,
         updating_path: Cell<bool>,
         open_vk: Cell<u32>,
         trainer_vk: Cell<u32>,
@@ -526,13 +567,15 @@ mod win_gui {
             if get_window_text(st.hwnd_btn_install) != install_lbl {
                 set_window_text(st.hwnd_btn_install, install_lbl);
             }
-            let dlss5_lbl = if dlss5_ok {
-                "✓ DLSS 5 READY"
+            let dlss5_lbl = if st.dlss5_downloading.get() {
+                get_window_text(st.hwnd_btn_import_dlss5)
+            } else if dlss5_ok {
+                "✓ DLSS 5 READY".to_owned()
             } else {
-                "IMPORT DLSS 5..."
+                "DOWNLOAD DLSS 5".to_owned()
             };
             if get_window_text(st.hwnd_btn_import_dlss5) != dlss5_lbl {
-                set_window_text(st.hwnd_btn_import_dlss5, dlss5_lbl);
+                set_window_text(st.hwnd_btn_import_dlss5, &dlss5_lbl);
             }
             unsafe {
                 let _ = InvalidateRect(Some(st.hwnd_btn_install), None, false);
@@ -618,8 +661,11 @@ mod win_gui {
                 }
             }
             ID_BTN_IMPORT_DLSS5 => {
-                let ready = with_app(|st| st.dlss5_ready.get()).unwrap_or(false);
-                if ready {
+                let (ready, busy) = with_app(|st| (st.dlss5_ready.get(), st.dlss5_downloading.get()))
+                    .unwrap_or((false, false));
+                if busy {
+                    (0x0024_324A, ACCENT_AMBER, ACCENT_AMBER, true)
+                } else if ready {
                     if pressed {
                         (0x0022_3E28, ACCENT_GREEN, ACCENT_GREEN, true)
                     } else {
@@ -947,6 +993,45 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
+            WM_APP_DLSS5_PROGRESS => {
+                let (btn_txt, log_txt) = dlss5_progress_lock()
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                with_app(|st| {
+                    if !btn_txt.is_empty() {
+                        set_window_text(st.hwnd_btn_import_dlss5, &btn_txt);
+                    }
+                    if !log_txt.is_empty() {
+                        set_window_text(st.hwnd_edit_log, &log_txt);
+                    }
+                    unsafe {
+                        let _ = InvalidateRect(Some(st.hwnd_btn_import_dlss5), None, false);
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_APP_DLSS5_DONE => {
+                with_app(|st| st.dlss5_downloading.set(false));
+                let res = dlss5_result_lock().lock().ok().and_then(|mut g| g.take());
+                match res {
+                    Some(Ok(lines)) => {
+                        let msg = lines.join("\r\n");
+                        with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
+                    }
+                    Some(Err(err)) => {
+                        with_app(|st| {
+                            set_window_text(
+                                st.hwnd_edit_log,
+                                &format!("[DLSS 5 DOWNLOAD ERROR]\r\n{err}\r\n\r\nTip: You can also hold Shift and click 'DOWNLOAD DLSS 5' to import an already-extracted local NeuralScreen folder."),
+                            );
+                        });
+                    }
+                    None => {}
+                }
+                refresh_path_status(hwnd);
+                LRESULT(0)
+            }
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let ctrl = HWND(lparam.0 as *mut c_void);
@@ -1097,29 +1182,123 @@ mod win_gui {
                     ID_BTN_IMPORT_DLSS5 => {
                         with_app(|st| st.capturing_slot.set(0));
                         refresh_hotkey_buttons(hwnd);
+                        let busy = with_app(|st| st.dlss5_downloading.get()).unwrap_or(false);
+                        if busy {
+                            return LRESULT(0);
+                        }
                         let larp_str = with_app(|st| get_window_text(st.hwnd_edit_path))
                             .unwrap_or_default();
-                        if let Some(src_dir) = pick_folder_dialog(
-                            hwnd,
-                            "Select extracted NeuralScreen / DLSS 5 folder (nvngx.dll + nvngx_dlssnr.dll)",
-                        ) {
-                            match ops::import_dlss5_runtime(&PathBuf::from(larp_str.trim()), &src_dir)
-                            {
-                                Ok(lines) => {
-                                    let msg = lines.join("\r\n");
-                                    with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
-                                    refresh_path_status(hwnd);
-                                }
-                                Err(err) => {
-                                    with_app(|st| {
-                                        set_window_text(
-                                            st.hwnd_edit_log,
-                                            &format!("[DLSS 5 IMPORT]\r\n{err}"),
-                                        );
-                                    });
+                        let larp_path = PathBuf::from(larp_str.trim());
+                        if ops::normalize_larp_dir(&larp_path).is_none() {
+                            with_app(|st| {
+                                set_window_text(
+                                    st.hwnd_edit_log,
+                                    "[DLSS 5]\r\nPlease select your valid Larp folder (containing bin\\larp.exe) first!",
+                                );
+                            });
+                            return LRESULT(0);
+                        }
+
+                        // Hold Shift + Click to import from a local extracted NeuralScreen folder instead of GitHub download
+                        let shift_down = unsafe {
+                            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0
+                        };
+                        if shift_down {
+                            if let Some(src_dir) = pick_folder_dialog(
+                                hwnd,
+                                "Select extracted NeuralScreen / DLSS 5 folder (nvngx.dll + nvngx_dlssnr.dll)",
+                            ) {
+                                match ops::import_dlss5_runtime(&larp_path, &src_dir) {
+                                    Ok(lines) => {
+                                        let msg = lines.join("\r\n");
+                                        with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
+                                        refresh_path_status(hwnd);
+                                    }
+                                    Err(err) => {
+                                        with_app(|st| {
+                                            set_window_text(
+                                                st.hwnd_edit_log,
+                                                &format!("[DLSS 5 IMPORT]\r\n{err}"),
+                                            );
+                                        });
+                                    }
                                 }
                             }
+                            return LRESULT(0);
                         }
+
+                        // Default 1-Click Direct Download & Place from GitHub!
+                        with_app(|st| {
+                            st.dlss5_downloading.set(true);
+                            set_window_text(st.hwnd_btn_import_dlss5, "CONNECTING...");
+                            set_window_text(
+                                st.hwnd_edit_log,
+                                &format!(
+                                    "Downloading DLSS 5 Neural Engine Runtime (~116 MB) from GitHub...\r\n{}\r\nPlease wait (verifying CRC-32 & placing DLLs into Larp\\M0ModMenu\\neural\\)...",
+                                    ops::DLSS5_RUNTIME_URL
+                                ),
+                            );
+                            unsafe {
+                                let _ = InvalidateRect(Some(st.hwnd_btn_import_dlss5), None, false);
+                            }
+                        });
+
+                        let hwnd_raw = hwnd.0 as usize;
+                        let _ = std::thread::Builder::new()
+                            .name("m0-dlss5-dl".into())
+                            .spawn(move || {
+                                let res = ops::download_and_install_dlss5_runtime(
+                                    &larp_path,
+                                    |done, total, stage| {
+                                        let (btn, log) = if stage == "Extracting" {
+                                            (
+                                                "EXTRACTING...".to_owned(),
+                                                format!(
+                                                    "Download complete ({:.1} MB) — verifying CRC-32 & extracting DLLs into Larp\\M0ModMenu\\neural\\...",
+                                                    done as f64 / (1024.0 * 1024.0)
+                                                ),
+                                            )
+                                        } else if total > 0 {
+                                            let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
+                                            (
+                                                format!("DL {pct:.0}%..."),
+                                                format!(
+                                                    "Downloading DLSS 5 Neural Engine Runtime from GitHub...\r\nProgress: {pct:.0}% ({:.1} / {:.1} MB)",
+                                                    done as f64 / (1024.0 * 1024.0),
+                                                    total as f64 / (1024.0 * 1024.0)
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                "CONNECTING...".to_owned(),
+                                                format!("DLSS 5 Download: {stage}"),
+                                            )
+                                        };
+                                        if let Ok(mut g) = dlss5_progress_lock().lock() {
+                                            *g = (btn, log);
+                                        }
+                                        unsafe {
+                                            let _ = PostMessageW(
+                                                Some(HWND(hwnd_raw as *mut c_void)),
+                                                WM_APP_DLSS5_PROGRESS,
+                                                WPARAM(0),
+                                                LPARAM(0),
+                                            );
+                                        }
+                                    },
+                                );
+                                if let Ok(mut g) = dlss5_result_lock().lock() {
+                                    *g = Some(res);
+                                }
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(HWND(hwnd_raw as *mut c_void)),
+                                        WM_APP_DLSS5_DONE,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            });
                     }
                     ID_BTN_INSTALL => {
                         with_app(|st| st.capturing_slot.set(0));
@@ -1424,7 +1603,7 @@ mod win_gui {
             let hwnd_btn_import_dlss5 = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
-                w!("IMPORT DLSS 5..."),
+                w!("DOWNLOAD DLSS 5"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 326,
                 390,
@@ -1550,6 +1729,7 @@ mod win_gui {
                     path_valid: Cell::new(false),
                     already_installed: Cell::new(false),
                     dlss5_ready: Cell::new(false),
+                    dlss5_downloading: Cell::new(false),
                     updating_path: Cell::new(false),
                     open_vk: Cell::new(initial_hk.open_vk),
                     trainer_vk: Cell::new(initial_hk.trainer_vk),

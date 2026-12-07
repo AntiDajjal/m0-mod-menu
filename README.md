@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.2.1</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.2.2</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -70,17 +70,16 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 3. Launch Larp normally (`series-x.cmd` or `series-s.cmd`). On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update]` or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.2.1-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.2.2-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
-### Optional — DLSS 5 Neural Engine Add-On (`ADD-ON REQUIRED`)
+### 1-Click DLSS 5 Neural Engine Runtime (`DOWNLOAD DLSS 5`)
 - **Everything works out of the box** — DLSS 4.5 Super Resolution, Larp F10 2x–6x Frame Gen, Hardware Auto-Tune, Built-In **Neural Clarity** DX12 shader, GTA 6 Trainer, Vehicle & Weapon Previews, and Protagonist Swap require **zero** extra downloads.
-- The optional **DLSS 5 Neural Engine** tab is a headless controller for external **NeuralScreen / NVIDIA DLSS 5** binaries (`nvngx.dll`, `nvngx_dlssnr.dll`, `nvngx_dlssg.dll`, `Spout.dll`, `SpoutDX.dll` — ~166 MB proprietary NVIDIA NGX runtime, **not bundled** in this open-source repo).
-- **1-Click Setup (if you have NeuralScreen):** Open **`M0-Mod-Menu-Setup.exe`** and click **`IMPORT DLSS 5...`** to select your extracted NeuralScreen folder (or simply leave NeuralScreen extracted in `Downloads\`, `Desktop\`, `Larp\M0ModMenu\neural\`, or next to `Larp\` — M0 auto-discovers it automatically!).
+- **Want the optional DLSS 5 Neural Engine (`nvngx.dll` + `nvngx_dlssnr.dll`) too?** Just click **`DOWNLOAD DLSS 5`** inside **`M0-Mod-Menu-Setup.exe`** — it streams the verified ~116 MB runtime directly from GitHub with live progress, verifies CRC-32 checksums, and places all 5 DLLs straight into `Larp\M0ModMenu\neural\` automatically! *(Hold `Shift + Click` to import an already-extracted local folder instead.)*
 
 ---
 
