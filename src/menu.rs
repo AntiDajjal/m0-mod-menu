@@ -73,6 +73,7 @@ pub enum SubmenuId {
     TrainerVehicles,
     TrainerVehicleCustoms,
     TrainerWeapons,
+    TrainerWeaponArmory,
     TrainerTeleport,
     TrainerWorld,
     TrainerPeds,
@@ -92,6 +93,7 @@ impl SubmenuId {
                 | Self::TrainerVehicles
                 | Self::TrainerVehicleCustoms
                 | Self::TrainerWeapons
+                | Self::TrainerWeaponArmory
                 | Self::TrainerTeleport
                 | Self::TrainerWorld
                 | Self::TrainerPeds
@@ -123,6 +125,7 @@ impl SubmenuId {
             Self::TrainerVehicles => "VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS",
             Self::TrainerWeapons => "WEAPONS & FUN",
+            Self::TrainerWeaponArmory => "WEAPON SELECTOR",
             Self::TrainerTeleport => "TELEPORT ATLAS",
             Self::TrainerWorld => "WORLD & WEATHER",
             Self::TrainerPeds => "SQUAD & CHAOS",
@@ -149,6 +152,7 @@ impl SubmenuId {
             Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS & MODS",
             Self::TrainerWeapons => "ARSENAL & FUN GUNS",
+            Self::TrainerWeaponArmory => "SELECT & EQUIP ANY WEAPON",
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
             Self::TrainerWorld => "TIME, WEATHER & PHYSICS",
             Self::TrainerPeds => "BODYGUARDS, NPCS & CHAOS",
@@ -700,6 +704,25 @@ impl BoostMenuState {
         }
     }
 
+    pub fn selected_animal_hash(&self) -> Option<u64> {
+        match self.selected_item()?.action {
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::SelectAnimal(h64, _))
+                if h64 != 0 =>
+            {
+                Some(h64)
+            }
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::SpawnPed(h64))
+                if h64 != 0
+                    && m0_trainer_engine::names::lookup_ped(h64).is_some_and(|p| {
+                        p.category == m0_trainer_engine::names::PedCatalogCategory::Animal
+                    }) =>
+            {
+                Some(h64)
+            }
+            _ => None,
+        }
+    }
+
     pub fn sync_vehicle_preview(&mut self) {
         let wanted_veh = if self.open {
             self.selected_vehicle_hash().unwrap_or(0)
@@ -711,10 +734,17 @@ impl BoostMenuState {
         } else {
             0
         };
+        let wanted_anml = if self.open && wanted_veh == 0 && wanted_wpn == 0 {
+            self.selected_animal_hash().unwrap_or(0)
+        } else {
+            0
+        };
         if wanted_veh != 0 {
             crate::veh_preview::request_vehicle(wanted_veh);
         } else if wanted_wpn != 0 {
             crate::veh_preview::request_weapon(wanted_wpn);
+        } else if wanted_anml != 0 {
+            crate::veh_preview::request_animal(wanted_anml);
         } else {
             crate::veh_preview::clear_request();
         }
@@ -1967,6 +1997,7 @@ impl BoostMenuState {
                         | SubmenuId::TrainerStatus
                         | SubmenuId::TrainerVehicles
                         | SubmenuId::TrainerWeapons
+                        | SubmenuId::TrainerWeaponArmory
                         | SubmenuId::TrainerPeds
                 ) {
                     self.rebuild_items();
@@ -3611,7 +3642,25 @@ mod tests {
         let _ = menu.activate(0);
         assert_eq!(menu.submenu, SubmenuId::TrainerAnimals);
         assert!(menu.items.iter().any(|i| i.label.contains("Restore Human")));
+        assert!(menu.items.iter().any(|i| i.label.contains("Smooth Animal Controls")));
+        assert!(menu.items.iter().any(|i| i.label.contains("Animal Jump [Space / X]")));
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // Opening Weapons & Fun Guns -> row 0 opens Weapon Selector (Armory), go_back returns to TrainerWeapons
+        let wep_idx = menu
+            .items
+            .iter()
+            .position(|i| i.label == "Weapons & Fun Guns")
+            .expect("Weapons & Fun Guns row on TrainerHome");
+        menu.cursor = wep_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerWeapons);
+        menu.cursor = 0;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerWeaponArmory);
+        assert!(menu.items.iter().any(|i| i.label == "Weapon Category"));
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerWeapons);
     }
 }

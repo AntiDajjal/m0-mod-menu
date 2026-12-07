@@ -944,14 +944,30 @@ impl BoostRenderer {
         } else {
             10 + (impact_lines.len().min(2) as i32) * 18
         };
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PreviewKind {
+            Vehicle,
+            Weapon,
+            Animal,
+        }
         let is_trainer = state.submenu.is_trainer();
-        let (catalog_preview, is_weapon_preview) = if let Some(h64) = state.selected_vehicle_hash()
-        {
-            (Some(crate::veh_preview::get_cached(h64)), false)
+        let (catalog_preview, preview_kind) = if let Some(h64) = state.selected_vehicle_hash() {
+            (
+                Some(crate::veh_preview::get_cached(h64)),
+                PreviewKind::Vehicle,
+            )
         } else if let Some(h32) = state.selected_weapon_hash() {
-            (Some(crate::veh_preview::get_cached_weapon(h32)), true)
+            (
+                Some(crate::veh_preview::get_cached_weapon(h32)),
+                PreviewKind::Weapon,
+            )
+        } else if let Some(h64) = state.selected_animal_hash() {
+            (
+                Some(crate::veh_preview::get_cached_animal(h64)),
+                PreviewKind::Animal,
+            )
         } else {
-            (None, false)
+            (None, PreviewKind::Vehicle)
         };
         let (preview_box_h, preview_gap) = match &catalog_preview {
             Some(crate::veh_preview::PreviewLookup::Ready(t)) => (t.h as i32, 12),
@@ -1042,10 +1058,10 @@ impl BoostRenderer {
                     );
                     let src_badge = i18n::tr(
                         lang,
-                        if is_weapon_preview {
-                            "GAME RESOURCE  •  TTDB_UI ARMORY"
-                        } else {
-                            "GAME RESOURCE  •  TTDB_UI SHOWROOM"
+                        match preview_kind {
+                            PreviewKind::Weapon => "GAME RESOURCE  •  TTDB_UI ARMORY",
+                            PreviewKind::Animal => "GAME RESOURCE  •  TTDB_UI WILDLIFE",
+                            PreviewKind::Vehicle => "GAME RESOURCE  •  TTDB_UI SHOWROOM",
                         },
                     );
                     self.draw_text_clipped(
@@ -1097,10 +1113,10 @@ impl BoostRenderer {
                     self.stroke_rect(x + 14, cy, pw, ph, Rgba::new(130, 150, 178, 110));
                     let msg = i18n::tr(
                         lang,
-                        if is_weapon_preview {
-                            "NO 2D ARMORY CARD IN TTDB_UI"
-                        } else {
-                            "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW"
+                        match preview_kind {
+                            PreviewKind::Weapon => "NO 2D ARMORY CARD IN TTDB_UI",
+                            PreviewKind::Animal => "NO 2D WILDLIFE CARD IN TTDB_UI",
+                            PreviewKind::Vehicle => "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW",
                         },
                     );
                     let mw = self.measure_width(FontKind::MonoBold, 11, msg.as_ref());

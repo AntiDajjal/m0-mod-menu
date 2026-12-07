@@ -35,7 +35,7 @@ const ETPF_VERSION: u32 = 634;
 const MAX_CHUNKS: usize = 1_000_002;
 const MAX_TEXTURES: usize = 250_000;
 const LRU_CAPACITY: usize = 64;
-const CACHE_MAGIC_V2: &[u8; 8] = b"LBVTMAP2";
+const CACHE_MAGIC_V3: &[u8; 8] = b"LBVTMAP3";
 
 // AMD Gfx10/RDNA2 (RbPlus) intra-tile bit permutations for 8-byte (BC1) and 16-byte (BC3/BC7) blocks.
 const PAT_4K_8B: [i8; 12] = [0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5];
@@ -64,6 +64,7 @@ pub enum PreviewLookup {
 enum PreviewKey {
     Vehicle(u64),
     Weapon(u32),
+    Animal(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -666,29 +667,32 @@ fn cache_file_path() -> PathBuf {
 struct CatalogMaps {
     veh_map: HashMap<u64, usize>,
     wpn_map: HashMap<u32, usize>,
+    /// Live `GRID_SML_L_ANML_<stem>` -> `ttpf_idx` pairs extracted from `data.rpf` + `ttdb_ui.ttpf`.
+    anml_stems: Vec<(String, usize)>,
 }
 
-fn load_map_cache_v2(
+fn load_map_cache_v3(
     path: &Path,
     expected_data_len: u64,
     expected_ttpf_len: u64,
 ) -> Option<CatalogMaps> {
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 32 || &bytes[0..8] != CACHE_MAGIC_V2 {
+    if bytes.len() < 36 || &bytes[0..8] != CACHE_MAGIC_V3 {
         return None;
     }
     let data_len = read_u64_le(&bytes, 8);
     let ttpf_len = read_u64_le(&bytes, 16);
     let veh_count = read_u32_le(&bytes, 24) as usize;
     let wpn_count = read_u32_le(&bytes, 28) as usize;
-    let expected_len = 32usize
+    let anml_count = read_u32_le(&bytes, 32) as usize;
+    let min_len = 36usize
         .checked_add(veh_count.checked_mul(12)?)?
         .checked_add(wpn_count.checked_mul(8)?)?;
-    if data_len != expected_data_len || ttpf_len != expected_ttpf_len || bytes.len() != expected_len {
+    if data_len != expected_data_len || ttpf_len != expected_ttpf_len || bytes.len() < min_len {
         return None;
     }
     let mut veh_map = HashMap::with_capacity(veh_count);
-    let mut off = 32usize;
+    let mut off = 36usize;
     for _ in 0..veh_count {
         let h64 = read_u64_le(&bytes, off);
         let idx = read_u32_le(&bytes, off + 8) as usize;
@@ -702,19 +706,45 @@ fn load_map_cache_v2(
         wpn_map.insert(h32, idx);
         off += 8;
     }
-    Some(CatalogMaps { veh_map, wpn_map })
+    let mut anml_stems = Vec::with_capacity(anml_count);
+    for _ in 0..anml_count {
+        if off + 6 > bytes.len() {
+            return None;
+        }
+        let slen = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+        off += 2;
+        if off + slen + 4 > bytes.len() {
+            return None;
+        }
+        let stem = std::str::from_utf8(&bytes[off..off + slen]).ok()?.to_owned();
+        off += slen;
+        let idx = read_u32_le(&bytes, off) as usize;
+        off += 4;
+        anml_stems.push((stem, idx));
+    }
+    if off != bytes.len() {
+        return None;
+    }
+    Some(CatalogMaps {
+        veh_map,
+        wpn_map,
+        anml_stems,
+    })
 }
 
-fn save_map_cache_v2(path: &Path, data_len: u64, ttpf_len: u64, maps: &CatalogMaps) {
+fn save_map_cache_v3(path: &Path, data_len: u64, ttpf_len: u64, maps: &CatalogMaps) {
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let mut out = Vec::with_capacity(32 + maps.veh_map.len() * 12 + maps.wpn_map.len() * 8);
-    out.extend_from_slice(CACHE_MAGIC_V2);
+    let anml_bytes: usize = maps.anml_stems.iter().map(|(s, _)| 6 + s.len()).sum();
+    let mut out =
+        Vec::with_capacity(36 + maps.veh_map.len() * 12 + maps.wpn_map.len() * 8 + anml_bytes);
+    out.extend_from_slice(CACHE_MAGIC_V3);
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&ttpf_len.to_le_bytes());
     out.extend_from_slice(&(maps.veh_map.len() as u32).to_le_bytes());
     out.extend_from_slice(&(maps.wpn_map.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(maps.anml_stems.len() as u32).to_le_bytes());
     for (&h64, &idx) in &maps.veh_map {
         out.extend_from_slice(&h64.to_le_bytes());
         out.extend_from_slice(&(idx as u32).to_le_bytes());
@@ -723,7 +753,234 @@ fn save_map_cache_v2(path: &Path, data_len: u64, ttpf_len: u64, maps: &CatalogMa
         out.extend_from_slice(&h32.to_le_bytes());
         out.extend_from_slice(&(idx as u32).to_le_bytes());
     }
+    for (stem, idx) in &maps.anml_stems {
+        let sb = stem.as_bytes();
+        let slen = sb.len().min(u16::MAX as usize);
+        out.extend_from_slice(&(slen as u16).to_le_bytes());
+        out.extend_from_slice(&sb[..slen]);
+        out.extend_from_slice(&(*idx as u32).to_le_bytes());
+    }
     let _ = std::fs::write(path, &out);
+}
+
+fn strip_animal_model_stem(model: &str) -> String {
+    let lo = model.trim().to_ascii_lowercase();
+    let mut s = lo.as_str();
+    let b = s.as_bytes();
+    if b.len() > 4 && b[0] == b'c' && b[1] == b'r' && b[2].is_ascii_alphabetic() && b[3] == b'_' {
+        s = &s[4..];
+    }
+    // Strip trailing variant digits (`_00`, `_01`) and optional sex suffix (`_m`, `_f`).
+    loop {
+        if let Some((head, tail)) = s.rsplit_once('_')
+            && !tail.is_empty()
+            && tail.bytes().all(|c| c.is_ascii_digit())
+        {
+            s = head;
+            continue;
+        }
+        break;
+    }
+    if let Some((head, tail)) = s.rsplit_once('_')
+        && (tail == "m" || tail == "f")
+    {
+        s = head;
+    }
+    s.to_owned()
+}
+
+fn strip_generic_suffixes(stem: &str) -> String {
+    let parts: Vec<&str> = stem
+        .split('_')
+        .filter(|p| !matches!(*p, "generic" | "standard" | "male" | "female"))
+        .collect();
+    if parts.is_empty() {
+        stem.to_owned()
+    } else {
+        parts.join("_")
+    }
+}
+
+fn compact_alnum(s: &str) -> String {
+    s.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
+}
+
+fn sorted_letters(s: &str) -> String {
+    let mut chars: Vec<u8> = s
+        .bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+    chars.sort_unstable();
+    String::from_utf8(chars).unwrap_or_default()
+}
+
+fn clean_display_words(display_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in display_name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            if cur != "f" && cur != "m" && !cur.bytes().all(|b| b.is_ascii_digit()) {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if !cur.is_empty() && cur != "f" && cur != "m" && !cur.bytes().all(|b| b.is_ascii_digit()) {
+        out.push(cur);
+    }
+    out
+}
+
+/// Maps every animal ped `(hash64 -> ttpf_idx)` loaded from external `names.json` against the
+/// live `GRID_SML_L_ANML_*` compendium tokens from `data.rpf` + `ttdb_ui.ttpf` with zero hardcoded names!
+fn build_animal_hash_map(anml_stems: &[(String, usize)]) -> HashMap<u64, usize> {
+    if anml_stems.is_empty() {
+        return HashMap::new();
+    }
+    let mut by_exact: HashMap<&str, usize> = HashMap::with_capacity(anml_stems.len());
+    let mut by_base: HashMap<String, usize> = HashMap::with_capacity(anml_stems.len());
+    let mut by_compact: HashMap<String, usize> = HashMap::with_capacity(anml_stems.len());
+    let mut by_anagram: HashMap<String, Vec<(&str, usize)>> = HashMap::with_capacity(anml_stems.len());
+    let mut stem_words: Vec<(&str, Vec<&str>, usize)> = Vec::with_capacity(anml_stems.len());
+
+    for (stem, idx) in anml_stems {
+        by_exact.entry(stem.as_str()).or_insert(*idx);
+        let base = strip_generic_suffixes(stem);
+        by_base.entry(base.clone()).or_insert(*idx);
+        by_compact.entry(compact_alnum(stem)).or_insert(*idx);
+        by_compact.entry(compact_alnum(&base)).or_insert(*idx);
+        by_anagram
+            .entry(sorted_letters(stem))
+            .or_default()
+            .push((stem.as_str(), *idx));
+        let base_ana = sorted_letters(&base);
+        by_anagram
+            .entry(base_ana)
+            .or_default()
+            .push((stem.as_str(), *idx));
+        stem_words.push((stem.as_str(), stem.split('_').collect(), *idx));
+    }
+
+    let pick_anagram = |key: &str, species: &str| -> Option<usize> {
+        let bucket = by_anagram.get(key)?;
+        if bucket.len() == 1 {
+            return Some(bucket[0].1);
+        }
+        bucket
+            .iter()
+            .find(|(st, _)| st.starts_with(species))
+            .or_else(|| bucket.first())
+            .map(|(_, idx)| *idx)
+    };
+
+    let mut map = HashMap::new();
+    for (h64, info) in m0_trainer_engine::names::peds() {
+        if h64 == 0 || info.category != m0_trainer_engine::names::PedCatalogCategory::Animal {
+            continue;
+        }
+        let m_stem = strip_animal_model_stem(&info.model);
+        let m_base = strip_generic_suffixes(&m_stem);
+        let species = m_stem.split('_').next().unwrap_or("");
+        let name_words = clean_display_words(&info.name);
+
+        // Pass 1: Exact stem or suffix-normalized exact stem (e.g. tiger_bengal -> tiger_bengal).
+        if let Some(&idx) = by_exact
+            .get(m_stem.as_str())
+            .or_else(|| by_exact.get(m_base.as_str()))
+            .or_else(|| by_base.get(&m_base))
+        {
+            map.insert(h64, idx);
+            continue;
+        }
+
+        // Pass 2: Underscore-stripped exact match (e.g. snake_coraleastern -> snake_coral_eastern).
+        if let Some(&idx) = by_compact
+            .get(&compact_alnum(&m_stem))
+            .or_else(|| by_compact.get(&compact_alnum(&m_base)))
+        {
+            map.insert(h64, idx);
+            continue;
+        }
+
+        // Pass 3: Sorted-letter anagram match (catches Rockstar inverted-adjective model names
+        // such as bear_blackamerican <-> bear_americanblack, hawk_shoulderedred <-> hawk_redshouldered,
+        // bear_polar <-> polarbear, panther_legendary <-> legendary_panther!).
+        let name_joined = name_words.concat();
+        let mut matched = pick_anagram(&sorted_letters(&m_stem), species)
+            .or_else(|| pick_anagram(&sorted_letters(&m_base), species))
+            .or_else(|| {
+                (!name_joined.is_empty())
+                    .then(|| pick_anagram(&sorted_letters(&name_joined), species))
+                    .flatten()
+            });
+        if matched.is_none() && !m_base.is_empty() {
+            let with_male = format!("{m_base}_male");
+            matched = pick_anagram(&sorted_letters(&with_male), species);
+        }
+        if let Some(idx) = matched {
+            map.insert(h64, idx);
+            continue;
+        }
+
+        // Pass 4: Species-locked token/subword overlap (e.g. panther_black -> black_panther_leonida,
+        // shark_hammerheadgreat -> shark_hammerhead, whale_orca -> orca, carp_koi -> koi).
+        let m_segs: Vec<&str> = m_stem.split('_').collect();
+        let mut best: Option<(i32, usize)> = None;
+        for (tok_stem, tok_segs, idx) in &stem_words {
+            let has_species = !species.is_empty()
+                && (tok_segs.contains(&species)
+                    || *tok_stem == species
+                    || (species.len() >= 4 && tok_stem.contains(species)));
+            let tok_is_m_seg = tok_segs.len() == 1
+                && tok_stem.len() >= 3
+                && m_segs.iter().any(|s| *s == *tok_stem);
+            if !has_species && !tok_is_m_seg {
+                continue;
+            }
+            let mut score: i32 = if has_species { 80 } else { 75 };
+            if !species.is_empty() && tok_segs.first() == Some(&species) {
+                score += 15;
+            }
+            // Count matching modifier words from display name & model segments.
+            let mut mod_hits = 0i32;
+            for w in &name_words {
+                if w == species || w.len() < 3 || matches!(w.as_str(), "common" | "generic") {
+                    continue;
+                }
+                if tok_stem.contains(w.as_str()) {
+                    mod_hits += 1;
+                }
+            }
+            score += mod_hits * 35;
+            // Also check if rest of model stem starts with or contains a non-species token segment.
+            let mut extra_tok_pen = 0i32;
+            for &ts in tok_segs {
+                if ts == species || matches!(ts, "generic" | "male" | "female" | "common") {
+                    continue;
+                }
+                if m_stem.contains(ts) || name_words.iter().any(|w| w.contains(ts) || ts.contains(w.as_str())) {
+                    score += 20;
+                } else {
+                    extra_tok_pen += 8;
+                }
+            }
+            score -= extra_tok_pen;
+            if score >= 90 && best.is_none_or(|(bs, _)| score > bs) {
+                best = Some((score, *idx));
+            }
+        }
+        if let Some((_, idx)) = best {
+            map.insert(h64, idx);
+        }
+    }
+    map
 }
 
 #[derive(Default)]
@@ -733,11 +990,12 @@ struct ScannedCompendiumTokens {
     wpn_spec_tokens: Vec<String>,
     /// Direct `(weaponspec_lower, grid_sml_l_wpn_lower)` pairs found adjacent in RBF0 records.
     wpn_pairs: Vec<(String, String)>,
+    anml_tokens: Vec<String>,
 }
 
-/// Scans `data.rpf` once for BOTH `GRID_SML_L_VEH_*` and `(weaponspec_*, GRID_SML_L_WPN_*)`
-/// compendium tokens and maps every vehicle (`hash64`) & weapon (`hash32`) to its exact
-/// `ttdb_ui.ttpf` texture index.
+/// Scans `data.rpf` once for `GRID_SML_L_VEH_*`, `(weaponspec_*, GRID_SML_L_WPN_*)`, and
+/// `GRID_SML_L_ANML_*` compendium tokens and maps every vehicle (`hash64`), weapon (`hash32`),
+/// and wildlife species to its exact `ttdb_ui.ttpf` texture index.
 fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
     let data_rpf = game_root.join("data.rpf");
     let data_len = std::fs::metadata(&data_rpf).map(|m| m.len()).unwrap_or(0);
@@ -745,12 +1003,14 @@ fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
         return CatalogMaps {
             veh_map: HashMap::new(),
             wpn_map: HashMap::new(),
+            anml_stems: Vec::new(),
         };
     }
     let cache_path = cache_file_path();
-    if let Some(cached) = load_map_cache_v2(&cache_path, data_len, ttpf.file_len)
+    if let Some(cached) = load_map_cache_v3(&cache_path, data_len, ttpf.file_len)
         && !cached.veh_map.is_empty()
         && !cached.wpn_map.is_empty()
+        && !cached.anml_stems.is_empty()
     {
         return cached;
     }
@@ -764,7 +1024,10 @@ fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
         }
         let end = win_end.min(data_len);
         scan_data_rpf_compendium(&data_rpf, win_start, end, &mut scanned);
-        if scanned.veh_tokens.len() >= 100 && !scanned.wpn_grid_tokens.is_empty() {
+        if scanned.veh_tokens.len() >= 100
+            && !scanned.wpn_grid_tokens.is_empty()
+            && !scanned.anml_tokens.is_empty()
+        {
             break;
         }
     }
@@ -800,11 +1063,6 @@ fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
     }
 
     // --- 2. Weapon Map (hash32 = joaat("weaponspec_*") -> ttpf_idx) ---
-    // Priority:
-    //   1) Explicit (weaponspec_*, grid_sml_l_wpn_*) RBF0 pairs (exact 512x256 studio card!)
-    //   2) Derived standard grid_sml_l_wpn_* cards (weaponspec_<rest> / weaponspec_<rest>_default)
-    //   3) Derived unique-variant cards (grid_sml_l_wpn_unique_<a_b_c>_* -> weaponspec_<a_b_c>)
-    //   4) Standalone weaponspec_* BC7 textures (fallback if no 512x256 card existed)
     let mut wpn_map: HashMap<u32, usize> = HashMap::new();
 
     for (spec_l, grid_l) in &scanned.wpn_pairs {
@@ -855,9 +1113,29 @@ fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
         }
     }
 
-    let maps = CatalogMaps { veh_map, wpn_map };
-    if !maps.veh_map.is_empty() || !maps.wpn_map.is_empty() {
-        save_map_cache_v2(&cache_path, data_len, ttpf.file_len, &maps);
+    // --- 3. Animal Compendium Stems (GRID_SML_L_ANML_<stem> -> ttpf_idx) ---
+    scanned.anml_tokens.sort();
+    scanned.anml_tokens.dedup();
+    let mut anml_stems = Vec::with_capacity(scanned.anml_tokens.len());
+    for lower in &scanned.anml_tokens {
+        let Some(stem) = lower.strip_prefix("grid_sml_l_anml_") else {
+            continue;
+        };
+        if stem.is_empty() {
+            continue;
+        }
+        if let Some(ttpf_idx) = ttpf.find_by_key(murmur3_x64_128_h1(lower.as_bytes())) {
+            anml_stems.push((stem.to_owned(), ttpf_idx));
+        }
+    }
+
+    let maps = CatalogMaps {
+        veh_map,
+        wpn_map,
+        anml_stems,
+    };
+    if !maps.veh_map.is_empty() || !maps.wpn_map.is_empty() || !maps.anml_stems.is_empty() {
+        save_map_cache_v3(&cache_path, data_len, ttpf.file_len, &maps);
     }
     maps
 }
@@ -878,6 +1156,7 @@ fn read_ident_at(buf: &[u8], start: usize) -> Option<(String, usize)> {
 fn extract_compendium_tokens(buf: &[u8], out: &mut ScannedCompendiumTokens) {
     let veh_needle = b"GRID_SML_L_VEH_";
     let wpn_needle = b"GRID_SML_L_WPN_";
+    let anml_needle = b"GRID_SML_L_ANML_";
     let spec_needle_lo = b"weaponspec_";
 
     // 1. Scan for GRID_SML_L_VEH_
@@ -951,6 +1230,27 @@ fn extract_compendium_tokens(buf: &[u8], out: &mut ScannedCompendiumTokens) {
             break;
         }
     }
+
+    // 4. Scan for GRID_SML_L_ANML_ (255 official GTA VI wildlife compendium studio renders!)
+    scan = 0;
+    while scan + anml_needle.len() < buf.len() {
+        if let Some(rel) = buf[scan..]
+            .windows(anml_needle.len())
+            .position(|w| w == anml_needle)
+        {
+            let start = scan + rel;
+            if let Some((tok, end)) = read_ident_at(buf, start) {
+                if tok.len() > anml_needle.len() {
+                    out.anml_tokens.push(tok);
+                }
+                scan = end;
+            } else {
+                scan = start + anml_needle.len();
+            }
+        } else {
+            break;
+        }
+    }
 }
 
 fn scan_data_rpf_compendium(
@@ -1014,10 +1314,13 @@ struct PreviewStore {
     ready: bool,
     mapped_veh_count: usize,
     mapped_wpn_count: usize,
+    mapped_anml_count: usize,
     ttpf: Option<TtpfIndex>,
     bc_tables: Option<bcpack::Tables>,
     veh_map: HashMap<u64, usize>,
     wpn_map: HashMap<u32, usize>,
+    anml_stems: Vec<(String, usize)>,
+    anml_map: HashMap<u64, usize>,
     lru_order: VecDeque<PreviewKey>,
     cache: HashMap<PreviewKey, Option<Arc<VehThumb>>>,
 }
@@ -1028,10 +1331,13 @@ impl Default for PreviewStore {
             ready: false,
             mapped_veh_count: 0,
             mapped_wpn_count: 0,
+            mapped_anml_count: 0,
             ttpf: None,
             bc_tables: None,
             veh_map: HashMap::new(),
             wpn_map: HashMap::new(),
+            anml_stems: Vec::new(),
+            anml_map: HashMap::new(),
             lru_order: VecDeque::new(),
             cache: HashMap::new(),
         }
@@ -1041,12 +1347,14 @@ impl Default for PreviewStore {
 const WANT_NONE: u8 = 0;
 const WANT_VEH: u8 = 1;
 const WANT_WPN: u8 = 2;
+const WANT_ANML: u8 = 3;
 
 struct PreviewWorker {
     store: Mutex<PreviewStore>,
     wanted_kind: AtomicU8,
     wanted_veh: AtomicU64,
     wanted_wpn: AtomicU32,
+    wanted_anml: AtomicU64,
     wake: (Mutex<u64>, Condvar),
     newly_ready: AtomicBool,
     started: AtomicBool,
@@ -1061,6 +1369,7 @@ fn worker() -> &'static PreviewWorker {
         wanted_kind: AtomicU8::new(WANT_NONE),
         wanted_veh: AtomicU64::new(0),
         wanted_wpn: AtomicU32::new(0),
+        wanted_anml: AtomicU64::new(0),
         wake: (Mutex::new(0), Condvar::new()),
         newly_ready: AtomicBool::new(false),
         started: AtomicBool::new(false),
@@ -1078,12 +1387,27 @@ fn current_wanted(w: &PreviewWorker) -> Option<PreviewKey> {
             let h = w.wanted_wpn.load(Ordering::Acquire);
             (h != 0).then_some(PreviewKey::Weapon(h))
         }
+        WANT_ANML => {
+            let h = w.wanted_anml.load(Ordering::Acquire);
+            (h != 0).then_some(PreviewKey::Animal(h))
+        }
         _ => None,
+    }
+}
+
+fn ensure_animal_map_synced(st: &mut PreviewStore) {
+    if st.anml_map.is_empty() && !st.anml_stems.is_empty() {
+        let mapped = build_animal_hash_map(&st.anml_stems);
+        if !mapped.is_empty() {
+            st.mapped_anml_count = mapped.len();
+            st.anml_map = mapped;
+        }
     }
 }
 
 fn ensure_index_loaded(st: &mut PreviewStore) {
     if st.ready {
+        ensure_animal_map_synced(st);
         return;
     }
     st.ready = true;
@@ -1100,12 +1424,20 @@ fn ensure_index_loaded(st: &mut PreviewStore) {
     };
     let bc_tables = bcpack::Tables::builtin().ok();
     let maps = build_catalog_thumb_maps(&root, &ttpf);
+    let anml_map = build_animal_hash_map(&maps.anml_stems);
     st.mapped_veh_count = maps.veh_map.len();
     st.mapped_wpn_count = maps.wpn_map.len();
+    st.mapped_anml_count = if anml_map.is_empty() {
+        maps.anml_stems.len()
+    } else {
+        anml_map.len()
+    };
     st.ttpf = Some(ttpf);
     st.bc_tables = bc_tables;
     st.veh_map = maps.veh_map;
     st.wpn_map = maps.wpn_map;
+    st.anml_stems = maps.anml_stems;
+    st.anml_map = anml_map;
 }
 
 /// Starts the asynchronous vehicle & weapon thumbnail worker (idempotent, ~0ms on caller thread).
@@ -1146,10 +1478,14 @@ fn worker_loop() {
             };
             if need_decode {
                 let decoded = {
-                    let st = w.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if matches!(key, PreviewKey::Animal(_)) {
+                        ensure_animal_map_synced(&mut st);
+                    }
                     let idx_opt = match key {
                         PreviewKey::Vehicle(h64) => st.veh_map.get(&h64).copied(),
                         PreviewKey::Weapon(h32) => st.wpn_map.get(&h32).copied(),
+                        PreviewKey::Animal(h64) => st.anml_map.get(&h64).copied(),
                     };
                     if let (Some(ttpf), Some(bc), Some(idx)) =
                         (st.ttpf.as_ref(), st.bc_tables.as_ref(), idx_opt)
@@ -1223,21 +1559,41 @@ pub fn request_weapon(hash32: u32) {
     }
 }
 
-/// Clears any pending preview request (e.g., when menu closes or leaves spawner/weapons).
+/// Non-blocking request to load the official GTA VI wildlife image for animal ped `hash64`.
+pub fn request_animal(hash64: u64) {
+    init();
+    let w = worker();
+    if hash64 == 0 {
+        w.wanted_kind.store(WANT_NONE, Ordering::Release);
+        w.wanted_anml.store(0, Ordering::Release);
+        return;
+    }
+    let prev_k = w.wanted_kind.swap(WANT_ANML, Ordering::AcqRel);
+    let prev_h = w.wanted_anml.swap(hash64, Ordering::AcqRel);
+    if prev_k != WANT_ANML || prev_h != hash64 {
+        wake_worker(w);
+    }
+}
+
+/// Clears any pending preview request (e.g., when menu closes or leaves spawner/weapons/animals).
 pub fn clear_request() {
     let w = worker();
     w.wanted_kind.store(WANT_NONE, Ordering::Release);
     w.wanted_veh.store(0, Ordering::Release);
     w.wanted_wpn.store(0, Ordering::Release);
+    w.wanted_anml.store(0, Ordering::Release);
 }
 
 fn get_cached_key(key: PreviewKey) -> PreviewLookup {
     let w = worker();
-    let Ok(st) = w.store.try_lock() else {
+    let Ok(mut st) = w.store.try_lock() else {
         return PreviewLookup::Loading;
     };
     if !st.ready {
         return PreviewLookup::Loading;
+    }
+    if matches!(key, PreviewKey::Animal(_)) {
+        ensure_animal_map_synced(&mut st);
     }
     if let Some(entry) = st.cache.get(&key) {
         return match entry {
@@ -1248,6 +1604,7 @@ fn get_cached_key(key: PreviewKey) -> PreviewLookup {
     let known = match key {
         PreviewKey::Vehicle(h64) => st.veh_map.contains_key(&h64),
         PreviewKey::Weapon(h32) => st.wpn_map.contains_key(&h32),
+        PreviewKey::Animal(h64) => st.anml_map.contains_key(&h64),
     };
     if known {
         PreviewLookup::Loading
@@ -1272,6 +1629,14 @@ pub fn get_cached_weapon(hash32: u32) -> PreviewLookup {
     get_cached_key(PreviewKey::Weapon(hash32))
 }
 
+/// Non-blocking cache query for animals used directly inside `render.rs` (zero disk I/O!).
+pub fn get_cached_animal(hash64: u64) -> PreviewLookup {
+    if hash64 == 0 {
+        return PreviewLookup::Unavailable;
+    }
+    get_cached_key(PreviewKey::Animal(hash64))
+}
+
 #[inline]
 pub fn take_newly_ready() -> bool {
     worker().newly_ready.swap(false, Ordering::AcqRel)
@@ -1290,6 +1655,17 @@ pub fn mapped_weapon_count() -> usize {
     w.store
         .try_lock()
         .map(|s| s.mapped_wpn_count)
+        .unwrap_or(0)
+}
+
+pub fn mapped_animal_count() -> usize {
+    let w = worker();
+    w.store
+        .try_lock()
+        .map(|mut s| {
+            ensure_animal_map_synced(&mut s);
+            s.mapped_anml_count
+        })
         .unwrap_or(0)
 }
 
@@ -1323,6 +1699,11 @@ pub fn decode_weapon_sync(hash32: u32) -> Option<Arc<VehThumb>> {
     decode_key_sync(PreviewKey::Weapon(hash32))
 }
 
+/// Synchronous animal decode for headless snapshots & unit tests.
+pub fn decode_animal_sync(hash64: u64) -> Option<Arc<VehThumb>> {
+    decode_key_sync(PreviewKey::Animal(hash64))
+}
+
 fn decode_key_sync(key: PreviewKey) -> Option<Arc<VehThumb>> {
     let w = worker();
     let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1333,6 +1714,7 @@ fn decode_key_sync(key: PreviewKey) -> Option<Arc<VehThumb>> {
     let idx = match key {
         PreviewKey::Vehicle(h64) => *st.veh_map.get(&h64)?,
         PreviewKey::Weapon(h32) => *st.wpn_map.get(&h32)?,
+        PreviewKey::Animal(h64) => *st.anml_map.get(&h64)?,
     };
     let thumb = st
         .ttpf
@@ -1401,5 +1783,39 @@ mod tests {
         assert_eq!((tw2.w, tw2.h), (THUMB_W, THUMB_H));
         assert_eq!((tw2.src_w, tw2.src_h), (512, 256));
         assert!(tw2.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+        // 5) Live GTA VI wildlife renders from ttdb_ui.ttpf (Bengal Tiger + inverted-name species!)
+        let assets_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("trainer");
+        let _ = m0_trainer_engine::names::reload(&assets_dir);
+        let mapped_animals = mapped_animal_count();
+        assert!(
+            mapped_animals >= 200,
+            "expected >= 200 mapped GTA VI animal studio previews, got {mapped_animals}"
+        );
+        // Bengal Tiger (`crm_tiger_bengal_m_00`) exact match
+        let tiger_h = 0xe7f7_f58d_c546_86d9u64;
+        let ta1 = decode_animal_sync(tiger_h).expect("decode Bengal Tiger from ttdb_ui.ttpf");
+        assert_eq!((ta1.w, ta1.h), (THUMB_W, THUMB_H));
+        assert_eq!((ta1.src_w, ta1.src_h), (512, 256));
+        assert!(ta1.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+        // Verify inverted-adjective & compound-name animals resolve too!
+        let mut decoded_extra = 0usize;
+        for (h64, info) in m0_trainer_engine::names::peds() {
+            if info.model == "crm_bear_blackamerican_m_00"
+                || info.model == "crm_panther_black_m_00"
+                || info.model == "crm_panther_legendary_m_00"
+                || info.model == "crr_alligator_american_m_00"
+            {
+                let ta = decode_animal_sync(h64)
+                    .unwrap_or_else(|| panic!("expected animal preview for {}", info.model));
+                assert_eq!((ta.w, ta.h), (THUMB_W, THUMB_H));
+                assert!(ta.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+                decoded_extra += 1;
+            }
+        }
+        assert!(decoded_extra >= 4, "expected >= 4 verified animal renders, got {decoded_extra}");
     }
 }

@@ -3284,6 +3284,15 @@ static LAST_BG_PLAYER_VEH: AtomicU64 = AtomicU64::new(0);
 static WAVE2_RNG_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 // Wave 3 state: Play As Animals, Permanent Skin Override, Cross-Ped Wardrobe Parts, Animation Player
 static IS_ANIMAL_PLAYER: AtomicBool = AtomicBool::new(false);
+static ANIMAL_CONTROL_ASSIST_ON: AtomicBool = AtomicBool::new(true);
+/// `0` = Land quadruped/biped, `1` = Bird/Flying, `2` = Aquatic/Shark/Fish.
+static ANIMAL_PLAYER_KIND: AtomicU8 = AtomicU8::new(0);
+static ANIMAL_AUTO_BIRD_BOOST: AtomicBool = AtomicBool::new(false);
+static ANIMAL_PREV_PED: AtomicU64 = AtomicU64::new(0);
+static ANIMAL_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static ANIMAL_LAST_VOCAL_IDX: AtomicU8 = AtomicU8::new(0);
+static ANIMAL_JUMP_FWD_SPD_BITS: AtomicU32 = AtomicU32::new(0x40b3_3333); // 5.6f32
+static ANIMAL_MELEE_FALLBACK_APPLIED: AtomicBool = AtomicBool::new(false);
 static CURRENT_PLAYER_SKIN_HASH64: AtomicU64 = AtomicU64::new(0);
 static CURRENT_SKIN_PIN_TOKEN: AtomicU32 = AtomicU32::new(0);
 static POST_SWAP_SETTLE_TICKS: AtomicU32 = AtomicU32::new(0);
@@ -3489,7 +3498,6 @@ pub fn ensure_read_ped_health(base: u64, rvas: &RvaTable, ped: u64) -> Option<(f
 /// Applies real engine damage onto `target_ped`'s `CHealthComponent` via `health_comp_set_health`
 /// (using `create = 1` so freshly spawned NPCs allocate `CHealthComponent` on first hit!),
 /// re-encoding obfuscated body-part health slots and firing engine health/death callbacks!
-#[cfg(test)]
 fn apply_ped_health_damage(
     base: u64,
     rvas: &RvaTable,
@@ -3678,6 +3686,173 @@ pub fn animal_jump_enabled() -> bool {
     ANIMAL_JUMP_ON.load(Ordering::Relaxed)
 }
 
+/// Returns `true` when the local player is currently morphed into an animal ped.
+pub fn is_animal_player() -> bool {
+    IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+}
+
+/// Returns whether smooth camera-aligned animal movement, turning, sprint, flight & swim assist is enabled.
+pub fn animal_control_assist_enabled() -> bool {
+    ANIMAL_CONTROL_ASSIST_ON.load(Ordering::Relaxed)
+}
+
+/// Enables or disables smooth camera-aligned locomotion, turning & sprint assist in Animal Mode.
+pub fn set_animal_control_assist(on: bool) {
+    ANIMAL_CONTROL_ASSIST_ON.store(on, Ordering::Relaxed);
+}
+
+/// Classifies an animal morph target into `0 = Land`, `1 = Bird`, or `2 = Aquatic` using
+/// the caller's aquatic flag + external `names.json` model prefix/display name.
+pub(crate) fn classify_animal_kind(hash64: u64, aquatic_hint: bool) -> u8 {
+    if aquatic_hint {
+        return 2;
+    }
+    if let Some(info) = crate::names::lookup_ped(hash64) {
+        let model_lo = info.model.to_ascii_lowercase();
+        if model_lo.starts_with("crb_") {
+            return 1;
+        }
+        if model_lo.starts_with("crf_") {
+            return 2;
+        }
+        let combined = format!("{} {}", info.name.to_ascii_lowercase(), model_lo);
+        const BIRD_KW: &[&str] = &[
+            "eagle", "hawk", "falcon", "owl", "parrot", "macaw", "cockatoo", "parakeet",
+            "flamingo", "heron", "egret", "pelican", "crow", "vulture", "duck", "goose", "swan",
+            "pigeon", "gull", "crane", "ibis", "stork", "cardinal", "robin", "jay", "finch",
+            "sparrow", "oriole", "woodpecker", "chickadee", "mockingbird", "caracara", "anhinga",
+            "cormorant", "tern", "frigatebird", "gannet", "loon", "spoonbill", "bat",
+        ];
+        if BIRD_KW.iter().any(|k| combined.contains(k)) {
+            return 1;
+        }
+        const AQUATIC_KW: &[&str] = &[
+            "shark", "whale", "dolphin", "manatee", "stingray", " ray", "fish", "bass", "tuna",
+            "grouper", "snapper", "barracuda", "eel", "jellyfish", "orca",
+        ];
+        if AQUATIC_KW.iter().any(|k| combined.contains(k)) {
+            return 2;
+        }
+    }
+    0
+}
+
+/// Pure animal jump trigger predicate: Spacebar or Gamepad `X` (Square) — NEVER `PAD_A` (Sprint!).
+#[inline]
+pub(crate) fn animal_jump_trigger(space: bool, pad_x: bool) -> bool {
+    space || pad_x
+}
+
+/// Pure animal bite/pounce/roar trigger predicate: `LMB`, `F`, `R`, `RT`, or Gamepad `B` (Circle).
+#[inline]
+pub(crate) fn animal_attack_trigger(
+    lmb: bool,
+    key_f: bool,
+    key_r: bool,
+    pad_rt: bool,
+    pad_b: bool,
+) -> bool {
+    lmb || key_f || key_r || pad_rt || pad_b
+}
+
+/// Projects 8-way WASD / analog Left-Stick movement onto the horizontal camera plane.
+/// Returns `Some(([dir_x, dir_y], magnitude))` with unit XY direction and `magnitude` in `0.0..=1.0`.
+pub(crate) fn animal_move_wish_dir(
+    cam_right: [f32; 3],
+    cam_fwd: [f32; 3],
+    move_right: f32,
+    move_fwd: f32,
+) -> Option<([f32; 2], f32)> {
+    let raw_mag = move_right.hypot(move_fwd);
+    if !raw_mag.is_finite() || raw_mag <= 0.12 {
+        return None;
+    }
+    let flen = cam_fwd[0].hypot(cam_fwd[1]);
+    if !flen.is_finite() || flen <= 0.05 {
+        return None;
+    }
+    let fx = cam_fwd[0] / flen;
+    let fy = cam_fwd[1] / flen;
+    let rlen = cam_right[0].hypot(cam_right[1]);
+    let (rx, ry) = if rlen.is_finite() && rlen > 0.05 {
+        (cam_right[0] / rlen, cam_right[1] / rlen)
+    } else {
+        (fy, -fx)
+    };
+    let wx = fx * move_fwd + rx * move_right;
+    let wy = fy * move_fwd + ry * move_right;
+    let wlen = wx.hypot(wy);
+    if !wlen.is_finite() || wlen <= 1e-4 {
+        return None;
+    }
+    Some(([wx / wlen, wy / wlen], raw_mag.clamp(0.0, 1.0)))
+}
+
+/// Computes gravity-respecting vertical velocity for land-animal locomotion assist:
+/// - Uphill slopes (`est_vz > 0.15`): preserves gentle climb so curbs & hills never snag.
+/// - Falling off ledges (`est_vz < -1.6`): preserves real downward gravity acceleration.
+/// - Flat/downhill ground: gentle `-0.55` ground-hug so paws stay planted smoothly.
+/// - Mid-jump upward rise (`jumping_or_rising`): returns `None` so jump impulses run untouched.
+pub(crate) fn animal_ground_or_fall_vz(est_vz: f32, jumping_or_rising: bool) -> Option<f32> {
+    if jumping_or_rising || !est_vz.is_finite() {
+        return None;
+    }
+    if est_vz < -1.6 {
+        Some((est_vz - 0.28).max(-24.0))
+    } else if est_vz > 0.15 {
+        Some(est_vz.min(3.5))
+    } else {
+        Some(-0.55)
+    }
+}
+
+/// Smoothly rotates an entity's horizontal heading toward `target_fwd_xy` in-place (`bWarp = 0`)
+/// while preserving exact world position and native `Mat34V` scale-w channels!
+fn set_entity_heading_smooth_no_warp(
+    ent: u64,
+    rvas: &RvaTable,
+    target_fwd_xy: [f32; 2],
+    alpha: f32,
+) {
+    if ent <= 0x10000 {
+        return;
+    }
+    let Some((_r, f, _u, pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        return;
+    };
+    let Some((nr, nf)) =
+        noclip_smooth_horizontal_basis(f, [target_fwd_xy[0], target_fwd_xy[1], 0.0], alpha)
+    else {
+        return;
+    };
+    let scale_w = read_entity_mat34_scale_w(ent);
+    let mat = trainer::Mat34V {
+        right: [nr[0], nr[1], 0.0, scale_w[0]],
+        forward: [nf[0], nf[1], 0.0, scale_w[1]],
+        up: [0.0, 0.0, 1.0, scale_w[2]],
+        pos_packed: trainer::pack_sector_pos(pos),
+    };
+    if let Some(vtable) = trainer::safe_read::<u64>(ent as usize)
+        && vtable > 0x10000
+        && let Some(set_mat_addr) = trainer::safe_read::<u64>((vtable + 0x170) as usize)
+        && set_mat_addr > 0x10000
+    {
+        let set_mat: extern "system" fn(u64, *const trainer::Mat34V, u8, u8, u8) =
+            unsafe { std::mem::transmute(set_mat_addr as usize) };
+        set_mat(ent, &mat, 1, 0, 0);
+    }
+}
+
+#[inline]
+fn read_on_foot_move_axes() -> (f32, f32) {
+    let (sx, sy) = pad_stick_axes();
+    let kx = (if key_down(0x44) { 1.0 } else { 0.0 }) - (if key_down(0x41) { 1.0 } else { 0.0 });
+    let ky = (if key_down(0x57) { 1.0 } else { 0.0 }) - (if key_down(0x53) { 1.0 } else { 0.0 });
+    let rx = if kx != 0.0 { kx } else { sx };
+    let ry = if ky != 0.0 { ky } else { sy };
+    (rx.clamp(-1.0, 1.0), ry.clamp(-1.0, 1.0))
+}
+
 /// Returns total animal jumps triggered in this session (telemetry & verification).
 pub fn animal_jump_count() -> u32 {
     DIAG_ANIMAL_JUMPS.load(Ordering::Relaxed)
@@ -3712,26 +3887,51 @@ fn apply_animal_jump_now(base: u64, rvas: &RvaTable) -> bool {
     let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return false;
     };
-    let hlen = pfwd[0].hypot(pfwd[1]);
-    let (fx, fy) = if hlen > 1e-4 {
-        (pfwd[0] / hlen, pfwd[1] / hlen)
+    let (mx, my) = read_on_foot_move_axes();
+    let cam_opt = trainer::read_camera_mat34(base, rvas);
+    let (fx, fy, has_move) = if let Some((cr, cf, _, _)) = cam_opt
+        && let Some((wish, _)) = animal_move_wish_dir(cr, cf, mx, my)
+    {
+        (wish[0], wish[1], true)
+    } else if let Some((_, cf, _, _)) = cam_opt
+        && cf[0].hypot(cf[1]) > 0.05
+    {
+        let h = cf[0].hypot(cf[1]);
+        (cf[0] / h, cf[1] / h, false)
     } else {
-        (0.0, 1.0)
+        let hlen = pfwd[0].hypot(pfwd[1]);
+        if hlen > 1e-4 {
+            (pfwd[0] / hlen, pfwd[1] / hlen, false)
+        } else {
+            (0.0, 1.0, false)
+        }
     };
-    // Detach cleanly from grounded `CPedPhysics` then impart upward+forward jump arc!
+    let sprinting = input_sprint_held();
+    let fwd_spd = if sprinting {
+        9.4
+    } else if has_move {
+        5.8
+    } else {
+        3.2
+    };
+    let jump_vz = if sprinting { 7.4 } else { 6.5 };
+
+    // Smoothly align facing with leap vector & apply ONE small vertical ground-detach (zero XY wall-clip!).
+    let heading_ov = noclip_smooth_horizontal_basis(pfwd, [fx, fy, 0.0], 0.85);
     let _ = teleport_entity_native(
         base,
         rvas,
         ped,
-        [ppos[0] + fx * 0.25, ppos[1] + fy * 0.25, ppos[2] + 0.24],
-        None,
+        [ppos[0], ppos[1], ppos[2] + 0.16],
+        heading_ov,
         false,
     );
-    set_entity_velocity_native(base, rvas, ped, [fx * 4.8, fy * 4.8, 6.6]);
+    set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, jump_vz]);
     let now_ms = animal_jump_now_ms();
     ANIMAL_JUMP_START_Z_BITS.store(ppos[2].to_bits(), Ordering::Relaxed);
     ANIMAL_JUMP_FX_BITS.store(fx.to_bits(), Ordering::Relaxed);
     ANIMAL_JUMP_FY_BITS.store(fy.to_bits(), Ordering::Relaxed);
+    ANIMAL_JUMP_FWD_SPD_BITS.store(fwd_spd.to_bits(), Ordering::Relaxed);
     ANIMAL_JUMP_ARC_START_MS.store(now_ms, Ordering::Relaxed);
     DIAG_ANIMAL_JUMPS.fetch_add(1, Ordering::Relaxed);
     true
@@ -3747,6 +3947,11 @@ fn step_animal_jump_arc(base: u64, rvas: &RvaTable) {
         return;
     }
     let elapsed_s = animal_jump_now_ms().saturating_sub(start_ms) as f32 * 0.001;
+    // Brief velocity-only rising assist (<= 0.24 s) then pure gravity descent — zero per-frame XY warping!
+    if elapsed_s > 0.24 {
+        ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        return;
+    }
     let Some((arc_dz, arc_vz)) = animal_jump_arc_height(elapsed_s) else {
         ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
         return;
@@ -3758,34 +3963,133 @@ fn step_animal_jump_arc(base: u64, rvas: &RvaTable) {
     let Some((_pr, _pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    let min_z = f32::from_bits(ANIMAL_JUMP_START_Z_BITS.load(Ordering::Relaxed)) + arc_dz;
-    if ppos[2] < min_z - 0.02 {
-        let fx = f32::from_bits(ANIMAL_JUMP_FX_BITS.load(Ordering::Relaxed));
-        let fy = f32::from_bits(ANIMAL_JUMP_FY_BITS.load(Ordering::Relaxed));
-        let _ = teleport_entity_native(
-            base,
-            rvas,
-            ped,
-            [ppos[0] + fx * 0.075, ppos[1] + fy * 0.075, min_z],
-            None,
-            false,
-        );
-        set_entity_velocity_native(base, rvas, ped, [fx * 4.8, fy * 4.8, arc_vz.max(1.2)]);
+    let start_z = f32::from_bits(ANIMAL_JUMP_START_Z_BITS.load(Ordering::Relaxed));
+    let fx = f32::from_bits(ANIMAL_JUMP_FX_BITS.load(Ordering::Relaxed));
+    let fy = f32::from_bits(ANIMAL_JUMP_FY_BITS.load(Ordering::Relaxed));
+    let fwd_spd = f32::from_bits(ANIMAL_JUMP_FWD_SPD_BITS.load(Ordering::Relaxed)).clamp(2.5, 11.0);
+    // Only do a tiny Z-only detach if grounded CPedPhysics snapped paws back to floor in the first 80 ms.
+    if elapsed_s <= 0.08 && ppos[2] < start_z + 0.08 {
+        let lift_z = (start_z + arc_dz).min(start_z + 0.32);
+        let _ = teleport_entity_native(base, rvas, ped, [ppos[0], ppos[1], lift_z], None, false);
+    }
+    if ppos[2] < start_z + arc_dz {
+        set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, arc_vz.max(1.4)]);
     }
 }
 
 fn step_animal_jump_hotkey(base: u64, rvas: &RvaTable, bird_boost_holding_jump: bool) {
-    let pressed = key_down(0x20) || pad_btn(PAD_A);
+    // Spacebar or Gamepad X/Square ONLY — NEVER PAD_A (which is Sprint in GTA VI!).
+    let pressed = animal_jump_trigger(key_down(0x20), pad_btn(PAD_X));
     let prev = ANIMAL_JUMP_PREV_BTN.swap(pressed, Ordering::Relaxed);
     if pressed && !prev && !bird_boost_holding_jump && read_current_vehicle(base, rvas).is_none() {
         let now_ms = animal_jump_now_ms();
         let last_ms = ANIMAL_JUMP_LAST_MS.load(Ordering::Relaxed);
-        if last_ms == 0 || now_ms.saturating_sub(last_ms) >= 550 {
+        if last_ms == 0 || now_ms.saturating_sub(last_ms) >= 480 {
             if apply_animal_jump_now(base, rvas) {
                 ANIMAL_JUMP_LAST_MS.store(now_ms, Ordering::Relaxed);
             }
         }
     }
+}
+
+/// Smooth camera-aligned animal movement, turning, predator sprint, aquatic 3D swimming,
+/// stamina upkeep, and curb-ragdoll stability while transformed into any GTA VI animal!
+fn step_animal_locomotion(base: u64, rvas: &RvaTable, tick: u64, menu_open: bool) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        ANIMAL_PREV_PED.store(0, Ordering::Relaxed);
+        return;
+    };
+    if read_current_vehicle(base, rvas).is_some() {
+        ANIMAL_PREV_PED.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    let kind = ANIMAL_PLAYER_KIND.load(Ordering::Relaxed);
+    // Periodic stability: unlimited animal stamina + curb anti-ragdoll + aquatic breath safety.
+    if tick % 15 == 0 {
+        apply_ped_replenish_stamina_only(base, rvas);
+        if ANIMAL_CONTROL_ASSIST_ON.load(Ordering::Relaxed) {
+            apply_ped_no_ragdoll(base, rvas, true);
+        }
+        if kind == 2 {
+            set_ped_config_flag(base, rvas, ped, 211, false); // PCF_DrownsInWater
+            set_ped_config_flag(base, rvas, ped, 213, false); // PCF_DrownsInSinkingVehicle
+        }
+    }
+
+    let Some((_pr, _pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let prev_ped = ANIMAL_PREV_PED.swap(ped, Ordering::Relaxed);
+    let prev_z = f32::from_bits(ANIMAL_PREV_Z_BITS.swap(ppos[2].to_bits(), Ordering::Relaxed));
+    let est_vz = if prev_ped == ped && prev_z.is_finite() {
+        ((ppos[2] - prev_z) * 60.0).clamp(-24.0, 12.0)
+    } else {
+        0.0
+    };
+
+    if menu_open
+        || !ANIMAL_CONTROL_ASSIST_ON.load(Ordering::Relaxed)
+        || ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
+        || POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed) > 0
+    {
+        return;
+    }
+
+    let (mx, my) = read_on_foot_move_axes();
+    let Some((cr, cf, _, _)) = trainer::read_camera_mat34(base, rvas) else {
+        return;
+    };
+
+    // Kind 2 (Sharks, Whales, Dolphins, Fish): full 3D camera-aligned swimming!
+    if kind == 2 {
+        let ascend = input_jump_held();
+        let dive = key_down(0x11) || key_down(0x43) || pad_btn(PAD_B);
+        if let Some((wish, mag)) = animal_move_wish_dir(cr, cf, mx, my) {
+            set_entity_heading_smooth_no_warp(ped, rvas, wish, 0.22);
+            let spd = if input_sprint_held() {
+                13.0
+            } else {
+                6.8 * mag.max(0.35)
+            };
+            let mut vz = cf[2] * spd * my.clamp(-1.0, 1.0);
+            if ascend {
+                vz = vz.max(4.8);
+            } else if dive {
+                vz = vz.min(-4.8);
+            }
+            set_entity_velocity_native(base, rvas, ped, [wish[0] * spd, wish[1] * spd, vz]);
+        } else if ascend || dive {
+            let vz = if ascend { 4.2 } else { -4.2 };
+            set_entity_velocity_native(base, rvas, ped, [0.0, 0.0, vz]);
+        }
+        return;
+    }
+
+    // Kind 0 (Land — Bengal Tiger, Panthers, Bears, Dogs, Alligators...) & Kind 1 (Birds on ground):
+    // Skip velocity override while actively flying as a bird or during active jump takeoff!
+    if kind == 1 && input_jump_held() {
+        return;
+    }
+    let Some((wish, mag)) = animal_move_wish_dir(cr, cf, mx, my) else {
+        return;
+    };
+
+    // Tight, responsive camera-aligned steering (fixes 8-meter quadruped AI tank-turning!).
+    set_entity_heading_smooth_no_warp(ped, rvas, wish, 0.24);
+
+    let jump_arc_active = ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0;
+    let Some(vz) = animal_ground_or_fall_vz(est_vz, jump_arc_active || est_vz > 1.5) else {
+        return;
+    };
+    let spd = if input_sprint_held() {
+        if kind == 1 { 8.5 } else { 11.8 }
+    } else if kind == 1 {
+        4.2 * mag.max(0.35)
+    } else {
+        5.6 * mag.max(0.35)
+    };
+    set_entity_velocity_native(base, rvas, ped, [wish[0] * spd, wish[1] * spd, vz]);
 }
 
 static R3_RANDOM_VOICE_ON: AtomicBool = AtomicBool::new(false);
@@ -6784,9 +7088,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || HAS_PENDING_MISSION_UI.load(Ordering::Relaxed)
         || ACTIVE_MELEE_BURST_TICKS.load(Ordering::Relaxed) > 0
         || (REVEAL_FULL_MAP_ON.load(Ordering::Relaxed) && tick % 120 == 0)
-        || (NPC_ANIMAL_ATTACK_HOTKEY.load(Ordering::Relaxed)
-            && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
-        || (ANIMAL_JUMP_ON.load(Ordering::Relaxed) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
         || ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
         || (R3_RANDOM_VOICE_ON.load(Ordering::Relaxed)
             && !BRIDGE.menu_open.load(Ordering::Relaxed)
@@ -8497,6 +8799,9 @@ fn step_extra_powers_and_photo_freeze(
     let bird_boost_holding_jump = (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 && input_jump_held();
     if (loops_ex & LOOP_EX_BIRD_FLIGHT_BOOST) != 0 {
         step_bird_flight_boost(base, rvas);
+    }
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        step_animal_locomotion(base, rvas, tick, menu_open);
     }
     if ANIMAL_JUMP_ON.load(Ordering::Relaxed) && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         step_animal_jump_hotkey(base, rvas, bird_boost_holding_jump);
@@ -17527,6 +17832,27 @@ fn finish_ped_spawn_now(
             }
             let is_animal = role == 7 || !ped_has_metaped(base, rvas, new_ped);
             IS_ANIMAL_PLAYER.store(is_animal, Ordering::Relaxed);
+            ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+            ANIMAL_PREV_PED.store(0, Ordering::Relaxed);
+            if is_animal {
+                let kind = classify_animal_kind(hash64, role == 7 && invincible);
+                ANIMAL_PLAYER_KIND.store(kind, Ordering::Relaxed);
+                if kind == 1 {
+                    let prev = LOOP_MASK_EX.fetch_or(LOOP_EX_BIRD_FLIGHT_BOOST, Ordering::AcqRel);
+                    if (prev & LOOP_EX_BIRD_FLIGHT_BOOST) == 0 {
+                        ANIMAL_AUTO_BIRD_BOOST.store(true, Ordering::Relaxed);
+                    }
+                } else if ANIMAL_AUTO_BIRD_BOOST.swap(false, Ordering::Relaxed) {
+                    LOOP_MASK_EX.fetch_and(!LOOP_EX_BIRD_FLIGHT_BOOST, Ordering::AcqRel);
+                }
+            } else {
+                ANIMAL_PLAYER_KIND.store(0, Ordering::Relaxed);
+                if ANIMAL_AUTO_BIRD_BOOST.swap(false, Ordering::Relaxed) {
+                    LOOP_MASK_EX.fetch_and(!LOOP_EX_BIRD_FLIGHT_BOOST, Ordering::AcqRel);
+                }
+                let want_no_ragdoll = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NO_RAGDOLL) != 0;
+                apply_ped_no_ragdoll(base, rvas, want_no_ragdoll);
+            }
             CURRENT_PLAYER_SKIN_HASH64.store(hash64, Ordering::Relaxed);
             sync_ped_default_unarmed_weapon(base, rvas, new_ped);
             if rvas.fn_destroy_entity != 0
@@ -26209,7 +26535,7 @@ fn capture_original_player_skin_once(base: u64, rvas: &RvaTable) {
     }
 }
 
-/// W3A: Gentle Spacebar / Jump upward + forward velocity boost for flying/gliding when playing as a bird!
+/// W3A: Smooth camera-aligned flight/glide propulsion while holding Space / Gamepad X as a bird!
 fn step_bird_flight_boost(base: u64, rvas: &RvaTable) {
     if !input_jump_held() || read_current_vehicle(base, rvas).is_some() {
         return;
@@ -26224,12 +26550,12 @@ fn step_bird_flight_boost(base: u64, rvas: &RvaTable) {
         .map(|(_, cf, _, _)| cf)
         .unwrap_or(pfwd);
     let len = fwd[0].hypot(fwd[1]).max(0.001);
-    set_entity_velocity_native(
-        base,
-        rvas,
-        ped,
-        [(fwd[0] / len) * 11.5, (fwd[1] / len) * 11.5, 5.5],
-    );
+    let nx = fwd[0] / len;
+    let ny = fwd[1] / len;
+    set_entity_heading_smooth_no_warp(ped, rvas, [nx, ny], 0.24);
+    let spd = if input_sprint_held() { 18.5 } else { 12.0 };
+    let vz = (fwd[2] * spd + 3.4).clamp(-5.5, 9.5);
+    set_entity_velocity_native(base, rvas, ped, [nx * spd, ny * spd, vz]);
 }
 
 /// Installs a self-validating 14-byte absolute jump inline hook on a clean RIP-free prologue.
@@ -26523,6 +26849,12 @@ fn apply_clear_permanent_skin_and_restore(base: u64, rvas: &RvaTable) {
     apply_set_permanent_skin(base, rvas, false, 0, false);
     PERM_SKIN_OVERRIDE_HASH64.store(0, Ordering::Release);
     PERM_SKIN_OVERRIDE_MODEL_ID.store(0x3F_FFFF, Ordering::Release);
+    ANIMAL_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+    ANIMAL_PLAYER_KIND.store(0, Ordering::Relaxed);
+    ANIMAL_PREV_PED.store(0, Ordering::Relaxed);
+    if ANIMAL_AUTO_BIRD_BOOST.swap(false, Ordering::Relaxed) {
+        LOOP_MASK_EX.fetch_and(!LOOP_EX_BIRD_FLIGHT_BOOST, Ordering::AcqRel);
+    }
     let orig_h = ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed);
     if orig_h != 0 {
         start_ped_spawn_full(base, rvas, orig_h, 5, 0, false, false, None, None);
@@ -36902,12 +37234,11 @@ fn invoke_put_ped_into_melee(
     f(ped_h, tgt_h, melee_type, 1u32, 0u8, 0u8, 1u8, 0u8) != 0
 }
 
-/// Triggers a clean normal standard melee strike (`CTaskMelee` / `CTaskCombatPed`) on the nearest
-/// alive forward target with ZERO teleport-lunge, velocity throw, ragdoll override, or grapple/sleeper hacks!
+/// Triggers an animal pounce/bite + roar (or human melee strike on nearest forward target).
+/// In Animal Mode, ALWAYS plays species-native roar/vocalization + crisp forward pounce lunge
+/// even when no NPC is nearby, and includes an exotic-rig maul fallback (e.g. Bengal Tiger)
+/// when a creature model lacks a native unarmed `CTaskMelee` damage curve.
 fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
-    if rvas.fn_task_put_ped_into_melee == 0 && rvas.fn_task_combat_ped == 0 {
-        return;
-    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -36917,12 +37248,13 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
+    let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
     let aim_fwd = trainer::read_camera_mat34(base, rvas)
         .filter(|(_, cf, _, _)| cf[0].hypot(cf[1]) > 0.05)
         .map(|(_, cf, _, _)| cf)
         .unwrap_or(pfwd);
     let flen = aim_fwd[0].hypot(aim_fwd[1]).max(0.001);
-    let (fx, fy) = (aim_fwd[0] / flen, aim_fwd[1] / flen);
+    let (mut fx, mut fy) = (aim_fwd[0] / flen, aim_fwd[1] / flen);
 
     let mut excl = vec![ped];
     if let Ok(bg) = BODYGUARDS.try_lock() {
@@ -36937,30 +37269,53 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
         &excl,
         16,
     );
-    let mut best_target: Option<(f32, u64)> = None;
+    let mut best_target: Option<(f32, u64, [f32; 3])> = None;
     for (dist, cand) in nearby {
         if is_ped_dead_safe(base, rvas, cand) {
             continue;
         }
-        let score = if let Some((_, _, _, cpos)) = trainer::read_entity_basis_and_pos(cand, rvas) {
-            let dx = cpos[0] - ppos[0];
-            let dy = cpos[1] - ppos[1];
-            let d2 = dx.hypot(dy).max(0.001);
-            let dot = (dx * fx + dy * fy) / d2;
-            // Strongly prefer targets in the forward 120-degree cone (`dot >= 0.5`).
-            if dot >= 0.5 { dist * 0.5 } else { dist + 10.0 }
-        } else {
-            dist + 12.0
+        let Some((_, _, _, cpos)) = trainer::read_entity_basis_and_pos(cand, rvas) else {
+            continue;
         };
-        if best_target.is_none_or(|(bs, _)| score < bs) {
-            best_target = Some((score, cand));
+        let dx = cpos[0] - ppos[0];
+        let dy = cpos[1] - ppos[1];
+        let d2 = dx.hypot(dy).max(0.001);
+        let dot = (dx * fx + dy * fy) / d2;
+        // Strongly prefer targets in the forward 120-degree cone (`dot >= 0.5`).
+        let score = if dot >= 0.5 { dist * 0.5 } else { dist + 10.0 };
+        if best_target.is_none_or(|(bs, _, _)| score < bs) {
+            best_target = Some((score, cand, cpos));
         }
     }
-    let Some((_, target)) = best_target else {
+
+    if is_animal {
+        let vocal_idx = ANIMAL_LAST_VOCAL_IDX.fetch_add(1, Ordering::Relaxed) as usize % 6;
+        let _ = play_animal_vocalization_real(base, rvas, ped, vocal_idx);
+        if let Some((_, _, cpos)) = best_target {
+            let dx = cpos[0] - ppos[0];
+            let dy = cpos[1] - ppos[1];
+            let d2 = dx.hypot(dy);
+            if d2 > 0.2 {
+                fx = dx / d2;
+                fy = dy / d2;
+            }
+        }
+        // Crisp predatory turn & forward pounce impulse so attack always feels alive!
+        set_entity_heading_smooth_no_warp(ped, rvas, [fx, fy], 0.85);
+        if ANIMAL_PLAYER_KIND.load(Ordering::Relaxed) == 0
+            && ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) == 0
+        {
+            set_entity_velocity_native(base, rvas, ped, [fx * 7.8, fy * 7.8, 1.65]);
+        }
+    }
+
+    let Some((_, target, _)) = best_target else {
         return;
     };
+    if rvas.fn_task_put_ped_into_melee == 0 && rvas.fn_task_combat_ped == 0 {
+        return;
+    }
 
-    let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
     let holding_firearm = !is_animal
         && get_active_weapon_mgr_and_cur(base, rvas)
             .is_some_and(|(_, cur)| cur > 0x10000 && read_weapon_clip_counts(cur, rvas).1 > 1);
@@ -36981,10 +37336,7 @@ fn apply_transformed_melee_attack(base: u64, rvas: &RvaTable) {
     DIAG_LAST_MELEE_STRIKES.store(0, Ordering::Relaxed);
     DIAG_LAST_MELEE_INIT_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
     DIAG_LAST_MELEE_AFTER_HP_BITS.store(init_hp.to_bits(), Ordering::Relaxed);
-
-    if is_animal {
-        let _ = play_animal_vocalization_real(base, rvas, ped, 4);
-    }
+    ANIMAL_MELEE_FALLBACK_APPLIED.store(false, Ordering::Relaxed);
 
     if rvas.fn_task_put_ped_into_melee != 0 {
         if invoke_put_ped_into_melee(
@@ -37025,7 +37377,15 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
             || is_ped_dead_safe(base, rvas, tgt);
         let local_ped_opt = read_local_ped(base, rvas);
         let local_invalid = local_ped_opt.is_none_or(|p| is_ped_dead_safe(base, rvas, p));
-        let user_cancel = rem < 35 && !menu_open && input_moving_on_foot();
+        let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
+        // Never cancel an animal bite just because the player holds W / Left Stick forward while chasing!
+        let user_cancel = if is_animal {
+            rem < 35
+                && !menu_open
+                && (input_jump_held() || key_down(0x53) || pad_stick_axes().1 < -0.45)
+        } else {
+            rem < 35 && !menu_open && input_moving_on_foot()
+        };
         if next == 0 || tgt_dead || local_invalid || user_cancel {
             if tgt > 0x10000
                 && let Some((cur_hp, _)) = ensure_read_ped_health(base, rvas, tgt)
@@ -37035,6 +37395,7 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
             ACTIVE_MELEE_BURST_TICKS.store(0, Ordering::Release);
             ACTIVE_MELEE_TARGET.store(0, Ordering::Relaxed);
             ACTIVE_MELEE_PULSE_IDX.store(0, Ordering::Relaxed);
+            ANIMAL_MELEE_FALLBACK_APPLIED.store(false, Ordering::Relaxed);
             if user_cancel
                 && rvas.fn_clear_ped_tasks != 0
                 && let Some(ped) = local_ped_opt
@@ -37045,9 +37406,48 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
             }
         } else {
             let elapsed = 45u32.saturating_sub(rem);
-            let is_animal = IS_ANIMAL_PLAYER.load(Ordering::Relaxed);
-            // Single clean follow-up standard melee strike at tick 22 â€” zero teleport lunge,
-            // zero forced ragdoll, zero velocity throw, and zero grapple/sleeper animation hacks!
+            // Exotic-rig maul fallback (e.g. Bengal Tiger): if native CTaskMelee didn't deal
+            // damage on contact within 4.2m, apply clean native CHealthComponent maul + knockback!
+            if is_animal
+                && (elapsed == 8 || elapsed == 24)
+                && !ANIMAL_MELEE_FALLBACK_APPLIED.load(Ordering::Relaxed)
+                && let Some(ped) = local_ped_opt
+                && let (Some((_, _, _, ppos)), Some((_, _, _, tpos))) = (
+                    trainer::read_entity_basis_and_pos(ped, rvas),
+                    trainer::read_entity_basis_and_pos(tgt, rvas),
+                )
+            {
+                let dx = tpos[0] - ppos[0];
+                let dy = tpos[1] - ppos[1];
+                let dz = tpos[2] - ppos[2];
+                let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                if dist <= 4.2 {
+                    let init_hp =
+                        f32::from_bits(DIAG_LAST_MELEE_INIT_HP_BITS.load(Ordering::Relaxed));
+                    let cur_hp = ensure_read_ped_health(base, rvas, tgt)
+                        .map(|(h, _)| h)
+                        .unwrap_or(init_hp);
+                    if cur_hp >= init_hp - 0.5 && cur_hp > 0.0 {
+                        if let Some((_before, after)) =
+                            apply_ped_health_damage(base, rvas, tgt, 65.0)
+                        {
+                            DIAG_LAST_MELEE_AFTER_HP_BITS.store(after.to_bits(), Ordering::Relaxed);
+                            ANIMAL_MELEE_FALLBACK_APPLIED.store(true, Ordering::Relaxed);
+                            let hlen = dx.hypot(dy).max(0.001);
+                            wake_entity_physics(base, rvas, tgt);
+                            trigger_ped_nm_ragdoll(base, rvas, tgt, 900, 1500);
+                            set_entity_velocity_native(
+                                base,
+                                rvas,
+                                tgt,
+                                [(dx / hlen) * 5.8, (dy / hlen) * 5.8, 2.4],
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Single clean follow-up standard melee strike at tick 22!
             if elapsed == 22
                 && rvas.fn_task_put_ped_into_melee != 0
                 && let Some(ped) = local_ped_opt
@@ -37085,8 +37485,14 @@ fn step_transformed_melee_burst(base: u64, rvas: &RvaTable, menu_open: bool) {
         PREV_MELEE_KEY_DOWN.store(false, Ordering::Relaxed);
         return;
     }
-    // Animal-only attack bindings: LMB (0x01), R (0x52), RT, or B/Circle â€” NEVER F / Triangle / Square!
-    let pressed = key_down(0x01) || key_down(0x52) || pad_rt() || pad_btn(PAD_B);
+    // Animal-only attack bindings: LMB (0x01), F (0x46), R (0x52), RT, or B/Circle!
+    let pressed = animal_attack_trigger(
+        key_down(0x01),
+        key_down(0x46),
+        key_down(0x52),
+        pad_rt(),
+        pad_btn(PAD_B),
+    );
     let was_down = PREV_MELEE_KEY_DOWN.swap(pressed, Ordering::Relaxed);
     if pressed && !was_down {
         apply_transformed_melee_attack(base, rvas);
@@ -42169,5 +42575,44 @@ mod tests {
         assert_eq!(tok, 0x2345);
         release_str_request(base, &rvas, &mut tok);
         assert_eq!(tok, 0);
+    }
+
+    #[test]
+    fn v136_animal_controls_locomotion_jump_and_attack_math() {
+        // 1. Animal jump uses Space or Gamepad X ONLY (never PAD_A Sprint!).
+        assert!(animal_jump_trigger(true, false));
+        assert!(animal_jump_trigger(false, true));
+        assert!(!animal_jump_trigger(false, false));
+
+        // 2. Animal attack matches UI ([F / LMB / R / RT / PAD_B]).
+        assert!(animal_attack_trigger(true, false, false, false, false));
+        assert!(animal_attack_trigger(false, true, false, false, false));
+        assert!(animal_attack_trigger(false, false, true, false, false));
+        assert!(animal_attack_trigger(false, false, false, true, false));
+        assert!(animal_attack_trigger(false, false, false, false, true));
+        assert!(!animal_attack_trigger(false, false, false, false, false));
+
+        // 3. Camera-aligned 8-way wish direction with deadzone & normalization.
+        let cam_r = [1.0, 0.0, 0.0];
+        let cam_f = [0.0, 1.0, 0.0];
+        assert!(animal_move_wish_dir(cam_r, cam_f, 0.05, 0.05).is_none());
+        let (fwd, mag_f) = animal_move_wish_dir(cam_r, cam_f, 0.0, 1.0).unwrap();
+        assert!((fwd[0]).abs() < 1e-5 && (fwd[1] - 1.0).abs() < 1e-5 && (mag_f - 1.0).abs() < 1e-5);
+        let (diag, mag_d) = animal_move_wish_dir(cam_r, cam_f, 1.0, 1.0).unwrap();
+        assert!((diag[0].hypot(diag[1]) - 1.0).abs() < 1e-5 && (mag_d - 1.0).abs() < 1e-5);
+
+        // 4. Gravity-preserving land vertical velocity:
+        //    flat ground -> gentle hug; uphill -> preserve climb; falling -> accelerate down; jumping -> None.
+        assert_eq!(animal_ground_or_fall_vz(0.0, false), Some(-0.55));
+        assert_eq!(animal_ground_or_fall_vz(1.2, false), Some(1.2));
+        assert!(animal_ground_or_fall_vz(-3.0, false).unwrap() < -3.0);
+        assert_eq!(animal_ground_or_fall_vz(4.0, true), None);
+
+        // 5. Control assist toggle roundtrip (defaults ON).
+        assert!(animal_control_assist_enabled());
+        set_animal_control_assist(false);
+        assert!(!animal_control_assist_enabled());
+        set_animal_control_assist(true);
+        assert!(animal_control_assist_enabled());
     }
 }

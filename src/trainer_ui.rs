@@ -277,6 +277,7 @@ pub enum TrainerAction {
     RestoreHumanSkin,
     CycleAnimalActionMode,
     CycleAnimalFilter,
+    ToggleAnimalControlAssist,
     ToggleAnimalJump,
     ToggleAnimalBiteHotkey,
     ToggleRideNearestAnimal,
@@ -397,6 +398,113 @@ fn collect_animal_catalog() -> Vec<AnimalEntry> {
     }
 
     let mut out: Vec<AnimalEntry> = map.into_values().collect();
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    out
+}
+
+#[derive(Clone, Debug)]
+struct ArmoryWeaponEntry {
+    hash32: u32,
+    award_hash32: u32,
+    ammo_award_hash32: u32,
+    label: String,
+    model_name: String,
+    category: &'static str,
+}
+
+fn infer_offline_weapon_category(name: &str) -> &'static str {
+    let lo = name.to_ascii_lowercase();
+    const MELEE_KW: &[&str] = &[
+        "knife", "machete", "bat", "axe", "hatchet", "crowbar", "hammer", "wrench", "golf",
+        "pool cue", "baton", "nightstick", "knuckle", "dagger", "sword", "katana", "switchblade",
+        "flashlight", "shovel", "sledge", "chain", "unarmed", "fist", "taser baton", "cattle",
+        "cleaver", "sickle", "pipe", "bottle", "brass",
+    ];
+    const THROWN_KW: &[&str] = &[
+        "grenade", "molotov", "mine", "bomb", "sticky", "c4", "flare", "smoke", "tear gas",
+        "bz gas", "snowball", "brick", "jerry", "gas can", "firework", "rpg", "launcher",
+        "minigun", "railgun", "flamethrower", "homing", "cannon", "crossbow", "bow",
+    ];
+    if THROWN_KW.iter().any(|k| lo.contains(k)) && !lo.contains("flare gun") {
+        return "Heavy & Throwables";
+    }
+    if MELEE_KW.iter().any(|k| lo.contains(k))
+        && !lo.contains("pistol")
+        && !lo.contains("rifle")
+        && !lo.contains("shotgun")
+        && !lo.contains("smg")
+        && !lo.contains("launcher")
+        && !lo.contains("pipe bomb")
+    {
+        return "Melee";
+    }
+    eng::trainer::classify_weapon_category(name, true)
+}
+
+fn collect_weapon_armory_entries() -> Vec<ArmoryWeaponEntry> {
+    let mut map = std::collections::HashMap::<u32, ArmoryWeaponEntry>::new();
+
+    // 1. Live engine-discovered GTA VI weapons (exact award/ammo hashes + verified engine class).
+    for w in eng::weapons() {
+        if w.hash32 == 0 {
+            continue;
+        }
+        let label = if !w.name.is_empty() {
+            w.name
+        } else {
+            w.model_name.clone()
+        };
+        let cat: &'static str = match w.category.as_str() {
+            "Pistols & Sidearms" => "Pistols & Sidearms",
+            "SMGs" => "SMGs",
+            "Rifles & Snipers" => "Rifles & Snipers",
+            "Shotguns" => "Shotguns",
+            "Heavy & Throwables" => "Heavy & Throwables",
+            "Melee" => "Melee",
+            _ => infer_offline_weapon_category(&label),
+        };
+        map.insert(
+            w.hash32,
+            ArmoryWeaponEntry {
+                hash32: w.hash32,
+                award_hash32: w.award_hash32,
+                ammo_award_hash32: w.ammo_award_hash32,
+                label,
+                model_name: w.model_name,
+                category: cat,
+            },
+        );
+    }
+
+    // 2. Merge additional named weapons from ttdb_ui.ttpf armory index + names.json so weapon
+    //    selection + category filtering works immediately even before live pool scan completes!
+    for h32 in crate::veh_preview::mapped_weapon_hashes() {
+        if h32 == 0 || map.contains_key(&h32) {
+            continue;
+        }
+        if let Some(name) = eng::names::lookup_weapon(h32)
+            && !name.is_empty()
+        {
+            let category = infer_offline_weapon_category(&name);
+            map.insert(
+                h32,
+                ArmoryWeaponEntry {
+                    hash32: h32,
+                    award_hash32: 0,
+                    ammo_award_hash32: 0,
+                    label: name,
+                    model_name: String::new(),
+                    category,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<ArmoryWeaponEntry> = map.into_values().collect();
     out.sort_by(|a, b| {
         a.label
             .to_ascii_lowercase()
@@ -574,8 +682,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 },
                 w3.is_animal_player,
                 ApplyMode::LiveInstant,
-                "Transform into Panthers, Alligators, Sharks, Dogs, Eagles & more",
-                "Play as any GTA VI animal with Jump [Space], Bite [F], Pet Companion & Riding.",
+                "Transform into Bengal Tiger, Panthers, Alligators, Sharks, Dogs & Eagles",
+                "Smooth camera controls, Sprint [Shift/A], Jump [Space/X], Bite [F/LMB] & live wildlife photos.",
             ));
 
             rows.push(if cash_cap {
@@ -639,16 +747,22 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     format!("{w_on} ON"),
                     true,
                     ApplyMode::LiveInstant,
-                    "Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns",
-                    "Full weapon arsenal, damage multiplier, and crosshair Fun Guns.",
+                    "Weapon Selector, Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns",
+                    "Browse & equip any GTA VI weapon with live 2D armory previews + combat mods.",
                 )
             } else {
-                MenuItem::submenu(
+                MenuItem::submenu_badge(
                     "Weapons & Fun Guns",
                     SubmenuId::TrainerWeapons,
+                    if st.weapon_count > 0 {
+                        format!("{}", st.weapon_count)
+                    } else {
+                        "ARMORY".into()
+                    },
+                    st.weapon_count > 0,
                     ApplyMode::LiveInstant,
-                    "Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns",
-                    "Full weapon arsenal, damage multiplier, and crosshair Fun Guns.",
+                    "Weapon Selector, Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns",
+                    "Browse & equip any GTA VI weapon with live 2D armory previews + combat mods.",
                 )
             });
 
@@ -1360,20 +1474,37 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let dmg = WEP_DMG_MULTS[tr.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1)];
             let fg_name = eng::FUN_GUN_MODES[tr.fun_gun_idx.min(eng::FUN_GUN_MODES.len() - 1)];
             let cat_name = eng::WEAPON_CATEGORIES[tr.wep_cat_idx.min(eng::WEAPON_CATEGORIES.len() - 1)];
-            let all_weps = eng::weapons();
-            let filtered: Vec<_> = all_weps
+            let armory = collect_weapon_armory_entries();
+            let filtered: Vec<&ArmoryWeaponEntry> = armory
                 .iter()
                 .filter(|w| cat_name == "All Weapons" || w.category.eq_ignore_ascii_case(cat_name))
                 .collect();
             let wpn_photo_cnt = crate::veh_preview::mapped_weapon_count();
 
             let mut rows = vec![
+                MenuItem::submenu_badge(
+                    "Weapon Selector (Armory)",
+                    SubmenuId::TrainerWeaponArmory,
+                    if !armory.is_empty() {
+                        format!("{}", armory.len())
+                    } else {
+                        "EQUIP".into()
+                    },
+                    !armory.is_empty(),
+                    ApplyMode::Action,
+                    "Browse by category & instantly equip any weapon with live 2D preview",
+                    format!(
+                        "{} weapons cataloged ({} live 2D armory renders from ttdb_ui.ttpf).",
+                        armory.len(),
+                        wpn_photo_cnt
+                    ),
+                ),
                 MenuItem::action_btn(
                     "Give All Weapons",
                     act(TrainerAction::GiveAllWeapons),
                     ApplyMode::Action,
-                    "Grants complete firearm & melee loadout with full ammo",
-                    "Uses native inventory award flow cleanly.",
+                    "Grants complete firearm & melee arsenal across every class with full ammo",
+                    "Queues verified multi-class weapon loadout + tops off all ammo pools.",
                 ),
                 MenuItem::action_btn(
                     "Refill All Ammo",
@@ -1462,80 +1593,146 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "21 crosshair bullet effects (Teleport, Magnet, Airstrike...)",
                     "Select any mode other than Off and shoot at any surface or target!",
                 ),
-                MenuItem::divider(&format!("ARSENAL ({})", filtered.len())),
+                MenuItem::divider(&format!("QUICK ARSENAL ({})", filtered.len())),
                 MenuItem::value(
                     "Weapon Category",
                     cat_name,
                     act(TrainerAction::CycleWeaponCat),
                     ApplyMode::LiveInstant,
-                    "Filter live GTA VI weapons by type",
+                    "Filter GTA VI weapons by type (Pistols, SMGs, Rifles, Shotguns, Heavy, Melee)",
                     format!(
-                        "Showing {} of {} live weapons ({} armory photos ready).",
+                        "Showing {} of {} weapons ({} armory photos ready).",
                         filtered.len(),
-                        all_weps.len(),
+                        armory.len(),
                         wpn_photo_cnt
                     ),
                 ),
             ];
 
             if !filtered.is_empty() {
-                for w in filtered.iter().take(180) {
-                    let label = if !w.name.is_empty() {
-                        w.name.clone()
+                for w in filtered.iter().take(200) {
+                    let detail = if !w.model_name.is_empty() {
+                        format!("Category: {}  •  Model: {}", w.category, w.model_name)
                     } else {
-                        w.model_name.clone()
+                        format!("Category: {}  •  Hash: 0x{:08X}", w.category, w.hash32)
                     };
                     rows.push(MenuItem::action_btn(
-                        &label,
+                        &w.label,
                         act(TrainerAction::GiveWeapon(
                             w.hash32,
                             w.award_hash32,
                             w.ammo_award_hash32,
                         )),
                         ApplyMode::Action,
-                        "Equips weapon with full ammo — live photo loaded from ttdb_ui.ttpf",
-                        format!("Category: {}  •  Model: {}", w.category, w.model_name),
+                        "Equips weapon in hand with full ammo — live photo from ttdb_ui.ttpf",
+                        detail,
                     ));
                 }
-            } else if !all_weps.is_empty() {
+            } else if !armory.is_empty() {
                 rows.push(MenuItem::status(
                     "No Weapons",
                     cat_name,
                     false,
                     "Cycle Weapon Category above to view all weapons",
-                    format!("{} live weapons available under All Weapons.", all_weps.len()),
+                    format!("{} weapons available under All Weapons.", armory.len()),
                 ));
             } else {
-                // Offline / pre-world armory browser powered directly by ttdb_ui.ttpf + names.json!
-                let mut armory: Vec<(String, u32)> = crate::veh_preview::mapped_weapon_hashes()
-                    .into_iter()
-                    .filter_map(|h| eng::names::lookup_weapon(h).map(|n| (n, h)))
-                    .collect();
-                armory.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                rows.push(MenuItem::status(
+                    "Arsenal Standby",
+                    if st.attached { "SCANNING" } else { "IN-WORLD" },
+                    st.attached,
+                    "Populates live weapons once loaded into gameplay",
+                    "Use Give All Weapons above or Refresh Catalog in-world.",
+                ));
+            }
+            rows
+        }
 
-                if armory.is_empty() {
-                    rows.push(MenuItem::status(
-                        "Arsenal Standby",
-                        if st.attached { "SCANNING" } else { "IN-WORLD" },
-                        st.attached,
-                        "Populates live weapons once loaded into gameplay",
-                        "Use Give All Weapons above or Refresh Catalog in-world.",
+        SubmenuId::TrainerWeaponArmory => {
+            let cat_name = eng::WEAPON_CATEGORIES[tr.wep_cat_idx.min(eng::WEAPON_CATEGORIES.len() - 1)];
+            let armory = collect_weapon_armory_entries();
+            let filtered: Vec<&ArmoryWeaponEntry> = armory
+                .iter()
+                .filter(|w| cat_name == "All Weapons" || w.category.eq_ignore_ascii_case(cat_name))
+                .collect();
+            let wpn_photo_cnt = crate::veh_preview::mapped_weapon_count();
+
+            let mut rows = vec![
+                MenuItem::value(
+                    "Weapon Category",
+                    cat_name,
+                    act(TrainerAction::CycleWeaponCat),
+                    ApplyMode::LiveInstant,
+                    "Step Left/Right to filter Pistols, SMGs, Rifles, Shotguns, Heavy & Melee",
+                    format!(
+                        "Showing {} of {} weapons ({} studio armory renders ready).",
+                        filtered.len(),
+                        armory.len(),
+                        wpn_photo_cnt
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Give All Weapons",
+                    act(TrainerAction::GiveAllWeapons),
+                    ApplyMode::Action,
+                    "Grants complete multi-class firearm & melee arsenal with full ammo",
+                    "Equips a full weapon wheel across every category cleanly.",
+                ),
+                MenuItem::action_btn(
+                    "Refill All Ammo",
+                    act(TrainerAction::RefillAllAmmo),
+                    ApplyMode::Action,
+                    "Tops off every owned weapon & active magazine",
+                    "Instant reload across all ammo pools.",
+                ),
+                MenuItem::action_btn(
+                    "Remove All Weapons",
+                    act(TrainerAction::RemoveAllWeapons),
+                    ApplyMode::Action,
+                    "Clears your current weapon inventory",
+                    "Useful for clean roleplay resets.",
+                ),
+                MenuItem::divider(&format!("SELECT & EQUIP ({})", filtered.len())),
+            ];
+
+            if !filtered.is_empty() {
+                for w in filtered.iter().take(220) {
+                    let detail = if !w.model_name.is_empty() {
+                        format!(
+                            "{}  •  {}  •  Hash: 0x{:08X}",
+                            w.category, w.model_name, w.hash32
+                        )
+                    } else {
+                        format!("{}  •  Hash: 0x{:08X}", w.category, w.hash32)
+                    };
+                    rows.push(MenuItem::action_btn(
+                        &w.label,
+                        act(TrainerAction::GiveWeapon(
+                            w.hash32,
+                            w.award_hash32,
+                            w.ammo_award_hash32,
+                        )),
+                        ApplyMode::Action,
+                        "Click to give & equip directly in hand • Live 2D photo from ttdb_ui.ttpf",
+                        detail,
                     ));
-                } else {
-                    rows.push(MenuItem::divider(&format!(
-                        "ARMORY CATALOG ({})",
-                        armory.len()
-                    )));
-                    for (name, h32) in armory.into_iter().take(180) {
-                        rows.push(MenuItem::action_btn(
-                            &name,
-                            act(TrainerAction::GiveWeapon(h32, 0, 0)),
-                            ApplyMode::Action,
-                            "Live game-resource weapon render from ttdb_ui.ttpf",
-                            format!("Armory Weapon  •  Hash: 0x{h32:08X}"),
-                        ));
-                    }
                 }
+            } else if !armory.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Weapons",
+                    cat_name,
+                    false,
+                    "Cycle Weapon Category above to view all weapons",
+                    format!("{} weapons available under All Weapons.", armory.len()),
+                ));
+            } else {
+                rows.push(MenuItem::status(
+                    "Arsenal Standby",
+                    if st.attached { "SCANNING" } else { "IN-WORLD" },
+                    st.attached,
+                    "Populates live weapons once loaded into gameplay",
+                    "Check Larp\\M0ModMenu\\trainer\\names.json or load into world.",
+                ));
             }
             rows
         }
@@ -2101,6 +2298,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let mode_idx = tr.animal_mode_idx.min(ANIMAL_ACTION_MODES.len() - 1);
             let filt_name = ANIMAL_FILTERS[filt_idx];
             let mode_name = ANIMAL_ACTION_MODES[mode_idx];
+            let anml_photo_cnt = crate::veh_preview::mapped_animal_count();
             let filtered: Vec<&AnimalEntry> = all_animals
                 .iter()
                 .filter(|a| filt_idx == 0 || a.group_idx == filt_idx)
@@ -2127,20 +2325,28 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Play As (Morph) turns you into the animal; Summon Pet spawns an invincible companion.",
                 ),
                 MenuItem::toggle(
-                    "Animal Jump [Space / A]",
+                    "Smooth Animal Controls",
+                    hook::animal_control_assist_enabled(),
+                    act(TrainerAction::ToggleAnimalControlAssist),
+                    ApplyMode::LiveInstant,
+                    "Camera-aligned turning, predator sprint [Shift/A], flight & 3D swimming",
+                    "Fixes sluggish AI animal turning, refills stamina & prevents curb ragdolls.",
+                ),
+                MenuItem::toggle(
+                    "Animal Jump [Space / X]",
                     hook::animal_jump_enabled(),
                     act(TrainerAction::ToggleAnimalJump),
                     ApplyMode::LiveInstant,
-                    "Enables responsive jumping while playing as any land animal",
-                    "Press Spacebar or Gamepad A/Cross to leap while in Animal Mode.",
+                    "Smooth physics leap while playing as land animals (or hold to fly as birds)",
+                    "Press Spacebar or Gamepad X/Square to leap — Shift/A sprints without jumping!",
                 ),
                 MenuItem::toggle(
-                    "Bite / Attack & Call [F / LMB]",
+                    "Bite / Pounce & Roar [F / LMB]",
                     hook::npc_animal_attack_hotkey(),
                     act(TrainerAction::ToggleAnimalBiteHotkey),
                     ApplyMode::LiveInstant,
-                    "Enables animal melee bite/lunge + vocalization hotkey while transformed",
-                    "Press F, Gamepad B, or Left-Click to bite/attack and roar/bark.",
+                    "Predator pounce, maul damage & species roar on F, LMB, R, RT, or B",
+                    "Works with or without a nearby target and won't cancel while sprinting forward!",
                 ),
                 MenuItem::toggle(
                     "Ride Nearest Animal / Ped",
@@ -2165,9 +2371,10 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ApplyMode::LiveInstant,
                     "Filter GTA VI animals by species group (Predators, Dogs, Birds, Sharks...)",
                     format!(
-                        "Showing {} of {} GTA VI animals from names.json & live pool.",
+                        "Showing {} of {} GTA VI animals ({} wildlife photos ready).",
                         filtered.len(),
-                        all_animals.len()
+                        all_animals.len(),
+                        anml_photo_cnt
                     ),
                 ),
             ];
@@ -2183,11 +2390,13 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             } else {
                 for a in filtered.iter().take(280) {
                     let subtitle = if mode_idx == 1 {
-                        "Summons an invincible pet companion beside you"
+                        "Summons an invincible pet companion • Live photo from ttdb_ui.ttpf"
                     } else if a.aquatic {
-                        "Aquatic animal morph — enter water for sharks, whales & fish"
+                        "Aquatic morph — WASD + Space/Ctrl to swim 3D • Live photo from ttdb_ui.ttpf"
+                    } else if a.group_idx == 4 {
+                        "Bird morph — hold Space/X to fly & glide • Live photo from ttdb_ui.ttpf"
                     } else {
-                        "Transform live into this animal • Space=Jump • F/LMB=Bite"
+                        "Play as this animal • Shift/A=Sprint • Space/X=Jump • F/LMB=Bite"
                     };
                     let tag = ANIMAL_FILTERS[a.group_idx.min(ANIMAL_FILTERS.len() - 1)];
                     rows.push(MenuItem::action_btn(
@@ -2866,8 +3075,29 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            eng::enqueue(MainThreadCmd::GiveLoadout(0));
-            return Some(("Granted full GTA VI weapon arsenal".into(), true));
+            let live = eng::weapons();
+            let triples: Vec<(u32, u32, u32)> = if !live.is_empty() {
+                eng::trainer::select_balanced_loadout(&live, 48)
+            } else {
+                collect_weapon_armory_entries()
+                    .into_iter()
+                    .take(48)
+                    .map(|w| (w.hash32, w.award_hash32, w.ammo_award_hash32))
+                    .collect()
+            };
+            if triples.is_empty() {
+                return Some((
+                    "Weapon catalog still scanning — try again in a second".into(),
+                    false,
+                ));
+            }
+            hook::enqueue_give_weapon_list(&triples);
+            eng::enqueue(MainThreadCmd::RefillAllAmmo);
+            eng::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+            return Some((
+                format!("Granted {} GTA VI weapons + full ammo", triples.len()),
+                true,
+            ));
         }
         RefillAllAmmo => {
             if let Some(w) = require_attached_or_warn() {
@@ -2939,13 +3169,29 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            let wep_name = eng::names::lookup_weapon(hash32)
+                .filter(|n| !n.is_empty())
+                .or_else(|| {
+                    eng::weapons()
+                        .into_iter()
+                        .find(|w| w.hash32 == hash32)
+                        .map(|w| {
+                            if !w.name.is_empty() {
+                                w.name
+                            } else {
+                                w.model_name
+                            }
+                        })
+                })
+                .unwrap_or_else(|| format!("0x{hash32:08X}"));
             eng::enqueue(MainThreadCmd::GiveWeapon {
                 hash32,
                 award_hash32,
                 ammo_award_hash32,
                 equip: true,
             });
-            return Some(("Equipped weapon".into(), true));
+            eng::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+            return Some((format!("Equipped {wep_name}"), true));
         }
 
         // --- Teleport & FreeCam ---
@@ -3321,11 +3567,19 @@ pub fn execute_trainer_action(
         CycleAnimalFilter => {
             tr.animal_filter_idx = step_idx(tr.animal_filter_idx, ANIMAL_FILTERS.len(), delta);
         }
+        ToggleAnimalControlAssist => {
+            let next = !hook::animal_control_assist_enabled();
+            hook::set_animal_control_assist(next);
+            return Some((
+                format!("Smooth Animal Controls {}", if next { "ON" } else { "OFF" }),
+                true,
+            ));
+        }
         ToggleAnimalJump => {
             let next = !hook::animal_jump_enabled();
             hook::set_animal_jump(next);
             return Some((
-                format!("Animal Jump [Space / A] {}", if next { "ON" } else { "OFF" }),
+                format!("Animal Jump [Space / X] {}", if next { "ON" } else { "OFF" }),
                 true,
             ));
         }
@@ -3334,7 +3588,7 @@ pub fn execute_trainer_action(
             hook::set_npc_animal_attack_hotkey(next);
             return Some((
                 format!(
-                    "Animal Bite & Call [F / LMB] {}",
+                    "Animal Bite & Roar [F / LMB] {}",
                     if next { "ON" } else { "OFF" }
                 ),
                 true,
@@ -3378,9 +3632,9 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::BecomeAnimalSkin { hash64, aquatic });
             return Some((
                 if aquatic {
-                    format!("Morphing into {name} (Aquatic) — dive into water to swim!")
+                    format!("Morphing into {name} (Aquatic) — WASD + Space/Ctrl to swim!")
                 } else {
-                    format!("Morphing into {name} — Space=Jump, F/LMB=Bite!")
+                    format!("Morphing into {name} — Shift/A=Sprint, Space/X=Jump, F/LMB=Bite!")
                 },
                 true,
             ));

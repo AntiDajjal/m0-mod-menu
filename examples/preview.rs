@@ -58,7 +58,18 @@ fn main() {
         ];
         for (name, wep, theme) in wep_shots {
             let out = dir.join(name);
-            m0_mod_menu::render_weapon_snapshot_png(&out, wep, theme).expect("render wep shot");
+            m0_mod_menu::render_weapon_armory_snapshot_png(&out, wep, theme)
+                .expect("render wep armory shot");
+            println!("Wrote {}", out.display());
+        }
+        let anml_shots = [
+            ("m0_13_animal_bengal_tiger.png", "bengal tiger", ThemeId::M0Neon),
+            ("m0_14_animal_black_panther.png", "black panther", ThemeId::ViceMagenta),
+        ];
+        for (name, anml, theme) in anml_shots {
+            let out = dir.join(name);
+            m0_mod_menu::render_animal_snapshot_png(&out, anml, theme)
+                .expect("render animal shot");
             println!("Wrote {}", out.display());
         }
         return;

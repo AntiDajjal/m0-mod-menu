@@ -1632,6 +1632,11 @@ mod win_impl {
         if IN_TICK.swap(true, Relaxed) {
             return;
         }
+        // Never dress or swap protagonist outfits while the player is morphed into an animal!
+        if crate::hook::is_animal_player() {
+            IN_TICK.store(false, Relaxed);
+            return;
+        }
 
         let cur_ms = now_ms();
 

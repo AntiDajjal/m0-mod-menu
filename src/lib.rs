@@ -793,6 +793,74 @@ pub fn render_weapon_snapshot_png(
     gpu::write_preview_png(path, &renderer.pixels)
 }
 
+pub fn render_weapon_armory_snapshot_png(
+    path: &std::path::Path,
+    name_substr: &str,
+    theme: config::ThemeId,
+) -> std::io::Result<()> {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.hw.vram_mb == 0 {
+        rt.menu.hw.probe_dxgi_now();
+    }
+    rt.menu.cfg.theme = theme;
+    rt.menu.cfg.hud_enabled = false;
+    rt.menu.cfg.show_impact_card = true;
+    rt.menu.open = true;
+    rt.menu.submenu = menu::SubmenuId::TrainerWeaponArmory;
+    rt.menu.cursor = 0;
+    rt.menu.rebuild_items();
+    let needle = name_substr.to_ascii_lowercase();
+    if let Some(pos) = rt.menu.items.iter().position(|it| {
+        matches!(
+            it.action,
+            menu::ItemAction::Trainer(trainer_ui::TrainerAction::GiveWeapon(_, _, _))
+        ) && it.label.to_ascii_lowercase().contains(&needle)
+    }) {
+        rt.menu.cursor = pos;
+    }
+    if let Some(h32) = rt.menu.selected_weapon_hash() {
+        let _ = veh_preview::decode_weapon_sync(h32);
+    }
+    let Runtime { menu, renderer, .. } = &mut *rt;
+    let _ = renderer.render(menu);
+    gpu::write_preview_png(path, &renderer.pixels)
+}
+
+pub fn render_animal_snapshot_png(
+    path: &std::path::Path,
+    name_substr: &str,
+    theme: config::ThemeId,
+) -> std::io::Result<()> {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.hw.vram_mb == 0 {
+        rt.menu.hw.probe_dxgi_now();
+    }
+    rt.menu.cfg.theme = theme;
+    rt.menu.cfg.hud_enabled = false;
+    rt.menu.cfg.show_impact_card = true;
+    rt.menu.open = true;
+    rt.menu.submenu = menu::SubmenuId::TrainerAnimals;
+    rt.menu.cursor = 0;
+    rt.menu.rebuild_items();
+    let needle = name_substr.to_ascii_lowercase();
+    if let Some(pos) = rt.menu.items.iter().position(|it| {
+        matches!(
+            it.action,
+            menu::ItemAction::Trainer(trainer_ui::TrainerAction::SelectAnimal(_, _))
+        ) && it.label.to_ascii_lowercase().contains(&needle)
+    }) {
+        rt.menu.cursor = pos;
+    }
+    if let Some(h64) = rt.menu.selected_animal_hash() {
+        let _ = veh_preview::decode_animal_sync(h64);
+    }
+    let Runtime { menu, renderer, .. } = &mut *rt;
+    let _ = renderer.render(menu);
+    gpu::write_preview_png(path, &renderer.pixels)
+}
+
 pub fn with_rendered_preview_pixels<F: FnOnce(&[u32])>(f: F) {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     if rt.menu.dirty_ui {
