@@ -1211,6 +1211,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 .iter()
                 .filter(|w| cat_name == "All Weapons" || w.category.eq_ignore_ascii_case(cat_name))
                 .collect();
+            let wpn_photo_cnt = crate::veh_preview::mapped_weapon_count();
 
             let mut rows = vec![
                 MenuItem::action_btn(
@@ -1314,19 +1315,16 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     act(TrainerAction::CycleWeaponCat),
                     ApplyMode::LiveInstant,
                     "Filter live GTA VI weapons by type",
-                    format!("Showing {} of {} live weapons.", filtered.len(), all_weps.len()),
+                    format!(
+                        "Showing {} of {} live weapons ({} armory photos ready).",
+                        filtered.len(),
+                        all_weps.len(),
+                        wpn_photo_cnt
+                    ),
                 ),
             ];
 
-            if filtered.is_empty() {
-                rows.push(MenuItem::status(
-                    "Arsenal Standby",
-                    if st.attached { "SCANNING" } else { "IN-WORLD" },
-                    st.attached,
-                    "Populates live weapons once loaded into gameplay",
-                    "Use Give All Weapons above or Refresh Catalog in-world.",
-                ));
-            } else {
+            if !filtered.is_empty() {
                 for w in filtered.iter().take(180) {
                     let label = if !w.name.is_empty() {
                         w.name.clone()
@@ -1341,9 +1339,48 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                             w.ammo_award_hash32,
                         )),
                         ApplyMode::Action,
-                        "Equips weapon with full ammo",
+                        "Equips weapon with full ammo — live photo loaded from ttdb_ui.ttpf",
                         format!("Category: {}  •  Model: {}", w.category, w.model_name),
                     ));
+                }
+            } else if !all_weps.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Weapons",
+                    cat_name,
+                    false,
+                    "Cycle Weapon Category above to view all weapons",
+                    format!("{} live weapons available under All Weapons.", all_weps.len()),
+                ));
+            } else {
+                // Offline / pre-world armory browser powered directly by ttdb_ui.ttpf + names.json!
+                let mut armory: Vec<(String, u32)> = crate::veh_preview::mapped_weapon_hashes()
+                    .into_iter()
+                    .filter_map(|h| eng::names::lookup_weapon(h).map(|n| (n, h)))
+                    .collect();
+                armory.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+                if armory.is_empty() {
+                    rows.push(MenuItem::status(
+                        "Arsenal Standby",
+                        if st.attached { "SCANNING" } else { "IN-WORLD" },
+                        st.attached,
+                        "Populates live weapons once loaded into gameplay",
+                        "Use Give All Weapons above or Refresh Catalog in-world.",
+                    ));
+                } else {
+                    rows.push(MenuItem::divider(&format!(
+                        "ARMORY CATALOG ({})",
+                        armory.len()
+                    )));
+                    for (name, h32) in armory.into_iter().take(180) {
+                        rows.push(MenuItem::action_btn(
+                            &name,
+                            act(TrainerAction::GiveWeapon(h32, 0, 0)),
+                            ApplyMode::Action,
+                            "Live game-resource weapon render from ttdb_ui.ttpf",
+                            format!("Armory Weapon  •  Hash: 0x{h32:08X}"),
+                        ));
+                    }
                 }
             }
             rows

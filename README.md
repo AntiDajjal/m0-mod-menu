@@ -5,7 +5,7 @@
 <h1 align="center">M0 Mod Menu — GTA 6 PC Port (Larp)</h1>
 
 <p align="center">
-  <strong>All-in-One Auto-Tuning DX12 Performance Booster • DLSS 4.5 / DLSS 5 Neural Engine • Built-In GTA 6 Trainer • Live Vehicle Showroom • Protagonist Swap</strong>
+  <strong>All-in-One Auto-Tuning DX12 Performance Booster • DLSS 4.5 / DLSS 5 Neural Engine • Built-In GTA 6 Trainer • Live Vehicle & Weapon Catalogue Previews • Protagonist Swap</strong>
 </p>
 
 <p align="center">
@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.1.1</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.2.0</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -30,7 +30,8 @@
 - **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
 - **100% Vendor-Safe (NVIDIA, AMD & Intel)** — Automatically selects DLSS vs FSR, native DLSS-G / Blackwell MFG vs FSR Frame Gen, Reflex Boost vs Off, and Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel GPUs. Never injects NVIDIA-only switches on AMD Radeon or Intel Arc systems.
 - **Built-In GTA 6 Trainer (`[F4]`)** — Full in-overlay trainer with mouse, keyboard, and gamepad navigation: Player & Superpowers, Story Cash, Vehicle Spawner & Customs, Weapons & 18 Fun Guns, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos, plus full-pool Reset/Unfreeze/NPC reaction recovery.
-- **Live Game-Resource Vehicle Showroom** — Dynamically decodes official 2D vehicle showroom renders directly from your locally installed `ttdb_ui.ttpf` + `data.rpf` in pure Rust (ZLIB + BCPack + AMD GFX10 detiling + BC7/BC1). **Zero copyrighted game assets are bundled.**
+- **Live Game-Resource Vehicle Showroom & Weapon Armory Previews** — Dynamically decodes official 2D vehicle showroom & weapon armory renders directly from your locally installed `ttdb_ui.ttpf` + `data.rpf` in pure Rust (ZLIB + BCPack + AMD GFX10 detiling + BC7/BC1). **Zero copyrighted game assets are bundled.**
+- **Full Max RT Preset Matrix (Series X & Series S — 2K & 4K)** — Built-in city-safe Max RT templates for **Series X 2K (1440p)**, **Series S 2K (1440p)**, **Series X 4K (2160p)**, and **Series S 4K (2160p)** alongside hardware auto-tune and 5 custom save slots.
 - **Built-In Crash-Shielded Protagonist Swap** — Merged Protagonist Swap `alpha 1.4` engine directly inside the trainer with a 3-layer rapid-swap crash shield (450 ms edit debounce, session streaming dedup, 650 ms live apply cooldown) and zero external DLL or `F5` conflicts.
 - **Live OS & Thread Governor + Telemetry HUD** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, 72-frame frametime sparkline, VRAM/RAM spillover bar, and 100% clean revert (`Stock Clean` A/B compare).
 - **Update-Proof Proxy Architecture** — Zero binary patching of `larp.exe`; automatically chains third-party `dxgi.dll` overlays (ReShade, SpecialK, etc.) as `dxgi_chain.dll`.
@@ -72,7 +73,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update]` or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.1.1-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.2.0-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -108,6 +109,10 @@ All three main hotkeys can be customized in **`M0-Mod-Menu-Setup.exe`** (click-t
 | Built-In Protagonist Swap | Live Game-Resource Vehicle Showroom |
 | :---: | :---: |
 | ![Protagonist Swap](docs/screenshots/m0_07_protag_swap.png) | ![Vehicle Showroom](docs/screenshots/m0_09_veh_showroom_bcpack.png) |
+
+| Live Game-Resource Weapon Armory | DLSS 5 Neural Engine |
+| :---: | :---: |
+| ![Weapon Armory](docs/screenshots/m0_11_wep_armory_rifle.png) | ![DLSS 5 Engine](docs/screenshots/m0_05_dlss5_engine.png) |
 
 ---
 

@@ -1,25 +1,27 @@
-//! Live GTA VI 1.0.2.1 game-resource vehicle showroom image loader (`v4.1.0`).
+//! Live GTA VI 1.0.2.1 game-resource vehicle showroom & weapon armory image loader (`v4.2.0`).
 //!
-//! Reads official studio-lit `512x256` vehicle renders DIRECTLY from the user's own game files
-//! (`data\ttdb\ui\ttdb_ui.ttpf` + `data.rpf`) at runtime — ZERO external images bundled and ZERO
-//! hardcoded vehicle names in source!
+//! Reads official studio-lit `512x256` vehicle & weapon renders DIRECTLY from the user's own game
+//! files (`data\ttdb\ui\ttdb_ui.ttpf` + `data.rpf`) at runtime — ZERO external images bundled and
+//! ZERO hardcoded vehicle or weapon names in source!
 //!
-//! Pipeline (runs completely off the render/Present thread in ~3–6 ms per car, LRU-cached):
+//! Pipeline (runs completely off the render/Present thread in ~3–6 ms per item, LRU-cached):
 //! 1. Locates `data\ttdb\ui\ttdb_ui.ttpf` & `data.rpf` next to `Larp\..`.
 //! 2. Parses the compact RDS5/ETPF header & `asset_key` table (~320 KB RAM total).
-//! 3. Builds (and caches in `M0ModMenu\trainer\veh_thumb_map.bin`) the `(veh_hash64 -> ttdb_ui_idx)`
-//!    map by reading `GRID_SML_L_VEH_*` entries from `data.rpf` and hashing with exact RAGE9
-//!    `MurmurHash3_x64_128(seed=0).h1`.
-//! 4. On hover/selection in Vehicle Spawner, decompresses the texture chunk(s) (RFC-1950 zlib via
-//!    `zlib-rs` OR lossless AVX2 `bcpack::decode` for BC1/BC7), detiles AMD GFX10/RDNA2 RB+
-//!    (`SW_64KB_D` / `SW_4KB_S`), decodes BC7/BC1/BC3 -> RGBA8, and area-downscales to `360x180`
-//!    premultiplied-BGRA for direct zero-cost blitting into the Quick-Info Card!
+//! 3. Builds (and caches in `M0ModMenu\trainer\veh_thumb_map.bin`) BOTH:
+//!    - `(veh_hash64 -> ttdb_ui_idx)` from `GRID_SML_L_VEH_*` entries (`MurmurHash3_x64_128.h1`).
+//!    - `(wpn_hash32 -> ttdb_ui_idx)` from `(weaponspec_*, GRID_SML_L_WPN_*)` compendium records
+//!      (`joaat(weaponspec_*) -> MurmurHash3_x64_128(ui_tex).h1`), with automatic unique-variant
+//!      prefix fallback (`GRID_SML_L_WPN_UNIQUE_*`) and `weaponspec_*` texture fallback.
+//! 4. On hover/selection in Vehicle Spawner or Weapons & Fun, decompresses the texture chunk(s)
+//!    (RFC-1950 zlib via `zlib-rs` OR lossless AVX2 `bcpack::decode` for BC1/BC7), detiles AMD
+//!    GFX10/RDNA2 RB+ (`SW_64KB_D` / `SW_4KB_S`), decodes BC7/BC1/BC3 -> RGBA8, and aspect-safe
+//!    area-downscales to `360x180` premultiplied-BGRA for direct zero-cost blitting!
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::bcpack;
@@ -33,7 +35,7 @@ const ETPF_VERSION: u32 = 634;
 const MAX_CHUNKS: usize = 1_000_002;
 const MAX_TEXTURES: usize = 250_000;
 const LRU_CAPACITY: usize = 64;
-const CACHE_MAGIC: &[u8; 8] = b"LBVTMAP1";
+const CACHE_MAGIC_V2: &[u8; 8] = b"LBVTMAP2";
 
 // AMD Gfx10/RDNA2 (RbPlus) intra-tile bit permutations for 8-byte (BC1) and 16-byte (BC3/BC7) blocks.
 const PAT_4K_8B: [i8; 12] = [0, 0, 0, 1, -1, -2, 2, 3, -3, 4, -4, 5];
@@ -56,6 +58,12 @@ pub enum PreviewLookup {
     Ready(Arc<VehThumb>),
     Loading,
     Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum PreviewKey {
+    Vehicle(u64),
+    Weapon(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -154,6 +162,19 @@ pub fn murmur3_x64_128_h1(data: &[u8]) -> u64 {
     h1 = fmix64(h1);
     h2 = fmix64(h2);
     h1.wrapping_add(h2)
+}
+
+/// Exact RAGE lowercase Jenkins one-at-a-time 32-bit hash (used for `weaponspec_*` weapon IDs).
+pub fn joaat_lower(s: &str) -> u32 {
+    let mut h: u32 = 0;
+    for b in s.bytes() {
+        h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
 }
 
 #[inline]
@@ -337,7 +358,13 @@ impl TtpfIndex {
             d.height as usize,
         )?;
 
-        let pixels = downscale_rgba_to_premul_bgra(&rgba, d.width as usize, d.height as usize, THUMB_W, THUMB_H);
+        let pixels = downscale_aspect_fit_premul_bgra(
+            &rgba,
+            d.width as usize,
+            d.height as usize,
+            THUMB_W,
+            THUMB_H,
+        );
         let fmt_tag = match d.format {
             98 | 99 => "BC7",
             71 | 72 => "BC1",
@@ -467,6 +494,59 @@ fn detile_2d(
     out
 }
 
+/// Area-downscales RGBA8 into premultiplied BGRA8, preserving aspect ratio for non-2:1 renders
+/// (such as `256x256` fallback weapon icons) over a subtle dark studio backdrop.
+fn downscale_aspect_fit_premul_bgra(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    dh: usize,
+) -> Vec<u32> {
+    let src_ratio = sw as f32 / sh.max(1) as f32;
+    let dst_ratio = dw as f32 / dh.max(1) as f32;
+    if (src_ratio - dst_ratio).abs() < 0.08 {
+        return downscale_rgba_to_premul_bgra(src, sw, sh, dw, dh);
+    }
+
+    // Fit cleanly inside dw x dh on a dark studio gradient backdrop (no stretching!).
+    let fit_scale = (dw as f32 / sw.max(1) as f32).min(dh as f32 / sh.max(1) as f32);
+    let fw = ((sw as f32 * fit_scale).round() as usize).clamp(1, dw);
+    let fh = ((sh as f32 * fit_scale).round() as usize).clamp(1, dh);
+    let ox = (dw - fw) / 2;
+    let oy = (dh - fh) / 2;
+
+    let fitted = downscale_rgba_to_premul_bgra(src, sw, sh, fw, fh);
+    let mut out = vec![0u32; dw * dh];
+    for y in 0..dh {
+        let t = y as f32 / dh.max(1) as f32;
+        let br = (14.0 + 8.0 * (1.0 - t)) as u32;
+        let bg = (18.0 + 10.0 * (1.0 - t)) as u32;
+        let bb = (28.0 + 16.0 * (1.0 - t)) as u32;
+        let bg_px = 0xFF00_0000 | (br << 16) | (bg << 8) | bb;
+        for x in 0..dw {
+            out[y * dw + x] = bg_px;
+        }
+    }
+    for y in 0..fh {
+        for x in 0..fw {
+            let fg = fitted[y * fw + x];
+            let a = fg >> 24;
+            let bg = out[(oy + y) * dw + (ox + x)];
+            if a == 255 {
+                out[(oy + y) * dw + (ox + x)] = fg;
+            } else if a > 0 {
+                let inv = 255 - a;
+                let r = (((fg >> 16) & 0xFF) + (((bg >> 16) & 0xFF) * inv + 127) / 255).min(255);
+                let g = (((fg >> 8) & 0xFF) + (((bg >> 8) & 0xFF) * inv + 127) / 255).min(255);
+                let b = ((fg & 0xFF) + ((bg & 0xFF) * inv + 127) / 255).min(255);
+                out[(oy + y) * dw + (ox + x)] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    out
+}
+
 fn downscale_rgba_to_premul_bgra(
     src: &[u8],
     sw: usize,
@@ -494,11 +574,10 @@ fn downscale_rgba_to_premul_bgra(
             let mut sa = 0.0f32;
             let mut wsum = 0.0f32;
             for sy in y0..y1 {
-                let wy = ((sy + 1) as f32).min(fy1) - (sy as f32).max(fy0);
-                let wy = wy.max(0.0);
+                let wy = (((sy + 1) as f32).min(fy1) - (sy as f32).max(fy0)).max(0.0);
                 for sx in x0..x1 {
-                    let wx = ((sx + 1) as f32).min(fx1) - (sx as f32).max(fx0);
-                    let w = (wx.max(0.0)) * wy;
+                    let wx = (((sx + 1) as f32).min(fx1) - (sx as f32).max(fx0)).max(0.0);
+                    let w = wx * wy;
                     let o = (sy * sw + sx) * 4;
                     sr += f32::from(src[o]) * w;
                     sg += f32::from(src[o + 1]) * w;
@@ -584,93 +663,118 @@ fn cache_file_path() -> PathBuf {
         .join("veh_thumb_map.bin")
 }
 
-fn load_map_cache(
+struct CatalogMaps {
+    veh_map: HashMap<u64, usize>,
+    wpn_map: HashMap<u32, usize>,
+}
+
+fn load_map_cache_v2(
     path: &Path,
     expected_data_len: u64,
     expected_ttpf_len: u64,
-) -> Option<HashMap<u64, usize>> {
+) -> Option<CatalogMaps> {
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 28 || &bytes[0..8] != CACHE_MAGIC {
+    if bytes.len() < 32 || &bytes[0..8] != CACHE_MAGIC_V2 {
         return None;
     }
     let data_len = read_u64_le(&bytes, 8);
     let ttpf_len = read_u64_le(&bytes, 16);
-    let count = read_u32_le(&bytes, 24) as usize;
-    if data_len != expected_data_len
-        || ttpf_len != expected_ttpf_len
-        || bytes.len() != 28 + count * 12
-    {
+    let veh_count = read_u32_le(&bytes, 24) as usize;
+    let wpn_count = read_u32_le(&bytes, 28) as usize;
+    let expected_len = 32usize
+        .checked_add(veh_count.checked_mul(12)?)?
+        .checked_add(wpn_count.checked_mul(8)?)?;
+    if data_len != expected_data_len || ttpf_len != expected_ttpf_len || bytes.len() != expected_len {
         return None;
     }
-    let mut map = HashMap::with_capacity(count);
-    for i in 0..count {
-        let off = 28 + i * 12;
+    let mut veh_map = HashMap::with_capacity(veh_count);
+    let mut off = 32usize;
+    for _ in 0..veh_count {
         let h64 = read_u64_le(&bytes, off);
         let idx = read_u32_le(&bytes, off + 8) as usize;
-        map.insert(h64, idx);
+        veh_map.insert(h64, idx);
+        off += 12;
     }
-    Some(map)
+    let mut wpn_map = HashMap::with_capacity(wpn_count);
+    for _ in 0..wpn_count {
+        let h32 = read_u32_le(&bytes, off);
+        let idx = read_u32_le(&bytes, off + 4) as usize;
+        wpn_map.insert(h32, idx);
+        off += 8;
+    }
+    Some(CatalogMaps { veh_map, wpn_map })
 }
 
-fn save_map_cache(
-    path: &Path,
-    data_len: u64,
-    ttpf_len: u64,
-    map: &HashMap<u64, usize>,
-) {
+fn save_map_cache_v2(path: &Path, data_len: u64, ttpf_len: u64, maps: &CatalogMaps) {
     if let Some(p) = path.parent() {
         let _ = std::fs::create_dir_all(p);
     }
-    let mut out = Vec::with_capacity(28 + map.len() * 12);
-    out.extend_from_slice(CACHE_MAGIC);
+    let mut out = Vec::with_capacity(32 + maps.veh_map.len() * 12 + maps.wpn_map.len() * 8);
+    out.extend_from_slice(CACHE_MAGIC_V2);
     out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(&ttpf_len.to_le_bytes());
-    out.extend_from_slice(&(map.len() as u32).to_le_bytes());
-    for (&h64, &idx) in map {
+    out.extend_from_slice(&(maps.veh_map.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(maps.wpn_map.len() as u32).to_le_bytes());
+    for (&h64, &idx) in &maps.veh_map {
         out.extend_from_slice(&h64.to_le_bytes());
+        out.extend_from_slice(&(idx as u32).to_le_bytes());
+    }
+    for (&h32, &idx) in &maps.wpn_map {
+        out.extend_from_slice(&h32.to_le_bytes());
         out.extend_from_slice(&(idx as u32).to_le_bytes());
     }
     let _ = std::fs::write(path, &out);
 }
 
-/// Scans `data.rpf` for `GRID_SML_L_VEH_*` compendium tokens and maps each vehicle's `hash64`
-/// (`murmur3_x64_128_h1(model)`) to its exact `ttdb_ui.ttpf` texture index.
-fn build_vehicle_thumb_map(game_root: &Path, ttpf: &TtpfIndex) -> HashMap<u64, usize> {
+#[derive(Default)]
+struct ScannedCompendiumTokens {
+    veh_tokens: Vec<String>,
+    wpn_grid_tokens: Vec<String>,
+    wpn_spec_tokens: Vec<String>,
+    /// Direct `(weaponspec_lower, grid_sml_l_wpn_lower)` pairs found adjacent in RBF0 records.
+    wpn_pairs: Vec<(String, String)>,
+}
+
+/// Scans `data.rpf` once for BOTH `GRID_SML_L_VEH_*` and `(weaponspec_*, GRID_SML_L_WPN_*)`
+/// compendium tokens and maps every vehicle (`hash64`) & weapon (`hash32`) to its exact
+/// `ttdb_ui.ttpf` texture index.
+fn build_catalog_thumb_maps(game_root: &Path, ttpf: &TtpfIndex) -> CatalogMaps {
     let data_rpf = game_root.join("data.rpf");
     let data_len = std::fs::metadata(&data_rpf).map(|m| m.len()).unwrap_or(0);
     if data_len == 0 {
-        return HashMap::new();
+        return CatalogMaps {
+            veh_map: HashMap::new(),
+            wpn_map: HashMap::new(),
+        };
     }
     let cache_path = cache_file_path();
-    if let Some(cached) = load_map_cache(&cache_path, data_len, ttpf.file_len)
-        && !cached.is_empty()
+    if let Some(cached) = load_map_cache_v2(&cache_path, data_len, ttpf.file_len)
+        && !cached.veh_map.is_empty()
+        && !cached.wpn_map.is_empty()
     {
         return cached;
     }
 
-    let mut tokens = Vec::<String>::new();
+    let mut scanned = ScannedCompendiumTokens::default();
     // Fast targeted scan of the RBF0 UI compendium window (~24 MB) first; falls back to full scan if moved.
-    let windows: &[(u64, u64)] = &[
-        (0x11D0_0000, 0x1340_0000),
-        (0, data_len),
-    ];
+    let windows: &[(u64, u64)] = &[(0x11D0_0000, 0x1340_0000), (0, data_len)];
     for &(win_start, win_end) in windows {
         if win_start >= data_len {
             continue;
         }
         let end = win_end.min(data_len);
-        scan_data_rpf_for_grid_veh(&data_rpf, win_start, end, &mut tokens);
-        if tokens.len() >= 100 {
+        scan_data_rpf_compendium(&data_rpf, win_start, end, &mut scanned);
+        if scanned.veh_tokens.len() >= 100 && !scanned.wpn_grid_tokens.is_empty() {
             break;
         }
     }
 
-    let mut exact_map: HashMap<u64, usize> = HashMap::new();
-    let mut prefix_map: HashMap<u64, usize> = HashMap::new();
-    tokens.sort();
-    tokens.dedup();
-
-    for lower in &tokens {
+    // --- 1. Vehicle Map (hash64 -> ttpf_idx) ---
+    scanned.veh_tokens.sort();
+    scanned.veh_tokens.dedup();
+    let mut veh_exact: HashMap<u64, usize> = HashMap::new();
+    let mut veh_prefix: HashMap<u64, usize> = HashMap::new();
+    for lower in &scanned.veh_tokens {
         let ui_key = murmur3_x64_128_h1(lower.as_bytes());
         let Some(ttpf_idx) = ttpf.find_by_key(ui_key) else {
             continue;
@@ -682,28 +786,179 @@ fn build_vehicle_thumb_map(game_root: &Path, ttpf: &TtpfIndex) -> HashMap<u64, u
             continue;
         }
         let exact_h = murmur3_x64_128_h1(rest.as_bytes());
-        exact_map.entry(exact_h).or_insert(ttpf_idx);
-
+        veh_exact.entry(exact_h).or_insert(ttpf_idx);
         if let Some((pfx, _)) = rest.split_once('_')
             && !pfx.is_empty()
         {
             let pfx_h = murmur3_x64_128_h1(pfx.as_bytes());
-            prefix_map.entry(pfx_h).or_insert(ttpf_idx);
+            veh_prefix.entry(pfx_h).or_insert(ttpf_idx);
+        }
+    }
+    let mut veh_map = veh_prefix;
+    for (k, v) in veh_exact {
+        veh_map.insert(k, v);
+    }
+
+    // --- 2. Weapon Map (hash32 = joaat("weaponspec_*") -> ttpf_idx) ---
+    // Priority:
+    //   1) Explicit (weaponspec_*, grid_sml_l_wpn_*) RBF0 pairs (exact 512x256 studio card!)
+    //   2) Derived standard grid_sml_l_wpn_* cards (weaponspec_<rest> / weaponspec_<rest>_default)
+    //   3) Derived unique-variant cards (grid_sml_l_wpn_unique_<a_b_c>_* -> weaponspec_<a_b_c>)
+    //   4) Standalone weaponspec_* BC7 textures (fallback if no 512x256 card existed)
+    let mut wpn_map: HashMap<u32, usize> = HashMap::new();
+
+    for (spec_l, grid_l) in &scanned.wpn_pairs {
+        if let Some(ttpf_idx) = ttpf.find_by_key(murmur3_x64_128_h1(grid_l.as_bytes())) {
+            wpn_map.entry(joaat_lower(spec_l)).or_insert(ttpf_idx);
         }
     }
 
-    let mut merged = prefix_map;
-    for (k, v) in exact_map {
-        merged.insert(k, v);
+    scanned.wpn_grid_tokens.sort();
+    scanned.wpn_grid_tokens.dedup();
+    for grid_l in &scanned.wpn_grid_tokens {
+        let Some(ttpf_idx) = ttpf.find_by_key(murmur3_x64_128_h1(grid_l.as_bytes())) else {
+            continue;
+        };
+        let Some(rest) = grid_l.strip_prefix("grid_sml_l_wpn_") else {
+            continue;
+        };
+        if let Some(uniq_rest) = rest.strip_prefix("unique_") {
+            let parts: Vec<&str> = uniq_rest.split('_').collect();
+            if parts.len() >= 3 {
+                let base3 = format!("weaponspec_{}_{}_{}", parts[0], parts[1], parts[2]);
+                wpn_map.entry(joaat_lower(&base3)).or_insert(ttpf_idx);
+            }
+            continue;
+        }
+        if rest.starts_with("bonus_") || rest.is_empty() {
+            continue;
+        }
+        let direct = format!("weaponspec_{rest}");
+        wpn_map.entry(joaat_lower(&direct)).or_insert(ttpf_idx);
+        if !rest.ends_with("_default") {
+            let def = format!("weaponspec_{rest}_default");
+            wpn_map.entry(joaat_lower(&def)).or_insert(ttpf_idx);
+        }
     }
 
-    if !merged.is_empty() {
-        save_map_cache(&cache_path, data_len, ttpf.file_len, &merged);
+    scanned.wpn_spec_tokens.sort();
+    scanned.wpn_spec_tokens.dedup();
+    for spec_l in &scanned.wpn_spec_tokens {
+        if spec_l.ends_with("_desc") {
+            continue;
+        }
+        let h32 = joaat_lower(spec_l);
+        if !wpn_map.contains_key(&h32)
+            && let Some(ttpf_idx) = ttpf.find_by_key(murmur3_x64_128_h1(spec_l.as_bytes()))
+        {
+            wpn_map.insert(h32, ttpf_idx);
+        }
     }
-    merged
+
+    let maps = CatalogMaps { veh_map, wpn_map };
+    if !maps.veh_map.is_empty() || !maps.wpn_map.is_empty() {
+        save_map_cache_v2(&cache_path, data_len, ttpf.file_len, &maps);
+    }
+    maps
 }
 
-fn scan_data_rpf_for_grid_veh(path: &Path, start: u64, end: u64, out_lower: &mut Vec<String>) {
+fn read_ident_at(buf: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut end = start;
+    while end < buf.len() && (buf[end].is_ascii_alphanumeric() || buf[end] == b'_') {
+        end += 1;
+    }
+    if end <= start {
+        return None;
+    }
+    std::str::from_utf8(&buf[start..end])
+        .ok()
+        .map(|s| (s.to_ascii_lowercase(), end))
+}
+
+fn extract_compendium_tokens(buf: &[u8], out: &mut ScannedCompendiumTokens) {
+    let veh_needle = b"GRID_SML_L_VEH_";
+    let wpn_needle = b"GRID_SML_L_WPN_";
+    let spec_needle_lo = b"weaponspec_";
+
+    // 1. Scan for GRID_SML_L_VEH_
+    let mut scan = 0usize;
+    while scan + veh_needle.len() < buf.len() {
+        if let Some(rel) = buf[scan..]
+            .windows(veh_needle.len())
+            .position(|w| w == veh_needle)
+        {
+            let start = scan + rel;
+            if let Some((tok, end)) = read_ident_at(buf, start) {
+                if tok.len() > veh_needle.len() {
+                    out.veh_tokens.push(tok);
+                }
+                scan = end;
+            } else {
+                scan = start + veh_needle.len();
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 2. Scan for GRID_SML_L_WPN_
+    let mut wpn_grid_positions: Vec<(usize, String)> = Vec::new();
+    scan = 0;
+    while scan + wpn_needle.len() < buf.len() {
+        if let Some(rel) = buf[scan..]
+            .windows(wpn_needle.len())
+            .position(|w| w == wpn_needle)
+        {
+            let start = scan + rel;
+            if let Some((tok, end)) = read_ident_at(buf, start) {
+                if tok.len() > wpn_needle.len() {
+                    wpn_grid_positions.push((start, tok.clone()));
+                    out.wpn_grid_tokens.push(tok);
+                }
+                scan = end;
+            } else {
+                scan = start + wpn_needle.len();
+            }
+        } else {
+            break;
+        }
+    }
+
+    // 3. Scan for weaponspec_* (lowercase identifier in RBF0) and pair with nearest following GRID_SML_L_WPN_*
+    scan = 0;
+    while scan + spec_needle_lo.len() < buf.len() {
+        if let Some(rel) = buf[scan..]
+            .windows(spec_needle_lo.len())
+            .position(|w| w == spec_needle_lo)
+        {
+            let start = scan + rel;
+            if let Some((spec_tok, end)) = read_ident_at(buf, start) {
+                if spec_tok.len() > spec_needle_lo.len() && !spec_tok.ends_with("_desc") {
+                    out.wpn_spec_tokens.push(spec_tok.clone());
+                    // Pair with the first GRID_SML_L_WPN_* appearing within 280 bytes after weaponspec_*
+                    if let Some((_, grid_tok)) = wpn_grid_positions
+                        .iter()
+                        .find(|(gp, _)| *gp > end && (*gp - end) <= 280)
+                    {
+                        out.wpn_pairs.push((spec_tok, grid_tok.clone()));
+                    }
+                }
+                scan = end;
+            } else {
+                scan = start + spec_needle_lo.len();
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn scan_data_rpf_compendium(
+    path: &Path,
+    start: u64,
+    end: u64,
+    out: &mut ScannedCompendiumTokens,
+) {
     let Ok(mut f) = File::open(path) else {
         return;
     };
@@ -722,7 +977,6 @@ fn scan_data_rpf_for_grid_veh(path: &Path, start: u64, end: u64, out_lower: &mut
     let mut pos = 0usize;
     let mut decomp = vec![0u8; 131_072];
     let mut carry = Vec::<u8>::new();
-    let needle = b"GRID_SML_L_VEH_";
 
     while pos + 2 < raw.len() {
         if raw[pos] != 0x78 || !matches!(raw[pos + 1], 0x01 | 0x5E | 0x9C | 0xDA) {
@@ -740,32 +994,10 @@ fn scan_data_rpf_for_grid_veh(path: &Path, start: u64, end: u64, out_lower: &mut
             combined.extend_from_slice(&carry);
             combined.extend_from_slice(inflated);
 
-            let mut scan = 0usize;
-            while scan + needle.len() < combined.len() {
-                if let Some(rel) = combined[scan..]
-                    .windows(needle.len())
-                    .position(|w| w == needle)
-                {
-                    let tok_start = scan + rel;
-                    let mut tok_end = tok_start + needle.len();
-                    while tok_end < combined.len()
-                        && (combined[tok_end].is_ascii_alphanumeric() || combined[tok_end] == b'_')
-                    {
-                        tok_end += 1;
-                    }
-                    if tok_end > tok_start + needle.len()
-                        && let Ok(s) = std::str::from_utf8(&combined[tok_start..tok_end])
-                    {
-                        out_lower.push(s.to_ascii_lowercase());
-                    }
-                    scan = tok_end;
-                } else {
-                    break;
-                }
-            }
+            extract_compendium_tokens(&combined, out);
 
             if inflated.len() == 65_536 {
-                let tail_keep = inflated.len().min(128);
+                let tail_keep = inflated.len().min(320);
                 carry.clear();
                 carry.extend_from_slice(&inflated[inflated.len() - tail_keep..]);
             } else {
@@ -780,31 +1012,41 @@ fn scan_data_rpf_for_grid_veh(path: &Path, start: u64, end: u64, out_lower: &mut
 
 struct PreviewStore {
     ready: bool,
-    mapped_count: usize,
+    mapped_veh_count: usize,
+    mapped_wpn_count: usize,
     ttpf: Option<TtpfIndex>,
     bc_tables: Option<bcpack::Tables>,
     veh_map: HashMap<u64, usize>,
-    lru_order: VecDeque<u64>,
-    cache: HashMap<u64, Option<Arc<VehThumb>>>,
+    wpn_map: HashMap<u32, usize>,
+    lru_order: VecDeque<PreviewKey>,
+    cache: HashMap<PreviewKey, Option<Arc<VehThumb>>>,
 }
 
 impl Default for PreviewStore {
     fn default() -> Self {
         Self {
             ready: false,
-            mapped_count: 0,
+            mapped_veh_count: 0,
+            mapped_wpn_count: 0,
             ttpf: None,
             bc_tables: None,
             veh_map: HashMap::new(),
+            wpn_map: HashMap::new(),
             lru_order: VecDeque::new(),
             cache: HashMap::new(),
         }
     }
 }
 
+const WANT_NONE: u8 = 0;
+const WANT_VEH: u8 = 1;
+const WANT_WPN: u8 = 2;
+
 struct PreviewWorker {
     store: Mutex<PreviewStore>,
-    wanted: AtomicU64,
+    wanted_kind: AtomicU8,
+    wanted_veh: AtomicU64,
+    wanted_wpn: AtomicU32,
     wake: (Mutex<u64>, Condvar),
     newly_ready: AtomicBool,
     started: AtomicBool,
@@ -816,12 +1058,28 @@ static WORKER: OnceLock<PreviewWorker> = OnceLock::new();
 fn worker() -> &'static PreviewWorker {
     WORKER.get_or_init(|| PreviewWorker {
         store: Mutex::new(PreviewStore::default()),
-        wanted: AtomicU64::new(0),
+        wanted_kind: AtomicU8::new(WANT_NONE),
+        wanted_veh: AtomicU64::new(0),
+        wanted_wpn: AtomicU32::new(0),
         wake: (Mutex::new(0), Condvar::new()),
         newly_ready: AtomicBool::new(false),
         started: AtomicBool::new(false),
         stop: AtomicBool::new(false),
     })
+}
+
+fn current_wanted(w: &PreviewWorker) -> Option<PreviewKey> {
+    match w.wanted_kind.load(Ordering::Acquire) {
+        WANT_VEH => {
+            let h = w.wanted_veh.load(Ordering::Acquire);
+            (h != 0).then_some(PreviewKey::Vehicle(h))
+        }
+        WANT_WPN => {
+            let h = w.wanted_wpn.load(Ordering::Acquire);
+            (h != 0).then_some(PreviewKey::Weapon(h))
+        }
+        _ => None,
+    }
 }
 
 fn ensure_index_loaded(st: &mut PreviewStore) {
@@ -841,19 +1099,21 @@ fn ensure_index_loaded(st: &mut PreviewStore) {
         return;
     };
     let bc_tables = bcpack::Tables::builtin().ok();
-    let veh_map = build_vehicle_thumb_map(&root, &ttpf);
-    st.mapped_count = veh_map.len();
+    let maps = build_catalog_thumb_maps(&root, &ttpf);
+    st.mapped_veh_count = maps.veh_map.len();
+    st.mapped_wpn_count = maps.wpn_map.len();
     st.ttpf = Some(ttpf);
     st.bc_tables = bc_tables;
-    st.veh_map = veh_map;
+    st.veh_map = maps.veh_map;
+    st.wpn_map = maps.wpn_map;
 }
 
-/// Starts the asynchronous vehicle thumbnail worker (idempotent, ~0ms on caller thread).
+/// Starts the asynchronous vehicle & weapon thumbnail worker (idempotent, ~0ms on caller thread).
 pub fn init() {
     let w = worker();
     if !w.started.swap(true, Ordering::AcqRel) {
         let _ = std::thread::Builder::new()
-            .name("larp-veh-preview".into())
+            .name("m0-catalog-preview".into())
             .spawn(worker_loop);
     }
 }
@@ -870,7 +1130,7 @@ pub fn shutdown() {
 
 fn worker_loop() {
     let w = worker();
-    // Eagerly parse the tiny 320 KB TTPF index & 4.5 KB vehicle map on the background thread!
+    // Eagerly parse the tiny 320 KB TTPF index & cached catalog maps on the background thread!
     {
         let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
         ensure_index_loaded(&mut st);
@@ -879,17 +1139,20 @@ fn worker_loop() {
 
     let mut seen_seq = 0u64;
     while !w.stop.load(Ordering::Acquire) {
-        let h = w.wanted.load(Ordering::Acquire);
-        if h != 0 {
+        if let Some(key) = current_wanted(w) {
             let need_decode = {
                 let st = w.store.lock().unwrap_or_else(|e| e.into_inner());
-                !st.cache.contains_key(&h)
+                !st.cache.contains_key(&key)
             };
             if need_decode {
                 let decoded = {
                     let st = w.store.lock().unwrap_or_else(|e| e.into_inner());
-                    if let (Some(ttpf), Some(bc), Some(&idx)) =
-                        (st.ttpf.as_ref(), st.bc_tables.as_ref(), st.veh_map.get(&h))
+                    let idx_opt = match key {
+                        PreviewKey::Vehicle(h64) => st.veh_map.get(&h64).copied(),
+                        PreviewKey::Weapon(h32) => st.wpn_map.get(&h32).copied(),
+                    };
+                    if let (Some(ttpf), Some(bc), Some(idx)) =
+                        (st.ttpf.as_ref(), st.bc_tables.as_ref(), idx_opt)
                     {
                         ttpf.decode_thumbnail(idx, bc).map(Arc::new)
                     } else {
@@ -902,11 +1165,11 @@ fn worker_loop() {
                 {
                     st.cache.remove(&old);
                 }
-                st.cache.insert(h, decoded);
-                st.lru_order.push_back(h);
+                st.cache.insert(key, decoded);
+                st.lru_order.push_back(key);
                 w.newly_ready.store(true, Ordering::Release);
             }
-            if w.wanted.load(Ordering::Acquire) != h {
+            if current_wanted(w) != Some(key) {
                 continue;
             }
         }
@@ -920,29 +1183,55 @@ fn worker_loop() {
     }
 }
 
-/// Non-blocking request to load the official GTA VI showroom image for `hash64`.
+fn wake_worker(w: &PreviewWorker) {
+    let (lock, cv) = &w.wake;
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+        cv.notify_one();
+    }
+}
+
+/// Non-blocking request to load the official GTA VI showroom image for vehicle `hash64`.
 pub fn request_vehicle(hash64: u64) {
     init();
     let w = worker();
     if hash64 == 0 {
-        w.wanted.store(0, Ordering::Release);
+        w.wanted_kind.store(WANT_NONE, Ordering::Release);
+        w.wanted_veh.store(0, Ordering::Release);
         return;
     }
-    let prev = w.wanted.swap(hash64, Ordering::AcqRel);
-    if prev != hash64 {
-        let (lock, cv) = &w.wake;
-        if let Ok(mut seq) = lock.lock() {
-            *seq = seq.wrapping_add(1);
-            cv.notify_one();
-        }
+    let prev_k = w.wanted_kind.swap(WANT_VEH, Ordering::AcqRel);
+    let prev_h = w.wanted_veh.swap(hash64, Ordering::AcqRel);
+    if prev_k != WANT_VEH || prev_h != hash64 {
+        wake_worker(w);
     }
 }
 
-/// Non-blocking cache query used directly inside `render.rs` (zero disk I/O!).
-pub fn get_cached(hash64: u64) -> PreviewLookup {
-    if hash64 == 0 {
-        return PreviewLookup::Unavailable;
+/// Non-blocking request to load the official GTA VI armory image for weapon `hash32`.
+pub fn request_weapon(hash32: u32) {
+    init();
+    let w = worker();
+    if hash32 == 0 {
+        w.wanted_kind.store(WANT_NONE, Ordering::Release);
+        w.wanted_wpn.store(0, Ordering::Release);
+        return;
     }
+    let prev_k = w.wanted_kind.swap(WANT_WPN, Ordering::AcqRel);
+    let prev_h = w.wanted_wpn.swap(hash32, Ordering::AcqRel);
+    if prev_k != WANT_WPN || prev_h != hash32 {
+        wake_worker(w);
+    }
+}
+
+/// Clears any pending preview request (e.g., when menu closes or leaves spawner/weapons).
+pub fn clear_request() {
+    let w = worker();
+    w.wanted_kind.store(WANT_NONE, Ordering::Release);
+    w.wanted_veh.store(0, Ordering::Release);
+    w.wanted_wpn.store(0, Ordering::Release);
+}
+
+fn get_cached_key(key: PreviewKey) -> PreviewLookup {
     let w = worker();
     let Ok(st) = w.store.try_lock() else {
         return PreviewLookup::Loading;
@@ -950,17 +1239,37 @@ pub fn get_cached(hash64: u64) -> PreviewLookup {
     if !st.ready {
         return PreviewLookup::Loading;
     }
-    if let Some(entry) = st.cache.get(&hash64) {
+    if let Some(entry) = st.cache.get(&key) {
         return match entry {
             Some(arc) => PreviewLookup::Ready(Arc::clone(arc)),
             None => PreviewLookup::Unavailable,
         };
     }
-    if st.veh_map.contains_key(&hash64) {
+    let known = match key {
+        PreviewKey::Vehicle(h64) => st.veh_map.contains_key(&h64),
+        PreviewKey::Weapon(h32) => st.wpn_map.contains_key(&h32),
+    };
+    if known {
         PreviewLookup::Loading
     } else {
         PreviewLookup::Unavailable
     }
+}
+
+/// Non-blocking cache query for vehicles used directly inside `render.rs` (zero disk I/O!).
+pub fn get_cached(hash64: u64) -> PreviewLookup {
+    if hash64 == 0 {
+        return PreviewLookup::Unavailable;
+    }
+    get_cached_key(PreviewKey::Vehicle(hash64))
+}
+
+/// Non-blocking cache query for weapons used directly inside `render.rs` (zero disk I/O!).
+pub fn get_cached_weapon(hash32: u32) -> PreviewLookup {
+    if hash32 == 0 {
+        return PreviewLookup::Unavailable;
+    }
+    get_cached_key(PreviewKey::Weapon(hash32))
 }
 
 #[inline]
@@ -972,12 +1281,19 @@ pub fn mapped_vehicle_count() -> usize {
     let w = worker();
     w.store
         .try_lock()
-        .map(|s| s.mapped_count)
+        .map(|s| s.mapped_veh_count)
         .unwrap_or(0)
 }
 
-/// Returns `(hash64, display_name)` pairs for all mapped showroom vehicles (used in offline preview
-/// so the Vehicle Spawner is browseable even before attaching to live game RAM!).
+pub fn mapped_weapon_count() -> usize {
+    let w = worker();
+    w.store
+        .try_lock()
+        .map(|s| s.mapped_wpn_count)
+        .unwrap_or(0)
+}
+
+/// Returns all mapped showroom vehicle hashes (for offline/pre-world browsing).
 pub fn mapped_vehicle_hashes() -> Vec<u64> {
     let w = worker();
     let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -987,22 +1303,44 @@ pub fn mapped_vehicle_hashes() -> Vec<u64> {
     keys
 }
 
-/// Synchronous decode for headless snapshots & unit tests.
-pub fn decode_sync(hash64: u64) -> Option<Arc<VehThumb>> {
+/// Returns all mapped armory weapon hashes (for offline/pre-world browsing).
+pub fn mapped_weapon_hashes() -> Vec<u32> {
     let w = worker();
     let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
     ensure_index_loaded(&mut st);
-    if let Some(existing) = st.cache.get(&hash64) {
+    let mut keys: Vec<u32> = st.wpn_map.keys().copied().collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Synchronous vehicle decode for headless snapshots & unit tests.
+pub fn decode_sync(hash64: u64) -> Option<Arc<VehThumb>> {
+    decode_key_sync(PreviewKey::Vehicle(hash64))
+}
+
+/// Synchronous weapon decode for headless snapshots & unit tests.
+pub fn decode_weapon_sync(hash32: u32) -> Option<Arc<VehThumb>> {
+    decode_key_sync(PreviewKey::Weapon(hash32))
+}
+
+fn decode_key_sync(key: PreviewKey) -> Option<Arc<VehThumb>> {
+    let w = worker();
+    let mut st = w.store.lock().unwrap_or_else(|e| e.into_inner());
+    ensure_index_loaded(&mut st);
+    if let Some(existing) = st.cache.get(&key) {
         return existing.clone();
     }
-    let idx = *st.veh_map.get(&hash64)?;
+    let idx = match key {
+        PreviewKey::Vehicle(h64) => *st.veh_map.get(&h64)?,
+        PreviewKey::Weapon(h32) => *st.wpn_map.get(&h32)?,
+    };
     let thumb = st
         .ttpf
         .as_ref()?
         .decode_thumbnail(idx, st.bc_tables.as_ref()?)
         .map(Arc::new)?;
-    st.cache.insert(hash64, Some(Arc::clone(&thumb)));
-    st.lru_order.push_back(hash64);
+    st.cache.insert(key, Some(Arc::clone(&thumb)));
+    st.lru_order.push_back(key);
     Some(thumb)
 }
 
@@ -1011,7 +1349,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn murmur3_matches_rage9_known_vehicle_and_ui_keys() {
+    fn murmur3_and_joaat_match_rage9_known_vehicle_and_weapon_keys() {
         // Verified against GTA VI 1.0.2.1 ttdb_ui.ttpf & names.json:
         assert_eq!(
             murmur3_x64_128_h1(b"grid_sml_l_veh_astron_amb_pinkypink_preset1"),
@@ -1025,25 +1363,43 @@ mod tests {
             murmur3_x64_128_h1(b"grid_sml_l_veh_astron"),
             0x2576_316e_a732_fe1f
         );
+        // Verified GTA VI 1.0.2.1 weapon spec hashes:
+        assert_eq!(joaat_lower("weaponspec_pistol_polymer_default"), 0x5875_b5dc);
+        assert_eq!(joaat_lower("weaponspec_autorifle_assault_default"), 0x5dd5_e66d);
+        assert_eq!(joaat_lower("weaponspec_launched_rpg_default"), 0x1fef_3cbd);
     }
 
     #[test]
-    fn decodes_live_gta6_zlib_and_bcpack_vehicle_renders() {
+    fn decodes_live_gta6_vehicle_and_weapon_renders() {
         if resolve_game_root().is_none() {
             return;
         }
-        // 1) Pfister Astron (ZLIB BC7)
+        // 1) Pfister Astron (ZLIB BC7 vehicle)
         let astron_h = murmur3_x64_128_h1(b"astron");
         let t1 = decode_sync(astron_h).expect("decode Astron from ttdb_ui.ttpf");
         assert_eq!((t1.w, t1.h), (THUMB_W, THUMB_H));
         assert_eq!((t1.src_w, t1.src_h), (512, 256));
         assert!(t1.pixels.iter().any(|&p| (p >> 24) == 0xFF));
 
-        // 2) Grotti Carbonizzare (BCPack BC7!)
+        // 2) Grotti Carbonizzare (BCPack BC7 vehicle!)
         let carbo_h = murmur3_x64_128_h1(b"carbonizzare");
         let t2 = decode_sync(carbo_h).expect("decode BCPack BC7 Carbonizzare from ttdb_ui.ttpf");
         assert_eq!((t2.w, t2.h), (THUMB_W, THUMB_H));
         assert_eq!(t2.fmt_tag, "BC7");
         assert!(t2.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+        // 3) Klose K17 pistol (live weapon render from ttdb_ui.ttpf!)
+        let k17_h = joaat_lower("weaponspec_pistol_polymer_default");
+        let tw1 = decode_weapon_sync(k17_h).expect("decode Klose K17 from ttdb_ui.ttpf");
+        assert_eq!((tw1.w, tw1.h), (THUMB_W, THUMB_H));
+        assert_eq!((tw1.src_w, tw1.src_h), (512, 256));
+        assert!(tw1.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
+
+        // 4) Kozlov KZ-59 assault rifle (live weapon render from ttdb_ui.ttpf!)
+        let ak_h = joaat_lower("weaponspec_autorifle_assault_default");
+        let tw2 = decode_weapon_sync(ak_h).expect("decode Kozlov KZ-59 from ttdb_ui.ttpf");
+        assert_eq!((tw2.w, tw2.h), (THUMB_W, THUMB_H));
+        assert_eq!((tw2.src_w, tw2.src_h), (512, 256));
+        assert!(tw2.pixels.iter().any(|&p| (p & 0x00FF_FFFF) != 0));
     }
 }

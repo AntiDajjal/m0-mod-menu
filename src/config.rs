@@ -1014,17 +1014,23 @@ pub enum SmartPreset {
     MaxFpsSeriesS,
     SeriesXBalanced,
     MaxRtDlss5CitySafe,
+    MaxRtSeriesS2k,
+    MaxRtSeriesX4k,
+    MaxRtSeriesS4k,
     MaxVisualsRt,
     LowVramSafe,
     StockClean,
 }
 
 impl SmartPreset {
-    pub const CYCLE_ORDER: [SmartPreset; 7] = [
+    pub const CYCLE_ORDER: [SmartPreset; 10] = [
         SmartPreset::SmartBalanced,
         SmartPreset::MaxFpsSeriesS,
         SmartPreset::SeriesXBalanced,
         SmartPreset::MaxRtDlss5CitySafe,
+        SmartPreset::MaxRtSeriesS2k,
+        SmartPreset::MaxRtSeriesX4k,
+        SmartPreset::MaxRtSeriesS4k,
         SmartPreset::MaxVisualsRt,
         SmartPreset::LowVramSafe,
         SmartPreset::StockClean,
@@ -1035,7 +1041,10 @@ impl SmartPreset {
             Self::SmartBalanced => "Smart Auto-Tuned",
             Self::MaxFpsSeriesS => "Max FPS (Series S 1440p)",
             Self::SeriesXBalanced => "Series X Balanced (1440p)",
-            Self::MaxRtDlss5CitySafe => "Max RT + DLSS 5 (City-Safe)",
+            Self::MaxRtDlss5CitySafe => "Max RT — Series X (2K / 1440p)",
+            Self::MaxRtSeriesS2k => "Max RT — Series S (2K / 1440p)",
+            Self::MaxRtSeriesX4k => "Max RT — Series X (4K / 2160p)",
+            Self::MaxRtSeriesS4k => "Max RT — Series S (4K / 2160p)",
             Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
             Self::StockClean => "Stock Clean (A/B Compare)",
@@ -1047,7 +1056,10 @@ impl SmartPreset {
             Self::SmartBalanced => "AUTO-TUNED",
             Self::MaxFpsSeriesS => "MAX FPS (S)",
             Self::SeriesXBalanced => "SERIES X BAL",
-            Self::MaxRtDlss5CitySafe => "MAX RT DLSS5",
+            Self::MaxRtDlss5CitySafe => "MAX RT X 2K",
+            Self::MaxRtSeriesS2k => "MAX RT S 2K",
+            Self::MaxRtSeriesX4k => "MAX RT X 4K",
+            Self::MaxRtSeriesS4k => "MAX RT S 4K",
             Self::MaxVisualsRt => "MAX 4K RT",
             Self::LowVramSafe => "LOW VRAM",
             Self::StockClean => "STOCK A/B",
@@ -1081,7 +1093,10 @@ impl ActiveProfile {
             Self::Template(SmartPreset::SmartBalanced) => "smart_auto",
             Self::Template(SmartPreset::MaxFpsSeriesS) => "max_fps_s",
             Self::Template(SmartPreset::SeriesXBalanced) => "series_x_bal",
-            Self::Template(SmartPreset::MaxRtDlss5CitySafe) => "max_rt_dlss5",
+            Self::Template(SmartPreset::MaxRtDlss5CitySafe) => "max_rt_x_2k",
+            Self::Template(SmartPreset::MaxRtSeriesS2k) => "max_rt_s_2k",
+            Self::Template(SmartPreset::MaxRtSeriesX4k) => "max_rt_x_4k",
+            Self::Template(SmartPreset::MaxRtSeriesS4k) => "max_rt_s_4k",
             Self::Template(SmartPreset::MaxVisualsRt) => "max_4k_rt",
             Self::Template(SmartPreset::LowVramSafe) => "low_vram",
             Self::Template(SmartPreset::StockClean) => "stock_clean",
@@ -1099,7 +1114,10 @@ impl ActiveProfile {
             "smart_auto" => Self::Template(SmartPreset::SmartBalanced),
             "max_fps_s" => Self::Template(SmartPreset::MaxFpsSeriesS),
             "series_x_bal" => Self::Template(SmartPreset::SeriesXBalanced),
-            "max_rt_dlss5" => Self::Template(SmartPreset::MaxRtDlss5CitySafe),
+            "max_rt_dlss5" | "max_rt_x_2k" => Self::Template(SmartPreset::MaxRtDlss5CitySafe),
+            "max_rt_s_2k" => Self::Template(SmartPreset::MaxRtSeriesS2k),
+            "max_rt_x_4k" => Self::Template(SmartPreset::MaxRtSeriesX4k),
+            "max_rt_s_4k" => Self::Template(SmartPreset::MaxRtSeriesS4k),
             "max_4k_rt" => Self::Template(SmartPreset::MaxVisualsRt),
             "low_vram" => Self::Template(SmartPreset::LowVramSafe),
             "stock_clean" => Self::Template(SmartPreset::StockClean),
@@ -1124,17 +1142,21 @@ pub enum F10PictureTarget {
     SeriesX1440Balanced3xFg = 5,
     SeriesX1440MaxRtDlss5 = 6,
     SeriesS1440MaxRtDlss5 = 7,
+    SeriesX4kMaxRtDlss5 = 8,
+    SeriesS4kMaxRtDlss5 = 9,
 }
 
 impl F10PictureTarget {
-    pub const CYCLE_ORDER: [F10PictureTarget; 8] = [
+    pub const CYCLE_ORDER: [F10PictureTarget; 10] = [
         F10PictureTarget::KeepUserCurrent,
         F10PictureTarget::SeriesS1080Quality2xFg,
         F10PictureTarget::SeriesS1440Quality2xFg,
         F10PictureTarget::SeriesS1440MaxRtDlss5,
+        F10PictureTarget::SeriesS4kMaxRtDlss5,
         F10PictureTarget::SeriesX1440Quality2xFg,
         F10PictureTarget::SeriesX1440Balanced3xFg,
         F10PictureTarget::SeriesX1440MaxRtDlss5,
+        F10PictureTarget::SeriesX4kMaxRtDlss5,
         F10PictureTarget::SeriesX4kQuality3xFg,
     ];
 
@@ -1142,12 +1164,14 @@ impl F10PictureTarget {
         match self {
             Self::KeepUserCurrent => "Keep Current F10",
             Self::SeriesS1080Quality2xFg => "Series S 1080p + 2x FG",
-            Self::SeriesS1440Quality2xFg => "Series S 1440p + 2x FG",
-            Self::SeriesX1440Quality2xFg => "Series X 1440p + 2x FG",
+            Self::SeriesS1440Quality2xFg => "Series S 2K + 2x FG",
+            Self::SeriesX1440Quality2xFg => "Series X 2K + 2x FG",
             Self::SeriesX4kQuality3xFg => "Series X 4K + 3x FG",
-            Self::SeriesX1440Balanced3xFg => "Series X 1440p Bal 3x",
-            Self::SeriesX1440MaxRtDlss5 => "Series X 1440p MaxRT",
-            Self::SeriesS1440MaxRtDlss5 => "Series S 1440p MaxRT",
+            Self::SeriesX1440Balanced3xFg => "Series X 2K Bal 3x",
+            Self::SeriesX1440MaxRtDlss5 => "Series X 2K MaxRT",
+            Self::SeriesS1440MaxRtDlss5 => "Series S 2K MaxRT",
+            Self::SeriesX4kMaxRtDlss5 => "Series X 4K MaxRT",
+            Self::SeriesS4kMaxRtDlss5 => "Series S 4K MaxRT",
         }
     }
 
@@ -1156,10 +1180,12 @@ impl F10PictureTarget {
             Self::KeepUserCurrent => None,
             Self::SeriesS1080Quality2xFg
             | Self::SeriesS1440Quality2xFg
-            | Self::SeriesS1440MaxRtDlss5 => Some("series-s"),
+            | Self::SeriesS1440MaxRtDlss5
+            | Self::SeriesS4kMaxRtDlss5 => Some("series-s"),
             Self::SeriesX1440Quality2xFg
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
+            | Self::SeriesX4kMaxRtDlss5
             | Self::SeriesX4kQuality3xFg => Some("series-x"),
         }
     }
@@ -1173,6 +1199,8 @@ impl F10PictureTarget {
             5 => Self::SeriesX1440Balanced3xFg,
             6 => Self::SeriesX1440MaxRtDlss5,
             7 => Self::SeriesS1440MaxRtDlss5,
+            8 => Self::SeriesX4kMaxRtDlss5,
+            9 => Self::SeriesS4kMaxRtDlss5,
             _ => Self::KeepUserCurrent,
         }
     }
@@ -2312,8 +2340,17 @@ impl BoostConfig {
                 self.pipeline_wait_ms = 8;
                 self.neural_clarity = NeuralClarityMode::Natural;
             }
-            SmartPreset::MaxRtDlss5CitySafe => {
-                self.f10_picture_target = F10PictureTarget::SeriesX1440MaxRtDlss5;
+            SmartPreset::MaxRtDlss5CitySafe
+            | SmartPreset::MaxRtSeriesS2k
+            | SmartPreset::MaxRtSeriesX4k
+            | SmartPreset::MaxRtSeriesS4k => {
+                self.f10_picture_target = match preset {
+                    SmartPreset::MaxRtDlss5CitySafe => F10PictureTarget::SeriesX1440MaxRtDlss5,
+                    SmartPreset::MaxRtSeriesS2k => F10PictureTarget::SeriesS1440MaxRtDlss5,
+                    SmartPreset::MaxRtSeriesX4k => F10PictureTarget::SeriesX4kMaxRtDlss5,
+                    SmartPreset::MaxRtSeriesS4k => F10PictureTarget::SeriesS4kMaxRtDlss5,
+                    _ => F10PictureTarget::SeriesX1440MaxRtDlss5,
+                };
                 self.compiler_throttle = CompilerThrottle::Lowest;
                 self.keep_ram_gb = if hw.total_ram_mb >= 28_000 { 12 } else { 0 };
                 self.pipeline_wait_ms = 8;

@@ -39,6 +39,15 @@ fn main() {
             m0_mod_menu::render_vehicle_snapshot_png(&out, veh, theme).expect("render veh shot");
             println!("Wrote {}", out.display());
         }
+        let wep_shots = [
+            ("m0_11_wep_armory_rifle.png", "kozlov", ThemeId::M0Neon),
+            ("m0_12_wep_armory_pistol.png", "klose", ThemeId::ViceMagenta),
+        ];
+        for (name, wep, theme) in wep_shots {
+            let out = dir.join(name);
+            m0_mod_menu::render_weapon_snapshot_png(&out, wep, theme).expect("render wep shot");
+            println!("Wrote {}", out.display());
+        }
         return;
     }
 

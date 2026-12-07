@@ -936,10 +936,15 @@ impl BoostRenderer {
             10 + (impact_lines.len().min(2) as i32) * 18
         };
         let is_trainer = state.submenu.is_trainer();
-        let veh_preview = state
-            .selected_vehicle_hash()
-            .map(crate::veh_preview::get_cached);
-        let (preview_box_h, preview_gap) = match &veh_preview {
+        let (catalog_preview, is_weapon_preview) = if let Some(h64) = state.selected_vehicle_hash()
+        {
+            (Some(crate::veh_preview::get_cached(h64)), false)
+        } else if let Some(h32) = state.selected_weapon_hash() {
+            (Some(crate::veh_preview::get_cached_weapon(h32)), true)
+        } else {
+            (None, false)
+        };
+        let (preview_box_h, preview_gap) = match &catalog_preview {
             Some(crate::veh_preview::PreviewLookup::Ready(t)) => (t.h as i32, 12),
             Some(crate::veh_preview::PreviewLookup::Loading) => {
                 (crate::veh_preview::THUMB_H as i32, 12)
@@ -986,7 +991,7 @@ impl BoostRenderer {
             false,
         );
 
-        if let Some(crate::veh_preview::PreviewLookup::Ready(ref thumb)) = veh_preview {
+        if let Some(crate::veh_preview::PreviewLookup::Ready(ref thumb)) = catalog_preview {
             let meta_tag = format!("{}×{} {}", thumb.src_w, thumb.src_h, thumb.fmt_tag);
             self.draw_text_right(
                 max_text_x,
@@ -1011,7 +1016,7 @@ impl BoostRenderer {
         );
 
         let mut cy = y + 68;
-        if let Some(lookup) = veh_preview {
+        if let Some(lookup) = catalog_preview {
             let pw = (w - 28).min(crate::veh_preview::THUMB_W as i32);
             match lookup {
                 crate::veh_preview::PreviewLookup::Ready(thumb) => {
@@ -1024,13 +1029,18 @@ impl BoostRenderer {
                         21,
                         Rgba::new(8, 12, 20, 152),
                     );
+                    let src_badge = if is_weapon_preview {
+                        "GAME RESOURCE  •  TTDB_UI ARMORY"
+                    } else {
+                        "GAME RESOURCE  •  TTDB_UI SHOWROOM"
+                    };
                     self.draw_text_clipped(
                         x + 22,
                         cy + thumb.h as i32 - 18,
                         x + 14 + pw - 8,
                         FontKind::MonoBold,
                         11,
-                        "GAME RESOURCE  •  TTDB_UI SHOWROOM",
+                        src_badge,
                         Rgba::new(232, 246, 255, 240),
                         false,
                     );
@@ -1071,7 +1081,11 @@ impl BoostRenderer {
                     let ph = 38;
                     self.fill_rect(x + 14, cy, pw, ph, Rgba::new(16, 20, 30, 224));
                     self.stroke_rect(x + 14, cy, pw, ph, Rgba::new(130, 150, 178, 110));
-                    let msg = "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW";
+                    let msg = if is_weapon_preview {
+                        "NO 2D ARMORY CARD IN TTDB_UI"
+                    } else {
+                        "NO 2D CARD  •  USE 3D WORLD GHOST PREVIEW"
+                    };
                     let mw = self.measure_width(FontKind::MonoBold, 11, msg);
                     self.draw_text_clipped(
                         x + 14 + ((pw - mw) / 2).max(6),

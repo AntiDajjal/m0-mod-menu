@@ -1517,6 +1517,30 @@ pub fn sync_f10_settings_ini_at(
             ("texture_detail", tex_detail),
             ("motion_blur", "off"),
         ],
+        F10PictureTarget::SeriesX4kMaxRtDlss5 => vec![
+            ("resolution", "3840x2160"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_4x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesS4kMaxRtDlss5 => vec![
+            ("resolution", "3840x2160"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_3x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
         F10PictureTarget::SeriesX4kQuality3xFg => vec![
             ("resolution", "3840x2160"),
             ("frame_rate", "60"),
@@ -1543,7 +1567,10 @@ pub fn sync_f10_settings_ini_at(
         .any(|l| l.trim() == MAX_RT_MARKER || l.trim() == LEGACY_RT_MARKER);
     let is_max_rt_city = matches!(
         cfg.f10_picture_target,
-        F10PictureTarget::SeriesX1440MaxRtDlss5 | F10PictureTarget::SeriesS1440MaxRtDlss5
+        F10PictureTarget::SeriesX1440MaxRtDlss5
+            | F10PictureTarget::SeriesS1440MaxRtDlss5
+            | F10PictureTarget::SeriesX4kMaxRtDlss5
+            | F10PictureTarget::SeriesS4kMaxRtDlss5
     );
     if is_max_rt_city {
         for &k in SHADER_HASH_SENSITIVE_UNTESTED {
@@ -1795,6 +1822,31 @@ mod tests {
         assert!(set_rt.contains("reflection_quality = default"));
         assert!(set_rt.contains("water_quality = default"));
         assert!(!set_rt.contains("global_illumination_quality = ultra"));
+
+        // Verify Max RT Series S 2K + Series X 4K + Series S 4K targets!
+        cfg.apply_preset(SmartPreset::MaxRtSeriesS2k, &hw);
+        assert_eq!(cfg.f10_picture_target.target_console(), Some("series-s"));
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_s2k = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_s2k.contains("resolution = 2560x1440"));
+        assert!(set_s2k.contains("frame_generation = 3x"));
+        assert!(set_s2k.contains("small_cull_threshold = 2"));
+
+        cfg.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw);
+        assert_eq!(cfg.f10_picture_target.target_console(), Some("series-x"));
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_x4k = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_x4k.contains("resolution = 3840x2160"));
+        assert!(set_x4k.contains("frame_generation = 4x"));
+        assert!(set_x4k.contains("small_cull_threshold = 2"));
+
+        cfg.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw);
+        assert_eq!(cfg.f10_picture_target.target_console(), Some("series-s"));
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_s4k = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_s4k.contains("resolution = 3840x2160"));
+        assert!(set_s4k.contains("frame_generation = 3x"));
+        assert!(set_s4k.contains("small_cull_threshold = 2"));
 
         cfg.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
         sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();

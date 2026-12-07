@@ -677,16 +677,38 @@ impl BoostMenuState {
         }
     }
 
+    pub fn selected_weapon_hash(&self) -> Option<u32> {
+        match self.selected_item()?.action {
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::GiveWeapon(h32, _, _))
+                if h32 != 0 =>
+            {
+                Some(h32)
+            }
+            _ => None,
+        }
+    }
+
     pub fn sync_vehicle_preview(&mut self) {
-        let wanted = if self.open {
+        let wanted_veh = if self.open {
             self.selected_vehicle_hash().unwrap_or(0)
         } else {
             0
         };
-        crate::veh_preview::request_vehicle(wanted);
+        let wanted_wpn = if self.open && wanted_veh == 0 {
+            self.selected_weapon_hash().unwrap_or(0)
+        } else {
+            0
+        };
+        if wanted_veh != 0 {
+            crate::veh_preview::request_vehicle(wanted_veh);
+        } else if wanted_wpn != 0 {
+            crate::veh_preview::request_weapon(wanted_wpn);
+        } else {
+            crate::veh_preview::clear_request();
+        }
 
         let want_ghost = if self.trainer.veh_ghost_preview {
-            wanted
+            wanted_veh
         } else {
             0
         };
@@ -1920,7 +1942,7 @@ impl BoostMenuState {
                         hw.vram_tier().short_label(),
                         hw.vram_mb > 0,
                         ApplyMode::Action,
-                        "Auto-tunes for your GPU/CPU/RAM + 7 presets & 5 slots",
+                        "Auto-tunes for your PC + Max RT Series X/S 2K & 4K + 5 slots",
                         format!(
                             "Active: {} • Detected: {}.",
                             c.active_profile.badge(),
@@ -2074,18 +2096,61 @@ impl BoostMenuState {
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
+                MenuItem::divider("MAX RT — SERIES X & S (2K & 4K)"),
                 MenuItem::action_btn(
-                    "Max RT + DLSS 5 (City-Safe)",
+                    "Max RT — Series X (2K / 1440p)",
                     ItemAction::ApplyPreset(SmartPreset::MaxRtDlss5CitySafe),
                     ApplyMode::Action,
-                    "Full RT + sparse RT pool + lighter city CPU draw calls",
-                    "Keeps all replacement RT shaders intact while trimming city draw calls.",
+                    "Full Series X RT at 2K (1440p) + sparse RT pool + city-safe",
+                    format!(
+                        "2560x1440 {} Quality, {}x {} FG, keeps all patched RT shaders & trims city draw calls.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.max_native_fg_mult(),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
                 ),
+                MenuItem::action_btn(
+                    "Max RT — Series S (2K / 1440p)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxRtSeriesS2k),
+                    ApplyMode::Action,
+                    "High-FPS Series S Max RT at 2K (1440p) + city-safe tuning",
+                    format!(
+                        "2560x1440 Series S {} Quality, {}x {} FG, lighter CPU/VRAM load with full RT Realism clarity.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.max_native_fg_mult().min(3),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Max RT — Series X (4K / 2160p)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxRtSeriesX4k),
+                    ApplyMode::Action,
+                    "Flagship Series X Max RT at 4K (2160p) + sparse RT pool",
+                    format!(
+                        "3840x2160 Series X {} Quality, {}x {} FG, full patched RT shaders & city-safe draw calls.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.max_native_fg_mult(),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Max RT — Series S (4K / 2160p)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxRtSeriesS4k),
+                    ApplyMode::Action,
+                    "Crisp 4K (2160p) Series S Max RT with lighter base GPU load",
+                    format!(
+                        "3840x2160 Series S {} Quality, {}x {} FG, 4K sharpness with smoother base FPS & RT Realism.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.max_native_fg_mult().min(3),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::divider("MORE PRESETS"),
                 MenuItem::action_btn(
                     "Max Visuals (4K + High FG)",
                     ItemAction::ApplyPreset(SmartPreset::MaxVisualsRt),
                     ApplyMode::Action,
-                    "Series X 4K output for 16-24 GB+ GPUs",
+                    "Series X 4K output for 16-24 GB+ GPUs (clean stock culling)",
                     format!(
                         "4K {} Quality, {}x {} FG, dedicated VRAM pools & Cinematic clarity.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
