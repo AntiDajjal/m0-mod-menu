@@ -22,6 +22,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "m0-setup"
+version = "1.0.0"
+dependencies = [
+ "m0-mod-menu",
+ "windows",
+ "windows-sys",
+ "zlib-rs",
+]
+
+[[package]]
 name = "m0-trainer-engine"
 version = "1.0.0"
 dependencies = [

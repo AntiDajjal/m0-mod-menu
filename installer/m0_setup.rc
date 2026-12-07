@@ -1,4 +1,5 @@
-1 ICON "m0_icon.ico"
+1 ICON "../assets/m0_icon.ico"
+1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
 FILEVERSION 1,0,0,0
@@ -11,10 +12,10 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "M0 Mod Menu"
-      VALUE "FileDescription", "M0 Mod Menu — Auto-Tuning DX12 Performance Suite & GTA VI Trainer"
+      VALUE "FileDescription", "M0 Mod Menu Setup — Auto-Tuning DX12 Performance Suite & GTA VI Trainer"
       VALUE "FileVersion", "1.0.0.0"
-      VALUE "InternalName", "m0-preview"
-      VALUE "OriginalFilename", "m0-preview.exe"
+      VALUE "InternalName", "M0-Mod-Menu-Setup"
+      VALUE "OriginalFilename", "M0-Mod-Menu-Setup.exe"
       VALUE "ProductName", "M0 Mod Menu"
       VALUE "ProductVersion", "1.0.0"
     END

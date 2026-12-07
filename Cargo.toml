@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "proxy", "trainer-engine"]
+members = [".", "proxy", "trainer-engine", "installer"]
 default-members = [".", "proxy", "trainer-engine"]
 resolver = "3"
 
@@ -10,15 +10,14 @@ edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
 description = "M0 Mod Menu — Auto-tuning DirectX 12 performance suite, built-in GTA VI Trainer with live game-resource vehicle showroom, built-in Protagonist Swap, live OS/thread governor, and bottleneck telemetry HUD for Larp."
-build = "build.rs"
 
 [lib]
 name = "m0_mod_menu"
 path = "src/lib.rs"
 
-[[bin]]
-name = "m0-preview"
-path = "src/main.rs"
+[[example]]
+name = "preview"
+path = "examples/preview.rs"
 
 [dependencies]
 m0-trainer-engine = { path = "trainer-engine" }

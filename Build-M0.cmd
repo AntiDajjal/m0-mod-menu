@@ -18,26 +18,27 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v1.0.0 - Running Unit Tests ^& Release Build
+echo  M0 Mod Menu v1.0.0 - Building Core DLL, Tests, and Native Setup EXE
 echo ============================================================================
 echo.
 
-cargo test --workspace
-if errorlevel 1 (
-    echo [ERROR] cargo test failed!
-    exit /b 1
-)
+cargo test
+if errorlevel 1 exit /b 1
 
 echo.
-echo [M0] Building release binaries (dxgi.dll + m0-preview.exe)...
-cargo build --release --workspace
-if errorlevel 1 (
-    echo [ERROR] cargo build --release failed!
-    exit /b 1
-)
+echo [M0] Building release dxgi.dll...
+cargo build --release -p m0-dxgi-proxy
+if errorlevel 1 exit /b 1
+
+echo.
+echo [M0] Testing and building M0-Mod-Menu-Setup.exe...
+cargo test -p m0-setup
+if errorlevel 1 exit /b 1
+cargo build --release -p m0-setup
+if errorlevel 1 exit /b 1
 
 echo.
 echo [M0] Build SUCCEEDED:
 echo   - %ROOT%target\release\dxgi.dll
-echo   - %ROOT%target\release\m0-preview.exe
+echo   - %ROOT%target\release\M0-Mod-Menu-Setup.exe
 exit /b 0

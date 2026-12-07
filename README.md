@@ -47,20 +47,23 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 ---
 
-## Quick Install (Drag & Drop)
+## Quick Install
 
-1. Download and extract **`M0-Mod-Menu-v1.0.0-Windows-x64.zip`** anywhere on your PC.
-2. **Drag and drop your `Larp` folder** onto **`Install-M0.cmd`** (or simply double-click `Install-M0.cmd` and paste your `Larp` folder path).
-   - Installs `dxgi.dll` into `Larp\bin\` (preserving any existing third-party `dxgi.dll` as `dxgi_chain.dll`).
-   - Installs `rvas.json` and `names.json` into `Larp\M0ModMenu\trainer\`.
-   - Migrates any existing `Larp\mods\protagonist-swap.ini` and safely disables duplicate standalone `protagonist-swap.dll` (now built in!).
-3. Launch Larp normally (`series-x.cmd` or `series-s.cmd`). On first launch, M0 auto-detects your hardware and displays a confirmation toast.
+### Option 1 — Native Windows Installer (Recommended)
+1. Download **`M0-Mod-Menu-Setup.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) *(single self-contained `.exe` — no `.cmd`, `.ps1`, or `.sh` scripts needed)*.
+2. Double-click **`M0-Mod-Menu-Setup.exe`**:
+   - Automatically detects your GPU, VRAM, CPU, RAM & monitor and previews your Auto-Tune plan.
+   - Automatically finds your **`Larp`** folder (or click **`Browse...`** / drag & drop your `Larp` folder onto the window).
+   - Click **`INSTALL M0 MOD MENU`** — preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`.
+3. Launch Larp normally (`series-x.cmd` or `series-s.cmd`). On first launch, M0 auto-tunes itself for your exact PC.
 
-### Interactive Desktop Preview
-Double-click **`m0-preview.exe`** anytime (outside the game) to preview the M0 Mod Menu UI, test hardware auto-detection on your machine, and browse themes!
+> **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp"` or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
-### Clean Uninstall
-Drag and drop your `Larp` folder onto **`Uninstall-M0.cmd`** to remove `dxgi.dll` and automatically restore any chained overlay or standalone DLL.
+### Option 2 — Manual Drop-In ZIP
+Download **`M0-Mod-Menu-v1.0.0-Manual-Windows-x64.zip`** and copy:
+- `dxgi.dll` → `Larp\bin\dxgi.dll`
+- `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
 ---
 
@@ -103,9 +106,9 @@ Requires **Rust 1.88+** (`x86_64-pc-windows-msvc`) and **Visual Studio 2022 Buil
 Build-M0.cmd
 ```
 
-This runs the full workspace unit test suite (including the 6-PC hardware auto-tune matrix & vendor-safety tests) and outputs:
+This runs the full workspace unit test suite (including the 6-PC hardware auto-tune matrix, vendor-safety, and installer roundtrip tests) and outputs:
 - `target\release\dxgi.dll`
-- `target\release\m0-preview.exe` (with embedded multi-resolution `M0` Windows icon)
+- `target\release\M0-Mod-Menu-Setup.exe` (self-contained single-file Windows GUI installer with embedded `M0` icon)
 
 ---
 
