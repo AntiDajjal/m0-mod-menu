@@ -1,0 +1,1111 @@
+//! `m0-mod-menu` (`v1.0.0`) — Auto-tuning DirectX 12 performance suite, live SDR/HDR10 Neural
+//! Clarity shader, live OS/thread governor, F10-synced telemetry HUD, built-in GTA VI 1.0.2.1
+//! Trainer with live game-resource vehicle showroom, and crash-shielded Protagonist Swap.
+
+#[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+pub mod bcpack;
+pub mod bcn_decode;
+pub mod config;
+pub mod d3d12_quad;
+pub mod governor;
+pub mod gpu;
+pub mod injector;
+pub mod menu;
+pub mod neural_engine;
+pub mod render;
+pub mod telemetry;
+pub mod trainer_ui;
+pub mod veh_preview;
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use config::{BoostConfig, HardwareProfile};
+use menu::{BoostMenuState, DeferredIo};
+use render::{BoostRenderer, CANVAS_H, CANVAS_W};
+
+struct Runtime {
+    menu: BoostMenuState,
+    renderer: BoostRenderer,
+    last_hud_redraw: Instant,
+    cached_preview_bg: Vec<u32>,
+}
+
+static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
+static INPUT_STARTED: AtomicBool = AtomicBool::new(false);
+static STOP_INPUT: AtomicBool = AtomicBool::new(false);
+
+static MENU_OPEN_MIRROR: AtomicBool = AtomicBool::new(false);
+static MOUSE_NAV_MIRROR: AtomicBool = AtomicBool::new(true);
+static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(true);
+static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
+static QUICK_HOTKEYS_MIRROR: AtomicBool = AtomicBool::new(true);
+static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(1);
+static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
+static FPS_CAP_MIRROR: AtomicU32 = AtomicU32::new(0);
+static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
+static ACTIVE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+static CLOSE_LATCH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn mono_ms() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Lock-free hot-path filter called by our `user32!GetAsyncKeyState` / `GetKeyState` /
+/// `GetKeyboardState` IAT hooks in `proxy/src/lib.rs` so pressing Arrow Up/Down/Left/Right,
+/// Enter, Backspace, Tab, Esc, or Numpad nav keys while the mod menu is open NEVER opens
+/// the GTA VI phone, weapon wheel, or pause menu!
+#[inline]
+pub fn should_block_game_vk(vk: u32) -> bool {
+    if vk == OPEN_VK_MIRROR.load(Ordering::Relaxed) || matches!(vk, 0x73 | 0x75) {
+        return true;
+    }
+    let is_nav = matches!(
+        vk,
+        0x08 | 0x09
+            | 0x0D
+            | 0x1B
+            | 0x21
+            | 0x22
+            | 0x23
+            | 0x24
+            | 0x25
+            | 0x26
+            | 0x27
+            | 0x28
+            | 0x60
+            | 0x62
+            | 0x64
+            | 0x65
+            | 0x66
+            | 0x68
+    );
+    if !is_nav {
+        return false;
+    }
+    if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
+        return true;
+    }
+    let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+    until != 0 && mono_ms() < until
+}
+
+/// Lock-free XInput button mask suppressed while the menu is open (or during the 200 ms
+/// post-close release latch) so controller D-Pad Up never opens the phone either.
+#[inline]
+pub fn xinput_suppress_mask() -> u16 {
+    if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
+        // D-Pad (0x000F) + LB/RB (0x0300) + A/B (0x3000)
+        0x330F
+    } else {
+        let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+        if until != 0 && mono_ms() < until {
+            0x300F
+        } else {
+            0
+        }
+    }
+}
+
+pub fn register_window_hwnd(hwnd: usize) {
+    ACTIVE_HWND.store(hwnd, Ordering::Release);
+    neural_engine::register_target_hwnd(hwnd);
+}
+
+pub fn report_swapchain_hdr(is_hdr: bool) {
+    neural_engine::report_swapchain_hdr(is_hdr);
+}
+
+#[cfg(windows)]
+fn wake_window_loop() {
+    let hwnd = ACTIVE_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        unsafe {
+            let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd as windows_sys::Win32::Foundation::HWND,
+                0, // WM_NULL
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn wake_window_loop() {}
+
+fn runtime() -> &'static Mutex<Runtime> {
+    RUNTIME.get_or_init(|| {
+        let hw = HardwareProfile::detect_basic();
+        let stuff = config::resolve_stuff_dir();
+        let (cfg, needs_first_boot_tune) = BoostConfig::load_with_status(&stuff, &hw);
+        let menu = BoostMenuState::new_with_boot_flag(cfg, hw, needs_first_boot_tune);
+        sync_mirrors(&menu);
+        Mutex::new(Runtime {
+            menu,
+            renderer: BoostRenderer::new(),
+            last_hud_redraw: Instant::now() - Duration::from_secs(1),
+            cached_preview_bg: Vec::new(),
+        })
+    })
+}
+
+fn sync_mirrors(menu: &BoostMenuState) {
+    let was_open = MENU_OPEN_MIRROR.swap(menu.open, Ordering::AcqRel);
+    if menu.open != was_open {
+        if was_open && !menu.open {
+            // 200 ms release latch so releasing Backspace/Esc/Arrows after closing never bleeds!
+            CLOSE_LATCH_UNTIL_MS.store(mono_ms().saturating_add(200), Ordering::Relaxed);
+        }
+        wake_window_loop();
+    }
+    m0_trainer_engine::sync_menu_open(menu.open);
+    MOUSE_NAV_MIRROR.store(menu.cfg.mouse_nav, Ordering::Relaxed);
+    HUD_ENABLED_MIRROR.store(menu.cfg.hud_enabled, Ordering::Release);
+    TOAST_ACTIVE_MIRROR.store(menu.toast.is_some(), Ordering::Release);
+    QUICK_HOTKEYS_MIRROR.store(menu.cfg.quick_hotkeys, Ordering::Relaxed);
+    NEURAL_CLARITY_MIRROR.store(menu.cfg.neural_clarity as u8, Ordering::Relaxed);
+    OPEN_VK_MIRROR.store(menu.cfg.open_vk, Ordering::Relaxed);
+    FPS_CAP_MIRROR.store(menu.cfg.fps_cap, Ordering::Relaxed);
+}
+
+fn resolve_trainer_data_dir() -> PathBuf {
+    let primary = config::resolve_stuff_dir().join("trainer");
+    if primary.join("rvas.json").is_file() {
+        return primary;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(4) {
+            let cand = anc.join("assets").join("trainer");
+            if cand.join("rvas.json").is_file() {
+                return cand;
+            }
+        }
+    }
+    primary
+}
+
+#[inline]
+pub fn try_consume_telekinesis_wheel(delta: i32) -> bool {
+    if m0_trainer_engine::telekinesis_wheel_capture_active() {
+        m0_trainer_engine::push_telekinesis_wheel_delta(delta);
+        true
+    } else {
+        false
+    }
+}
+
+fn run_deferred_io(io: DeferredIo) {
+    let stuff_dir = config::resolve_stuff_dir();
+    match io {
+        DeferredIo::None => {}
+        DeferredIo::SaveIniSilent(cfg) => {
+            let _ = cfg.save(&stuff_dir);
+        }
+        DeferredIo::SaveAndSyncOptionsSilent(cfg, hw) => {
+            let _ = cfg.save(&stuff_dir);
+            let _ = injector::sync_options_ini_at(&injector::resolve_options_ini_path(), &cfg, &hw);
+        }
+        DeferredIo::SaveIniWithToast(cfg) => {
+            let res = cfg.save(&stuff_dir);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(p) => rt.menu.push_toast(
+                    format!(
+                        "Saved {}",
+                        p.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    true,
+                ),
+                Err(e) => rt.menu.push_toast(format!("Save failed: {e}"), false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::SaveCustomSlot(cfg, slot) => {
+            let res = cfg.save_custom_slot(&stuff_dir, slot);
+            let _ = cfg.save(&stuff_dir);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.refresh_slot_flags();
+            rt.menu.rebuild_items();
+            match res {
+                Ok(_) => rt
+                    .menu
+                    .push_toast(format!("Saved current profile -> Custom Slot #{slot}"), true),
+                Err(e) => rt
+                    .menu
+                    .push_toast(format!("Slot #{slot} save failed: {e}"), false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::LoadCustomSlot(slot, hw) => {
+            match BoostConfig::load_custom_slot(&stuff_dir, slot, &hw) {
+                Ok(loaded) => {
+                    let _ = loaded.save(&stuff_dir);
+                    let _ = injector::sync_options_ini_at(
+                        &injector::resolve_options_ini_path(),
+                        &loaded,
+                        &hw,
+                    );
+                    governor::update_config(&loaded);
+                    neural_engine::update_config(&loaded);
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.menu.cfg = loaded;
+                    rt.menu.restart_needed = true;
+                    rt.menu.refresh_slot_flags();
+                    rt.menu.rebuild_items();
+                    rt.menu.push_toast(
+                        format!(
+                            "Loaded Custom Slot #{slot} — click Sync & Restart for engine switches!"
+                        ),
+                        true,
+                    );
+                    sync_mirrors(&rt.menu);
+                }
+                Err(e) => {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.menu.push_toast(format!("{e}"), false);
+                    sync_mirrors(&rt.menu);
+                }
+            }
+        }
+        DeferredIo::SyncLarpFiles(cfg, hw) => {
+            let res = injector::sync_to_larp_files(&cfg, &hw);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(what) => {
+                    rt.menu.push_toast(format!("Synced -> {what} (active on next launch!)"), true);
+                }
+                Err(e) => rt.menu.push_toast(format!("Sync failed: {e}"), false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::SyncAndRestartLarp(cfg, hw) => {
+            neural_engine::shutdown();
+            match injector::sync_and_restart_larp(&cfg, &hw) {
+                Ok(()) => {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.menu
+                        .push_toast("Synced Larp config — restarting cleanly...", true);
+                    sync_mirrors(&rt.menu);
+                }
+                Err(e) => {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    rt.menu.push_toast(format!("{e}"), false);
+                    sync_mirrors(&rt.menu);
+                }
+            }
+        }
+        DeferredIo::LaunchNvidiaHeapFix => {
+            let res = injector::launch_nvidia_heap_fix();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::ZipSanitizedLogs => {
+            let res = injector::run_larp_zip_logs();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::LaunchNeuralScreen => {
+            let res = injector::launch_external_neuralscreen();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::LaunchZroxMod => {
+            let res = injector::launch_zrox_mod();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            sync_mirrors(&rt.menu);
+        }
+    }
+}
+
+#[inline]
+pub fn neural_clarity_params() -> Option<[f32; 4]> {
+    if neural_engine::should_pause_clarity_shader() {
+        return None;
+    }
+    config::NeuralClarityMode::from_u8(NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed))
+        .shader_params()
+}
+
+#[inline]
+pub fn has_overlay_to_draw() -> bool {
+    MENU_OPEN_MIRROR.load(Ordering::Acquire)
+        || HUD_ENABLED_MIRROR.load(Ordering::Acquire)
+        || TOAST_ACTIVE_MIRROR.load(Ordering::Acquire)
+        || NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed) != 0
+}
+
+#[inline]
+pub fn is_menu_open() -> bool {
+    MENU_OPEN_MIRROR.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_mouse_nav_enabled() -> bool {
+    MOUSE_NAV_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn open_key_vk() -> u32 {
+    OPEN_VK_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn fps_cap() -> u32 {
+    FPS_CAP_MIRROR.load(Ordering::Relaxed)
+}
+
+pub fn push_mouse_wheel(delta: i32) {
+    PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
+}
+
+pub fn on_canvas_mouse_move(cx: i32, cy: i32) {
+    if !is_menu_open() || !is_mouse_nav_enabled() {
+        return;
+    }
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    rt.menu.on_mouse_hover(cx, cy);
+}
+
+pub fn on_canvas_mouse_click(cx: i32, cy: i32, is_right: bool) -> bool {
+    if !is_menu_open() || !is_mouse_nav_enabled() {
+        return false;
+    }
+    let (consumed, io) = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if !is_right && let Some(to_trainer) = rt.menu.hit_test_mode_tabs(cx, cy) {
+            rt.menu.switch_mode_tab(to_trainer);
+            sync_mirrors(&rt.menu);
+            (true, DeferredIo::None)
+        } else if !is_right && rt.menu.hit_test_back_button(cx, cy) {
+            rt.menu.go_back();
+            sync_mirrors(&rt.menu);
+            (true, DeferredIo::None)
+        } else if let Some(idx) = rt.menu.hit_test_canvas(cx, cy) {
+            rt.menu.cursor = idx;
+            let io = if is_right {
+                match rt.menu.items[idx].right {
+                    menu::ItemRight::Value(_) => rt.menu.activate(-1),
+                    menu::ItemRight::Toggle(_) => rt.menu.activate(0),
+                    _ => {
+                        rt.menu.go_back();
+                        DeferredIo::None
+                    }
+                }
+            } else {
+                let delta = rt.menu.hit_test_value_click_delta(cx, idx);
+                rt.menu.activate(delta)
+            };
+            sync_mirrors(&rt.menu);
+            (true, io)
+        } else if rt.menu.is_inside_menu_card(cx, cy) {
+            if is_right {
+                rt.menu.go_back();
+                sync_mirrors(&rt.menu);
+            }
+            (true, DeferredIo::None)
+        } else {
+            (false, DeferredIo::None)
+        }
+    };
+    run_deferred_io(io);
+    consumed
+}
+
+pub fn on_dxgi_early_init(dll_dir: Option<PathBuf>) {
+    if let Some(dir) = dll_dir {
+        config::set_base_dir(dir);
+    }
+    let (cfg, hw) = {
+        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        (rt.menu.cfg.clone(), rt.menu.hw.clone())
+    };
+    injector::apply_phase_a_early(&cfg, &hw);
+}
+
+pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
+    let (cfg, hw, should_save) = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = false;
+        if let Some(info) = probed_gpu
+            && rt.menu.hw.vram_mb == 0
+        {
+            rt.menu.hw.update_gpu_full(info);
+            saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            sync_mirrors(&rt.menu);
+        }
+        (rt.menu.cfg.clone(), rt.menu.hw.clone(), saved)
+    };
+    if should_save {
+        let _ = cfg.save(&config::resolve_stuff_dir());
+    }
+    injector::maybe_apply_phase_b_pre_device(&cfg, &hw);
+}
+
+pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    veh_preview::init();
+    let (cfg, is_nv, should_save) = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = false;
+        if let Some(info) = gpu_info {
+            rt.menu.hw.update_gpu_full(info);
+            saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
+        }
+        sync_mirrors(&rt.menu);
+        (rt.menu.cfg.clone(), rt.menu.hw.is_nvidia, saved)
+    };
+    if should_save {
+        let _ = cfg.save(&config::resolve_stuff_dir());
+    }
+    neural_engine::start(&cfg);
+    governor::start(cfg);
+    injector::spawn_nv_heap_probe(is_nv);
+    ensure_input_thread();
+}
+
+#[cfg(windows)]
+pub fn record_present_overlay(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
+    back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    upload: &mut gpu::OverlayUploadState,
+) -> bool {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    rt.menu.tick_periodic();
+    sync_mirrors(&rt.menu);
+
+    let want_draw = rt.menu.open || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some();
+    if !want_draw {
+        return false;
+    }
+
+    let hud_tick =
+        rt.menu.cfg.hud_enabled && rt.last_hud_redraw.elapsed() >= Duration::from_millis(200);
+    let dirty = if rt.menu.dirty_ui || hud_tick {
+        rt.menu.dirty_ui = false;
+        rt.last_hud_redraw = Instant::now();
+        let Runtime { menu, renderer, .. } = &mut *rt;
+        Some(renderer.render(menu))
+    } else {
+        None
+    };
+
+    upload.record_upload_and_draw(device, list, back, &rt.renderer.pixels, dirty)
+}
+
+pub fn shutdown() {
+    STOP_INPUT.store(true, Ordering::Release);
+    veh_preview::shutdown();
+    m0_trainer_engine::shutdown();
+    neural_engine::shutdown();
+    governor::shutdown();
+}
+
+pub fn init_standalone_preview() {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    veh_preview::init();
+    let cfg = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if rt.menu.hw.vram_mb == 0 {
+            rt.menu.hw.probe_dxgi_now();
+        }
+        let _ = rt.menu.maybe_apply_first_boot_auto_tune();
+        rt.menu.open = true;
+        rt.menu.rebuild_items();
+        rt.menu.dirty_ui = true;
+        sync_mirrors(&rt.menu);
+        rt.menu.cfg.clone()
+    };
+    governor::start(cfg);
+}
+
+pub fn handle_preview_key(vk: u32) {
+    let io = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let io = apply_nav_vk(&mut rt.menu, vk);
+        sync_mirrors(&rt.menu);
+        io
+    };
+    run_deferred_io(io);
+}
+
+pub fn tick_preview_frame() {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    rt.menu.tick_periodic();
+    rt.menu.dirty_ui = true;
+    sync_mirrors(&rt.menu);
+}
+
+pub fn render_snapshot_png(
+    path: &std::path::Path,
+    submenu: menu::SubmenuId,
+    theme: config::ThemeId,
+) -> std::io::Result<()> {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    let sample_ms = [
+        24.2, 25.0, 23.8, 24.6, 25.5, 24.1, 24.8, 26.0, 24.4, 23.9, 24.0, 25.2, 28.1, 24.0,
+        23.5, 24.3, 24.4, 25.7, 24.1, 25.0, 26.2, 24.5, 23.9, 24.8, 25.3, 25.6, 24.9, 23.2,
+        24.1, 25.0, 31.4, 25.1, 24.7, 24.5, 23.8, 25.2, 24.0, 24.3, 25.8, 24.6, 24.9, 23.4,
+        24.2, 25.5, 24.6, 24.8, 25.2, 24.1, 23.7, 24.4, 25.1, 24.5, 24.0, 25.9, 24.2, 23.6,
+    ];
+    for &ms in &sample_ms {
+        telemetry::push_sample_ms(ms);
+    }
+    let (ws, commit, free, total) = telemetry::query_process_and_system_ram();
+
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.hw.vram_mb == 0 {
+        rt.menu.hw.probe_dxgi_now();
+    }
+    let hw_vram = rt.menu.hw.vram_mb.max(8_192);
+    telemetry::update_memory(
+        (hw_vram as f32 * 0.66) as u32,
+        (hw_vram as f32 * 0.90) as u32,
+        92,
+        ws.max(10_400),
+        commit.max(11_100),
+        free.max(8_192),
+        total.max(16_384),
+    );
+    let hw_clone = rt.menu.hw.clone();
+    rt.menu.cfg.apply_hardware_auto_tune(&hw_clone);
+    rt.menu.cfg.theme = theme;
+    rt.menu.cfg.hud_enabled = true;
+    rt.menu.cfg.hud_sparkline = true;
+    rt.menu.cfg.show_impact_card = true;
+    rt.menu.open = true;
+    rt.menu.submenu = submenu;
+    rt.menu.cursor = if submenu == menu::SubmenuId::Main { 0 } else { 2 };
+    rt.menu.rebuild_items();
+    if submenu == menu::SubmenuId::TrainerVehicles {
+        if let Some(pos) = rt.menu.items.iter().position(|it| {
+            matches!(
+                it.action,
+                menu::ItemAction::Trainer(trainer_ui::TrainerAction::SpawnVehicle(_))
+            ) && it.label.to_ascii_lowercase().contains("carbonizzare")
+        }) {
+            rt.menu.cursor = pos;
+        } else if let Some(pos) = rt.menu.items.iter().position(|it| {
+            matches!(
+                it.action,
+                menu::ItemAction::Trainer(trainer_ui::TrainerAction::SpawnVehicle(_))
+            )
+        }) {
+            rt.menu.cursor = pos;
+        }
+        if let Some(h64) = rt.menu.selected_vehicle_hash() {
+            let _ = veh_preview::decode_sync(h64);
+        }
+    }
+    let Runtime { menu, renderer, .. } = &mut *rt;
+    let _ = renderer.render(menu);
+    gpu::write_preview_png(path, &renderer.pixels)
+}
+
+pub fn render_vehicle_snapshot_png(
+    path: &std::path::Path,
+    name_substr: &str,
+    theme: config::ThemeId,
+) -> std::io::Result<()> {
+    m0_trainer_engine::init(resolve_trainer_data_dir());
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.hw.vram_mb == 0 {
+        rt.menu.hw.probe_dxgi_now();
+    }
+    rt.menu.cfg.theme = theme;
+    rt.menu.cfg.hud_enabled = true;
+    rt.menu.cfg.hud_sparkline = true;
+    rt.menu.cfg.show_impact_card = true;
+    rt.menu.open = true;
+    rt.menu.submenu = menu::SubmenuId::TrainerVehicles;
+    rt.menu.cursor = 0;
+    rt.menu.rebuild_items();
+    let needle = name_substr.to_ascii_lowercase();
+    if let Some(pos) = rt.menu.items.iter().position(|it| {
+        matches!(
+            it.action,
+            menu::ItemAction::Trainer(trainer_ui::TrainerAction::SpawnVehicle(_))
+        ) && it.label.to_ascii_lowercase().contains(&needle)
+    }) {
+        rt.menu.cursor = pos;
+    }
+    if let Some(h64) = rt.menu.selected_vehicle_hash() {
+        let _ = veh_preview::decode_sync(h64);
+    }
+    let Runtime { menu, renderer, .. } = &mut *rt;
+    let _ = renderer.render(menu);
+    gpu::write_preview_png(path, &renderer.pixels)
+}
+
+pub fn with_rendered_preview_pixels<F: FnOnce(&[u32])>(f: F) {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.dirty_ui {
+        rt.menu.dirty_ui = false;
+        let Runtime { menu, renderer, .. } = &mut *rt;
+        let _ = renderer.render(menu);
+    }
+    let w = CANVAS_W;
+    let h = CANVAS_H;
+    if rt.cached_preview_bg.len() != w * h {
+        rt.cached_preview_bg.resize(w * h, 0);
+    }
+    let Runtime {
+        renderer,
+        cached_preview_bg,
+        ..
+    } = &mut *rt;
+    for y in 0..h {
+        let ty = y as f32 / h as f32;
+        for x in 0..w {
+            let tx = x as f32 / w as f32;
+            let bg_r = (18.0 + 38.0 * (1.0 - ty) * (0.4 + 0.6 * tx)) as u32;
+            let bg_g = (22.0 + 28.0 * (1.0 - ty)) as u32;
+            let bg_b = (36.0 + 54.0 * (1.0 - ty) * (1.0 - 0.3 * tx)) as u32;
+            let px = renderer.pixels[y * w + x];
+            let sa = (px >> 24) & 0xFF;
+            let sr = (px >> 16) & 0xFF;
+            let sg = (px >> 8) & 0xFF;
+            let sb = px & 0xFF;
+            let inv = 255 - sa;
+            let r = (sr + (bg_r * inv + 127) / 255).min(255);
+            let g = (sg + (bg_g * inv + 127) / 255).min(255);
+            let b = (sb + (bg_b * inv + 127) / 255).min(255);
+            cached_preview_bg[y * w + x] = (0xFF << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    f(&rt.cached_preview_bg);
+}
+
+fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
+    if vk == menu.cfg.open_vk {
+        menu.toggle_open();
+        return DeferredIo::None;
+    }
+    if vk == 0x73 {
+        // F4: Open/Toggle Built-In GTA VI Trainer
+        menu.toggle_trainer();
+        return DeferredIo::None;
+    }
+    if vk == 0x75 {
+        // F6: Instant Waypoint Teleport (works even with menu closed)
+        let (msg, ok) = trainer_ui::trainer_quick_waypoint();
+        menu.push_toast(msg, ok);
+        return DeferredIo::None;
+    }
+    if !menu.open {
+        return DeferredIo::None;
+    }
+    match vk {
+        0x09 => {
+            menu.switch_mode_tab(!menu.submenu.is_trainer());
+            DeferredIo::None
+        }
+        0x26 | 0x68 => {
+            menu.move_cursor(-1);
+            DeferredIo::None
+        }
+        0x28 | 0x62 => {
+            menu.move_cursor(1);
+            DeferredIo::None
+        }
+        0x21 => {
+            menu.move_page(false);
+            DeferredIo::None
+        }
+        0x22 => {
+            menu.move_page(true);
+            DeferredIo::None
+        }
+        0x24 => {
+            menu.move_edge(false);
+            DeferredIo::None
+        }
+        0x23 => {
+            menu.move_edge(true);
+            DeferredIo::None
+        }
+        0x25 | 0x64 => menu.activate(-1),
+        0x27 | 0x66 => menu.activate(1),
+        0x0D | 0x65 => menu.activate(0),
+        0x08 | 0x1B | 0x60 => {
+            menu.go_back();
+            DeferredIo::None
+        }
+        _ => DeferredIo::None,
+    }
+}
+
+#[cfg(windows)]
+fn ensure_input_thread() {
+    if INPUT_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("m0-input".into())
+        .spawn(input_poll_loop);
+}
+
+#[cfg(not(windows))]
+fn ensure_input_thread() {}
+
+#[cfg(windows)]
+fn is_our_process_foreground() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputGamepad {
+    w_buttons: u16,
+    b_left_trigger: u8,
+    b_right_trigger: u8,
+    s_thumb_lx: i16,
+    s_thumb_ly: i16,
+    s_thumb_rx: i16,
+    s_thumb_ry: i16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct XInputState {
+    dw_packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+#[cfg(windows)]
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+
+#[cfg(windows)]
+fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        for dll in ["xinput1_4.dll\0", "xinput1_3.dll\0", "xinput9_1_0.dll\0"] {
+            let wide: Vec<u16> = dll.encode_utf16().collect();
+            let h = LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if !h.is_null()
+                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
+            {
+                return Some(std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    XInputGetStateFn,
+                >(p));
+            }
+        }
+        None
+    })
+}
+
+#[cfg(windows)]
+type RealGetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
+
+#[cfg(windows)]
+fn resolve_real_get_async_key_state() -> Option<RealGetAsyncKeyStateFn> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    static FN: OnceLock<Option<RealGetAsyncKeyStateFn>> = OnceLock::new();
+    *FN.get_or_init(|| unsafe {
+        let h = GetModuleHandleA(b"user32.dll\0".as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        GetProcAddress(h, b"GetAsyncKeyState\0".as_ptr()).map(|p| {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, RealGetAsyncKeyStateFn>(p)
+        })
+    })
+}
+
+#[cfg(windows)]
+#[inline]
+fn raw_key_down(vk: i32) -> bool {
+    if let Some(f) = resolve_real_get_async_key_state() {
+        (unsafe { f(vk) } as u16 & 0x8000) != 0
+    } else {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        (unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000) != 0
+    }
+}
+
+#[cfg(windows)]
+fn input_poll_loop() {
+    const NAV_VKS: [u32; 18] = [
+        0x09, 0x26, 0x28, 0x25, 0x27, 0x21, 0x22, 0x24, 0x23, 0x0D, 0x08, 0x1B, 0x68, 0x62, 0x64,
+        0x66, 0x65, 0x60,
+    ];
+    let mut prev_open_down = false;
+    let mut prev_f4_down = false;
+    let mut prev_f6_down = false;
+    let mut prev_nav_down = [false; 18];
+    let mut hold_since: [Option<Instant>; 18] = [None; 18];
+    let mut last_rep: [Instant; 18] = [Instant::now(); 18];
+
+    let xinput = resolve_xinput_get_state();
+    let mut prev_pad_chord = false;
+    let mut prev_pad_buttons: u16 = 0;
+    let mut last_xinput_probe = Instant::now() - Duration::from_secs(2);
+    let mut connected_slot: Option<u32> = None;
+
+    while !STOP_INPUT.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(8));
+        if !is_our_process_foreground() {
+            prev_open_down = false;
+            prev_f4_down = false;
+            prev_f6_down = false;
+            prev_nav_down = [false; 18];
+            prev_pad_chord = false;
+            prev_pad_buttons = 0;
+            continue;
+        }
+
+        let shift_down = raw_key_down(0x10);
+        let ctrl_down = raw_key_down(0x11);
+        let alt_down = raw_key_down(0x12);
+
+        let f4_down = raw_key_down(0x73);
+        if f4_down && !prev_f4_down && !ctrl_down && !alt_down && !shift_down {
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.toggle_trainer();
+            sync_mirrors(&rt.menu);
+        }
+        prev_f4_down = f4_down;
+
+        let f6_down = raw_key_down(0x75);
+        if f6_down && !prev_f6_down && !ctrl_down && !alt_down && !shift_down {
+            let (msg, ok) = trainer_ui::trainer_quick_waypoint();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.push_toast(msg, ok);
+            sync_mirrors(&rt.menu);
+        }
+        prev_f6_down = f6_down;
+
+        let open_vk = open_key_vk();
+        let open_down = raw_key_down(open_vk as i32);
+        if open_down && !prev_open_down {
+            let shift = shift_down;
+            let ctrl = ctrl_down;
+            let alt = alt_down;
+            let quick = QUICK_HOTKEYS_MIRROR.load(Ordering::Relaxed);
+            let io = {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                let io = if quick && ctrl && !alt && !shift {
+                    rt.menu.cfg.hud_enabled = !rt.menu.cfg.hud_enabled;
+                    rt.menu.rebuild_items();
+                    let on = rt.menu.cfg.hud_enabled;
+                    rt.menu.push_toast(
+                        format!(
+                            "Telemetry HUD {}",
+                            if on { "ENABLED" } else { "HIDDEN (0.00ms)" }
+                        ),
+                        true,
+                    );
+                    DeferredIo::SaveIniSilent(rt.menu.cfg.clone())
+                } else if quick && alt && !ctrl && !shift {
+                    rt.menu.cycle_quick_preset()
+                } else if quick && shift && !ctrl && !alt {
+                    rt.menu.cfg.dlss5_enabled = !rt.menu.cfg.dlss5_enabled;
+                    let on = rt.menu.cfg.dlss5_enabled;
+                    neural_engine::update_config(&rt.menu.cfg);
+                    rt.menu.rebuild_items();
+                    rt.menu.push_toast(
+                        if on {
+                            "DLSS 5 Neural Engine ON"
+                        } else {
+                            "DLSS 5 Neural Engine OFF"
+                        },
+                        true,
+                    );
+                    DeferredIo::SaveIniSilent(rt.menu.cfg.clone())
+                } else if !ctrl && !alt && !shift {
+                    rt.menu.toggle_open();
+                    DeferredIo::None
+                } else {
+                    DeferredIo::None
+                };
+                sync_mirrors(&rt.menu);
+                io
+            };
+            run_deferred_io(io);
+        }
+        prev_open_down = open_down;
+
+        if let Some(xi) = xinput {
+            let mut pad_st = XInputState::default();
+            let mut pad_ok = false;
+            if let Some(slot) = connected_slot {
+                if unsafe { xi(slot, &mut pad_st) } == 0 {
+                    pad_ok = true;
+                } else {
+                    connected_slot = None;
+                }
+            } else if last_xinput_probe.elapsed() >= Duration::from_secs(1) {
+                last_xinput_probe = Instant::now();
+                for slot in 0..4u32 {
+                    let mut st = XInputState::default();
+                    if unsafe { xi(slot, &mut st) } == 0 {
+                        connected_slot = Some(slot);
+                        pad_st = st;
+                        pad_ok = true;
+                        break;
+                    }
+                }
+            }
+
+            let pad_btns = if pad_ok { pad_st.gamepad.w_buttons } else { 0 };
+            if pad_ok {
+                let lx = (f32::from(pad_st.gamepad.s_thumb_lx) / 32767.0).clamp(-1.0, 1.0);
+                let ly = (f32::from(pad_st.gamepad.s_thumb_ly) / 32767.0).clamp(-1.0, 1.0);
+                m0_trainer_engine::sync_gamepad(
+                    u32::from(pad_btns),
+                    pad_st.gamepad.b_left_trigger,
+                    pad_st.gamepad.b_right_trigger,
+                    lx,
+                    ly,
+                );
+            } else {
+                m0_trainer_engine::sync_gamepad(0, 0, 0, 0.0, 0.0);
+            }
+
+            let chord = (pad_btns & 0x0108) == 0x0108;
+            if chord && !prev_pad_chord {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.menu.toggle_open();
+                sync_mirrors(&rt.menu);
+            }
+            prev_pad_chord = chord;
+
+            if is_menu_open() && !chord {
+                let newly = pad_btns & !prev_pad_buttons;
+                if newly != 0 {
+                    let io = {
+                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        let io = if (newly & 0x0100) != 0 {
+                            rt.menu.switch_mode_tab(false);
+                            DeferredIo::None
+                        } else if (newly & 0x0200) != 0 {
+                            rt.menu.switch_mode_tab(true);
+                            DeferredIo::None
+                        } else if (newly & 0x0001) != 0 {
+                            rt.menu.move_cursor(-1);
+                            DeferredIo::None
+                        } else if (newly & 0x0002) != 0 {
+                            rt.menu.move_cursor(1);
+                            DeferredIo::None
+                        } else if (newly & 0x0004) != 0 {
+                            rt.menu.activate(-1)
+                        } else if (newly & 0x0008) != 0 {
+                            rt.menu.activate(1)
+                        } else if (newly & 0x1000) != 0 {
+                            rt.menu.activate(0)
+                        } else if (newly & 0x2000) != 0 {
+                            rt.menu.go_back();
+                            DeferredIo::None
+                        } else {
+                            DeferredIo::None
+                        };
+                        sync_mirrors(&rt.menu);
+                        io
+                    };
+                    run_deferred_io(io);
+                }
+            }
+            prev_pad_buttons = pad_btns;
+        }
+
+        if !is_menu_open() {
+            PENDING_WHEEL.store(0, Ordering::Relaxed);
+            prev_nav_down = [false; 18];
+            hold_since = [None; 18];
+            continue;
+        }
+
+        let wheel = PENDING_WHEEL.swap(0, Ordering::Relaxed);
+        if wheel != 0 {
+            let steps = (wheel / 120).clamp(-5, 5);
+            if steps != 0 {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                let dir = if steps > 0 { -1 } else { 1 };
+                for _ in 0..steps.abs() {
+                    rt.menu.move_cursor(dir);
+                }
+                sync_mirrors(&rt.menu);
+            }
+        }
+
+        let now = Instant::now();
+        for (i, &vk) in NAV_VKS.iter().enumerate() {
+            let down = raw_key_down(vk as i32);
+            let mut fire = false;
+            if down && !prev_nav_down[i] {
+                fire = true;
+                hold_since[i] = Some(now);
+                last_rep[i] = now;
+            } else if down {
+                let repeatable =
+                    matches!(vk, 0x26 | 0x28 | 0x25 | 0x27 | 0x68 | 0x62 | 0x64 | 0x66);
+                if repeatable
+                    && let Some(t0) = hold_since[i]
+                    && now.duration_since(t0) >= Duration::from_millis(420)
+                    && now.duration_since(last_rep[i]) >= Duration::from_millis(75)
+                {
+                    fire = true;
+                    last_rep[i] = now;
+                }
+            } else {
+                hold_since[i] = None;
+            }
+            prev_nav_down[i] = down;
+
+            if fire {
+                let io = {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    let io = apply_nav_vk(&mut rt.menu, vk);
+                    sync_mirrors(&rt.menu);
+                    io
+                };
+                run_deferred_io(io);
+            }
+        }
+    }
+}

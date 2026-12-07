@@ -1,0 +1,26 @@
+1 ICON "m0_icon.ico"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "M0 Mod Menu"
+      VALUE "FileDescription", "M0 Mod Menu — Auto-Tuning DX12 Performance Suite & GTA VI Trainer"
+      VALUE "FileVersion", "1.0.0.0"
+      VALUE "InternalName", "m0-preview"
+      VALUE "OriginalFilename", "m0-preview.exe"
+      VALUE "ProductName", "M0 Mod Menu"
+      VALUE "ProductVersion", "1.0.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

@@ -1,0 +1,1909 @@
+//! Built-in headless **DLSS 5 Neural Rendering & Frame Generation Engine** (`v3.1.0`).
+//!
+//! Replaces the external Python/pygame `NeuralScreen.exe` app completely:
+//! - Zero external UI popups, zero tray icon, zero Python runtime, zero manual `Num5` window lock.
+//! - Runs the standalone native `nvngx.dll --live` worker completely hidden (`CREATE_NO_WINDOW`) at
+//!   `ABOVE_NORMAL_PRIORITY_CLASS` with Windows 11 Anti-EcoQoS (`SetProcessInformation`
+//!   `ProcessPowerThrottling` + `IGNORE_TIMER_RESOLUTION`), `NS_GPU_PRIORITY=above_normal`, and a
+//!   Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so `larp.exe` can never leave an
+//!   orphaned overlay window even on a hard crash or Task Manager kill.
+//! - Defaults to hardware-paced 10-bit FP16 Desktop Duplication (`DDA1` via `IDXGIOutput5`) with
+//!   optional per-window capture (`WGCW` for OBS/Discord capture), automatic Blackwell hardware
+//!   optical flow (`NS_MOTION_BACKEND=nvofa`, 0% CPU), Temporal Edit Stabilizer (`NS_STAB=1`),
+//!   Matched Residual Composite (`NS_NR_SMALL=1`), drift-resistant monotonic `FramePacer` (default
+//!   `60 FPS` cap), automatic HDR10/SDR sync, and calm 2s-debounced Alt-Tab suspend/resume.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use crate::config::{
+    BoostConfig, Dlss5CaptureMode, Dlss5HdrMode, resolve_larp_root, resolve_stuff_dir,
+};
+
+// ---------------------------------------------------------------------------
+// Wire Protocol Constants & Packed Structs (pinned to dlss5-feed-host64.cpp)
+// ---------------------------------------------------------------------------
+
+pub const WORK_MAX_W: u32 = 2560;
+pub const WORK_MAX_H: u32 = 1440;
+
+pub const VIDEO_MAGIC_EXT: u32 = 0x3356_3544; // "D5V3"
+pub const FRAME_MAGIC: u32 = 0x314D_5246; // "FRM1"
+pub const OUT_MAGIC: u32 = 0x3154_554F; // "OUT1"
+pub const CREATE_ACK_MAGIC: u32 = 0x4B43_4143; // "CACK"
+pub const RESIZE_MAGIC: u32 = 0x5A53_4E52; // "RNSZ"
+pub const RESIZE_ACK_MAGIC: u32 = 0x4B43_4152; // "RACK"
+pub const WINDOW_MAGIC: u32 = 0x4F44_4E57; // "WNDO"
+pub const WINDOW_ACK_MAGIC: u32 = 0x4B43_4157; // "WACK"
+pub const MOTION_MAGIC: u32 = 0x5354_4F4D; // "MOTS"
+pub const MOTION_ACK_MAGIC: u32 = 0x4B43_414D; // "MACK"
+pub const WGC_MAGIC: u32 = 0x5743_4757; // "WGCW"
+pub const WGC_ACK_MAGIC: u32 = 0x4B41_4757; // "WGAK"
+pub const GRAY_MAGIC: u32 = 0x5941_5247; // "GRAY"
+pub const GRAY_ACK_MAGIC: u32 = 0x4B43_4147; // "GAK\0"
+pub const LENS_MAGIC: u32 = 0x534E_454C; // "LENS"
+pub const LENS_ACK_MAGIC: u32 = 0x4B41_4E4C; // "LNAK"
+pub const SHM_ACK_MAGIC: u32 = 0x4B43_4153; // "SACK"
+pub const DDA_MAGIC: u32 = 0x3141_4444; // "DDA1"
+pub const DDA_ACK_MAGIC: u32 = 0x4B43_4144; // "DACK"
+pub const OUTS_ACK_MAGIC: u32 = 0x324B_414F; // "OAK2"
+pub const PER_PASS_ACK_MAGIC: u32 = 0x5041_4150; // "PAAP"
+
+pub const WINDOW_FLAG_DISABLE: u32 = 0x2;
+pub const RESIZE_FLAG_NR_SMALL: u32 = 0x1;
+pub const RESIZE_FLAG_NR_PASSES_SHIFT: u32 = 2;
+
+pub const FRAME_FLAG_MOTION_SMALL: u32 = 0x0004;
+pub const FRAME_FLAG_NO_COLOR: u32 = 0x0008;
+pub const FRAME_FLAG_BYPASS: u32 = 0x0010;
+pub const FRAME_FLAG_SPLIT: u32 = 0x0020;
+pub const FRAME_FLAG_FG_LITE: u32 = 0x0040;
+pub const FRAME_FLAG_FG_ENABLE: u32 = 0x0100;
+pub const FRAME_FLAG_FG_EXPLICIT: u32 = 0x0800;
+pub const FRAME_FLAG_EARLY_REPLY: u32 = 0x2000;
+pub const FRAME_FLAG_WORKER_SCENE: u32 = 0x4000;
+pub const FRAME_FLAG_FG_MULT_HIGH: u32 = 0x8000;
+
+pub const OUT_STATUS_OK: u32 = 0x1;
+pub const OUT_STATUS_FRESH: u32 = 0x2;
+pub const OUT_BYTES_IN_SHM: u32 = 0xFFFF_FFFF;
+
+const SMALL_MOTION_W: u32 = 16;
+const SMALL_MOTION_H: u32 = 9;
+const SMALL_MOTION_BYTES: usize = (SMALL_MOTION_W as usize) * (SMALL_MOTION_H as usize) * 4;
+const GRAY_W: u32 = 320;
+const GRAY_H: u32 = 180;
+const GRAY_BYTES: usize = (GRAY_W as usize) * (GRAY_H as usize);
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoHeader {
+    pub magic: u32,
+    pub width: u32,
+    pub height: u32,
+    pub warmup: u32,
+    pub frame_count: u32,
+    pub profile: u32,
+    pub preset: u32,
+    pub style: u32,
+    pub auto_mask: u32,
+    pub ui_correction: u32,
+    pub intensity: f32,
+    pub local_tone: f32,
+    pub local_structure: f32,
+    pub skin_structure: f32,
+    pub full_w: u32,
+    pub full_h: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoFrameHeader {
+    pub magic: u32,
+    pub index: u32,
+    pub reset: u32,
+    pub reserved: u32,
+    pub pts: i64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoResultHeader {
+    pub magic: u32,
+    pub index: u32,
+    pub ok: u32,
+    pub bytes: u32,
+    pub ngx_result: u32,
+    pub pts: i64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoAck24 {
+    pub magic: u32,
+    pub field1: u32,
+    pub field2: u32,
+    pub field3: u32,
+    pub pts: i64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoWgcCmd {
+    pub magic: u32,
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub pts: i64,
+    pub hwnd: u64,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoGrayCmd {
+    pub magic: u32,
+    pub width: u32,
+    pub height: u32,
+    pub flags: u32,
+    pub pts: i64,
+    pub name: [u8; 64],
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoLensCmd {
+    pub magic: u32,
+    pub flags: u32,
+    pub fov: f32,
+    pub noise: f32,
+    pub pts: i64,
+    pub saturation: f32,
+    pub exposure: f32,
+    pub contrast: f32,
+    pub warmth: f32,
+    pub tint: f32,
+    pub reserved: f32,
+}
+
+// Compile-time protocol layout pinning against native/dlss5-feed-host64.cpp!
+const _: () = {
+    assert!(std::mem::size_of::<VideoHeader>() == 64);
+    assert!(std::mem::size_of::<VideoFrameHeader>() == 24);
+    assert!(std::mem::size_of::<VideoResultHeader>() == 28);
+    assert!(std::mem::size_of::<VideoAck24>() == 24);
+    assert!(std::mem::size_of::<VideoWgcCmd>() == 32);
+    assert!(std::mem::size_of::<VideoGrayCmd>() == 88);
+    assert!(std::mem::size_of::<VideoLensCmd>() == 48);
+};
+
+fn as_bytes<T: Copy>(val: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+}
+
+/// Exact work-size math matching NeuralScreen `settings_io._work_size()`.
+pub fn compute_work_size(full_w: u32, full_h: u32, scale_pct: u32) -> (u32, u32) {
+    let fw = full_w.max(64);
+    let fh = full_h.max(64);
+    let pct = scale_pct.clamp(40, 100);
+    if pct >= 100 && fw <= WORK_MAX_W && fh <= WORK_MAX_H {
+        return (fw, fh);
+    }
+    let scale = (pct as f64) / 100.0;
+    let mut w = ((fw as f64) * scale).round() as u32;
+    let mut h = ((fh as f64) * scale).round() as u32;
+    if w > WORK_MAX_W || h > WORK_MAX_H {
+        let cap = (WORK_MAX_W as f64 / w.max(1) as f64).min(WORK_MAX_H as f64 / h.max(1) as f64);
+        w = ((w as f64) * cap).floor() as u32;
+        h = ((h as f64) * cap).floor() as u32;
+    }
+    // Round down to even and enforce NeuralScreen's SafeProcessingSize floor (256x144).
+    w = (w & !1).clamp(256.min(fw), fw);
+    h = (h & !1).clamp(144.min(fh), fh);
+    if w == fw && h == fh && pct < 100 && fw > 66 && fh > 66 {
+        w = (fw - 2) & !1;
+        h = (fh - 2) & !1;
+    }
+    (w.max(64), h.max(64))
+}
+
+/// Builds the exact `FRM1.reserved` bitfield for live per-frame control.
+pub fn build_frame_flags(
+    bypass: bool,
+    split_pct: u32,
+    fg_mult: u32,
+    fg_lite: bool,
+    early_reply: bool,
+) -> u32 {
+    let mut flags = FRAME_FLAG_NO_COLOR | FRAME_FLAG_MOTION_SMALL | FRAME_FLAG_WORKER_SCENE;
+    if bypass {
+        flags |= FRAME_FLAG_BYPASS;
+    }
+    if early_reply && !bypass && split_pct == 0 {
+        flags |= FRAME_FLAG_EARLY_REPLY;
+    }
+    // Explicit FG override bit (0x800): always set so worker honors live ON/OFF & multiplier.
+    flags |= FRAME_FLAG_FG_EXPLICIT;
+    if fg_mult >= 2 {
+        flags |= FRAME_FLAG_FG_ENABLE;
+        let step = fg_mult.clamp(2, 6) - 2;
+        flags |= (step & 3) << 9;
+        if (step & 4) != 0 {
+            flags |= FRAME_FLAG_FG_MULT_HIGH;
+        }
+        if fg_lite {
+            flags |= FRAME_FLAG_FG_LITE;
+        }
+    }
+    let split = split_pct.min(95);
+    if split > 0 && !bypass {
+        let frac = (((split as f64) / 100.0) * 65535.0).round() as u32;
+        if frac > 0 {
+            flags |= FRAME_FLAG_SPLIT | ((frac & 0xFFFF) << 16);
+        }
+    }
+    flags
+}
+
+// ---------------------------------------------------------------------------
+// Desired Parameters & Live Snapshot State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NeuralParams {
+    pub enabled: bool,
+    pub capture_mode: Dlss5CaptureMode,
+    pub input_cap: u32,
+    pub style: u32,
+    pub intensity_pct: u32,
+    pub local_tone_pct: u32,
+    pub local_structure_pct: u32,
+    pub skin_structure_pct: i32,
+    pub work_scale_pct: u32,
+    pub nr_interval: u32,
+    pub stabilizer: bool,
+    pub fg_mult: u32,
+    pub fg_lite: bool,
+    pub split_pct: u32,
+    pub hdr_mode: Dlss5HdrMode,
+    pub pause_clarity: bool,
+}
+
+impl NeuralParams {
+    pub fn from_config(cfg: &BoostConfig) -> Self {
+        Self {
+            enabled: cfg.dlss5_enabled,
+            capture_mode: cfg.dlss5_capture_mode,
+            input_cap: cfg.dlss5_input_cap.min(240),
+            style: cfg.dlss5_style as u32,
+            intensity_pct: cfg.dlss5_intensity_pct.min(100),
+            local_tone_pct: cfg.dlss5_local_tone_pct.min(200),
+            local_structure_pct: cfg.dlss5_local_structure_pct.min(200),
+            skin_structure_pct: cfg.dlss5_skin_structure_pct.clamp(-100, 250),
+            work_scale_pct: cfg.dlss5_work_scale_pct.clamp(50, 100),
+            nr_interval: cfg.dlss5_nr_interval.clamp(1, 3),
+            stabilizer: cfg.dlss5_stabilizer,
+            fg_mult: if cfg.dlss5_fg_mult >= 2 {
+                cfg.dlss5_fg_mult.clamp(2, 6)
+            } else {
+                0
+            },
+            fg_lite: cfg.dlss5_fg_lite,
+            split_pct: cfg.dlss5_split_pct.min(90),
+            hdr_mode: cfg.dlss5_hdr_mode,
+            pause_clarity: cfg.dlss5_pause_clarity,
+        }
+    }
+
+    fn needs_worker_restart(&self, other: &Self, hdr_changed: bool) -> bool {
+        self.capture_mode != other.capture_mode
+            || self.nr_interval != other.nr_interval
+            || self.stabilizer != other.stabilizer
+            || self.hdr_mode != other.hdr_mode
+            || hdr_changed
+    }
+
+    fn needs_rnsz(&self, other: &Self) -> bool {
+        self.style != other.style
+            || self.intensity_pct != other.intensity_pct
+            || self.local_tone_pct != other.local_tone_pct
+            || self.local_structure_pct != other.local_structure_pct
+            || self.skin_structure_pct != other.skin_structure_pct
+            || self.work_scale_pct != other.work_scale_pct
+    }
+
+    fn build_header(&self, magic: u32, work_w: u32, work_h: u32, full_w: u32, full_h: u32, warmup: u32) -> VideoHeader {
+        let nr_small = work_w < full_w || work_h < full_h;
+        let flags_or_count = if magic == RESIZE_MAGIC {
+            (if nr_small { RESIZE_FLAG_NR_SMALL } else { 0 }) | (1u32 << RESIZE_FLAG_NR_PASSES_SHIFT)
+        } else {
+            0
+        };
+        VideoHeader {
+            magic,
+            width: work_w,
+            height: work_h,
+            warmup,
+            frame_count: flags_or_count,
+            profile: 0,
+            preset: 0,
+            style: self.style.min(2),
+            auto_mask: 1,
+            ui_correction: 0,
+            intensity: (self.intensity_pct as f32) / 100.0,
+            local_tone: (self.local_tone_pct as f32) / 100.0,
+            local_structure: (self.local_structure_pct as f32) / 100.0,
+            skin_structure: if self.skin_structure_pct < 0 {
+                -1.0
+            } else {
+                (self.skin_structure_pct as f32) / 100.0
+            },
+            full_w: if nr_small { full_w } else { 0 },
+            full_h: if nr_small { full_h } else { 0 },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnginePhase {
+    Off = 0,
+    WaitingWindow = 1,
+    Starting = 2,
+    Active = 3,
+    PausedAltTab = 4,
+    Reconfiguring = 5,
+    Unavailable = 6,
+    Error = 7,
+}
+
+impl EnginePhase {
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::WaitingWindow,
+            2 => Self::Starting,
+            3 => Self::Active,
+            4 => Self::PausedAltTab,
+            5 => Self::Reconfiguring,
+            6 => Self::Unavailable,
+            7 => Self::Error,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::WaitingWindow => "WAITING FOR GAME",
+            Self::Starting => "STARTING NGX...",
+            Self::Active => "ACTIVE",
+            Self::PausedAltTab => "ALT-TABBED (IDLE)",
+            Self::Reconfiguring => "UPDATING...",
+            Self::Unavailable => "RUNTIME MISSING",
+            Self::Error => "ERROR (SEE LOG)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct NeuralEngineSnapshot {
+    pub phase: EnginePhase,
+    pub runtime_found: bool,
+    pub runtime_dir: Option<PathBuf>,
+    pub nr_fps: f32,
+    pub fg_fps: f32,
+    pub fg_live_mult: u32,
+    pub nvofa_active: bool,
+    pub hdr_active: bool,
+    pub full_w: u32,
+    pub full_h: u32,
+    pub work_w: u32,
+    pub work_h: u32,
+    pub frames_processed: u64,
+    pub last_status: String,
+}
+
+// ---------------------------------------------------------------------------
+// Global Atomic State & Runtime Discovery
+// ---------------------------------------------------------------------------
+
+static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
+static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
+static NR_FPS_X10: AtomicU32 = AtomicU32::new(0);
+static FG_FPS_X10: AtomicU32 = AtomicU32::new(0);
+static FG_LIVE_MULT: AtomicU32 = AtomicU32::new(0);
+static NVOFA_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HDR_LIVE: AtomicBool = AtomicBool::new(false);
+static LIVE_FULL_W: AtomicU32 = AtomicU32::new(0);
+static LIVE_FULL_H: AtomicU32 = AtomicU32::new(0);
+static LIVE_WORK_W: AtomicU32 = AtomicU32::new(0);
+static LIVE_WORK_H: AtomicU32 = AtomicU32::new(0);
+static FRAMES_PROCESSED: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_ACTIVE_FOR_CLARITY: AtomicBool = AtomicBool::new(false);
+
+struct SharedCtl {
+    desired: NeuralParams,
+    last_status: String,
+    generation: u64,
+}
+
+static CTL: OnceLock<(Mutex<SharedCtl>, Condvar)> = OnceLock::new();
+
+fn ctl() -> &'static (Mutex<SharedCtl>, Condvar) {
+    CTL.get_or_init(|| {
+        (
+            Mutex::new(SharedCtl {
+                desired: NeuralParams::from_config(&BoostConfig::default()),
+                last_status: "Ready (Off)".into(),
+                generation: 0,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+fn set_status_text(msg: impl Into<String>) {
+    if let Ok(mut g) = ctl().0.lock() {
+        g.last_status = msg.into();
+    }
+}
+
+/// Discovers optional standalone DLSS 5 native worker directory (`nvngx.dll` + `nvngx_dlssnr.dll`).
+/// Checks `M0_NEURAL_DIR` env var -> `Larp\M0ModMenu\neural\` -> `Larp\neural\`.
+pub fn resolve_runtime_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(env_dir) = std::env::var("M0_NEURAL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        candidates.push(PathBuf::from(env_dir.trim()));
+    }
+    candidates.push(resolve_stuff_dir().join("neural"));
+    candidates.push(resolve_larp_root().join("neural"));
+
+    for dir in candidates {
+        if dir.join("nvngx.dll").is_file()
+            && dir.join("nvngx_dlssnr.dll").is_file()
+            && dir.join("SpoutDX.dll").is_file()
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+pub fn register_target_hwnd(hwnd: usize) {
+    if hwnd != 0 {
+        let prev = TARGET_HWND.swap(hwnd, Ordering::AcqRel);
+        if prev != hwnd {
+            ctl().1.notify_all();
+        }
+    }
+}
+
+pub fn report_swapchain_hdr(is_hdr: bool) {
+    let prev = SWAPCHAIN_IS_HDR.swap(is_hdr, Ordering::AcqRel);
+    if prev != is_hdr {
+        ctl().1.notify_all();
+    }
+}
+
+/// True when Built-In DLSS 5 is actively running and configured to auto-pause HLSL Clarity.
+#[inline]
+pub fn should_pause_clarity_shader() -> bool {
+    RUNTIME_ACTIVE_FOR_CLARITY.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn is_active() -> bool {
+    matches!(
+        EnginePhase::from_u32(ENGINE_PHASE.load(Ordering::Relaxed)),
+        EnginePhase::Active | EnginePhase::Starting | EnginePhase::Reconfiguring
+    )
+}
+
+pub fn snapshot() -> NeuralEngineSnapshot {
+    let dir = resolve_runtime_dir();
+    let last_status = ctl()
+        .0
+        .lock()
+        .map(|g| g.last_status.clone())
+        .unwrap_or_default();
+    NeuralEngineSnapshot {
+        phase: EnginePhase::from_u32(ENGINE_PHASE.load(Ordering::Acquire)),
+        runtime_found: dir.is_some(),
+        runtime_dir: dir,
+        nr_fps: (NR_FPS_X10.load(Ordering::Relaxed) as f32) / 10.0,
+        fg_fps: (FG_FPS_X10.load(Ordering::Relaxed) as f32) / 10.0,
+        fg_live_mult: FG_LIVE_MULT.load(Ordering::Relaxed),
+        nvofa_active: NVOFA_ACTIVE.load(Ordering::Relaxed),
+        hdr_active: HDR_LIVE.load(Ordering::Relaxed),
+        full_w: LIVE_FULL_W.load(Ordering::Relaxed),
+        full_h: LIVE_FULL_H.load(Ordering::Relaxed),
+        work_w: LIVE_WORK_W.load(Ordering::Relaxed),
+        work_h: LIVE_WORK_H.load(Ordering::Relaxed),
+        frames_processed: FRAMES_PROCESSED.load(Ordering::Relaxed),
+        last_status,
+    }
+}
+
+pub fn start(cfg: &BoostConfig) {
+    update_config(cfg);
+    #[cfg(windows)]
+    {
+        if !crate::injector::is_larp_process() {
+            return;
+        }
+        if !THREAD_STARTED.swap(true, Ordering::AcqRel) {
+            STOP_REQUESTED.store(false, Ordering::Release);
+            let _ = std::thread::Builder::new()
+                .name("m0-dlss5".into())
+                .spawn(supervisor_loop);
+        }
+    }
+}
+
+pub fn update_config(cfg: &BoostConfig) {
+    let params = NeuralParams::from_config(cfg);
+    if let Ok(mut g) = ctl().0.lock() {
+        g.desired = params;
+        g.generation = g.generation.wrapping_add(1);
+    }
+    ctl().1.notify_all();
+}
+
+pub fn shutdown() {
+    STOP_REQUESTED.store(true, Ordering::Release);
+    RUNTIME_ACTIVE_FOR_CLARITY.store(false, Ordering::Release);
+    ctl().1.notify_all();
+}
+
+// ---------------------------------------------------------------------------
+// Windows Implementation: Job Object, Shared Gray Section, Wire Session
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, ChildStdin, Command, Stdio};
+    use std::sync::mpsc::{self, Receiver};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+    };
+    use windows_sys::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_INFORMATION_CLASS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInfo {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_op: u64,
+        write_op: u64,
+        other_op: u64,
+        read_bytes: u64,
+        write_bytes: u64,
+        other_bytes: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInfo {
+        basic: JobObjectBasicLimitInfo,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut c_void, lp_name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(
+            h_job: HANDLE,
+            info_class: u32,
+            lp_info: *const c_void,
+            cb_info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+        fn SetProcessInformation(
+            h_process: HANDLE,
+            process_information_class: u32,
+            process_information: *const c_void,
+            process_information_size: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmGetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *mut c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    static WORKER_JOB: OnceLock<usize> = OnceLock::new();
+
+    fn ensure_kill_on_close_job() -> HANDLE {
+        *WORKER_JOB.get_or_init(|| unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return 0;
+            }
+            let mut info = JobObjectExtendedLimitInfo::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                (&info as *const JobObjectExtendedLimitInfo).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInfo>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(job);
+                return 0;
+            }
+            job as usize
+        }) as HANDLE
+    }
+
+    fn assign_to_job(child: &Child) {
+        let job = ensure_kill_on_close_job();
+        if !job.is_null() {
+            unsafe {
+                let _ = AssignProcessToJobObject(job, child.as_raw_handle() as HANDLE);
+            }
+        }
+    }
+
+    /// Opts the hidden `nvngx.dll` worker out of Windows 11 EcoQoS background CPU throttling
+    /// and coarse 15.6 ms timer demotion (exact match to NeuralScreen `app/power.py`).
+    fn disable_worker_power_throttling(child: &Child) {
+        let handle = child.as_raw_handle() as HANDLE;
+        if handle.is_null() {
+            return;
+        }
+        let mut state = ProcessPowerThrottlingState {
+            version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            state_mask: 0,
+        };
+        let ok = unsafe {
+            SetProcessInformation(
+                handle,
+                PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+                (&state as *const ProcessPowerThrottlingState).cast(),
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            )
+        };
+        if ok == 0 {
+            // Older Windows builds may reject IGNORE_TIMER_RESOLUTION (0x4); retry EXECUTION_SPEED.
+            state.control_mask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+            unsafe {
+                let _ = SetProcessInformation(
+                    handle,
+                    PROCESS_INFORMATION_CLASS_POWER_THROTTLING,
+                    (&state as *const ProcessPowerThrottlingState).cast(),
+                    std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+                );
+            }
+        }
+    }
+
+    /// Drift-resistant monotonic input frame pacer (exact port of NeuralScreen `app/pacing.py`).
+    /// Never attempts catch-up bursts after a slow frame so DLSS-G's `FgPresenter` receives a
+    /// clean, even cadence.
+    struct FramePacer {
+        deadline: Option<Instant>,
+        fps: u32,
+    }
+
+    impl FramePacer {
+        fn new() -> Self {
+            Self {
+                deadline: None,
+                fps: 0,
+            }
+        }
+
+        fn reset(&mut self) {
+            self.deadline = None;
+            self.fps = 0;
+        }
+
+        fn wait(&mut self, fps: u32, frame_started: Instant) {
+            if fps == 0 {
+                self.reset();
+                return;
+            }
+            let interval = Duration::from_secs_f64(1.0 / (fps as f64));
+            let now = Instant::now();
+            let dl = match self.deadline {
+                Some(prev) if self.fps == fps => {
+                    if now.saturating_duration_since(prev) > interval {
+                        now
+                    } else {
+                        prev
+                    }
+                }
+                _ => {
+                    self.fps = fps;
+                    frame_started + interval
+                }
+            };
+            if let Some(delay) = dl.checked_duration_since(now)
+                && !delay.is_zero()
+            {
+                std::thread::sleep(delay);
+            }
+            self.deadline = Some(dl + interval);
+        }
+    }
+
+    struct GraySection {
+        handle: HANDLE,
+        name: String,
+    }
+
+    impl GraySection {
+        fn create(seq: u64) -> Option<Self> {
+            let name = format!("M0ModMenuNsGray_{}_{}", std::process::id(), seq);
+            let mut c_name = name.as_bytes().to_vec();
+            c_name.push(0);
+            let h = unsafe {
+                CreateFileMappingA(
+                    INVALID_HANDLE_VALUE,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    GRAY_BYTES as u32,
+                    c_name.as_ptr(),
+                )
+            };
+            if h.is_null() {
+                None
+            } else {
+                Some(Self { handle: h, name })
+            }
+        }
+    }
+
+    impl Drop for GraySection {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = std::ptr::null_mut();
+            }
+        }
+    }
+
+    pub(super) enum WorkerReply {
+        Ack(VideoAck24),
+        Out(VideoResultHeader),
+        Eof,
+    }
+
+    fn read_exact_or_eof(r: &mut impl Read, buf: &mut [u8]) -> bool {
+        let mut off = 0;
+        while off < buf.len() {
+            match r.read(&mut buf[off..]) {
+                Ok(0) => return false,
+                Ok(n) => off += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
+    fn spawn_stdout_reader(mut stdout: impl Read + Send + 'static) -> Receiver<WorkerReply> {
+        let (tx, rx) = mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("larp-boost-dlss5-rx".into())
+            .spawn(move || {
+                let mut drain_buf = Vec::new();
+                loop {
+                    let mut m_bytes = [0u8; 4];
+                    if !read_exact_or_eof(&mut stdout, &mut m_bytes) {
+                        let _ = tx.send(WorkerReply::Eof);
+                        break;
+                    }
+                    let magic = u32::from_le_bytes(m_bytes);
+                    if magic == OUT_MAGIC {
+                        let mut raw = [0u8; 28];
+                        raw[..4].copy_from_slice(&m_bytes);
+                        if !read_exact_or_eof(&mut stdout, &mut raw[4..]) {
+                            let _ = tx.send(WorkerReply::Eof);
+                            break;
+                        }
+                        let hdr: VideoResultHeader =
+                            unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+                        let pay = hdr.bytes;
+                        if pay > 0 && pay != OUT_BYTES_IN_SHM && pay <= 128 * 1024 * 1024 {
+                            drain_buf.resize(pay as usize, 0);
+                            if !read_exact_or_eof(&mut stdout, &mut drain_buf) {
+                                let _ = tx.send(WorkerReply::Eof);
+                                break;
+                            }
+                        }
+                        if tx.send(WorkerReply::Out(hdr)).is_err() {
+                            break;
+                        }
+                    } else if matches!(
+                        magic,
+                        CREATE_ACK_MAGIC
+                            | RESIZE_ACK_MAGIC
+                            | WINDOW_ACK_MAGIC
+                            | MOTION_ACK_MAGIC
+                            | WGC_ACK_MAGIC
+                            | GRAY_ACK_MAGIC
+                            | LENS_ACK_MAGIC
+                            | SHM_ACK_MAGIC
+                            | DDA_ACK_MAGIC
+                            | OUTS_ACK_MAGIC
+                            | PER_PASS_ACK_MAGIC
+                    ) {
+                        let mut raw = [0u8; 24];
+                        raw[..4].copy_from_slice(&m_bytes);
+                        if !read_exact_or_eof(&mut stdout, &mut raw[4..]) {
+                            let _ = tx.send(WorkerReply::Eof);
+                            break;
+                        }
+                        let ack: VideoAck24 =
+                            unsafe { std::ptr::read_unaligned(raw.as_ptr().cast()) };
+                        if tx.send(WorkerReply::Ack(ack)).is_err() {
+                            break;
+                        }
+                    } else {
+                        crate::config::append_boost_log(&format!(
+                            "[DLSS5] Unknown worker wire magic 0x{magic:08X}; ending stream"
+                        ));
+                        let _ = tx.send(WorkerReply::Eof);
+                        break;
+                    }
+                }
+            });
+        rx
+    }
+
+    fn parse_fg_displayed_line(line: &str) {
+        // Contract from native/frame_generation.inl:
+        // "[fg] displayed 128.4 FPS (real + generated, 3x); ..."
+        let Some(pos) = line.find("[fg] displayed ") else {
+            return;
+        };
+        let rest = &line[pos + "[fg] displayed ".len()..];
+        if let Some(fps_str) = rest.split_whitespace().next()
+            && let Ok(fps) = fps_str.parse::<f32>()
+        {
+            FG_FPS_X10.store((fps * 10.0).round().clamp(0.0, 9999.0) as u32, Ordering::Relaxed);
+        }
+        if let Some(m_pos) = rest.find("generated, ") {
+            let after = &rest[m_pos + "generated, ".len()..];
+            if let Some(x_pos) = after.find('x')
+                && let Ok(m) = after[..x_pos].trim().parse::<u32>()
+            {
+                FG_LIVE_MULT.store(m.min(6), Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn spawn_stderr_drain(stderr: impl Read + Send + 'static) {
+        let _ = std::thread::Builder::new()
+            .name("larp-boost-dlss5-err".into())
+            .spawn(move || {
+                let reader = BufReader::new(stderr);
+                let mut last_fg_log = Instant::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .unwrap_or_else(Instant::now);
+                for line in reader.lines().map_while(Result::ok) {
+                    if line.contains("[fg] displayed ") {
+                        parse_fg_displayed_line(&line);
+                        if last_fg_log.elapsed() >= Duration::from_secs(10) {
+                            last_fg_log = Instant::now();
+                            crate::config::append_boost_log(&format!("[DLSS5] {line}"));
+                        }
+                        continue;
+                    }
+                    if line.contains("[nvofa] unavailable:") {
+                        NVOFA_ACTIVE.store(false, Ordering::Relaxed);
+                    } else if line.contains("[nvofa]") && !line.contains("unavailable") {
+                        NVOFA_ACTIVE.store(true, Ordering::Relaxed);
+                    }
+                    if line.contains("[hdr] capture=") {
+                        HDR_LIVE.store(
+                            line.contains("capture=HDR") || line.contains("scRGB"),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if line.contains("[pure]")
+                        || line.contains("[failure]")
+                        || line.contains("[dda]")
+                        || line.contains("[cap]")
+                        || line.contains("[gpu]")
+                        || line.contains("[wgc]")
+                        || line.contains("[nvofa]")
+                        || line.contains("[fg]")
+                        || line.contains("[hdr]")
+                        || line.contains("[present]")
+                        || line.contains("[stab]")
+                        || line.contains("[nr]")
+                        || (line.contains("[video]") && !line.contains("delivered frame"))
+                    {
+                        crate::config::append_boost_log(&format!("[DLSS5] {line}"));
+                    }
+                }
+            });
+    }
+
+    fn query_window_frame_size(hwnd: HWND) -> Option<(u32, u32)> {
+        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
+            return None;
+        }
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        let ok_dwm = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut rc as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+        } == 0;
+        if !ok_dwm && unsafe { GetWindowRect(hwnd, &mut rc) } == 0 {
+            return None;
+        }
+        let w = (rc.right - rc.left).max(0) as u32;
+        let h = (rc.bottom - rc.top).max(0) as u32;
+        if w >= 64 && h >= 64 {
+            Some((w, h))
+        } else {
+            None
+        }
+    }
+
+    fn query_monitor_info(hwnd: HWND) -> ((i32, i32), Option<(u32, u32)>, Option<String>) {
+        if hwnd.is_null() {
+            return ((0, 0), None, None);
+        }
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if hmon.is_null() {
+                return ((0, 0), None, None);
+            }
+            let mut mi: MONITORINFOEXW = std::mem::zeroed();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast()) == 0 {
+                return ((0, 0), None, None);
+            }
+            let end = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+            let mw = (mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left).max(0) as u32;
+            let mh = (mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top).max(0) as u32;
+            let size = (mw >= 64 && mh >= 64).then_some((mw, mh));
+            (
+                (mi.monitorInfo.rcMonitor.left, mi.monitorInfo.rcMonitor.top),
+                size,
+                (!name.is_empty()).then_some(name),
+            )
+        }
+    }
+
+    fn is_larp_foreground_and_visible(hwnd: HWND) -> bool {
+        if hwnd.is_null() {
+            return false;
+        }
+        unsafe {
+            if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return false;
+            }
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid);
+            pid == GetCurrentProcessId()
+        }
+    }
+
+    pub(super) struct WorkerSession {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        rx: Receiver<WorkerReply>,
+        gray: Option<GraySection>,
+        gray_seq: u64,
+        pub full_w: u32,
+        pub full_h: u32,
+        pub work_w: u32,
+        pub work_h: u32,
+        pub overlay_open: bool,
+        pub capture_active: bool,
+        pub using_dda: bool,
+        pub active_params: NeuralParams,
+        pub effective_hdr: bool,
+        frame_index: u32,
+        pts: i64,
+        zero_motion: Vec<u8>,
+    }
+
+    impl WorkerSession {
+        pub fn spawn_headless(
+            runtime_dir: &Path,
+            params: &NeuralParams,
+            init_w: u32,
+            init_h: u32,
+            effective_hdr: bool,
+            mon_origin: (i32, i32),
+            mon_name: Option<&str>,
+            warmup: u32,
+            seq: u64,
+        ) -> Result<Self, String> {
+            let exe = runtime_dir.join("nvngx.dll");
+            let (work_w, work_h) = compute_work_size(init_w, init_h, params.work_scale_pct);
+            let nr_small = work_w < init_w || work_h < init_h;
+
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--live")
+                .current_dir(runtime_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                // Match larp.exe AboveNormal CPU class so larp never starves FgPresenter!
+                .creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS)
+                .env("NS_GPU", "0")
+                .env("NS_GPU_PRIORITY", "above_normal")
+                .env("NS_MOTION_BACKEND", "nvofa")
+                .env("NS_NR_SMALL", if nr_small { "1" } else { "0" })
+                .env("NS_NR_RESIDUAL", "1")
+                .env("NS_STAB", if params.stabilizer { "1" } else { "0" })
+                .env("NS_HDR", if effective_hdr { "1" } else { "0" })
+                .env("NS_ARCH_SPOOF", "0")
+                .env("NS_DRED", "0")
+                .env("NS_SPOUT", "0")
+                .env("NS_CLIENT_WATCHDOG_MS", "10000")
+                .env("NS_WINDOW_POS", format!("{},{}", mon_origin.0, mon_origin.1));
+
+            if params.nr_interval > 1 {
+                cmd.env("NS_NR_INTERVAL", params.nr_interval.to_string());
+            } else {
+                cmd.env_remove("NS_NR_INTERVAL");
+            }
+            if let Some(m) = mon_name {
+                cmd.env("NS_OUTPUT", m);
+            }
+
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
+            assign_to_job(&child);
+            // Critical on Windows 11: prevent EcoQoS / coarse timer demotion of hidden overlay worker!
+            disable_worker_power_throttling(&child);
+
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "Worker stdin pipe unavailable".to_owned())?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "Worker stdout pipe unavailable".to_owned())?;
+            let stderr = child
+                .stderr
+                .take()
+                .ok_or_else(|| "Worker stderr pipe unavailable".to_owned())?;
+
+            let rx = spawn_stdout_reader(stdout);
+            spawn_stderr_drain(stderr);
+
+            let hdr = params.build_header(VIDEO_MAGIC_EXT, work_w, work_h, init_w, init_h, warmup);
+            stdin
+                .write_all(as_bytes(&hdr))
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("Failed sending D5V3 header: {e}"))?;
+
+            // Wait up to 35s for NGX init + CreateFeature(18) -> CACK.
+            let cack = wait_ack(&rx, CREATE_ACK_MAGIC, Duration::from_secs(35))?;
+            if cack.field1 == 0 {
+                let code = cack.field2;
+                let cat = cack.field3;
+                let _ = child.kill();
+                return Err(format!(
+                    "NGX DLSS 5 CreateFeature refused (0x{code:08X}, cat={cat})"
+                ));
+            }
+
+            let sess = Self {
+                child,
+                stdin: Some(stdin),
+                rx,
+                gray: None,
+                gray_seq: seq,
+                full_w: init_w,
+                full_h: init_h,
+                work_w,
+                work_h,
+                overlay_open: false,
+                capture_active: false,
+                using_dda: false,
+                active_params: params.clone(),
+                effective_hdr,
+                frame_index: 0,
+                pts: 0,
+                zero_motion: vec![0u8; SMALL_MOTION_BYTES],
+            };
+
+            LIVE_FULL_W.store(sess.full_w, Ordering::Relaxed);
+            LIVE_FULL_H.store(sess.full_h, Ordering::Relaxed);
+            LIVE_WORK_W.store(sess.work_w, Ordering::Relaxed);
+            LIVE_WORK_H.store(sess.work_h, Ordering::Relaxed);
+            HDR_LIVE.store(effective_hdr, Ordering::Relaxed);
+            Ok(sess)
+        }
+
+        pub fn reassert_worker_power(&self) {
+            disable_worker_power_throttling(&self.child);
+        }
+
+        /// Arms `GRAY` (320x180 luminance mapping -> enables Blackwell hardware NVOFA) and
+        /// `MOTS` (16x9 tiny motion stub) in exact NeuralScreen order.
+        pub fn arm_gray_and_motion(&mut self) -> Result<(), String> {
+            if self.gray.is_none() {
+                self.gray_seq = self.gray_seq.wrapping_add(1);
+                self.gray = GraySection::create(self.gray_seq);
+            }
+            if let Some(ref gray) = self.gray {
+                let mut name_buf = [0u8; 64];
+                let bytes = gray.name.as_bytes();
+                let copy_n = bytes.len().min(63);
+                name_buf[..copy_n].copy_from_slice(&bytes[..copy_n]);
+                let gcmd = VideoGrayCmd {
+                    magic: GRAY_MAGIC,
+                    width: GRAY_W,
+                    height: GRAY_H,
+                    flags: 0,
+                    pts: self.pts,
+                    name: name_buf,
+                };
+                self.write_all(as_bytes(&gcmd))?;
+                let gak = wait_ack(&self.rx, GRAY_ACK_MAGIC, Duration::from_secs(10))?;
+                if gak.field1 != 0 {
+                    NVOFA_ACTIVE.store(true, Ordering::Relaxed);
+                }
+            }
+
+            let mcmd = VideoAck24 {
+                magic: MOTION_MAGIC,
+                field1: SMALL_MOTION_W,
+                field2: SMALL_MOTION_H,
+                field3: 0,
+                pts: self.pts,
+            };
+            self.write_all(as_bytes(&mcmd))?;
+            let mack = wait_ack(&self.rx, MOTION_ACK_MAGIC, Duration::from_secs(10))?;
+            if mack.field1 == 0 {
+                return Err("Worker rejected MOTS (16x9)".into());
+            }
+            Ok(())
+        }
+
+        fn write_all(&mut self, bytes: &[u8]) -> Result<(), String> {
+            let stdin = self
+                .stdin
+                .as_mut()
+                .ok_or_else(|| "Worker stdin closed".to_owned())?;
+            stdin
+                .write_all(bytes)
+                .and_then(|_| stdin.flush())
+                .map_err(|e| format!("Worker pipe write failed: {e}"))
+        }
+
+        /// Opens channels in exact NeuralScreen order:
+        /// `WNDO` (hidden from capture) -> `DDA1` (10-bit FP16, or `WGCW` if chosen/fallback)
+        /// -> `GRAY` (NVOFA) -> `MOTS` (16x9).
+        pub fn attach_capture_and_overlay(
+            &mut self,
+            hwnd: HWND,
+            mode: Dlss5CaptureMode,
+        ) -> Result<(), String> {
+            self.set_overlay_open(true)?;
+
+            let mut attached_dda = false;
+            if mode == Dlss5CaptureMode::DdaDisplay {
+                let dcmd = VideoAck24 {
+                    magic: DDA_MAGIC,
+                    field1: self.full_w,
+                    field2: self.full_h,
+                    field3: 0,
+                    pts: self.pts,
+                };
+                self.write_all(as_bytes(&dcmd))?;
+                let dack = wait_ack(&self.rx, DDA_ACK_MAGIC, Duration::from_secs(15))?;
+                if dack.field1 != 0 {
+                    attached_dda = true;
+                    self.using_dda = true;
+                    self.capture_active = true;
+                } else {
+                    crate::config::append_boost_log(
+                        "[DLSS5] DDA1 unavailable on this display; falling back to Window WGCW",
+                    );
+                }
+            }
+
+            if !attached_dda {
+                let wgc = VideoWgcCmd {
+                    magic: WGC_MAGIC,
+                    width: 0,
+                    height: 0,
+                    flags: 0,
+                    pts: self.pts,
+                    hwnd: hwnd as usize as u64,
+                };
+                self.write_all(as_bytes(&wgc))?;
+                let wgak = wait_ack(&self.rx, WGC_ACK_MAGIC, Duration::from_secs(15))?;
+                let aw = wgak.field2;
+                let ah = wgak.field3;
+                if wgak.field1 == 0 || aw < 64 || ah < 64 {
+                    return Err(format!("WGCW capture failed for game window ({aw}x{ah})"));
+                }
+                self.using_dda = false;
+                self.capture_active = true;
+                if aw != self.full_w || ah != self.full_h {
+                    let _ = self.set_overlay_open(false);
+                    self.reconfigure_rnsz(&self.active_params.clone(), aw, ah, 10)?;
+                    self.set_overlay_open(true)?;
+                }
+            }
+
+            self.arm_gray_and_motion()?;
+            Ok(())
+        }
+
+        /// Cleanly suspends BOTH presentation (`WNDO`) and capture (`DDA1` / `WGCW`) when
+        /// Alt-Tabbed so the worker stays warm (zero NGX reload!) at 0% GPU & 0% DWM overhead.
+        pub fn suspend_for_idle(&mut self) {
+            if self.overlay_open {
+                let _ = self.set_overlay_open(false);
+            }
+            if self.capture_active {
+                if self.using_dda {
+                    let dcmd = VideoAck24 {
+                        magic: DDA_MAGIC,
+                        field1: 0,
+                        field2: 0,
+                        field3: 0,
+                        pts: self.pts,
+                    };
+                    if self.write_all(as_bytes(&dcmd)).is_ok() {
+                        let _ = wait_ack(&self.rx, DDA_ACK_MAGIC, Duration::from_secs(5));
+                    }
+                } else {
+                    let wgc = VideoWgcCmd {
+                        magic: WGC_MAGIC,
+                        width: 0,
+                        height: 0,
+                        flags: 0,
+                        pts: self.pts,
+                        hwnd: 0,
+                    };
+                    if self.write_all(as_bytes(&wgc)).is_ok() {
+                        let _ = wait_ack(&self.rx, WGC_ACK_MAGIC, Duration::from_secs(5));
+                    }
+                }
+                self.capture_active = false;
+            }
+        }
+
+        pub fn reconfigure_rnsz(
+            &mut self,
+            params: &NeuralParams,
+            full_w: u32,
+            full_h: u32,
+            warmup: u32,
+        ) -> Result<(), String> {
+            let (work_w, work_h) = compute_work_size(full_w, full_h, params.work_scale_pct);
+            let cmd = params.build_header(RESIZE_MAGIC, work_w, work_h, full_w, full_h, warmup);
+            self.write_all(as_bytes(&cmd))?;
+            let rack = wait_ack(&self.rx, RESIZE_ACK_MAGIC, Duration::from_secs(20))?;
+            if rack.field1 == 0 {
+                let code = rack.field2;
+                return Err(format!("RNSZ refused (0x{code:08X})"));
+            }
+            self.full_w = full_w;
+            self.full_h = full_h;
+            self.work_w = work_w;
+            self.work_h = work_h;
+            self.active_params = params.clone();
+            LIVE_FULL_W.store(full_w, Ordering::Relaxed);
+            LIVE_FULL_H.store(full_h, Ordering::Relaxed);
+            LIVE_WORK_W.store(work_w, Ordering::Relaxed);
+            LIVE_WORK_H.store(work_h, Ordering::Relaxed);
+            // Match NeuralScreen pipeline.py: re-sync MOTS + GRAY after every RNSZ!
+            if self.capture_active {
+                let _ = self.arm_gray_and_motion();
+            }
+            Ok(())
+        }
+
+        pub fn set_overlay_open(&mut self, open: bool) -> Result<(), String> {
+            if self.overlay_open == open {
+                return Ok(());
+            }
+            let cmd = if open {
+                VideoAck24 {
+                    magic: WINDOW_MAGIC,
+                    field1: self.full_w,
+                    field2: self.full_h,
+                    field3: 0,
+                    pts: self.pts,
+                }
+            } else {
+                VideoAck24 {
+                    magic: WINDOW_MAGIC,
+                    field1: 0,
+                    field2: 0,
+                    field3: WINDOW_FLAG_DISABLE,
+                    pts: self.pts,
+                }
+            };
+            self.write_all(as_bytes(&cmd))?;
+            let wack = wait_ack(&self.rx, WINDOW_ACK_MAGIC, Duration::from_secs(12))?;
+            if open && wack.field1 == 0 {
+                return Err("WNDO overlay creation refused".into());
+            }
+            self.overlay_open = open;
+            Ok(())
+        }
+
+        pub fn step_frame(
+            &mut self,
+            params: &NeuralParams,
+            reset: bool,
+        ) -> Result<VideoResultHeader, String> {
+            let flags = build_frame_flags(
+                false,
+                params.split_pct,
+                params.fg_mult,
+                params.fg_lite,
+                true,
+            );
+            let idx = self.frame_index;
+            self.frame_index = self.frame_index.wrapping_add(1);
+            self.pts = self.pts.wrapping_add(1);
+
+            let fh = VideoFrameHeader {
+                magic: FRAME_MAGIC,
+                index: idx,
+                reset: u32::from(reset),
+                reserved: flags,
+                pts: self.pts,
+            };
+            {
+                let stdin = self
+                    .stdin
+                    .as_mut()
+                    .ok_or_else(|| "Worker stdin closed".to_owned())?;
+                stdin
+                    .write_all(as_bytes(&fh))
+                    .and_then(|_| stdin.write_all(&self.zero_motion))
+                    .and_then(|_| stdin.flush())
+                    .map_err(|e| format!("FRM1 send failed: {e}"))?;
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("Worker OUT1 timed out (15s)".into());
+                }
+                match self.rx.recv_timeout(rem) {
+                    Ok(WorkerReply::Out(out)) => {
+                        if params.fg_mult < 2 {
+                            FG_FPS_X10.store(0, Ordering::Relaxed);
+                            FG_LIVE_MULT.store(0, Ordering::Relaxed);
+                        }
+                        return Ok(out);
+                    }
+                    Ok(WorkerReply::Ack(_)) => continue,
+                    Ok(WorkerReply::Eof) => return Err("Worker exited unexpectedly".into()),
+                    Err(_) => return Err("Worker OUT1 timed out".into()),
+                }
+            }
+        }
+
+        pub fn close_gracefully(mut self) {
+            self.suspend_for_idle();
+            drop(self.stdin.take());
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(2500) {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                    Err(_) => break,
+                }
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    impl Drop for WorkerSession {
+        fn drop(&mut self) {
+            drop(self.stdin.take());
+            if let Ok(None) = self.child.try_wait() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
+
+    fn wait_ack(
+        rx: &Receiver<WorkerReply>,
+        expected_magic: u32,
+        timeout: Duration,
+    ) -> Result<VideoAck24, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("Timed out waiting for ack 0x{expected_magic:08X}"));
+            }
+            match rx.recv_timeout(rem) {
+                Ok(WorkerReply::Ack(ack)) if { ack.magic } == expected_magic => return Ok(ack),
+                Ok(WorkerReply::Ack(_)) | Ok(WorkerReply::Out(_)) => continue,
+                Ok(WorkerReply::Eof) => {
+                    return Err(format!("Worker closed before ack 0x{expected_magic:08X}"));
+                }
+                Err(_) => return Err(format!("Timed out waiting for ack 0x{expected_magic:08X}")),
+            }
+        }
+    }
+
+    fn desired_snapshot() -> NeuralParams {
+        ctl()
+            .0
+            .lock()
+            .map(|g| g.desired.clone())
+            .unwrap_or_else(|_| NeuralParams::from_config(&BoostConfig::default()))
+    }
+
+    fn resolve_effective_hdr(mode: Dlss5HdrMode) -> bool {
+        match mode {
+            Dlss5HdrMode::Auto => SWAPCHAIN_IS_HDR.load(Ordering::Acquire),
+            Dlss5HdrMode::ForceHdr10 => true,
+            Dlss5HdrMode::ForceSdr => false,
+        }
+    }
+
+    fn clear_live_metrics(phase: EnginePhase) {
+        ENGINE_PHASE.store(phase as u32, Ordering::Release);
+        NR_FPS_X10.store(0, Ordering::Relaxed);
+        FG_FPS_X10.store(0, Ordering::Relaxed);
+        FG_LIVE_MULT.store(0, Ordering::Relaxed);
+        RUNTIME_ACTIVE_FOR_CLARITY.store(false, Ordering::Release);
+    }
+
+    pub(super) fn supervisor_loop() {
+        let mut seq = 1u64;
+        let mut backoff_until: Option<Instant> = None;
+
+        while !STOP_REQUESTED.load(Ordering::Acquire) {
+            let desired = desired_snapshot();
+            if !desired.enabled {
+                clear_live_metrics(EnginePhase::Off);
+                set_status_text("Off — toggle ON in [Insert] -> DLSS 5 Neural Engine");
+                let (lock, cv) = ctl();
+                if let Ok(g) = lock.lock() {
+                    let _ = cv.wait_timeout(g, Duration::from_millis(250));
+                }
+                continue;
+            }
+
+            if let Some(until) = backoff_until
+                && Instant::now() < until
+            {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            backoff_until = None;
+
+            let Some(runtime_dir) = resolve_runtime_dir() else {
+                clear_live_metrics(EnginePhase::Unavailable);
+                set_status_text("Missing nvngx.dll / nvngx_dlssnr.dll in Larp\\M0ModMenu\\neural");
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            };
+
+            let hwnd_raw = TARGET_HWND.load(Ordering::Acquire);
+            if hwnd_raw == 0 {
+                clear_live_metrics(EnginePhase::WaitingWindow);
+                set_status_text("Waiting for Larp D3D12 window...");
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+            let hwnd = hwnd_raw as HWND;
+            let (origin, mon_size, mon_name) = query_monitor_info(hwnd);
+            let win_size = query_window_frame_size(hwnd);
+            let Some((init_w, init_h)) = (match desired.capture_mode {
+                Dlss5CaptureMode::DdaDisplay => mon_size.or(win_size),
+                Dlss5CaptureMode::WgcWindow => win_size.or(mon_size),
+            }) else {
+                clear_live_metrics(EnginePhase::WaitingWindow);
+                set_status_text("Waiting for visible Larp window...");
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            };
+
+            ENGINE_PHASE.store(EnginePhase::Starting as u32, Ordering::Release);
+            set_status_text(format!(
+                "Initializing DLSS 5 ({}x{} @ {}%, {})...",
+                init_w,
+                init_h,
+                desired.work_scale_pct,
+                desired.capture_mode.ini_val().to_ascii_uppercase()
+            ));
+            let effective_hdr = resolve_effective_hdr(desired.hdr_mode);
+            crate::config::append_boost_log(&format!(
+                "[DLSS5] Starting built-in headless engine from {} ({}x{}, cap={}, cap_fps={}, scale={}%, hdr={}, interval={}x, fg={}x, lite={})",
+                runtime_dir.display(),
+                init_w,
+                init_h,
+                desired.capture_mode.ini_val(),
+                desired.input_cap,
+                desired.work_scale_pct,
+                effective_hdr,
+                desired.nr_interval,
+                desired.fg_mult,
+                desired.fg_lite
+            ));
+
+            seq = seq.wrapping_add(1);
+            let mut sess = match WorkerSession::spawn_headless(
+                &runtime_dir,
+                &desired,
+                init_w,
+                init_h,
+                effective_hdr,
+                origin,
+                mon_name.as_deref(),
+                90,
+                seq,
+            ) {
+                Ok(s) => s,
+                Err(err) => {
+                    crate::config::append_boost_log(&format!("[DLSS5] Start error: {err}"));
+                    clear_live_metrics(EnginePhase::Error);
+                    set_status_text(err);
+                    backoff_until = Some(Instant::now() + Duration::from_secs(6));
+                    continue;
+                }
+            };
+
+            if let Err(err) = sess.attach_capture_and_overlay(hwnd, desired.capture_mode) {
+                crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
+                sess.close_gracefully();
+                clear_live_metrics(EnginePhase::Error);
+                set_status_text(err);
+                backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                continue;
+            }
+
+            let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+            ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
+            RUNTIME_ACTIVE_FOR_CLARITY.store(desired.pause_clarity, Ordering::Release);
+            set_status_text(format!(
+                "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                sess.full_w, sess.full_h, sess.work_w, sess.work_h, cap_tag
+            ));
+
+            let mut pacer = FramePacer::new();
+            let mut fps_win_start = Instant::now();
+            let mut fps_win_frames = 0u32;
+            let mut unfocused_since: Option<Instant> = None;
+            let mut pending_resize: Option<((u32, u32), Instant)> = None;
+            let mut last_size_poll = Instant::now();
+            let mut force_reset = true;
+            let mut loop_iter = 0u32;
+
+            // Hot loop: runs completely off Present thread with drift-resistant pacing!
+            loop {
+                if STOP_REQUESTED.load(Ordering::Acquire) {
+                    sess.close_gracefully();
+                    clear_live_metrics(EnginePhase::Off);
+                    return;
+                }
+
+                let cur = desired_snapshot();
+                if !cur.enabled {
+                    sess.close_gracefully();
+                    clear_live_metrics(EnginePhase::Off);
+                    set_status_text("Off");
+                    break;
+                }
+
+                RUNTIME_ACTIVE_FOR_CLARITY.store(cur.pause_clarity, Ordering::Release);
+
+                let want_hdr = resolve_effective_hdr(cur.hdr_mode);
+                if cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr) {
+                    ENGINE_PHASE.store(EnginePhase::Reconfiguring as u32, Ordering::Release);
+                    set_status_text("Applying Capture / HDR / Stabilizer / Interval change...");
+                    sess.close_gracefully();
+                    std::thread::sleep(Duration::from_millis(600));
+                    break;
+                }
+
+                if cur.needs_rnsz(&sess.active_params) {
+                    let fw = sess.full_w;
+                    let fh = sess.full_h;
+                    if let Err(err) = sess.reconfigure_rnsz(&cur, fw, fh, 10) {
+                        crate::config::append_boost_log(&format!("[DLSS5] RNSZ error: {err}"));
+                        sess.close_gracefully();
+                        clear_live_metrics(EnginePhase::Error);
+                        set_status_text(err);
+                        backoff_until = Some(Instant::now() + Duration::from_secs(4));
+                        break;
+                    }
+                    let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+                    set_status_text(format!(
+                        "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                        sess.full_w, sess.full_h, sess.work_w, sess.work_h, tag
+                    ));
+                } else {
+                    sess.active_params = cur.clone();
+                }
+
+                // Automatic Alt-Tab / Minimize guard (calm 2s debounce avoids Z-ROX/click flicker!):
+                // suspends BOTH overlay & capture at 0% GPU without tearing down NGX!
+                if !is_larp_foreground_and_visible(hwnd) {
+                    let since = *unfocused_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= Duration::from_millis(2000) {
+                        if sess.overlay_open || sess.capture_active {
+                            sess.suspend_for_idle();
+                            pacer.reset();
+                        }
+                        ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
+                        NR_FPS_X10.store(0, Ordering::Relaxed);
+                        FG_FPS_X10.store(0, Ordering::Relaxed);
+                        set_status_text("Alt-Tabbed (Paused — 0% GPU, instant resume)");
+                        std::thread::sleep(Duration::from_millis(60));
+                        continue;
+                    }
+                } else {
+                    unfocused_since = None;
+                    if !sess.overlay_open || !sess.capture_active {
+                        if let Err(err) = sess.attach_capture_and_overlay(hwnd, cur.capture_mode) {
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] Overlay resume failed: {err}"
+                            ));
+                            sess.close_gracefully();
+                            break;
+                        }
+                        sess.reassert_worker_power();
+                        pacer.reset();
+                        ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
+                        let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+                        set_status_text(format!(
+                            "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                            sess.full_w, sess.full_h, sess.work_w, sess.work_h, tag
+                        ));
+                        force_reset = true;
+                        fps_win_start = Instant::now();
+                        fps_win_frames = 0;
+                    }
+                }
+
+                // Debounced live resolution change detection (500 ms settle, >2px threshold).
+                if last_size_poll.elapsed() >= Duration::from_millis(500) {
+                    last_size_poll = Instant::now();
+                    let observed = if sess.using_dda {
+                        query_monitor_info(hwnd).1
+                    } else {
+                        query_window_frame_size(hwnd)
+                    };
+                    if let Some((rw, rh)) = observed {
+                        let diff = rw.abs_diff(sess.full_w).max(rh.abs_diff(sess.full_h));
+                        if diff > 2 {
+                            match pending_resize {
+                                Some((sz, t0)) if sz == (rw, rh) => {
+                                    if t0.elapsed() >= Duration::from_millis(500) {
+                                        pending_resize = None;
+                                        if sess.using_dda {
+                                            // Display mode changed: cleanly rebuild worker at new monitor res.
+                                            sess.close_gracefully();
+                                            std::thread::sleep(Duration::from_millis(400));
+                                            break;
+                                        }
+                                        sess.suspend_for_idle();
+                                        if let Err(err) =
+                                            sess.attach_capture_and_overlay(hwnd, cur.capture_mode)
+                                        {
+                                            crate::config::append_boost_log(&format!(
+                                                "[DLSS5] Resize reconfigure failed: {err}"
+                                            ));
+                                            sess.close_gracefully();
+                                            break;
+                                        }
+                                        force_reset = true;
+                                    }
+                                }
+                                _ => pending_resize = Some(((rw, rh), Instant::now())),
+                            }
+                        } else {
+                            pending_resize = None;
+                        }
+                    }
+                }
+
+                // Periodically re-assert Anti-EcoQoS so Windows 11 never demotes the worker.
+                loop_iter = loop_iter.wrapping_add(1);
+                if loop_iter % 30 == 0 {
+                    sess.reassert_worker_power();
+                }
+
+                let loop_start = Instant::now();
+                match sess.step_frame(&cur, force_reset) {
+                    Ok(out) => {
+                        force_reset = false;
+                        FRAMES_PROCESSED.fetch_add(1, Ordering::Relaxed);
+                        if (out.ok & OUT_STATUS_FRESH) != 0 {
+                            fps_win_frames += 1;
+                        } else {
+                            // Still/duplicate frame: yield calmly (8ms WGC, 4ms DDA) so we never spam FRM1!
+                            let idle_ms = if sess.using_dda { 4 } else { 8 };
+                            std::thread::sleep(Duration::from_millis(idle_ms));
+                        }
+                        let dt = fps_win_start.elapsed().as_secs_f32();
+                        if dt >= 0.75 {
+                            let fps = (fps_win_frames as f32) / dt;
+                            NR_FPS_X10.store(
+                                (fps * 10.0).round().clamp(0.0, 9999.0) as u32,
+                                Ordering::Relaxed,
+                            );
+                            fps_win_start = Instant::now();
+                            fps_win_frames = 0;
+                        }
+                        pacer.wait(cur.input_cap, loop_start);
+                    }
+                    Err(err) => {
+                        crate::config::append_boost_log(&format!("[DLSS5] Stream error: {err}"));
+                        sess.close_gracefully();
+                        clear_live_metrics(EnginePhase::Error);
+                        set_status_text(err);
+                        backoff_until = Some(Instant::now() + Duration::from_secs(4));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Headless non-intrusive smoke test (no overlay window opened!) used by `cargo test`.
+    #[cfg(test)]
+    pub(super) fn run_headless_cack_smoke_test() -> Result<(), String> {
+        let Some(dir) = resolve_runtime_dir() else {
+            return Ok(());
+        };
+        let params = NeuralParams::from_config(&BoostConfig::default());
+        let mut sess = WorkerSession::spawn_headless(
+            &dir,
+            &params,
+            640,
+            360,
+            false,
+            (0, 0),
+            None,
+            1,
+            999,
+        )?;
+        sess.arm_gray_and_motion()?;
+        assert_eq!(sess.full_w, 640);
+        assert_eq!(sess.full_h, 360);
+        sess.close_gracefully();
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+use win_impl::supervisor_loop;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_size_and_frame_flags_match_neuralscreen_protocol() {
+        // 1440p @ 65% -> 1664x936 (exact even work size for Boost Matched Residual Composite!)
+        assert_eq!(compute_work_size(2560, 1440, 65), (1664, 936));
+        assert_eq!(compute_work_size(2560, 1440, 100), (2560, 1440));
+        // 4K is always capped to <= 2560x1440 (NGX feature 18 ceiling).
+        let (w4k, h4k) = compute_work_size(3840, 2160, 100);
+        assert!(w4k <= WORK_MAX_W && h4k <= WORK_MAX_H);
+        assert_eq!((w4k, h4k), (2560, 1440));
+
+        // Frame flags bitpacking check: FG 6x + FG Lite + 50% Split Wipe.
+        let flags_6x = build_frame_flags(false, 50, 6, true, true);
+        assert_ne!(flags_6x & FRAME_FLAG_NO_COLOR, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_MOTION_SMALL, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_WORKER_SCENE, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_FG_EXPLICIT, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_FG_ENABLE, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_FG_LITE, 0);
+        // step = 6 - 2 = 4 -> low 2 bits = 0, high bit (0x8000) = 1.
+        assert_eq!((flags_6x >> 9) & 3, 0);
+        assert_ne!(flags_6x & FRAME_FLAG_FG_MULT_HIGH, 0);
+        // Split active -> EARLY_REPLY must be suppressed (as NeuralScreen requires).
+        assert_ne!(flags_6x & FRAME_FLAG_SPLIT, 0);
+        assert_eq!(flags_6x & FRAME_FLAG_EARLY_REPLY, 0);
+        assert_eq!((flags_6x >> 16) & 0xFFFF, 32768);
+
+        // FG 3x without split -> EARLY_REPLY enabled, step = 1 -> bits 9..10 == 1.
+        let flags_3x = build_frame_flags(false, 0, 3, false, true);
+        assert_ne!(flags_3x & FRAME_FLAG_EARLY_REPLY, 0);
+        assert_eq!((flags_3x >> 9) & 3, 1);
+        assert_eq!(flags_3x & FRAME_FLAG_FG_MULT_HIGH, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn headless_blackwell_cack_protocol_handshake_succeeds() {
+        // Verifies our Rust binary protocol spawns native nvngx.dll --live (zero windows!),
+        // completes D5V3 -> CACK (feature 18 created on Blackwell!), GRAY -> GAK, MOTS -> MACK,
+        // and shuts down cleanly via EOF!
+        if std::env::var("LARP_BOOST_RUN_LIVE_NR_TEST").ok().as_deref() == Some("1") {
+            win_impl::run_headless_cack_smoke_test().expect("headless DLSS 5 CACK handshake");
+        }
+    }
+}

@@ -1,0 +1,3164 @@
+//! Menyoo-DX12-inspired menu state machine for `larp-boost-dx12` (`v2.0.0`).
+//!
+//! 100% tailored to Larp (`larp.exe`, `options.ini`, `data\7952987A\settings.ini`,
+//! `series-x.cmd` / `series-s.cmd`, `fix-nvidia-heap.cmd`, `larp zip-logs`, and live F10 sync).
+
+use std::time::{Duration, Instant};
+
+use crate::config::{
+    BoostConfig, HardwareProfile, OPEN_VK_CHOICES, SmartPreset, resolve_stuff_dir, vk_display_name,
+};
+use crate::governor;
+use crate::injector;
+use crate::neural_engine;
+use crate::telemetry;
+
+pub const MAX_VISIBLE_ROWS: usize = 12;
+
+// Exact 1920x1080 canvas geometry shared with `render.rs` for pixel-accurate mouse hit-testing.
+pub const MENU_X: i32 = 44;
+pub const MENU_Y: i32 = 48;
+pub const MENU_W: i32 = 504;
+pub const MENU_BANNER_H: i32 = 76;
+pub const MENU_SUB_H: i32 = 32;
+pub const MENU_ROW_H: i32 = 38;
+pub const INFO_X: i32 = MENU_X + MENU_W + 14;
+pub const INFO_W: i32 = 388;
+
+// Segmented BOOST | TRAINER mode switcher inside the top-right banner.
+pub const TAB_BOOST_W: i32 = 76;
+pub const TAB_TRAINER_W: i32 = 104;
+pub const TAB_SWITCH_H: i32 = 24;
+pub const TAB_SWITCH_W: i32 = TAB_BOOST_W + TAB_TRAINER_W;
+pub const TAB_SWITCH_X: i32 = MENU_X + MENU_W - TAB_SWITCH_W - 14;
+pub const TAB_SWITCH_Y: i32 = MENU_Y + 12;
+
+#[derive(Clone, Debug)]
+pub enum DeferredIo {
+    None,
+    SaveIniSilent(BoostConfig),
+    SaveAndSyncOptionsSilent(BoostConfig, HardwareProfile),
+    SaveIniWithToast(BoostConfig),
+    SaveCustomSlot(BoostConfig, u8),
+    LoadCustomSlot(u8, HardwareProfile),
+    SyncLarpFiles(BoostConfig, HardwareProfile),
+    SyncAndRestartLarp(BoostConfig, HardwareProfile),
+    LaunchNvidiaHeapFix,
+    ZipSanitizedLogs,
+    LaunchNeuralScreen,
+    LaunchZroxMod,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmenuId {
+    Main,
+    Presets,
+    Dlss5Engine,
+    LiveGovernor,
+    EngineSpeedups,
+    VramManager,
+    VisualsQol,
+    HudThemes,
+    Diagnostics,
+
+    // Built-In GTA VI 1.0.2.1 Trainer (v4.0.0+)
+    TrainerHome,
+    TrainerPlayer,
+    TrainerProtagSwap,
+    TrainerMoney,
+    TrainerVehicles,
+    TrainerVehicleCustoms,
+    TrainerWeapons,
+    TrainerTeleport,
+    TrainerWorld,
+    TrainerPeds,
+    TrainerStatus,
+}
+
+impl SubmenuId {
+    #[inline]
+    pub fn is_trainer(self) -> bool {
+        matches!(
+            self,
+            Self::TrainerHome
+                | Self::TrainerPlayer
+                | Self::TrainerProtagSwap
+                | Self::TrainerMoney
+                | Self::TrainerVehicles
+                | Self::TrainerVehicleCustoms
+                | Self::TrainerWeapons
+                | Self::TrainerTeleport
+                | Self::TrainerWorld
+                | Self::TrainerPeds
+                | Self::TrainerStatus
+        )
+    }
+
+    #[inline]
+    pub fn is_root(self) -> bool {
+        matches!(self, Self::Main | Self::TrainerHome)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Main => "M0 MOD MENU",
+            Self::Presets => "PRESETS & AUTO",
+            Self::Dlss5Engine => "DLSS 5 ENGINE",
+            Self::LiveGovernor => "CPU & THREADS",
+            Self::EngineSpeedups => "ENGINE & NVME",
+            Self::VramManager => "VRAM & RT",
+            Self::VisualsQol => "VISUALS & INPUT",
+            Self::HudThemes => "HUD & THEMES",
+            Self::Diagnostics => "DIAGNOSTICS",
+            Self::TrainerHome => "M0 TRAINER",
+            Self::TrainerPlayer => "PLAYER & POWERS",
+            Self::TrainerProtagSwap => "PROTAGONIST SWAP",
+            Self::TrainerMoney => "MONEY & CASH",
+            Self::TrainerVehicles => "VEHICLE SPAWNER",
+            Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS",
+            Self::TrainerWeapons => "WEAPONS & FUN",
+            Self::TrainerTeleport => "TELEPORT ATLAS",
+            Self::TrainerWorld => "WORLD & WEATHER",
+            Self::TrainerPeds => "SQUAD & CHAOS",
+            Self::TrainerStatus => "TRAINER ENGINE",
+        }
+    }
+
+    pub fn breadcrumb(self) -> &'static str {
+        match self {
+            Self::Main => "M0 BOOST HOME  •  [TAB] TRAINER",
+            Self::Presets => "AUTO-TUNE, PRESETS & SLOTS",
+            Self::Dlss5Engine => "DLSS 5 NEURAL ENGINE",
+            Self::LiveGovernor => "CPU & THREAD GOVERNOR",
+            Self::EngineSpeedups => "ENGINE & DIRECTSTORAGE",
+            Self::VramManager => "VRAM & RAY TRACING",
+            Self::VisualsQol => "VISUALS & CONTROLS",
+            Self::HudThemes => "HUD & THEMES",
+            Self::Diagnostics => "HARDWARE & LIVE DIAGNOSTICS",
+            Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
+            Self::TrainerPlayer => "PLAYER & SUPERPOWERS",
+            Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  BUILT-IN",
+            Self::TrainerMoney => "STORY MODE CASH",
+            Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
+            Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS & MODS",
+            Self::TrainerWeapons => "ARSENAL & FUN GUNS",
+            Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
+            Self::TrainerWorld => "TIME, WEATHER & PHYSICS",
+            Self::TrainerPeds => "BODYGUARDS, NPCS & CHAOS",
+            Self::TrainerStatus => "HOOK & ENGINE STATUS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyMode {
+    LiveInstant,
+    PreDeviceAuto,
+    SyncSettings,
+    Action,
+    Info,
+}
+
+impl ApplyMode {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::LiveInstant => "LIVE",
+            Self::PreDeviceAuto => "AUTO ON LAUNCH",
+            Self::SyncSettings => "NEXT LAUNCH",
+            Self::Action => "ACTION",
+            Self::Info => "STATUS",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemRight {
+    None,
+    Submenu,
+    SubmenuBadge(String, bool),
+    Toggle(bool),
+    Value(String),
+    StatusOk(String, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemAction {
+    None,
+    OpenSubmenu(SubmenuId),
+    AutoTuneForHardware,
+    ApplyPreset(SmartPreset),
+    CycleF10PictureTarget,
+    SaveSlot(u8),
+    LoadSlot(u8),
+
+    // Built-In DLSS 5 Neural Rendering & FG Engine (v3.1.0)
+    ToggleDlss5Enabled,
+    ApplyDlss5Balanced,
+    ApplyDlss5MaxFps,
+    ApplyDlss5PostNrFg,
+    ApplyDlss5CinemaHdr,
+    CycleDlss5CaptureMode,
+    CycleDlss5InputCap,
+    CycleDlss5Profile,
+    CycleDlss5Style,
+    CycleDlss5Intensity,
+    CycleDlss5LocalTone,
+    CycleDlss5LocalStructure,
+    CycleDlss5SkinStructure,
+    CycleDlss5WorkScale,
+    CycleDlss5Interval,
+    ToggleDlss5Stabilizer,
+    CycleDlss5FgMult,
+    ToggleDlss5FgLite,
+    CycleDlss5SplitWipe,
+    CycleDlss5HdrMode,
+    ToggleDlss5PauseClarity,
+
+    // Live OS Governor
+    ToggleGovernor,
+    ToggleAudioGuard,
+    CycleRenderPriority,
+    CycleDstoragePriority,
+    CycleCompilerThrottle,
+    CycleProcessPriority,
+    ToggleEcoQos,
+    ToggleHighResTimer,
+    ToggleKeepAwake,
+    CycleFpsCap,
+    CycleKeepRamGb,
+
+    // Larp Engine & DirectStorage
+    ToggleInjectEnabled,
+    CyclePipelineWaitMs,
+    ToggleKeepDrawnPipelines,
+    ToggleTextureAtCache,
+    ToggleCopyMemo,
+    CyclePreloadThreads,
+    CyclePipelineHoldPrio,
+    CycleSubrenderWorkers,
+    CycleCoresMode,
+    CycleDstorageStaging,
+    CycleDstorageWorkers,
+    CycleDstorageCacheGb,
+
+    // VRAM & RT
+    ToggleAutoVram,
+    CycleStreamBudget,
+    CycleCardBudget,
+    CycleAliasShare,
+    CycleKeptMipsMb,
+    CycleRtPositionsMb,
+    ToggleMemoryOrphans,
+
+    // Visuals, DLSS, HDR & QoL
+    CycleNeuralClarity,
+    CycleDlssPreset,
+    CycleShadowReplace,
+    ToggleKeepGameTaa,
+    ToggleReflexSleep,
+    CycleDisplayMode,
+    CycleBorderlessFlip,
+    ToggleHdr,
+    ToggleStretch,
+    ToggleFgHudless,
+    ToggleFgPaceMade,
+    CyclePromptsMode,
+    CycleMouseCamera,
+    ToggleKeyboardDriving,
+    ToggleFlightMouse,
+    ToggleDsTriggers,
+    ToggleTrainerCompat,
+    ToggleAutoLaunchZrox,
+    ToggleLarpPerfBoot,
+    LaunchNeuralScreen,
+    LaunchZroxMod,
+
+    // HUD & Themes
+    ToggleHud,
+    ToggleHudSparkline,
+    CycleHudCorner,
+    CycleTheme,
+    ToggleImpactCard,
+    CycleOpenHotkey,
+    ToggleQuickHotkeys,
+    ToggleMouseNav,
+
+    // Disk / Restart / Maintenance
+    SaveConfig,
+    SyncLarpFiles,
+    SyncAndRestart,
+    LaunchNvidiaHeapFix,
+    ZipSanitizedLogs,
+    ResetStutters,
+
+    // Built-In GTA VI Trainer (v4.0.0)
+    Trainer(crate::trainer_ui::TrainerAction),
+}
+
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub label: String,
+    pub right: ItemRight,
+    pub action: ItemAction,
+    pub is_divider: bool,
+    pub mode: ApplyMode,
+    pub impact: &'static str,
+    pub detail: String,
+}
+
+impl MenuItem {
+    pub(crate) fn divider(title: &str) -> Self {
+        Self {
+            label: title.to_owned(),
+            right: ItemRight::None,
+            action: ItemAction::None,
+            is_divider: true,
+            mode: ApplyMode::Info,
+            impact: "",
+            detail: String::new(),
+        }
+    }
+
+    pub(crate) fn submenu(
+        label: &str,
+        target: SubmenuId,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::Submenu,
+            action: ItemAction::OpenSubmenu(target),
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn submenu_badge(
+        label: &str,
+        target: SubmenuId,
+        badge: impl Into<String>,
+        ok: bool,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::SubmenuBadge(badge.into(), ok),
+            action: ItemAction::OpenSubmenu(target),
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn toggle(
+        label: &str,
+        on: bool,
+        action: ItemAction,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::Toggle(on),
+            action,
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn value(
+        label: &str,
+        val: impl Into<String>,
+        action: ItemAction,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::Value(val.into()),
+            action,
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn action_btn(
+        label: &str,
+        action: ItemAction,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::None,
+            action,
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn status(
+        label: &str,
+        val: impl Into<String>,
+        ok: bool,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::StatusOk(val.into(), ok),
+            action: ItemAction::None,
+            is_divider: false,
+            mode: ApplyMode::Info,
+            impact,
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub text: String,
+    pub accent_ok: bool,
+    pub expires_at: Instant,
+}
+
+pub struct BoostMenuState {
+    pub open: bool,
+    pub cfg: BoostConfig,
+    pub hw: HardwareProfile,
+    pub submenu: SubmenuId,
+    pub stack: Vec<(SubmenuId, usize)>,
+    pub cursor: usize,
+    pub items: Vec<MenuItem>,
+    pub dirty_ui: bool,
+    pub toast: Option<Toast>,
+    pub last_diag_refresh: Instant,
+    pub slot_saved: [bool; 5],
+    pub restart_needed: bool,
+    pub pending_first_boot_tune: bool,
+    pub trainer: crate::trainer_ui::TrainerUiState,
+    pub ghost_preview_hash: u64,
+}
+
+impl BoostMenuState {
+    pub fn new(cfg: BoostConfig, hw: HardwareProfile) -> Self {
+        Self::new_with_boot_flag(cfg, hw, false)
+    }
+
+    pub fn new_with_boot_flag(
+        cfg: BoostConfig,
+        hw: HardwareProfile,
+        pending_first_boot_tune: bool,
+    ) -> Self {
+        let show_toast = cfg.auto_open_banner_toast;
+        let open_name = vk_display_name(cfg.open_vk);
+        let stuff = resolve_stuff_dir();
+        let slot_saved = [
+            BoostConfig::slot_exists(&stuff, 1),
+            BoostConfig::slot_exists(&stuff, 2),
+            BoostConfig::slot_exists(&stuff, 3),
+            BoostConfig::slot_exists(&stuff, 4),
+            BoostConfig::slot_exists(&stuff, 5),
+        ];
+        let mut st = Self {
+            open: false,
+            cfg,
+            hw,
+            submenu: SubmenuId::Main,
+            stack: Vec::new(),
+            cursor: 0,
+            items: Vec::new(),
+            dirty_ui: true,
+            toast: show_toast.then(|| Toast {
+                text: format!(
+                    "M0 Mod Menu v{}  •  [{}] Menu  •  [F4] Trainer  •  [F6] Waypoint",
+                    env!("CARGO_PKG_VERSION"),
+                    open_name,
+                ),
+                accent_ok: true,
+                expires_at: Instant::now() + Duration::from_secs(7),
+            }),
+            last_diag_refresh: Instant::now(),
+            slot_saved,
+            restart_needed: false,
+            pending_first_boot_tune,
+            trainer: crate::trainer_ui::TrainerUiState::default(),
+            ghost_preview_hash: 0,
+        };
+        st.rebuild_items();
+        st
+    }
+
+    /// Automatically calibrates M0 Mod Menu on first launch (or when user upgrades/swaps GPU
+    /// while using the Smart Auto-Tuned profile) once real DXGI GPU/VRAM info arrives.
+    pub fn maybe_apply_first_boot_auto_tune(&mut self) -> bool {
+        if self.hw.vram_mb == 0 {
+            return false;
+        }
+        let gpu_changed = self.cfg.active_profile
+            == crate::config::ActiveProfile::Template(SmartPreset::SmartBalanced)
+            && !self.cfg.auto_tuned_gpu.eq_ignore_ascii_case(&self.hw.gpu_name);
+        if !self.pending_first_boot_tune && !gpu_changed {
+            return false;
+        }
+        self.pending_first_boot_tune = false;
+        let hw_clone = self.hw.clone();
+        self.cfg.apply_hardware_auto_tune(&hw_clone);
+        let open_name = vk_display_name(self.cfg.open_vk);
+        if self.cfg.auto_open_banner_toast {
+            self.toast = Some(Toast {
+                text: format!(
+                    "M0 v{} Auto-Tuned: {}  •  [{}] Menu  •  [F4] Trainer",
+                    env!("CARGO_PKG_VERSION"),
+                    self.hw.hardware_summary(),
+                    open_name,
+                ),
+                accent_ok: true,
+                expires_at: Instant::now() + Duration::from_secs(8),
+            });
+        }
+        self.rebuild_items();
+        self.dirty_ui = true;
+        true
+    }
+
+    pub fn needs_restart(&self) -> bool {
+        if self.restart_needed {
+            return true;
+        }
+        if injector::is_larp_process() && self.hw.is_nvidia && !injector::cached_nv_heap_status().ok {
+            return true;
+        }
+        false
+    }
+
+    pub fn refresh_slot_flags(&mut self) {
+        let stuff = resolve_stuff_dir();
+        self.slot_saved = [
+            BoostConfig::slot_exists(&stuff, 1),
+            BoostConfig::slot_exists(&stuff, 2),
+            BoostConfig::slot_exists(&stuff, 3),
+            BoostConfig::slot_exists(&stuff, 4),
+            BoostConfig::slot_exists(&stuff, 5),
+        ];
+    }
+
+    pub fn push_toast(&mut self, text: impl Into<String>, accent_ok: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            accent_ok,
+            expires_at: Instant::now() + Duration::from_secs(4),
+        });
+        self.dirty_ui = true;
+    }
+
+    pub fn toggle_open(&mut self) {
+        if self.open && self.submenu.is_trainer() {
+            self.switch_mode_tab(false);
+            return;
+        }
+        self.open = !self.open;
+        if self.open {
+            if self.submenu.is_trainer() {
+                self.submenu = SubmenuId::Main;
+                self.stack.clear();
+                self.cursor = 0;
+            }
+            self.refresh_slot_flags();
+            self.rebuild_items();
+        } else {
+            self.sync_vehicle_preview();
+        }
+        self.dirty_ui = true;
+    }
+
+    pub fn toggle_trainer(&mut self) {
+        if self.open && self.submenu.is_trainer() {
+            self.open = false;
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+            return;
+        }
+        self.open = true;
+        self.stack.clear();
+        self.submenu = SubmenuId::TrainerHome;
+        self.cursor = 0;
+        m0_trainer_engine::poll_telemetry_if_due();
+        self.rebuild_items();
+        self.dirty_ui = true;
+    }
+
+    pub fn switch_mode_tab(&mut self, to_trainer: bool) {
+        let cur_is_trainer = self.submenu.is_trainer();
+        if cur_is_trainer == to_trainer {
+            if !self.submenu.is_root() {
+                self.stack.clear();
+                self.submenu = if to_trainer {
+                    SubmenuId::TrainerHome
+                } else {
+                    SubmenuId::Main
+                };
+                self.cursor = 0;
+                self.rebuild_items();
+                self.dirty_ui = true;
+            }
+            return;
+        }
+        self.stack.clear();
+        self.submenu = if to_trainer {
+            m0_trainer_engine::poll_telemetry_if_due();
+            SubmenuId::TrainerHome
+        } else {
+            self.refresh_slot_flags();
+            SubmenuId::Main
+        };
+        self.cursor = 0;
+        self.rebuild_items();
+        self.dirty_ui = true;
+    }
+
+    pub fn hit_test_mode_tabs(&self, cx: i32, cy: i32) -> Option<bool> {
+        if !self.open || !self.cfg.mouse_nav {
+            return None;
+        }
+        if cy < TAB_SWITCH_Y - 2 || cy > TAB_SWITCH_Y + TAB_SWITCH_H + 2 {
+            return None;
+        }
+        if cx >= TAB_SWITCH_X && cx < TAB_SWITCH_X + TAB_BOOST_W {
+            return Some(false);
+        }
+        if cx >= TAB_SWITCH_X + TAB_BOOST_W && cx <= TAB_SWITCH_X + TAB_SWITCH_W {
+            return Some(true);
+        }
+        None
+    }
+
+    pub fn selected_item(&self) -> Option<&MenuItem> {
+        self.items.get(self.cursor)
+    }
+
+    pub fn selected_vehicle_hash(&self) -> Option<u64> {
+        match self.selected_item()?.action {
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::SpawnVehicle(h64)) if h64 != 0 => {
+                Some(h64)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn sync_vehicle_preview(&mut self) {
+        let wanted = if self.open {
+            self.selected_vehicle_hash().unwrap_or(0)
+        } else {
+            0
+        };
+        crate::veh_preview::request_vehicle(wanted);
+
+        let want_ghost = if self.trainer.veh_ghost_preview {
+            wanted
+        } else {
+            0
+        };
+        if want_ghost != self.ghost_preview_hash {
+            self.ghost_preview_hash = want_ghost;
+            if want_ghost != 0 {
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::SetGhostPreviewTarget {
+                        hash64: want_ghost,
+                    },
+                );
+            } else {
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::ClearGhostVehiclePreview,
+                );
+            }
+        }
+    }
+
+    pub fn visible_window(&self) -> (usize, usize) {
+        let total = self.items.len();
+        let vis = total.min(MAX_VISIBLE_ROWS);
+        let mut start = 0usize;
+        if total > MAX_VISIBLE_ROWS {
+            let half = MAX_VISIBLE_ROWS / 2;
+            if self.cursor > half {
+                start = (self.cursor - half).min(total - MAX_VISIBLE_ROWS);
+            }
+        }
+        (start, (start + vis).min(total))
+    }
+
+    pub fn hit_test_canvas(&self, cx: i32, cy: i32) -> Option<usize> {
+        if !self.open || !self.cfg.mouse_nav {
+            return None;
+        }
+        if cx < MENU_X || cx >= MENU_X + MENU_W {
+            return None;
+        }
+        let body_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H + 3;
+        let (start, end) = self.visible_window();
+        let body_h = (end - start) as i32 * MENU_ROW_H;
+        if cy < body_y || cy >= body_y + body_h {
+            return None;
+        }
+        let slot = ((cy - body_y) / MENU_ROW_H) as usize;
+        let idx = start + slot;
+        if idx < end && !self.items[idx].is_divider {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    pub fn hit_test_back_button(&self, cx: i32, cy: i32) -> bool {
+        if !self.open || !self.cfg.mouse_nav || self.submenu.is_root() {
+            return false;
+        }
+        let sub_y = MENU_Y + MENU_BANNER_H;
+        cx >= MENU_X + 10
+            && cx <= MENU_X + 94
+            && cy >= sub_y + 2
+            && cy <= sub_y + MENU_SUB_H - 2
+    }
+
+    /// On a `‹ Value ›` row, clicking the left portion of the value steps `-1` and clicking
+    /// the right portion (or the label) steps `+1` — super intuitive mouse adjustment!
+    pub fn hit_test_value_click_delta(&self, cx: i32, idx: usize) -> i32 {
+        if let Some(item) = self.items.get(idx)
+            && matches!(item.right, ItemRight::Value(_))
+        {
+            let right_edge = MENU_X + MENU_W - 14;
+            let left_zone_start = right_edge - 176;
+            let split_mid = right_edge - 88;
+            if cx >= left_zone_start && cx < split_mid {
+                return -1;
+            }
+            return 1;
+        }
+        0
+    }
+
+    pub fn is_inside_menu_card(&self, cx: i32, cy: i32) -> bool {
+        if !self.open {
+            return false;
+        }
+        let (start, end) = self.visible_window();
+        let total_h = MENU_BANNER_H + MENU_SUB_H + (end - start) as i32 * MENU_ROW_H + 36;
+        let in_main =
+            cx >= MENU_X && cx <= MENU_X + MENU_W && cy >= MENU_Y && cy <= MENU_Y + total_h;
+        let in_impact = self.cfg.show_impact_card
+            && self.selected_item().is_some()
+            && cx >= INFO_X
+            && cx <= INFO_X + INFO_W
+            && cy >= MENU_Y
+            && cy <= MENU_Y + 480;
+        in_main || in_impact
+    }
+
+    pub fn on_mouse_hover(&mut self, cx: i32, cy: i32) {
+        if let Some(idx) = self.hit_test_canvas(cx, cy)
+            && idx != self.cursor
+        {
+            self.cursor = idx;
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+        }
+    }
+
+    pub fn selectable_counts(&self) -> (usize, usize) {
+        let mut total = 0usize;
+        let mut current = 0usize;
+        for (i, item) in self.items.iter().enumerate() {
+            if !item.is_divider {
+                total += 1;
+                if i == self.cursor {
+                    current = total;
+                }
+            }
+        }
+        (current, total)
+    }
+
+    pub fn move_cursor(&mut self, delta: i32) {
+        if self.items.is_empty() {
+            return;
+        }
+        let len = self.items.len() as i32;
+        let step = if delta >= 0 { 1 } else { -1 };
+        let mut idx = (self.cursor as i32).clamp(0, len - 1);
+        for _ in 0..len {
+            idx = (idx + step).rem_euclid(len);
+            if !self.items[idx as usize].is_divider {
+                self.cursor = idx as usize;
+                self.sync_vehicle_preview();
+                self.dirty_ui = true;
+                return;
+            }
+        }
+    }
+
+    pub fn move_page(&mut self, down: bool) {
+        let steps = (MAX_VISIBLE_ROWS / 2).max(3);
+        let len = self.items.len();
+        if len == 0 {
+            return;
+        }
+        let mut idx = self.cursor;
+        for _ in 0..steps {
+            if down {
+                if idx + 1 >= len {
+                    break;
+                }
+                idx += 1;
+            } else {
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+            }
+            if !self.items[idx].is_divider {
+                self.cursor = idx;
+            }
+        }
+        self.sync_vehicle_preview();
+        self.dirty_ui = true;
+    }
+
+    pub fn move_edge(&mut self, to_end: bool) {
+        if self.items.is_empty() {
+            return;
+        }
+        if to_end {
+            if let Some(i) = self.items.iter().rposition(|it| !it.is_divider) {
+                self.cursor = i;
+                self.sync_vehicle_preview();
+                self.dirty_ui = true;
+            }
+        } else if let Some(i) = self.items.iter().position(|it| !it.is_divider) {
+            self.cursor = i;
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+        }
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some((prev_sub, prev_cur)) = self.stack.pop() {
+            self.submenu = prev_sub;
+            self.cursor = prev_cur;
+            self.rebuild_items();
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+        } else {
+            self.open = false;
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+        }
+    }
+
+    pub fn cycle_quick_preset(&mut self) -> DeferredIo {
+        let cur_idx = match self.cfg.active_profile {
+            crate::config::ActiveProfile::Template(p) => SmartPreset::CYCLE_ORDER
+                .iter()
+                .position(|&x| x == p)
+                .map(|i| (i + 1) % SmartPreset::CYCLE_ORDER.len())
+                .unwrap_or(0),
+            _ => 0,
+        };
+        let next_preset = SmartPreset::CYCLE_ORDER[cur_idx];
+        self.cfg.apply_preset(next_preset, &self.hw);
+        self.restart_needed = true;
+        governor::update_config(&self.cfg);
+        neural_engine::update_config(&self.cfg);
+        self.rebuild_items();
+        self.push_toast(
+            format!(
+                "Preset: {} — options.ini synced (Restart if engine switches changed)!",
+                next_preset.name()
+            ),
+            true,
+        );
+        DeferredIo::SaveAndSyncOptionsSilent(self.cfg.clone(), self.hw.clone())
+    }
+
+    pub fn activate(&mut self, delta: i32) -> DeferredIo {
+        let Some((action, item_mode)) = self.items.get(self.cursor).map(|it| (it.action, it.mode))
+        else {
+            return DeferredIo::None;
+        };
+        let mut save_auto = false;
+        let mut wake_gov = false;
+        let mut wake_dlss5 = false;
+        let mut custom_tweaked = false;
+        let mut io = DeferredIo::None;
+
+        match action {
+            ItemAction::None => return DeferredIo::None,
+            ItemAction::OpenSubmenu(target) => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.stack.push((self.submenu, self.cursor));
+                self.submenu = target;
+                self.cursor = 0;
+                self.refresh_slot_flags();
+                self.rebuild_items();
+                self.dirty_ui = true;
+                return DeferredIo::None;
+            }
+            ItemAction::AutoTuneForHardware => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                let hw_clone = self.hw.clone();
+                self.cfg.apply_hardware_auto_tune(&hw_clone);
+                self.restart_needed = true;
+                save_auto = true;
+                wake_gov = true;
+                wake_dlss5 = true;
+                self.push_toast(
+                    format!(
+                        "M0 Auto-Tuned for {} ({}) — synced options.ini!",
+                        self.hw.hardware_summary(),
+                        self.hw.recommended_upscaler().to_ascii_uppercase(),
+                    ),
+                    true,
+                );
+            }
+            ItemAction::ApplyPreset(preset) => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.apply_preset(preset, &self.hw);
+                self.restart_needed = true;
+                save_auto = true;
+                wake_gov = true;
+                wake_dlss5 = true;
+                self.push_toast(
+                    format!(
+                        "Template '{}' selected — click 'Sync & Restart Larp Now' to apply!",
+                        preset.name()
+                    ),
+                    true,
+                );
+            }
+            ItemAction::CycleF10PictureTarget => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.f10_picture_target = self.cfg.f10_picture_target.next(d);
+                self.restart_needed = true;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::SaveSlot(slot) => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.active_profile = crate::config::ActiveProfile::CustomSlot(slot);
+                io = DeferredIo::SaveCustomSlot(self.cfg.clone(), slot);
+            }
+            ItemAction::LoadSlot(slot) => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::LoadCustomSlot(slot, self.hw.clone());
+            }
+
+            // --- Built-In DLSS 5 Neural Rendering & FG Engine (v3.1.0) ---
+            ItemAction::ToggleDlss5Enabled => {
+                self.cfg.dlss5_enabled = !self.cfg.dlss5_enabled;
+                wake_dlss5 = true;
+                save_auto = true;
+                let on = self.cfg.dlss5_enabled;
+                self.push_toast(
+                    if on {
+                        "Built-In DLSS 5 Engine STARTING — DDA 10-bit FP16 + Anti-EcoQoS!"
+                    } else {
+                        "Built-In DLSS 5 Engine STOPPED"
+                    },
+                    true,
+                );
+            }
+            ItemAction::ApplyDlss5PostNrFg => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                // Exact 1:1 match to classic smooth external NeuralScreen (Faithful + Natural Style + Full Quality 3x FG)
+                self.cfg.dlss5_enabled = true;
+                self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
+                self.cfg.dlss5_input_cap = 60;
+                self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
+                self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
+                self.cfg.dlss5_work_scale_pct = 65;
+                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_stabilizer = true;
+                self.cfg.dlss5_fg_mult = 3;
+                self.cfg.dlss5_fg_lite = false;
+                self.cfg.dlss5_split_pct = 0;
+                self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
+                self.cfg.dlss5_pause_clarity = true;
+                wake_dlss5 = true;
+                save_auto = true;
+                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
+                if f10_fg >= 2 {
+                    self.push_toast(
+                        format!("Classic Smooth 3x FG ON — Tip: set F10 Frame Gen OFF (now {f10_fg}x) for best pacing!"),
+                        false,
+                    );
+                } else {
+                    self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + 60 Cap + Faithful + Full Quality 3x FG!)", true);
+                }
+            }
+            ItemAction::ApplyDlss5Balanced => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.dlss5_enabled = true;
+                self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
+                self.cfg.dlss5_input_cap = 60;
+                self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Natural);
+                self.cfg.dlss5_work_scale_pct = 65;
+                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_stabilizer = true;
+                self.cfg.dlss5_fg_mult = 3;
+                self.cfg.dlss5_fg_lite = false;
+                self.cfg.dlss5_split_pct = 0;
+                self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
+                self.cfg.dlss5_pause_clarity = true;
+                wake_dlss5 = true;
+                save_auto = true;
+                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
+                if f10_fg >= 2 {
+                    self.push_toast(
+                        format!("Natural + 3x FG ON — Tip: turn F10 Frame Gen OFF (now {f10_fg}x) to avoid double-FG!"),
+                        false,
+                    );
+                } else {
+                    self.push_toast("DLSS 5 Natural + Full Quality 3x FG active (DDA 10-bit + 60 Cap!)", true);
+                }
+            }
+            ItemAction::ApplyDlss5MaxFps => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                // NR-Only mode: ideal when keeping Larp's F10 HUD-Free FG active (zero double-FG!)
+                self.cfg.dlss5_enabled = true;
+                self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
+                self.cfg.dlss5_input_cap = 60;
+                self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
+                self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
+                self.cfg.dlss5_work_scale_pct = 65;
+                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_stabilizer = true;
+                self.cfg.dlss5_fg_mult = 0;
+                self.cfg.dlss5_fg_lite = false;
+                self.cfg.dlss5_split_pct = 0;
+                self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
+                self.cfg.dlss5_pause_clarity = true;
+                wake_dlss5 = true;
+                save_auto = true;
+                self.push_toast("DLSS 5 NR-Only active (DDA 10-bit + 60 Cap — zero double-FG with F10!)", true);
+            }
+            ItemAction::ApplyDlss5CinemaHdr => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.dlss5_enabled = true;
+                self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
+                self.cfg.dlss5_input_cap = 60;
+                self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Cinematic);
+                self.cfg.dlss5_work_scale_pct = 75;
+                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_stabilizer = true;
+                self.cfg.dlss5_fg_mult = 3;
+                self.cfg.dlss5_fg_lite = false;
+                self.cfg.dlss5_split_pct = 0;
+                self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
+                self.cfg.dlss5_pause_clarity = true;
+                wake_dlss5 = true;
+                save_auto = true;
+                self.push_toast("DLSS 5 Cinema HDR + 3x FG active (DDA 10-bit + 75% Boost!)", true);
+            }
+            ItemAction::CycleDlss5CaptureMode => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss5_capture_mode = self.cfg.dlss5_capture_mode.next(d);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5InputCap => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 30, 45, 60, 90, 120];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_input_cap)
+                    .unwrap_or(3) as i32;
+                self.cfg.dlss5_input_cap =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5Profile => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = self.cfg.dlss5_profile.next(d);
+                self.cfg.apply_dlss5_profile(next);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5Style => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss5_style = self.cfg.dlss5_style.next(d);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5Intensity => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [30u32, 50, 70, 85, 100];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_intensity_pct)
+                    .unwrap_or(4) as i32;
+                self.cfg.dlss5_intensity_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LocalTone => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 25, 50, 75, 90, 120, 150];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_local_tone_pct)
+                    .unwrap_or(2) as i32;
+                self.cfg.dlss5_local_tone_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LocalStructure => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [25u32, 50, 75, 100, 125, 150, 175];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_local_structure_pct)
+                    .unwrap_or(3) as i32;
+                self.cfg.dlss5_local_structure_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5SkinStructure => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [-100i32, 50, 100, 150];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_skin_structure_pct)
+                    .unwrap_or(0) as i32;
+                self.cfg.dlss5_skin_structure_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5WorkScale => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [50u32, 55, 65, 75, 85, 100];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_work_scale_pct)
+                    .unwrap_or(2) as i32;
+                self.cfg.dlss5_work_scale_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5Interval => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [1u32, 2, 3];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_nr_interval)
+                    .unwrap_or(0) as i32;
+                self.cfg.dlss5_nr_interval =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDlss5Stabilizer => {
+                self.cfg.dlss5_stabilizer = !self.cfg.dlss5_stabilizer;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5FgMult => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 2, 3, 4, 5, 6];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_fg_mult)
+                    .unwrap_or(0) as i32;
+                self.cfg.dlss5_fg_mult =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+                if self.cfg.dlss5_fg_mult >= 2
+                    && let Some(f10) = injector::active_framegen_multiplier()
+                    && f10 >= 2
+                {
+                    self.push_toast(
+                        format!("Heads-up: Larp F10 FG is {f10}x ON — turn F10 FG OFF to prevent double-FG!"),
+                        false,
+                    );
+                }
+            }
+            ItemAction::ToggleDlss5FgLite => {
+                self.cfg.dlss5_fg_lite = !self.cfg.dlss5_fg_lite;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5SplitWipe => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 25, 50, 75];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dlss5_split_pct)
+                    .unwrap_or(0) as i32;
+                self.cfg.dlss5_split_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5HdrMode => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss5_hdr_mode = self.cfg.dlss5_hdr_mode.next(d);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDlss5PauseClarity => {
+                self.cfg.dlss5_pause_clarity = !self.cfg.dlss5_pause_clarity;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+
+            // --- Live OS Governor ---
+            ItemAction::ToggleGovernor => {
+                self.cfg.governor_enabled = !self.cfg.governor_enabled;
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleAudioGuard => {
+                self.cfg.audio_guard_xma = !self.cfg.audio_guard_xma;
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleRenderPriority => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [-1i32, 0, 1, 2];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.render_thread_priority)
+                    .unwrap_or(2) as i32;
+                self.cfg.render_thread_priority =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDstoragePriority => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [-1i32, 0, 1];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dstorage_thread_priority)
+                    .unwrap_or(1) as i32;
+                self.cfg.dstorage_thread_priority =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleCompilerThrottle => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.compiler_throttle = self.cfg.compiler_throttle.next(d);
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleProcessPriority => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.process_priority = self.cfg.process_priority.next(d);
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleEcoQos => {
+                self.cfg.disable_eco_qos = !self.cfg.disable_eco_qos;
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleHighResTimer => {
+                self.cfg.high_res_timer_1ms = !self.cfg.high_res_timer_1ms;
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleKeepAwake => {
+                self.cfg.keep_awake = !self.cfg.keep_awake;
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleFpsCap => {
+                let d = if delta == 0 { 1 } else { delta };
+                let caps = [0u32, 24, 30, 40, 45, 60, 90, 120, 144];
+                let pos = caps
+                    .iter()
+                    .position(|&c| c == self.cfg.fps_cap)
+                    .unwrap_or(0) as i32;
+                self.cfg.fps_cap = caps[(pos + d).rem_euclid(caps.len() as i32) as usize];
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::CycleKeepRamGb => {
+                let d = if delta == 0 { 1 } else { delta };
+                let opts = [0u32, 8, 12, 16, 20];
+                let pos = opts
+                    .iter()
+                    .position(|&g| g == self.cfg.keep_ram_gb)
+                    .unwrap_or(0) as i32;
+                self.cfg.keep_ram_gb = opts[(pos + d).rem_euclid(opts.len() as i32) as usize];
+                custom_tweaked = true;
+                wake_gov = true;
+                save_auto = true;
+            }
+
+            // --- Larp Engine & DirectStorage ---
+            ItemAction::ToggleInjectEnabled => {
+                self.cfg.inject_enabled = !self.cfg.inject_enabled;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CyclePipelineWaitMs => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 4, 8, 12, 16];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.pipeline_wait_ms)
+                    .unwrap_or(2) as i32;
+                self.cfg.pipeline_wait_ms = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleKeepDrawnPipelines => {
+                self.cfg.keep_drawn_pipelines = !self.cfg.keep_drawn_pipelines;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleTextureAtCache => {
+                self.cfg.texture_at_cache = !self.cfg.texture_at_cache;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleCopyMemo => {
+                self.cfg.copy_memo = !self.cfg.copy_memo;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CyclePreloadThreads => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.preload_threads = self.cfg.preload_threads.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CyclePipelineHoldPrio => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.pipeline_hold_prio = self.cfg.pipeline_hold_prio.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleSubrenderWorkers => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.subrender_workers = self.cfg.subrender_workers.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleCoresMode => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.cores_mode = self.cfg.cores_mode.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDstorageStaging => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [32u32, 64, 128, 256, 512];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dstorage_staging_mb)
+                    .unwrap_or(1) as i32;
+                self.cfg.dstorage_staging_mb =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDstorageWorkers => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 4, 6, 8, 12, 16];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dstorage_workers)
+                    .unwrap_or(0) as i32;
+                self.cfg.dstorage_workers = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDstorageCacheGb => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [32u32, 64, 128, 256];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.dstorage_cache_gb)
+                    .unwrap_or(1) as i32;
+                self.cfg.dstorage_cache_gb =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+
+            // --- VRAM & RT ---
+            ItemAction::ToggleAutoVram => {
+                self.cfg.auto_vram_tuning = !self.cfg.auto_vram_tuning;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleStreamBudget => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 1500, 2000, 2500, 3000, 4000, 5000, 6000];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.stream_budget_mb)
+                    .unwrap_or(0) as i32;
+                self.cfg.stream_budget_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg.auto_vram_tuning = false;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleCardBudget => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 6144, 8192, 10240, 12288, 14336];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.card_budget_mb)
+                    .unwrap_or(0) as i32;
+                self.cfg.card_budget_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleAliasShare => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.alias_share = self.cfg.alias_share.next(d);
+                self.cfg.auto_vram_tuning = false;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleKeptMipsMb => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 512, 1024, 2048];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.kept_mips_mb)
+                    .unwrap_or(0) as i32;
+                self.cfg.kept_mips_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleRtPositionsMb => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 512, 1024, 1536, 2048, 3072, 4095];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.rt_positions_mb)
+                    .unwrap_or(0) as i32;
+                self.cfg.rt_positions_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleMemoryOrphans => {
+                self.cfg.memory_orphans = !self.cfg.memory_orphans;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+
+            // --- Visuals, DLSS, HDR & QoL ---
+            ItemAction::CycleNeuralClarity => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.neural_clarity = self.cfg.neural_clarity.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlssPreset => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss_preset = self.cfg.dlss_preset.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleShadowReplace => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.nvidia_shadow_replace = self.cfg.nvidia_shadow_replace.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleKeepGameTaa => {
+                self.cfg.keep_game_taa = !self.cfg.keep_game_taa;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleReflexSleep => {
+                self.cfg.reflex_sleep = !self.cfg.reflex_sleep;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDisplayMode => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.display_mode = self.cfg.display_mode.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleBorderlessFlip => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.borderless_flip = self.cfg.borderless_flip.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleHdr => {
+                self.cfg.hdr_enabled = !self.cfg.hdr_enabled;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleStretch => {
+                self.cfg.stretch_aspect = !self.cfg.stretch_aspect;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleFgHudless => {
+                self.cfg.fg_hudless = !self.cfg.fg_hudless;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleFgPaceMade => {
+                self.cfg.fg_pace_made = !self.cfg.fg_pace_made;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CyclePromptsMode => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.prompts_mode = self.cfg.prompts_mode.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleMouseCamera => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.mouse_camera = self.cfg.mouse_camera.next(d);
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleKeyboardDriving => {
+                self.cfg.keyboard_driving = !self.cfg.keyboard_driving;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleFlightMouse => {
+                self.cfg.flight_mouse = !self.cfg.flight_mouse;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDsTriggers => {
+                self.cfg.ds_triggers = !self.cfg.ds_triggers;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleTrainerCompat => {
+                self.cfg.trainer_compat = !self.cfg.trainer_compat;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleAutoLaunchZrox => {
+                self.cfg.auto_launch_zrox = !self.cfg.auto_launch_zrox;
+                save_auto = true;
+            }
+            ItemAction::ToggleLarpPerfBoot => {
+                self.cfg.larp_perf_overlay_boot = !self.cfg.larp_perf_overlay_boot;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::LaunchNeuralScreen => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::LaunchNeuralScreen;
+            }
+            ItemAction::LaunchZroxMod => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::LaunchZroxMod;
+            }
+
+            // --- HUD & Themes ---
+            ItemAction::ToggleHud => {
+                self.cfg.hud_enabled = !self.cfg.hud_enabled;
+                save_auto = true;
+            }
+            ItemAction::ToggleHudSparkline => {
+                self.cfg.hud_sparkline = !self.cfg.hud_sparkline;
+                save_auto = true;
+            }
+            ItemAction::CycleHudCorner => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.hud_corner = self.cfg.hud_corner.next(d);
+                save_auto = true;
+            }
+            ItemAction::CycleTheme => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.theme = self.cfg.theme.next(d);
+                save_auto = true;
+            }
+            ItemAction::ToggleImpactCard => {
+                self.cfg.show_impact_card = !self.cfg.show_impact_card;
+                save_auto = true;
+            }
+            ItemAction::CycleOpenHotkey => {
+                let d = if delta == 0 { 1 } else { delta };
+                let pos = OPEN_VK_CHOICES
+                    .iter()
+                    .position(|&v| v == self.cfg.open_vk)
+                    .unwrap_or(0) as i32;
+                self.cfg.open_vk =
+                    OPEN_VK_CHOICES[(pos + d).rem_euclid(OPEN_VK_CHOICES.len() as i32) as usize];
+                save_auto = true;
+            }
+            ItemAction::ToggleQuickHotkeys => {
+                self.cfg.quick_hotkeys = !self.cfg.quick_hotkeys;
+                save_auto = true;
+            }
+            ItemAction::ToggleMouseNav => {
+                self.cfg.mouse_nav = !self.cfg.mouse_nav;
+                save_auto = true;
+            }
+
+            // --- Deferred Disk / Restart / Maintenance ---
+            ItemAction::SaveConfig => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::SaveIniWithToast(self.cfg.clone());
+            }
+            ItemAction::SyncLarpFiles => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::SyncLarpFiles(self.cfg.clone(), self.hw.clone());
+            }
+            ItemAction::SyncAndRestart => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::SyncAndRestartLarp(self.cfg.clone(), self.hw.clone());
+            }
+            ItemAction::LaunchNvidiaHeapFix => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::LaunchNvidiaHeapFix;
+            }
+            ItemAction::ZipSanitizedLogs => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::ZipSanitizedLogs;
+            }
+            ItemAction::ResetStutters => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                telemetry::reset_stutter_counters();
+                self.push_toast("Reset stutter & hitch counters", true);
+            }
+
+            // --- Built-In GTA VI Trainer (v4.0.0) ---
+            ItemAction::Trainer(ta) => {
+                if let Some((msg, ok)) =
+                    crate::trainer_ui::execute_trainer_action(ta, delta, &mut self.trainer)
+                {
+                    self.push_toast(msg, ok);
+                }
+                self.rebuild_items();
+                self.dirty_ui = true;
+                return DeferredIo::None;
+            }
+        }
+
+        if custom_tweaked {
+            self.cfg.mark_custom_tweak();
+            if matches!(item_mode, ApplyMode::PreDeviceAuto | ApplyMode::SyncSettings) {
+                self.restart_needed = true;
+            }
+        }
+        self.cfg.sanitize_guardrails();
+        if wake_gov {
+            governor::update_config(&self.cfg);
+        }
+        if wake_dlss5 {
+            neural_engine::update_config(&self.cfg);
+        }
+        if save_auto && matches!(io, DeferredIo::None) {
+            if matches!(
+                action,
+                ItemAction::ApplyPreset(_) | ItemAction::AutoTuneForHardware
+            ) || matches!(item_mode, ApplyMode::SyncSettings | ApplyMode::PreDeviceAuto)
+            {
+                io = DeferredIo::SaveAndSyncOptionsSilent(self.cfg.clone(), self.hw.clone());
+            } else {
+                io = DeferredIo::SaveIniSilent(self.cfg.clone());
+            }
+        }
+        self.rebuild_items();
+        self.dirty_ui = true;
+        io
+    }
+
+    pub fn tick_periodic(&mut self) {
+        if let Some(ref toast) = self.toast
+            && Instant::now() >= toast.expires_at
+        {
+            self.toast = None;
+            self.dirty_ui = true;
+        }
+        if self.open && self.submenu.is_trainer() {
+            m0_trainer_engine::poll_telemetry_if_due();
+            if crate::veh_preview::take_newly_ready() {
+                self.dirty_ui = true;
+            }
+            if self.last_diag_refresh.elapsed() >= Duration::from_millis(700) {
+                self.last_diag_refresh = Instant::now();
+                if matches!(
+                    self.submenu,
+                    SubmenuId::TrainerHome
+                        | SubmenuId::TrainerProtagSwap
+                        | SubmenuId::TrainerStatus
+                        | SubmenuId::TrainerVehicles
+                        | SubmenuId::TrainerWeapons
+                        | SubmenuId::TrainerPeds
+                ) {
+                    self.rebuild_items();
+                }
+                self.dirty_ui = true;
+            }
+        } else if self.open
+            && matches!(self.submenu, SubmenuId::Diagnostics | SubmenuId::Dlss5Engine)
+            && self.last_diag_refresh.elapsed() >= Duration::from_secs(1)
+        {
+            self.last_diag_refresh = Instant::now();
+            self.rebuild_items();
+            self.dirty_ui = true;
+        }
+    }
+
+    fn snap_cursor_to_selectable(&mut self, dir: i32) {
+        if self.items.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        if self.cursor >= self.items.len() {
+            self.cursor = self.items.len() - 1;
+        }
+        if !self.items[self.cursor].is_divider {
+            return;
+        }
+        let step = if dir >= 0 { 1 } else { -1 };
+        let len = self.items.len() as i32;
+        let mut idx = (self.cursor as i32).clamp(0, len - 1);
+        for _ in 0..len {
+            if !self.items[idx as usize].is_divider {
+                self.cursor = idx as usize;
+                return;
+            }
+            idx = (idx + step).rem_euclid(len);
+        }
+    }
+
+    pub fn rebuild_items(&mut self) {
+        let c = &self.cfg;
+        let hw = &self.hw;
+        let slot_tag = |idx: usize| if self.slot_saved[idx] { "SAVED" } else { "EMPTY" };
+
+        self.items = match self.submenu {
+            SubmenuId::Main => {
+                let ns = neural_engine::snapshot();
+                let dlss5_on = c.dlss5_enabled
+                    || ns.phase == neural_engine::EnginePhase::Active;
+                let dlss5_badge = if ns.phase == neural_engine::EnginePhase::Active {
+                    "ON"
+                } else if c.dlss5_enabled {
+                    "ARMED"
+                } else {
+                    "OFF"
+                };
+                let tr_st = m0_trainer_engine::status();
+                let (tr_badge, tr_ok) = if tr_st.active_cheats > 0 {
+                    (format!("{} ON", tr_st.active_cheats), true)
+                } else if tr_st.attached {
+                    ("LIVE".to_owned(), true)
+                } else if tr_st.rvas_loaded {
+                    ("READY".to_owned(), true)
+                } else {
+                    ("SETUP".to_owned(), false)
+                };
+                vec![
+                    MenuItem::submenu_badge(
+                        "Auto-Tune & Presets",
+                        SubmenuId::Presets,
+                        hw.vram_tier().short_label(),
+                        hw.vram_mb > 0,
+                        ApplyMode::Action,
+                        "Auto-tunes for your GPU/CPU/RAM + 7 presets & 5 slots",
+                        format!(
+                            "Active: {} • Detected: {}.",
+                            c.active_profile.badge(),
+                            hw.hardware_summary()
+                        ),
+                    ),
+                    MenuItem::submenu_badge(
+                        "DLSS 5 Neural Engine",
+                        SubmenuId::Dlss5Engine,
+                        dlss5_badge,
+                        dlss5_on,
+                        ApplyMode::LiveInstant,
+                        "Built-in DLSS 5 NR + 3x FG (Shift+Insert)",
+                        "Headless 10-bit DDA capture, NVOFA motion, and 60 FPS pacer.",
+                    ),
+                    MenuItem::submenu(
+                        "CPU & Thread Governor",
+                        SubmenuId::LiveGovernor,
+                        ApplyMode::LiveInstant,
+                        "Live thread priority, EcoQoS, 1ms timer, FPS cap",
+                        "Tunes Larp audio, frame pacer, DirectStorage, and compiler threads live.",
+                    ),
+                    MenuItem::submenu(
+                        "Larp Engine & Storage",
+                        SubmenuId::EngineSpeedups,
+                        ApplyMode::SyncSettings,
+                        "Shader hitches, Hot Drawn PSOs, v1.2.0 caches",
+                        "Controls pipeline wait cap, drawn PSO residency, lookup caches, and NVMe.",
+                    ),
+                    MenuItem::submenu(
+                        "VRAM & Ray Tracing",
+                        SubmenuId::VramManager,
+                        ApplyMode::SyncSettings,
+                        "Live VRAM monitor, mip cap, and sparse RT pool",
+                        "Balances GPU streaming, alias pools, kept mips, and DXR triangle memory.",
+                    ),
+                    MenuItem::submenu(
+                        "Visuals & Controls",
+                        SubmenuId::VisualsQol,
+                        ApplyMode::LiveInstant,
+                        "Clarity shader, DLSS M, Shadow Fix, HDR & Input",
+                        "Adjusts Neural Clarity, shadow/TAA fixes, mouse camera, and flight.",
+                    ),
+                    MenuItem::submenu(
+                        "HUD & Themes",
+                        SubmenuId::HudThemes,
+                        ApplyMode::LiveInstant,
+                        "FPS HUD, frametime graph, themes, and hotkeys",
+                        "Customize overlay corner, glass theme, info card, and mouse navigation.",
+                    ),
+                    MenuItem::submenu(
+                        "Diagnostics",
+                        SubmenuId::Diagnostics,
+                        ApplyMode::Info,
+                        "Live bottleneck check, NVIDIA heap, and switches",
+                        "Inspect active v1.2.0 switches, thread priorities, and zip logs.",
+                    ),
+                    MenuItem::divider("QUICK ACTIONS"),
+                    MenuItem::submenu_badge(
+                        "M0 GTA VI Trainer [F4]",
+                        SubmenuId::TrainerHome,
+                        tr_badge,
+                        tr_ok,
+                        ApplyMode::LiveInstant,
+                        "Built-in Trainer, Vehicle Showroom & Protagonist Swap",
+                        "All-in-one trainer with live 2D vehicle renders & crash-shielded swap.",
+                    ),
+                    MenuItem::action_btn(
+                        "Apply & Restart Larp",
+                        ItemAction::SyncAndRestart,
+                        ApplyMode::SyncSettings,
+                        "Saves options.ini / F10 settings and relaunches",
+                        "Writes safe backups and cleanly restarts Series X or Series S.",
+                    ),
+                ]
+            }
+
+            SubmenuId::Presets => vec![
+                MenuItem::status(
+                    "Detected PC",
+                    hw.tuning_tier_label(),
+                    hw.vram_mb > 0,
+                    "Auto-detected via DXGI, CPUID & Display API",
+                    format!(
+                        "{} • Rec: {} ({} / {} FG).",
+                        hw.hardware_summary(),
+                        hw.recommended_console_hint(),
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Re-Detect & Auto-Tune My PC",
+                    ItemAction::AutoTuneForHardware,
+                    ApplyMode::Action,
+                    "Calibrates VRAM, CPU threads, RAM & GPU vendor automatically",
+                    format!(
+                        "Auto-tunes for {} ({}G VRAM, {}T, {}G RAM) while keeping your UI & controls.",
+                        hw.short_gpu_name(),
+                        hw.vram_gb_rounded(),
+                        hw.logical_cpus,
+                        hw.total_ram_gb_rounded(),
+                    ),
+                ),
+                MenuItem::status(
+                    "Active Profile",
+                    c.active_profile.badge(),
+                    true,
+                    "Switches to CUSTOM when you tweak any knob",
+                    format!("F10 Sync: {}.", c.f10_picture_target.name()),
+                ),
+                MenuItem::divider("QUICK PRESETS"),
+                MenuItem::action_btn(
+                    "Smart Auto-Tuned",
+                    ItemAction::ApplyPreset(SmartPreset::SmartBalanced),
+                    ApplyMode::Action,
+                    "Hardware-calibrated defaults — keeps current F10 picture",
+                    format!(
+                        "Tuned for {} ({}G VRAM, {}T CPU, {}G RAM): {} alias, {} DS workers.",
+                        hw.short_gpu_name(),
+                        hw.vram_gb_rounded(),
+                        hw.logical_cpus,
+                        hw.total_ram_gb_rounded(),
+                        hw.recommended_alias_share().name(),
+                        if hw.recommended_dstorage_workers() == 0 {
+                            "Auto".to_owned()
+                        } else {
+                            hw.recommended_dstorage_workers().to_string()
+                        }
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Max FPS (Series S 1440p)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxFpsSeriesS),
+                    ApplyMode::Action,
+                    "Highest base FPS — ideal for 6-8 core CPUs & 8-12 GB GPUs",
+                    format!(
+                        "Series S {} Quality + 2x {} FG + Crisp clarity.",
+                        if hw.vram_mb > 0 && hw.vram_mb < 10_500 { "1080p" } else { "1440p" },
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Series X Balanced (1440p)",
+                    ItemAction::ApplyPreset(SmartPreset::SeriesXBalanced),
+                    ApplyMode::Action,
+                    "Full Series X RT world at 1440p Quality",
+                    format!(
+                        "Recommended for 12-16 GB+ GPUs: {} Quality, 2x {} FG, Natural clarity.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Max RT + DLSS 5 (City-Safe)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxRtDlss5CitySafe),
+                    ApplyMode::Action,
+                    "Full RT + sparse RT pool + lighter city CPU draw calls",
+                    "Keeps all replacement RT shaders intact while trimming city draw calls.",
+                ),
+                MenuItem::action_btn(
+                    "Max Visuals (4K + High FG)",
+                    ItemAction::ApplyPreset(SmartPreset::MaxVisualsRt),
+                    ApplyMode::Action,
+                    "Series X 4K output for 16-24 GB+ GPUs",
+                    format!(
+                        "4K {} Quality, {}x {} FG, dedicated VRAM pools & Cinematic clarity.",
+                        hw.recommended_upscaler().to_ascii_uppercase(),
+                        hw.max_native_fg_mult().min(3),
+                        hw.recommended_frame_generator().to_ascii_uppercase()
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Low-VRAM Safe (6-12 GB)",
+                    ItemAction::ApplyPreset(SmartPreset::LowVramSafe),
+                    ApplyMode::Action,
+                    "Prevents PCIe spillover on 6-12 GB cards",
+                    "Series S 1080p, 2500 MB stream budget, shared alias pools & 512 MiB mips.",
+                ),
+                MenuItem::action_btn(
+                    "Stock Clean (A/B Compare)",
+                    ItemAction::ApplyPreset(SmartPreset::StockClean),
+                    ApplyMode::Action,
+                    "Restores stock priorities and disables M0 Engine switches",
+                    "Clean baseline for comparing performance before and after tuning.",
+                ),
+                MenuItem::divider("CUSTOM SLOTS (1-5)"),
+                MenuItem::value(
+                    "F10 Picture Sync",
+                    c.f10_picture_target.name(),
+                    ItemAction::CycleF10PictureTarget,
+                    ApplyMode::SyncSettings,
+                    "Optional F10 settings.ini sync on Apply",
+                    "Leave on Keep Current F10 to manage picture settings yourself in F10.",
+                ),
+                MenuItem::action_btn(
+                    "Load Slot #1 (Unleashed)",
+                    ItemAction::LoadSlot(1),
+                    ApplyMode::Action,
+                    "Restores saved slot_1.ini",
+                    format!("Status: {}.", slot_tag(0)),
+                ),
+                MenuItem::action_btn(
+                    "Save -> Slot #1",
+                    ItemAction::SaveSlot(1),
+                    ApplyMode::Action,
+                    "Saves current settings to slot_1.ini",
+                    format!("Current slot status: {}.", slot_tag(0)),
+                ),
+                MenuItem::action_btn(
+                    "Load Slot #2 (Locked Pace)",
+                    ItemAction::LoadSlot(2),
+                    ApplyMode::Action,
+                    "Restores saved slot_2.ini",
+                    format!("Status: {}.", slot_tag(1)),
+                ),
+                MenuItem::action_btn(
+                    "Save -> Slot #2",
+                    ItemAction::SaveSlot(2),
+                    ApplyMode::Action,
+                    "Saves current settings to slot_2.ini",
+                    format!("Current slot status: {}.", slot_tag(1)),
+                ),
+                MenuItem::action_btn(
+                    "Load Slot #3 (Series S)",
+                    ItemAction::LoadSlot(3),
+                    ApplyMode::Action,
+                    "Restores saved slot_3.ini",
+                    format!("Status: {}.", slot_tag(2)),
+                ),
+                MenuItem::action_btn(
+                    "Save -> Slot #3",
+                    ItemAction::SaveSlot(3),
+                    ApplyMode::Action,
+                    "Saves current settings to slot_3.ini",
+                    format!("Current slot status: {}.", slot_tag(2)),
+                ),
+                MenuItem::action_btn(
+                    "Load Slot #4 (Max RT - X)",
+                    ItemAction::LoadSlot(4),
+                    ApplyMode::Action,
+                    "Restores Series X Max RT slot_4.ini",
+                    format!("Status: {}.", slot_tag(3)),
+                ),
+                MenuItem::action_btn(
+                    "Save -> Slot #4",
+                    ItemAction::SaveSlot(4),
+                    ApplyMode::Action,
+                    "Saves current settings to slot_4.ini",
+                    format!("Current slot status: {}.", slot_tag(3)),
+                ),
+                MenuItem::action_btn(
+                    "Load Slot #5 (Max RT - S)",
+                    ItemAction::LoadSlot(5),
+                    ApplyMode::Action,
+                    "Restores Series S Max RT slot_5.ini",
+                    format!("Status: {}.", slot_tag(4)),
+                ),
+                MenuItem::action_btn(
+                    "Save -> Slot #5",
+                    ItemAction::SaveSlot(5),
+                    ApplyMode::Action,
+                    "Saves current settings to slot_5.ini",
+                    format!("Current slot status: {}.", slot_tag(4)),
+                ),
+                MenuItem::divider("APPLY CHANGES"),
+                MenuItem::action_btn(
+                    "Sync Only (Next Launch)",
+                    ItemAction::SyncLarpFiles,
+                    ApplyMode::SyncSettings,
+                    "Writes options.ini without restarting now",
+                    "Changes take effect the next time you start Larp.",
+                ),
+                MenuItem::action_btn(
+                    "Apply & Restart Larp",
+                    ItemAction::SyncAndRestart,
+                    ApplyMode::SyncSettings,
+                    "Writes configs and restarts Larp cleanly",
+                    "Applies all engine, VRAM, and picture changes immediately.",
+                ),
+            ],
+
+            SubmenuId::Dlss5Engine => {
+                let ns = neural_engine::snapshot();
+                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
+                let fg_conflict = c.dlss5_fg_mult >= 2 && f10_fg >= 2;
+                let status_val = match ns.phase {
+                    neural_engine::EnginePhase::Active => {
+                        if ns.fg_live_mult >= 2 && ns.fg_fps > 0.5 {
+                            format!(
+                                "ON {:.0}nr / {:.0}fg ({}x)",
+                                ns.nr_fps, ns.fg_fps, ns.fg_live_mult
+                            )
+                        } else if ns.nr_fps > 0.5 {
+                            format!(
+                                "ON {:.1} FPS ({})",
+                                ns.nr_fps,
+                                if ns.nvofa_active { "NVOFA" } else { "NR" }
+                            )
+                        } else {
+                            "ACTIVE (NVOFA)".into()
+                        }
+                    }
+                    other => other.label().to_owned(),
+                };
+                let status_ok = matches!(
+                    ns.phase,
+                    neural_engine::EnginePhase::Active
+                        | neural_engine::EnginePhase::Off
+                        | neural_engine::EnginePhase::PausedAltTab
+                        | neural_engine::EnginePhase::Starting
+                        | neural_engine::EnginePhase::Reconfiguring
+                );
+                let f10_status_txt = if fg_conflict {
+                    format!("CONFLICT: F10 {}x + NS {}x!", f10_fg, c.dlss5_fg_mult)
+                } else if f10_fg >= 2 {
+                    format!("F10 {}x ON (NS FG Off)", f10_fg)
+                } else {
+                    "F10 Off (NS FG Ready)".into()
+                };
+                vec![
+                    MenuItem::toggle(
+                        "DLSS 5 Neural Engine",
+                        c.dlss5_enabled,
+                        ItemAction::ToggleDlss5Enabled,
+                        ApplyMode::LiveInstant,
+                        "Toggle live anytime with Shift+Insert",
+                        "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause.",
+                    ),
+                    MenuItem::status(
+                        "Engine Status",
+                        status_val,
+                        status_ok && ns.runtime_found,
+                        if ns.runtime_found {
+                            "Optional DLSS 5 runtime ready in Larp\\M0ModMenu\\neural"
+                        } else {
+                            "Optional DLSS 5 runtime not installed (HLSL Clarity active)"
+                        },
+                        format!(
+                            "{} | Work {}x{} | {}",
+                            ns.last_status,
+                            ns.work_w,
+                            ns.work_h,
+                            if ns.hdr_active { "HDR10" } else { "SDR" }
+                        ),
+                    ),
+                    MenuItem::status(
+                        "Frame Gen Sync",
+                        f10_status_txt,
+                        !fg_conflict,
+                        if fg_conflict {
+                            "Conflict: turn Larp F10 Frame Gen OFF"
+                        } else {
+                            "Clean — no double Frame Gen stacking"
+                        },
+                        "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only).",
+                    ),
+                    MenuItem::divider("QUICK PRESETS"),
+                    MenuItem::action_btn(
+                        "Classic Smooth (3x FG)",
+                        ItemAction::ApplyDlss5PostNrFg,
+                        ApplyMode::LiveInstant,
+                        "DDA 10-bit + 60 Cap + Faithful + Full 3x FG",
+                        "Matches smooth NeuralScreen tuning. Turn Larp F10 Frame Gen OFF.",
+                    ),
+                    MenuItem::action_btn(
+                        "Natural + 3x FG",
+                        ItemAction::ApplyDlss5Balanced,
+                        ApplyMode::LiveInstant,
+                        "Stronger Natural look + DDA 10-bit + Full 3x FG",
+                        "Full 100% Natural relighting with 65% Boost. Turn F10 Frame Gen OFF.",
+                    ),
+                    MenuItem::action_btn(
+                        "NR Only (Keep F10 FG)",
+                        ItemAction::ApplyDlss5MaxFps,
+                        ApplyMode::LiveInstant,
+                        "Pairs cleanly with Larp v1.1.12 F10 2x-6x MFG",
+                        "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off.",
+                    ),
+                    MenuItem::action_btn(
+                        "Cinema HDR (75% + 3x)",
+                        ItemAction::ApplyDlss5CinemaHdr,
+                        ApplyMode::LiveInstant,
+                        "Richer lighting + 75% Boost + Auto HDR10",
+                        "Cinematic relighting with Full Quality 3x DLSS-G.",
+                    ),
+                    MenuItem::divider("CAPTURE & PACING"),
+                    MenuItem::value(
+                        "Capture Backend",
+                        c.dlss5_capture_mode.name(),
+                        ItemAction::CycleDlss5CaptureMode,
+                        ApplyMode::LiveInstant,
+                        "DDA 10-bit is smoothest; use WGC only for OBS",
+                        "DDA captures 10-bit FP16 synced to DWM. WGC allows OBS overlay capture.",
+                    ),
+                    MenuItem::value(
+                        "Input Frame Cap",
+                        if c.dlss5_input_cap == 0 {
+                            "Uncapped".into()
+                        } else if c.dlss5_input_cap == 60 {
+                            "60 FPS".into()
+                        } else {
+                            format!("{} FPS", c.dlss5_input_cap)
+                        },
+                        ItemAction::CycleDlss5InputCap,
+                        ApplyMode::LiveInstant,
+                        "Recommended: 60 FPS for steady DLSS-G pacing",
+                        "Monotonic frame pacer prevents GPU starvation and catch-up bursts.",
+                    ),
+                    MenuItem::divider("RELIGHTING (LIVE)"),
+                    MenuItem::value(
+                        "Look Profile",
+                        c.dlss5_profile.name(),
+                        ItemAction::CycleDlss5Profile,
+                        ApplyMode::LiveInstant,
+                        "Faithful (subtle), Natural, Cinematic, Overdrive",
+                        "Sets calibrated Style, Intensity, Tone, Structure, and Skin live.",
+                    ),
+                    MenuItem::value(
+                        "Look Style",
+                        c.dlss5_style.name(),
+                        ItemAction::CycleDlss5Style,
+                        ApplyMode::LiveInstant,
+                        "Changes neural relighting model live in 0ms",
+                        "Switch between Sharp, Natural, and Cinematic neural models.",
+                    ),
+                    MenuItem::value(
+                        "Intensity",
+                        format!("{}%", c.dlss5_intensity_pct),
+                        ItemAction::CycleDlss5Intensity,
+                        ApplyMode::LiveInstant,
+                        "Overall DLSS 5 neural blend (70% = clean)",
+                        "Lower for subtle realism, raise to 100% for maximum relighting.",
+                    ),
+                    MenuItem::value(
+                        "Local Tone",
+                        format!("{:.2}", c.dlss5_local_tone_pct as f32 / 100.0),
+                        ItemAction::CycleDlss5LocalTone,
+                        ApplyMode::LiveInstant,
+                        "Shadow and highlight depth (0.25-0.50 ideal)",
+                        "Lower keeps nights punchy; higher lifts shadows dramatically.",
+                    ),
+                    MenuItem::value(
+                        "Local Structure",
+                        format!("{:.2}", c.dlss5_local_structure_pct as f32 / 100.0),
+                        ItemAction::CycleDlss5LocalStructure,
+                        ApplyMode::LiveInstant,
+                        "Material and micro-surface detail (0.75-1.00)",
+                        "Sharpens roads, walls, foliage, and reflections via neural pass.",
+                    ),
+                    MenuItem::value(
+                        "Skin Structure",
+                        if c.dlss5_skin_structure_pct < 0 {
+                            "Off".into()
+                        } else {
+                            format!("{:.2}", c.dlss5_skin_structure_pct as f32 / 100.0)
+                        },
+                        ItemAction::CycleDlss5SkinStructure,
+                        ApplyMode::LiveInstant,
+                        "Portrait and cutscene skin texture detail",
+                        "Off leaves faces natural; 1.00+ sharpens close-up skin detail.",
+                    ),
+                    MenuItem::divider("BOOST & FRAME GEN"),
+                    MenuItem::value(
+                        "Work Scale",
+                        if c.dlss5_work_scale_pct >= 100 {
+                            "100% Native".into()
+                        } else {
+                            format!("{}% Boost", c.dlss5_work_scale_pct)
+                        },
+                        ItemAction::CycleDlss5WorkScale,
+                        ApplyMode::LiveInstant,
+                        "65% Boost = 2x faster NR with full 1440p sharpness",
+                        "Adds the neural delta onto your native frame so UI stays 1:1 sharp.",
+                    ),
+                    MenuItem::value(
+                        "NR Interval",
+                        match c.dlss5_nr_interval {
+                            2 => "Every 2nd",
+                            3 => "Every 3rd",
+                            _ => "Every Frame",
+                        },
+                        ItemAction::CycleDlss5Interval,
+                        ApplyMode::LiveInstant,
+                        "Every Frame is cleanest; 2nd Frame boosts FPS",
+                        "Carries neural edits via NVOFA motion between full evaluations.",
+                    ),
+                    MenuItem::toggle(
+                        "Temporal Stabilizer",
+                        c.dlss5_stabilizer,
+                        ItemAction::ToggleDlss5Stabilizer,
+                        ApplyMode::LiveInstant,
+                        "Recommended ON — cuts shimmer by ~45%",
+                        "Stabilizes neural deltas without delaying native pixels.",
+                    ),
+                    MenuItem::value(
+                        "Split Comparison",
+                        if c.dlss5_split_pct == 0 {
+                            "Off".into()
+                        } else {
+                            format!("{}% Split", c.dlss5_split_pct)
+                        },
+                        ItemAction::CycleDlss5SplitWipe,
+                        ApplyMode::LiveInstant,
+                        "Live Before / After divider on screen",
+                        "Left shows raw Larp; right shows DLSS 5 Neural Rendering.",
+                    ),
+                    MenuItem::value(
+                        "DLSS 5 Frame Gen",
+                        if c.dlss5_fg_mult < 2 {
+                            "Off".into()
+                        } else {
+                            format!("{}x DLSS-G", c.dlss5_fg_mult)
+                        },
+                        ItemAction::CycleDlss5FgMult,
+                        ApplyMode::LiveInstant,
+                        "Post-NR DLSS-G 2x-6x (turn F10 FG OFF)",
+                        "Generates frames after DLSS 5 NR on a dedicated present queue.",
+                    ),
+                    MenuItem::toggle(
+                        "FG Lite (Preset C)",
+                        c.dlss5_fg_lite,
+                        ItemAction::ToggleDlss5FgLite,
+                        ApplyMode::LiveInstant,
+                        "Recommended OFF for Full Quality DLSS-G",
+                        "OFF gives cleaner motion; ON uses lighter Preset C blending.",
+                    ),
+                    MenuItem::value(
+                        "HDR10 Mode",
+                        c.dlss5_hdr_mode.name(),
+                        ItemAction::CycleDlss5HdrMode,
+                        ApplyMode::LiveInstant,
+                        "Auto matches Larp SDR or HDR10 swapchain",
+                        "Automatically switches between SDR and 10-bit PQ HDR10.",
+                    ),
+                    MenuItem::toggle(
+                        "Auto-Pause Clarity",
+                        c.dlss5_pause_clarity,
+                        ItemAction::ToggleDlss5PauseClarity,
+                        ApplyMode::LiveInstant,
+                        "Recommended ON — avoids double post-processing",
+                        "Pauses HLSL Clarity while DLSS 5 runs and restores it when off.",
+                    ),
+                ]
+            }
+
+            SubmenuId::LiveGovernor => vec![
+                MenuItem::toggle(
+                    "Live OS Governor",
+                    c.governor_enabled,
+                    ItemAction::ToggleGovernor,
+                    ApplyMode::LiveInstant,
+                    "Master switch — cleanly reverts all threads on OFF",
+                    "Tunes Larp thread priorities in background at 0.00ms Present cost.",
+                ),
+                MenuItem::toggle(
+                    "Audio Guard (XMA +2)",
+                    c.audio_guard_xma,
+                    ItemAction::ToggleAudioGuard,
+                    ApplyMode::LiveInstant,
+                    "Stops voice/radio crackle + locks audio heap",
+                    "Pins XMA audio thread to Highest (+2) and enables audio RAM lock.",
+                ),
+                MenuItem::value(
+                    "Render Thread Priority",
+                    format!("{:+}", c.render_thread_priority),
+                    ItemAction::CycleRenderPriority,
+                    ApplyMode::LiveInstant,
+                    "Recommended: +1 for smoother frame pacing",
+                    "Boosts frame pacer, relay, texture, and main game threads live.",
+                ),
+                MenuItem::value(
+                    "DirectStorage Priority",
+                    format!("{:+}", c.dstorage_thread_priority),
+                    ItemAction::CycleDstoragePriority,
+                    ApplyMode::LiveInstant,
+                    "0 or +1 reduces texture pop-in while driving",
+                    "Adjusts NVMe decompression thread priority independently.",
+                ),
+                MenuItem::value(
+                    "Shader Compiler Prio",
+                    c.compiler_throttle.name(),
+                    ItemAction::CycleCompilerThrottle,
+                    ApplyMode::LiveInstant,
+                    "Lowest (-2) for driving; Warmup (+1) for builds",
+                    "Controls background shader compiler thread priority live.",
+                ),
+                MenuItem::divider("PROCESS & PACING"),
+                MenuItem::value(
+                    "Process Priority",
+                    c.process_priority.name(),
+                    ItemAction::CycleProcessPriority,
+                    ApplyMode::LiveInstant,
+                    "Above Normal keeps background apps off game cores",
+                    "Sets larp.exe Windows CPU priority class safely.",
+                ),
+                MenuItem::toggle(
+                    "Disable Win11 EcoQoS",
+                    c.disable_eco_qos,
+                    ItemAction::ToggleEcoQos,
+                    ApplyMode::LiveInstant,
+                    "Stops Windows 11 down-clocking game threads",
+                    "Opts larp.exe out of power throttling and coarse timer demotion.",
+                ),
+                MenuItem::toggle(
+                    "1ms System Timer",
+                    c.high_res_timer_1ms,
+                    ItemAction::ToggleHighResTimer,
+                    ApplyMode::LiveInstant,
+                    "Sharper Frame Gen pacing (1ms vs 15.6ms sleeps)",
+                    "Enables 1ms Windows timer resolution for tighter frame delivery.",
+                ),
+                MenuItem::toggle(
+                    "Keep Display Awake",
+                    c.keep_awake,
+                    ItemAction::ToggleKeepAwake,
+                    ApplyMode::LiveInstant,
+                    "Prevents monitor sleep during controller play",
+                    "Keeps Windows display and system awake while Larp is open.",
+                ),
+                MenuItem::value(
+                    "Base FPS Limiter",
+                    if c.fps_cap == 0 {
+                        "Off".into()
+                    } else {
+                        format!("{} FPS", c.fps_cap)
+                    },
+                    ItemAction::CycleFpsCap,
+                    ApplyMode::LiveInstant,
+                    "Auto-scales with F10 Frame Gen (2x-6x)",
+                    "Locks flat base frametimes using hybrid sleep + micro-spin.",
+                ),
+                MenuItem::value(
+                    "RAM Floor Guard",
+                    if c.keep_ram_gb == 0 {
+                        "Off".into()
+                    } else {
+                        format!("{} GB", c.keep_ram_gb)
+                    },
+                    ItemAction::CycleKeepRamGb,
+                    ApplyMode::LiveInstant,
+                    "12 GB stops Windows paging game assets on 32 GB RAM",
+                    "Holds a safe working-set floor to prevent sudden disk paging hitches.",
+                ),
+            ],
+
+            SubmenuId::EngineSpeedups => vec![
+                MenuItem::toggle(
+                    "Switch Injector",
+                    c.inject_enabled,
+                    ItemAction::ToggleInjectEnabled,
+                    ApplyMode::PreDeviceAuto,
+                    "Applies safe Larp defaults automatically on start",
+                    "Keeps engine switches active even when launching outside scripts.",
+                ),
+                MenuItem::divider("SHADERS & CPU PIPELINE"),
+                MenuItem::value(
+                    "Pipeline Wait Cap",
+                    if c.pipeline_wait_ms == 0 {
+                        "Off".into()
+                    } else {
+                        format!("{} ms", c.pipeline_wait_ms)
+                    },
+                    ItemAction::CyclePipelineWaitMs,
+                    ApplyMode::SyncSettings,
+                    "Recommended: 8 ms — stops shader hitches driving",
+                    "Caps per-frame blocking on late graphics pipelines.",
+                ),
+                MenuItem::toggle(
+                    "Hot Drawn PSOs",
+                    c.keep_drawn_pipelines,
+                    ItemAction::ToggleKeepDrawnPipelines,
+                    ApplyMode::SyncSettings,
+                    "Recommended ON — zero repeat shader hitches",
+                    "Keeps drawn pipelines resident in RAM with 4 GB headroom OOM guard.",
+                ),
+                MenuItem::toggle(
+                    "Texture Lookup Cache",
+                    c.texture_at_cache,
+                    ItemAction::ToggleTextureAtCache,
+                    ApplyMode::SyncSettings,
+                    "v1.2.0 opt-in — cuts texture lock contention",
+                    "Per-thread 16K texture cache (~1 MB/thread). Safe to A/B test on Windows.",
+                ),
+                MenuItem::toggle(
+                    "Shadow Copy Memo",
+                    c.copy_memo,
+                    ItemAction::ToggleCopyMemo,
+                    ApplyMode::SyncSettings,
+                    "v1.2.0 opt-in — caches shadow buffer lookups",
+                    "64-slot per-list weak memo for repeated draws. Safe to A/B test.",
+                ),
+                MenuItem::value(
+                    "Preload Workers",
+                    c.preload_threads.name(),
+                    ItemAction::CyclePreloadThreads,
+                    ApplyMode::SyncSettings,
+                    "Auto scales smartly by CPU and RAM",
+                    "Full cores on menu warmup, lighter count in-world.",
+                ),
+                MenuItem::value(
+                    "Menu Compile Priority",
+                    c.pipeline_hold_prio.name(),
+                    ItemAction::CyclePipelineHoldPrio,
+                    ApplyMode::SyncSettings,
+                    "Normal speeds up first-launch shader builds",
+                    "Drops automatically to Below Normal once you enter the world.",
+                ),
+                MenuItem::value(
+                    "Subrender Workers",
+                    c.subrender_workers.name(),
+                    ItemAction::CycleSubrenderWorkers,
+                    ApplyMode::SyncSettings,
+                    "Expands console recording threads up to 8",
+                    "Compare Auto (8) vs 6 on 6-core CPUs for best 1% lows.",
+                ),
+                MenuItem::value(
+                    "CPU Core Placement",
+                    c.cores_mode.name(),
+                    ItemAction::CycleCoresMode,
+                    ApplyMode::SyncSettings,
+                    "Fast Cores pins one L3 CCD; Free uses Windows",
+                    "Updated in v1.1.12 for optimal single-CCD Ryzen placement.",
+                ),
+                MenuItem::divider("DIRECTSTORAGE NVME"),
+                MenuItem::value(
+                    "Staging Buffer",
+                    format!("{} MiB", c.dstorage_staging_mb),
+                    ItemAction::CycleDstorageStaging,
+                    ApplyMode::SyncSettings,
+                    "64-256 MiB ideal on 32 GB RAM + NVMe SSD",
+                    "Speeds up world streaming bursts while driving fast.",
+                ),
+                MenuItem::value(
+                    "DirectStorage Workers",
+                    if c.dstorage_workers == 0 {
+                        "Auto".into()
+                    } else {
+                        format!("{} Workers", c.dstorage_workers)
+                    },
+                    ItemAction::CycleDstorageWorkers,
+                    ApplyMode::SyncSettings,
+                    "4-6 workers reduces CPU contention on 6-core rigs",
+                    "Controls parallel DirectStorage asset decompression threads.",
+                ),
+                MenuItem::value(
+                    "Disk Cache Cap",
+                    format!("{} GB", c.dstorage_cache_gb),
+                    ItemAction::CycleDstorageCacheGb,
+                    ApplyMode::SyncSettings,
+                    "Prevents decoded cache from filling your SSD",
+                    "Caps Larp\\cache\\dstorage size (64-128 GB ideal).",
+                ),
+            ],
+
+            SubmenuId::VramManager => {
+                let t = telemetry::latest();
+                let eff_stream = if c.auto_vram_tuning {
+                    hw.recommended_stream_budget_mb()
+                } else {
+                    c.stream_budget_mb
+                };
+                let eff_alias = if c.auto_vram_tuning {
+                    hw.recommended_alias_share()
+                } else {
+                    c.alias_share
+                };
+                vec![
+                    MenuItem::status(
+                        "Local VRAM",
+                        if t.vram_budget_mb > 0 {
+                            format!("{} / {} MB", t.vram_used_mb, t.vram_budget_mb)
+                        } else {
+                            format!("{} MB GPU", hw.vram_mb)
+                        },
+                        t.vram_budget_mb == 0
+                            || (t.vram_used_mb as f32 / t.vram_budget_mb as f32) < 0.90,
+                        "Keep below budget to avoid PCIe stutters",
+                        "Live GPU dedicated memory usage from DXGI.",
+                    ),
+                    MenuItem::status(
+                        "Shared PC RAM",
+                        format!("{} MB", t.shared_vram_mb),
+                        t.shared_vram_mb < 1024,
+                        "Target under 512 MB for clean 1% lows",
+                        "Spillover into system RAM. Lower stream budget if over 1 GB.",
+                    ),
+                    MenuItem::divider("MEMORY & RAY TRACING"),
+                    MenuItem::toggle(
+                        "Auto-Scale by GPU",
+                        c.auto_vram_tuning,
+                        ItemAction::ToggleAutoVram,
+                        ApplyMode::SyncSettings,
+                        "Picks optimal VRAM pools for your card",
+                        format!(
+                            "Auto: stream={}, alias={} ({} MB GPU).",
+                            if eff_stream == 0 {
+                                "Full".to_owned()
+                            } else {
+                                format!("{eff_stream} MB")
+                            },
+                            eff_alias.name(),
+                            hw.vram_mb
+                        ),
+                    ),
+                    MenuItem::value(
+                        "Stream Budget",
+                        if eff_stream == 0 {
+                            "Full (Auto)".into()
+                        } else {
+                            format!("{} MB", eff_stream)
+                        },
+                        ItemAction::CycleStreamBudget,
+                        ApplyMode::SyncSettings,
+                        "Full on 16 GB; 2500-3000 MB on 8-12 GB cards",
+                        "Limits streamed texture memory via --stream-budget.",
+                    ),
+                    MenuItem::value(
+                        "Card Budget",
+                        if c.card_budget_mb == 0 {
+                            "Auto (DXGI)".into()
+                        } else {
+                            format!("{} MB", c.card_budget_mb)
+                        },
+                        ItemAction::CycleCardBudget,
+                        ApplyMode::SyncSettings,
+                        "Leave Auto unless sharing GPU with heavy apps",
+                        "Overrides total VRAM reported to Larp.",
+                    ),
+                    MenuItem::value(
+                        "Alias Pool Mode",
+                        eff_alias.name(),
+                        ItemAction::CycleAliasShare,
+                        ApplyMode::SyncSettings,
+                        "Dedicated on 16 GB+; Shared on 8-12 GB",
+                        "Dedicated avoids alias copy stalls on large VRAM cards.",
+                    ),
+                    MenuItem::value(
+                        "Kept Texture Mips",
+                        if c.kept_mips_mb == 0 {
+                            "Auto".into()
+                        } else {
+                            format!("{} MiB", c.kept_mips_mb)
+                        },
+                        ItemAction::CycleKeptMipsMb,
+                        ApplyMode::SyncSettings,
+                        "Auto on 16 GB; 512 MiB relieves 8-12 GB pressure",
+                        "Caps cached texture mip-level store (v1.1.9+).",
+                    ),
+                    MenuItem::value(
+                        "RT Positions Pool",
+                        if c.rt_positions_mb == 0 {
+                            "Default (512M)".into()
+                        } else {
+                            format!("{} MiB", c.rt_positions_mb)
+                        },
+                        ItemAction::CycleRtPositionsMb,
+                        ApplyMode::SyncSettings,
+                        "1536-2048 MiB sparse pool prevents RT overflow",
+                        "Commits physical VRAM only for active ray-traced triangles.",
+                    ),
+                    MenuItem::toggle(
+                        "Early Orphan Release",
+                        c.memory_orphans,
+                        ItemAction::ToggleMemoryOrphans,
+                        ApplyMode::SyncSettings,
+                        "Experimental RAM trimmer (keep OFF normally)",
+                        "Frees idle host copies after 8 frames when needed.",
+                    ),
+                ]
+            }
+
+            SubmenuId::VisualsQol => vec![
+                MenuItem::value(
+                    "Neural Clarity",
+                    c.neural_clarity.name(),
+                    ItemAction::CycleNeuralClarity,
+                    ApplyMode::LiveInstant,
+                    "Live DX12 clarity + RT reflections (auto-pauses in DLSS 5)",
+                    "Zero-halo sharpening and contrast across SDR and HDR10.",
+                ),
+                MenuItem::value(
+                    "DLSS Model Preset",
+                    c.dlss_preset.name(),
+                    ItemAction::CycleDlssPreset,
+                    ApplyMode::SyncSettings,
+                    "Preset M (DLSS 4.5) = sharpest motion & foliage",
+                    "Selects the NVIDIA NGX Super Resolution transformer preset.",
+                ),
+                MenuItem::value(
+                    "NVIDIA Shadow Fix",
+                    c.nvidia_shadow_replace.name(),
+                    ItemAction::CycleShadowReplace,
+                    ApplyMode::SyncSettings,
+                    "Auto uses Blackwell -Od sidecar on 616-620 drivers",
+                    "Eliminates blocky shadows without RTX 50 ptxas OOM (v1.1.12).",
+                ),
+                MenuItem::toggle(
+                    "Keep Game TAA",
+                    c.keep_game_taa,
+                    ItemAction::ToggleKeepGameTaa,
+                    ApplyMode::SyncSettings,
+                    "Recommended OFF — prevents double blur with DLSS",
+                    "Larp v1.1.10+ automatically disables game TAA when DLSS/FSR runs.",
+                ),
+                MenuItem::toggle(
+                    "Reflex CPU Sleep",
+                    c.reflex_sleep,
+                    ItemAction::ToggleReflexSleep,
+                    ApplyMode::SyncSettings,
+                    "ON = lowest input lag; OFF = skip pre-tick sleep",
+                    "Keeps Streamline latency markers active either way.",
+                ),
+                MenuItem::divider("DISPLAY & FRAME GEN"),
+                MenuItem::value(
+                    "Display Mode",
+                    c.display_mode.name(),
+                    ItemAction::CycleDisplayMode,
+                    ApplyMode::SyncSettings,
+                    "Borderless is best for overlays and Alt-Tab",
+                    "Alt+Enter also toggles fullscreen live in Larp.",
+                ),
+                MenuItem::value(
+                    "Borderless Flip",
+                    c.borderless_flip.name(),
+                    ItemAction::CycleBorderlessFlip,
+                    ApplyMode::SyncSettings,
+                    "Auto works great; Composed fixes 300Hz DSC blackouts",
+                    "Selects Auto, DWM Composed, or Exact VRR direct flip.",
+                ),
+                MenuItem::toggle(
+                    "Native HDR10",
+                    c.hdr_enabled,
+                    ItemAction::ToggleHdr,
+                    ApplyMode::SyncSettings,
+                    "Enable only when Windows HDR is active",
+                    "Outputs 10-bit PQ HDR10 with matching Boost overlay.",
+                ),
+                MenuItem::toggle(
+                    "Ultrawide Stretch",
+                    c.stretch_aspect,
+                    ItemAction::ToggleStretch,
+                    ApplyMode::SyncSettings,
+                    "Keep OFF on 16:9 monitors",
+                    "Removes pillarbars on ultrawide displays.",
+                ),
+                MenuItem::toggle(
+                    "HUD-Free Frame Gen",
+                    c.fg_hudless,
+                    ItemAction::ToggleFgHudless,
+                    ApplyMode::SyncSettings,
+                    "Recommended ON — keeps UI & minimap sharp",
+                    "Excludes HUD elements from Larp F10 Frame Generation.",
+                ),
+                MenuItem::toggle(
+                    "Smooth FG Make Pacing",
+                    c.fg_pace_made,
+                    ItemAction::ToggleFgPaceMade,
+                    ApplyMode::SyncSettings,
+                    "Recommended ON — cuts Frame Gen judder",
+                    "Paces generated frames from GPU completion instead of title Present.",
+                ),
+                MenuItem::divider("CONTROLS & MODS"),
+                MenuItem::value(
+                    "Button Prompts",
+                    c.prompts_mode.name(),
+                    ItemAction::CyclePromptsMode,
+                    ApplyMode::SyncSettings,
+                    "Auto detects DualSense; choose Keys for PC",
+                    "Controls on-screen controller or keyboard icons.",
+                ),
+                MenuItem::value(
+                    "Mouse Camera",
+                    c.mouse_camera.name(),
+                    ItemAction::CycleMouseCamera,
+                    ApplyMode::SyncSettings,
+                    "Auto uses raw 1:1 Direct mouse camera",
+                    "Switch to Classic Stick only if you want console smoothing.",
+                ),
+                MenuItem::toggle(
+                    "Keyboard Driving",
+                    c.keyboard_driving,
+                    ItemAction::ToggleKeyboardDriving,
+                    ApplyMode::SyncSettings,
+                    "W/S gas & brake, Shift/Ctrl lean, LMB/RMB",
+                    "Also toggleable live inside Larp F10 Controls.",
+                ),
+                MenuItem::toggle(
+                    "Mouse Aircraft Flight",
+                    c.flight_mouse,
+                    ItemAction::ToggleFlightMouse,
+                    ApplyMode::SyncSettings,
+                    "v1.2.0 — mouse steers pitch & roll in aircraft",
+                    "Uses mouse for flight pitch/roll in pilot seat when flight keys are bound.",
+                ),
+                MenuItem::toggle(
+                    "DualSense Triggers",
+                    c.ds_triggers,
+                    ItemAction::ToggleDsTriggers,
+                    ApplyMode::SyncSettings,
+                    "Native PS5 adaptive trigger resistance",
+                    "Supports DualSense over USB and Bluetooth.",
+                ),
+                MenuItem::toggle(
+                    "External Trainer Share",
+                    c.trainer_compat,
+                    ItemAction::ToggleTrainerCompat,
+                    ApplyMode::SyncSettings,
+                    "Optional shared input page for external tools",
+                    "Not required for our built-in [F4] GTA VI Trainer.",
+                ),
+                MenuItem::toggle(
+                    "F9 Perf Panel Boot",
+                    c.larp_perf_overlay_boot,
+                    ItemAction::ToggleLarpPerfBoot,
+                    ApplyMode::SyncSettings,
+                    "Opens Larp F9 stats automatically on launch",
+                    "Keep OFF to toggle F9 manually when needed.",
+                ),
+            ],
+
+            SubmenuId::HudThemes => vec![
+                MenuItem::toggle(
+                    "Telemetry HUD",
+                    c.hud_enabled,
+                    ItemAction::ToggleHud,
+                    ApplyMode::LiveInstant,
+                    "Toggle live anytime with Ctrl+Insert",
+                    "Shows FPS, 1% low, VRAM/RAM bars, and active DLSS 5 readout.",
+                ),
+                MenuItem::toggle(
+                    "Frametime Graph",
+                    c.hud_sparkline,
+                    ItemAction::ToggleHudSparkline,
+                    ApplyMode::LiveInstant,
+                    "72-frame live trace to spot micro-stutters",
+                    "Displays live frame pacing bars inside the HUD.",
+                ),
+                MenuItem::value(
+                    "HUD Corner",
+                    c.hud_corner.name(),
+                    ItemAction::CycleHudCorner,
+                    ApplyMode::LiveInstant,
+                    "Keep clear of minimap or F9 panel",
+                    "Moves HUD between all four corners live.",
+                ),
+                MenuItem::value(
+                    "Menu Theme",
+                    c.theme.name(),
+                    ItemAction::CycleTheme,
+                    ApplyMode::LiveInstant,
+                    "5 signature high-contrast glass themes",
+                    "M0 Neon, Cyan Cyber, Vice Magenta, Midnight Violet, Emerald Stealth.",
+                ),
+                MenuItem::toggle(
+                    "Side Info Card",
+                    c.show_impact_card,
+                    ItemAction::ToggleImpactCard,
+                    ApplyMode::LiveInstant,
+                    "Shows short description for highlighted option",
+                    "Turn OFF for an ultra-minimal single-column menu.",
+                ),
+                MenuItem::divider("NAVIGATION & HOTKEYS"),
+                MenuItem::value(
+                    "Menu Hotkey",
+                    vk_display_name(c.open_vk),
+                    ItemAction::CycleOpenHotkey,
+                    ApplyMode::LiveInstant,
+                    "Default: Insert (zero conflict with F7-F10)",
+                    "Gamepad LB + D-Pad Right always opens the menu too.",
+                ),
+                MenuItem::toggle(
+                    "Quick Chords",
+                    c.quick_hotkeys,
+                    ItemAction::ToggleQuickHotkeys,
+                    ApplyMode::LiveInstant,
+                    "Ctrl=HUD | Alt=Preset | Shift=DLSS 5",
+                    "Combine with your Menu Hotkey for 1-press toggles.",
+                ),
+                MenuItem::toggle(
+                    "Mouse Navigation",
+                    c.mouse_nav,
+                    ItemAction::ToggleMouseNav,
+                    ApplyMode::LiveInstant,
+                    "Hover, Left/Right click, Wheel — zero camera spin",
+                    "Click Back pill or arrow halves to adjust values fast.",
+                ),
+                MenuItem::action_btn(
+                    "Reset Stutter Stats",
+                    ItemAction::ResetStutters,
+                    ApplyMode::LiveInstant,
+                    "Clears >50ms stutter and hitch counters",
+                    "Useful before a fresh driving test.",
+                ),
+            ],
+
+            SubmenuId::Diagnostics => {
+                let gov = governor::snapshot();
+                let rep = injector::latest_report();
+                let tel = telemetry::latest();
+                let nv = injector::cached_nv_heap_status();
+                let audit = injector::audit_live_switches();
+
+                let mut rows = vec![
+                    MenuItem::status(
+                        "Detected Hardware",
+                        hw.tuning_tier_label(),
+                        hw.vram_mb > 0,
+                        "Auto-detected GPU, CPU, RAM & Display",
+                        format!(
+                            "{} | {} | Rec: {}",
+                            hw.short_cpu_name(),
+                            hw.hardware_summary(),
+                            hw.recommended_console_hint()
+                        ),
+                    ),
+                    MenuItem::status(
+                        "Auto-Tune Profile",
+                        format!(
+                            "{} + {} FG",
+                            hw.recommended_upscaler().to_ascii_uppercase(),
+                            hw.recommended_frame_generator().to_ascii_uppercase()
+                        ),
+                        true,
+                        "Vendor-safe tuning (NVIDIA / AMD / Intel)",
+                        format!(
+                            "Vendor: {} ({}) | Max Native FG: {}x | Console Rec: {}",
+                            hw.gpu_vendor.name(),
+                            hw.gpu_arch.short_name(),
+                            hw.max_native_fg_mult(),
+                            hw.recommended_console_tier()
+                        ),
+                    ),
+                    MenuItem::status(
+                        "Bottleneck Advisor",
+                        tel.bottleneck.badge,
+                        matches!(
+                            tel.bottleneck.severity,
+                            telemetry::BottleneckSeverity::Optimal
+                                | telemetry::BottleneckSeverity::Info
+                        ),
+                        "Real-time GPU, VRAM, and RAM check",
+                        tel.bottleneck.detail.clone(),
+                    ),
+                    MenuItem::status(
+                        "NVIDIA Shader Heap",
+                        nv.label.clone(),
+                        nv.ok,
+                        "2048 MiB prevents Device Removed (0x887A0005)",
+                        if nv.ok {
+                            "NVIDIA shader heap profile is healthy."
+                        } else {
+                            "Still at 512 MiB — click Fix NVIDIA Shader Heap below."
+                        },
+                    ),
+                    MenuItem::status(
+                        "M0 Proxy Hook",
+                        format!(
+                            "{}/{} ({} set)",
+                            if rep.phase_a_ran { "A:OK" } else { "A:--" },
+                            if rep.phase_b_ran { "B:OK" } else { "B:--" },
+                            rep.injected.len()
+                        ),
+                        rep.phase_b_ran || !rep.is_larp_host,
+                        "Update-proof Larp\\bin\\dxgi.dll hook",
+                        format!(
+                            "Console: {} | Set: {} | Preserved: {} | Warnings: {}",
+                            injector::current_console_tier(),
+                            rep.injected.len(),
+                            rep.preserved_existing.len(),
+                            rep.warnings.len()
+                        ),
+                    ),
+                    MenuItem::status(
+                        "OS Thread Governor",
+                        format!("{} | {} tuned", gov.process_prio_label, gov.tuned_threads),
+                        gov.active,
+                        "Live thread priority tuning status",
+                        format!(
+                            "Audio {} | Render {} | DS {} | Shaders {} | 1ms: {}",
+                            gov.audio_threads,
+                            gov.render_threads,
+                            gov.dstorage_threads,
+                            gov.compiler_threads,
+                            if gov.timer_1ms_active { "ON" } else { "OFF" },
+                        ),
+                    ),
+                ];
+
+                if !rep.warnings.is_empty() {
+                    rows.push(MenuItem::divider("WARNINGS"));
+                    for w in rep.warnings.iter().take(3) {
+                        rows.push(MenuItem::status(
+                            "Warning",
+                            "FIX",
+                            false,
+                            "Use Apply & Restart Larp to resolve",
+                            w.clone(),
+                        ));
+                    }
+                }
+
+                rows.push(MenuItem::divider("ACTIVE SWITCHES"));
+                for a in audit.into_iter().take(20) {
+                    rows.push(MenuItem::status(
+                        a.label,
+                        a.live_value,
+                        a.optimal,
+                        a.key,
+                        if a.optimal {
+                            "Active and optimal.".to_owned()
+                        } else {
+                            "Enable in menu, then Apply & Restart Larp.".to_owned()
+                        },
+                    ));
+                }
+
+                if !gov.named_threads.is_empty() {
+                    rows.push(MenuItem::divider("TUNED THREADS"));
+                    for th in gov.named_threads.iter().take(8) {
+                        rows.push(MenuItem::status(
+                            &th.name,
+                            format!("{} ({:+})", th.role, th.priority),
+                            true,
+                            "Managed live by Boost Governor",
+                            format!("TID {} — Priority {:+}.", th.tid, th.priority),
+                        ));
+                    }
+                }
+
+                rows.push(MenuItem::divider("MAINTENANCE"));
+                rows.push(MenuItem::action_btn(
+                    "Fix NVIDIA Shader Heap",
+                    ItemAction::LaunchNvidiaHeapFix,
+                    ApplyMode::Action,
+                    "Sets 2048 MiB heap via Admin prompt",
+                    "Runs Larp\\fix-nvidia-heap.cmd once to stop 0x887A0005 crashes.",
+                ));
+                rows.push(MenuItem::action_btn(
+                    "Zip Sanitized Logs",
+                    ItemAction::ZipSanitizedLogs,
+                    ApplyMode::Action,
+                    "Creates clean log archive for bug reports",
+                    "Runs larp.exe zip-logs with your Windows username stripped.",
+                ));
+                rows
+            }
+
+            sub if sub.is_trainer() => crate::trainer_ui::build_trainer_items(sub, &self.trainer),
+            _ => Vec::new(),
+        };
+        self.snap_cursor_to_selectable(1);
+        self.sync_vehicle_preview();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ActiveProfile;
+
+    #[test]
+    fn tweaking_knob_flips_profile_to_custom_and_hit_test_works() {
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.toggle_open();
+        assert_eq!(
+            menu.cfg.active_profile,
+            ActiveProfile::Template(SmartPreset::SmartBalanced)
+        );
+
+        let row0_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H + 10;
+        assert_eq!(menu.hit_test_canvas(MENU_X + 50, row0_y), Some(0));
+
+        menu.cursor = 1;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::Dlss5Engine);
+        menu.go_back();
+        menu.cursor = 2;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::LiveGovernor);
+        menu.cursor = 1;
+        let _ = menu.activate(0);
+        assert_eq!(menu.cfg.active_profile, ActiveProfile::Custom);
+    }
+
+    #[test]
+    fn built_in_trainer_tabs_and_menus_work() {
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.toggle_trainer();
+        assert!(menu.open);
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+        assert!(menu.submenu.is_trainer());
+        assert!(menu.submenu.is_root());
+        assert!(!menu.items.is_empty());
+
+        // Header tab hit-testing
+        assert_eq!(
+            menu.hit_test_mode_tabs(TAB_SWITCH_X + 10, TAB_SWITCH_Y + 10),
+            Some(false)
+        );
+        assert_eq!(
+            menu.hit_test_mode_tabs(TAB_SWITCH_X + TAB_BOOST_W + 10, TAB_SWITCH_Y + 10),
+            Some(true)
+        );
+
+        // Switching to Boost tab returns to Main
+        menu.switch_mode_tab(false);
+        assert_eq!(menu.submenu, SubmenuId::Main);
+        assert!(!menu.submenu.is_trainer());
+
+        // Switching back to Trainer opens TrainerHome, entering Player opens TrainerPlayer
+        menu.switch_mode_tab(true);
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+        menu.cursor = 0;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerPlayer);
+        assert!(!menu.submenu.is_root());
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+    }
+}

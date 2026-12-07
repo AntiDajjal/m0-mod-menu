@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/target/
+**/*.rs.bk
+
+# Packaged release archives
+/release/
+
+# Local user configs, caches, and logs
+M0Config.ini
+M0_mod_menu.log
+*.log
+*.bak
+*.tmp
+veh_thumb_map.bin
+protagonist-swap.ini
+
+# Optional proprietary DLSS 5 binaries (never commit)
+neural/
+nvngx*.dll
+SpoutDX.dll
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

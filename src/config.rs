@@ -1,0 +1,3168 @@
+//! M0 Mod Menu — Persistent configuration (`Larp\M0ModMenu\M0Config.ini`), active profile tracking
+//! (`Template` vs `Custom` vs `Slot 1..5`), 5 user-saveable custom preset slots, universal PC
+//! hardware auto-detection & auto-tuning (NVIDIA Blackwell/Ada/Ampere/Turing, AMD RDNA, Intel Arc,
+//! VRAM tiers, CPU core/hybrid topology, system RAM, monitor resolution/Hz), atomic Windows file
+//! replacement, and signature neon-glass visual themes.
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeId {
+    M0Neon = 0,
+    CyanCyber = 1,
+    ViceMagenta = 2,
+    MidnightViolet = 3,
+    EmeraldStealth = 4,
+}
+
+impl ThemeId {
+    pub const ALL: [ThemeId; 5] = [
+        ThemeId::M0Neon,
+        ThemeId::CyanCyber,
+        ThemeId::ViceMagenta,
+        ThemeId::MidnightViolet,
+        ThemeId::EmeraldStealth,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::M0Neon => "M0 Neon",
+            Self::CyanCyber => "Cyan Cyber",
+            Self::ViceMagenta => "Vice Magenta",
+            Self::MidnightViolet => "Midnight Violet",
+            Self::EmeraldStealth => "Emerald Stealth",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cyan" | "cyan cyber" | "1" => Self::CyanCyber,
+            "vice" | "vice magenta" | "magenta" | "2" => Self::ViceMagenta,
+            "violet" | "midnight violet" | "3" => Self::MidnightViolet,
+            "emerald" | "emerald stealth" | "green" | "4" => Self::EmeraldStealth,
+            _ => Self::M0Neon,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let idx = (self as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
+        Self::ALL[idx]
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            Self::M0Neon => ThemePalette {
+                banner_left: Rgba::new(0, 174, 232, 246),
+                banner_right: Rgba::new(222, 26, 142, 246),
+                accent: Rgba::new(24, 224, 255, 255),
+                accent_dim: Rgba::new(28, 56, 86, 224),
+                selection_bg: Rgba::new(240, 249, 255, 246),
+                selection_text: Rgba::new(9, 13, 24, 255),
+                body_bg: Rgba::new(8, 10, 18, 232),
+                card_bg: Rgba::new(10, 12, 22, 236),
+                footer_bg: Rgba::new(194, 28, 132, 242),
+                border: Rgba::new(52, 198, 242, 185),
+            },
+            Self::CyanCyber => ThemePalette {
+                banner_left: Rgba::new(0, 148, 224, 245),
+                banner_right: Rgba::new(20, 226, 206, 245),
+                accent: Rgba::new(36, 218, 248, 255),
+                accent_dim: Rgba::new(14, 72, 98, 220),
+                selection_bg: Rgba::new(236, 248, 255, 244),
+                selection_text: Rgba::new(8, 16, 24, 255),
+                body_bg: Rgba::new(8, 12, 18, 226),
+                card_bg: Rgba::new(10, 15, 23, 232),
+                footer_bg: Rgba::new(14, 152, 214, 240),
+                border: Rgba::new(42, 188, 230, 180),
+            },
+            Self::ViceMagenta => ThemePalette {
+                banner_left: Rgba::new(214, 28, 134, 245),
+                banner_right: Rgba::new(112, 54, 242, 245),
+                accent: Rgba::new(255, 86, 182, 255),
+                accent_dim: Rgba::new(92, 22, 68, 220),
+                selection_bg: Rgba::new(255, 240, 249, 244),
+                selection_text: Rgba::new(24, 8, 22, 255),
+                body_bg: Rgba::new(12, 8, 18, 228),
+                card_bg: Rgba::new(16, 10, 24, 234),
+                footer_bg: Rgba::new(196, 36, 144, 240),
+                border: Rgba::new(238, 86, 184, 185),
+            },
+            Self::MidnightViolet => ThemePalette {
+                banner_left: Rgba::new(72, 46, 204, 245),
+                banner_right: Rgba::new(148, 72, 248, 245),
+                accent: Rgba::new(172, 122, 255, 255),
+                accent_dim: Rgba::new(50, 32, 108, 220),
+                selection_bg: Rgba::new(242, 238, 255, 244),
+                selection_text: Rgba::new(14, 10, 28, 255),
+                body_bg: Rgba::new(9, 8, 18, 228),
+                card_bg: Rgba::new(12, 11, 24, 234),
+                footer_bg: Rgba::new(98, 56, 214, 240),
+                border: Rgba::new(150, 108, 246, 185),
+            },
+            Self::EmeraldStealth => ThemePalette {
+                banner_left: Rgba::new(12, 142, 92, 245),
+                banner_right: Rgba::new(42, 214, 148, 245),
+                accent: Rgba::new(66, 236, 166, 255),
+                accent_dim: Rgba::new(14, 72, 52, 220),
+                selection_bg: Rgba::new(236, 255, 246, 244),
+                selection_text: Rgba::new(6, 22, 14, 255),
+                body_bg: Rgba::new(7, 13, 11, 226),
+                card_bg: Rgba::new(9, 17, 14, 232),
+                footer_bg: Rgba::new(18, 152, 98, 240),
+                border: Rgba::new(58, 210, 148, 180),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ThemePalette {
+    pub banner_left: Rgba,
+    pub banner_right: Rgba,
+    pub accent: Rgba,
+    pub accent_dim: Rgba,
+    pub selection_bg: Rgba,
+    pub selection_text: Rgba,
+    pub body_bg: Rgba,
+    pub card_bg: Rgba,
+    pub footer_bg: Rgba,
+    pub border: Rgba,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HudCorner {
+    BottomLeft = 0,
+    TopRight = 1,
+    BottomRight = 2,
+    TopLeft = 3,
+}
+
+impl HudCorner {
+    pub const ALL: [HudCorner; 4] = [
+        HudCorner::BottomLeft,
+        HudCorner::TopRight,
+        HudCorner::BottomRight,
+        HudCorner::TopLeft,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BottomLeft => "Bottom-Left",
+            Self::TopRight => "Top-Right",
+            Self::BottomRight => "Bottom-Right",
+            Self::TopLeft => "Top-Left",
+        }
+    }
+
+    pub fn from_name(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "top-right" | "topright" | "1" => Self::TopRight,
+            "bottom-right" | "bottomright" | "2" => Self::BottomRight,
+            "top-left" | "topleft" | "3" => Self::TopLeft,
+            _ => Self::BottomLeft,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let idx = (self as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
+        Self::ALL[idx]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessPrio {
+    Normal = 0,
+    AboveNormal = 1,
+    High = 2,
+}
+
+impl ProcessPrio {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::AboveNormal => "Above Normal",
+            Self::High => "High",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "high" | "2" => Self::High,
+            "normal" | "0" => Self::Normal,
+            _ => Self::AboveNormal,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let v = (self as i32 + delta).rem_euclid(3);
+        match v {
+            0 => Self::Normal,
+            2 => Self::High,
+            _ => Self::AboveNormal,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompilerThrottle {
+    Off = 0,
+    BelowNormal = 1,
+    Lowest = 2,
+    WarmupBoost = 3,
+}
+
+impl CompilerThrottle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Auto",
+            Self::BelowNormal => "Below (-1)",
+            Self::Lowest => "Lowest (-2)",
+            Self::WarmupBoost => "Warmup (+1)",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "below" | "belownormal" | "1" => Self::BelowNormal,
+            "lowest" | "2" => Self::Lowest,
+            "warmup" | "boost" | "warmupboost" | "3" => Self::WarmupBoost,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let v = (self as i32 + delta).rem_euclid(4);
+        match v {
+            1 => Self::BelowNormal,
+            2 => Self::Lowest,
+            3 => Self::WarmupBoost,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Larp CPU affinity mode (`LARP_CORES`: `fast`, `free`, `title`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoresMode {
+    Fast = 0,
+    Free = 1,
+    Title = 2,
+}
+
+impl CoresMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Fast => "Fast Cores",
+            Self::Free => "OS Scheduler",
+            Self::Title => "Console Masks",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Free => "free",
+            Self::Title => "title",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "free" | "1" => Self::Free,
+            "title" | "2" => Self::Title,
+            _ => Self::Fast,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::Free,
+            2 => Self::Title,
+            _ => Self::Fast,
+        }
+    }
+}
+
+/// Larp parallel render-phase recording threads (`LARP_SUBRENDER_WORKERS`: 5..8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubrenderWorkersMode {
+    Auto = 0,
+    Five = 1,
+    Six = 2,
+    Seven = 3,
+    Eight = 4,
+}
+
+impl SubrenderWorkersMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (8)",
+            Self::Five => "5 (Stock)",
+            Self::Six => "6 (6C Fit)",
+            Self::Seven => "7 Workers",
+            Self::Eight => "8 (Max)",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Five => Some("5"),
+            Self::Six => Some("6"),
+            Self::Seven => Some("7"),
+            Self::Eight => Some("8"),
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "5" | "five" => Self::Five,
+            "6" | "six" => Self::Six,
+            "7" | "seven" => Self::Seven,
+            "8" | "eight" => Self::Eight,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(5) {
+            1 => Self::Five,
+            2 => Self::Six,
+            3 => Self::Seven,
+            4 => Self::Eight,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Larp pipeline compiler worker setting (`LARP_PRELOAD_THREADS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreloadThreadsMode {
+    Auto = 0,
+    Low = 1,
+    Medium = 2,
+    High = 3,
+    Max = 4,
+    Fixed2 = 5,
+    Fixed4 = 6,
+}
+
+impl PreloadThreadsMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Smart)",
+            Self::Low => "Low (25%)",
+            Self::Medium => "Medium (50%)",
+            Self::High => "High (75%)",
+            Self::Max => "Max (100%)",
+            Self::Fixed2 => "2 Workers",
+            Self::Fixed4 => "4 Workers",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Low => Some("low"),
+            Self::Medium => Some("medium"),
+            Self::High => Some("high"),
+            Self::Max => Some("max"),
+            Self::Fixed2 => Some("2"),
+            Self::Fixed4 => Some("4"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("auto")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Self::Auto,
+            "low" => Self::Low,
+            "medium" | "med" => Self::Medium,
+            "high" => Self::High,
+            "max" | "full" => Self::Max,
+            "2" => Self::Fixed2,
+            "4" => Self::Fixed4,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(7) {
+            0 => Self::Auto,
+            1 => Self::Low,
+            2 => Self::Medium,
+            3 => Self::High,
+            4 => Self::Max,
+            5 => Self::Fixed2,
+            _ => Self::Fixed4,
+        }
+    }
+}
+
+/// Larp VRAM alias pool sharing (`LARP_ALIAS_SHARE`: auto / 1 / 0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AliasShareMode {
+    Auto = 0,
+    Shared = 1,
+    Dedicated = 2,
+}
+
+impl AliasShareMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Shared => "Shared",
+            Self::Dedicated => "Dedicated",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Shared => Some("1"),
+            Self::Dedicated => Some("0"),
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "shared" | "on" => Self::Shared,
+            "0" | "dedicated" | "off" => Self::Dedicated,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::Shared,
+            2 => Self::Dedicated,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// NVIDIA NGX DLSS model preset (`LARP_DLSS_PRESET`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DlssPresetMode {
+    ModelM = 0,
+    ModelK = 1,
+    ModelJ = 2,
+    ModelE = 3,
+}
+
+impl DlssPresetMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ModelM => "M (DLSS 4.5)",
+            Self::ModelK => "K (DLSS 4)",
+            Self::ModelJ => "J (DLSS 4 Alt)",
+            Self::ModelE => "E (DLSS 3 CNN)",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::ModelM => "m",
+            Self::ModelK => "k",
+            Self::ModelJ => "j",
+            Self::ModelE => "e",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "k" => Self::ModelK,
+            "j" => Self::ModelJ,
+            "e" => Self::ModelE,
+            _ => Self::ModelM,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(4) {
+            1 => Self::ModelK,
+            2 => Self::ModelJ,
+            3 => Self::ModelE,
+            _ => Self::ModelM,
+        }
+    }
+}
+
+/// Larp startup window mode (`LARP_DISPLAY_MODE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayModeOpt {
+    Borderless = 0,
+    Fullscreen = 1,
+    Windowed = 2,
+}
+
+impl DisplayModeOpt {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Borderless => "Borderless",
+            Self::Fullscreen => "Fullscreen",
+            Self::Windowed => "Windowed",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::Borderless => "borderless",
+            Self::Fullscreen => "fullscreen",
+            Self::Windowed => "windowed",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fullscreen" | "1" => Self::Fullscreen,
+            "windowed" | "2" => Self::Windowed,
+            _ => Self::Borderless,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::Fullscreen,
+            2 => Self::Windowed,
+            _ => Self::Borderless,
+        }
+    }
+}
+
+/// Larp in-game button prompt style (`LARP_PROMPTS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptsModeOpt {
+    Auto = 0,
+    Keys = 1,
+    PlayStation = 2,
+    Xbox = 3,
+}
+
+impl PromptsModeOpt {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Keys => "PC Keys",
+            Self::PlayStation => "PlayStation",
+            Self::Xbox => "Xbox",
+        }
+    }
+
+    pub fn env_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Keys => "keys",
+            Self::PlayStation => "playstation",
+            Self::Xbox => "xbox",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "keys" | "keycaps" | "kb" | "1" => Self::Keys,
+            "playstation" | "ps" | "dualsense" | "2" => Self::PlayStation,
+            "xbox" | "3" => Self::Xbox,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(4) {
+            1 => Self::Keys,
+            2 => Self::PlayStation,
+            3 => Self::Xbox,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Larp v1.1.8 borderless presentation flip mode (`LARP_BORDERLESS_COMPOSED` / `LARP_BORDERLESS_EXACT`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorderlessFlipMode {
+    Auto = 0,
+    ComposedDsc = 1,
+    ExactVrr = 2,
+}
+
+impl BorderlessFlipMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ComposedDsc => "Composed (DSC)",
+            Self::ExactVrr => "Exact (VRR)",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Auto => "default",
+            Self::ComposedDsc => "composed",
+            Self::ExactVrr => "exact",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "composed" | "dsc" | "1" => Self::ComposedDsc,
+            "exact" | "vrr" | "2" => Self::ExactVrr,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::ComposedDsc,
+            2 => Self::ExactVrr,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Larp v1.1.7/v1.1.8 menu-hold pipeline compiler priority (`LARP_PIPELINE_HOLD_PRIORITY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineHoldPrioMode {
+    Below = 0,
+    Normal = 1,
+}
+
+impl PipelineHoldPrioMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Below => "Below (Smooth PC)",
+            Self::Normal => "Normal (+3% Warmup)",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Below => None,
+            Self::Normal => Some("normal"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Below => "default",
+            Self::Normal => "normal",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "normal" | "1" => Self::Normal,
+            _ => Self::Below,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(2) {
+            1 => Self::Normal,
+            _ => Self::Below,
+        }
+    }
+}
+
+/// Live zero-restart DX12 RT-aware post-process clarity shader (SDR + HDR10 + scRGB):
+/// range-clamped zero-overshoot detail filter + 2px local structure micro-contrast +
+/// RT contact-shadow anchor + specular reflection preservation + perceptual vibrance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NeuralClarityMode {
+    Off = 0,
+    Natural = 1,
+    Crisp = 2,
+    Cinematic = 3,
+    UltraDetail = 4,
+    RtRealism = 5,
+}
+
+impl NeuralClarityMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Natural => "Natural",
+            Self::Crisp => "Crisp",
+            Self::Cinematic => "Cinematic",
+            Self::UltraDetail => "Ultra Detail",
+            Self::RtRealism => "RT Realism",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Natural,
+            2 => Self::Crisp,
+            3 => Self::Cinematic,
+            4 => Self::UltraDetail,
+            5 => Self::RtRealism,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "natural" => Self::Natural,
+            "2" | "crisp" => Self::Crisp,
+            "3" | "cinematic" => Self::Cinematic,
+            "4" | "ultra" | "ultradetail" => Self::UltraDetail,
+            "5" | "rt" | "rtrealism" | "raytracing" => Self::RtRealism,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        Self::from_u8((self as i32 + delta).rem_euclid(6) as u8)
+    }
+
+    /// `(detail_sharpen, local_structure_contrast, shadow_lift, vibrance)`.
+    pub fn shader_params(self) -> Option<[f32; 4]> {
+        match self {
+            Self::Off => None,
+            Self::Natural => Some([0.36, 0.22, 0.055, 0.10]),
+            Self::Crisp => Some([0.56, 0.34, 0.075, 0.14]),
+            Self::Cinematic => Some([0.42, 0.40, 0.090, 0.22]),
+            Self::UltraDetail => Some([0.72, 0.44, 0.060, 0.12]),
+            // Tuned specifically for Larp v1.1.8 hardware RT: crisp reflections & deep RTGI
+            // contact shadows (restrained shadow lift so shadows stay rich, zero haze!).
+            Self::RtRealism => Some([0.54, 0.48, 0.045, 0.18]),
+        }
+    }
+}
+
+/// Built-in DLSS 5 Neural Rendering profile presets (exact NeuralScreen calibrated sets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5Profile {
+    Faithful = 0,
+    Natural = 1,
+    Cinematic = 2,
+    Overdrive = 3,
+}
+
+impl Dlss5Profile {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Faithful => "Faithful",
+            Self::Natural => "Natural",
+            Self::Cinematic => "Cinematic",
+            Self::Overdrive => "Overdrive",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "faithful" => Self::Faithful,
+            "2" | "cinematic" | "strong" => Self::Cinematic,
+            "3" | "overdrive" | "extreme" => Self::Overdrive,
+            _ => Self::Natural,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(4) {
+            0 => Self::Faithful,
+            2 => Self::Cinematic,
+            3 => Self::Overdrive,
+            _ => Self::Natural,
+        }
+    }
+
+    /// `(style, intensity_pct, local_tone_pct, local_structure_pct, skin_structure_pct)`.
+    pub fn defaults(self) -> (Dlss5Style, u32, u32, u32, i32) {
+        match self {
+            Self::Faithful => (Dlss5Style::Default, 70, 25, 75, -100),
+            Self::Natural => (Dlss5Style::Natural, 100, 50, 100, -100),
+            Self::Cinematic => (Dlss5Style::Cinematic, 100, 90, 150, 100),
+            Self::Overdrive => (Dlss5Style::Cinematic, 100, 150, 150, 150),
+        }
+    }
+}
+
+/// Built-in DLSS 5 Neural Rendering look style (`DLSSNR.Style`: 0=Default, 1=Natural, 2=Cinematic).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5Style {
+    Default = 0,
+    Natural = 1,
+    Cinematic = 2,
+}
+
+impl Dlss5Style {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default => "Sharp",
+            Self::Natural => "Natural",
+            Self::Cinematic => "Cinematic",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "default" => Self::Default,
+            "2" | "cinematic" => Self::Cinematic,
+            _ => Self::Natural,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            0 => Self::Default,
+            2 => Self::Cinematic,
+            _ => Self::Natural,
+        }
+    }
+}
+
+/// Built-in DLSS 5 HDR10 handling mode (`NS_HDR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5HdrMode {
+    Auto = 0,
+    ForceHdr10 = 1,
+    ForceSdr = 2,
+}
+
+impl Dlss5HdrMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::ForceHdr10 => "Force HDR10",
+            Self::ForceSdr => "Force SDR",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ForceHdr10 => "hdr10",
+            Self::ForceSdr => "sdr",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "hdr" | "hdr10" | "force_hdr10" => Self::ForceHdr10,
+            "2" | "sdr" | "force_sdr" => Self::ForceSdr,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::ForceHdr10,
+            2 => Self::ForceSdr,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Built-in DLSS 5 capture backend (`DDA1` hardware-paced 10-bit FP16 vs `WGCW` per-window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5CaptureMode {
+    DdaDisplay = 0,
+    WgcWindow = 1,
+}
+
+impl Dlss5CaptureMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DdaDisplay => "DDA 10-bit",
+            Self::WgcWindow => "Window WGC",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::DdaDisplay => "dda",
+            Self::WgcWindow => "wgc",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "wgc" | "window" => Self::WgcWindow,
+            _ => Self::DdaDisplay,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(2) {
+            1 => Self::WgcWindow,
+            _ => Self::DdaDisplay,
+        }
+    }
+}
+
+/// Larp v1.1.12 NVIDIA 616-620 shadow shader replacement (`LARP_NVIDIA_SHADOW_REPLACE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShadowReplaceMode {
+    Auto = 0,
+    BlackwellOd = 1,
+    FullO3 = 2,
+    Off = 3,
+}
+
+impl ShadowReplaceMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::BlackwellOd => "RTX 50 (-Od)",
+            Self::FullO3 => "Full (-O3)",
+            Self::Off => "Off",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::BlackwellOd => Some("od"),
+            Self::FullO3 => Some("o3"),
+            Self::Off => Some("0"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("default")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "od" | "1" => Self::BlackwellOd,
+            "o3" | "2" => Self::FullO3,
+            "0" | "off" | "3" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(4) {
+            1 => Self::BlackwellOd,
+            2 => Self::FullO3,
+            3 => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// Larp v1.1.10+ Mouse camera mode (`LARP_MOUSE_CAMERA`: default is Direct 1:1!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseCameraMode {
+    AutoDirect = 0,
+    ForceDirect = 1,
+    ClassicStick = 2,
+}
+
+impl MouseCameraMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AutoDirect => "Auto (Direct)",
+            Self::ForceDirect => "Force Direct",
+            Self::ClassicStick => "Classic Stick",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::AutoDirect => None,
+            Self::ForceDirect => Some("direct"),
+            Self::ClassicStick => Some("stick"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("default")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "direct" | "1" | "true" | "on" => Self::ForceDirect,
+            "stick" | "2" | "classic" => Self::ClassicStick,
+            _ => Self::AutoDirect,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::ForceDirect,
+            2 => Self::ClassicStick,
+            _ => Self::AutoDirect,
+        }
+    }
+}
+
+/// Curated built-in smart templates tailored for Larp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SmartPreset {
+    SmartBalanced,
+    MaxFpsSeriesS,
+    SeriesXBalanced,
+    MaxRtDlss5CitySafe,
+    MaxVisualsRt,
+    LowVramSafe,
+    StockClean,
+}
+
+impl SmartPreset {
+    pub const CYCLE_ORDER: [SmartPreset; 7] = [
+        SmartPreset::SmartBalanced,
+        SmartPreset::MaxFpsSeriesS,
+        SmartPreset::SeriesXBalanced,
+        SmartPreset::MaxRtDlss5CitySafe,
+        SmartPreset::MaxVisualsRt,
+        SmartPreset::LowVramSafe,
+        SmartPreset::StockClean,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SmartBalanced => "Smart Auto-Tuned",
+            Self::MaxFpsSeriesS => "Max FPS (Series S 1440p)",
+            Self::SeriesXBalanced => "Series X Balanced (1440p)",
+            Self::MaxRtDlss5CitySafe => "Max RT + DLSS 5 (City-Safe)",
+            Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
+            Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
+            Self::StockClean => "Stock Clean (A/B Compare)",
+        }
+    }
+
+    pub fn short_tag(self) -> &'static str {
+        match self {
+            Self::SmartBalanced => "AUTO-TUNED",
+            Self::MaxFpsSeriesS => "MAX FPS (S)",
+            Self::SeriesXBalanced => "SERIES X BAL",
+            Self::MaxRtDlss5CitySafe => "MAX RT DLSS5",
+            Self::MaxVisualsRt => "MAX 4K RT",
+            Self::LowVramSafe => "LOW VRAM",
+            Self::StockClean => "STOCK A/B",
+        }
+    }
+}
+
+/// Tracks whether the user is running a built-in template, a custom tweak, or a saved slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActiveProfile {
+    Template(SmartPreset),
+    Custom,
+    CustomSlot(u8), // 1..=5
+}
+
+impl ActiveProfile {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Template(p) => p.short_tag(),
+            Self::Custom => "CUSTOM",
+            Self::CustomSlot(1) => "CUSTOM #1",
+            Self::CustomSlot(2) => "CUSTOM #2",
+            Self::CustomSlot(3) => "CUSTOM #3",
+            Self::CustomSlot(4) => "CUSTOM #4",
+            Self::CustomSlot(_) => "CUSTOM #5",
+        }
+    }
+
+    pub fn to_ini_str(self) -> &'static str {
+        match self {
+            Self::Template(SmartPreset::SmartBalanced) => "smart_auto",
+            Self::Template(SmartPreset::MaxFpsSeriesS) => "max_fps_s",
+            Self::Template(SmartPreset::SeriesXBalanced) => "series_x_bal",
+            Self::Template(SmartPreset::MaxRtDlss5CitySafe) => "max_rt_dlss5",
+            Self::Template(SmartPreset::MaxVisualsRt) => "max_4k_rt",
+            Self::Template(SmartPreset::LowVramSafe) => "low_vram",
+            Self::Template(SmartPreset::StockClean) => "stock_clean",
+            Self::Custom => "custom",
+            Self::CustomSlot(1) => "slot_1",
+            Self::CustomSlot(2) => "slot_2",
+            Self::CustomSlot(3) => "slot_3",
+            Self::CustomSlot(4) => "slot_4",
+            Self::CustomSlot(_) => "slot_5",
+        }
+    }
+
+    pub fn from_ini_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "smart_auto" => Self::Template(SmartPreset::SmartBalanced),
+            "max_fps_s" => Self::Template(SmartPreset::MaxFpsSeriesS),
+            "series_x_bal" => Self::Template(SmartPreset::SeriesXBalanced),
+            "max_rt_dlss5" => Self::Template(SmartPreset::MaxRtDlss5CitySafe),
+            "max_4k_rt" => Self::Template(SmartPreset::MaxVisualsRt),
+            "low_vram" => Self::Template(SmartPreset::LowVramSafe),
+            "stock_clean" => Self::Template(SmartPreset::StockClean),
+            "slot_1" => Self::CustomSlot(1),
+            "slot_2" => Self::CustomSlot(2),
+            "slot_3" => Self::CustomSlot(3),
+            "slot_4" => Self::CustomSlot(4),
+            "slot_5" => Self::CustomSlot(5),
+            _ => Self::Custom,
+        }
+    }
+}
+
+/// Optional Larp F10 `data\7952987A\settings.ini` + launcher console tier sync target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F10PictureTarget {
+    KeepUserCurrent = 0,
+    SeriesS1080Quality2xFg = 1,
+    SeriesS1440Quality2xFg = 2,
+    SeriesX1440Quality2xFg = 3,
+    SeriesX4kQuality3xFg = 4,
+    SeriesX1440Balanced3xFg = 5,
+    SeriesX1440MaxRtDlss5 = 6,
+    SeriesS1440MaxRtDlss5 = 7,
+}
+
+impl F10PictureTarget {
+    pub const CYCLE_ORDER: [F10PictureTarget; 8] = [
+        F10PictureTarget::KeepUserCurrent,
+        F10PictureTarget::SeriesS1080Quality2xFg,
+        F10PictureTarget::SeriesS1440Quality2xFg,
+        F10PictureTarget::SeriesS1440MaxRtDlss5,
+        F10PictureTarget::SeriesX1440Quality2xFg,
+        F10PictureTarget::SeriesX1440Balanced3xFg,
+        F10PictureTarget::SeriesX1440MaxRtDlss5,
+        F10PictureTarget::SeriesX4kQuality3xFg,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::KeepUserCurrent => "Keep Current F10",
+            Self::SeriesS1080Quality2xFg => "Series S 1080p + 2x FG",
+            Self::SeriesS1440Quality2xFg => "Series S 1440p + 2x FG",
+            Self::SeriesX1440Quality2xFg => "Series X 1440p + 2x FG",
+            Self::SeriesX4kQuality3xFg => "Series X 4K + 3x FG",
+            Self::SeriesX1440Balanced3xFg => "Series X 1440p Bal 3x",
+            Self::SeriesX1440MaxRtDlss5 => "Series X 1440p MaxRT",
+            Self::SeriesS1440MaxRtDlss5 => "Series S 1440p MaxRT",
+        }
+    }
+
+    pub fn target_console(self) -> Option<&'static str> {
+        match self {
+            Self::KeepUserCurrent => None,
+            Self::SeriesS1080Quality2xFg
+            | Self::SeriesS1440Quality2xFg
+            | Self::SeriesS1440MaxRtDlss5 => Some("series-s"),
+            Self::SeriesX1440Quality2xFg
+            | Self::SeriesX1440Balanced3xFg
+            | Self::SeriesX1440MaxRtDlss5
+            | Self::SeriesX4kQuality3xFg => Some("series-x"),
+        }
+    }
+
+    pub fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::SeriesS1080Quality2xFg,
+            2 => Self::SeriesS1440Quality2xFg,
+            3 => Self::SeriesX1440Quality2xFg,
+            4 => Self::SeriesX4kQuality3xFg,
+            5 => Self::SeriesX1440Balanced3xFg,
+            6 => Self::SeriesX1440MaxRtDlss5,
+            7 => Self::SeriesS1440MaxRtDlss5,
+            _ => Self::KeepUserCurrent,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let pos = Self::CYCLE_ORDER
+            .iter()
+            .position(|&x| x == self)
+            .unwrap_or(0) as i32;
+        Self::CYCLE_ORDER[(pos + delta).rem_euclid(Self::CYCLE_ORDER.len() as i32) as usize]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuVendor {
+    Unknown,
+    Nvidia,
+    Amd,
+    Intel,
+}
+
+impl GpuVendor {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Nvidia => "NVIDIA",
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+            Self::Unknown => "DX12",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuArch {
+    Generic,
+    NvidiaBlackwell, // RTX 50 series (DLSS 4.5 + 2x-6x MFG + -Od shadow fix)
+    NvidiaAda,       // RTX 40 series (DLSS 4.5 + 2x DLSS-G)
+    NvidiaAmpere,    // RTX 30 series (DLSS 4.5 SR + FSR FG)
+    NvidiaTuring,    // RTX 20 / GTX 16 series
+    NvidiaLegacy,    // GTX 10 / older
+    AmdRdna4,        // RX 9000 series
+    AmdRdna3,        // RX 7000 series
+    AmdRdna2,        // RX 6000 series
+    IntelArc,        // Intel Arc A/B series
+}
+
+impl GpuArch {
+    pub fn short_name(self) -> &'static str {
+        match self {
+            Self::NvidiaBlackwell => "Blackwell",
+            Self::NvidiaAda => "Ada",
+            Self::NvidiaAmpere => "Ampere",
+            Self::NvidiaTuring => "Turing",
+            Self::NvidiaLegacy => "Pascal",
+            Self::AmdRdna4 => "RDNA 4",
+            Self::AmdRdna3 => "RDNA 3",
+            Self::AmdRdna2 => "RDNA 2",
+            Self::IntelArc => "Arc",
+            Self::Generic => "DX12",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VramTier {
+    Unknown,
+    Entry,        // < 7.5 GB (e.g., 6 GB)
+    Standard8G,   // 7.5..10.5 GB (e.g., 8 GB)
+    Mid12G,       // 10.5..14.5 GB (e.g., 10-12 GB)
+    High16G,      // 14.5..19.5 GB (e.g., 16 GB)
+    Ultra20GPlus, // >= 19.5 GB (e.g., 20-32 GB)
+}
+
+impl VramTier {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Unknown => "AUTO",
+            Self::Entry => "ENTRY 6G",
+            Self::Standard8G => "STD 8G",
+            Self::Mid12G => "MID 12G",
+            Self::High16G => "HIGH 16G",
+            Self::Ultra20GPlus => "ULTRA 20G+",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DxgiGpuInfo {
+    pub name: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub vram_mb: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HardwareProfile {
+    pub logical_cpus: u32,
+    pub cpu_brand: String,
+    pub total_ram_mb: u64,
+    pub gpu_name: String,
+    pub gpu_vendor_id: u32,
+    pub gpu_device_id: u32,
+    pub gpu_vendor: GpuVendor,
+    pub gpu_arch: GpuArch,
+    pub vram_mb: u32,
+    pub is_nvidia: bool,
+    pub is_amd: bool,
+    pub is_intel: bool,
+    pub is_ryzen_or_amd_cpu: bool,
+    pub is_intel_hybrid_cpu: bool,
+    pub display_w: u32,
+    pub display_h: u32,
+    pub display_hz: u32,
+}
+
+impl Default for HardwareProfile {
+    fn default() -> Self {
+        Self {
+            logical_cpus: 12,
+            cpu_brand: "Generic x86_64 CPU".into(),
+            total_ram_mb: 16_384,
+            gpu_name: "Unknown DX12 GPU".into(),
+            gpu_vendor_id: 0,
+            gpu_device_id: 0,
+            gpu_vendor: GpuVendor::Unknown,
+            gpu_arch: GpuArch::Generic,
+            vram_mb: 0,
+            is_nvidia: false,
+            is_amd: false,
+            is_intel: false,
+            is_ryzen_or_amd_cpu: false,
+            is_intel_hybrid_cpu: false,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 60,
+        }
+    }
+}
+
+fn classify_gpu(name: &str, vendor_id: u32) -> (GpuVendor, GpuArch) {
+    let low = name.to_ascii_lowercase();
+    let vendor = match vendor_id {
+        0x10DE => GpuVendor::Nvidia,
+        0x1002 => GpuVendor::Amd,
+        0x8086 => GpuVendor::Intel,
+        _ => {
+            if low.contains("nvidia")
+                || low.contains("geforce")
+                || low.contains("rtx")
+                || low.contains("gtx")
+                || low.contains("quadro")
+            {
+                GpuVendor::Nvidia
+            } else if low.contains("amd") || low.contains("radeon") {
+                GpuVendor::Amd
+            } else if low.contains("intel") || low.contains("arc") {
+                GpuVendor::Intel
+            } else {
+                GpuVendor::Unknown
+            }
+        }
+    };
+    let arch = match vendor {
+        GpuVendor::Nvidia => {
+            if low.contains("rtx 50")
+                || low.contains("rtx pro 6000")
+                || low.contains("rtx pro 5000")
+                || low.contains("blackwell")
+            {
+                GpuArch::NvidiaBlackwell
+            } else if low.contains("rtx 40") || low.contains("ada") {
+                GpuArch::NvidiaAda
+            } else if low.contains("rtx 30") || low.contains("rtx a") {
+                GpuArch::NvidiaAmpere
+            } else if low.contains("rtx 20") || low.contains("gtx 16") {
+                GpuArch::NvidiaTuring
+            } else if low.contains("gtx") {
+                GpuArch::NvidiaLegacy
+            } else {
+                GpuArch::NvidiaAmpere
+            }
+        }
+        GpuVendor::Amd => {
+            if low.contains("rx 90") || low.contains("rx 9") || low.contains("rdna 4") {
+                GpuArch::AmdRdna4
+            } else if low.contains("rx 7") || low.contains("7900") || low.contains("7800") || low.contains("7700") || low.contains("7600") {
+                GpuArch::AmdRdna3
+            } else if low.contains("rx 6") || low.contains("6900") || low.contains("6800") || low.contains("6700") || low.contains("6600") {
+                GpuArch::AmdRdna2
+            } else {
+                GpuArch::Generic
+            }
+        }
+        GpuVendor::Intel => {
+            if low.contains("arc") {
+                GpuArch::IntelArc
+            } else {
+                GpuArch::Generic
+            }
+        }
+        GpuVendor::Unknown => GpuArch::Generic,
+    };
+    (vendor, arch)
+}
+
+impl HardwareProfile {
+    /// Fast, zero-DXGI-recursion hardware probe safe to run during `dxgi.dll` early initialization.
+    pub fn detect_basic() -> Self {
+        let logical_cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as u32)
+            .unwrap_or(8);
+
+        let total_ram_mb = query_total_ram_mb();
+        let cpu_brand = detect_cpu_brand();
+        let is_ryzen_or_amd_cpu = detect_amd_cpu();
+        let is_intel_hybrid_cpu = !is_ryzen_or_amd_cpu && detect_intel_hybrid_cpu();
+        let (display_w, display_h, display_hz) = query_primary_display_mode();
+
+        Self {
+            logical_cpus,
+            cpu_brand,
+            total_ram_mb,
+            gpu_name: "Detecting GPU...".into(),
+            gpu_vendor_id: 0,
+            gpu_device_id: 0,
+            gpu_vendor: GpuVendor::Unknown,
+            gpu_arch: GpuArch::Generic,
+            vram_mb: 0,
+            is_nvidia: false,
+            is_amd: false,
+            is_intel: false,
+            is_ryzen_or_amd_cpu,
+            is_intel_hybrid_cpu,
+            display_w,
+            display_h,
+            display_hz,
+        }
+    }
+
+    /// Standalone DXGI adapter probe loading System32 `dxgi.dll` dynamically so it never
+    /// creates a static `CreateDXGIFactory1` import conflict with our `dxgi.dll` proxy crate.
+    #[cfg(windows)]
+    pub fn probe_dxgi_now(&mut self) -> bool {
+        use std::ffi::c_void;
+        use windows::Win32::Graphics::Dxgi::IDXGIFactory1;
+        use windows::core::{GUID, HRESULT, Interface};
+        use windows_sys::Win32::System::LibraryLoader::{
+            GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        type CreateFac1Fn = unsafe extern "system" fn(*const GUID, *mut *mut c_void) -> HRESULT;
+        let wide: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
+        let h = unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if h.is_null() {
+            return false;
+        }
+        let Some(proc) = (unsafe { GetProcAddress(h, b"CreateDXGIFactory1\0".as_ptr()) }) else {
+            return false;
+        };
+        let create_fn: CreateFac1Fn = unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateFac1Fn>(proc)
+        };
+        let mut fac_raw: *mut c_void = std::ptr::null_mut();
+        if unsafe { create_fn(&IDXGIFactory1::IID, &mut fac_raw) }.is_err() || fac_raw.is_null() {
+            return false;
+        }
+        let fac = unsafe { IDXGIFactory1::from_raw(fac_raw) };
+        let mut best: Option<DxgiGpuInfo> = None;
+        for i in 0..8u32 {
+            let Ok(ad) = (unsafe { fac.EnumAdapters1(i) }) else {
+                break;
+            };
+            let Ok(desc) = (unsafe { ad.GetDesc1() }) else {
+                continue;
+            };
+            if (desc.Flags & 2) != 0 {
+                // Skip software WARP adapter
+                continue;
+            }
+            let vram_mb = (desc.DedicatedVideoMemory / (1024 * 1024)) as u32;
+            if best.as_ref().is_none_or(|b| vram_mb > b.vram_mb) {
+                let end = desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(desc.Description.len());
+                let name = String::from_utf16_lossy(&desc.Description[..end]);
+                best = Some(DxgiGpuInfo {
+                    name,
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    vram_mb,
+                });
+            }
+        }
+        if let Some(info) = best {
+            self.update_gpu_full(info);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn probe_dxgi_now(&mut self) -> bool {
+        false
+    }
+
+    pub fn update_gpu_full(&mut self, info: DxgiGpuInfo) {
+        let (vendor, arch) = classify_gpu(&info.name, info.vendor_id);
+        self.gpu_vendor_id = info.vendor_id;
+        self.gpu_device_id = info.device_id;
+        self.gpu_vendor = vendor;
+        self.gpu_arch = arch;
+        self.is_nvidia = vendor == GpuVendor::Nvidia;
+        self.is_amd = vendor == GpuVendor::Amd;
+        self.is_intel = vendor == GpuVendor::Intel;
+        self.gpu_name = info.name.trim().to_owned();
+        self.vram_mb = info.vram_mb;
+    }
+
+    pub fn update_gpu(&mut self, name: String, vram_mb: u32) {
+        self.update_gpu_full(DxgiGpuInfo {
+            name,
+            vendor_id: 0,
+            device_id: 0,
+            vram_mb,
+        });
+    }
+
+    pub fn vram_tier(&self) -> VramTier {
+        if self.vram_mb == 0 {
+            VramTier::Unknown
+        } else if self.vram_mb >= 19_500 {
+            VramTier::Ultra20GPlus
+        } else if self.vram_mb >= 14_500 {
+            VramTier::High16G
+        } else if self.vram_mb >= 10_500 {
+            VramTier::Mid12G
+        } else if self.vram_mb >= 7_500 {
+            VramTier::Standard8G
+        } else {
+            VramTier::Entry
+        }
+    }
+
+    pub fn vram_gb_rounded(&self) -> u32 {
+        (self.vram_mb + 512) / 1024
+    }
+
+    pub fn total_ram_gb_rounded(&self) -> u64 {
+        (self.total_ram_mb + 512) / 1024
+    }
+
+    pub fn short_gpu_name(&self) -> String {
+        let mut s = self.gpu_name.trim().to_owned();
+        for prefix in [
+            "NVIDIA GeForce ",
+            "NVIDIA ",
+            "AMD Radeon(TM) ",
+            "AMD Radeon ",
+            "Intel(R) ",
+            "Intel ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.to_owned();
+                break;
+            }
+        }
+        if s.len() > 26 {
+            s.truncate(26);
+        }
+        s
+    }
+
+    pub fn short_cpu_name(&self) -> String {
+        let mut s = self
+            .cpu_brand
+            .replace("(R)", "")
+            .replace("(TM)", "")
+            .replace("Processor", "")
+            .replace("CPU", "");
+        if let Some(idx) = s.find(" 6-Core") {
+            s.truncate(idx);
+        } else if let Some(idx) = s.find(" 8-Core") {
+            s.truncate(idx);
+        } else if let Some(idx) = s.find(" 12-Core") {
+            s.truncate(idx);
+        } else if let Some(idx) = s.find(" 16-Core") {
+            s.truncate(idx);
+        } else if let Some(idx) = s.find(" @") {
+            s.truncate(idx);
+        }
+        let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            format!("{}T CPU", self.logical_cpus)
+        } else {
+            collapsed
+        }
+    }
+
+    pub fn tuning_tier_label(&self) -> String {
+        format!(
+            "{} • {}",
+            self.vram_tier().short_label(),
+            self.gpu_arch.short_name().to_ascii_uppercase()
+        )
+    }
+
+    pub fn hardware_summary(&self) -> String {
+        let vram_s = if self.vram_mb > 0 {
+            format!("{}G", self.vram_gb_rounded())
+        } else {
+            "?G".into()
+        };
+        format!(
+            "{} {} • {}T • {}G RAM • {}p@{}Hz",
+            self.short_gpu_name(),
+            vram_s,
+            self.logical_cpus,
+            self.total_ram_gb_rounded(),
+            self.display_h,
+            self.display_hz
+        )
+    }
+
+    pub fn supports_dlss(&self) -> bool {
+        self.is_nvidia
+            && matches!(
+                self.gpu_arch,
+                GpuArch::NvidiaBlackwell
+                    | GpuArch::NvidiaAda
+                    | GpuArch::NvidiaAmpere
+                    | GpuArch::NvidiaTuring
+            )
+    }
+
+    pub fn supports_dlss_fg(&self) -> bool {
+        self.is_nvidia && matches!(self.gpu_arch, GpuArch::NvidiaBlackwell | GpuArch::NvidiaAda)
+    }
+
+    pub fn supports_dlss_mfg(&self) -> bool {
+        self.is_nvidia && self.gpu_arch == GpuArch::NvidiaBlackwell
+    }
+
+    pub fn recommended_upscaler(&self) -> &'static str {
+        if self.supports_dlss() { "dlss" } else { "fsr" }
+    }
+
+    pub fn recommended_frame_generator(&self) -> &'static str {
+        if self.supports_dlss_fg() { "dlss" } else { "fsr" }
+    }
+
+    pub fn max_native_fg_mult(&self) -> u32 {
+        if self.supports_dlss_mfg() { 4 } else { 2 }
+    }
+
+    pub fn recommended_console_tier(&self) -> &'static str {
+        if self.vram_mb > 0 && self.vram_mb < 10_500 {
+            "series-s"
+        } else if self.logical_cpus <= 8 && self.vram_mb < 14_500 {
+            "series-s"
+        } else {
+            "series-x"
+        }
+    }
+
+    pub fn recommended_console_hint(&self) -> &'static str {
+        match (self.vram_tier(), self.logical_cpus) {
+            (VramTier::Ultra20GPlus, 12..) => "Series X 4K/1440p (Max RT)",
+            (VramTier::Ultra20GPlus, _) => "Series X 1440p (CPU-Friendly)",
+            (VramTier::High16G, 10..) => "Series X 1440p (Full RT)",
+            (VramTier::High16G, _) => "Series S 1440p (CPU-Friendly)",
+            (VramTier::Mid12G, 12..) => "Series X 1440p / Series S",
+            (VramTier::Mid12G, _) => "Series S 1440p (High FPS)",
+            (VramTier::Standard8G | VramTier::Entry, _) => "Series S 1080p (VRAM-Safe)",
+            (VramTier::Unknown, _) => "Auto-Detecting GPU",
+        }
+    }
+
+    /// Recommended Larp `--stream-budget <MB>` (`0` = default / uncapped for 16 GB+ GPUs).
+    pub fn recommended_stream_budget_mb(&self) -> u32 {
+        match self.vram_tier() {
+            VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
+            VramTier::Mid12G => 3000,
+            VramTier::Standard8G => 2500,
+            VramTier::Entry => 1500,
+        }
+    }
+
+    /// Recommended Larp `LARP_ALIAS_SHARE` based on VRAM tier.
+    pub fn recommended_alias_share(&self) -> AliasShareMode {
+        match self.vram_tier() {
+            VramTier::Unknown => AliasShareMode::Auto,
+            VramTier::High16G | VramTier::Ultra20GPlus => AliasShareMode::Dedicated,
+            VramTier::Entry | VramTier::Standard8G | VramTier::Mid12G => AliasShareMode::Shared,
+        }
+    }
+
+    /// Recommended Larp `LARP_KEPT_MIPS_MB` (`0` = Auto on 16 GB+, bounded on 6-12 GB cards).
+    pub fn recommended_kept_mips_mb(&self) -> u32 {
+        match self.vram_tier() {
+            VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
+            VramTier::Mid12G => 768,
+            VramTier::Standard8G | VramTier::Entry => 512,
+        }
+    }
+
+    /// Recommended sparse DXR ray-tracing positions pool (`LARP_RT_POSITIONS_MB`).
+    pub fn recommended_rt_positions_mb(&self) -> u32 {
+        match self.vram_tier() {
+            VramTier::Ultra20GPlus => 2048,
+            VramTier::High16G => 1536,
+            VramTier::Mid12G => 1024,
+            VramTier::Standard8G | VramTier::Entry | VramTier::Unknown => 0,
+        }
+    }
+
+    /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM.
+    pub fn recommended_dstorage_staging_mb(&self) -> u32 {
+        if self.total_ram_mb >= 28_000 {
+            128
+        } else if self.total_ram_mb >= 20_000 {
+            64
+        } else {
+            32
+        }
+    }
+
+    /// Recommended `LARP_DSTORAGE_WORKERS` (`0` = Auto on 16T+, capped on 6-12T CPUs to cut hitching).
+    pub fn recommended_dstorage_workers(&self) -> u32 {
+        if self.logical_cpus >= 16 {
+            0
+        } else if self.logical_cpus >= 10 {
+            6
+        } else {
+            4
+        }
+    }
+
+    /// Recommended DirectStorage SSD cache cap (`LARP_DSTORAGE_CACHE_GB`).
+    pub fn recommended_dstorage_cache_gb(&self) -> u32 {
+        if self.total_ram_mb >= 28_000 && self.vram_mb >= 19_500 {
+            128
+        } else {
+            64
+        }
+    }
+
+    /// Recommended safe RAM working-set floor (never starves Windows on 16 GB systems!).
+    pub fn recommended_keep_ram_gb(&self) -> u32 {
+        if self.total_ram_mb >= 28_000 {
+            12
+        } else if self.total_ram_mb >= 20_000 {
+            6
+        } else {
+            0
+        }
+    }
+
+    /// Protects <=8-thread CPUs from shader compiler saturation during driving.
+    pub fn recommended_compiler_throttle(&self) -> CompilerThrottle {
+        if self.logical_cpus <= 8 {
+            CompilerThrottle::BelowNormal
+        } else {
+            CompilerThrottle::Off
+        }
+    }
+
+    /// Limits command-list recording thread thrash on <=12-thread CPUs.
+    pub fn recommended_subrender_workers(&self) -> SubrenderWorkersMode {
+        if self.logical_cpus <= 12 {
+            SubrenderWorkersMode::Six
+        } else {
+            SubrenderWorkersMode::Auto
+        }
+    }
+
+    /// Single-CCD pinning for AMD Ryzen & P-core pinning for Intel Hybrid CPUs; OS Free otherwise.
+    pub fn recommended_cores_mode(&self) -> CoresMode {
+        if self.is_ryzen_or_amd_cpu || self.is_intel_hybrid_cpu {
+            CoresMode::Fast
+        } else {
+            CoresMode::Free
+        }
+    }
+
+    /// Vendor-safe NVIDIA 616-620 shadow shader replacement mode.
+    pub fn recommended_shadow_replace(&self) -> ShadowReplaceMode {
+        if !self.is_nvidia {
+            ShadowReplaceMode::Off
+        } else if self.gpu_arch == GpuArch::NvidiaBlackwell {
+            ShadowReplaceMode::BlackwellOd
+        } else {
+            ShadowReplaceMode::Auto
+        }
+    }
+
+    /// Recommended F10 resolution + console tier when user chooses Auto-Tune F10 Sync.
+    pub fn recommended_f10_target(&self) -> F10PictureTarget {
+        match self.vram_tier() {
+            VramTier::Ultra20GPlus => {
+                if self.display_h >= 2000 {
+                    F10PictureTarget::SeriesX4kQuality3xFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                }
+            }
+            VramTier::High16G => {
+                if self.logical_cpus <= 8 {
+                    F10PictureTarget::SeriesS1440Quality2xFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                }
+            }
+            VramTier::Mid12G => {
+                if self.display_h >= 1300 {
+                    F10PictureTarget::SeriesS1440Quality2xFg
+                } else {
+                    F10PictureTarget::SeriesS1080Quality2xFg
+                }
+            }
+            VramTier::Standard8G | VramTier::Entry => F10PictureTarget::SeriesS1080Quality2xFg,
+            VramTier::Unknown => F10PictureTarget::KeepUserCurrent,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn query_primary_display_mode() -> (u32, u32, u32) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0
+        && dm.dmPelsWidth >= 640
+        && dm.dmPelsHeight >= 480
+    {
+        let hz = if dm.dmDisplayFrequency >= 24 {
+            dm.dmDisplayFrequency
+        } else {
+            60
+        };
+        return (dm.dmPelsWidth, dm.dmPelsHeight, hz);
+    }
+    (1920, 1080, 60)
+}
+
+#[cfg(not(windows))]
+fn query_primary_display_mode() -> (u32, u32, u32) {
+    (1920, 1080, 60)
+}
+
+fn detect_cpu_brand() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        if max_ext >= 0x8000_0004 {
+            let mut bytes = [0u8; 48];
+            for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004]
+                .iter()
+                .enumerate()
+            {
+                let r = std::arch::x86_64::__cpuid(*leaf);
+                let off = i * 16;
+                bytes[off..off + 4].copy_from_slice(&r.eax.to_le_bytes());
+                bytes[off + 4..off + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                bytes[off + 8..off + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                bytes[off + 12..off + 16].copy_from_slice(&r.edx.to_le_bytes());
+            }
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            let s = String::from_utf8_lossy(&bytes[..end]).trim().to_owned();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    std::env::var("PROCESSOR_IDENTIFIER").unwrap_or_else(|_| "x86_64 CPU".into())
+}
+
+fn detect_intel_hybrid_cpu() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let max_leaf = std::arch::x86_64::__cpuid(0).eax;
+        if max_leaf >= 7 {
+            let r = std::arch::x86_64::__cpuid_count(7, 0);
+            // CPUID.07H:EDX[15] = Hybrid architecture (Intel 12th/13th/14th/Core Ultra P+E cores)
+            return (r.edx & (1 << 15)) != 0;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn query_total_ram_mb() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut ms = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+        ms.ullTotalPhys / (1024 * 1024)
+    } else {
+        16_384
+    }
+}
+
+#[cfg(not(windows))]
+fn query_total_ram_mb() -> u64 {
+    16_384
+}
+
+fn detect_amd_cpu() -> bool {
+    if let Ok(id) = std::env::var("PROCESSOR_IDENTIFIER") {
+        let u = id.to_ascii_uppercase();
+        if u.contains("AMD") || u.contains("AUTHENTICAMD") {
+            return true;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let res = std::arch::x86_64::__cpuid(0);
+        let mut vendor = [0u8; 12];
+        vendor[0..4].copy_from_slice(&res.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&res.edx.to_le_bytes());
+        vendor[8..12].copy_from_slice(&res.ecx.to_le_bytes());
+        if &vendor == b"AuthenticAMD" {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.{}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+        };
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            ) != 0
+        };
+        if !ok {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, path)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BoostConfig {
+    pub active_profile: ActiveProfile,
+    pub f10_picture_target: F10PictureTarget,
+    pub auto_tuned_gpu: String,
+    pub auto_tuned_vram_mb: u32,
+
+    // --- UI & Input ---
+    pub open_vk: u32,
+    pub quick_hotkeys: bool,
+    pub mouse_nav: bool,
+    pub theme: ThemeId,
+    pub hud_enabled: bool,
+    pub hud_sparkline: bool,
+    pub hud_corner: HudCorner,
+    pub show_impact_card: bool,
+    pub auto_open_banner_toast: bool,
+
+    // --- Live OS & Larp Thread Governor ---
+    pub governor_enabled: bool,
+    pub audio_guard_xma: bool,
+    pub render_thread_priority: i32,
+    pub dstorage_thread_priority: i32,
+    pub compiler_throttle: CompilerThrottle,
+    pub process_priority: ProcessPrio,
+    pub disable_eco_qos: bool,
+    pub high_res_timer_1ms: bool,
+    pub keep_awake: bool,
+    pub fps_cap: u32,
+    pub keep_ram_gb: u32,
+
+    // --- Larp Engine & Streaming Speedups (Real LARP_* switches) ---
+    pub inject_enabled: bool,
+    pub pipeline_wait_ms: u32,
+    pub keep_drawn_pipelines: bool, // v1.1.11+ Hot Drawn PSO residency (drawn-pipelines.txt)
+    pub texture_at_cache: bool,     // v1.2.0 opt-in per-thread 16K texture lookup cache
+    pub copy_memo: bool,            // v1.2.0 opt-in per-list 64-slot weak shadow lookup memo
+    pub preload_threads: PreloadThreadsMode,
+    pub pipeline_hold_prio: PipelineHoldPrioMode,
+    pub subrender_workers: SubrenderWorkersMode,
+    pub cores_mode: CoresMode,
+    pub dstorage_staging_mb: u32,
+    pub dstorage_workers: u32, // 0 = Auto (logical cores)
+    pub dstorage_cache_gb: u32,
+
+    // --- Larp VRAM, RT & Memory Budgets ---
+    pub auto_vram_tuning: bool,
+    pub stream_budget_mb: u32, // 0 = default
+    pub card_budget_mb: u32,   // 0 = default
+    pub alias_share: AliasShareMode,
+    pub kept_mips_mb: u32,     // 0 = Auto (v1.1.9+ LARP_KEPT_MIPS_MB)
+    pub rt_positions_mb: u32,  // 0 = default (sparse reserved pool up to 4095 MiB)
+    pub memory_orphans: bool,
+
+    // --- Visuals, DLSS, HDR & QoL ---
+    pub neural_clarity: NeuralClarityMode,
+    pub dlss_preset: DlssPresetMode,
+    pub nvidia_shadow_replace: ShadowReplaceMode, // v1.1.12 Blackwell -Od / Ada -O3 shadow fix
+    pub keep_game_taa: bool,                      // false = v1.1.10+ auto-bypass double TAA
+    pub reflex_sleep: bool,                       // true = default; false = LARP_REFLEX_SLEEP=0
+    pub display_mode: DisplayModeOpt,
+    pub borderless_flip: BorderlessFlipMode,
+    pub hdr_enabled: bool,
+    pub stretch_aspect: bool,
+    pub prompts_mode: PromptsModeOpt,
+    pub mouse_camera: MouseCameraMode,
+    pub keyboard_driving: bool,
+    pub flight_mouse: bool, // v1.2.0 pilot-seat mouse flight (LARP_FLIGHT_MOUSE)
+    pub fg_hudless: bool,
+    pub fg_pace_made: bool, // ON by default; false = LARP_FG_PACE_MADE=0
+    pub ds_triggers: bool,
+    pub trainer_compat: bool,
+    pub auto_launch_zrox: bool,
+    pub larp_perf_overlay_boot: bool,
+
+    // --- Built-In Headless DLSS 5 Neural Rendering & FG Engine (v3.1.0) ---
+    pub dlss5_enabled: bool,
+    pub dlss5_capture_mode: Dlss5CaptureMode, // DDA1 10-bit FP16 (default, fastest) vs WGCW
+    pub dlss5_input_cap: u32,                 // 0 = Uncapped, 30/60/90/120 (60 default = zero GPU starvation!)
+    pub dlss5_profile: Dlss5Profile,
+    pub dlss5_style: Dlss5Style,
+    pub dlss5_intensity_pct: u32,
+    pub dlss5_local_tone_pct: u32,
+    pub dlss5_local_structure_pct: u32,
+    pub dlss5_skin_structure_pct: i32, // -100 = Off (-1.0)
+    pub dlss5_work_scale_pct: u32,     // 50..=100 (Boost Matched Residual Composite when <100)
+    pub dlss5_nr_interval: u32,        // 1..=3 (2/3 = reproject between NR frames!)
+    pub dlss5_stabilizer: bool,        // Temporal Edit Stabilizer
+    pub dlss5_fg_mult: u32,            // 0 = Off, 2..=6 = Built-in DLSS-G post-NR FG
+    pub dlss5_fg_lite: bool,           // false = Full Quality DLSS-G (default!); true = Preset C Lite
+    pub dlss5_split_pct: u32,          // 0 = Off, 25/50/75 = Live Before/After Split Wipe
+    pub dlss5_hdr_mode: Dlss5HdrMode,  // Auto-Match Larp SwapChain HDR10/SDR
+    pub dlss5_pause_clarity: bool,     // Auto-pause HLSL Clarity while real DLSS 5 NR runs
+}
+
+impl Default for BoostConfig {
+    fn default() -> Self {
+        Self::for_hardware(&HardwareProfile::detect_basic())
+    }
+}
+
+impl BoostConfig {
+    pub fn for_hardware(hw: &HardwareProfile) -> Self {
+        let mut cfg = Self {
+            active_profile: ActiveProfile::Template(SmartPreset::SmartBalanced),
+            f10_picture_target: F10PictureTarget::KeepUserCurrent,
+            auto_tuned_gpu: if hw.vram_mb > 0 {
+                hw.gpu_name.clone()
+            } else {
+                String::new()
+            },
+            auto_tuned_vram_mb: hw.vram_mb,
+
+            open_vk: 0x2D, // Insert (zero collision with Trainer F4, Protag Swap F5, Waypoint F6, Larp F7-F10!)
+            quick_hotkeys: true,
+            mouse_nav: true,
+            theme: ThemeId::M0Neon,
+            hud_enabled: true,
+            hud_sparkline: true,
+            hud_corner: HudCorner::BottomLeft,
+            show_impact_card: true,
+            auto_open_banner_toast: true,
+
+            governor_enabled: true,
+            audio_guard_xma: true,
+            render_thread_priority: 1,
+            dstorage_thread_priority: 0,
+            compiler_throttle: hw.recommended_compiler_throttle(),
+            process_priority: ProcessPrio::AboveNormal,
+            disable_eco_qos: true,
+            high_res_timer_1ms: true,
+            keep_awake: true,
+            fps_cap: 0,
+            keep_ram_gb: hw.recommended_keep_ram_gb(),
+
+            inject_enabled: true,
+            pipeline_wait_ms: 8,
+            keep_drawn_pipelines: true,
+            texture_at_cache: false,
+            copy_memo: false,
+            preload_threads: PreloadThreadsMode::Auto,
+            pipeline_hold_prio: PipelineHoldPrioMode::Below,
+            subrender_workers: hw.recommended_subrender_workers(),
+            cores_mode: hw.recommended_cores_mode(),
+            dstorage_staging_mb: hw.recommended_dstorage_staging_mb(),
+            dstorage_workers: hw.recommended_dstorage_workers(),
+            dstorage_cache_gb: hw.recommended_dstorage_cache_gb(),
+
+            auto_vram_tuning: true,
+            stream_budget_mb: hw.recommended_stream_budget_mb(),
+            card_budget_mb: 0,
+            alias_share: hw.recommended_alias_share(),
+            kept_mips_mb: hw.recommended_kept_mips_mb(),
+            rt_positions_mb: hw.recommended_rt_positions_mb(),
+            memory_orphans: false,
+
+            neural_clarity: NeuralClarityMode::Natural,
+            dlss_preset: DlssPresetMode::ModelM,
+            nvidia_shadow_replace: hw.recommended_shadow_replace(),
+            keep_game_taa: false,
+            reflex_sleep: hw.is_nvidia || hw.vram_mb == 0,
+            display_mode: DisplayModeOpt::Borderless,
+            borderless_flip: BorderlessFlipMode::Auto,
+            hdr_enabled: false,
+            stretch_aspect: false,
+            prompts_mode: PromptsModeOpt::Auto,
+            mouse_camera: MouseCameraMode::AutoDirect,
+            keyboard_driving: false,
+            flight_mouse: false,
+            fg_hudless: true,
+            fg_pace_made: true,
+            ds_triggers: true,
+            trainer_compat: true,
+            auto_launch_zrox: false,
+            larp_perf_overlay_boot: false,
+
+            dlss5_enabled: false,
+            dlss5_capture_mode: Dlss5CaptureMode::DdaDisplay,
+            dlss5_input_cap: 60,
+            dlss5_profile: Dlss5Profile::Faithful,
+            dlss5_style: Dlss5Style::Natural,
+            dlss5_intensity_pct: 70,
+            dlss5_local_tone_pct: 25,
+            dlss5_local_structure_pct: 75,
+            dlss5_skin_structure_pct: -100,
+            dlss5_work_scale_pct: 65,
+            dlss5_nr_interval: 1,
+            dlss5_stabilizer: true,
+            dlss5_fg_mult: 0,
+            dlss5_fg_lite: false,
+            dlss5_split_pct: 0,
+            dlss5_hdr_mode: Dlss5HdrMode::Auto,
+            dlss5_pause_clarity: true,
+        };
+        cfg.sanitize_guardrails();
+        cfg
+    }
+
+    /// Re-runs full hardware auto-tuning while preserving personal UI & input preferences.
+    pub fn apply_hardware_auto_tune(&mut self, hw: &HardwareProfile) {
+        let keep_vk = self.open_vk;
+        let keep_theme = self.theme;
+        let keep_hud = self.hud_enabled;
+        let keep_spark = self.hud_sparkline;
+        let keep_corner = self.hud_corner;
+        let keep_impact = self.show_impact_card;
+        let keep_quick = self.quick_hotkeys;
+        let keep_mouse = self.mouse_nav;
+        let keep_hdr = self.hdr_enabled;
+        let keep_prompts = self.prompts_mode;
+        let keep_mouse_cam = self.mouse_camera;
+        let keep_kb_drive = self.keyboard_driving;
+        let keep_flight_mouse = self.flight_mouse;
+        let keep_ds = self.ds_triggers;
+
+        *self = Self::for_hardware(hw);
+        self.open_vk = keep_vk;
+        self.theme = keep_theme;
+        self.hud_enabled = keep_hud;
+        self.hud_sparkline = keep_spark;
+        self.hud_corner = keep_corner;
+        self.show_impact_card = keep_impact;
+        self.quick_hotkeys = keep_quick;
+        self.mouse_nav = keep_mouse;
+        self.hdr_enabled = keep_hdr;
+        self.prompts_mode = keep_prompts;
+        self.mouse_camera = keep_mouse_cam;
+        self.keyboard_driving = keep_kb_drive;
+        self.flight_mouse = keep_flight_mouse;
+        self.ds_triggers = keep_ds;
+        self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
+        self.sanitize_guardrails();
+    }
+
+    pub fn mark_custom_tweak(&mut self) {
+        self.active_profile = ActiveProfile::Custom;
+    }
+
+    pub fn apply_preset(&mut self, preset: SmartPreset, hw: &HardwareProfile) {
+        let keep_vk = self.open_vk;
+        let keep_theme = self.theme;
+        let keep_hud = self.hud_enabled;
+        let keep_spark = self.hud_sparkline;
+        let keep_corner = self.hud_corner;
+        let keep_impact = self.show_impact_card;
+        let keep_quick = self.quick_hotkeys;
+        let keep_mouse = self.mouse_nav;
+        let keep_hdr = self.hdr_enabled;
+        let keep_flip = self.borderless_flip;
+        let keep_prompts = self.prompts_mode;
+        let keep_mouse_cam = self.mouse_camera;
+        let keep_kb_drive = self.keyboard_driving;
+        let keep_flight_mouse = self.flight_mouse;
+        let keep_fg_hudless = self.fg_hudless;
+        let keep_fg_pace_made = self.fg_pace_made;
+        let keep_shadow_fix = self.nvidia_shadow_replace;
+        let keep_drawn_pso = self.keep_drawn_pipelines;
+        let keep_tex_cache = self.texture_at_cache;
+        let keep_copy_memo = self.copy_memo;
+        let keep_auto_zrox = self.auto_launch_zrox;
+        let keep_dlss5_enabled = self.dlss5_enabled;
+        let keep_dlss5_cap_mode = self.dlss5_capture_mode;
+        let keep_dlss5_input_cap = self.dlss5_input_cap;
+        let keep_dlss5_profile = self.dlss5_profile;
+        let keep_dlss5_style = self.dlss5_style;
+        let keep_dlss5_int = self.dlss5_intensity_pct;
+        let keep_dlss5_tone = self.dlss5_local_tone_pct;
+        let keep_dlss5_str = self.dlss5_local_structure_pct;
+        let keep_dlss5_skin = self.dlss5_skin_structure_pct;
+        let keep_dlss5_scale = self.dlss5_work_scale_pct;
+        let keep_dlss5_intv = self.dlss5_nr_interval;
+        let keep_dlss5_stab = self.dlss5_stabilizer;
+        let keep_dlss5_fg = self.dlss5_fg_mult;
+        let keep_dlss5_lite = self.dlss5_fg_lite;
+        let keep_dlss5_hdr = self.dlss5_hdr_mode;
+        let keep_dlss5_pause = self.dlss5_pause_clarity;
+
+        *self = Self::for_hardware(hw);
+        self.open_vk = keep_vk;
+        self.theme = keep_theme;
+        self.hud_enabled = keep_hud;
+        self.hud_sparkline = keep_spark;
+        self.hud_corner = keep_corner;
+        self.show_impact_card = keep_impact;
+        self.quick_hotkeys = keep_quick;
+        self.mouse_nav = keep_mouse;
+        self.hdr_enabled = keep_hdr;
+        self.borderless_flip = keep_flip;
+        self.prompts_mode = keep_prompts;
+        self.mouse_camera = keep_mouse_cam;
+        self.keyboard_driving = keep_kb_drive;
+        self.flight_mouse = keep_flight_mouse;
+        self.fg_hudless = keep_fg_hudless;
+        self.fg_pace_made = keep_fg_pace_made;
+        self.nvidia_shadow_replace = keep_shadow_fix;
+        self.keep_drawn_pipelines = keep_drawn_pso;
+        self.texture_at_cache = keep_tex_cache;
+        self.copy_memo = keep_copy_memo;
+        self.auto_launch_zrox = keep_auto_zrox;
+        self.dlss5_enabled = keep_dlss5_enabled;
+        self.dlss5_capture_mode = keep_dlss5_cap_mode;
+        self.dlss5_input_cap = keep_dlss5_input_cap;
+        self.dlss5_profile = keep_dlss5_profile;
+        self.dlss5_style = keep_dlss5_style;
+        self.dlss5_intensity_pct = keep_dlss5_int;
+        self.dlss5_local_tone_pct = keep_dlss5_tone;
+        self.dlss5_local_structure_pct = keep_dlss5_str;
+        self.dlss5_skin_structure_pct = keep_dlss5_skin;
+        self.dlss5_work_scale_pct = keep_dlss5_scale;
+        self.dlss5_nr_interval = keep_dlss5_intv;
+        self.dlss5_stabilizer = keep_dlss5_stab;
+        self.dlss5_fg_mult = keep_dlss5_fg;
+        self.dlss5_fg_lite = keep_dlss5_lite;
+        self.dlss5_hdr_mode = keep_dlss5_hdr;
+        self.dlss5_pause_clarity = keep_dlss5_pause;
+
+        match preset {
+            SmartPreset::SmartBalanced => {
+                self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+                self.neural_clarity = NeuralClarityMode::Natural;
+            }
+            SmartPreset::MaxFpsSeriesS => {
+                self.f10_picture_target = if hw.vram_mb == 0 || hw.vram_mb >= 12_000 {
+                    F10PictureTarget::SeriesS1440Quality2xFg
+                } else {
+                    F10PictureTarget::SeriesS1080Quality2xFg
+                };
+                self.pipeline_wait_ms = 8;
+                self.neural_clarity = NeuralClarityMode::Crisp;
+            }
+            SmartPreset::SeriesXBalanced => {
+                self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
+                self.pipeline_wait_ms = 8;
+                self.neural_clarity = NeuralClarityMode::Natural;
+            }
+            SmartPreset::MaxRtDlss5CitySafe => {
+                self.f10_picture_target = F10PictureTarget::SeriesX1440MaxRtDlss5;
+                self.compiler_throttle = CompilerThrottle::Lowest;
+                self.keep_ram_gb = if hw.total_ram_mb >= 28_000 { 12 } else { 0 };
+                self.pipeline_wait_ms = 8;
+                self.preload_threads = PreloadThreadsMode::Auto;
+                self.dstorage_staging_mb = if hw.total_ram_mb >= 28_000 { 256 } else { 64 };
+                self.dstorage_workers = if hw.logical_cpus <= 12 { 6 } else { 8 };
+                self.dstorage_cache_gb = 128;
+                self.auto_vram_tuning = false;
+                self.stream_budget_mb = hw.recommended_stream_budget_mb();
+                self.alias_share = hw.recommended_alias_share();
+                self.rt_positions_mb = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
+                    2048
+                } else {
+                    1024
+                };
+                self.neural_clarity = NeuralClarityMode::RtRealism;
+                self.dlss_preset = DlssPresetMode::ModelM;
+            }
+            SmartPreset::MaxVisualsRt => {
+                self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
+                self.alias_share = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
+                    AliasShareMode::Dedicated
+                } else {
+                    AliasShareMode::Shared
+                };
+                self.pipeline_wait_ms = 8;
+                self.neural_clarity = NeuralClarityMode::Cinematic;
+            }
+            SmartPreset::LowVramSafe => {
+                self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
+                self.auto_vram_tuning = false;
+                self.stream_budget_mb = 2500;
+                self.alias_share = AliasShareMode::Shared;
+                self.dstorage_staging_mb = 32;
+                self.neural_clarity = NeuralClarityMode::Natural;
+            }
+            SmartPreset::StockClean => {
+                self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+                self.governor_enabled = false;
+                self.audio_guard_xma = false;
+                self.render_thread_priority = 0;
+                self.dstorage_thread_priority = 0;
+                self.compiler_throttle = CompilerThrottle::Off;
+                self.process_priority = ProcessPrio::Normal;
+                self.disable_eco_qos = false;
+                self.high_res_timer_1ms = false;
+                self.fps_cap = 0;
+                self.keep_ram_gb = 0;
+                self.inject_enabled = false;
+                self.pipeline_wait_ms = 0;
+                self.preload_threads = PreloadThreadsMode::Auto;
+                self.pipeline_hold_prio = PipelineHoldPrioMode::Below;
+                self.subrender_workers = SubrenderWorkersMode::Auto;
+                self.cores_mode = CoresMode::Fast;
+                self.dstorage_staging_mb = 32;
+                self.dstorage_workers = 0;
+                self.dstorage_cache_gb = 256;
+                self.auto_vram_tuning = false;
+                self.stream_budget_mb = 0;
+                self.card_budget_mb = 0;
+                self.alias_share = AliasShareMode::Auto;
+                self.rt_positions_mb = 0;
+                self.memory_orphans = false;
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.nvidia_shadow_replace = ShadowReplaceMode::Auto;
+                self.keep_game_taa = false;
+                self.reflex_sleep = true;
+                self.keep_drawn_pipelines = true;
+                self.texture_at_cache = false;
+                self.copy_memo = false;
+                self.kept_mips_mb = 0;
+                self.borderless_flip = BorderlessFlipMode::Auto;
+                self.mouse_camera = MouseCameraMode::AutoDirect;
+                self.keyboard_driving = false;
+                self.flight_mouse = false;
+                self.fg_hudless = true;
+                self.fg_pace_made = true;
+                self.trainer_compat = false;
+                self.auto_launch_zrox = false;
+                self.larp_perf_overlay_boot = false;
+                self.dlss5_enabled = false;
+                self.dlss5_fg_mult = 0;
+                self.dlss5_split_pct = 0;
+            }
+        }
+        self.active_profile = ActiveProfile::Template(preset);
+        self.sanitize_guardrails();
+    }
+
+    pub fn apply_dlss5_profile(&mut self, profile: Dlss5Profile) {
+        let (style, intensity, tone, structure, skin) = profile.defaults();
+        self.dlss5_profile = profile;
+        self.dlss5_style = style;
+        self.dlss5_intensity_pct = intensity;
+        self.dlss5_local_tone_pct = tone;
+        self.dlss5_local_structure_pct = structure;
+        self.dlss5_skin_structure_pct = skin;
+    }
+
+    pub fn sanitize_guardrails(&mut self) {
+        // Avoid colliding with Built-In Trainer (F4), Protagonist Swap (F5), Waypoint TP (F6),
+        // and Larp's own F7 (First-Person), F8 (Auto-Center), F9 (Perf Overlay), F10 (Settings)!
+        if self.open_vk < 0x08
+            || self.open_vk > 0xFE
+            || matches!(self.open_vk, 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79)
+        {
+            self.open_vk = 0x2D;
+        }
+        self.render_thread_priority = self.render_thread_priority.clamp(-1, 2);
+        self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
+        self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
+        self.dstorage_staging_mb = self.dstorage_staging_mb.clamp(16, 512);
+        self.dstorage_workers = self.dstorage_workers.min(32);
+        self.dstorage_cache_gb = self.dstorage_cache_gb.clamp(16, 256);
+        if self.stream_budget_mb > 0 {
+            self.stream_budget_mb = self.stream_budget_mb.clamp(1500, 12288);
+        }
+        if self.card_budget_mb > 0 {
+            self.card_budget_mb = self.card_budget_mb.clamp(4096, 28672);
+        }
+        if self.rt_positions_mb > 0 {
+            self.rt_positions_mb = self.rt_positions_mb.clamp(128, 4095);
+        }
+        if self.kept_mips_mb > 0 {
+            self.kept_mips_mb = self.kept_mips_mb.clamp(256, 4096);
+        }
+        self.keep_ram_gb = self.keep_ram_gb.min(24);
+        if self.fps_cap > 0 {
+            self.fps_cap = self.fps_cap.clamp(15, 300);
+        }
+        if self.dlss5_input_cap > 0 {
+            self.dlss5_input_cap = self.dlss5_input_cap.clamp(24, 240);
+        }
+        self.dlss5_intensity_pct = self.dlss5_intensity_pct.min(100);
+        self.dlss5_local_tone_pct = self.dlss5_local_tone_pct.min(200);
+        self.dlss5_local_structure_pct = self.dlss5_local_structure_pct.min(200);
+        self.dlss5_skin_structure_pct = self.dlss5_skin_structure_pct.clamp(-100, 250);
+        self.dlss5_work_scale_pct = self.dlss5_work_scale_pct.clamp(50, 100);
+        self.dlss5_nr_interval = self.dlss5_nr_interval.clamp(1, 3);
+        if self.dlss5_fg_mult < 2 {
+            self.dlss5_fg_mult = 0;
+        } else {
+            self.dlss5_fg_mult = self.dlss5_fg_mult.clamp(2, 6);
+        }
+        self.dlss5_split_pct = self.dlss5_split_pct.min(90);
+    }
+
+    pub fn load(dir: &Path, hw: &HardwareProfile) -> Self {
+        Self::load_with_status(dir, hw).0
+    }
+
+    /// Loads `M0Config.ini` and returns `(config, needs_first_boot_auto_tune)`.
+    /// `needs_first_boot_auto_tune` is `true` when no config file exists yet so M0 Mod Menu
+    /// automatically calibrates itself as soon as the real DXGI GPU & VRAM are probed!
+    pub fn load_with_status(dir: &Path, hw: &HardwareProfile) -> (Self, bool) {
+        let primary = dir.join("M0Config.ini");
+        if primary.is_file() {
+            return (Self::load_from_file(&primary, hw), false);
+        }
+        (Self::for_hardware(hw), true)
+    }
+
+    pub fn load_from_file(path: &Path, hw: &HardwareProfile) -> Self {
+        let mut cfg = Self::for_hardware(hw);
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return cfg;
+        };
+        let mut map = HashMap::new();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty()
+                || line.starts_with('#')
+                || line.starts_with(';')
+                || line.starts_with('[')
+            {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                map.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        let get_bool = |key: &str, def: bool| -> bool {
+            map.get(key)
+                .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+                .unwrap_or(def)
+        };
+        let get_u32 = |key: &str, def: u32| -> u32 {
+            map.get(key)
+                .and_then(|v| {
+                    if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+                        u32::from_str_radix(hex, 16).ok()
+                    } else {
+                        v.parse::<u32>().ok()
+                    }
+                })
+                .unwrap_or(def)
+        };
+        let get_i32 = |key: &str, def: i32| -> i32 {
+            map.get(key).and_then(|v| v.parse::<i32>().ok()).unwrap_or(def)
+        };
+
+        if let Some(ap) = map.get("active_profile") {
+            cfg.active_profile = ActiveProfile::from_ini_str(ap);
+        }
+        if let Some(gpu) = map.get("auto_tuned_gpu") {
+            cfg.auto_tuned_gpu = gpu.clone();
+        }
+        cfg.auto_tuned_vram_mb = get_u32("auto_tuned_vram_mb", cfg.auto_tuned_vram_mb);
+        cfg.f10_picture_target =
+            F10PictureTarget::from_u32(get_u32("f10_picture_target", cfg.f10_picture_target as u32));
+
+        cfg.open_vk = get_u32("open_vk", cfg.open_vk);
+        cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
+        cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
+        if let Some(t) = map.get("theme") {
+            cfg.theme = ThemeId::from_name(t);
+        }
+        cfg.hud_enabled = get_bool("hud_enabled", cfg.hud_enabled);
+        cfg.hud_sparkline = get_bool("hud_sparkline", cfg.hud_sparkline);
+        if let Some(c) = map.get("hud_corner") {
+            cfg.hud_corner = HudCorner::from_name(c);
+        }
+        cfg.show_impact_card = get_bool("show_impact_card", cfg.show_impact_card);
+        cfg.auto_open_banner_toast =
+            get_bool("auto_open_banner_toast", cfg.auto_open_banner_toast);
+
+        cfg.governor_enabled = get_bool("governor_enabled", cfg.governor_enabled);
+        cfg.audio_guard_xma = get_bool("audio_guard_xma", cfg.audio_guard_xma);
+        cfg.render_thread_priority = get_i32("render_thread_priority", cfg.render_thread_priority);
+        cfg.dstorage_thread_priority =
+            get_i32("dstorage_thread_priority", cfg.dstorage_thread_priority);
+        if let Some(c) = map.get("compiler_throttle") {
+            cfg.compiler_throttle = CompilerThrottle::from_str(c);
+        }
+        if let Some(p) = map.get("process_priority") {
+            cfg.process_priority = ProcessPrio::from_str(p);
+        }
+        cfg.disable_eco_qos = get_bool("disable_eco_qos", cfg.disable_eco_qos);
+        cfg.high_res_timer_1ms = get_bool("high_res_timer_1ms", cfg.high_res_timer_1ms);
+        cfg.keep_awake = get_bool("keep_awake", cfg.keep_awake);
+        cfg.fps_cap = get_u32("fps_cap", cfg.fps_cap);
+        cfg.keep_ram_gb = get_u32("keep_ram_gb", cfg.keep_ram_gb);
+
+        cfg.inject_enabled = get_bool("inject_enabled", cfg.inject_enabled);
+        cfg.pipeline_wait_ms = get_u32("pipeline_wait_ms", cfg.pipeline_wait_ms);
+        cfg.keep_drawn_pipelines = get_bool("keep_drawn_pipelines", cfg.keep_drawn_pipelines);
+        cfg.texture_at_cache = get_bool("texture_at_cache", cfg.texture_at_cache);
+        cfg.copy_memo = get_bool("copy_memo", cfg.copy_memo);
+        if let Some(v) = map.get("preload_threads") {
+            cfg.preload_threads = PreloadThreadsMode::from_str(v);
+        }
+        if let Some(v) = map.get("pipeline_hold_prio") {
+            cfg.pipeline_hold_prio = PipelineHoldPrioMode::from_str(v);
+        }
+        if let Some(v) = map.get("subrender_workers") {
+            cfg.subrender_workers = SubrenderWorkersMode::from_str(v);
+        }
+        if let Some(v) = map.get("cores_mode") {
+            cfg.cores_mode = CoresMode::from_str(v);
+        }
+        cfg.dstorage_staging_mb = get_u32("dstorage_staging_mb", cfg.dstorage_staging_mb);
+        cfg.dstorage_workers = get_u32("dstorage_workers", cfg.dstorage_workers);
+        cfg.dstorage_cache_gb = get_u32("dstorage_cache_gb", cfg.dstorage_cache_gb);
+
+        cfg.auto_vram_tuning = get_bool("auto_vram_tuning", cfg.auto_vram_tuning);
+        cfg.stream_budget_mb = get_u32("stream_budget_mb", cfg.stream_budget_mb);
+        cfg.card_budget_mb = get_u32("card_budget_mb", cfg.card_budget_mb);
+        if let Some(v) = map.get("alias_share") {
+            cfg.alias_share = AliasShareMode::from_str(v);
+        }
+        cfg.kept_mips_mb = get_u32("kept_mips_mb", cfg.kept_mips_mb);
+        cfg.rt_positions_mb = get_u32("rt_positions_mb", cfg.rt_positions_mb);
+        cfg.memory_orphans = get_bool("memory_orphans", cfg.memory_orphans);
+
+        if let Some(v) = map.get("neural_clarity") {
+            cfg.neural_clarity = NeuralClarityMode::from_str(v);
+        }
+        if let Some(v) = map.get("dlss_preset") {
+            cfg.dlss_preset = DlssPresetMode::from_str(v);
+        }
+        if let Some(v) = map.get("nvidia_shadow_replace") {
+            cfg.nvidia_shadow_replace = ShadowReplaceMode::from_str(v);
+        }
+        cfg.keep_game_taa = get_bool("keep_game_taa", cfg.keep_game_taa);
+        cfg.reflex_sleep = get_bool("reflex_sleep", cfg.reflex_sleep);
+        if let Some(v) = map.get("display_mode") {
+            cfg.display_mode = DisplayModeOpt::from_str(v);
+        }
+        if let Some(v) = map.get("borderless_flip") {
+            cfg.borderless_flip = BorderlessFlipMode::from_str(v);
+        }
+        cfg.hdr_enabled = get_bool("hdr_enabled", cfg.hdr_enabled);
+        cfg.stretch_aspect = get_bool("stretch_aspect", cfg.stretch_aspect);
+        if let Some(v) = map.get("prompts_mode") {
+            cfg.prompts_mode = PromptsModeOpt::from_str(v);
+        }
+        if let Some(v) = map.get("mouse_camera") {
+            cfg.mouse_camera = MouseCameraMode::from_str(v);
+        } else if get_bool("direct_mouse_camera", false) {
+            cfg.mouse_camera = MouseCameraMode::ForceDirect;
+        }
+        cfg.keyboard_driving = get_bool("keyboard_driving", cfg.keyboard_driving);
+        cfg.flight_mouse = get_bool("flight_mouse", cfg.flight_mouse);
+        cfg.fg_hudless = get_bool("fg_hudless", cfg.fg_hudless);
+        cfg.fg_pace_made = get_bool("fg_pace_made", cfg.fg_pace_made);
+        cfg.ds_triggers = get_bool("ds_triggers", cfg.ds_triggers);
+        cfg.trainer_compat = get_bool("trainer_compat", cfg.trainer_compat);
+        cfg.auto_launch_zrox = get_bool("auto_launch_zrox", cfg.auto_launch_zrox);
+        cfg.larp_perf_overlay_boot = get_bool("larp_perf_overlay_boot", cfg.larp_perf_overlay_boot);
+
+        cfg.dlss5_enabled = get_bool("dlss5_enabled", cfg.dlss5_enabled);
+        if let Some(v) = map.get("dlss5_capture_mode") {
+            cfg.dlss5_capture_mode = Dlss5CaptureMode::from_str(v);
+        }
+        cfg.dlss5_input_cap = get_u32("dlss5_input_cap", cfg.dlss5_input_cap);
+        if let Some(v) = map.get("dlss5_profile") {
+            cfg.dlss5_profile = Dlss5Profile::from_str(v);
+        }
+        if let Some(v) = map.get("dlss5_style") {
+            cfg.dlss5_style = Dlss5Style::from_str(v);
+        }
+        cfg.dlss5_intensity_pct = get_u32("dlss5_intensity_pct", cfg.dlss5_intensity_pct);
+        cfg.dlss5_local_tone_pct = get_u32("dlss5_local_tone_pct", cfg.dlss5_local_tone_pct);
+        cfg.dlss5_local_structure_pct =
+            get_u32("dlss5_local_structure_pct", cfg.dlss5_local_structure_pct);
+        cfg.dlss5_skin_structure_pct =
+            get_i32("dlss5_skin_structure_pct", cfg.dlss5_skin_structure_pct);
+        cfg.dlss5_work_scale_pct = get_u32("dlss5_work_scale_pct", cfg.dlss5_work_scale_pct);
+        cfg.dlss5_nr_interval = get_u32("dlss5_nr_interval", cfg.dlss5_nr_interval);
+        cfg.dlss5_stabilizer = get_bool("dlss5_stabilizer", cfg.dlss5_stabilizer);
+        cfg.dlss5_fg_mult = get_u32("dlss5_fg_mult", cfg.dlss5_fg_mult);
+        cfg.dlss5_fg_lite = get_bool("dlss5_fg_lite", cfg.dlss5_fg_lite);
+        cfg.dlss5_split_pct = get_u32("dlss5_split_pct", cfg.dlss5_split_pct);
+        if let Some(v) = map.get("dlss5_hdr_mode") {
+            cfg.dlss5_hdr_mode = Dlss5HdrMode::from_str(v);
+        }
+        cfg.dlss5_pause_clarity = get_bool("dlss5_pause_clarity", cfg.dlss5_pause_clarity);
+
+        cfg.sanitize_guardrails();
+        cfg
+    }
+
+    pub fn to_ini_text(&self) -> String {
+        format!(
+            "# M0 Mod Menu v{} — Auto-Tuning DX12 Performance Suite & Built-In GTA VI Trainer\r\n\
+             # Safe across every future larp.exe release (zero binary patching).\r\n\
+             \r\n\
+             [HardwareAutoTune]\r\n\
+             auto_tuned_gpu={}\r\n\
+             auto_tuned_vram_mb={}\r\n\
+             \r\n\
+             [Profile]\r\n\
+             active_profile={}\r\n\
+             f10_picture_target={}\r\n\
+             \r\n\
+             [UI]\r\n\
+             open_vk=0x{:02X}\r\n\
+             quick_hotkeys={}\r\n\
+             mouse_nav={}\r\n\
+             theme={}\r\n\
+             hud_enabled={}\r\n\
+             hud_sparkline={}\r\n\
+             hud_corner={}\r\n\
+             show_impact_card={}\r\n\
+             auto_open_banner_toast={}\r\n\
+             \r\n\
+             [LiveGovernor]\r\n\
+             governor_enabled={}\r\n\
+             audio_guard_xma={}\r\n\
+             render_thread_priority={}\r\n\
+             dstorage_thread_priority={}\r\n\
+             compiler_throttle={}\r\n\
+             process_priority={}\r\n\
+             disable_eco_qos={}\r\n\
+             high_res_timer_1ms={}\r\n\
+             keep_awake={}\r\n\
+             fps_cap={}\r\n\
+             keep_ram_gb={}\r\n\
+             \r\n\
+             [LarpEngine]\r\n\
+             inject_enabled={}\r\n\
+             pipeline_wait_ms={}\r\n\
+             keep_drawn_pipelines={}\r\n\
+             texture_at_cache={}\r\n\
+             copy_memo={}\r\n\
+             preload_threads={}\r\n\
+             pipeline_hold_prio={}\r\n\
+             subrender_workers={}\r\n\
+             cores_mode={}\r\n\
+             dstorage_staging_mb={}\r\n\
+             dstorage_workers={}\r\n\
+             dstorage_cache_gb={}\r\n\
+             \r\n\
+             [VramAndRt]\r\n\
+             auto_vram_tuning={}\r\n\
+             stream_budget_mb={}\r\n\
+             card_budget_mb={}\r\n\
+             alias_share={}\r\n\
+             kept_mips_mb={}\r\n\
+             rt_positions_mb={}\r\n\
+             memory_orphans={}\r\n\
+             \r\n\
+             [VisualsAndQoL]\r\n\
+             neural_clarity={}\r\n\
+             dlss_preset={}\r\n\
+             nvidia_shadow_replace={}\r\n\
+             keep_game_taa={}\r\n\
+             reflex_sleep={}\r\n\
+             display_mode={}\r\n\
+             borderless_flip={}\r\n\
+             hdr_enabled={}\r\n\
+             stretch_aspect={}\r\n\
+             prompts_mode={}\r\n\
+             mouse_camera={}\r\n\
+             keyboard_driving={}\r\n\
+             flight_mouse={}\r\n\
+             fg_hudless={}\r\n\
+             fg_pace_made={}\r\n\
+             ds_triggers={}\r\n\
+             trainer_compat={}\r\n\
+             auto_launch_zrox={}\r\n\
+             larp_perf_overlay_boot={}\r\n\
+             \r\n\
+             [Dlss5NeuralEngine]\r\n\
+             dlss5_enabled={}\r\n\
+             dlss5_capture_mode={}\r\n\
+             dlss5_input_cap={}\r\n\
+             dlss5_profile={}\r\n\
+             dlss5_style={}\r\n\
+             dlss5_intensity_pct={}\r\n\
+             dlss5_local_tone_pct={}\r\n\
+             dlss5_local_structure_pct={}\r\n\
+             dlss5_skin_structure_pct={}\r\n\
+             dlss5_work_scale_pct={}\r\n\
+             dlss5_nr_interval={}\r\n\
+             dlss5_stabilizer={}\r\n\
+             dlss5_fg_mult={}\r\n\
+             dlss5_fg_lite={}\r\n\
+             dlss5_split_pct={}\r\n\
+             dlss5_hdr_mode={}\r\n\
+             dlss5_pause_clarity={}\r\n",
+            env!("CARGO_PKG_VERSION"),
+            self.auto_tuned_gpu,
+            self.auto_tuned_vram_mb,
+            self.active_profile.to_ini_str(),
+            self.f10_picture_target as u32,
+            self.open_vk,
+            b_u8(self.quick_hotkeys),
+            b_u8(self.mouse_nav),
+            self.theme.name(),
+            b_u8(self.hud_enabled),
+            b_u8(self.hud_sparkline),
+            self.hud_corner.name(),
+            b_u8(self.show_impact_card),
+            b_u8(self.auto_open_banner_toast),
+            b_u8(self.governor_enabled),
+            b_u8(self.audio_guard_xma),
+            self.render_thread_priority,
+            self.dstorage_thread_priority,
+            self.compiler_throttle as u8,
+            self.process_priority as u8,
+            b_u8(self.disable_eco_qos),
+            b_u8(self.high_res_timer_1ms),
+            b_u8(self.keep_awake),
+            self.fps_cap,
+            self.keep_ram_gb,
+            b_u8(self.inject_enabled),
+            self.pipeline_wait_ms,
+            b_u8(self.keep_drawn_pipelines),
+            b_u8(self.texture_at_cache),
+            b_u8(self.copy_memo),
+            self.preload_threads.ini_val(),
+            self.pipeline_hold_prio.ini_val(),
+            self.subrender_workers.env_val().unwrap_or("auto"),
+            self.cores_mode.env_val(),
+            self.dstorage_staging_mb,
+            self.dstorage_workers,
+            self.dstorage_cache_gb,
+            b_u8(self.auto_vram_tuning),
+            self.stream_budget_mb,
+            self.card_budget_mb,
+            self.alias_share.env_val().unwrap_or("auto"),
+            self.kept_mips_mb,
+            self.rt_positions_mb,
+            b_u8(self.memory_orphans),
+            self.neural_clarity as u8,
+            self.dlss_preset.env_val(),
+            self.nvidia_shadow_replace.ini_val(),
+            b_u8(self.keep_game_taa),
+            b_u8(self.reflex_sleep),
+            self.display_mode.env_val(),
+            self.borderless_flip.ini_val(),
+            b_u8(self.hdr_enabled),
+            b_u8(self.stretch_aspect),
+            self.prompts_mode.env_val(),
+            self.mouse_camera.ini_val(),
+            b_u8(self.keyboard_driving),
+            b_u8(self.flight_mouse),
+            b_u8(self.fg_hudless),
+            b_u8(self.fg_pace_made),
+            b_u8(self.ds_triggers),
+            b_u8(self.trainer_compat),
+            b_u8(self.auto_launch_zrox),
+            b_u8(self.larp_perf_overlay_boot),
+            b_u8(self.dlss5_enabled),
+            self.dlss5_capture_mode.ini_val(),
+            self.dlss5_input_cap,
+            self.dlss5_profile.name(),
+            self.dlss5_style as u8,
+            self.dlss5_intensity_pct,
+            self.dlss5_local_tone_pct,
+            self.dlss5_local_structure_pct,
+            self.dlss5_skin_structure_pct,
+            self.dlss5_work_scale_pct,
+            self.dlss5_nr_interval,
+            b_u8(self.dlss5_stabilizer),
+            self.dlss5_fg_mult,
+            b_u8(self.dlss5_fg_lite),
+            self.dlss5_split_pct,
+            self.dlss5_hdr_mode.ini_val(),
+            b_u8(self.dlss5_pause_clarity),
+        )
+    }
+
+    pub fn save(&self, dir: &Path) -> std::io::Result<PathBuf> {
+        let path = dir.join("M0Config.ini");
+        atomic_write_text(&path, &self.to_ini_text())?;
+        Ok(path)
+    }
+
+    pub fn slot_path(dir: &Path, slot: u8) -> PathBuf {
+        dir.join("presets")
+            .join(format!("slot_{}.ini", slot.clamp(1, 5)))
+    }
+
+    pub fn slot_exists(dir: &Path, slot: u8) -> bool {
+        Self::slot_path(dir, slot).is_file()
+    }
+
+    pub fn save_custom_slot(&self, dir: &Path, slot: u8) -> std::io::Result<PathBuf> {
+        let s = slot.clamp(1, 5);
+        let mut copy = self.clone();
+        copy.active_profile = ActiveProfile::CustomSlot(s);
+        let path = Self::slot_path(dir, s);
+        atomic_write_text(&path, &copy.to_ini_text())?;
+        Ok(path)
+    }
+
+    pub fn load_custom_slot(dir: &Path, slot: u8, hw: &HardwareProfile) -> std::io::Result<Self> {
+        let s = slot.clamp(1, 5);
+        let path = Self::slot_path(dir, s);
+        if !path.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("Custom Slot #{s} has not been saved yet"),
+            ));
+        }
+        let mut loaded = Self::load_from_file(&path, hw);
+        loaded.active_profile = ActiveProfile::CustomSlot(s);
+        Ok(loaded)
+    }
+}
+
+fn b_u8(v: bool) -> u8 {
+    u8::from(v)
+}
+
+pub fn vk_display_name(vk: u32) -> &'static str {
+    match vk {
+        0x2D => "Insert",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x7A => "F11",
+        0x7B => "F12",
+        _ => "Custom",
+    }
+}
+
+/// Safe hotkeys that NEVER conflict with Built-In Trainer (F4), Protagonist Swap (F5),
+/// Waypoint Teleport (F6), or Larp's F7..F10.
+pub const OPEN_VK_CHOICES: &[u32] = &[0x2D, 0x24, 0x23, 0x21, 0x22, 0x7A, 0x7B];
+
+static BASE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_base_dir(dir: PathBuf) {
+    let _ = BASE_DIR.set(dir);
+}
+
+pub fn resolve_bin_dir() -> PathBuf {
+    if let Some(d) = BASE_DIR.get() {
+        return d.clone();
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        return parent.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Resolves the `Larp\` root directory: if `dxgi.dll` lives in `Larp\bin\`, walks up one level
+/// to `Larp\` so configs sit right next to `options.ini`, `series-x.cmd`, `cache\`, and `data\`.
+pub fn resolve_larp_root() -> PathBuf {
+    let bin = resolve_bin_dir();
+    if bin
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
+        && let Some(parent) = bin.parent()
+    {
+        return parent.to_path_buf();
+    }
+    bin
+}
+
+pub fn resolve_stuff_dir() -> PathBuf {
+    resolve_larp_root().join("M0ModMenu")
+}
+
+/// Appends a diagnostic line to `Larp\M0ModMenu\M0_mod_menu.log` (512 KiB cap).
+pub fn append_boost_log(msg: &str) {
+    let path = resolve_stuff_dir().join("M0_mod_menu.log");
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 512 * 1024
+    {
+        let _ = std::fs::write(&path, "");
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[pid={}] {msg}", std::process::id());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_custom_slots_and_hotkey_guardrail() {
+        let dir = std::env::temp_dir().join(format!("m0_mod_cfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 4070 Ti SUPER".into(), 16_384);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        assert_eq!(
+            cfg.active_profile,
+            ActiveProfile::Template(SmartPreset::SmartBalanced)
+        );
+        assert_eq!(cfg.theme, ThemeId::M0Neon);
+        // F4..F10 (Trainer, Protagonist Swap, Waypoint TP, Larp native) must be sanitized back to Insert (0x2D)!
+        for reserved in [0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79] {
+            cfg.open_vk = reserved;
+            cfg.sanitize_guardrails();
+            assert_eq!(cfg.open_vk, 0x2D);
+        }
+
+        cfg.mark_custom_tweak();
+        assert_eq!(cfg.active_profile, ActiveProfile::Custom);
+        cfg.fps_cap = 45;
+        cfg.pipeline_wait_ms = 12;
+        cfg.compiler_throttle = CompilerThrottle::WarmupBoost;
+        cfg.mouse_camera = MouseCameraMode::ForceDirect;
+        cfg.nvidia_shadow_replace = ShadowReplaceMode::BlackwellOd;
+        cfg.keep_drawn_pipelines = false;
+        cfg.texture_at_cache = true;
+        cfg.copy_memo = true;
+        cfg.kept_mips_mb = 512;
+        cfg.keep_game_taa = true;
+        cfg.reflex_sleep = false;
+        cfg.flight_mouse = true;
+        cfg.fg_hudless = false;
+        cfg.fg_pace_made = false;
+        cfg.dlss5_enabled = true;
+        cfg.dlss5_work_scale_pct = 55;
+        cfg.dlss5_nr_interval = 2;
+        cfg.dlss5_fg_mult = 3;
+        cfg.dlss5_hdr_mode = Dlss5HdrMode::ForceHdr10;
+
+        cfg.save_custom_slot(&dir, 2).expect("save slot 2");
+        assert!(BoostConfig::slot_exists(&dir, 2));
+        let slot2 = BoostConfig::load_custom_slot(&dir, 2, &hw).expect("load slot 2");
+        assert_eq!(slot2.active_profile, ActiveProfile::CustomSlot(2));
+        assert_eq!(slot2.fps_cap, 45);
+        assert_eq!(slot2.pipeline_wait_ms, 12);
+        assert_eq!(slot2.compiler_throttle, CompilerThrottle::WarmupBoost);
+        assert_eq!(slot2.mouse_camera, MouseCameraMode::ForceDirect);
+        assert_eq!(slot2.nvidia_shadow_replace, ShadowReplaceMode::BlackwellOd);
+        assert!(!slot2.keep_drawn_pipelines);
+        assert!(slot2.texture_at_cache);
+        assert!(slot2.copy_memo);
+        assert_eq!(slot2.kept_mips_mb, 512);
+        assert!(slot2.keep_game_taa);
+        assert!(!slot2.reflex_sleep);
+        assert!(slot2.flight_mouse);
+        assert!(!slot2.fg_hudless);
+        assert!(!slot2.fg_pace_made);
+        assert!(slot2.dlss5_enabled);
+        assert_eq!(slot2.dlss5_work_scale_pct, 55);
+        assert_eq!(slot2.dlss5_nr_interval, 2);
+        assert_eq!(slot2.dlss5_fg_mult, 3);
+        assert_eq!(slot2.dlss5_hdr_mode, Dlss5HdrMode::ForceHdr10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn universal_hardware_auto_tune_matrix() {
+        // 1. 8 GB RTX 3060 Ti + 8-thread CPU + 16 GB RAM (Ampere)
+        let mut hw_3060 = HardwareProfile {
+            logical_cpus: 8,
+            total_ram_mb: 16_384,
+            is_ryzen_or_amd_cpu: false,
+            is_intel_hybrid_cpu: false,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_3060.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 3060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2486,
+            vram_mb: 8_192,
+        });
+        assert_eq!(hw_3060.gpu_arch, GpuArch::NvidiaAmpere);
+        assert_eq!(hw_3060.recommended_upscaler(), "dlss");
+        assert_eq!(hw_3060.recommended_frame_generator(), "fsr");
+        assert_eq!(hw_3060.recommended_console_tier(), "series-s");
+        let cfg_3060 = BoostConfig::for_hardware(&hw_3060);
+        assert_eq!(cfg_3060.stream_budget_mb, 2500);
+        assert_eq!(cfg_3060.alias_share, AliasShareMode::Shared);
+        assert_eq!(cfg_3060.kept_mips_mb, 512);
+        assert_eq!(cfg_3060.dstorage_workers, 4);
+        assert_eq!(cfg_3060.dstorage_staging_mb, 32);
+        assert_eq!(cfg_3060.keep_ram_gb, 0);
+        assert_eq!(cfg_3060.compiler_throttle, CompilerThrottle::BelowNormal);
+        assert_eq!(cfg_3060.cores_mode, CoresMode::Free);
+
+        // 2. 12 GB AMD RX 6700 XT + 12-thread Ryzen + 16 GB RAM (RDNA 2)
+        let mut hw_amd = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 16_384,
+            is_ryzen_or_amd_cpu: true,
+            is_intel_hybrid_cpu: false,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
+        hw_amd.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 6700 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x73DF,
+            vram_mb: 12_288,
+        });
+        assert!(hw_amd.is_amd && !hw_amd.is_nvidia);
+        assert_eq!(hw_amd.gpu_arch, GpuArch::AmdRdna2);
+        assert_eq!(hw_amd.recommended_upscaler(), "fsr");
+        assert_eq!(hw_amd.recommended_frame_generator(), "fsr");
+        let cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        assert_eq!(cfg_amd.stream_budget_mb, 3000);
+        assert_eq!(cfg_amd.alias_share, AliasShareMode::Shared);
+        assert_eq!(cfg_amd.kept_mips_mb, 768);
+        assert_eq!(cfg_amd.rt_positions_mb, 1024);
+        assert_eq!(cfg_amd.nvidia_shadow_replace, ShadowReplaceMode::Off);
+        assert!(!cfg_amd.reflex_sleep);
+        assert_eq!(cfg_amd.dstorage_workers, 6);
+        assert_eq!(cfg_amd.cores_mode, CoresMode::Fast);
+
+        // 3. 16 GB NVIDIA RTX 5060 Ti + 12-thread Ryzen + 32 GB RAM (Blackwell)
+        let mut hw_5060 = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            is_ryzen_or_amd_cpu: true,
+            is_intel_hybrid_cpu: false,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_5060.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        assert_eq!(hw_5060.gpu_arch, GpuArch::NvidiaBlackwell);
+        assert!(hw_5060.supports_dlss_mfg());
+        assert_eq!(hw_5060.max_native_fg_mult(), 4);
+        let cfg_5060 = BoostConfig::for_hardware(&hw_5060);
+        assert_eq!(cfg_5060.stream_budget_mb, 0);
+        assert_eq!(cfg_5060.alias_share, AliasShareMode::Dedicated);
+        assert_eq!(cfg_5060.rt_positions_mb, 1536);
+        assert_eq!(cfg_5060.nvidia_shadow_replace, ShadowReplaceMode::BlackwellOd);
+        assert_eq!(cfg_5060.dstorage_staging_mb, 128);
+        assert_eq!(cfg_5060.dstorage_workers, 6);
+        assert_eq!(cfg_5060.keep_ram_gb, 12);
+        assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Six);
+
+        // 4. 24 GB NVIDIA RTX 4090 + 24-thread Intel Hybrid + 64 GB RAM (Ada)
+        let mut hw_4090 = HardwareProfile {
+            logical_cpus: 24,
+            total_ram_mb: 65_536,
+            is_ryzen_or_amd_cpu: false,
+            is_intel_hybrid_cpu: true,
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_4090.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        assert_eq!(hw_4090.gpu_arch, GpuArch::NvidiaAda);
+        assert!(hw_4090.supports_dlss_fg() && !hw_4090.supports_dlss_mfg());
+        assert_eq!(hw_4090.max_native_fg_mult(), 2);
+        assert_eq!(
+            hw_4090.recommended_f10_target(),
+            F10PictureTarget::SeriesX4kQuality3xFg
+        );
+        let cfg_4090 = BoostConfig::for_hardware(&hw_4090);
+        assert_eq!(cfg_4090.rt_positions_mb, 2048);
+        assert_eq!(cfg_4090.dstorage_workers, 0);
+        assert_eq!(cfg_4090.dstorage_cache_gb, 128);
+        assert_eq!(cfg_4090.subrender_workers, SubrenderWorkersMode::Auto);
+        assert_eq!(cfg_4090.cores_mode, CoresMode::Fast);
+
+        // 5. 16 GB Intel Arc A770 + 16-thread CPU + 32 GB RAM
+        let mut hw_arc = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_arc.update_gpu_full(DxgiGpuInfo {
+            name: "Intel(R) Arc(TM) A770 Graphics".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56A0,
+            vram_mb: 16_384,
+        });
+        assert!(hw_arc.is_intel && !hw_arc.is_nvidia && !hw_arc.is_amd);
+        assert_eq!(hw_arc.gpu_arch, GpuArch::IntelArc);
+        assert_eq!(hw_arc.recommended_upscaler(), "fsr");
+        let cfg_arc = BoostConfig::for_hardware(&hw_arc);
+        assert_eq!(cfg_arc.nvidia_shadow_replace, ShadowReplaceMode::Off);
+        assert!(!cfg_arc.reflex_sleep);
+        assert_eq!(cfg_arc.alias_share, AliasShareMode::Dedicated);
+
+        // 6. StockClean restores clean stock Larp defaults
+        let mut stock = BoostConfig::for_hardware(&hw_5060);
+        stock.apply_preset(SmartPreset::StockClean, &hw_5060);
+        assert!(!stock.inject_enabled);
+        assert_eq!(stock.dstorage_staging_mb, 32);
+        assert_eq!(stock.dstorage_cache_gb, 256);
+        assert_eq!(stock.alias_share, AliasShareMode::Auto);
+        assert!(!stock.trainer_compat);
+    }
+}

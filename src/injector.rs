@@ -1,0 +1,1836 @@
+//! 100% Larp-native pre-device switch injector, atomic `options.ini` + `settings.ini` sync,
+//! live `settings.ini` Frame-Gen watcher (stays in sync with Larp's F10 menu!), NVIDIA shader
+//! heap diagnostics + 1-click Admin fix helper, clean `series-x.cmd` / `series-s.cmd` restart,
+//! and live environment auditor.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::config::{
+    BoostConfig, F10PictureTarget, HardwareProfile, atomic_write_text, resolve_bin_dir,
+    resolve_larp_root,
+};
+
+static PHASE_A_DONE: AtomicBool = AtomicBool::new(false);
+static PHASE_B_DONE: AtomicBool = AtomicBool::new(false);
+static INJECTION_REPORT: OnceLock<Mutex<InjectionReport>> = OnceLock::new();
+
+#[derive(Clone, Debug, Default)]
+pub struct InjectionReport {
+    pub phase_a_ran: bool,
+    pub phase_b_ran: bool,
+    pub is_larp_host: bool,
+    pub injected: Vec<(String, String)>,
+    pub preserved_existing: Vec<(String, String)>,
+    pub warnings: Vec<String>,
+}
+
+fn report_lock() -> &'static Mutex<InjectionReport> {
+    INJECTION_REPORT.get_or_init(|| Mutex::new(InjectionReport::default()))
+}
+
+pub fn latest_report() -> InjectionReport {
+    report_lock().lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn is_larp_process() -> bool {
+    if std::env::var_os("LARP_GAME_DIR").is_some()
+        || std::env::var_os("LARP_DATA_DIR").is_some()
+        || std::env::var_os("LARP_CACHE_DIR").is_some()
+        || std::env::var_os("LARP_SHADER_REPLACE").is_some()
+    {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|n| n.contains("larp"))
+}
+
+/// Detects the current console tier (`series-x` or `series-s`) from `larp.exe`'s CLI args.
+pub fn current_console_tier() -> &'static str {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg.eq_ignore_ascii_case("--console")
+            && let Some(val) = args.next()
+        {
+            if val.trim().eq_ignore_ascii_case("series-s") {
+                return "series-s";
+            }
+            if val.trim().eq_ignore_ascii_case("series-x") {
+                return "series-x";
+            }
+        } else if let Some(val) = arg.strip_prefix("--console=") {
+            if val.trim().eq_ignore_ascii_case("series-s") {
+                return "series-s";
+            }
+            if val.trim().eq_ignore_ascii_case("series-x") {
+                return "series-x";
+            }
+        }
+    }
+    "series-x"
+}
+
+pub fn resolve_options_ini_path() -> PathBuf {
+    resolve_larp_root().join("options.ini")
+}
+
+pub fn resolve_larp_settings_ini_path() -> PathBuf {
+    if let Ok(data) = std::env::var("LARP_DATA_DIR") {
+        let t = data.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t).join("7952987A").join("settings.ini");
+        }
+    }
+    resolve_larp_root()
+        .join("data")
+        .join("7952987A")
+        .join("settings.ini")
+}
+
+/// Parses Larp's `frame_generation` value (`off`, `2x`, `3x`, `4x`, `5x`, `6x`, `1`..`6`, etc.).
+/// Note: in Larp `v1.1.10+` / `v1.1.12`, RTX 50 Blackwell supports native `2x`–`6x` MFG!
+pub fn parse_larp_fg_value(raw: &str) -> Option<u32> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.is_empty() || matches!(t.as_str(), "off" | "0" | "none" | "false" | "default") {
+        return None;
+    }
+    if let Some(prefix) = t.strip_suffix('x')
+        && let Ok(n) = prefix.trim().parse::<u32>()
+    {
+        return (n >= 2).then_some(n.min(6));
+    }
+    if let Ok(n) = t.parse::<u32>() {
+        return match n {
+            1 => Some(2),
+            2 => Some(2),
+            3 => Some(3),
+            4 => Some(4),
+            5 => Some(5),
+            6 => Some(6),
+            _ => None,
+        };
+    }
+    None
+}
+
+struct LiveFgCache {
+    last_check: Instant,
+    last_mtime: Option<SystemTime>,
+    cached_mult: Option<u32>,
+    cached_gen: Option<String>,
+}
+
+static LIVE_FG_CACHE: OnceLock<Mutex<LiveFgCache>> = OnceLock::new();
+
+fn read_fg_from_settings_ini(path: &Path) -> (Option<u32>, Option<String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return (None, None);
+    };
+    let mut found_mult: Option<String> = None;
+    let mut found_gen: Option<String> = None;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let clean = v.split([';', '#']).next().unwrap_or("").trim();
+            if k.trim().eq_ignore_ascii_case("frame_generation") {
+                found_mult = Some(clean.to_owned());
+            } else if k.trim().eq_ignore_ascii_case("frame_generator")
+                && !clean.is_empty()
+                && !clean.eq_ignore_ascii_case("default")
+            {
+                found_gen = Some(clean.to_ascii_uppercase());
+            }
+        }
+    }
+    (found_mult.as_deref().and_then(parse_larp_fg_value), found_gen)
+}
+
+fn refresh_fg_cache() -> (Option<u32>, Option<String>) {
+    let cache = LIVE_FG_CACHE.get_or_init(|| {
+        Mutex::new(LiveFgCache {
+            last_check: Instant::now() - Duration::from_secs(5),
+            last_mtime: None,
+            cached_mult: None,
+            cached_gen: None,
+        })
+    });
+    let Ok(mut c) = cache.lock() else {
+        return (None, None);
+    };
+    if c.last_check.elapsed() < Duration::from_secs(1) {
+        return (c.cached_mult, c.cached_gen.clone());
+    }
+    c.last_check = Instant::now();
+    let path = resolve_larp_settings_ini_path();
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if mtime != c.last_mtime {
+        c.last_mtime = mtime;
+        let (m, g) = read_fg_from_settings_ini(&path);
+        c.cached_mult = m;
+        c.cached_gen = g;
+    }
+    (c.cached_mult, c.cached_gen.clone())
+}
+
+/// Returns `Some(2..=6)` when DLSS/FSR/MFG Frame Generation is currently active in Larp,
+/// checking BOTH `LARP_FRAME_GENERATION` env var AND live `data\7952987A\settings.ini`
+/// (throttled to 1 check/sec via file mtime so toggling Frame Gen live in F10 updates HUD immediately!).
+pub fn active_framegen_multiplier() -> Option<u32> {
+    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATION") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return parse_larp_fg_value(trimmed);
+        }
+    }
+    refresh_fg_cache().0
+}
+
+pub fn active_frame_generator_name() -> Option<String> {
+    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATOR") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+            return Some(trimmed.to_ascii_uppercase());
+        }
+    }
+    refresh_fg_cache().1
+}
+
+pub fn is_framegen_active() -> bool {
+    active_framegen_multiplier().is_some()
+}
+
+/// Builds the real `LARP_*` environment switch plan for Phase B pre-device injection.
+pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'static str, String)> {
+    let mut plan: Vec<(&'static str, String)> = Vec::with_capacity(20);
+    if !cfg.inject_enabled {
+        return plan;
+    }
+
+    // Graphics pipeline stutter cap (`crates/larp-gpu/src/pipeline/make.rs:355`)
+    if cfg.pipeline_wait_ms > 0 {
+        plan.push(("LARP_PIPELINE_WAIT_MS", cfg.pipeline_wait_ms.to_string()));
+    }
+    if !cfg.keep_drawn_pipelines {
+        plan.push(("LARP_KEEP_DRAWN_PIPELINES", "0".into()));
+    }
+    // Background shader compiler threads (`make.rs`) — leave unset on Auto so Larp uses
+    // smart CPU+RAM scaling (100% logical cores on menu hold, 75% in-world!)
+    if let Some(v) = cfg.preload_threads.env_val() {
+        plan.push(("LARP_PRELOAD_THREADS", v.to_owned()));
+    }
+    if let Some(v) = cfg.pipeline_hold_prio.env_val() {
+        plan.push(("LARP_PIPELINE_HOLD_PRIORITY", v.to_owned()));
+    }
+    if let Some(v) = cfg.subrender_workers.env_val() {
+        plan.push(("LARP_SUBRENDER_WORKERS", v.to_owned()));
+    }
+    plan.push(("LARP_CORES", cfg.cores_mode.env_val().to_owned()));
+    // DirectStorage NVMe staging buffer (`dstorage.rs:236`) & cache cap (`store.rs:129`)
+    plan.push((
+        "LARP_DSTORAGE_STAGING_MB",
+        cfg.dstorage_staging_mb.to_string(),
+    ));
+    if cfg.dstorage_workers > 0 {
+        plan.push(("LARP_DSTORAGE_WORKERS", cfg.dstorage_workers.to_string()));
+    }
+    plan.push(("LARP_DSTORAGE_CACHE_GB", cfg.dstorage_cache_gb.to_string()));
+
+    // Native XMA audio thread priority (`audio.rs`) + APU working-set RAM lock (`LARP_AUDIO_LOCK`)
+    if cfg.audio_guard_xma {
+        plan.push(("LARP_XMA_PRIORITY", "2".into()));
+        plan.push(("LARP_AUDIO_LOCK", "1".into()));
+    }
+
+    // VRAM alias pool sharing (`cardmem.rs:255`) & kept mip cap (`LARP_KEPT_MIPS_MB`)
+    let eff_alias = if cfg.auto_vram_tuning {
+        hw.recommended_alias_share()
+    } else {
+        cfg.alias_share
+    };
+    if let Some(v) = eff_alias.env_val() {
+        plan.push(("LARP_ALIAS_SHARE", v.to_owned()));
+    }
+    let eff_kept_mips = if cfg.auto_vram_tuning && cfg.kept_mips_mb == 0 {
+        hw.recommended_kept_mips_mb()
+    } else {
+        cfg.kept_mips_mb
+    };
+    if eff_kept_mips > 0 {
+        plan.push(("LARP_KEPT_MIPS_MB", eff_kept_mips.to_string()));
+    }
+
+    // DXR Ray-Tracing triangle positions sparse pool (`rt.rs:112`, up to 4095 MiB)
+    let eff_rt_pos = if cfg.auto_vram_tuning && cfg.rt_positions_mb == 0 {
+        hw.recommended_rt_positions_mb()
+    } else {
+        cfg.rt_positions_mb
+    };
+    if eff_rt_pos > 0 {
+        plan.push(("LARP_RT_POSITIONS_MB", eff_rt_pos.to_string()));
+    }
+    if cfg.memory_orphans {
+        plan.push(("LARP_MEMORY_ORPHANS", "1".into()));
+    }
+
+    // Strictly vendor-safe NVIDIA switches (NEVER emitted on AMD Radeon or Intel Arc GPUs!)
+    if hw.supports_dlss() {
+        plan.push(("LARP_DLSS_PRESET", cfg.dlss_preset.env_val().to_owned()));
+    }
+    if hw.is_nvidia {
+        if let Some(v) = cfg.nvidia_shadow_replace.env_val() {
+            plan.push(("LARP_NVIDIA_SHADOW_REPLACE", v.to_owned()));
+        }
+        if !cfg.reflex_sleep {
+            plan.push(("LARP_REFLEX_SLEEP", "0".into()));
+        }
+    }
+    if cfg.keep_game_taa {
+        plan.push(("LARP_KEEP_GAME_TAA", "1".into()));
+    }
+    if cfg.texture_at_cache {
+        plan.push(("LARP_TEXTURE_AT_CACHE", "1".into()));
+    }
+    if cfg.copy_memo {
+        plan.push(("LARP_COPY_MEMO", "1".into()));
+    }
+
+    // Display, Borderless Flip, Aspect Stretch, HDR10, Mouse Camera, Keyboard Driving, HUDLESS FG, DualSense, Trainer
+    plan.push((
+        "LARP_DISPLAY_MODE",
+        cfg.display_mode.env_val().to_owned(),
+    ));
+    match cfg.borderless_flip {
+        crate::config::BorderlessFlipMode::Auto => {}
+        crate::config::BorderlessFlipMode::ComposedDsc => {
+            plan.push(("LARP_BORDERLESS_COMPOSED", "1".into()));
+        }
+        crate::config::BorderlessFlipMode::ExactVrr => {
+            plan.push(("LARP_BORDERLESS_EXACT", "1".into()));
+        }
+    }
+    if cfg.stretch_aspect {
+        plan.push(("LARP_STRETCH", "1".into()));
+    }
+    if cfg.hdr_enabled {
+        plan.push(("LARP_HDR", "1".into()));
+    }
+    if let Some(v) = cfg.mouse_camera.env_val() {
+        plan.push(("LARP_MOUSE_CAMERA", v.to_owned()));
+    }
+    if cfg.keyboard_driving {
+        plan.push(("LARP_KEYBOARD_DRIVING", "1".into()));
+    }
+    if cfg.flight_mouse {
+        plan.push(("LARP_FLIGHT_MOUSE", "1".into()));
+    }
+    if !cfg.fg_hudless {
+        plan.push(("LARP_FG_HUDLESS", "0".into()));
+    }
+    if !cfg.fg_pace_made {
+        plan.push(("LARP_FG_PACE_MADE", "0".into()));
+    }
+    plan.push(("LARP_DS_TRIGGERS", u8::from(cfg.ds_triggers).to_string()));
+    if cfg.trainer_compat {
+        plan.push(("LARP_TRAINER", "1".into()));
+    }
+    if cfg.larp_perf_overlay_boot {
+        plan.push(("LARP_PERF_OVERLAY", "1".into()));
+    }
+
+    plan
+}
+
+/// Scrubs presence-checked debug flags (e.g. `LARP_D3D12_DEBUG=0`, which STILL enables
+/// the D3D12 debug layer in `larp.exe` because it uses `var_os(...).is_some()`!).
+pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
+    for k in ["LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"] {
+        if let Ok(val) = std::env::var(k) {
+            let trimmed = val.trim().to_ascii_lowercase();
+            if matches!(
+                trimmed.as_str(),
+                "" | "0" | "off" | "false" | "no" | "default"
+            ) {
+                remove_env_var(k);
+                rep.injected.push((k.to_owned(), "<scrubbed 0>".into()));
+            }
+        }
+    }
+}
+
+/// Phase A: runs on the very first DXGI call in `larp.exe` (before adapter enumeration).
+/// Strictly scrubs false-positive debug traps; GPU-vendor switches wait for Phase B once DXGI
+/// identifies whether the user has an NVIDIA, AMD, or Intel GPU.
+pub fn apply_phase_a_early(_cfg: &BoostConfig, _hw: &HardwareProfile) {
+    if PHASE_A_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let larp = is_larp_process();
+    let mut rep = report_lock().lock().unwrap_or_else(|e| e.into_inner());
+    rep.phase_a_ran = true;
+    rep.is_larp_host = larp;
+    if !larp {
+        return;
+    }
+    // Always protect larp.exe from accidental `=0` D3D12 debug layer activation!
+    scrub_false_positive_debug_vars(&mut rep);
+}
+
+/// Phase B: runs after real DXGI adapter VRAM/vendor has been probed, right before D3D12
+/// subsystems (`dlss`, `dstorage`, `pipeline`, `audio`, `cardmem`, `rt`) read their `OnceLock`s!
+pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
+    if PHASE_B_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let larp = is_larp_process();
+    let mut rep = report_lock().lock().unwrap_or_else(|e| e.into_inner());
+    rep.phase_b_ran = true;
+    rep.is_larp_host = larp;
+
+    if !larp || !cfg.inject_enabled {
+        return;
+    }
+
+    scrub_false_positive_debug_vars(&mut rep);
+
+    // Clear opt-in flags if explicitly disabled in `larpBoost.ini`
+    if !cfg.stretch_aspect {
+        remove_env_var("LARP_STRETCH");
+    }
+    if !cfg.hdr_enabled {
+        remove_env_var("LARP_HDR");
+    }
+    if cfg.mouse_camera.env_val().is_none() {
+        remove_env_var("LARP_MOUSE_CAMERA");
+    }
+    if cfg.keep_drawn_pipelines {
+        remove_env_var("LARP_KEEP_DRAWN_PIPELINES");
+    }
+    if cfg.kept_mips_mb == 0 {
+        remove_env_var("LARP_KEPT_MIPS_MB");
+    }
+    if cfg.nvidia_shadow_replace.env_val().is_none() {
+        remove_env_var("LARP_NVIDIA_SHADOW_REPLACE");
+    }
+    if !cfg.keep_game_taa {
+        remove_env_var("LARP_KEEP_GAME_TAA");
+    }
+    if cfg.reflex_sleep {
+        remove_env_var("LARP_REFLEX_SLEEP");
+    }
+    if !cfg.keyboard_driving {
+        remove_env_var("LARP_KEYBOARD_DRIVING");
+    }
+    if !cfg.flight_mouse {
+        remove_env_var("LARP_FLIGHT_MOUSE");
+    }
+    if cfg.fg_pace_made {
+        remove_env_var("LARP_FG_PACE_MADE");
+    }
+    if !cfg.texture_at_cache {
+        remove_env_var("LARP_TEXTURE_AT_CACHE");
+    }
+    if !cfg.copy_memo {
+        remove_env_var("LARP_COPY_MEMO");
+    }
+    match cfg.borderless_flip {
+        crate::config::BorderlessFlipMode::Auto => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+            remove_env_var("LARP_BORDERLESS_EXACT");
+        }
+        crate::config::BorderlessFlipMode::ComposedDsc => {
+            remove_env_var("LARP_BORDERLESS_EXACT");
+        }
+        crate::config::BorderlessFlipMode::ExactVrr => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+        }
+    }
+    if cfg.fg_hudless {
+        // v1.1.6 enables HUD-free Frame Gen natively when LARP_FG_HUDLESS is unset!
+        remove_env_var("LARP_FG_HUDLESS");
+    }
+    if !cfg.larp_perf_overlay_boot {
+        remove_env_var("LARP_PERF_OVERLAY");
+    }
+    if cfg.pipeline_wait_ms == 0 {
+        remove_env_var("LARP_PIPELINE_WAIT_MS");
+    }
+    if cfg.preload_threads.env_val().is_none() {
+        remove_env_var("LARP_PRELOAD_THREADS");
+    }
+    if cfg.pipeline_hold_prio.env_val().is_none() {
+        remove_env_var("LARP_PIPELINE_HOLD_PRIORITY");
+    }
+    if !cfg.memory_orphans {
+        remove_env_var("LARP_MEMORY_ORPHANS");
+    }
+    if !cfg.audio_guard_xma {
+        remove_env_var("LARP_AUDIO_LOCK");
+    }
+
+    let plan = build_switch_plan(cfg, hw);
+    for (k, v) in plan {
+        let existing = std::env::var(k).ok();
+        let should_write = existing
+            .as_deref()
+            .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(&v));
+        if should_write {
+            set_env_var(k, &v);
+            rep.injected.push((k.to_owned(), v));
+        } else if let Some(cur) = existing {
+            rep.preserved_existing.push((k.to_owned(), cur));
+        }
+    }
+
+    rep.warnings = detect_env_traps(hw);
+}
+
+pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let env_eq = |k: &str, v: &str| {
+        std::env::var(k)
+            .ok()
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(v))
+    };
+
+    if std::env::var("LARP_PIPELINE_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        == 0
+    {
+        warnings.push(
+            "TIP: LARP_PIPELINE_WAIT_MS=0 — set to 8ms to eliminate late-shader driving hitches!"
+                .into(),
+        );
+    }
+    if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+        warnings.push(
+            "TRAP: LARP_D3D12_DEBUG is set — D3D12 debug layer cuts FPS by 30-60%!".into(),
+        );
+    }
+    if std::env::var_os("LARP_D3D12_GBV").is_some() {
+        warnings.push(
+            "TRAP: LARP_D3D12_GBV is set — GPU-Based Validation severely slows shaders!".into(),
+        );
+    }
+    if std::env::var_os("LARP_EXPOSURE").is_some() || std::env::var_os("LARP_LANGUAGE").is_some() {
+        warnings.push(
+            "INFO: LARP_EXPOSURE/LARP_LANGUAGE in env locks those rows in F10 menu.".into(),
+        );
+    }
+    if env_eq("LARP_ONE_QUEUE", "1") {
+        warnings.push("WARN: LARP_ONE_QUEUE=1 serializes async compute onto graphics queue.".into());
+    }
+    if env_eq("LARP_SHADER_OPT", "0") {
+        warnings.push("WARN: LARP_SHADER_OPT=0 disables DXIL optimizer passes (lower GPU FPS)!".into());
+    }
+    if env_eq("LARP_XMA_PRIORITY", "0") || env_eq("LARP_XMA_PRIORITY", "-1") {
+        warnings.push("WARN: LARP_XMA_PRIORITY <= 0 can cause crackling audio under load.".into());
+    }
+    if hw.is_amd && env_eq("LARP_AMD_GLASS_PREPASS", "1") {
+        warnings.push("TRAP: LARP_AMD_GLASS_PREPASS=1 can trigger amdxc64 crash on RX 9000!".into());
+    }
+    for fast_path in [
+        "LARP_OPT_LIST_REUSE",
+        "LARP_OPT_COPY_BATCH",
+        "LARP_OPT_RELEASE_HELD",
+        "LARP_OPT_VIEW_MIRROR",
+        "LARP_FAST_HEAP_TABLES",
+        "LARP_FG_PACE_MADE",
+    ] {
+        if env_eq(fast_path, "0") {
+            warnings.push(format!(
+                "WARN: {fast_path}=0 disables a v1.1.6 built-in performance fast-path!"
+            ));
+        }
+    }
+    if env_eq("LARP_OWNERLESS_VIEWS", "0") {
+        warnings.push(
+            "TRAP: LARP_OWNERLESS_VIEWS=0 disables v1.1.8's host RAM-leak cap (up to 16 GB/hr)!".into(),
+        );
+    }
+    if env_eq("LARP_PIPELINE_BLOBS", "0") {
+        warnings.push(
+            "WARN: LARP_PIPELINE_BLOBS=0 disables disk shader cache (recompiles every launch!).".into(),
+        );
+    }
+    warnings
+}
+
+#[derive(Clone, Debug)]
+pub struct SwitchAuditRow {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub live_value: String,
+    pub optimal: bool,
+}
+
+pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
+    let check = |key: &'static str, label: &'static str, wanted: &str| -> SwitchAuditRow {
+        let cur = std::env::var(key).unwrap_or_default();
+        let shown = if cur.is_empty() {
+            "<default>".to_owned()
+        } else {
+            cur.clone()
+        };
+        let optimal = if wanted == "*" {
+            !cur.is_empty() && cur != "0"
+        } else if wanted == "any" {
+            true
+        } else {
+            cur.trim().eq_ignore_ascii_case(wanted)
+        };
+        SwitchAuditRow {
+            key,
+            label,
+            live_value: shown,
+            optimal,
+        }
+    };
+
+    let console_row = SwitchAuditRow {
+        key: "--console",
+        label: "Active Console Tier",
+        live_value: current_console_tier().to_owned(),
+        optimal: true,
+    };
+    let fg_row = SwitchAuditRow {
+        key: "frame_generation",
+        label: "Live Frame Generation",
+        live_value: match (active_framegen_multiplier(), active_frame_generator_name()) {
+            (Some(m), Some(g)) => format!("{m}x ({g})"),
+            (Some(m), None) => format!("{m}x Active"),
+            (None, _) => "Off".into(),
+        },
+        optimal: true,
+    };
+    let fg_hudless_on = !std::env::var("LARP_FG_HUDLESS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+    let fg_hudless_row = SwitchAuditRow {
+        key: "LARP_FG_HUDLESS",
+        label: "HUD-Free Frame Gen",
+        live_value: if fg_hudless_on {
+            "ON (Default)".into()
+        } else {
+            "OFF (0)".into()
+        },
+        optimal: fg_hudless_on,
+    };
+    let fast_paths_off = [
+        "LARP_OPT_LIST_REUSE",
+        "LARP_OPT_COPY_BATCH",
+        "LARP_OPT_RELEASE_HELD",
+        "LARP_OPT_VIEW_MIRROR",
+        "LARP_FAST_HEAP_TABLES",
+    ]
+    .iter()
+    .filter(|&&k| {
+        std::env::var(k)
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+    })
+    .count();
+    let fast_paths_row = SwitchAuditRow {
+        key: "LARP_OPT_*",
+        label: "Engine Fast-Paths",
+        live_value: if fast_paths_off == 0 {
+            "ALL 5 ON".into()
+        } else {
+            format!("{}/5 ON", 5 - fast_paths_off)
+        },
+        optimal: fast_paths_off == 0,
+    };
+    let debug_off = std::env::var_os("LARP_D3D12_DEBUG").is_none();
+    let debug_row = SwitchAuditRow {
+        key: "LARP_D3D12_DEBUG",
+        label: "D3D12 Debug Layer",
+        live_value: if debug_off {
+            "OFF (Fast)".into()
+        } else {
+            "ACTIVE (SLOW!)".into()
+        },
+        optimal: debug_off,
+    };
+
+    let ownerless_ok = !std::env::var("LARP_OWNERLESS_VIEWS")
+        .ok()
+        .is_some_and(|v| v.trim() == "0");
+    let ownerless_row = SwitchAuditRow {
+        key: "LARP_OWNERLESS_VIEWS",
+        label: "RAM Leak View Cap",
+        live_value: if ownerless_ok {
+            std::env::var("LARP_OWNERLESS_VIEWS")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "1048576 (ON)".into())
+        } else {
+            "OFF (LEAKS!)".into()
+        },
+        optimal: ownerless_ok,
+    };
+
+    let rt_pool_row = SwitchAuditRow {
+        key: "LARP_RT_POSITIONS_MB",
+        label: "RT Positions Pool",
+        live_value: match std::env::var("LARP_RT_POSITIONS_MB").ok() {
+            Some(v) if !v.trim().is_empty() => format!("{} MiB (Sparse)", v.trim()),
+            _ => "512 MiB (Default)".into(),
+        },
+        optimal: true,
+    };
+    let borderless_flip_row = SwitchAuditRow {
+        key: "LARP_BORDERLESS_*",
+        label: "Borderless Flip",
+        live_value: if std::env::var("LARP_BORDERLESS_COMPOSED")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        {
+            "Composed (DSC)".into()
+        } else if std::env::var("LARP_BORDERLESS_EXACT")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+        {
+            "Exact (VRR)".into()
+        } else {
+            "Auto (Native)".into()
+        },
+        optimal: true,
+    };
+
+    let drawn_pso_ok = !std::env::var("LARP_KEEP_DRAWN_PIPELINES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+    let drawn_pso_row = SwitchAuditRow {
+        key: "LARP_KEEP_DRAWN_PIPELINES",
+        label: "Hot Drawn PSOs",
+        live_value: if drawn_pso_ok {
+            "ON (Resident)".into()
+        } else {
+            "OFF (Opted Out)".into()
+        },
+        optimal: drawn_pso_ok,
+    };
+
+    let shadow_fix_row = SwitchAuditRow {
+        key: "LARP_NVIDIA_SHADOW_REPLACE",
+        label: "NVIDIA Shadow Fix",
+        live_value: match std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok() {
+            Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
+            _ => "Auto (-Od/-O3)".into(),
+        },
+        optimal: true,
+    };
+
+    let tex_cache_on = std::env::var("LARP_TEXTURE_AT_CACHE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let copy_memo_on = std::env::var("LARP_COPY_MEMO")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let v120_caches_row = SwitchAuditRow {
+        key: "LARP_TEXTURE_AT_CACHE",
+        label: "v1.2.0 Lookup Caches",
+        live_value: match (tex_cache_on, copy_memo_on) {
+            (true, true) => "Tex + Copy ON".into(),
+            (true, false) => "Tex Cache ON".into(),
+            (false, true) => "Copy Memo ON".into(),
+            (false, false) => "Default (Off)".into(),
+        },
+        optimal: true,
+    };
+
+    vec![
+        console_row,
+        fg_row,
+        fg_hudless_row,
+        fast_paths_row,
+        drawn_pso_row,
+        shadow_fix_row,
+        v120_caches_row,
+        ownerless_row,
+        rt_pool_row,
+        borderless_flip_row,
+        debug_row,
+        check("LARP_PIPELINE_WAIT_MS", "Pipeline Wait Cap (ms)", "*"),
+        check("LARP_DLSS_PRESET", "DLSS Model Preset", "m"),
+        check("LARP_PRELOAD_THREADS", "Preload Shader Workers", "any"),
+        check("LARP_SUBRENDER_WORKERS", "Subrender Rec Threads", "any"),
+        check("LARP_CORES", "CPU Core Placement", "any"),
+        check("LARP_DSTORAGE_STAGING_MB", "DirectStorage Staging", "*"),
+        check("LARP_DSTORAGE_CACHE_GB", "DirectStorage Cache Cap", "any"),
+        check("LARP_XMA_PRIORITY", "XMA Audio Priority", "2"),
+        check("LARP_AUDIO_LOCK", "Audio Heap RAM Lock", "1"),
+        check("LARP_ALIAS_SHARE", "VRAM Alias Pool Share", "any"),
+        check("LARP_MOUSE_CAMERA", "Direct 1:1 Mouse Camera", "any"),
+        check("LARP_DISPLAY_MODE", "Startup Display Mode", "*"),
+        check("LARP_HDR", "Native HDR10 Output", "any"),
+        check("LARP_TRAINER", "External Trainer Share", "1"),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// NVIDIA Shader Heap Probe (cached off Present thread) + 1-Click Admin Fix
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct NvHeapStatus {
+    pub label: String,
+    pub ok: bool,
+}
+
+static NV_HEAP_CACHE: OnceLock<Mutex<Option<NvHeapStatus>>> = OnceLock::new();
+
+pub fn cached_nv_heap_status() -> NvHeapStatus {
+    NV_HEAP_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or(NvHeapStatus {
+            label: "Probing...".into(),
+            ok: true,
+        })
+}
+
+/// Queries `larp.exe nv-profile` once on a background thread (never blocks `Present()`).
+pub fn spawn_nv_heap_probe(is_nvidia: bool) {
+    if !is_nvidia {
+        if let Ok(mut g) = NV_HEAP_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+            *g = Some(NvHeapStatus {
+                label: "N/A (Non-NVIDIA)".into(),
+                ok: true,
+            });
+        }
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("m0-nvprobe".into())
+        .spawn(|| {
+            let larp_exe = resolve_bin_dir().join("larp.exe");
+            let status = if !larp_exe.is_file() {
+                NvHeapStatus {
+                    label: "larp.exe not found".into(),
+                    ok: true,
+                }
+            } else {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    match std::process::Command::new(&larp_exe)
+                        .arg("nv-profile")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    {
+                        Ok(out) => {
+                            let text = String::from_utf8_lossy(&out.stdout);
+                            let low = text.to_ascii_lowercase();
+                            if low.contains("2048") {
+                                NvHeapStatus {
+                                    label: "2048 MiB (Optimal)".into(),
+                                    ok: true,
+                                }
+                            } else if low.contains("1024") {
+                                NvHeapStatus {
+                                    label: "1024 MiB (OK)".into(),
+                                    ok: true,
+                                }
+                            } else if low.contains("512") || low.contains("not set") {
+                                NvHeapStatus {
+                                    label: "512 MiB (RUN FIX!)".into(),
+                                    ok: false,
+                                }
+                            } else {
+                                NvHeapStatus {
+                                    label: "Checked".into(),
+                                    ok: true,
+                                }
+                            }
+                        }
+                        Err(_) => NvHeapStatus {
+                            label: "Unavailable".into(),
+                            ok: true,
+                        },
+                    }
+                }
+                #[cfg(not(windows))]
+                NvHeapStatus {
+                    label: "N/A".into(),
+                    ok: true,
+                }
+            };
+            if let Ok(mut g) = NV_HEAP_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+                *g = Some(status);
+            }
+        });
+}
+
+pub fn launch_nvidia_heap_fix() -> Result<String, String> {
+    let fix_cmd = resolve_larp_root().join("fix-nvidia-heap.cmd");
+    if !fix_cmd.is_file() {
+        return Err(format!("fix-nvidia-heap.cmd not found at {}", fix_cmd.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        std::process::Command::new("cmd.exe")
+            .args(["/C", &fix_cmd.to_string_lossy()])
+            .current_dir(resolve_larp_root())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_CONSOLE)
+            .spawn()
+            .map_err(|e| format!("Failed to start fix-nvidia-heap.cmd: {e}"))?;
+    }
+    Ok("Opened fix-nvidia-heap.cmd — accept UAC prompt to set 2048 MiB!".into())
+}
+
+pub fn run_larp_zip_logs() -> Result<String, String> {
+    let larp_exe = resolve_bin_dir().join("larp.exe");
+    if !larp_exe.is_file() {
+        return Err("larp.exe not found in Larp\\bin\\".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(&larp_exe)
+            .arg("zip-logs")
+            .env("LARP_DATA_DIR", resolve_larp_root().join("data"))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("zip-logs failed: {e}"))?;
+        if !out.status.success() {
+            return Err("larp zip-logs returned an error".into());
+        }
+    }
+    Ok("Bundled sanitized logs -> Larp\\logs\\larp-logs-*.zip".into())
+}
+
+pub fn launch_external_neuralscreen() -> Result<String, String> {
+    let root = resolve_larp_root();
+    let mut candidates = vec![root.join("NeuralScreen.exe")];
+    if let Some(parent) = root.parent() {
+        candidates.push(parent.join("NeuralScreen.exe"));
+    }
+    let Some(exe) = candidates.into_iter().find(|p| p.is_file()) else {
+        return Err("External NeuralScreen.exe not found (M0 built-in Neural Clarity Shader is active!).".into());
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+        std::process::Command::new(&exe)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("Could not launch NeuralScreen.exe: {e}"))?;
+    }
+    Ok("Launched NeuralScreen DLSS 5 — press Num5 to attach to Larp window!".into())
+}
+
+/// Optional external trainer helper discovery (no hardcoded user paths).
+pub fn find_zrox_exe() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(6);
+    if let Ok(game_dir) = std::env::var("LARP_GAME_DIR") {
+        let trimmed = game_dir.trim();
+        if !trimmed.is_empty() {
+            candidates.push(PathBuf::from(trimmed).join("Z-ROX.exe"));
+        }
+    }
+    let root = resolve_larp_root();
+    candidates.push(root.join("Z-ROX.exe"));
+    if let Some(parent) = root.parent() {
+        candidates.push(parent.join("Z-ROX.exe"));
+    }
+    candidates.push(root.join("mods").join("Z-ROX.exe"));
+    candidates.push(resolve_bin_dir().join("Z-ROX.exe"));
+
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(windows)]
+pub fn is_process_running(exe_name: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let h = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return false;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut found = false;
+    let mut ok = unsafe { Process32FirstW(h, &mut pe) != 0 };
+    while ok {
+        let len = pe
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(pe.szExeFile.len());
+        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+        if name.eq_ignore_ascii_case(exe_name) {
+            found = true;
+            break;
+        }
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        ok = unsafe { Process32NextW(h, &mut pe) != 0 };
+    }
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+pub fn is_process_running(_exe_name: &str) -> bool {
+    false
+}
+
+/// Runs `Z-ROX.exe` (one-shot CUI trainer injector) cleanly in the background with
+/// `CREATE_NO_WINDOW` (zero focus-steal over borderless fullscreen!), duplicate-instance guard,
+/// UAC fallback, and async stdout/stderr logging to `Larp\larpBoost\larp_boost.log`.
+pub fn launch_zrox_mod() -> Result<String, String> {
+    let Some(exe) = find_zrox_exe() else {
+        let msg = "Z-ROX.exe not found in game folder or Larp\\".to_owned();
+        crate::config::append_boost_log(&format!("[M0 Mod Menu] Z-ROX launch skipped: {msg}"));
+        return Err(msg);
+    };
+    if is_process_running("Z-ROX.exe") {
+        return Ok("Z-ROX.exe is already running!".into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dir = exe.parent().unwrap_or_else(|| Path::new("."));
+        crate::config::append_boost_log(&format!(
+            "[M0 Mod Menu] Launching Z-ROX injector: {}",
+            exe.display()
+        ));
+        match std::process::Command::new(&exe)
+            .current_dir(dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+        {
+            Ok(child) => {
+                // Capture injector stdout/stderr asynchronously so Present/UI never blocks!
+                let _ = std::thread::Builder::new()
+                    .name("larp-boost-zrox-log".into())
+                    .spawn(move || {
+                        if let Ok(out) = child.wait_with_output() {
+                            let stdout = String::from_utf8_lossy(&out.stdout);
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let summary = stdout
+                                .lines()
+                                .chain(stderr.lines())
+                                .map(str::trim)
+                                .filter(|l| !l.is_empty())
+                                .take(4)
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            let code = out
+                                .status
+                                .code()
+                                .map_or_else(|| "?".to_owned(), |c| c.to_string());
+                            crate::config::append_boost_log(&format!(
+                                "[M0 Mod Menu] Z-ROX.exe finished (code={code}): {}",
+                                if summary.is_empty() {
+                                    "<no output>"
+                                } else {
+                                    &summary
+                                }
+                            ));
+                        }
+                    });
+            }
+            Err(e) if e.raw_os_error() == Some(740) => {
+                // ERROR_ELEVATION_REQUIRED: delegate cleanly to Shell Execute via PowerShell Start-Process
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        "Start-Process -FilePath $env:LARP_BOOST_ZROX -WorkingDirectory $env:LARP_BOOST_ZROX_DIR",
+                    ])
+                    .env("LARP_BOOST_ZROX", &exe)
+                    .env("LARP_BOOST_ZROX_DIR", dir)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+                    .spawn()
+                    .map_err(|e2| {
+                        let msg = format!("Could not launch Z-ROX.exe (elevated): {e2}");
+                        crate::config::append_boost_log(&format!("[M0 Mod Menu] {msg}"));
+                        msg
+                    })?;
+                crate::config::append_boost_log(
+                    "[M0 Mod Menu] Z-ROX.exe delegated via UAC Start-Process.",
+                );
+            }
+            Err(e) => {
+                let msg = format!("Could not launch Z-ROX.exe: {e}");
+                crate::config::append_boost_log(&format!("[M0 Mod Menu] {msg}"));
+                return Err(msg);
+            }
+        }
+    }
+    Ok(format!(
+        "Injected {} (press F4 in-world for Z-ROX menu)!",
+        exe.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Atomic Sync -> `Larp\options.ini` + `Larp\data\7952987A\settings.ini`
+// ---------------------------------------------------------------------------
+
+fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
+    let formatted = format!("{key} = {value}");
+    if let Some(idx) = lines.iter().rposition(|l| {
+        let t = l.trim();
+        !t.starts_with(';')
+            && !t.starts_with('#')
+            && !t.starts_with('[')
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+    }) {
+        lines[idx] = formatted;
+        return;
+    }
+
+    if let Some(sec) = section {
+        let header = format!("[{sec}]");
+        if let Some(start) = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(&header))
+        {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|l| l.trim().starts_with('['))
+                .map_or(lines.len(), |n| start + 1 + n);
+            let after = (start + 1..end)
+                .rev()
+                .find(|&i| {
+                    let t = lines[i].trim();
+                    !t.is_empty() && !t.starts_with(';') && !t.starts_with('#')
+                })
+                .unwrap_or(start);
+            lines.insert(after + 1, formatted);
+            return;
+        }
+        if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+            lines.push(String::new());
+        }
+        lines.push(header);
+        lines.push(formatted);
+    } else {
+        lines.push(formatted);
+    }
+}
+
+pub fn sync_options_ini_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read options.ini failed: {e}")),
+    };
+    if path.is_file() {
+        let bak = path.with_extension("ini.pre-boost.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(path, &bak);
+        }
+    }
+
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    let eff_stream = if cfg.auto_vram_tuning {
+        hw.recommended_stream_budget_mb()
+    } else {
+        cfg.stream_budget_mb
+    };
+    let stream_str = if eff_stream == 0 {
+        "default".to_owned()
+    } else {
+        eff_stream.to_string()
+    };
+    let card_str = if cfg.card_budget_mb == 0 {
+        "default".to_owned()
+    } else {
+        cfg.card_budget_mb.to_string()
+    };
+    let eff_alias = if cfg.auto_vram_tuning {
+        hw.recommended_alias_share()
+    } else {
+        cfg.alias_share
+    };
+    let alias_str = eff_alias.env_val().unwrap_or("default");
+    let rt_pos_str = if cfg.rt_positions_mb == 0 {
+        "default".to_owned()
+    } else {
+        cfg.rt_positions_mb.to_string()
+    };
+    let ds_workers_str = if cfg.dstorage_workers == 0 {
+        "default".to_owned()
+    } else {
+        cfg.dstorage_workers.to_string()
+    };
+
+    let pairs: Vec<(&str, String)> = if !cfg.inject_enabled {
+        vec![
+            ("stream_budget", stream_str),
+            ("card_budget", card_str),
+            ("alias_share", "default".to_owned()),
+            ("rt_positions_mb", rt_pos_str),
+            ("memory_orphans", "0".to_owned()),
+            ("display_mode", "borderless".to_owned()),
+            ("borderless_flip", "default".to_owned()),
+            ("stretch", "0".to_owned()),
+            ("hdr", "0".to_owned()),
+            ("dlss_preset", "m".to_owned()),
+            ("pipeline_wait_ms", "default".to_owned()),
+            ("preload_threads", "default".to_owned()),
+            ("pipeline_hold_priority", "default".to_owned()),
+            ("subrender_workers", "default".to_owned()),
+            ("cores", "fast".to_owned()),
+            ("dstorage_staging_mb", "default".to_owned()),
+            ("dstorage_workers", "default".to_owned()),
+            ("dstorage_cache_gb", "default".to_owned()),
+            ("xma_priority", "default".to_owned()),
+            ("audio_lock", "0".to_owned()),
+            ("prompts", "default".to_owned()),
+            ("mouse_camera", "default".to_owned()),
+            ("keyboard_driving", "default".to_owned()),
+            ("flight_mouse", "default".to_owned()),
+            ("fg_hudless", "default".to_owned()),
+            ("fg_pace_made", "default".to_owned()),
+            ("keep_drawn_pipelines", "default".to_owned()),
+            ("texture_at_cache", "0".to_owned()),
+            ("copy_memo", "0".to_owned()),
+            ("kept_mips_mb", "default".to_owned()),
+            ("nvidia_shadow_replace", "default".to_owned()),
+            ("reflex_sleep", "default".to_owned()),
+            ("keep_game_taa", "default".to_owned()),
+            ("ds_triggers", u8::from(cfg.ds_triggers).to_string()),
+            ("trainer", "0".to_owned()),
+            ("perf_overlay", "0".to_owned()),
+            ("d3d12_debug", "0".to_owned()),
+        ]
+    } else {
+        let prompts_str = match cfg.prompts_mode {
+            crate::config::PromptsModeOpt::Auto => "default",
+            other => other.env_val(),
+        };
+        let kept_mips_str = if cfg.kept_mips_mb == 0 {
+            "default".to_owned()
+        } else {
+            cfg.kept_mips_mb.to_string()
+        };
+        vec![
+            ("stream_budget", stream_str),
+            ("card_budget", card_str),
+            ("alias_share", alias_str.to_owned()),
+            ("rt_positions_mb", rt_pos_str),
+            ("memory_orphans", u8::from(cfg.memory_orphans).to_string()),
+            ("display_mode", cfg.display_mode.env_val().to_owned()),
+            ("borderless_flip", cfg.borderless_flip.ini_val().to_owned()),
+            ("stretch", u8::from(cfg.stretch_aspect).to_string()),
+            ("hdr", u8::from(cfg.hdr_enabled).to_string()),
+            ("dlss_preset", if hw.supports_dlss() { cfg.dlss_preset.env_val() } else { "default" }.to_owned()),
+            ("pipeline_wait_ms", cfg.pipeline_wait_ms.to_string()),
+            (
+                "preload_threads",
+                cfg.preload_threads
+                    .env_val()
+                    .unwrap_or("default")
+                    .to_owned(),
+            ),
+            (
+                "pipeline_hold_priority",
+                cfg.pipeline_hold_prio.ini_val().to_owned(),
+            ),
+            (
+                "subrender_workers",
+                cfg.subrender_workers
+                    .env_val()
+                    .unwrap_or("default")
+                    .to_owned(),
+            ),
+            ("cores", cfg.cores_mode.env_val().to_owned()),
+            ("dstorage_staging_mb", cfg.dstorage_staging_mb.to_string()),
+            ("dstorage_workers", ds_workers_str),
+            ("dstorage_cache_gb", cfg.dstorage_cache_gb.to_string()),
+            (
+                "xma_priority",
+                if cfg.audio_guard_xma { "2" } else { "1" }.to_owned(),
+            ),
+            ("audio_lock", u8::from(cfg.audio_guard_xma).to_string()),
+            ("prompts", prompts_str.to_owned()),
+            ("mouse_camera", cfg.mouse_camera.ini_val().to_owned()),
+            (
+                "keyboard_driving",
+                if cfg.keyboard_driving { "1" } else { "default" }.to_owned(),
+            ),
+            (
+                "flight_mouse",
+                if cfg.flight_mouse { "1" } else { "default" }.to_owned(),
+            ),
+            (
+                "fg_hudless",
+                if cfg.fg_hudless { "default" } else { "0" }.to_owned(),
+            ),
+            (
+                "fg_pace_made",
+                if cfg.fg_pace_made { "default" } else { "0" }.to_owned(),
+            ),
+            (
+                "keep_drawn_pipelines",
+                if cfg.keep_drawn_pipelines { "default" } else { "0" }.to_owned(),
+            ),
+            ("texture_at_cache", u8::from(cfg.texture_at_cache).to_string()),
+            ("copy_memo", u8::from(cfg.copy_memo).to_string()),
+            ("kept_mips_mb", kept_mips_str),
+            (
+                "nvidia_shadow_replace",
+                if hw.is_nvidia {
+                    cfg.nvidia_shadow_replace.ini_val()
+                } else {
+                    "default"
+                }
+                .to_owned(),
+            ),
+            (
+                "reflex_sleep",
+                if !hw.is_nvidia || cfg.reflex_sleep {
+                    "default"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            ),
+            (
+                "keep_game_taa",
+                if cfg.keep_game_taa { "1" } else { "default" }.to_owned(),
+            ),
+            ("ds_triggers", u8::from(cfg.ds_triggers).to_string()),
+            ("trainer", u8::from(cfg.trainer_compat).to_string()),
+            (
+                "perf_overlay",
+                u8::from(cfg.larp_perf_overlay_boot).to_string(),
+            ),
+            ("d3d12_debug", "0".to_owned()),
+        ]
+    };
+
+    for (k, v) in pairs {
+        upsert_ini_key(&mut lines, None, k, &v);
+    }
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    atomic_write_text(path, &out).map_err(|e| format!("write options.ini failed: {e}"))
+}
+
+/// Shader-hash-safe `[untested]` CPU draw-call & texture knobs for City-Safe Max RT profiles.
+/// IMPORTANT: Never change RT/GI/Reflection/Lighting/Volumetrics/Shadow quality permutations away
+/// from `default`, because Larp's 85 HLSL replacement shaders in `bin\shader-replace\` match the
+/// Xbox title's exact built-in shader hashes — changing those permutations drops unreplaced RT
+/// compute dispatches (`0x80070057`) and causes milky/washed-out fog!
+const MAX_RT_CITY_SAFE_UNTESTED: &[(&str, &str)] = &[
+    // --- Shader-Hash-Safe Sharp Textures & Fast Streaming (16 GB VRAM) ---
+    ("manual_mip_bias", "-0.5"),
+    ("max_tex_upgrades_per_frame", "20"),
+    // --- Shader-Hash-Safe City CPU Draw-Call Slashers ---
+    ("small_cull_threshold", "2"),
+    ("lod_scale", "0.75"),
+    ("grass_lod", "0.5"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_particle_shadows", "off"),
+    ("decal_quality", "medium"),
+    ("hair_simulation_quality", "low"),
+    ("fur_display_quality", "low"),
+];
+
+/// Legacy shader-permutation keys written by v2.1.0 that MUST be restored to `default` whenever
+/// `; [LarpBoost:MaxRtCitySafe]` is present so all 85 Larp RT replacement shaders match 100%!
+const SHADER_HASH_SENSITIVE_UNTESTED: &[&str] = &[
+    "global_illumination_quality",
+    "reflection_quality",
+    "lighting_quality",
+    "rt_directional_shadows",
+    "rt_local_shadows",
+    "rt_dynamic_shadows",
+    "rt_lod_light_shadows",
+    "bvh_quality",
+    "volumetrics_quality",
+    "water_quality",
+    "pom_quality",
+    "ssro_sample_count",
+    "directional_shadow_quality",
+    "local_shadow_quality",
+    "shadow_long_shadows",
+    "tree_tessellation_enabled",
+    "vehicle_hd_count",
+    "imposter_quality",
+    "mirror_quality",
+];
+
+pub fn sync_f10_settings_ini_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<(), String> {
+    if cfg.f10_picture_target == F10PictureTarget::KeepUserCurrent {
+        return Ok(());
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read settings.ini failed: {e}")),
+    };
+    if path.is_file() {
+        let bak = path.with_extension("ini.pre-boost.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(path, &bak);
+        }
+    }
+
+    let upscaler = hw.recommended_upscaler();
+    let frame_gen_backend = hw.recommended_frame_generator();
+    let fg_max = hw.max_native_fg_mult();
+    let fg_2x = "2x";
+    let fg_3x = if fg_max >= 3 { "3x" } else { "2x" };
+    let fg_4x = if fg_max >= 4 { "4x" } else if fg_max >= 3 { "3x" } else { "2x" };
+    let is_low_vram = cfg.stream_budget_mb > 0 && cfg.stream_budget_mb <= 2500
+        || (hw.vram_mb > 0 && hw.vram_mb < 10_500);
+    let tex_detail = if is_low_vram { "1 level down" } else { "full" };
+    let reflex = if hw.is_nvidia { "boost" } else { "off" };
+    let sharp = if cfg.neural_clarity == crate::config::NeuralClarityMode::Off {
+        "0.2"
+    } else {
+        "off"
+    };
+
+    let entries: Vec<(&str, &str)> = match cfg.f10_picture_target {
+        F10PictureTarget::KeepUserCurrent => Vec::new(),
+        F10PictureTarget::SeriesS1080Quality2xFg => vec![
+            ("resolution", "1920x1080"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_2x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesS1440Quality2xFg => vec![
+            ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_2x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesX1440Quality2xFg => vec![
+            ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_2x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesX1440Balanced3xFg => vec![
+            ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "balanced"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_3x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesX1440MaxRtDlss5 => vec![
+            ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_4x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesS1440MaxRtDlss5 => vec![
+            ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_3x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesX4kQuality3xFg => vec![
+            ("resolution", "3840x2160"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_3x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+    };
+
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    for (k, v) in entries {
+        upsert_ini_key(&mut lines, Some("picture"), k, v);
+    }
+
+    const MAX_RT_MARKER: &str = "; [M0ModMenu:MaxRtCitySafe]";
+    const LEGACY_RT_MARKER: &str = "; [LarpBoost:MaxRtCitySafe]";
+    let had_max_rt_marker = lines
+        .iter()
+        .any(|l| l.trim() == MAX_RT_MARKER || l.trim() == LEGACY_RT_MARKER);
+    let is_max_rt_city = matches!(
+        cfg.f10_picture_target,
+        F10PictureTarget::SeriesX1440MaxRtDlss5 | F10PictureTarget::SeriesS1440MaxRtDlss5
+    );
+    if is_max_rt_city {
+        for &k in SHADER_HASH_SENSITIVE_UNTESTED {
+            upsert_ini_key(&mut lines, Some("untested"), k, "default");
+        }
+        for &(k, v) in MAX_RT_CITY_SAFE_UNTESTED {
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+        lines.retain(|l| l.trim() != LEGACY_RT_MARKER);
+        if !lines.iter().any(|l| l.trim() == MAX_RT_MARKER) {
+            if let Some(pos) = lines
+                .iter()
+                .position(|l| l.trim().eq_ignore_ascii_case("[untested]"))
+            {
+                lines.insert(pos + 1, MAX_RT_MARKER.to_owned());
+            } else {
+                lines.push(MAX_RT_MARKER.to_owned());
+            }
+        }
+    } else if had_max_rt_marker {
+        lines.retain(|l| l.trim() != MAX_RT_MARKER && l.trim() != LEGACY_RT_MARKER);
+        for &k in SHADER_HASH_SENSITIVE_UNTESTED {
+            upsert_ini_key(&mut lines, Some("untested"), k, "default");
+        }
+        for &(k, _) in MAX_RT_CITY_SAFE_UNTESTED {
+            upsert_ini_key(&mut lines, Some("untested"), k, "default");
+        }
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))
+}
+
+pub fn sync_to_larp_files(
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<String, String> {
+    let opt_path = resolve_options_ini_path();
+    sync_options_ini_at(&opt_path, cfg, hw)?;
+    if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
+        let set_path = resolve_larp_settings_ini_path();
+        sync_f10_settings_ini_at(&set_path, cfg, hw)?;
+        Ok("options.ini + F10 settings.ini".into())
+    } else {
+        Ok("options.ini".into())
+    }
+}
+
+pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<(), String> {
+    if !is_larp_process() {
+        return Err("Restart is only active inside larp.exe".into());
+    }
+    sync_to_larp_files(cfg, hw)?;
+    let _ = cfg.save(&crate::config::resolve_stuff_dir());
+
+    let root = resolve_larp_root();
+    let target_console = cfg
+        .f10_picture_target
+        .target_console()
+        .unwrap_or_else(current_console_tier);
+    let launcher_name = if target_console == "series-s" {
+        "series-s.cmd"
+    } else {
+        "series-x.cmd"
+    };
+    let launcher = root.join(launcher_name);
+    if !launcher.is_file() {
+        return Err(format!("Launcher not found: {}", launcher.display()));
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        const RELAUNCH_PS: &str = concat!(
+            "$oldPid = [int]$env:M0_OLD_PID; ",
+            "Wait-Process -Id $oldPid -Timeout 10 -ErrorAction SilentlyContinue; ",
+            "Start-Sleep -Milliseconds 500; ",
+            "Set-Location -LiteralPath $env:M0_ROOT; ",
+            "Start-Process -FilePath $env:M0_LAUNCHER -WorkingDirectory $env:M0_ROOT"
+        );
+
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            RELAUNCH_PS,
+        ])
+        .current_dir(&root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+
+        // Scrub stale session LARP_* vars so launch.ps1 loads fresh options.ini cleanly!
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("M0_OLD_PID", std::process::id().to_string())
+            .env("M0_ROOT", &root)
+            .env("M0_LAUNCHER", &launcher);
+
+        cmd.spawn()
+            .map_err(|e| format!("Failed to spawn Larp relauncher: {e}"))?;
+
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(150));
+            unsafe {
+                windows_sys::Win32::System::Threading::TerminateProcess(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    0,
+                );
+            }
+        });
+    }
+    Ok(())
+}
+
+fn set_env_var(key: &str, val: &str) {
+    unsafe {
+        std::env::set_var(key, val);
+    }
+}
+
+fn remove_env_var(key: &str) {
+    unsafe {
+        std::env::remove_var(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::SmartPreset;
+
+    #[test]
+    fn parse_larp_frame_generation_values() {
+        assert_eq!(parse_larp_fg_value("off"), None);
+        assert_eq!(parse_larp_fg_value("0"), None);
+        assert_eq!(parse_larp_fg_value("default"), None);
+        assert_eq!(parse_larp_fg_value("2x"), Some(2));
+        assert_eq!(parse_larp_fg_value("3x"), Some(3));
+        assert_eq!(parse_larp_fg_value("4x"), Some(4));
+        assert_eq!(parse_larp_fg_value("5x"), Some(5));
+        assert_eq!(parse_larp_fg_value("6x"), Some(6));
+        assert_eq!(parse_larp_fg_value("2"), Some(2));
+        assert_eq!(parse_larp_fg_value("3"), Some(3));
+        assert_eq!(parse_larp_fg_value("5"), Some(5));
+        assert_eq!(parse_larp_fg_value("6"), Some(6));
+    }
+
+    #[test]
+    fn phase_a_scrubs_zero_d3d12_debug_trap() {
+        set_env_var("LARP_D3D12_DEBUG", "0");
+        set_env_var("LARP_D3D12_GBV", "false");
+        let mut rep = InjectionReport::default();
+        scrub_false_positive_debug_vars(&mut rep);
+        assert!(std::env::var_os("LARP_D3D12_DEBUG").is_none());
+        assert!(std::env::var_os("LARP_D3D12_GBV").is_none());
+
+        set_env_var("LARP_D3D12_DEBUG", "1");
+        let hw = HardwareProfile::default();
+        let warns = detect_env_traps(&hw);
+        assert!(warns.iter().any(|w| w.contains("LARP_D3D12_DEBUG")));
+        remove_env_var("LARP_D3D12_DEBUG");
+    }
+
+    #[test]
+    fn sync_options_and_f10_settings_preserve_comments() {
+        let dir =
+            std::env::temp_dir().join(format!("larp_boost_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let opt_path = dir.join("options.ini");
+        std::fs::write(&opt_path, "; user comment\r\nexposure = 0.25\r\n").unwrap();
+
+        let set_path = dir.join("settings.ini");
+        std::fs::write(
+            &set_path,
+            "; F10 settings\n[picture]\nresolution = 1920x1080\n\n[untested]\nwater_quality = high\n",
+        )
+        .unwrap();
+
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 5060 Ti".into(), 16_300);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::SeriesXBalanced, &hw);
+
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+
+        let opt_txt = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(opt_txt.contains("; user comment"));
+        assert!(opt_txt.contains("exposure = 0.25"));
+        assert!(opt_txt.contains("pipeline_wait_ms = 8"));
+        assert!(opt_txt.contains("dlss_preset = m"));
+        assert!(opt_txt.contains("alias_share = 0"));
+        assert!(opt_txt.contains("d3d12_debug = 0"));
+
+        let set_txt = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_txt.contains("; F10 settings"));
+        assert!(set_txt.contains("water_quality = high"));
+        assert!(set_txt.contains("resolution = 2560x1440"));
+        assert!(set_txt.contains("frame_rate = 60"));
+        assert!(set_txt.contains("upscaler_sharpening = off"));
+        assert!(set_txt.contains("frame_generation = 2x"));
+        assert!(set_txt.contains("reflex = boost"));
+
+        // Verify SeriesX1440Balanced3xFg target
+        cfg.f10_picture_target = F10PictureTarget::SeriesX1440Balanced3xFg;
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_3x = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_3x.contains("upscaler_mode = balanced"));
+        assert!(set_3x.contains("frame_generation = 3x"));
+
+        // Verify SeriesX1440MaxRtDlss5 writes ONLY shader-hash-safe City CPU Draw-Call Slashers
+        // (preserving Larp v1.1.6's 86 patched RT shaders!) and resets reflection_quality/water_quality!
+        cfg.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw);
+        cfg.mouse_camera = crate::config::MouseCameraMode::ForceDirect;
+        cfg.flight_mouse = true;
+        cfg.fg_hudless = false;
+        cfg.fg_pace_made = false;
+        cfg.texture_at_cache = true;
+        cfg.copy_memo = true;
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+        let opt_v116 = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(opt_v116.contains("mouse_camera = direct"));
+        assert!(opt_v116.contains("flight_mouse = 1"));
+        assert!(opt_v116.contains("fg_hudless = 0"));
+        assert!(opt_v116.contains("fg_pace_made = 0"));
+        assert!(opt_v116.contains("texture_at_cache = 1"));
+        assert!(opt_v116.contains("copy_memo = 1"));
+
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_rt = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_rt.contains("frame_generation = 4x"));
+        assert!(set_rt.contains("small_cull_threshold = 2"));
+        assert!(set_rt.contains("lod_scale = 0.75"));
+        assert!(set_rt.contains("manual_mip_bias = -0.5"));
+        assert!(set_rt.contains("reflection_quality = default"));
+        assert!(set_rt.contains("water_quality = default"));
+        assert!(!set_rt.contains("global_illumination_quality = ultra"));
+
+        cfg.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let set_reset = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_reset.contains("small_cull_threshold = default"));
+        assert!(set_reset.contains("manual_mip_bias = default"));
+
+        // Verify StockClean writes clean defaults
+        cfg.apply_preset(SmartPreset::StockClean, &hw);
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+        let opt_stock = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(opt_stock.contains("pipeline_wait_ms = default"));
+        assert!(opt_stock.contains("alias_share = default"));
+        assert!(opt_stock.contains("mouse_camera = default"));
+        assert!(opt_stock.contains("fg_hudless = default"));
+
+        // Verify AMD & Intel GPUs NEVER receive NVIDIA-only env switches and get FSR in F10 sync
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7800 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x747E,
+            vram_mb: 16_384,
+        });
+        let mut cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        cfg_amd.apply_preset(SmartPreset::SeriesXBalanced, &hw_amd);
+        let plan_amd = build_switch_plan(&cfg_amd, &hw_amd);
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_DLSS_PRESET"));
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_NVIDIA_SHADOW_REPLACE"));
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_REFLEX_SLEEP"));
+        sync_f10_settings_ini_at(&set_path, &cfg_amd, &hw_amd).unwrap();
+        let set_amd = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_amd.contains("upscaler = fsr"));
+        assert!(set_amd.contains("frame_generator = fsr"));
+        assert!(set_amd.contains("reflex = off"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
