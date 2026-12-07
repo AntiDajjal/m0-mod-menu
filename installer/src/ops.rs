@@ -591,20 +591,18 @@ mod meta {
     include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
 }
 
-const PAYLOAD_DXGI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_dxgi.zlib"));
-const PAYLOAD_RVAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_rvas.zlib"));
-const PAYLOAD_NAMES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_names.zlib"));
+const PAYLOAD_DXGI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_dxgi.bin"));
+const PAYLOAD_RVAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_rvas.json"));
+const PAYLOAD_NAMES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/payload_names.json"));
 
-fn decompress_payload(compressed: &[u8], expected_len: usize, label: &str) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; expected_len];
-    let (slice, rc) = zlib_rs::decompress_slice(&mut out, compressed, zlib_rs::InflateConfig::default());
-    if rc != zlib_rs::ReturnCode::Ok || slice.len() != expected_len {
+fn verify_payload<'a>(bytes: &'a [u8], expected_len: usize, label: &str) -> Result<&'a [u8], String> {
+    if bytes.len() != expected_len {
         return Err(format!(
-            "Failed to decompress embedded {label} payload (rc={rc:?}, got {} / {expected_len} bytes)",
-            slice.len()
+            "Embedded {label} payload size mismatch (got {} / {expected_len} bytes)",
+            bytes.len()
         ));
     }
-    Ok(out)
+    Ok(bytes)
 }
 
 /// Normalizes a user-supplied path (accepts either `Larp\`, `Larp\bin\`, or a GTA VI parent folder containing `Larp\`).
@@ -793,9 +791,9 @@ pub fn install_m0(
     let trainer_dir = m0_dir.join("trainer");
     let mods_dir = larp_dir.join("mods");
 
-    let dxgi_bytes = decompress_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
-    let rvas_bytes = decompress_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
-    let names_bytes = decompress_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
+    let dxgi_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
+    let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
+    let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
 
     // Preserve any third-party dxgi.dll (ReShade / SpecialK / etc.) as dxgi_chain.dll
     let dst_dll = bin_dir.join("dxgi.dll");
@@ -968,10 +966,10 @@ mod tests {
 
     #[test]
     fn embedded_payload_integrity_and_full_install_uninstall_roundtrip() {
-        // 1. Verify embedded dxgi.dll decompresses to a valid PE with M0ModMenuProxyMarker
-        let dll = decompress_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll").unwrap();
+        // 1. Verify embedded uncompressed dxgi.dll is a valid PE with M0ModMenuProxyMarker
+        let dll = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll").unwrap();
         assert_eq!(&dll[0..2], b"MZ");
-        assert!(contains_bytes(&dll, b"M0ModMenuProxyMarker"));
+        assert!(contains_bytes(dll, b"M0ModMenuProxyMarker"));
 
         // 2. Verify full install + third-party chaining + protagonist-swap migration + clean uninstall
         let tmp = std::env::temp_dir().join(format!("m0_setup_test_{}", std::process::id()));

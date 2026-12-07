@@ -1,23 +1,16 @@
-//! Packs `dxgi.dll`, `rvas.json`, and `names.json` with high-ratio zlib compression directly into
-//! `M0-Mod-Menu-Setup.exe` and embeds the multi-resolution `M0` Windows icon + DPI manifest.
+//! Embeds `dxgi.dll`, `rvas.json`, and `names.json` uncompressed (transparent to AV scanners —
+//! keeps `.rdata` entropy normal instead of looking like an opaque packed dropper) directly into
+//! `M0-Mod-Menu-Setup.exe`, along with the multi-resolution `M0` Windows icon + DPI manifest.
 
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn compress_file(src: &Path, dst: &Path) -> usize {
+fn stage_raw_file(src: &Path, dst: &Path) -> usize {
     let raw = std::fs::read(src)
         .unwrap_or_else(|e| panic!("failed to read payload {}: {e}", src.display()));
-    let mut buf = vec![0u8; raw.len() + raw.len() / 16 + 4096];
-    let (comp, rc) = zlib_rs::compress_slice(&mut buf, &raw, zlib_rs::DeflateConfig::new(9));
-    assert_eq!(
-        rc,
-        zlib_rs::ReturnCode::Ok,
-        "zlib compression failed for {}",
-        src.display()
-    );
-    std::fs::write(dst, comp)
-        .unwrap_or_else(|e| panic!("failed to write compressed payload {}: {e}", dst.display()));
+    std::fs::write(dst, &raw)
+        .unwrap_or_else(|e| panic!("failed to write staged payload {}: {e}", dst.display()));
     raw.len()
 }
 
@@ -59,9 +52,9 @@ fn main() {
     let rvas_src = ws_root.join("assets").join("trainer").join("rvas.json");
     let names_src = ws_root.join("assets").join("trainer").join("names.json");
 
-    let dxgi_len = compress_file(&dxgi_src, &out_dir.join("payload_dxgi.zlib"));
-    let rvas_len = compress_file(&rvas_src, &out_dir.join("payload_rvas.zlib"));
-    let names_len = compress_file(&names_src, &out_dir.join("payload_names.zlib"));
+    let dxgi_len = stage_raw_file(&dxgi_src, &out_dir.join("payload_dxgi.bin"));
+    let rvas_len = stage_raw_file(&rvas_src, &out_dir.join("payload_rvas.json"));
+    let names_len = stage_raw_file(&names_src, &out_dir.join("payload_names.json"));
 
     let meta_rs = format!(
         "pub const DXGI_RAW_LEN: usize = {dxgi_len};\n\

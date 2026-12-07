@@ -1,6 +1,6 @@
 [package]
 name = "m0-setup"
-version = "1.2.2"
+version = "1.2.3"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -13,9 +13,6 @@ path = "src/main.rs"
 
 [dependencies]
 m0-mod-menu = { path = ".." }
-zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
-
-[build-dependencies]
 zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]

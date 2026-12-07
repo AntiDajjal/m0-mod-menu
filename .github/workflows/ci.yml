@@ -1,0 +1,54 @@
+name: CI Build & Test (Windows x64)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Run core & trainer unit tests
+        run: cargo test
+
+      - name: Build release dxgi.dll
+        run: cargo build --release -p m0-dxgi-proxy
+
+      - name: Run installer unit tests
+        run: cargo test -p m0-setup
+
+      - name: Build release M0-Mod-Menu-Setup.exe
+        run: cargo build --release -p m0-setup
+
+      - name: Package & checksum release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\M0-Mod-Menu-Setup.exe dist\M0-Mod-Menu-Setup.exe
+          Copy-Item target\release\dxgi.dll dist\dxgi.dll
+          $hashes = Get-ChildItem dist | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          $hashes | Out-File -FilePath dist\SHA256SUMS.txt -Encoding utf8
+          Get-Content dist\SHA256SUMS.txt
+
+      - name: Upload CI build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: m0-mod-menu-windows-x64
+          path: dist/
+          retention-days: 14

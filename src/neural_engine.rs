@@ -669,8 +669,10 @@ mod win_impl {
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, RECT};
     use windows_sys::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
+        DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
+        MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
     };
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -1074,7 +1076,58 @@ mod win_impl {
             });
     }
 
-    fn query_window_frame_size(hwnd: HWND) -> Option<(u32, u32)> {
+    /// Opts the current thread (`m0-dlss5` supervisor) into `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    ///
+    /// Critical fix: `larp.exe` sets DPI awareness per-thread rather than process-wide, so background
+    /// threads default to DPI-unaware and receive scaled logical coordinates from `GetMonitorInfoW` /
+    /// `GetWindowRect` (e.g. `2560x1440` on a `3840x2160` @ 150% display), while `nvngx.dll` calls
+    /// `SetProcessDPIAware()` and renders physical pixels — causing DLSS 5 to only cover the top-left
+    /// corner on any monitor with Windows Display Scaling > 100%!
+    pub(super) fn enable_thread_per_monitor_dpi_v2() -> bool {
+        type SetThreadDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> isize;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE: isize = -3;
+        const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+
+        unsafe {
+            let user32 = GetModuleHandleA(b"user32.dll\0".as_ptr());
+            if user32.is_null() {
+                return false;
+            }
+            let proc = GetProcAddress(user32, b"SetThreadDpiAwarenessContext\0".as_ptr());
+            let Some(f) = proc else {
+                return false;
+            };
+            let set_ctx: SetThreadDpiAwarenessContextFn = std::mem::transmute(f);
+            if set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                return true;
+            }
+            set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) != 0
+        }
+    }
+
+    /// Queries the true hardware physical resolution and virtual-desktop origin of `device_name`
+    /// (or the primary display when `device_name` is null) via `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`.
+    /// Always returns physical pixels regardless of Windows Display Scaling (125% / 150% / 175% / 200%).
+    pub(super) fn query_physical_display_mode(
+        device_name: *const u16,
+    ) -> Option<((i32, i32), (u32, u32))> {
+        unsafe {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            if EnumDisplaySettingsW(device_name, ENUM_CURRENT_SETTINGS, &mut dm) == 0 {
+                return None;
+            }
+            let w = dm.dmPelsWidth;
+            let h = dm.dmPelsHeight;
+            if w < 64 || h < 64 {
+                return None;
+            }
+            let pos = dm.Anonymous1.Anonymous2.dmPosition;
+            Some(((pos.x, pos.y), (w, h)))
+        }
+    }
+
+    fn query_window_frame_rect(hwnd: HWND) -> Option<((i32, i32), (u32, u32))> {
         if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
             return None;
         }
@@ -1098,7 +1151,7 @@ mod win_impl {
         let w = (rc.right - rc.left).max(0) as u32;
         let h = (rc.bottom - rc.top).max(0) as u32;
         if w >= 64 && h >= 64 {
-            Some((w, h))
+            Some(((rc.left, rc.top), (w, h)))
         } else {
             None
         }
@@ -1124,6 +1177,14 @@ mod win_impl {
                 .position(|&c| c == 0)
                 .unwrap_or(mi.szDevice.len());
             let name = String::from_utf16_lossy(&mi.szDevice[..end]);
+
+            // Prefer EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) for true physical pixels & origin
+            // (100% immune to DPI virtualization on 125% / 150% / 175% / 200% displays).
+            if let Some((phys_origin, phys_size)) = query_physical_display_mode(mi.szDevice.as_ptr())
+            {
+                return (phys_origin, Some(phys_size), (!name.is_empty()).then_some(name));
+            }
+
             let mw = (mi.monitorInfo.rcMonitor.right - mi.monitorInfo.rcMonitor.left).max(0) as u32;
             let mh = (mi.monitorInfo.rcMonitor.bottom - mi.monitorInfo.rcMonitor.top).max(0) as u32;
             let size = (mw >= 64 && mh >= 64).then_some((mw, mh));
@@ -1163,6 +1224,7 @@ mod win_impl {
         pub full_h: u32,
         pub work_w: u32,
         pub work_h: u32,
+        pub overlay_origin: (i32, i32),
         pub overlay_open: bool,
         pub capture_active: bool,
         pub using_dda: bool,
@@ -1269,6 +1331,7 @@ mod win_impl {
                 full_h: init_h,
                 work_w,
                 work_h,
+                overlay_origin: mon_origin,
                 overlay_open: false,
                 capture_active: false,
                 using_dda: false,
@@ -1630,12 +1693,19 @@ mod win_impl {
     }
 
     pub(super) fn supervisor_loop() {
+        let dpi_ok = enable_thread_per_monitor_dpi_v2();
+        crate::config::append_boost_log(&format!(
+            "[DLSS5] Supervisor thread Per-Monitor DPI v2: {}",
+            if dpi_ok { "ACTIVE" } else { "fallback (EnumDisplaySettingsW physical pixels)" }
+        ));
         let mut seq = 1u64;
         let mut backoff_until: Option<Instant> = None;
+        let mut dda_fallback_to_wgc = false;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             let desired = desired_snapshot();
             if !desired.enabled {
+                dda_fallback_to_wgc = false;
                 clear_live_metrics(EnginePhase::Off);
                 set_status_text("Off — toggle ON in DLSS 5 Neural Engine");
                 let (lock, cv) = ctl();
@@ -1668,12 +1738,22 @@ mod win_impl {
                 continue;
             }
             let hwnd = hwnd_raw as HWND;
-            let (origin, mon_size, mon_name) = query_monitor_info(hwnd);
-            let win_size = query_window_frame_size(hwnd);
-            let Some((init_w, init_h)) = (match desired.capture_mode {
-                Dlss5CaptureMode::DdaDisplay => mon_size.or(win_size),
-                Dlss5CaptureMode::WgcWindow => win_size.or(mon_size),
-            }) else {
+            let (mon_origin, mon_size, mon_name) = query_monitor_info(hwnd);
+            let win_rect = query_window_frame_rect(hwnd);
+            let win_origin = win_rect.map(|(o, _)| o);
+            let win_size = win_rect.map(|(_, s)| s);
+            let effective_mode = if dda_fallback_to_wgc {
+                Dlss5CaptureMode::WgcWindow
+            } else {
+                desired.capture_mode
+            };
+            let (origin, init_size) = match effective_mode {
+                Dlss5CaptureMode::DdaDisplay => (mon_origin, mon_size.or(win_size)),
+                Dlss5CaptureMode::WgcWindow => {
+                    (win_origin.unwrap_or(mon_origin), win_size.or(mon_size))
+                }
+            };
+            let Some((init_w, init_h)) = init_size else {
                 clear_live_metrics(EnginePhase::WaitingWindow);
                 set_status_text("Waiting for visible Larp window...");
                 std::thread::sleep(Duration::from_millis(250));
@@ -1690,10 +1770,12 @@ mod win_impl {
             ));
             let effective_hdr = resolve_effective_hdr(desired.hdr_mode);
             crate::config::append_boost_log(&format!(
-                "[DLSS5] Starting built-in headless engine from {} ({}x{}, cap={}, cap_fps={}, scale={}%, hdr={}, interval={}x, fg={}x, lite={})",
+                "[DLSS5] Starting built-in headless engine from {} ({}x{} @ {},{}, cap={}, cap_fps={}, scale={}%, hdr={}, interval={}x, fg={}x, lite={})",
                 runtime_dir.display(),
                 init_w,
                 init_h,
+                origin.0,
+                origin.1,
                 desired.capture_mode.ini_val(),
                 desired.input_cap,
                 desired.work_scale_pct,
@@ -1725,13 +1807,16 @@ mod win_impl {
                 }
             };
 
-            if let Err(err) = sess.attach_capture_and_overlay(hwnd, desired.capture_mode) {
+            if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
                 crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
                 sess.close_gracefully();
                 clear_live_metrics(EnginePhase::Error);
                 set_status_text(err);
                 backoff_until = Some(Instant::now() + Duration::from_secs(5));
                 continue;
+            }
+            if desired.capture_mode == Dlss5CaptureMode::DdaDisplay && !sess.using_dda {
+                dda_fallback_to_wgc = true;
             }
 
             let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
@@ -1746,7 +1831,7 @@ mod win_impl {
             let mut fps_win_start = Instant::now();
             let mut fps_win_frames = 0u32;
             let mut unfocused_since: Option<Instant> = None;
-            let mut pending_resize: Option<((u32, u32), Instant)> = None;
+            let mut pending_resize: Option<((i32, i32), (u32, u32), Instant)> = None;
             let mut last_size_poll = Instant::now();
             let mut force_reset = true;
             let mut loop_iter = 0u32;
@@ -1771,6 +1856,9 @@ mod win_impl {
 
                 let want_hdr = resolve_effective_hdr(cur.hdr_mode);
                 if cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr) {
+                    if cur.capture_mode != sess.active_params.capture_mode {
+                        dda_fallback_to_wgc = false;
+                    }
                     ENGINE_PHASE.store(EnginePhase::Reconfiguring as u32, Ordering::Release);
                     set_status_text("Applying Capture / HDR / Stabilizer / Interval change...");
                     sess.close_gracefully();
@@ -1838,23 +1926,28 @@ mod win_impl {
                     }
                 }
 
-                // Debounced live resolution change detection (500 ms settle, >2px threshold).
+                // Debounced live resolution & window-move detection (500 ms settle, >2px threshold).
                 if last_size_poll.elapsed() >= Duration::from_millis(500) {
                     last_size_poll = Instant::now();
-                    let observed = if sess.using_dda {
-                        query_monitor_info(hwnd).1
+                    let observed: Option<((i32, i32), (u32, u32))> = if sess.using_dda {
+                        let (mo, ms, _) = query_monitor_info(hwnd);
+                        ms.map(|s| (mo, s))
                     } else {
-                        query_window_frame_size(hwnd)
+                        query_window_frame_rect(hwnd)
                     };
-                    if let Some((rw, rh)) = observed {
-                        let diff = rw.abs_diff(sess.full_w).max(rh.abs_diff(sess.full_h));
-                        if diff > 2 {
+                    if let Some((ro, (rw, rh))) = observed {
+                        let size_diff = rw.abs_diff(sess.full_w).max(rh.abs_diff(sess.full_h));
+                        let pos_diff = ro
+                            .0
+                            .abs_diff(sess.overlay_origin.0)
+                            .max(ro.1.abs_diff(sess.overlay_origin.1));
+                        if size_diff > 2 || pos_diff > 2 {
                             match pending_resize {
-                                Some((sz, t0)) if sz == (rw, rh) => {
+                                Some((po, sz, t0)) if po == ro && sz == (rw, rh) => {
                                     if t0.elapsed() >= Duration::from_millis(500) {
                                         pending_resize = None;
-                                        if sess.using_dda {
-                                            // Display mode changed: cleanly rebuild worker at new monitor res.
+                                        if sess.using_dda || pos_diff > 2 {
+                                            // Display mode or window position changed: cleanly rebuild worker at new origin/size.
                                             sess.close_gracefully();
                                             std::thread::sleep(Duration::from_millis(400));
                                             break;
@@ -1872,7 +1965,7 @@ mod win_impl {
                                         force_reset = true;
                                     }
                                 }
-                                _ => pending_resize = Some(((rw, rh), Instant::now())),
+                                _ => pending_resize = Some((ro, (rw, rh), Instant::now())),
                             }
                         } else {
                             pending_resize = None;
@@ -2011,6 +2104,15 @@ mod tests {
         assert_eq!(resolve_runtime_dir_from(&stuff, &larp), Some(primary));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dpi_awareness_and_physical_monitor_mode_return_valid_pixels() {
+        let _ = win_impl::enable_thread_per_monitor_dpi_v2();
+        let (_origin, (w, h)) = win_impl::query_physical_display_mode(std::ptr::null())
+            .expect("EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) must return primary display mode");
+        assert!(w >= 640 && h >= 480, "unexpected physical display size: {w}x{h}");
     }
 
     #[cfg(windows)]

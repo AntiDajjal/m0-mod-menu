@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.2.2</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.2.3</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -73,13 +73,18 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.2.2-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.2.3-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
 ### 1-Click DLSS 5 Neural Engine Runtime (`DOWNLOAD DLSS 5`)
 - **Everything works out of the box** — DLSS 4.5 Super Resolution, Larp F10 2x–6x Frame Gen, Hardware Auto-Tune, Built-In **Neural Clarity** DX12 shader, GTA 6 Trainer, Vehicle & Weapon Previews, and Protagonist Swap require **zero** extra downloads.
 - **Want the optional DLSS 5 Neural Engine (`nvngx.dll` + `nvngx_dlssnr.dll`) too?** Just click **`DOWNLOAD DLSS 5`** inside **`M0-Mod-Menu-Setup.exe`** — it streams the verified ~116 MB runtime directly from GitHub with live progress, verifies CRC-32 checksums, and places all 5 DLLs straight into `Larp\M0ModMenu\neural\` automatically! *(Hold `Shift + Click` to import an already-extracted local folder instead.)*
+- **Full-Screen DPI Scaling Ready:** Properly handles Windows Display Scaling (`125%`, `150%`, `175%`, `200%`) using Per-Monitor DPI v2 + physical display queries (`EnumDisplaySettingsW`) and live windowed position tracking so DLSS 5 always covers 100% of your display or game window.
+
+### Antivirus / VirusTotal Transparency
+- **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.2.3-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
