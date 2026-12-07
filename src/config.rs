@@ -2206,7 +2206,7 @@ impl BoostConfig {
             mouse_nav: true,
             language: Language::English,
             theme: ThemeId::M0Neon,
-            hud_enabled: true,
+            hud_enabled: false,
             hud_sparkline: true,
             hud_corner: HudCorner::BottomLeft,
             show_impact_card: true,
@@ -3330,6 +3330,7 @@ mod tests {
             ActiveProfile::Template(SmartPreset::SmartBalanced)
         );
         assert_eq!(cfg.theme, ThemeId::M0Neon);
+        assert!(!cfg.hud_enabled);
         // F4..F10 (Trainer, Larp native, Waypoint TP) must not collide with open_vk!
         for reserved in [0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79] {
             cfg.open_vk = reserved;

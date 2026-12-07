@@ -42,7 +42,7 @@ static STOP_INPUT: AtomicBool = AtomicBool::new(false);
 
 static MENU_OPEN_MIRROR: AtomicBool = AtomicBool::new(false);
 static MOUSE_NAV_MIRROR: AtomicBool = AtomicBool::new(true);
-static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(true);
+static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(false);
 static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
 static QUICK_HOTKEYS_MIRROR: AtomicBool = AtomicBool::new(true);
 static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(1);
