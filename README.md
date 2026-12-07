@@ -1,28 +1,37 @@
 <p align="center">
-  <img src="assets/m0_icon.png" alt="M0 Mod Menu Logo" width="144" height="144">
+  <img src="assets/m0_icon.png" alt="M0 Mod Menu Logo" width="148" height="148">
 </p>
 
-<h1 align="center">M0 Mod Menu</h1>
+<h1 align="center">M0 Mod Menu — GTA 6 PC Port (Larp)</h1>
 
 <p align="center">
-  <strong>Universal Auto-Tuning DirectX 12 Performance Suite, Built-In GTA VI Trainer, Live Vehicle Showroom &amp; Protagonist Swap for Larp</strong>
+  <strong>All-in-One Auto-Tuning DX12 Performance Booster • DLSS 4.5 / DLSS 5 Neural Engine • Built-In GTA 6 Trainer • Live Vehicle Showroom • Protagonist Swap</strong>
 </p>
 
 <p align="center">
-  <code>v1.0.0</code> • <code>Pure Rust</code> • <code>DX12 Drop-In Proxy</code> • <code>NVIDIA / AMD / Intel Auto-Tune</code> • <code>GPL-3.0-or-later</code>
+  <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Download-M0--Mod--Menu--Setup.exe-00E5FF?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download Setup EXE"></a>
+  <img src="https://img.shields.io/badge/GTA%206%20PC%20Port-Larp%20DX12-DE1A8E?style=for-the-badge" alt="GTA 6 PC Port Larp">
+  <img src="https://img.shields.io/badge/DLSS%204.5%20%2F%20DLSS%205-FSR%20%26%20MFG-16C66A?style=for-the-badge" alt="DLSS 5 and FSR">
+  <img src="https://img.shields.io/badge/Auto--Tune-NVIDIA%20%7C%20AMD%20%7C%20Intel-6F42C1?style=for-the-badge" alt="Auto-Tune All GPUs">
+</p>
+
+<p align="center">
+  <code>v1.0.0</code> • <code>One-Click .EXE Installer</code> • <code>Pure Rust DX12 Proxy</code> • <code>Zero Copyrighted Game Assets</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
 
-## Highlights
+## Why M0 Mod Menu?
 
-- **Zero-Config Hardware Auto-Detection & First-Boot Auto-Tune** — Automatically probes your real **GPU vendor & architecture** (NVIDIA Blackwell / Ada / Ampere / Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
-- **100% Vendor-Safe** — Automatically selects DLSS vs FSR, native DLSS-G / MFG vs FSR Frame Gen, Reflex Boost vs Off, and Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel GPUs. Never injects NVIDIA-only switches on AMD Radeon or Intel Arc systems.
-- **Built-In GTA VI 1.0.2.1 Trainer (`[F4]`)** — Full in-overlay trainer with mouse, keyboard, and gamepad navigation: Player & Superpowers, Story Cash, Vehicle Spawner & Customs, Weapons & 18 Fun Guns, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos, plus full-pool Reset/Unfreeze/NPC reaction recovery.
+> **Drop it in, launch GTA 6 (Larp), and play.** M0 automatically detects your exact GPU, VRAM, CPU cores, RAM, and monitor refresh rate on first launch — tuning Larp's DX12 engine, DLSS 4.5 / DLSS 5 / FSR upscaling & Frame Gen, DirectStorage NVMe streaming, and thread priorities while putting a full **GTA 6 Trainer + Live Vehicle Showroom + Protagonist Swap** on `[F4]` and `[Insert]`.
+
+- **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
+- **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
+- **100% Vendor-Safe (NVIDIA, AMD & Intel)** — Automatically selects DLSS vs FSR, native DLSS-G / Blackwell MFG vs FSR Frame Gen, Reflex Boost vs Off, and Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel GPUs. Never injects NVIDIA-only switches on AMD Radeon or Intel Arc systems.
+- **Built-In GTA 6 Trainer (`[F4]`)** — Full in-overlay trainer with mouse, keyboard, and gamepad navigation: Player & Superpowers, Story Cash, Vehicle Spawner & Customs, Weapons & 18 Fun Guns, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos, plus full-pool Reset/Unfreeze/NPC reaction recovery.
 - **Live Game-Resource Vehicle Showroom** — Dynamically decodes official 2D vehicle showroom renders directly from your locally installed `ttdb_ui.ttpf` + `data.rpf` in pure Rust (ZLIB + BCPack + AMD GFX10 detiling + BC7/BC1). **Zero copyrighted game assets are bundled.**
 - **Built-In Crash-Shielded Protagonist Swap** — Merged Protagonist Swap `alpha 1.4` engine directly inside the trainer with a 3-layer rapid-swap crash shield (450 ms edit debounce, session streaming dedup, 650 ms live apply cooldown) and zero external DLL or `F5` conflicts.
-- **Live OS & Thread Governor** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, and 100% clean revert (`Stock Clean` A/B compare).
-- **Live SDR / HDR10 / scRGB Neural Clarity Shader & Telemetry HUD** — Zero-overshoot sharpening & RT contact-shadow contrast, 72-frame frametime sparkline, real-time VRAM / shared-RAM spillover bar, and live F10 Frame Generation sync.
+- **Live OS & Thread Governor + Telemetry HUD** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, 72-frame frametime sparkline, VRAM/RAM spillover bar, and 100% clean revert (`Stock Clean` A/B compare).
 - **Update-Proof Proxy Architecture** — Zero binary patching of `larp.exe`; automatically chains third-party `dxgi.dll` overlays (ReShade, SpecialK, etc.) as `dxgi_chain.dll`.
 
 ---
