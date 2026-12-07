@@ -1458,13 +1458,23 @@ impl BoostRenderer {
             vram_bar_col,
         );
 
-        let ram_lbl = format!(
-            "RAM {:.1} GB WS  |  Paged: {:.1} GB  |  Free: {:.1} GB",
-            t.ram_ws_mb as f32 / 1024.0,
-            t.ram_paged_mb as f32 / 1024.0,
-            t.pc_free_ram_mb as f32 / 1024.0
-        );
-        let ram_col = if t.ram_paged_mb >= 4096 {
+        let ram_paging = crate::telemetry::is_ram_paging_pressure(&t);
+        let ram_lbl = if ram_paging {
+            format!(
+                "RAM {:.1} GB WS  |  Paged: {:.1} GB  |  Free: {:.1} GB",
+                t.ram_ws_mb as f32 / 1024.0,
+                t.ram_paged_mb as f32 / 1024.0,
+                t.pc_free_ram_mb as f32 / 1024.0
+            )
+        } else {
+            format!(
+                "RAM {:.1} GB WS  |  Commit: {:.1} GB  |  Free: {:.1} GB",
+                t.ram_ws_mb as f32 / 1024.0,
+                t.ram_commit_mb as f32 / 1024.0,
+                t.pc_free_ram_mb as f32 / 1024.0
+            )
+        };
+        let ram_col = if ram_paging {
             Rgba::new(255, 198, 66, 250)
         } else {
             Rgba::new(182, 202, 222, 235)

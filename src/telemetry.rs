@@ -241,6 +241,18 @@ fn recompute_stats(r: &mut TelemetryRing) {
     r.snap.bottleneck = diagnose_bottleneck(&r.snap);
 }
 
+/// Returns `true` only when `ram_paged_mb` (Commit - WorkingSet) actually reflects SSD paging
+/// pressure under low physical RAM rather than untouched virtual heap reservations on 32-64 GB PCs.
+pub fn is_ram_paging_pressure(s: &TelemetrySnapshot) -> bool {
+    if s.ram_paged_mb < 4096 {
+        return false;
+    }
+    if s.pc_total_ram_mb == 0 {
+        return true;
+    }
+    s.pc_free_ram_mb < 4096 || (s.pc_free_ram_mb < 6144 && s.ram_paged_mb >= 6144)
+}
+
 pub fn diagnose_bottleneck(s: &TelemetrySnapshot) -> BottleneckAdvice {
     let fg_mult = crate::injector::active_framegen_multiplier().unwrap_or(1);
     diagnose_bottleneck_with_fg(s, fg_mult)
@@ -289,7 +301,7 @@ pub fn diagnose_bottleneck_with_fg(s: &TelemetrySnapshot, fg_mult: u32) -> Bottl
         };
     }
 
-    if s.ram_paged_mb >= 4096 {
+    if is_ram_paging_pressure(s) {
         return BottleneckAdvice {
             severity: BottleneckSeverity::Warn,
             badge: "RAM PAGING TO SSD",
@@ -411,5 +423,23 @@ mod tests {
         s.p95_ms = 15.2;
         let b3 = diagnose_bottleneck_with_fg(&s, 3);
         assert_eq!(b3.severity, BottleneckSeverity::Optimal);
+
+        // 64 GB PC with 31.4 GB free RAM & 8.9 GB untouched commit delta MUST NOT false-alarm!
+        s.ram_ws_mb = 15_770;
+        s.ram_commit_mb = 24_884;
+        s.ram_paged_mb = 9_114;
+        s.pc_free_ram_mb = 32_154;
+        s.pc_total_ram_mb = 65_536;
+        assert!(!is_ram_paging_pressure(&s));
+        let b4 = diagnose_bottleneck_with_fg(&s, 3);
+        assert_eq!(b4.severity, BottleneckSeverity::Optimal);
+
+        // 16 GB PC with only 2.5 GB free RAM & 5 GB paged out MUST still warn!
+        s.ram_paged_mb = 5_120;
+        s.pc_free_ram_mb = 2_560;
+        s.pc_total_ram_mb = 16_384;
+        assert!(is_ram_paging_pressure(&s));
+        let b5 = diagnose_bottleneck_with_fg(&s, 1);
+        assert_eq!(b5.badge, "RAM PAGING TO SSD");
     }
 }

@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.2.4</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.2.5</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -44,7 +44,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 | Hardware Class | Upscaler / FG | VRAM Alias & Stream | Kept Mips / RT Pool | CPU / DirectStorage / RAM Floor |
 | --- | --- | --- | --- | --- |
-| **Ultra 20–32 GB** (RTX 4090 / 5090 / RX 7900 XTX) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(AMD)* | Dedicated • Full Stream | Auto Mips • 2048 MiB RT | Auto DS Workers • 128 MiB Staging • 12 GB RAM Floor *(32 GB+ RAM)* |
+| **Ultra 20–32 GB** (RTX 4090 / 5090 / RX 7900 XTX) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(AMD)* | Dedicated • Full Stream | Auto Mips • 2048–3072 MiB RT | Auto DS Workers • 128–256 MiB Staging • 12–16 GB RAM Floor *(32–64 GB RAM)* |
 | **High 16 GB** (RTX 5060 Ti / 4070 Ti S / RX 7800 XT / Arc A770) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(AMD/Intel)* | Dedicated • Full Stream | Auto Mips • 1536 MiB RT | 6 DS Workers *(≤12T)* / Auto *(16T+)* • 128 MiB Staging *(32 GB RAM)* |
 | **Mid 10–12 GB** (RTX 4070 / 3080 / RX 6700 XT) | DLSS SR + DLSS/FSR FG *(NV)* / FSR *(AMD)* | Shared • 3000 MB Stream | 768 MiB Mips • 1024 MiB RT | 6 DS Workers *(≤12T)* • 32–64 MiB Staging |
 | **Standard 8 GB** (RTX 4060 / 3060 Ti / RX 6600 / Arc A750) | DLSS SR + DLSS/FSR FG *(NV)* / FSR *(AMD/Intel)* | Shared • 2500 MB Stream | 512 MiB Mips • Default RT | 4 DS Workers *(≤8T)* • 32 MiB Staging • Series S Rec |
@@ -73,7 +73,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.2.4-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.2.5-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -84,7 +84,7 @@ Download **`M0-Mod-Menu-v1.2.4-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.2.4-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.2.5-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 

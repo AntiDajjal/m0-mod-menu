@@ -1710,17 +1710,23 @@ impl HardwareProfile {
 
     /// Recommended sparse DXR ray-tracing positions pool (`LARP_RT_POSITIONS_MB`).
     pub fn recommended_rt_positions_mb(&self) -> u32 {
-        match self.vram_tier() {
-            VramTier::Ultra20GPlus => 2048,
-            VramTier::High16G => 1536,
-            VramTier::Mid12G => 1024,
-            VramTier::Standard8G | VramTier::Entry | VramTier::Unknown => 0,
+        if self.vram_mb >= 23_000 {
+            3072
+        } else {
+            match self.vram_tier() {
+                VramTier::Ultra20GPlus => 2048,
+                VramTier::High16G => 1536,
+                VramTier::Mid12G => 1024,
+                VramTier::Standard8G | VramTier::Entry | VramTier::Unknown => 0,
+            }
         }
     }
 
     /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM.
     pub fn recommended_dstorage_staging_mb(&self) -> u32 {
-        if self.total_ram_mb >= 28_000 {
+        if self.total_ram_mb >= 56_000 {
+            256
+        } else if self.total_ram_mb >= 28_000 {
             128
         } else if self.total_ram_mb >= 20_000 {
             64
@@ -1743,7 +1749,7 @@ impl HardwareProfile {
     /// Recommended DirectStorage SSD cache cap (`LARP_DSTORAGE_CACHE_GB`).
     pub fn recommended_dstorage_cache_gb(&self) -> u32 {
         if self.total_ram_mb >= 28_000 && self.vram_mb >= 19_500 {
-            128
+            256
         } else {
             64
         }
@@ -1751,7 +1757,9 @@ impl HardwareProfile {
 
     /// Recommended safe RAM working-set floor (never starves Windows on 16 GB systems!).
     pub fn recommended_keep_ram_gb(&self) -> u32 {
-        if self.total_ram_mb >= 28_000 {
+        if self.total_ram_mb >= 56_000 {
+            16
+        } else if self.total_ram_mb >= 28_000 {
             12
         } else if self.total_ram_mb >= 20_000 {
             6
@@ -2351,13 +2359,17 @@ impl BoostConfig {
                     SmartPreset::MaxRtSeriesS4k => F10PictureTarget::SeriesS4kMaxRtDlss5,
                     _ => F10PictureTarget::SeriesX1440MaxRtDlss5,
                 };
-                self.compiler_throttle = CompilerThrottle::Lowest;
-                self.keep_ram_gb = if hw.total_ram_mb >= 28_000 { 12 } else { 0 };
+                self.compiler_throttle = if hw.logical_cpus >= 16 {
+                    CompilerThrottle::Off
+                } else {
+                    CompilerThrottle::Lowest
+                };
+                self.keep_ram_gb = hw.recommended_keep_ram_gb();
                 self.pipeline_wait_ms = 8;
                 self.preload_threads = PreloadThreadsMode::Auto;
                 self.dstorage_staging_mb = if hw.total_ram_mb >= 28_000 { 256 } else { 64 };
-                self.dstorage_workers = if hw.logical_cpus <= 12 { 6 } else { 8 };
-                self.dstorage_cache_gb = 128;
+                self.dstorage_workers = hw.recommended_dstorage_workers();
+                self.dstorage_cache_gb = hw.recommended_dstorage_cache_gb().max(128);
                 self.auto_vram_tuning = false;
                 self.stream_budget_mb = hw.recommended_stream_budget_mb();
                 self.alias_share = hw.recommended_alias_share();
@@ -3379,11 +3391,22 @@ mod tests {
             F10PictureTarget::SeriesX4kQuality3xFg
         );
         let cfg_4090 = BoostConfig::for_hardware(&hw_4090);
-        assert_eq!(cfg_4090.rt_positions_mb, 2048);
+        assert_eq!(cfg_4090.rt_positions_mb, 3072);
         assert_eq!(cfg_4090.dstorage_workers, 0);
-        assert_eq!(cfg_4090.dstorage_cache_gb, 128);
+        assert_eq!(cfg_4090.dstorage_staging_mb, 256);
+        assert_eq!(cfg_4090.dstorage_cache_gb, 256);
+        assert_eq!(cfg_4090.keep_ram_gb, 16);
         assert_eq!(cfg_4090.subrender_workers, SubrenderWorkersMode::Auto);
         assert_eq!(cfg_4090.cores_mode, CoresMode::Fast);
+
+        // MaxRtSeriesX4k on 5090 / 9950X3D (32T) / 64 GB must NOT throttle compilers or cap DS workers!
+        let mut cfg_5090_rt = cfg_4090.clone();
+        cfg_5090_rt.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_4090);
+        assert_eq!(cfg_5090_rt.compiler_throttle, CompilerThrottle::Off);
+        assert_eq!(cfg_5090_rt.dstorage_workers, 0);
+        assert_eq!(cfg_5090_rt.dstorage_staging_mb, 256);
+        assert_eq!(cfg_5090_rt.dstorage_cache_gb, 256);
+        assert_eq!(cfg_5090_rt.keep_ram_gb, 16);
 
         // 5. 16 GB Intel Arc A770 + 16-thread CPU + 32 GB RAM
         let mut hw_arc = HardwareProfile {
