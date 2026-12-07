@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.2.6</code> • <code>One-Click .EXE Installer & DLSS 5 Downloader</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.3.0</code> • <code>Preset Picker & Direct Series X / S Launcher EXE</code> • <code>1-Click DLSS 5 Downloader</code> • <code>GitHub Auto-Update</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -60,20 +60,20 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 ## Quick Install
 
-### Option 1 — Native Windows Installer & Keybind Tool (Recommended)
+### Option 1 — Native Windows Installer, Preset Picker & Direct Launcher (Recommended)
 1. Download **`M0-Mod-Menu-Setup.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) *(single self-contained `.exe` — no `.cmd`, `.ps1`, or `.sh` scripts needed; the game does **not** need to be running)*.
 2. Double-click **`M0-Mod-Menu-Setup.exe`**:
    - Automatically checks GitHub for newer releases (top-right live badge) and previews your hardware Auto-Tune plan.
    - Automatically finds your **`Larp`** folder (or click **`Browse...`** / drag & drop your `Larp` folder onto the window).
-   - *(Optional)* Click **`Menu`**, **`Trainer`**, or **`Waypoint`** under **Hotkey Keybinds** and press any key to bind your custom hotkeys — click **`Save Keys`** anytime, or click **`INSTALL M0 MOD MENU`** to install & save together.
-   - Preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`.
-3. Launch Larp normally (`series-x.cmd` or `series-s.cmd`). On first launch, M0 auto-tunes itself for your exact PC.
+   - *(Optional)* Pick your **Performance Preset** right from the Setup EXE (**Auto-Tune Smart Balanced**, **Max FPS Series S**, **Series X Balanced 2K**, **Max RT Series X/S 2K or 4K**, **Stock Clean**) and click **`Apply Preset`** — or click **`Menu` / `Trainer` / `Waypoint`** under **Hotkey Keybinds** to customize binds.
+   - Click **`INSTALL M0 MOD MENU`** (preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, repairs `options.ini`, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`).
+3. Click **`▶ LAUNCH SERIES X`** or **`▶ LAUNCH SERIES S`** directly inside **`M0-Mod-Menu-Setup.exe`** to open GTA 6 — **or** launch normally anytime using your existing **`series-x.cmd`** / **`series-s.cmd`** files in your `Larp` folder. On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.2.6-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.3.0-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -84,7 +84,7 @@ Download **`M0-Mod-Menu-v1.2.6-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.2.6-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.0-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 

@@ -1,12 +1,15 @@
-//! M0 Mod Menu Setup — Native Windows GUI Installer, Keybind Configurator & GitHub Updater (`M0-Mod-Menu-Setup.exe`).
+//! M0 Mod Menu Setup — Native Windows GUI Installer, Preset Selector, Direct Game Launcher,
+//! Keybind Configurator & GitHub Updater (`M0-Mod-Menu-Setup.exe`).
 //!
 //! Zero external `.cmd`, `.ps1`, or `.sh` scripts required:
-//! - Self-contained single `.exe` embedding compressed `dxgi.dll`, `rvas.json`, and `names.json`.
+//! - Self-contained single `.exe` embedding transparent `dxgi.dll`, `rvas.json`, and `names.json`.
 //! - Live hardware auto-detection preview right inside the installer (GPU, VRAM, CPU, RAM, Hz).
+//! - Built-in Performance Preset selector (Auto-Tune, Max FPS Series S, Series X Balanced, Max RT 2K/4K, Stock Clean).
+//! - Direct `▶ LAUNCH SERIES X` and `▶ LAUNCH SERIES S` Open Game buttons (plus normal `series-x.cmd` / `series-s.cmd` support).
 //! - Built-in GitHub Releases auto-update check (`AntiDajjal/m0-mod-menu`) via native WinHTTP.
 //! - Interactive click-to-bind Hotkey Configurator (Menu, GTA VI Trainer, Waypoint Teleport) saved to `M0Config.ini`.
 //! - Auto-detects `Larp\` folder, supports modern Windows `Browse...` dialog & Drag-and-Drop.
-//! - Also supports silent CLI flags: `--install "<path>" [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]` and `--uninstall "<path>" [--purge]`.
+//! - Also supports silent CLI flags: `--install "<path>" [--preset <name>] [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]`, `--preset "<path>" <name>`, `--download-dlss5 "<path>"`, and `--uninstall "<path>" [--purge]`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -61,6 +64,25 @@ fn parse_cli_hotkeys(args: &[String]) -> ops::HotkeySettings {
     hk
 }
 
+fn parse_cli_preset(args: &[String]) -> Result<Option<ops::PresetChoice>, String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case("--preset") {
+            let Some(val) = args.get(i + 1) else {
+                return Err("Missing value after --preset (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)".into());
+            };
+            let Some(choice) = ops::PresetChoice::from_cli(val) else {
+                return Err(format!(
+                    "Unknown preset '{val}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)"
+                ));
+            };
+            return Ok(Some(choice));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -70,7 +92,69 @@ fn main() {
         let mut hw = HardwareProfile::detect_basic();
         hw.probe_dxgi_now();
         let hk = parse_cli_hotkeys(&args);
+        let cli_preset = match parse_cli_preset(&args[3..]) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        };
         match ops::install_m0(&p, &hw, hk) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0] {l}");
+                }
+                if let Some(preset) = cli_preset
+                    && preset != ops::PresetChoice::KeepCurrent
+                {
+                    match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
+                        Ok(plines) => {
+                            for l in plines {
+                                println!("[M0] {l}");
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[M0 ERROR] {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if args.len() >= 4 && args[1].eq_ignore_ascii_case("--preset") {
+        let p = PathBuf::from(&args[2]);
+        let Some(preset) = ops::PresetChoice::from_cli(&args[3]) else {
+            eprintln!(
+                "[M0 ERROR] Unknown preset '{}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)",
+                args[3]
+            );
+            std::process::exit(1);
+        };
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
+        let mut hk = ops::normalize_larp_dir(&p)
+            .map(|d| ops::load_hotkeys_from_larp(&d, &hw))
+            .unwrap_or_default();
+        let cli_hk = parse_cli_hotkeys(&args[4..]);
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--menu-key")) {
+            hk.open_vk = cli_hk.open_vk;
+        }
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--trainer-key")) {
+            hk.trainer_vk = cli_hk.trainer_vk;
+        }
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--waypoint-key")) {
+            hk.waypoint_vk = cli_hk.waypoint_vk;
+        }
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-update")) {
+            hk.auto_check_updates = false;
+        }
+        match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
             Ok(lines) => {
                 for l in lines {
                     println!("[M0] {l}");
@@ -193,9 +277,15 @@ mod win_gui {
     const ID_BTN_SAVE_KEYS: i32 = 111;
     const ID_CHK_AUTO_UPD: i32 = 112;
     const ID_BTN_IMPORT_DLSS5: i32 = 113;
+    const ID_BTN_PRESET_PREV: i32 = 114;
+    const ID_BTN_PRESET_NAME: i32 = 115;
+    const ID_BTN_PRESET_NEXT: i32 = 116;
+    const ID_BTN_PRESET_APPLY: i32 = 117;
+    const ID_BTN_LAUNCH_X: i32 = 118;
+    const ID_BTN_LAUNCH_S: i32 = 119;
 
     const WIN_W: i32 = 640;
-    const WIN_H: i32 = 664;
+    const WIN_H: i32 = 796;
 
     const BG_DARK: u32 = 0x0018_0E0B; // RGB(11, 14, 24)
     const CARD_DARK: u32 = 0x0026_1712; // RGB(18, 23, 38)
@@ -222,6 +312,10 @@ mod win_gui {
         hwnd_btn_key_trainer: HWND,
         hwnd_btn_key_waypoint: HWND,
         hwnd_btn_save_keys: HWND,
+        hwnd_btn_preset_name: HWND,
+        hwnd_btn_preset_apply: HWND,
+        hwnd_btn_launch_x: HWND,
+        hwnd_btn_launch_s: HWND,
         brush_bg: HBRUSH,
         brush_input: HBRUSH,
         font_title: HFONT,
@@ -237,6 +331,8 @@ mod win_gui {
         open_vk: Cell<u32>,
         trainer_vk: Cell<u32>,
         waypoint_vk: Cell<u32>,
+        selected_preset: Cell<ops::PresetChoice>,
+        preset_dirty: Cell<bool>,
         /// `0` = idle, `1` = capturing Menu key, `2` = Trainer key, `3` = Waypoint key.
         capturing_slot: Cell<u8>,
         last_loaded_dir: Mutex<Option<PathBuf>>,
@@ -331,6 +427,26 @@ mod win_gui {
                 let _ = InvalidateRect(Some(st.hwnd_btn_key_trainer), None, false);
                 let _ = InvalidateRect(Some(st.hwnd_btn_key_waypoint), None, false);
                 let _ = InvalidateRect(Some(st.hwnd_btn_save_keys), None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        });
+    }
+
+    fn refresh_preset_ui(hwnd: HWND) {
+        with_app(|st| {
+            let preset = st.selected_preset.get();
+            let dirty = st.preset_dirty.get();
+            let name_txt = preset.name();
+            if get_window_text(st.hwnd_btn_preset_name) != name_txt {
+                set_window_text(st.hwnd_btn_preset_name, name_txt);
+            }
+            let apply_txt = if dirty { "Apply Preset *" } else { "Apply Preset" };
+            if get_window_text(st.hwnd_btn_preset_apply) != apply_txt {
+                set_window_text(st.hwnd_btn_preset_apply, apply_txt);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(st.hwnd_btn_preset_name), None, false);
+                let _ = InvalidateRect(Some(st.hwnd_btn_preset_apply), None, false);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         });
@@ -530,6 +646,7 @@ mod win_gui {
 
     fn refresh_path_status(hwnd: HWND) {
         let mut reloaded_hotkeys: Option<ops::HotkeySettings> = None;
+        let mut reloaded_preset: Option<ops::PresetChoice> = None;
         with_app(|st| {
             let raw = get_window_text(st.hwnd_edit_path);
             let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
@@ -540,7 +657,7 @@ mod win_gui {
             st.already_installed.set(installed);
             st.dlss5_ready.set(dlss5_ok);
 
-            // Auto-load saved hotkeys from Larp\M0ModMenu\M0Config.ini when switching folders
+            // Auto-load saved hotkeys & preset from Larp\M0ModMenu\M0Config.ini when switching folders
             if let Some(ref dir) = norm {
                 let changed = st
                     .last_loaded_dir
@@ -556,6 +673,7 @@ mod win_gui {
                     .unwrap_or(false);
                 if changed {
                     reloaded_hotkeys = Some(ops::load_hotkeys_from_larp(dir, &st.hw));
+                    reloaded_preset = Some(ops::load_preset_from_larp(dir, &st.hw));
                 }
             }
 
@@ -581,6 +699,8 @@ mod win_gui {
                 let _ = InvalidateRect(Some(st.hwnd_btn_install), None, false);
                 let _ = InvalidateRect(Some(st.hwnd_btn_import_dlss5), None, false);
                 let _ = InvalidateRect(Some(st.hwnd_btn_uninstall), None, false);
+                let _ = InvalidateRect(Some(st.hwnd_btn_launch_x), None, false);
+                let _ = InvalidateRect(Some(st.hwnd_btn_launch_s), None, false);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         });
@@ -593,6 +713,13 @@ mod win_gui {
                 set_checkbox(st.hwnd_chk_auto_upd, hk.auto_check_updates);
             });
             refresh_hotkey_buttons(hwnd);
+        }
+        if let Some(preset) = reloaded_preset {
+            with_app(|st| {
+                st.selected_preset.set(preset);
+                st.preset_dirty.set(false);
+            });
+            refresh_preset_ui(hwnd);
         }
     }
 
@@ -728,6 +855,61 @@ mod win_gui {
                     (0x0018_2E20, ACCENT_GREEN, ACCENT_GREEN, true)
                 }
             }
+            ID_BTN_PRESET_PREV | ID_BTN_PRESET_NEXT => {
+                if pressed {
+                    (0x0044_3020, ACCENT_CYAN, ACCENT_CYAN, false)
+                } else {
+                    (0x002C_1E16, ACCENT_CYAN, ACCENT_CYAN, false)
+                }
+            }
+            ID_BTN_PRESET_NAME => {
+                let dirty = with_app(|st| st.preset_dirty.get()).unwrap_or(false);
+                if dirty {
+                    if pressed {
+                        (0x0034_2418, ACCENT_AMBER, TEXT_MAIN, true)
+                    } else {
+                        (0x0024_1812, ACCENT_AMBER, TEXT_MAIN, true)
+                    }
+                } else if pressed {
+                    (0x0036_241C, ACCENT_CYAN, TEXT_MAIN, true)
+                } else {
+                    (INPUT_DARK, 0x0078_5830, TEXT_MAIN, true)
+                }
+            }
+            ID_BTN_PRESET_APPLY => {
+                let dirty = with_app(|st| st.preset_dirty.get()).unwrap_or(false);
+                if dirty {
+                    if pressed {
+                        (0x0028_445C, ACCENT_AMBER, ACCENT_AMBER, true)
+                    } else {
+                        (0x001E_3448, ACCENT_AMBER, ACCENT_AMBER, true)
+                    }
+                } else if pressed {
+                    (0x0022_3E28, ACCENT_GREEN, ACCENT_GREEN, true)
+                } else {
+                    (0x0018_2E20, ACCENT_GREEN, ACCENT_GREEN, true)
+                }
+            }
+            ID_BTN_LAUNCH_X => {
+                let valid = with_app(|st| st.path_valid.get()).unwrap_or(false);
+                if !valid {
+                    (0x0020_1612, 0x0054_4034, TEXT_DIM, false)
+                } else if pressed {
+                    (0x0056_3E18, ACCENT_CYAN, 0x00FF_F4EA, false)
+                } else {
+                    (0x003E_2C10, ACCENT_CYAN, 0x00FF_E860, false)
+                }
+            }
+            ID_BTN_LAUNCH_S => {
+                let valid = with_app(|st| st.path_valid.get()).unwrap_or(false);
+                if !valid {
+                    (0x0020_1612, 0x0054_4034, TEXT_DIM, false)
+                } else if pressed {
+                    (0x003E_1C4A, ACCENT_PINK, 0x00FF_F4EA, false)
+                } else {
+                    (0x002E_1436, ACCENT_PINK, 0x00D8_88FF, false)
+                }
+            }
             _ => {
                 if pressed {
                     (0x0034_2822, ACCENT_CYAN, TEXT_MAIN, false)
@@ -769,8 +951,8 @@ mod win_gui {
         // Background
         fill_solid(hdc, 0, 0, cw, ch, BG_DARK);
 
-        // Top Neon Cyan -> Vice Magenta Gradient Header (78px)
-        let banner_h = 78;
+        // Top Neon Cyan -> Vice Magenta Gradient Header (76px)
+        let banner_h = 76;
         for col in 0..cw {
             let t = (col as f32 / cw.max(1) as f32).clamp(0.0, 1.0);
             let r = (0.0 + 222.0 * t) as u32;
@@ -798,7 +980,7 @@ mod win_gui {
             let _ = SetDIBitsToDevice(
                 hdc,
                 18,
-                13,
+                12,
                 M0_BADGE_SZ as u32,
                 M0_BADGE_SZ as u32,
                 0,
@@ -817,7 +999,7 @@ mod win_gui {
                 st.font_title,
                 0x00FF_FFFF,
                 84,
-                11,
+                10,
                 350,
                 34,
                 &format!("M0 MOD MENU  v{APP_VERSION}"),
@@ -827,17 +1009,17 @@ mod win_gui {
                 st.font_ui,
                 0x00FF_F4EA,
                 85,
-                47,
+                46,
                 cw - 104,
                 20,
-                "GTA 6 PC Port (Larp)  •  DLSS 4.5 / DLSS 5  •  Auto-Tune  •  Trainer",
+                "GTA 6 PC Port (Larp)  •  Presets & Launcher  •  DLSS 4.5 / DLSS 5  •  Trainer",
             );
 
             // Hardware Auto-Detection Card
             let card_x = 20;
-            let card_y = 94;
+            let card_y = 88;
             let card_w = cw - 40;
-            let card_h = 100;
+            let card_h = 94;
             fill_solid(hdc, card_x, card_y, card_w, card_h, CARD_DARK);
             fill_solid(hdc, card_x, card_y, 4, card_h, ACCENT_CYAN);
             draw_border(hdc, card_x, card_y, card_w, card_h, 0x004E_3428);
@@ -847,7 +1029,7 @@ mod win_gui {
                 st.font_mono,
                 ACCENT_CYAN,
                 card_x + 16,
-                card_y + 9,
+                card_y + 7,
                 card_w - 30,
                 18,
                 &format!("DETECTED HARDWARE AUTO-TUNE  •  {}", st.hw.tuning_tier_label()),
@@ -876,9 +1058,9 @@ mod win_gui {
                 st.hw.recommended_alias_share().name(),
                 st.hw.recommended_console_hint()
             );
-            draw_text(hdc, st.font_ui, TEXT_MAIN, card_x + 16, card_y + 31, card_w - 28, 20, &gpu_line);
-            draw_text(hdc, st.font_ui, TEXT_DIM, card_x + 16, card_y + 52, card_w - 28, 20, &cpu_line);
-            draw_text(hdc, st.font_mono, ACCENT_GREEN, card_x + 16, card_y + 74, card_w - 28, 18, &tune_line);
+            draw_text(hdc, st.font_ui, TEXT_MAIN, card_x + 16, card_y + 28, card_w - 28, 20, &gpu_line);
+            draw_text(hdc, st.font_ui, TEXT_DIM, card_x + 16, card_y + 48, card_w - 28, 20, &cpu_line);
+            draw_text(hdc, st.font_mono, ACCENT_GREEN, card_x + 16, card_y + 69, card_w - 28, 18, &tune_line);
 
             // Larp Folder Label & Live Validation Indicator
             draw_text(
@@ -886,7 +1068,7 @@ mod win_gui {
                 st.font_bold,
                 TEXT_MAIN,
                 20,
-                206,
+                190,
                 card_w,
                 20,
                 "Larp Folder (or drag & drop folder here):",
@@ -900,11 +1082,11 @@ mod win_gui {
             } else {
                 ("Select your Larp folder containing bin\\larp.exe", ACCENT_AMBER)
             };
-            draw_text(hdc, st.font_mono, badge_col, 20, 262, card_w, 18, badge_txt);
+            draw_text(hdc, st.font_mono, badge_col, 20, 243, card_w, 18, badge_txt);
 
             // Hotkey Keybinds Card
-            let hk_y = 286;
-            let hk_h = 92;
+            let hk_y = 266;
+            let hk_h = 84;
             fill_solid(hdc, card_x, hk_y, card_w, hk_h, CARD_DARK);
             fill_solid(hdc, card_x, hk_y, 4, hk_h, ACCENT_PINK);
             draw_border(hdc, card_x, hk_y, card_w, hk_h, 0x004E_3428);
@@ -919,7 +1101,7 @@ mod win_gui {
                 st.font_mono,
                 hk_hdr_col,
                 card_x + 14,
-                hk_y + 8,
+                hk_y + 7,
                 card_w - 24,
                 18,
                 hk_hdr,
@@ -929,10 +1111,86 @@ mod win_gui {
                 st.font_ui,
                 TEXT_DIM,
                 card_x + 14,
-                hk_y + 70,
+                hk_y + 62,
                 card_w - 24,
                 18,
                 "Larp reserves F5 & F7-F10  •  Backspace disables Waypoint  •  Tab switches Menu/Trainer",
+            );
+
+            // Performance Preset Selector Card
+            let pr_y = 358;
+            let pr_h = 88;
+            let pr_dirty = st.preset_dirty.get();
+            let cur_preset = st.selected_preset.get();
+            fill_solid(hdc, card_x, pr_y, card_w, pr_h, CARD_DARK);
+            fill_solid(
+                hdc,
+                card_x,
+                pr_y,
+                4,
+                pr_h,
+                if pr_dirty { ACCENT_AMBER } else { ACCENT_CYAN },
+            );
+            draw_border(hdc, card_x, pr_y, card_w, pr_h, 0x004E_3428);
+
+            let (pr_hdr, pr_hdr_col) = if pr_dirty {
+                (
+                    "PERFORMANCE PRESET  •  Modified — click 'Apply Preset' or 'INSTALL / UPDATE'",
+                    ACCENT_AMBER,
+                )
+            } else {
+                (
+                    "PERFORMANCE PRESET  •  Pick preset before launch (or press [Insert] in-game)",
+                    ACCENT_CYAN,
+                )
+            };
+            draw_text(
+                hdc,
+                st.font_mono,
+                pr_hdr_col,
+                card_x + 14,
+                pr_y + 7,
+                card_w - 24,
+                18,
+                pr_hdr,
+            );
+            draw_text(
+                hdc,
+                st.font_ui,
+                TEXT_DIM,
+                card_x + 14,
+                pr_y + 64,
+                card_w - 24,
+                18,
+                cur_preset.summary(),
+            );
+
+            // Open Game Direct Launcher Card
+            let lg_y = 502;
+            let lg_h = 86;
+            fill_solid(hdc, card_x, lg_y, card_w, lg_h, CARD_DARK);
+            fill_solid(hdc, card_x, lg_y, 4, lg_h, ACCENT_GREEN);
+            draw_border(hdc, card_x, lg_y, card_w, lg_h, 0x004E_3428);
+
+            draw_text(
+                hdc,
+                st.font_mono,
+                ACCENT_GREEN,
+                card_x + 14,
+                lg_y + 7,
+                card_w - 24,
+                18,
+                "OPEN GAME (DIRECT LAUNCHER)  •  Xbox Series X / Xbox Series S",
+            );
+            draw_text(
+                hdc,
+                st.font_ui,
+                TEXT_DIM,
+                card_x + 14,
+                lg_y + 64,
+                card_w - 24,
+                18,
+                "You may also launch normally anytime via series-x.cmd or series-s.cmd in your Larp folder.",
             );
 
             // Crisp custom-painted checkbox labels (immune to Win11 light-theme black checkbox text!)
@@ -941,7 +1199,7 @@ mod win_gui {
                 st.font_ui,
                 TEXT_MAIN,
                 44,
-                439,
+                595,
                 card_w - 26,
                 20,
                 "Auto-check GitHub for updates on launch (in-game & setup)",
@@ -951,14 +1209,14 @@ mod win_gui {
                 st.font_ui,
                 TEXT_DIM,
                 44,
-                463,
+                618,
                 card_w - 26,
                 20,
                 "Also delete saved M0ModMenu settings when uninstalling",
             );
 
             // Status Log Label
-            draw_text(hdc, st.font_bold, TEXT_DIM, 20, 492, card_w, 20, "Install / Status Log:");
+            draw_text(hdc, st.font_bold, TEXT_DIM, 20, 644, card_w, 20, "Install / Status Log:");
         });
     }
 
@@ -1300,19 +1558,128 @@ mod win_gui {
                                 }
                             });
                     }
+                    ID_BTN_PRESET_PREV | ID_BTN_PRESET_NAME | ID_BTN_PRESET_NEXT => {
+                        with_app(|st| {
+                            st.capturing_slot.set(0);
+                            let delta = if id == ID_BTN_PRESET_PREV { -1 } else { 1 };
+                            let next = st.selected_preset.get().step(delta);
+                            st.selected_preset.set(next);
+                            st.preset_dirty.set(true);
+                            set_window_text(
+                                st.hwnd_edit_log,
+                                &format!(
+                                    "Selected Preset: {}\r\n{}\r\nRecommended launcher: {} (you can launch from the buttons below or your normal series-x.cmd / series-s.cmd).\r\nClick 'Apply Preset' to write M0Config.ini / options.ini / F10 settings now, or click 'INSTALL / UPDATE M0'.",
+                                    next.name(),
+                                    next.summary(),
+                                    next.preferred_launcher_hint(),
+                                ),
+                            );
+                        });
+                        refresh_hotkey_buttons(hwnd);
+                        refresh_preset_ui(hwnd);
+                    }
+                    ID_BTN_PRESET_APPLY => {
+                        with_app(|st| st.capturing_slot.set(0));
+                        refresh_hotkey_buttons(hwnd);
+                        let res = with_app(|st| {
+                            let p = get_window_text(st.hwnd_edit_path);
+                            let hk = current_hotkeys(st);
+                            let preset = st.selected_preset.get();
+                            ops::apply_preset_to_larp(&PathBuf::from(p.trim()), &st.hw, hk, preset)
+                        });
+                        match res {
+                            Some(Ok(lines)) => {
+                                let msg = lines.join("\r\n");
+                                with_app(|st| {
+                                    st.preset_dirty.set(false);
+                                    set_window_text(st.hwnd_edit_log, &msg);
+                                });
+                                refresh_preset_ui(hwnd);
+                            }
+                            Some(Err(err)) => {
+                                with_app(|st| {
+                                    set_window_text(st.hwnd_edit_log, &format!("[ERROR]\r\n{err}"));
+                                });
+                            }
+                            None => {}
+                        }
+                    }
+                    ID_BTN_LAUNCH_X | ID_BTN_LAUNCH_S => {
+                        let series_s = id == ID_BTN_LAUNCH_S;
+                        with_app(|st| st.capturing_slot.set(0));
+                        refresh_hotkey_buttons(hwnd);
+                        let launch_out = with_app(|st| {
+                            let p_str = get_window_text(st.hwnd_edit_path);
+                            let p = PathBuf::from(p_str.trim());
+                            let mut pre_lines = Vec::new();
+                            if st.preset_dirty.get()
+                                && st.selected_preset.get() != ops::PresetChoice::KeepCurrent
+                                && st.already_installed.get()
+                            {
+                                let hk = current_hotkeys(st);
+                                let preset = st.selected_preset.get();
+                                match ops::apply_preset_to_larp(&p, &st.hw, hk, preset) {
+                                    Ok(lines) => {
+                                        st.preset_dirty.set(false);
+                                        pre_lines.extend(lines);
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            let msg = ops::launch_larp_game(&p, series_s)?;
+                            if pre_lines.is_empty() {
+                                Ok(msg)
+                            } else {
+                                pre_lines.push(String::new());
+                                pre_lines.push(msg);
+                                Ok(pre_lines.join("\r\n"))
+                            }
+                        });
+                        match launch_out {
+                            Some(Ok(msg)) => {
+                                with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
+                                refresh_preset_ui(hwnd);
+                            }
+                            Some(Err(err)) => {
+                                with_app(|st| {
+                                    set_window_text(
+                                        st.hwnd_edit_log,
+                                        &format!("[LAUNCH ERROR]\r\n{err}"),
+                                    );
+                                });
+                            }
+                            None => {}
+                        }
+                    }
                     ID_BTN_INSTALL => {
                         with_app(|st| st.capturing_slot.set(0));
                         refresh_hotkey_buttons(hwnd);
                         let res = with_app(|st| {
                             let path_str = get_window_text(st.hwnd_edit_path);
+                            let path = PathBuf::from(path_str.trim());
                             let hk = current_hotkeys(st);
-                            ops::install_m0(&PathBuf::from(path_str.trim()), &st.hw, hk)
+                            let mut lines = ops::install_m0(&path, &st.hw, hk)?;
+                            if st.preset_dirty.get()
+                                && st.selected_preset.get() != ops::PresetChoice::KeepCurrent
+                            {
+                                let plines = ops::apply_preset_to_larp(
+                                    &path,
+                                    &st.hw,
+                                    hk,
+                                    st.selected_preset.get(),
+                                )?;
+                                st.preset_dirty.set(false);
+                                lines.push(String::new());
+                                lines.extend(plines);
+                            }
+                            Ok::<Vec<String>, String>(lines)
                         });
                         match res {
                             Some(Ok(lines)) => {
                                 let msg = lines.join("\r\n");
                                 with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
                                 refresh_path_status(hwnd);
+                                refresh_preset_ui(hwnd);
                             }
                             Some(Err(err)) => {
                                 with_app(|st| {
@@ -1352,12 +1719,12 @@ mod win_gui {
             WM_LBUTTONDOWN => {
                 let mx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                if (40..=480).contains(&mx) && (436..=459).contains(&my) {
+                if (40..=480).contains(&mx) && (592..=615).contains(&my) {
                     with_app(|st| {
                         let cur = get_checkbox(st.hwnd_chk_auto_upd);
                         set_checkbox(st.hwnd_chk_auto_upd, !cur);
                     });
-                } else if (40..=460).contains(&mx) && (460..=484).contains(&my) {
+                } else if (40..=460).contains(&mx) && (616..=639).contains(&my) {
                     with_app(|st| {
                         let cur = get_checkbox(st.hwnd_chk_purge);
                         set_checkbox(st.hwnd_chk_purge, !cur);
@@ -1407,6 +1774,10 @@ mod win_gui {
             .as_deref()
             .map(|d| ops::load_hotkeys_from_larp(d, &hw))
             .unwrap_or_default();
+        let initial_preset = initial_dir
+            .as_deref()
+            .map(|d| ops::load_preset_from_larp(d, &hw))
+            .unwrap_or(ops::PresetChoice::SmartBalanced);
 
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
@@ -1443,8 +1814,8 @@ mod win_gui {
                 class_name,
                 PCWSTR(title_w.as_ptr()),
                 style,
-                sx.max(40),
-                sy.max(40),
+                sx.max(20),
+                sy.max(20),
                 outer_w,
                 outer_h,
                 None,
@@ -1477,7 +1848,7 @@ mod win_gui {
                 w!("Checking GitHub..."),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 WIN_W - 188,
-                14,
+                13,
                 170,
                 28,
                 Some(hwnd),
@@ -1493,7 +1864,7 @@ mod win_gui {
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
                 20,
-                228,
+                211,
                 WIN_W - 144,
                 28,
                 Some(hwnd),
@@ -1509,7 +1880,7 @@ mod win_gui {
                 w!("Browse..."),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 WIN_W - 114,
-                228,
+                211,
                 94,
                 28,
                 Some(hwnd),
@@ -1519,16 +1890,16 @@ mod win_gui {
             )
             .expect("browse btn");
 
-            // Hotkey Keybinds Row inside card (y = 318, h = 32)
+            // Hotkey Keybinds Row inside card (y = 294, h = 30)
             let hwnd_btn_key_menu = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!("Menu: Insert"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 34,
-                318,
+                294,
                 148,
-                32,
+                30,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_KEY_MENU as isize as *mut c_void)),
                 Some(hinst),
@@ -1542,9 +1913,9 @@ mod win_gui {
                 w!("Trainer: F4"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 190,
-                318,
+                294,
                 152,
-                32,
+                30,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_KEY_TRAINER as isize as *mut c_void)),
                 Some(hinst),
@@ -1558,9 +1929,9 @@ mod win_gui {
                 w!("Waypoint: F6"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 350,
-                318,
+                294,
                 152,
-                32,
+                30,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_KEY_WAYPOINT as isize as *mut c_void)),
                 Some(hinst),
@@ -1574,9 +1945,9 @@ mod win_gui {
                 w!("Save Keys"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 510,
-                318,
+                294,
                 96,
-                32,
+                30,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_SAVE_KEYS as isize as *mut c_void)),
                 Some(hinst),
@@ -1584,13 +1955,79 @@ mod win_gui {
             )
             .expect("save keys btn");
 
+            // Performance Preset Selector Row inside card (y = 387, h = 30)
+            let hwnd_btn_preset_prev = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("<"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                34,
+                387,
+                34,
+                30,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_PRESET_PREV as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("preset prev btn");
+
+            let hwnd_btn_preset_name = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Auto-Tune (Smart Balanced)"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                72,
+                387,
+                392,
+                30,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_PRESET_NAME as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("preset name btn");
+
+            let hwnd_btn_preset_next = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!(">"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                468,
+                387,
+                34,
+                30,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_PRESET_NEXT as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("preset next btn");
+
+            let hwnd_btn_preset_apply = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("Apply Preset"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                508,
+                387,
+                98,
+                30,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_PRESET_APPLY as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("preset apply btn");
+
+            // Primary Setup Row (y = 454, h = 40)
             let hwnd_btn_install = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!("INSTALL M0 MOD MENU"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 20,
-                390,
+                454,
                 296,
                 40,
                 Some(hwnd),
@@ -1606,7 +2043,7 @@ mod win_gui {
                 w!("DOWNLOAD DLSS 5"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 326,
-                390,
+                454,
                 148,
                 40,
                 Some(hwnd),
@@ -1622,7 +2059,7 @@ mod win_gui {
                 w!("UNINSTALL M0"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 484,
-                390,
+                454,
                 WIN_W - 504,
                 40,
                 Some(hwnd),
@@ -1632,13 +2069,46 @@ mod win_gui {
             )
             .expect("uninstall btn");
 
+            // Open Game Direct Launcher Row inside card (y = 531, h = 32)
+            let hwnd_btn_launch_x = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("▶ LAUNCH SERIES X"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                34,
+                531,
+                282,
+                32,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_LAUNCH_X as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("launch series x btn");
+
+            let hwnd_btn_launch_s = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("▶ LAUNCH SERIES S"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                324,
+                531,
+                282,
+                32,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_LAUNCH_S as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("launch series s btn");
+
             let hwnd_chk_auto_upd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
                 20,
-                440,
+                596,
                 18,
                 18,
                 Some(hwnd),
@@ -1654,7 +2124,7 @@ mod win_gui {
                 w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
                 20,
-                464,
+                619,
                 18,
                 18,
                 Some(hwnd),
@@ -1673,9 +2143,9 @@ mod win_gui {
                     | WS_VSCROLL
                     | WINDOW_STYLE((ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32),
                 20,
-                514,
+                666,
                 WIN_W - 40,
-                WIN_H - 532,
+                WIN_H - 682,
                 Some(hwnd),
                 Some(HMENU(ID_EDIT_LOG as isize as *mut c_void)),
                 Some(hinst),
@@ -1691,9 +2161,15 @@ mod win_gui {
                 (hwnd_btn_key_trainer, font_small),
                 (hwnd_btn_key_waypoint, font_small),
                 (hwnd_btn_save_keys, font_small),
+                (hwnd_btn_preset_prev, font_bold),
+                (hwnd_btn_preset_name, font_small),
+                (hwnd_btn_preset_next, font_bold),
+                (hwnd_btn_preset_apply, font_small),
                 (hwnd_btn_install, font_bold),
                 (hwnd_btn_import_dlss5, font_small),
                 (hwnd_btn_uninstall, font_bold),
+                (hwnd_btn_launch_x, font_bold),
+                (hwnd_btn_launch_s, font_bold),
                 (hwnd_chk_auto_upd, font_ui),
                 (hwnd_chk_purge, font_ui),
                 (hwnd_edit_log, font_mono),
@@ -1719,6 +2195,10 @@ mod win_gui {
                     hwnd_btn_key_trainer,
                     hwnd_btn_key_waypoint,
                     hwnd_btn_save_keys,
+                    hwnd_btn_preset_name,
+                    hwnd_btn_preset_apply,
+                    hwnd_btn_launch_x,
+                    hwnd_btn_launch_s,
                     brush_bg,
                     brush_input,
                     font_title,
@@ -1734,12 +2214,15 @@ mod win_gui {
                     open_vk: Cell::new(initial_hk.open_vk),
                     trainer_vk: Cell::new(initial_hk.trainer_vk),
                     waypoint_vk: Cell::new(initial_hk.waypoint_vk),
+                    selected_preset: Cell::new(initial_preset),
+                    preset_dirty: Cell::new(false),
                     capturing_slot: Cell::new(0),
                     last_loaded_dir: Mutex::new(initial_dir.clone()),
                 });
             });
 
             refresh_hotkey_buttons(hwnd);
+            refresh_preset_ui(hwnd);
 
             let init_log = if let Some(ref dir) = initial_dir {
                 with_app(|st| {
@@ -1748,15 +2231,16 @@ mod win_gui {
                     st.updating_path.set(false);
                 });
                 format!(
-                    "Auto-detected Larp folder:\r\n{}\r\n\r\nClick any Hotkey button above to customize binds, or click 'INSTALL / UPDATE M0' (game does NOT need to be running).\r\nActive Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
+                    "Auto-detected Larp folder: {}\r\nActive Preset: {}  |  Hotkeys: [{}] Menu • [{}] Trainer • [{}] Waypoint\r\nPick any Performance Preset or Hotkey above, click 'INSTALL / UPDATE M0', then click 'LAUNCH SERIES X' / 'LAUNCH SERIES S' — or launch normally via series-x.cmd / series-s.cmd anytime.",
                     dir.display(),
+                    initial_preset.name(),
                     vk_display_name(initial_hk.open_vk),
                     vk_display_name(initial_hk.trainer_vk),
                     vk_display_name(initial_hk.waypoint_vk),
                 )
             } else {
                 format!(
-                    "Click 'Browse...' or drag & drop your Larp folder (containing bin\\larp.exe) onto this window.\r\n\r\nActive Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
+                    "Click 'Browse...' or drag & drop your Larp folder (containing bin\\larp.exe) onto this window.\r\nPick any Performance Preset above, install M0, then launch via 'LAUNCH SERIES X' / 'LAUNCH SERIES S' or your normal series-x.cmd / series-s.cmd.\r\nActive Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
                     vk_display_name(initial_hk.open_vk),
                     vk_display_name(initial_hk.trainer_vk),
                     vk_display_name(initial_hk.waypoint_vk),

@@ -3,7 +3,10 @@
 
 use std::path::{Path, PathBuf};
 
-use m0_mod_menu::config::{BoostConfig, HardwareProfile, vk_display_name};
+use m0_mod_menu::config::{
+    ActiveProfile, BoostConfig, HardwareProfile, SmartPreset, vk_display_name,
+};
+use m0_mod_menu::injector;
 use m0_mod_menu::neural_engine;
 
 const DLSS5_RUNTIME_FILES: &[&str] = &[
@@ -514,6 +517,310 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetChoice {
+    KeepCurrent = 0,
+    SmartBalanced = 1,
+    MaxFpsSeriesS = 2,
+    SeriesXBalanced = 3,
+    MaxRtSeriesX2k = 4,
+    MaxRtSeriesS2k = 5,
+    MaxRtSeriesX4k = 6,
+    MaxRtSeriesS4k = 7,
+    MaxVisualsRt = 8,
+    LowVramSafe = 9,
+    StockClean = 10,
+}
+
+impl PresetChoice {
+    pub const ALL: [PresetChoice; 11] = [
+        PresetChoice::KeepCurrent,
+        PresetChoice::SmartBalanced,
+        PresetChoice::MaxFpsSeriesS,
+        PresetChoice::SeriesXBalanced,
+        PresetChoice::MaxRtSeriesX2k,
+        PresetChoice::MaxRtSeriesS2k,
+        PresetChoice::MaxRtSeriesX4k,
+        PresetChoice::MaxRtSeriesS4k,
+        PresetChoice::MaxVisualsRt,
+        PresetChoice::LowVramSafe,
+        PresetChoice::StockClean,
+    ];
+
+    pub fn step(self, delta: i32) -> Self {
+        let len = Self::ALL.len() as i32;
+        let next = (self as i32 + delta).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+
+    pub fn to_smart_preset(self) -> Option<SmartPreset> {
+        match self {
+            Self::KeepCurrent => None,
+            Self::SmartBalanced => Some(SmartPreset::SmartBalanced),
+            Self::MaxFpsSeriesS => Some(SmartPreset::MaxFpsSeriesS),
+            Self::SeriesXBalanced => Some(SmartPreset::SeriesXBalanced),
+            Self::MaxRtSeriesX2k => Some(SmartPreset::MaxRtDlss5CitySafe),
+            Self::MaxRtSeriesS2k => Some(SmartPreset::MaxRtSeriesS2k),
+            Self::MaxRtSeriesX4k => Some(SmartPreset::MaxRtSeriesX4k),
+            Self::MaxRtSeriesS4k => Some(SmartPreset::MaxRtSeriesS4k),
+            Self::MaxVisualsRt => Some(SmartPreset::MaxVisualsRt),
+            Self::LowVramSafe => Some(SmartPreset::LowVramSafe),
+            Self::StockClean => Some(SmartPreset::StockClean),
+        }
+    }
+
+    pub fn from_active_profile(p: ActiveProfile) -> Self {
+        match p {
+            ActiveProfile::Template(SmartPreset::SmartBalanced) => Self::SmartBalanced,
+            ActiveProfile::Template(SmartPreset::MaxFpsSeriesS) => Self::MaxFpsSeriesS,
+            ActiveProfile::Template(SmartPreset::SeriesXBalanced) => Self::SeriesXBalanced,
+            ActiveProfile::Template(SmartPreset::MaxRtDlss5CitySafe) => Self::MaxRtSeriesX2k,
+            ActiveProfile::Template(SmartPreset::MaxRtSeriesS2k) => Self::MaxRtSeriesS2k,
+            ActiveProfile::Template(SmartPreset::MaxRtSeriesX4k) => Self::MaxRtSeriesX4k,
+            ActiveProfile::Template(SmartPreset::MaxRtSeriesS4k) => Self::MaxRtSeriesS4k,
+            ActiveProfile::Template(SmartPreset::MaxVisualsRt) => Self::MaxVisualsRt,
+            ActiveProfile::Template(SmartPreset::LowVramSafe) => Self::LowVramSafe,
+            ActiveProfile::Template(SmartPreset::StockClean) => Self::StockClean,
+            ActiveProfile::Custom | ActiveProfile::CustomSlot(_) => Self::KeepCurrent,
+        }
+    }
+
+    pub fn from_cli(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "keep" | "current" => Some(Self::KeepCurrent),
+            "auto" | "smart" | "balanced" | "smart-balanced" => Some(Self::SmartBalanced),
+            "fps" | "max-fps" | "series-s" | "seriess" => Some(Self::MaxFpsSeriesS),
+            "series-x" | "seriesx" | "series-x-balanced" => Some(Self::SeriesXBalanced),
+            "max-rt-x-2k" | "max-rt-2k" | "maxrt" | "city-safe" => Some(Self::MaxRtSeriesX2k),
+            "max-rt-s-2k" => Some(Self::MaxRtSeriesS2k),
+            "max-rt-x-4k" | "max-rt-4k" | "4k" => Some(Self::MaxRtSeriesX4k),
+            "max-rt-s-4k" => Some(Self::MaxRtSeriesS4k),
+            "max-visuals" | "visuals" | "cinema" => Some(Self::MaxVisualsRt),
+            "low-vram" | "lowvram" | "8gb" | "safe" => Some(Self::LowVramSafe),
+            "stock" | "clean" | "stock-clean" => Some(Self::StockClean),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::KeepCurrent => "Keep Current / Custom Config",
+            Self::SmartBalanced => "Auto-Tune (Smart Balanced)",
+            Self::MaxFpsSeriesS => "Max FPS (Series S 1440p)",
+            Self::SeriesXBalanced => "Series X Balanced (1440p)",
+            Self::MaxRtSeriesX2k => "Max RT Series X — 2K (1440p)",
+            Self::MaxRtSeriesS2k => "Max RT Series S — 2K (1440p)",
+            Self::MaxRtSeriesX4k => "Max RT Series X — 4K (2160p)",
+            Self::MaxRtSeriesS4k => "Max RT Series S — 4K (2160p)",
+            Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
+            Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
+            Self::StockClean => "Stock Clean (A/B Compare)",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::KeepCurrent => "Preserves your saved custom tweaks & F10 settings untouched",
+            Self::SmartBalanced => "Auto-tuned for your exact GPU, VRAM, CPU & RAM (Recommended)",
+            Self::MaxFpsSeriesS => "Highest FPS & lowest VRAM — Series S + Quality + 2x FG",
+            Self::SeriesXBalanced => "Crisp 1440p Series X RT + Quality + 2x FG + Neural Clarity",
+            Self::MaxRtSeriesX2k => "1440p Series X Full RT + 4x FG (Shader-hash-safe City RT)",
+            Self::MaxRtSeriesS2k => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
+            Self::MaxRtSeriesX4k => "4K 2160p Series X Max RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
+            Self::MaxRtSeriesS4k => "4K 2160p Series S Max RT + 3x FG (Smooth 4K RT w/ headroom)",
+            Self::MaxVisualsRt => "4K Series X Ultra Visuals + 3x FG + Neural Clarity sharpening",
+            Self::LowVramSafe => "Safe 8-12 GB VRAM cap + shared alias + 512M mips (Series S)",
+            Self::StockClean => "100% vanilla Larp defaults — zero M0 engine overrides",
+        }
+    }
+
+    pub fn preferred_launcher_hint(self) -> &'static str {
+        match self {
+            Self::MaxFpsSeriesS
+            | Self::MaxRtSeriesS2k
+            | Self::MaxRtSeriesS4k
+            | Self::LowVramSafe => "Series S",
+            Self::SeriesXBalanced
+            | Self::MaxRtSeriesX2k
+            | Self::MaxRtSeriesX4k
+            | Self::MaxVisualsRt => "Series X",
+            _ => "Series X or Series S",
+        }
+    }
+}
+
+/// Loads the currently active preset from `Larp\M0ModMenu\M0Config.ini` (defaults to `SmartBalanced`
+/// on fresh installs where no config file exists yet).
+pub fn load_preset_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> PresetChoice {
+    let ini = larp_dir.join("M0ModMenu").join("M0Config.ini");
+    if !ini.is_file() {
+        return PresetChoice::SmartBalanced;
+    }
+    let cfg = BoostConfig::load_from_file(&ini, hw);
+    PresetChoice::from_active_profile(cfg.active_profile)
+}
+
+/// Applies the chosen preset to `M0Config.ini`, syncs `Larp\options.ini` (strict `options.ps1`-safe)
+/// and `Larp\data\7952987A\settings.ini` (F10 picture & city-safe RT knobs), preserving hotkeys.
+pub fn apply_preset_to_larp(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find bin\\larp.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = larp_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    if let Some(sp) = preset.to_smart_preset() {
+        cfg.apply_preset(sp, hw);
+    }
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed to save {}: {e}", m0_dir.join("M0Config.ini").display()))?;
+
+    let mut log = vec![format!(
+        "Applied preset: {} -> {}",
+        preset.name(),
+        saved_path.display()
+    )];
+
+    // Sync options.ini (strict options.ps1-safe) + F10 settings.ini if preset sets a picture target
+    let opt_ini = larp_dir.join("options.ini");
+    if opt_ini.is_file() {
+        if let Err(e) = injector::sync_options_ini_at(&opt_ini, &cfg, hw) {
+            log.push(format!("Note: options.ini sync skipped ({e})"));
+        } else {
+            log.push("Synced Larp\\options.ini (strict options.ps1-safe)".into());
+        }
+    }
+    if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent {
+        let f10_ini = larp_dir.join("data").join("7952987A").join("settings.ini");
+        if let Some(parent) = f10_ini.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = injector::sync_f10_settings_ini_at(&f10_ini, &cfg, hw) {
+            log.push(format!("Note: F10 settings.ini sync skipped ({e})"));
+        } else {
+            log.push(format!(
+                "Synced F10 picture profile ({}) -> data\\7952987A\\settings.ini",
+                cfg.f10_picture_target.name()
+            ));
+        }
+    }
+    log.push(format!(
+        "READY! Click 'LAUNCH {}' below, or run your normal series-x.cmd / series-s.cmd launcher anytime.",
+        preset.preferred_launcher_hint().to_ascii_uppercase()
+    ));
+    Ok(log)
+}
+
+/// Resolves the normal Larp launcher (`series-x.cmd` / `series-s.cmd`, or `bin\launch.ps1` fallback)
+/// inside a validated `larp_dir`.
+pub fn resolve_larp_launcher(larp_dir: &Path, series_s: bool) -> Result<(PathBuf, String), String> {
+    let cmd_name = if series_s { "series-s.cmd" } else { "series-x.cmd" };
+    let cmd_path = larp_dir.join(cmd_name);
+    if cmd_path.is_file() {
+        return Ok((cmd_path, String::new()));
+    }
+    let ps1_path = larp_dir.join("bin").join("launch.ps1");
+    if ps1_path.is_file() {
+        let args = if series_s {
+            format!(
+                "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -SeriesS",
+                ps1_path.display()
+            )
+        } else {
+            format!(
+                "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
+                ps1_path.display()
+            )
+        };
+        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let ps_exe = PathBuf::from(sys)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        return Ok((ps_exe, args));
+    }
+    Err(format!(
+        "Could not find {cmd_name} or bin\\launch.ps1 inside:\r\n{}",
+        larp_dir.display()
+    ))
+}
+
+/// Launches GTA 6 (Larp) via its normal `series-x.cmd` or `series-s.cmd` launcher (using `ShellExecuteW`
+/// with `WorkingDirectory = larp_dir` — identical to double-clicking the launcher in Explorer!).
+#[cfg(windows)]
+pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, String> {
+    let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            raw_path.display()
+        )
+    })?;
+    if is_larp_running() {
+        return Err("larp.exe is already running! Close the active game window before launching again.".into());
+    }
+    let (target, params) = resolve_larp_launcher(&larp_dir, series_s)?;
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_w: Vec<u16> = target
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_w: Vec<u16> = params
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_w: Vec<u16> = larp_dir
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let rc = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            if params.is_empty() {
+                std::ptr::null()
+            } else {
+                params_w.as_ptr()
+            },
+            dir_w.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc <= 32 {
+        return Err(format!(
+            "Windows could not start {} (ShellExecute error code {rc}).",
+            target.display()
+        ));
+    }
+    let mode = if series_s { "Series S" } else { "Series X" };
+    Ok(format!(
+        "Launched GTA 6 (Larp — {mode}) via {}!\r\nTip: You can always launch from these buttons OR run your normal series-x.cmd / series-s.cmd files directly.",
+        target.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn launch_larp_game(_raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    Err("Direct game launch is supported on Windows only.".into())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HotkeySettings {
     pub open_vk: u32,
     pub trainer_vk: u32,
@@ -900,7 +1207,7 @@ pub fn install_m0(
     let (saved_hk, hk_msg) = save_hotkeys_to_larp(&larp_dir, hw, hk)?;
     log.push(hk_msg);
 
-    log.push("READY! Launch Larp normally — M0 auto-tunes on first launch.".into());
+    log.push("READY! Click 'LAUNCH SERIES X' / 'LAUNCH SERIES S' below, or launch via your normal series-x.cmd / series-s.cmd anytime.".into());
     log.push(format!(
         "Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
         vk_display_name(saved_hk.open_vk),
@@ -1030,6 +1337,27 @@ mod tests {
         assert!(larp.join("M0ModMenu").join("neural").join("nvngx_dlssnr.dll").is_file());
         assert!(!larp.join("mods").join("protagonist-swap.dll").exists());
         assert!(larp.join("mods").join("protagonist-swap.dll.disabled-by-m0").is_file());
+
+        // Verify Setup Preset Apply + Series X / Series S launcher resolution
+        std::fs::write(larp.join("series-x.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(larp.join("series-s.cmd"), b"@echo off\r\n").unwrap();
+        let (lx, _) = resolve_larp_launcher(&larp, false).expect("resolve series-x.cmd");
+        let (ls, _) = resolve_larp_launcher(&larp, true).expect("resolve series-s.cmd");
+        assert!(lx.ends_with("series-x.cmd"));
+        assert!(ls.ends_with("series-s.cmd"));
+
+        let plog = apply_preset_to_larp(&larp, &hw, updated_hk, PresetChoice::MaxRtSeriesX4k)
+            .expect("apply MaxRtSeriesX4k preset");
+        assert!(!plog.is_empty());
+        assert_eq!(
+            load_preset_from_larp(&larp, &hw),
+            PresetChoice::MaxRtSeriesX4k
+        );
+        let f10_txt = std::fs::read_to_string(
+            larp.join("data").join("7952987A").join("settings.ini"),
+        )
+        .expect("synced settings.ini");
+        assert!(f10_txt.contains("resolution = 3840x2160"));
 
         // Uninstall restores third-party dxgi.dll & protagonist-swap.dll cleanly
         let ulog = uninstall_m0(&larp, true).expect("uninstall M0");
