@@ -99,6 +99,33 @@ pub fn should_block_game_vk(vk: u32) -> bool {
     until != 0 && mono_ms() < until
 }
 
+/// Translates standard Windows XInput `XINPUT_GAMEPAD.wButtons` bitmasks into Microsoft
+/// `GameInputGamepadButtons` masks expected by `m0_trainer_engine` (`MENU=0x0001`, `VIEW=0x0002`,
+/// `A=0x0004`, `B=0x0008`, `X=0x0010`, `Y=0x0020`, `UP=0x0040`, `DOWN=0x0080`, `LEFT=0x0100`,
+/// `RIGHT=0x0200`, `LB=0x0400`, `RB=0x0800`, `L3=0x1000`, `R3=0x2000`).
+///
+/// Without this translation, XInput `B` (`0x2000`) collided with GameInput `R3` (`0x2000`),
+/// XInput `A` (`0x1000`) collided with `L3`, etc.
+#[inline]
+pub fn xinput_to_gameinput_buttons(xi: u16) -> u32 {
+    let mut gi = 0u32;
+    if (xi & 0x0010) != 0 { gi |= 0x0001; } // Start -> Menu
+    if (xi & 0x0020) != 0 { gi |= 0x0002; } // Back  -> View
+    if (xi & 0x1000) != 0 { gi |= 0x0004; } // A
+    if (xi & 0x2000) != 0 { gi |= 0x0008; } // B
+    if (xi & 0x4000) != 0 { gi |= 0x0010; } // X
+    if (xi & 0x8000) != 0 { gi |= 0x0020; } // Y
+    if (xi & 0x0001) != 0 { gi |= 0x0040; } // D-Pad Up
+    if (xi & 0x0002) != 0 { gi |= 0x0080; } // D-Pad Down
+    if (xi & 0x0004) != 0 { gi |= 0x0100; } // D-Pad Left
+    if (xi & 0x0008) != 0 { gi |= 0x0200; } // D-Pad Right
+    if (xi & 0x0100) != 0 { gi |= 0x0400; } // LB
+    if (xi & 0x0200) != 0 { gi |= 0x0800; } // RB
+    if (xi & 0x0040) != 0 { gi |= 0x1000; } // L3 (Left Thumb)
+    if (xi & 0x0080) != 0 { gi |= 0x2000; } // R3 (Right Thumb)
+    gi
+}
+
 /// Lock-free XInput button mask suppressed while the menu is open (or during the 200 ms
 /// post-close release latch) so controller D-Pad Up never opens the phone either.
 #[inline]
@@ -1099,11 +1126,11 @@ fn input_poll_loop() {
             }
 
             let pad_btns = if pad_ok { pad_st.gamepad.w_buttons } else { 0 };
-            if pad_ok {
+            if pad_ok && !is_menu_open() {
                 let lx = (f32::from(pad_st.gamepad.s_thumb_lx) / 32767.0).clamp(-1.0, 1.0);
                 let ly = (f32::from(pad_st.gamepad.s_thumb_ly) / 32767.0).clamp(-1.0, 1.0);
                 m0_trainer_engine::sync_gamepad(
-                    u32::from(pad_btns),
+                    xinput_to_gameinput_buttons(pad_btns),
                     pad_st.gamepad.b_left_trigger,
                     pad_st.gamepad.b_right_trigger,
                     lx,
@@ -1213,5 +1240,32 @@ fn input_poll_loop() {
                 run_deferred_io(io);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn xinput_to_gameinput_maps_all_14_buttons_without_b_to_r3_collision() {
+        assert_eq!(xinput_to_gameinput_buttons(0), 0);
+        // XInput B (0x2000) MUST map to GameInput B (0x0008), NEVER GameInput R3 (0x2000)!
+        assert_eq!(xinput_to_gameinput_buttons(0x2000), 0x0008);
+        assert_eq!(xinput_to_gameinput_buttons(0x0080), 0x2000); // R3
+        assert_eq!(xinput_to_gameinput_buttons(0x0040), 0x1000); // L3
+        assert_eq!(xinput_to_gameinput_buttons(0x1000), 0x0004); // A
+        assert_eq!(xinput_to_gameinput_buttons(0x4000), 0x0010); // X
+        assert_eq!(xinput_to_gameinput_buttons(0x8000), 0x0020); // Y
+        assert_eq!(xinput_to_gameinput_buttons(0x0001), 0x0040); // Up
+        assert_eq!(xinput_to_gameinput_buttons(0x0002), 0x0080); // Down
+        assert_eq!(xinput_to_gameinput_buttons(0x0004), 0x0100); // Left
+        assert_eq!(xinput_to_gameinput_buttons(0x0008), 0x0200); // Right
+        assert_eq!(xinput_to_gameinput_buttons(0x0100), 0x0400); // LB
+        assert_eq!(xinput_to_gameinput_buttons(0x0200), 0x0800); // RB
+        assert_eq!(xinput_to_gameinput_buttons(0x0010), 0x0001); // Start -> Menu
+        assert_eq!(xinput_to_gameinput_buttons(0x0020), 0x0002); // Back  -> View
+        // Combined chord LB + X (0x0100 | 0x4000) -> GameInput LB | X (0x0400 | 0x0010)
+        assert_eq!(xinput_to_gameinput_buttons(0x4100), 0x0410);
     }
 }

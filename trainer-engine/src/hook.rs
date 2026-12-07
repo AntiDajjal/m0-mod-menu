@@ -3788,7 +3788,7 @@ fn step_animal_jump_hotkey(base: u64, rvas: &RvaTable, bird_boost_holding_jump: 
     }
 }
 
-static R3_RANDOM_VOICE_ON: AtomicBool = AtomicBool::new(true);
+static R3_RANDOM_VOICE_ON: AtomicBool = AtomicBool::new(false);
 static R3_VOICE_PREV_BTN: AtomicBool = AtomicBool::new(false);
 static R3_VOICE_LAST_MS: AtomicU64 = AtomicU64::new(0);
 static R3_VOICE_LAST_IDX: AtomicU8 = AtomicU8::new(0xFF);
@@ -40385,8 +40385,9 @@ mod tests {
         }
         assert_eq!(pick_next_random_voice_idx(0, 1, 7), 0);
 
-        // 4. R3 Random Voice toggle round-trip & inspected parts sequence counter.
+        // 4. R3 Random Voice toggle defaults OFF (never hijacks vanilla gameplay) & round-trips cleanly.
         let prev = r3_random_voice_enabled();
+        assert!(!prev, "R3 random voice hotkey must default OFF for vanilla gameplay");
         set_r3_random_voice(false);
         assert!(!r3_random_voice_enabled());
         set_r3_random_voice(true);

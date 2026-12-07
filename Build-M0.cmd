@@ -18,7 +18,7 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v1.3.3 - Building Core DLL, Tests, and Native Setup EXE
+echo  M0 Mod Menu v1.3.4 - Building Core DLL, Tests, and Native Setup EXE
 echo ============================================================================
 echo.
 
