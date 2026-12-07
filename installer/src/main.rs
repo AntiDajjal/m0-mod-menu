@@ -63,7 +63,7 @@ fn main() {
 #[cfg(windows)]
 mod win_gui {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, OnceCell};
     use std::ffi::c_void;
 
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -110,6 +110,7 @@ mod win_gui {
     const ACCENT_GREEN: u32 = 0x009E_F248; // RGB(72, 242, 158)
     const ACCENT_AMBER: u32 = 0x004A_C6FF; // RGB(255, 198, 74)
 
+    /// Reentrancy-proof GUI state: immutable handles + `Cell<bool>` flags (ZERO `RefCell` borrows!).
     struct AppState {
         hw: HardwareProfile,
         hwnd_edit_path: HWND,
@@ -123,12 +124,17 @@ mod win_gui {
         font_bold: HFONT,
         font_ui: HFONT,
         font_mono: HFONT,
-        path_valid: bool,
-        already_installed: bool,
+        path_valid: Cell<bool>,
+        already_installed: Cell<bool>,
+        updating_path: Cell<bool>,
     }
 
     thread_local! {
-        static APP: RefCell<Option<AppState>> = const { RefCell::new(None) };
+        static APP: OnceCell<AppState> = const { OnceCell::new() };
+    }
+
+    fn with_app<R>(f: impl FnOnce(&AppState) -> R) -> Option<R> {
+        APP.with(|cell| cell.get().map(f))
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -188,7 +194,6 @@ mod win_gui {
                     let pg = u32::from(M0_BADGE_RAW[off + 1]);
                     let pr = u32::from(M0_BADGE_RAW[off + 2]);
                     let a = u32::from(M0_BADGE_RAW[off + 3]);
-                    // Blend onto banner gradient at x_abs = 18 + x
                     let t = ((18 + x) as f32 / WIN_W as f32).clamp(0.0, 1.0);
                     let br = (0.0 + 222.0 * t) as u32;
                     let bg = (174.0 + (26.0 - 174.0) * t) as u32;
@@ -205,23 +210,26 @@ mod win_gui {
     }
 
     fn refresh_path_status(hwnd: HWND) {
-        APP.with(|cell| {
-            if let Some(ref mut st) = *cell.borrow_mut() {
-                let raw = get_window_text(st.hwnd_edit_path);
-                let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
-                st.path_valid = norm.is_some();
-                st.already_installed = norm.as_deref().is_some_and(ops::is_m0_installed);
-                let install_lbl = if st.already_installed {
-                    "UPDATE M0 MOD MENU"
-                } else {
-                    "INSTALL M0 MOD MENU"
-                };
+        with_app(|st| {
+            let raw = get_window_text(st.hwnd_edit_path);
+            let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
+            let valid = norm.is_some();
+            let installed = norm.as_deref().is_some_and(ops::is_m0_installed);
+            st.path_valid.set(valid);
+            st.already_installed.set(installed);
+
+            let install_lbl = if installed {
+                "UPDATE M0 MOD MENU"
+            } else {
+                "INSTALL M0 MOD MENU"
+            };
+            if get_window_text(st.hwnd_btn_install) != install_lbl {
                 set_window_text(st.hwnd_btn_install, install_lbl);
-                unsafe {
-                    let _ = InvalidateRect(Some(st.hwnd_btn_install), None, false);
-                    let _ = InvalidateRect(Some(st.hwnd_btn_uninstall), None, false);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(st.hwnd_btn_install), None, false);
+                let _ = InvalidateRect(Some(st.hwnd_btn_uninstall), None, false);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         });
     }
@@ -309,23 +317,19 @@ mod win_gui {
         draw_border(hdc, rc.left, rc.top, w, h, border);
 
         let text = get_window_text(dis.hwndItem);
-        APP.with(|cell| {
-            if let Some(ref st) = *cell.borrow() {
-                unsafe {
-                    let old = SelectObject(hdc, st.font_bold.into());
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(fg));
-                    let mut wide: Vec<u16> = text.encode_utf16().collect();
-                    let mut trc = rc;
-                    let _ = DrawTextW(
-                        hdc,
-                        &mut wide,
-                        &mut trc,
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                    );
-                    let _ = SelectObject(hdc, old);
-                }
-            }
+        with_app(|st| unsafe {
+            let old = SelectObject(hdc, st.font_bold.into());
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(fg));
+            let mut wide: Vec<u16> = text.encode_utf16().collect();
+            let mut trc = rc;
+            let _ = DrawTextW(
+                hdc,
+                &mut wide,
+                &mut trc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            let _ = SelectObject(hdc, old);
         });
     }
 
@@ -382,16 +386,13 @@ mod win_gui {
             );
         }
 
-        APP.with(|cell| {
-            let borrow = cell.borrow();
-            let Some(ref st) = *borrow else { return };
-
+        with_app(|st| {
             draw_text(
                 hdc,
                 st.font_title,
                 0x00FF_FFFF,
                 84,
-                13,
+                12,
                 cw - 104,
                 34,
                 "M0 MOD MENU  v1.0.0",
@@ -404,7 +405,7 @@ mod win_gui {
                 48,
                 cw - 104,
                 20,
-                "Auto-Tuning DX12 Performance Suite  •  Built-In GTA VI Trainer  •  Protagonist Swap",
+                "GTA 6 PC Port (Larp)  •  DLSS 4.5 / DLSS 5  •  Auto-Tune  •  Trainer",
             );
 
             // Hardware Auto-Detection Card
@@ -443,7 +444,7 @@ mod win_gui {
                 st.hw.display_hz
             );
             let tune_line = format!(
-                "PLAN: {} + {} FG ({}x max)  •  {} VRAM  •  Rec: {}",
+                "PLAN: {} + {} FG ({}x) • {} VRAM • {}",
                 st.hw.recommended_upscaler().to_ascii_uppercase(),
                 st.hw.recommended_frame_generator().to_ascii_uppercase(),
                 st.hw.max_native_fg_mult(),
@@ -461,23 +462,35 @@ mod win_gui {
                 TEXT_MAIN,
                 20,
                 214,
-                280,
+                card_w,
                 20,
                 "Larp Folder (or drag & drop folder here):",
             );
-            let (badge_txt, badge_col) = if st.path_valid {
-                if st.already_installed {
-                    ("✓ Valid Larp folder  •  M0 Installed", ACCENT_GREEN)
+            let (badge_txt, badge_col) = if st.path_valid.get() {
+                if st.already_installed.get() {
+                    ("✓ Valid Larp folder  •  M0 Already Installed (Ready to Update)", ACCENT_GREEN)
                 } else {
-                    ("✓ Valid Larp folder  •  Ready to Install", ACCENT_GREEN)
+                    ("✓ Valid Larp folder  •  Ready to Install M0 Mod Menu", ACCENT_GREEN)
                 }
             } else {
-                ("Select folder containing bin\\larp.exe", ACCENT_AMBER)
+                ("Select your Larp folder containing bin\\larp.exe", ACCENT_AMBER)
             };
             draw_text(hdc, st.font_mono, badge_col, 20, 274, card_w, 18, badge_txt);
 
+            // Crisp custom-painted checkbox label (immune to Win11 light-theme black checkbox text!)
+            draw_text(
+                hdc,
+                st.font_ui,
+                TEXT_DIM,
+                42,
+                349,
+                card_w - 24,
+                20,
+                "Also delete saved M0ModMenu settings when uninstalling",
+            );
+
             // Status Log Label
-            draw_text(hdc, st.font_bold, TEXT_DIM, 20, 376, card_w, 18, "Install / Status Log:");
+            draw_text(hdc, st.font_bold, TEXT_DIM, 20, 374, card_w, 20, "Install / Status Log:");
         });
     }
 
@@ -499,20 +512,16 @@ mod win_gui {
             WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let ctrl = HWND(lparam.0 as *mut c_void);
-                APP.with(|cell| {
-                    if let Some(ref st) = *cell.borrow() {
-                        unsafe {
-                            SetTextColor(hdc, COLORREF(TEXT_MAIN));
-                            if ctrl == st.hwnd_chk_purge {
-                                SetBkColor(hdc, COLORREF(BG_DARK));
-                                return LRESULT(st.brush_bg.0 as isize);
-                            }
-                            SetBkColor(hdc, COLORREF(INPUT_DARK));
-                            return LRESULT(st.brush_input.0 as isize);
-                        }
+                with_app(|st| unsafe {
+                    SetTextColor(hdc, COLORREF(TEXT_MAIN));
+                    if ctrl == st.hwnd_chk_purge {
+                        SetBkColor(hdc, COLORREF(BG_DARK));
+                        return LRESULT(st.brush_bg.0 as isize);
                     }
-                    LRESULT(0)
+                    SetBkColor(hdc, COLORREF(INPUT_DARK));
+                    LRESULT(st.brush_input.0 as isize)
                 })
+                .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
             }
             WM_DRAWITEM => {
                 let dis = unsafe { &*(lparam.0 as *const DRAWITEMSTRUCT) };
@@ -538,10 +547,10 @@ mod win_gui {
                     let display = ops::normalize_larp_dir(&PathBuf::from(&dropped))
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or(dropped);
-                    APP.with(|cell| {
-                        if let Some(ref st) = *cell.borrow() {
-                            set_window_text(st.hwnd_edit_path, &display);
-                        }
+                    with_app(|st| {
+                        st.updating_path.set(true);
+                        set_window_text(st.hwnd_edit_path, &display);
+                        st.updating_path.set(false);
                     });
                     refresh_path_status(hwnd);
                 }
@@ -551,96 +560,93 @@ mod win_gui {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if id == ID_EDIT_PATH && code == EN_CHANGE {
-                    refresh_path_status(hwnd);
+                    let ignore = with_app(|st| st.updating_path.get()).unwrap_or(false);
+                    if !ignore {
+                        refresh_path_status(hwnd);
+                    }
                     return LRESULT(0);
                 }
                 match id {
                     ID_BTN_BROWSE => {
                         if let Some(chosen) = pick_folder_dialog(hwnd) {
                             let resolved = ops::normalize_larp_dir(&chosen).unwrap_or(chosen);
-                            APP.with(|cell| {
-                                if let Some(ref st) = *cell.borrow() {
-                                    set_window_text(
-                                        st.hwnd_edit_path,
-                                        &resolved.to_string_lossy(),
-                                    );
-                                }
+                            with_app(|st| {
+                                st.updating_path.set(true);
+                                set_window_text(st.hwnd_edit_path, &resolved.to_string_lossy());
+                                st.updating_path.set(false);
                             });
                             refresh_path_status(hwnd);
                         }
                     }
                     ID_BTN_INSTALL => {
-                        let path_str = APP.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|st| get_window_text(st.hwnd_edit_path))
-                                .unwrap_or_default()
-                        });
+                        let path_str = with_app(|st| get_window_text(st.hwnd_edit_path))
+                            .unwrap_or_default();
                         match ops::install_m0(&PathBuf::from(path_str.trim())) {
                             Ok(lines) => {
                                 let msg = lines.join("\r\n");
-                                APP.with(|cell| {
-                                    if let Some(ref st) = *cell.borrow() {
-                                        set_window_text(st.hwnd_edit_log, &msg);
-                                    }
-                                });
+                                with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
                                 refresh_path_status(hwnd);
                             }
                             Err(err) => {
-                                APP.with(|cell| {
-                                    if let Some(ref st) = *cell.borrow() {
-                                        set_window_text(
-                                            st.hwnd_edit_log,
-                                            &format!("[ERROR]\r\n{err}"),
-                                        );
-                                    }
+                                with_app(|st| {
+                                    set_window_text(st.hwnd_edit_log, &format!("[ERROR]\r\n{err}"));
                                 });
                             }
                         }
                     }
                     ID_BTN_UNINSTALL => {
-                        let (path_str, purge) = APP.with(|cell| {
-                            cell.borrow()
-                                .as_ref()
-                                .map(|st| {
-                                    let p = get_window_text(st.hwnd_edit_path);
-                                    let chk = unsafe {
-                                        SendMessageW(
-                                            st.hwnd_chk_purge,
-                                            BM_GETCHECK,
-                                            Some(WPARAM(0)),
-                                            Some(LPARAM(0)),
-                                        )
-                                        .0
-                                            != 0
-                                    };
-                                    (p, chk)
-                                })
-                                .unwrap_or_default()
-                        });
+                        let (path_str, purge) = with_app(|st| {
+                            let p = get_window_text(st.hwnd_edit_path);
+                            let chk = unsafe {
+                                SendMessageW(
+                                    st.hwnd_chk_purge,
+                                    BM_GETCHECK,
+                                    Some(WPARAM(0)),
+                                    Some(LPARAM(0)),
+                                )
+                                .0
+                                    != 0
+                            };
+                            (p, chk)
+                        })
+                        .unwrap_or_default();
                         match ops::uninstall_m0(&PathBuf::from(path_str.trim()), purge) {
                             Ok(lines) => {
                                 let msg = lines.join("\r\n");
-                                APP.with(|cell| {
-                                    if let Some(ref st) = *cell.borrow() {
-                                        set_window_text(st.hwnd_edit_log, &msg);
-                                    }
-                                });
+                                with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
                                 refresh_path_status(hwnd);
                             }
                             Err(err) => {
-                                APP.with(|cell| {
-                                    if let Some(ref st) = *cell.borrow() {
-                                        set_window_text(
-                                            st.hwnd_edit_log,
-                                            &format!("[ERROR]\r\n{err}"),
-                                        );
-                                    }
+                                with_app(|st| {
+                                    set_window_text(st.hwnd_edit_log, &format!("[ERROR]\r\n{err}"));
                                 });
                             }
                         }
                     }
                     _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                let mx = (lparam.0 & 0xFFFF) as i16 as i32;
+                let my = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if (38..=440).contains(&mx) && (346..=370).contains(&my) {
+                    with_app(|st| unsafe {
+                        let cur = SendMessageW(
+                            st.hwnd_chk_purge,
+                            BM_GETCHECK,
+                            Some(WPARAM(0)),
+                            Some(LPARAM(0)),
+                        )
+                        .0;
+                        let next = if cur != 0 { 0usize } else { 1usize };
+                        let _ = SendMessageW(
+                            st.hwnd_chk_purge,
+                            BM_SETCHECK,
+                            Some(WPARAM(next)),
+                            Some(LPARAM(0)),
+                        );
+                    });
                 }
                 LRESULT(0)
             }
@@ -697,6 +703,7 @@ mod win_gui {
             };
             RegisterClassW(&wc);
 
+            // Create hidden first so ZERO WM_PAINT / WM_DRAWITEM fires before APP is initialized!
             let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
             let mut wr = RECT {
                 left: 0,
@@ -714,7 +721,7 @@ mod win_gui {
                 WINDOW_EX_STYLE(0),
                 class_name,
                 w!("M0 Mod Menu v1.0.0 — Setup"),
-                style | WS_VISIBLE,
+                style,
                 sx.max(40),
                 sy.max(40),
                 outer_w,
@@ -808,12 +815,12 @@ mod win_gui {
             let hwnd_chk_purge = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
-                w!("Also delete saved M0ModMenu settings when uninstalling"),
+                w!(""),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
                 20,
-                348,
-                WIN_W - 40,
-                22,
+                350,
+                18,
+                18,
                 Some(hwnd),
                 Some(HMENU(ID_CHK_PURGE as isize as *mut c_void)),
                 Some(hinst),
@@ -851,19 +858,9 @@ mod win_gui {
                 let _ = SendMessageW(ctrl, WM_SETFONT, Some(WPARAM(f.0 as usize)), Some(LPARAM(1)));
             }
 
-            let init_log = if let Some(ref dir) = initial_dir {
-                set_window_text(hwnd_edit_path, &dir.to_string_lossy());
-                format!(
-                    "Auto-detected Larp folder:\r\n{}\r\n\r\nClick 'INSTALL M0 MOD MENU' above to install.\r\nIn-game: [Insert] M0 Menu  |  [F4] GTA VI Trainer  |  [Tab] Switch  |  [F6] Waypoint",
-                    dir.display()
-                )
-            } else {
-                "Click 'Browse...' or drag & drop your Larp folder (containing bin\\larp.exe) onto this window.\r\n\r\nIn-game: [Insert] M0 Menu  |  [F4] GTA VI Trainer  |  [Tab] Switch  |  [F6] Waypoint".into()
-            };
-            set_window_text(hwnd_edit_log, &init_log);
-
+            // Initialize reentrancy-free OnceCell BEFORE showing the window!
             APP.with(|cell| {
-                *cell.borrow_mut() = Some(AppState {
+                let _ = cell.set(AppState {
                     hw,
                     hwnd_edit_path,
                     hwnd_chk_purge,
@@ -876,11 +873,30 @@ mod win_gui {
                     font_bold,
                     font_ui,
                     font_mono,
-                    path_valid: false,
-                    already_installed: false,
+                    path_valid: Cell::new(false),
+                    already_installed: Cell::new(false),
+                    updating_path: Cell::new(false),
                 });
             });
+
+            let init_log = if let Some(ref dir) = initial_dir {
+                with_app(|st| {
+                    st.updating_path.set(true);
+                    set_window_text(st.hwnd_edit_path, &dir.to_string_lossy());
+                    st.updating_path.set(false);
+                });
+                format!(
+                    "Auto-detected Larp folder:\r\n{}\r\n\r\nClick 'INSTALL M0 MOD MENU' above to install (game does NOT need to be running).\r\nIn-game: [Insert] M0 Menu  |  [F4] GTA VI Trainer  |  [Tab] Switch  |  [F6] Waypoint",
+                    dir.display()
+                )
+            } else {
+                "Click 'Browse...' or drag & drop your Larp folder (containing bin\\larp.exe) onto this window.\r\n\r\nIn-game: [Insert] M0 Menu  |  [F4] GTA VI Trainer  |  [Tab] Switch  |  [F6] Waypoint".into()
+            };
+            set_window_text(hwnd_edit_log, &init_log);
             refresh_path_status(hwnd);
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = UpdateWindow(hwnd);
 
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
