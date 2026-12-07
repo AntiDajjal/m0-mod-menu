@@ -294,12 +294,13 @@ impl CompilerThrottle {
     }
 }
 
-/// Larp CPU affinity mode (`LARP_CORES`: `fast`, `free`, `title`).
+/// Larp CPU affinity mode (`LARP_CORES`: `fast`, `free`, `title`, `ccd`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoresMode {
     Fast = 0,
     Free = 1,
     Title = 2,
+    Ccd = 3,
 }
 
 impl CoresMode {
@@ -308,6 +309,7 @@ impl CoresMode {
             Self::Fast => "Fast Cores",
             Self::Free => "OS Scheduler",
             Self::Title => "Console Masks",
+            Self::Ccd => "First CCD",
         }
     }
 
@@ -316,6 +318,7 @@ impl CoresMode {
             Self::Fast => "fast",
             Self::Free => "free",
             Self::Title => "title",
+            Self::Ccd => "ccd",
         }
     }
 
@@ -323,15 +326,113 @@ impl CoresMode {
         match s.trim().to_ascii_lowercase().as_str() {
             "free" | "1" => Self::Free,
             "title" | "2" => Self::Title,
+            "ccd" | "first ccd" | "3" => Self::Ccd,
             _ => Self::Fast,
         }
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(3) {
+        match (self as i32 + delta).rem_euclid(4) {
             1 => Self::Free,
             2 => Self::Title,
+            3 => Self::Ccd,
             _ => Self::Fast,
+        }
+    }
+}
+
+/// LarpCity v1.2.4 descriptor-heap lock striping (`LARP_DESCRIPTOR_STRIPES`: 0=64, 1=1024, 2=16384).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptorStripesMode {
+    Default64 = 0,
+    Medium1024 = 1,
+    High16384 = 2,
+}
+
+impl DescriptorStripesMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Default64 => "Default (64)",
+            Self::Medium1024 => "1024 Locks",
+            Self::High16384 => "16384 Locks",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Default64 => None,
+            Self::Medium1024 => Some("1"),
+            Self::High16384 => Some("2"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Default64 => "0",
+            Self::Medium1024 => "1",
+            Self::High16384 => "2",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "1024" | "medium" => Self::Medium1024,
+            "2" | "16384" | "high" => Self::High16384,
+            _ => Self::Default64,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::Medium1024,
+            2 => Self::High16384,
+            _ => Self::Default64,
+        }
+    }
+}
+
+/// LarpCity v1.2.4-amd FSR Frame Generation version pin (`LARP_FSR_FG_VERSION` / `fsr_fg_version`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FsrFgVersionMode {
+    Auto = 0,
+    V31 = 1,
+    V40 = 2,
+}
+
+impl FsrFgVersionMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Newest)",
+            Self::V31 => "3.1 (RX 9000 Fix)",
+            Self::V40 => "4.0",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::V31 => Some("3.1"),
+            Self::V40 => Some("4.0"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("default")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "3.1" | "3" | "v31" | "1" => Self::V31,
+            "4.0" | "4" | "v40" | "2" => Self::V40,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::V31,
+            2 => Self::V40,
+            _ => Self::Auto,
         }
     }
 }
@@ -1605,8 +1706,8 @@ impl HardwareProfile {
                 break;
             }
         }
-        if s.len() > 26 {
-            s.truncate(26);
+        if s.chars().count() > 26 {
+            s = s.chars().take(26).collect();
         }
         s
     }
@@ -2119,8 +2220,10 @@ pub struct BoostConfig {
     pub inject_enabled: bool,
     pub pipeline_wait_ms: u32,
     pub keep_drawn_pipelines: bool, // v1.1.11+ Hot Drawn PSO residency (drawn-pipelines.txt)
+    pub keep_world_load: bool,      // v1.2.4 opt-in keep up to 256 world-load PSOs (LARP_KEEP_WORLD_LOAD)
     pub texture_at_cache: bool,     // v1.2.0 opt-in per-thread 16K texture lookup cache
     pub copy_memo: bool,            // v1.2.0 opt-in per-list 64-slot weak shadow lookup memo
+    pub descriptor_stripes: DescriptorStripesMode, // v1.2.4 descriptor-heap lock striping (0/1/2)
     pub preload_threads: PreloadThreadsMode,
     pub pipeline_hold_prio: PipelineHoldPrioMode,
     pub subrender_workers: SubrenderWorkersMode,
@@ -2147,6 +2250,7 @@ pub struct BoostConfig {
     pub reflex_sleep: bool,                       // true = default; false = LARP_REFLEX_SLEEP=0
     pub display_mode: DisplayModeOpt,
     pub borderless_flip: BorderlessFlipMode,
+    pub no_tearing: bool,                         // v1.2.4 opt-in LARP_NO_TEARING=1 (fixes borderless tear bands)
     pub hdr_enabled: bool,
     pub stretch_aspect: bool,
     pub prompts_mode: PromptsModeOpt,
@@ -2155,6 +2259,9 @@ pub struct BoostConfig {
     pub flight_mouse: bool, // v1.2.0 pilot-seat mouse flight (LARP_FLIGHT_MOUSE)
     pub fg_hudless: bool,
     pub fg_pace_made: bool, // ON by default; false = LARP_FG_PACE_MADE=0
+    pub even_pacing: bool,  // v1.2.4-amd opt-in LARP_EVEN_PACING=1 (anti-catch-up pacing)
+    pub amd_antilag2: bool, // v1.2.4-amd AMD-only LARP_ANTILAG2=1
+    pub fsr_fg_version: FsrFgVersionMode, // v1.2.4-amd AMD-only LARP_FSR_FG_VERSION / fsr_fg_version
     pub ds_triggers: bool,
     pub trainer_compat: bool,
     pub auto_launch_zrox: bool,
@@ -2227,8 +2334,10 @@ impl BoostConfig {
             inject_enabled: true,
             pipeline_wait_ms: 8,
             keep_drawn_pipelines: true,
+            keep_world_load: false,
             texture_at_cache: false,
             copy_memo: false,
+            descriptor_stripes: DescriptorStripesMode::Default64,
             preload_threads: PreloadThreadsMode::Auto,
             pipeline_hold_prio: PipelineHoldPrioMode::Below,
             subrender_workers: hw.recommended_subrender_workers(),
@@ -2253,6 +2362,7 @@ impl BoostConfig {
             reflex_sleep: hw.is_nvidia || hw.vram_mb == 0,
             display_mode: DisplayModeOpt::Borderless,
             borderless_flip: BorderlessFlipMode::Auto,
+            no_tearing: false,
             hdr_enabled: false,
             stretch_aspect: false,
             prompts_mode: PromptsModeOpt::Auto,
@@ -2261,6 +2371,9 @@ impl BoostConfig {
             flight_mouse: false,
             fg_hudless: true,
             fg_pace_made: true,
+            even_pacing: false,
+            amd_antilag2: false,
+            fsr_fg_version: FsrFgVersionMode::Auto,
             ds_triggers: true,
             trainer_compat: true,
             auto_launch_zrox: false,
@@ -2309,6 +2422,12 @@ impl BoostConfig {
         let keep_flight_mouse = self.flight_mouse;
         let keep_ds = self.ds_triggers;
         let keep_amd_shield = self.amd_crash_shield;
+        let keep_world_load = self.keep_world_load;
+        let keep_desc_stripes = self.descriptor_stripes;
+        let keep_no_tearing = self.no_tearing;
+        let keep_even_pacing = self.even_pacing;
+        let keep_amd_antilag2 = self.amd_antilag2;
+        let keep_fsr_fg_ver = self.fsr_fg_version;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -2330,6 +2449,12 @@ impl BoostConfig {
         self.flight_mouse = keep_flight_mouse;
         self.ds_triggers = keep_ds;
         self.amd_crash_shield = keep_amd_shield;
+        self.keep_world_load = keep_world_load;
+        self.descriptor_stripes = keep_desc_stripes;
+        self.no_tearing = keep_no_tearing;
+        self.even_pacing = keep_even_pacing;
+        self.amd_antilag2 = keep_amd_antilag2;
+        self.fsr_fg_version = keep_fsr_fg_ver;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
         self.sanitize_guardrails();
     }
@@ -2353,16 +2478,22 @@ impl BoostConfig {
         let keep_mouse = self.mouse_nav;
         let keep_hdr = self.hdr_enabled;
         let keep_flip = self.borderless_flip;
+        let keep_no_tearing = self.no_tearing;
         let keep_prompts = self.prompts_mode;
         let keep_mouse_cam = self.mouse_camera;
         let keep_kb_drive = self.keyboard_driving;
         let keep_flight_mouse = self.flight_mouse;
         let keep_fg_hudless = self.fg_hudless;
         let keep_fg_pace_made = self.fg_pace_made;
+        let keep_even_pacing = self.even_pacing;
+        let keep_amd_antilag2 = self.amd_antilag2;
+        let keep_fsr_fg_ver = self.fsr_fg_version;
         let keep_shadow_fix = self.nvidia_shadow_replace;
         let keep_drawn_pso = self.keep_drawn_pipelines;
+        let keep_world_load = self.keep_world_load;
         let keep_tex_cache = self.texture_at_cache;
         let keep_copy_memo = self.copy_memo;
+        let keep_desc_stripes = self.descriptor_stripes;
         let keep_auto_zrox = self.auto_launch_zrox;
         let keep_amd_shield = self.amd_crash_shield;
         let keep_dlss5_enabled = self.dlss5_enabled;
@@ -2397,16 +2528,22 @@ impl BoostConfig {
         self.mouse_nav = keep_mouse;
         self.hdr_enabled = keep_hdr;
         self.borderless_flip = keep_flip;
+        self.no_tearing = keep_no_tearing;
         self.prompts_mode = keep_prompts;
         self.mouse_camera = keep_mouse_cam;
         self.keyboard_driving = keep_kb_drive;
         self.flight_mouse = keep_flight_mouse;
         self.fg_hudless = keep_fg_hudless;
         self.fg_pace_made = keep_fg_pace_made;
+        self.even_pacing = keep_even_pacing;
+        self.amd_antilag2 = keep_amd_antilag2;
+        self.fsr_fg_version = keep_fsr_fg_ver;
         self.nvidia_shadow_replace = keep_shadow_fix;
         self.keep_drawn_pipelines = keep_drawn_pso;
+        self.keep_world_load = keep_world_load;
         self.texture_at_cache = keep_tex_cache;
         self.copy_memo = keep_copy_memo;
+        self.descriptor_stripes = keep_desc_stripes;
         self.auto_launch_zrox = keep_auto_zrox;
         self.amd_crash_shield = keep_amd_shield;
         self.dlss5_enabled = keep_dlss5_enabled;
@@ -2555,15 +2692,21 @@ impl BoostConfig {
                 self.keep_game_taa = false;
                 self.reflex_sleep = true;
                 self.keep_drawn_pipelines = true;
+                self.keep_world_load = false;
                 self.texture_at_cache = false;
                 self.copy_memo = false;
+                self.descriptor_stripes = DescriptorStripesMode::Default64;
                 self.kept_mips_mb = 0;
                 self.borderless_flip = BorderlessFlipMode::Auto;
+                self.no_tearing = false;
                 self.mouse_camera = MouseCameraMode::AutoDirect;
                 self.keyboard_driving = false;
                 self.flight_mouse = false;
                 self.fg_hudless = true;
                 self.fg_pace_made = true;
+                self.even_pacing = false;
+                self.amd_antilag2 = false;
+                self.fsr_fg_version = FsrFgVersionMode::Auto;
                 self.trainer_compat = false;
                 self.auto_launch_zrox = false;
                 self.larp_perf_overlay_boot = false;
@@ -2748,8 +2891,12 @@ impl BoostConfig {
         cfg.inject_enabled = get_bool("inject_enabled", cfg.inject_enabled);
         cfg.pipeline_wait_ms = get_u32("pipeline_wait_ms", cfg.pipeline_wait_ms);
         cfg.keep_drawn_pipelines = get_bool("keep_drawn_pipelines", cfg.keep_drawn_pipelines);
+        cfg.keep_world_load = get_bool("keep_world_load", cfg.keep_world_load);
         cfg.texture_at_cache = get_bool("texture_at_cache", cfg.texture_at_cache);
         cfg.copy_memo = get_bool("copy_memo", cfg.copy_memo);
+        if let Some(v) = map.get("descriptor_stripes") {
+            cfg.descriptor_stripes = DescriptorStripesMode::from_str(v);
+        }
         if let Some(v) = map.get("preload_threads") {
             cfg.preload_threads = PreloadThreadsMode::from_str(v);
         }
@@ -2794,6 +2941,7 @@ impl BoostConfig {
         if let Some(v) = map.get("borderless_flip") {
             cfg.borderless_flip = BorderlessFlipMode::from_str(v);
         }
+        cfg.no_tearing = get_bool("no_tearing", cfg.no_tearing);
         cfg.hdr_enabled = get_bool("hdr_enabled", cfg.hdr_enabled);
         cfg.stretch_aspect = get_bool("stretch_aspect", cfg.stretch_aspect);
         if let Some(v) = map.get("prompts_mode") {
@@ -2808,6 +2956,11 @@ impl BoostConfig {
         cfg.flight_mouse = get_bool("flight_mouse", cfg.flight_mouse);
         cfg.fg_hudless = get_bool("fg_hudless", cfg.fg_hudless);
         cfg.fg_pace_made = get_bool("fg_pace_made", cfg.fg_pace_made);
+        cfg.even_pacing = get_bool("even_pacing", cfg.even_pacing);
+        cfg.amd_antilag2 = get_bool("amd_antilag2", cfg.amd_antilag2);
+        if let Some(v) = map.get("fsr_fg_version") {
+            cfg.fsr_fg_version = FsrFgVersionMode::from_str(v);
+        }
         cfg.ds_triggers = get_bool("ds_triggers", cfg.ds_triggers);
         cfg.trainer_compat = get_bool("trainer_compat", cfg.trainer_compat);
         cfg.auto_launch_zrox = get_bool("auto_launch_zrox", cfg.auto_launch_zrox);
@@ -2890,8 +3043,10 @@ impl BoostConfig {
              inject_enabled={}\r\n\
              pipeline_wait_ms={}\r\n\
              keep_drawn_pipelines={}\r\n\
+             keep_world_load={}\r\n\
              texture_at_cache={}\r\n\
              copy_memo={}\r\n\
+             descriptor_stripes={}\r\n\
              preload_threads={}\r\n\
              pipeline_hold_prio={}\r\n\
              subrender_workers={}\r\n\
@@ -2918,6 +3073,7 @@ impl BoostConfig {
              reflex_sleep={}\r\n\
              display_mode={}\r\n\
              borderless_flip={}\r\n\
+             no_tearing={}\r\n\
              hdr_enabled={}\r\n\
              stretch_aspect={}\r\n\
              prompts_mode={}\r\n\
@@ -2926,6 +3082,9 @@ impl BoostConfig {
              flight_mouse={}\r\n\
              fg_hudless={}\r\n\
              fg_pace_made={}\r\n\
+             even_pacing={}\r\n\
+             amd_antilag2={}\r\n\
+             fsr_fg_version={}\r\n\
              ds_triggers={}\r\n\
              trainer_compat={}\r\n\
              auto_launch_zrox={}\r\n\
@@ -2981,8 +3140,10 @@ impl BoostConfig {
             b_u8(self.inject_enabled),
             self.pipeline_wait_ms,
             b_u8(self.keep_drawn_pipelines),
+            b_u8(self.keep_world_load),
             b_u8(self.texture_at_cache),
             b_u8(self.copy_memo),
+            self.descriptor_stripes.ini_val(),
             self.preload_threads.ini_val(),
             self.pipeline_hold_prio.ini_val(),
             self.subrender_workers.env_val().unwrap_or("auto"),
@@ -3005,6 +3166,7 @@ impl BoostConfig {
             b_u8(self.reflex_sleep),
             self.display_mode.env_val(),
             self.borderless_flip.ini_val(),
+            b_u8(self.no_tearing),
             b_u8(self.hdr_enabled),
             b_u8(self.stretch_aspect),
             self.prompts_mode.env_val(),
@@ -3013,6 +3175,9 @@ impl BoostConfig {
             b_u8(self.flight_mouse),
             b_u8(self.fg_hudless),
             b_u8(self.fg_pace_made),
+            b_u8(self.even_pacing),
+            b_u8(self.amd_antilag2),
+            self.fsr_fg_version.ini_val(),
             b_u8(self.ds_triggers),
             b_u8(self.trainer_compat),
             b_u8(self.auto_launch_zrox),
@@ -3360,15 +3525,22 @@ mod tests {
         cfg.mouse_camera = MouseCameraMode::ForceDirect;
         cfg.nvidia_shadow_replace = ShadowReplaceMode::BlackwellOd;
         cfg.keep_drawn_pipelines = false;
+        cfg.keep_world_load = true;
         cfg.texture_at_cache = true;
         cfg.copy_memo = true;
+        cfg.descriptor_stripes = DescriptorStripesMode::Medium1024;
+        cfg.cores_mode = CoresMode::Ccd;
         cfg.kept_mips_mb = 512;
         cfg.amd_crash_shield = true;
         cfg.keep_game_taa = true;
         cfg.reflex_sleep = false;
+        cfg.no_tearing = true;
         cfg.flight_mouse = true;
         cfg.fg_hudless = false;
         cfg.fg_pace_made = false;
+        cfg.even_pacing = true;
+        cfg.amd_antilag2 = true;
+        cfg.fsr_fg_version = FsrFgVersionMode::V31;
         cfg.dlss5_enabled = true;
         cfg.dlss5_work_scale_pct = 55;
         cfg.dlss5_nr_interval = 2;
@@ -3389,15 +3561,22 @@ mod tests {
         assert_eq!(slot2.mouse_camera, MouseCameraMode::ForceDirect);
         assert_eq!(slot2.nvidia_shadow_replace, ShadowReplaceMode::BlackwellOd);
         assert!(!slot2.keep_drawn_pipelines);
+        assert!(slot2.keep_world_load);
         assert!(slot2.texture_at_cache);
         assert!(slot2.copy_memo);
+        assert_eq!(slot2.descriptor_stripes, DescriptorStripesMode::Medium1024);
+        assert_eq!(slot2.cores_mode, CoresMode::Ccd);
         assert_eq!(slot2.kept_mips_mb, 512);
         assert!(slot2.amd_crash_shield);
         assert!(slot2.keep_game_taa);
         assert!(!slot2.reflex_sleep);
+        assert!(slot2.no_tearing);
         assert!(slot2.flight_mouse);
         assert!(!slot2.fg_hudless);
         assert!(!slot2.fg_pace_made);
+        assert!(slot2.even_pacing);
+        assert!(slot2.amd_antilag2);
+        assert_eq!(slot2.fsr_fg_version, FsrFgVersionMode::V31);
         assert!(slot2.dlss5_enabled);
         assert_eq!(slot2.dlss5_work_scale_pct, 55);
         assert_eq!(slot2.dlss5_nr_interval, 2);
@@ -3641,5 +3820,28 @@ mod tests {
         assert_eq!(loaded.language, Language::Turkish);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_gpu_name_truncates_safely_on_utf8_boundaries() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5070 Ti Founders™ Edition 16GB".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C05,
+            vram_mb: 16_384,
+        });
+        let short = hw.short_gpu_name();
+        assert_eq!(short.chars().count(), 26);
+
+        hw.update_gpu_full(DxgiGpuInfo {
+            name: "GPU 123456789012345678901™extra".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C05,
+            vram_mb: 16_384,
+        });
+        let short2 = hw.short_gpu_name();
+        assert_eq!(short2.chars().count(), 26);
+        assert!(short2.ends_with('™'));
     }
 }

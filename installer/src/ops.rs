@@ -771,6 +771,8 @@ pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, Strin
     if is_larp_running() {
         return Err("larp.exe is already running! Close the active game window before launching again.".into());
     }
+    // Auto-repair options.ini against strict LarpCity v1.2.4+ launch.ps1 / options.ps1 before launching!
+    let _ = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"));
     let (target, params) = resolve_larp_launcher(&larp_dir, series_s)?;
     let verb: Vec<u16> = "open\0".encode_utf16().collect();
     let file_w: Vec<u16> = target

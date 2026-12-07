@@ -238,8 +238,10 @@ pub enum ItemAction {
     ToggleInjectEnabled,
     CyclePipelineWaitMs,
     ToggleKeepDrawnPipelines,
+    ToggleKeepWorldLoad,
     ToggleTextureAtCache,
     ToggleCopyMemo,
+    CycleDescriptorStripes,
     CyclePreloadThreads,
     CyclePipelineHoldPrio,
     CycleSubrenderWorkers,
@@ -266,10 +268,14 @@ pub enum ItemAction {
     ToggleReflexSleep,
     CycleDisplayMode,
     CycleBorderlessFlip,
+    ToggleNoTearing,
     ToggleHdr,
     ToggleStretch,
     ToggleFgHudless,
     ToggleFgPaceMade,
+    ToggleEvenPacing,
+    ToggleAmdAntiLag2,
+    CycleFsrFgVersion,
     CyclePromptsMode,
     CycleMouseCamera,
     ToggleKeyboardDriving,
@@ -1419,6 +1425,11 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::ToggleKeepWorldLoad => {
+                self.cfg.keep_world_load = !self.cfg.keep_world_load;
+                custom_tweaked = true;
+                save_auto = true;
+            }
             ItemAction::ToggleTextureAtCache => {
                 self.cfg.texture_at_cache = !self.cfg.texture_at_cache;
                 custom_tweaked = true;
@@ -1426,6 +1437,12 @@ impl BoostMenuState {
             }
             ItemAction::ToggleCopyMemo => {
                 self.cfg.copy_memo = !self.cfg.copy_memo;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDescriptorStripes => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.descriptor_stripes = self.cfg.descriptor_stripes.next(d);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -1610,6 +1627,11 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::ToggleNoTearing => {
+                self.cfg.no_tearing = !self.cfg.no_tearing;
+                custom_tweaked = true;
+                save_auto = true;
+            }
             ItemAction::ToggleHdr => {
                 self.cfg.hdr_enabled = !self.cfg.hdr_enabled;
                 custom_tweaked = true;
@@ -1652,6 +1674,22 @@ impl BoostMenuState {
             }
             ItemAction::ToggleFgPaceMade => {
                 self.cfg.fg_pace_made = !self.cfg.fg_pace_made;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleEvenPacing => {
+                self.cfg.even_pacing = !self.cfg.even_pacing;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleAmdAntiLag2 => {
+                self.cfg.amd_antilag2 = !self.cfg.amd_antilag2;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleFsrFgVersion => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.fsr_fg_version = self.cfg.fsr_fg_version.next(d);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2029,7 +2067,7 @@ impl BoostMenuState {
                         "Larp Engine & Storage",
                         SubmenuId::EngineSpeedups,
                         ApplyMode::SyncSettings,
-                        "Shader hitches, Hot Drawn PSOs, v1.2.0 caches",
+                        "Shader hitches, Hot Drawn PSOs, v1.2.4 caches",
                         "Controls pipeline wait cap, drawn PSO residency, lookup caches, and NVMe.",
                     ),
                     MenuItem::submenu(
@@ -2058,7 +2096,7 @@ impl BoostMenuState {
                         SubmenuId::Diagnostics,
                         ApplyMode::Info,
                         "Live bottleneck check, NVIDIA heap, and switches",
-                        "Inspect active v1.2.0 switches, thread priorities, and zip logs.",
+                        "Inspect active v1.2.4 switches, thread priorities, and zip logs.",
                     ),
                     MenuItem::divider("QUICK ACTIONS"),
                     MenuItem::submenu_badge(
@@ -2741,6 +2779,14 @@ impl BoostMenuState {
                     "Keeps drawn pipelines resident in RAM with 4 GB headroom OOM guard.",
                 ),
                 MenuItem::toggle(
+                    "Keep World-Load PSOs",
+                    c.keep_world_load,
+                    ItemAction::ToggleKeepWorldLoad,
+                    ApplyMode::SyncSettings,
+                    "v1.2.4 opt-in — eliminates 1.6s world-entry hitch",
+                    "Keeps up to 256 world-load pipelines resident (4 GB commit-headroom guard).",
+                ),
+                MenuItem::toggle(
                     "Texture Lookup Cache",
                     c.texture_at_cache,
                     ItemAction::ToggleTextureAtCache,
@@ -2755,6 +2801,14 @@ impl BoostMenuState {
                     ApplyMode::SyncSettings,
                     "v1.2.0 opt-in — caches shadow buffer lookups",
                     "64-slot per-list weak memo for repeated draws. Safe to A/B test.",
+                ),
+                MenuItem::value(
+                    "Descriptor Lock Stripes",
+                    c.descriptor_stripes.name(),
+                    ItemAction::CycleDescriptorStripes,
+                    ApplyMode::SyncSettings,
+                    "v1.2.4 — reduces descriptor-heap lock contention",
+                    "Scales descriptor slot locks from 64 to 1,024 or 16,384 (takes effect on restart).",
                 ),
                 MenuItem::value(
                     "Preload Workers",
@@ -2785,8 +2839,8 @@ impl BoostMenuState {
                     c.cores_mode.name(),
                     ItemAction::CycleCoresMode,
                     ApplyMode::SyncSettings,
-                    "Fast Cores pins one L3 CCD; Free uses Windows",
-                    "Updated in v1.1.12 for optimal single-CCD Ryzen placement.",
+                    "Fast = best CCD/P-cores; First CCD = Ryzen 9; Free = OS",
+                    "Updated in LarpCity v1.2.4 with First CCD mode for symmetric multi-CCD Ryzen.",
                 ),
                 MenuItem::divider("DIRECTSTORAGE NVME"),
                 MenuItem::value(
@@ -3041,6 +3095,14 @@ impl BoostMenuState {
                     "Selects Auto, DWM Composed, or Exact VRR direct flip.",
                 ),
                 MenuItem::toggle(
+                    "Disable Borderless Tearing",
+                    c.no_tearing,
+                    ItemAction::ToggleNoTearing,
+                    ApplyMode::SyncSettings,
+                    "v1.2.4 — fixes borderless tear bands (leave OFF for VRR)",
+                    "Sets LARP_NO_TEARING=1 to disable ALLOW_TEARING on borderless flip.",
+                ),
+                MenuItem::toggle(
                     "Native HDR10",
                     c.hdr_enabled,
                     ItemAction::ToggleHdr,
@@ -3071,6 +3133,38 @@ impl BoostMenuState {
                     ApplyMode::SyncSettings,
                     "Recommended ON — cuts Frame Gen judder",
                     "Paces generated frames from GPU completion instead of title Present.",
+                ),
+                MenuItem::toggle(
+                    "Even Frame Pacing (v1.2.4)",
+                    c.even_pacing,
+                    ItemAction::ToggleEvenPacing,
+                    ApplyMode::SyncSettings,
+                    "Prevents catch-up judder after late frames under FG",
+                    "Sets LARP_EVEN_PACING=1 so frames stay at least one interval apart.",
+                ),
+                MenuItem::toggle(
+                    "AMD Anti-Lag 2",
+                    c.amd_antilag2,
+                    ItemAction::ToggleAmdAntiLag2,
+                    ApplyMode::SyncSettings,
+                    if hw.is_amd {
+                        "v1.2.4-amd — driver low-latency pacing (off during FG)"
+                    } else {
+                        "AMD Radeon driver only (ignored on NVIDIA/Intel)"
+                    },
+                    "Sets LARP_ANTILAG2=1 on AMD Radeon GPUs to pace ticks right before input.",
+                ),
+                MenuItem::value(
+                    "AMD FSR FG Version",
+                    c.fsr_fg_version.name(),
+                    ItemAction::CycleFsrFgVersion,
+                    ApplyMode::SyncSettings,
+                    if hw.is_amd {
+                        "Pin 3.1 to fix RX 9000 4.x FSR Frame Gen issues"
+                    } else {
+                        "AMD Radeon FSR FG only (ignored on NVIDIA/Intel)"
+                    },
+                    "Sets LARP_FSR_FG_VERSION & fsr_fg_version in options.ini (v1.2.4-amd).",
                 ),
                 MenuItem::divider("CONTROLS & MODS"),
                 MenuItem::value(

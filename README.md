@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.3.4</code> • <code>Auto Win11 HDR10 + AMD RDNA 3 Crash Shield</code> • <code>English &amp; Türkçe UI</code> • <code>Preset Picker &amp; Direct Series X / S Launcher</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.3.5</code> • <code>Full LarpCity v1.2.4 &amp; v1.2.4-amd Support</code> • <code>Auto Win11 HDR10 + AMD RDNA 3 Crash Shield</code> • <code>English &amp; Türkçe UI</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -25,6 +25,7 @@
 
 > **Drop it in, launch GTA 6 (Larp), and play.** M0 automatically detects your exact GPU, VRAM, CPU cores, RAM, and monitor refresh rate on first launch — tuning Larp's DX12 engine, DLSS 4.5 / DLSS 5 / FSR upscaling & Frame Gen, DirectStorage NVMe streaming, and thread priorities while putting a full **GTA 6 Trainer + Live Vehicle Showroom + Protagonist Swap** on customizable hotkeys (`[F4]` and `[Insert]` by default).
 
+- **Full LarpCity `v1.2.4` & `v1.2.4-amd` Engine Support** — Native controls for all new LarpCity `v1.2.4` switches (`LARP_KEEP_WORLD_LOAD` world-entry PSO residency, `LARP_DESCRIPTOR_STRIPES` 64/1024/16384 lock striping, `LARP_NO_TEARING`, `LARP_CORES=ccd` first-CCD Ryzen 9 placement, `LARP_EVEN_PACING`, WDDM `LARP_RESIDENCY_PRIORITY` audit, and strictly vendor-safe AMD Radeon `LARP_ANTILAG2` + `LARP_FSR_FG_VERSION` / `fsr_fg_version` pinning) plus automatic strict `launch.ps1` `options.ini` auto-repair on install and game launch.
 - **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
 - **Built-In GitHub Auto-Update Checker & Keybind Setup EXE** — Both **`M0-Mod-Menu-Setup.exe`** and the in-game overlay automatically check [GitHub Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) in the background (native Windows WinHTTP, zero bloat, offline-safe, toggleable). Customize your **Menu**, **Trainer**, and **Waypoint Teleport** hotkeys directly from **`M0-Mod-Menu-Setup.exe`** (click-to-bind) or live in-game!
 - **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
@@ -77,7 +78,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.3.4-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.3.5-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -88,7 +89,7 @@ Download **`M0-Mod-Menu-v1.3.4-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.4-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.5-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 

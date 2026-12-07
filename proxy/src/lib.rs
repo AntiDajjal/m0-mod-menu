@@ -17,6 +17,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
@@ -45,10 +46,14 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER, SetUnhandledExceptionFilter,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-    GET_MODULE_HANDLE_EX_FLAG_PIN, GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW,
-    GetModuleHandleW, GetProcAddress, LoadLibraryW,
+    GET_MODULE_HANDLE_EX_FLAG_PIN, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+    LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
@@ -86,6 +91,7 @@ static PASSTHRU_D3D10_CREATE_LAYERED: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_D3D10_GET_LAYERED_SZ: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_D3D10_REG_LAYERS: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_DECLARE_REMOVAL: AtomicUsize = AtomicUsize::new(0);
+static PASSTHRU_DISABLE_VBLANK: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_DUMP_JOURNAL: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_GET_DEBUG_IF1: AtomicUsize = AtomicUsize::new(0);
 static PASSTHRU_REPORT_ADAPTER: AtomicUsize = AtomicUsize::new(0);
@@ -99,6 +105,9 @@ static FIRST_PRESENT_LOGGED: AtomicBool = AtomicBool::new(false);
 static SL_UNWRAP_LOGGED: AtomicBool = AtomicBool::new(false);
 static NON_DX12_LOGGED: AtomicBool = AtomicBool::new(false);
 static PHASE_B_LOGGED: AtomicBool = AtomicBool::new(false);
+static CRASH_DIAG_ONCE: Once = Once::new();
+static FATAL_EXC_LOGGED: AtomicBool = AtomicBool::new(false);
+static PREV_UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Exported sentinel so we never accidentally chain-load another copy of our own `dxgi.dll`.
 #[unsafe(no_mangle)]
@@ -151,6 +160,113 @@ fn current_exe_name() -> String {
         .unwrap_or_else(|| "<unknown>".into())
 }
 
+fn module_name_from_hmodule(hmod: *mut c_void) -> Option<String> {
+    if hmod.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize };
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    Some(
+        full.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&full)
+            .to_owned(),
+    )
+}
+
+fn module_name_and_offset(addr: usize) -> String {
+    if addr == 0 {
+        return "<null>".into();
+    }
+    let mut hmod: *mut c_void = std::ptr::null_mut();
+    let ok = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            addr as *const u16,
+            &mut hmod,
+        ) != 0
+    };
+    if ok && !hmod.is_null() {
+        let off = addr.saturating_sub(hmod as usize);
+        if let Some(name) = module_name_from_hmodule(hmod) {
+            return format!("{name}+0x{off:X}");
+        }
+    }
+    format!("0x{addr:X}")
+}
+
+/// Read-only, non-swallowing top-level crash logger: runs ONLY when an unhandled fatal exception
+/// (such as MSVC C++ `0xE06D7363` / `exit -529697949` or `0xC0000005`) is about to terminate
+/// `larp.exe`, records the exact faulting & throwing DLL to `M0_mod_menu.log`, and chains cleanly
+/// to any previously registered handler. Never intercepts handled VEH/SEH faults.
+unsafe extern "system" fn unhandled_exception_logger(ep: *const EXCEPTION_POINTERS) -> i32 {
+    if !ep.is_null() && !FATAL_EXC_LOGGED.swap(true, Ordering::AcqRel) {
+        let rec_ptr = unsafe { (*ep).ExceptionRecord };
+        if !rec_ptr.is_null() {
+            let rec = unsafe { &*rec_ptr };
+            let code = rec.ExceptionCode as u32;
+            let is_fatal = code == 0xE06D_7363 || (code & 0xC000_0000) == 0xC000_0000;
+            if is_fatal {
+                let addr = rec.ExceptionAddress as usize;
+                let where_s = module_name_and_offset(addr);
+                let mut extra = String::new();
+                // On x64 MSVC `_CxxThrowException`, `ExceptionInformation[3]` is the throwing HMODULE!
+                if code == 0xE06D_7363 && rec.NumberParameters >= 4 {
+                    let magic = rec.ExceptionInformation[0];
+                    let throw_hmod = rec.ExceptionInformation[3] as *mut c_void;
+                    if magic == 0x1993_0520
+                        && let Some(m) = module_name_from_hmodule(throw_hmod)
+                    {
+                        extra = format!(" throw_module={m}");
+                    }
+                }
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    proxy_log(&format!(
+                        "[M0 Mod Menu] FATAL unhandled exception 0x{code:08X} (exit {}) at {where_s}{extra}",
+                        code as i32
+                    ));
+                }));
+            }
+        }
+    }
+    let prev = PREV_UNHANDLED_FILTER.load(Ordering::Acquire);
+    if prev != 0 {
+        let f: unsafe extern "system" fn(*const EXCEPTION_POINTERS) -> i32 =
+            unsafe { std::mem::transmute(prev) };
+        unsafe { f(ep) }
+    } else {
+        0 // EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+fn install_crash_diagnostics() {
+    CRASH_DIAG_ONCE.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            let loc = info
+                .location()
+                .map(|l| format!("{}:{}", l.file(), l.line()))
+                .unwrap_or_else(|| "<unknown>".into());
+            let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = info.payload().downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "<non-string panic>".into()
+            };
+            proxy_log(&format!("[M0 Mod Menu] PANIC caught at {loc}: {msg}"));
+        }));
+        let prev: LPTOP_LEVEL_EXCEPTION_FILTER =
+            unsafe { SetUnhandledExceptionFilter(Some(unhandled_exception_logger)) };
+        if let Some(f) = prev {
+            PREV_UNHANDLED_FILTER.store(f as *const () as usize, Ordering::Release);
+        }
+    });
+}
+
 extern "system" fn init_real_dxgi_exports() {
     INIT_EXPORTS_ONCE.call_once(|| {
         let hmod = DLL_HMODULE.load(Ordering::Relaxed);
@@ -166,6 +282,7 @@ extern "system" fn init_real_dxgi_exports() {
                 }
             }
         }
+        install_crash_diagnostics();
 
         let mut sys = [0u16; 512];
         let n = unsafe { GetSystemDirectoryW(sys.as_mut_ptr(), sys.len() as u32) as usize };
@@ -218,8 +335,10 @@ extern "system" fn init_real_dxgi_exports() {
             }
         }
 
-        // Run Phase A BEFORE publishing atomic passthrough slots.
-        m0_mod_menu::on_dxgi_early_init(DLL_DIR.get().cloned());
+        // Run Phase A BEFORE publishing atomic passthrough slots (never unwind across FFI).
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            m0_mod_menu::on_dxgi_early_init(DLL_DIR.get().cloned());
+        }));
 
         let resolve = |name: &[u8]| -> usize {
             unsafe {
@@ -240,6 +359,7 @@ extern "system" fn init_real_dxgi_exports() {
         PASSTHRU_D3D10_GET_LAYERED_SZ.store(resolve(b"DXGID3D10GetLayeredDeviceSize\0"), Ordering::Release);
         PASSTHRU_D3D10_REG_LAYERS.store(resolve(b"DXGID3D10RegisterLayers\0"), Ordering::Release);
         PASSTHRU_DECLARE_REMOVAL.store(resolve(b"DXGIDeclareAdapterRemovalSupport\0"), Ordering::Release);
+        PASSTHRU_DISABLE_VBLANK.store(resolve(b"DXGIDisableVBlankVirtualization\0"), Ordering::Release);
         PASSTHRU_DUMP_JOURNAL.store(resolve(b"DXGIDumpJournal\0"), Ordering::Release);
         PASSTHRU_GET_DEBUG_IF1.store(resolve(b"DXGIGetDebugInterface1\0"), Ordering::Release);
         PASSTHRU_REPORT_ADAPTER.store(resolve(b"DXGIReportAdapterConfiguration\0"), Ordering::Release);
@@ -370,6 +490,7 @@ dxgi_passthru!(DXGID3D10CreateLayeredDevice, PASSTHRU_D3D10_CREATE_LAYERED);
 dxgi_passthru!(DXGID3D10GetLayeredDeviceSize, PASSTHRU_D3D10_GET_LAYERED_SZ);
 dxgi_passthru!(DXGID3D10RegisterLayers, PASSTHRU_D3D10_REG_LAYERS);
 dxgi_passthru!(DXGIDeclareAdapterRemovalSupport, PASSTHRU_DECLARE_REMOVAL);
+dxgi_passthru!(DXGIDisableVBlankVirtualization, PASSTHRU_DISABLE_VBLANK);
 dxgi_passthru!(DXGIDumpJournal, PASSTHRU_DUMP_JOURNAL);
 dxgi_passthru!(DXGIGetDebugInterface1, PASSTHRU_GET_DEBUG_IF1);
 dxgi_passthru!(DXGIReportAdapterConfiguration, PASSTHRU_REPORT_ADAPTER);
@@ -399,9 +520,11 @@ type CreateDxgiFactory2Fn =
     unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT;
 
 fn on_factory_created(fac: *mut c_void) {
-    let probed = probe_primary_gpu_from_factory(fac);
-    check_phase_b_injection(probed);
-    hook_factory_vtable(fac);
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let probed = probe_primary_gpu_from_factory(fac);
+        check_phase_b_injection(probed);
+        hook_factory_vtable(fac);
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -667,7 +790,12 @@ unsafe extern "system" fn hooked_create_swapchain(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.factory_create_sc.get(&vt_key).copied())
+        .and_then(|h| {
+            h.factory_create_sc
+                .get(&vt_key)
+                .or_else(|| h.factory_create_sc.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -704,7 +832,12 @@ unsafe extern "system" fn hooked_create_swapchain_for_hwnd(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.factory_create_sc_hwnd.get(&vt_key).copied())
+        .and_then(|h| {
+            h.factory_create_sc_hwnd
+                .get(&vt_key)
+                .or_else(|| h.factory_create_sc_hwnd.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -735,7 +868,12 @@ unsafe extern "system" fn hooked_create_swapchain_for_core_window(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.factory_create_sc_core.get(&vt_key).copied())
+        .and_then(|h| {
+            h.factory_create_sc_core
+                .get(&vt_key)
+                .or_else(|| h.factory_create_sc_core.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -765,7 +903,12 @@ unsafe extern "system" fn hooked_create_swapchain_for_composition(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.factory_create_sc_comp.get(&vt_key).copied())
+        .and_then(|h| {
+            h.factory_create_sc_comp
+                .get(&vt_key)
+                .or_else(|| h.factory_create_sc_comp.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -804,9 +947,12 @@ fn try_unwrap_streamline_owned(proxy_ptr: *mut c_void) -> Option<IUnknown> {
     };
     let mut native: *mut c_void = std::ptr::null_mut();
     let res = unsafe { f(proxy_ptr, &mut native) };
-    if res == 0 && !native.is_null() {
-        let owned = unsafe { IUnknown::from_raw(native) };
-        if native != proxy_ptr {
+    if res == 0 && !native.is_null() && native != proxy_ptr {
+        // Borrow and QueryInterface(IUnknown) for a balanced COM reference so we never
+        // prematurely Release() a non-AddRef'd or already-native Streamline interface!
+        if let Some(borrowed) = unsafe { IUnknown::from_raw_borrowed(&native) }
+            && let Ok(owned) = borrowed.cast::<IUnknown>()
+        {
             return Some(owned);
         }
     }
@@ -1014,6 +1160,12 @@ fn unwrap_queue(device_or_queue: *mut c_void) -> Option<ID3D12CommandQueue> {
 }
 
 fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        try_register_dx12_swapchain_inner(sc_raw, device_or_queue, hwnd);
+    }));
+}
+
+fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
     let Some(queue) = unwrap_queue(device_or_queue) else {
         if !NON_DX12_LOGGED.swap(true, Ordering::Relaxed) {
             proxy_log("[M0 Mod Menu] Skipped non-DX12 swapchain.");
@@ -1228,6 +1380,12 @@ fn transition_barrier(
 }
 
 fn composite_on_swapchain(sc_raw: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        composite_on_swapchain_inner(sc_raw);
+    }));
+}
+
+fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
     if !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed)
         && !FIRST_PRESENT_LOGGED.swap(true, Ordering::Relaxed)
     {
@@ -1429,7 +1587,12 @@ unsafe extern "system" fn hooked_present(
         vtable_hooks()
             .lock()
             .ok()
-            .and_then(|h| h.sc_present.get(&vt_key).copied())
+            .and_then(|h| {
+                h.sc_present
+                    .get(&vt_key)
+                    .or_else(|| h.sc_present.values().next())
+                    .copied()
+            })
             .unwrap_or(0)
     };
     if orig_ptr == 0 {
@@ -1463,7 +1626,12 @@ unsafe extern "system" fn hooked_present1(
         vtable_hooks()
             .lock()
             .ok()
-            .and_then(|h| h.sc_present1.get(&vt_key).copied())
+            .and_then(|h| {
+                h.sc_present1
+                    .get(&vt_key)
+                    .or_else(|| h.sc_present1.values().next())
+                    .copied()
+            })
             .unwrap_or(0)
     };
     if orig_ptr == 0 {
@@ -1485,12 +1653,14 @@ unsafe extern "system" fn hooked_present1(
 }
 
 fn drain_swapchain_before_resize(sc_raw: *mut c_void) {
-    if let Ok(mut reg) = swapchains().lock()
-        && let Some(key) = reg.resolve_key(sc_raw)
-        && let Some(ctx) = reg.ctxs.get(&key)
-    {
-        ctx.wait_idle();
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut reg) = swapchains().lock()
+            && let Some(key) = reg.resolve_key(sc_raw)
+            && let Some(ctx) = reg.ctxs.get(&key)
+        {
+            ctx.wait_idle();
+        }
+    }));
 }
 
 unsafe extern "system" fn hooked_resize_buffers(
@@ -1506,7 +1676,12 @@ unsafe extern "system" fn hooked_resize_buffers(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.sc_resize.get(&vt_key).copied())
+        .and_then(|h| {
+            h.sc_resize
+                .get(&vt_key)
+                .or_else(|| h.sc_resize.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -1530,7 +1705,12 @@ unsafe extern "system" fn hooked_resize_buffers1(
     let orig_ptr = vtable_hooks()
         .lock()
         .ok()
-        .and_then(|h| h.sc_resize1.get(&vt_key).copied())
+        .and_then(|h| {
+            h.sc_resize1
+                .get(&vt_key)
+                .or_else(|| h.sc_resize1.values().next())
+                .copied()
+        })
         .unwrap_or(0);
     if orig_ptr == 0 {
         return HRESULT(-2147467259i32);
@@ -1746,100 +1926,10 @@ unsafe extern "system" fn subclassed_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_DESTROY {
-        m0_mod_menu::on_game_window_destroyed(hwnd as usize);
-    }
-    let menu_open = m0_mod_menu::is_menu_open();
-    sync_larp_cursor_for_menu(hwnd, menu_open);
-
-    if msg == WM_LBUTTONUP && MOUSE_CONSUMED_L.swap(false, Ordering::Relaxed) {
-        return 0;
-    }
-    if msg == WM_RBUTTONUP && MOUSE_CONSUMED_R.swap(false, Ordering::Relaxed) {
-        return 0;
-    }
-    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
-        let vk = wparam as u32;
-        if take_vk_swallowed(vk) {
-            return 0;
-        }
-    }
-
-    let open_vk = m0_mod_menu::open_key_vk();
-    let wvk = wparam as u32;
-    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && wvk == open_vk {
-        let is_repeat = (lparam & (1 << 30)) != 0;
-        if !is_repeat || is_vk_swallowed(open_vk) {
-            mark_vk_swallowed(open_vk);
-        }
-        return 0;
-    }
-    // Swallow configured Trainer and Waypoint hotkeys on plain WM_KEYDOWN (never WM_SYSKEYDOWN so Alt+F4 still works!).
-    let trainer_vk = m0_mod_menu::trainer_key_vk();
-    let wp_vk = m0_mod_menu::waypoint_key_vk();
-    if msg == WM_KEYDOWN && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk)) {
-        let is_repeat = (lparam & (1 << 30)) != 0;
-        if !is_repeat || is_vk_swallowed(wvk) {
-            mark_vk_swallowed(wvk);
-        }
-        return 0;
-    }
-    if msg == WM_SYSCHAR && is_vk_swallowed(open_vk) {
-        return 0;
-    }
-
-    if !menu_open && msg == WM_MOUSEWHEEL {
-        let delta = ((wparam >> 16) as u16) as i16 as i32;
-        if m0_mod_menu::try_consume_telekinesis_wheel(delta) {
-            return 0;
-        }
-    }
-
-    if m0_mod_menu::is_menu_open() {
-        // Block Larp's Raw Input mouse camera look while Boost menu is open!
-        if msg == WM_INPUT {
-            return 0;
-        }
-        if msg == WM_MOUSEWHEEL {
-            let delta = ((wparam >> 16) as u16) as i16 as i32;
-            m0_mod_menu::push_mouse_wheel(delta);
-            return 0;
-        }
-        if msg == WM_MOUSEMOVE
-            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
-        {
-            m0_mod_menu::on_canvas_mouse_move(cx, cy);
-        }
-        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
-            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
-            && m0_mod_menu::on_canvas_mouse_click(cx, cy, false)
-        {
-            MOUSE_CONSUMED_L.store(true, Ordering::Relaxed);
-            return 0;
-        }
-        if matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
-            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
-            && m0_mod_menu::on_canvas_mouse_click(cx, cy, true)
-        {
-            MOUSE_CONSUMED_R.store(true, Ordering::Relaxed);
-            return 0;
-        }
-        if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP) {
-            return 0;
-        }
-        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
-            let vk = wparam as u32;
-            if is_menu_nav_vk(vk) {
-                let is_repeat = (lparam & (1 << 30)) != 0;
-                if !is_repeat || is_vk_swallowed(vk) {
-                    mark_vk_swallowed(vk);
-                }
-                return 0;
-            }
-        }
-        if matches!(msg, WM_CHAR | WM_SYSCHAR) {
-            return 0;
-        }
+    if let Ok(Some(handled)) = catch_unwind(AssertUnwindSafe(|| {
+        subclassed_wndproc_intercept(hwnd, msg, wparam, lparam)
+    })) {
+        return handled;
     }
 
     let key = hwnd as usize;
@@ -1859,6 +1949,110 @@ unsafe extern "system" fn subclassed_wndproc(
     } else {
         0
     }
+}
+
+fn subclassed_wndproc_intercept(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    if msg == WM_DESTROY {
+        m0_mod_menu::on_game_window_destroyed(hwnd as usize);
+    }
+    let menu_open = m0_mod_menu::is_menu_open();
+    sync_larp_cursor_for_menu(hwnd, menu_open);
+
+    if msg == WM_LBUTTONUP && MOUSE_CONSUMED_L.swap(false, Ordering::Relaxed) {
+        return Some(0);
+    }
+    if msg == WM_RBUTTONUP && MOUSE_CONSUMED_R.swap(false, Ordering::Relaxed) {
+        return Some(0);
+    }
+    if matches!(msg, WM_KEYUP | WM_SYSKEYUP) {
+        let vk = wparam as u32;
+        if take_vk_swallowed(vk) {
+            return Some(0);
+        }
+    }
+
+    let open_vk = m0_mod_menu::open_key_vk();
+    let wvk = wparam as u32;
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) && wvk == open_vk {
+        let is_repeat = (lparam & (1 << 30)) != 0;
+        if !is_repeat || is_vk_swallowed(open_vk) {
+            mark_vk_swallowed(open_vk);
+        }
+        return Some(0);
+    }
+    // Swallow configured Trainer and Waypoint hotkeys on plain WM_KEYDOWN (never WM_SYSKEYDOWN so Alt+F4 still works!).
+    let trainer_vk = m0_mod_menu::trainer_key_vk();
+    let wp_vk = m0_mod_menu::waypoint_key_vk();
+    if msg == WM_KEYDOWN && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk)) {
+        let is_repeat = (lparam & (1 << 30)) != 0;
+        if !is_repeat || is_vk_swallowed(wvk) {
+            mark_vk_swallowed(wvk);
+        }
+        return Some(0);
+    }
+    if msg == WM_SYSCHAR && is_vk_swallowed(open_vk) {
+        return Some(0);
+    }
+
+    if !menu_open && msg == WM_MOUSEWHEEL {
+        let delta = ((wparam >> 16) as u16) as i16 as i32;
+        if m0_mod_menu::try_consume_telekinesis_wheel(delta) {
+            return Some(0);
+        }
+    }
+
+    if m0_mod_menu::is_menu_open() {
+        // Block Larp's Raw Input mouse camera look while Boost menu is open!
+        if msg == WM_INPUT {
+            return Some(0);
+        }
+        if msg == WM_MOUSEWHEEL {
+            let delta = ((wparam >> 16) as u16) as i16 as i32;
+            m0_mod_menu::push_mouse_wheel(delta);
+            return Some(0);
+        }
+        if msg == WM_MOUSEMOVE
+            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
+        {
+            m0_mod_menu::on_canvas_mouse_move(cx, cy);
+        }
+        if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
+            && m0_mod_menu::on_canvas_mouse_click(cx, cy, false)
+        {
+            MOUSE_CONSUMED_L.store(true, Ordering::Relaxed);
+            return Some(0);
+        }
+        if matches!(msg, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK)
+            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
+            && m0_mod_menu::on_canvas_mouse_click(cx, cy, true)
+        {
+            MOUSE_CONSUMED_R.store(true, Ordering::Relaxed);
+            return Some(0);
+        }
+        if matches!(msg, WM_MBUTTONDOWN | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP) {
+            return Some(0);
+        }
+        if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            let vk = wparam as u32;
+            if is_menu_nav_vk(vk) {
+                let is_repeat = (lparam & (1 << 30)) != 0;
+                if !is_repeat || is_vk_swallowed(vk) {
+                    mark_vk_swallowed(vk);
+                }
+                return Some(0);
+            }
+        }
+        if matches!(msg, WM_CHAR | WM_SYSCHAR) {
+            return Some(0);
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -2053,11 +2247,13 @@ fn install_input_iat_hooks() {
                     || dll == "xinput1_3.dll"
                     || dll == "xinput9_1_0.dll";
                 if is_user32 || is_xinput {
-                    let oft_rva = if (*desc).original_first_thunk != 0 {
-                        (*desc).original_first_thunk as usize
-                    } else {
-                        (*desc).first_thunk as usize
-                    };
+                    // Never fall back to `first_thunk` at runtime — its entries are already resolved
+                    // function addresses, not name RVAs!
+                    if (*desc).original_first_thunk == 0 {
+                        desc = desc.add(1);
+                        continue;
+                    }
+                    let oft_rva = (*desc).original_first_thunk as usize;
                     let mut orig_thunk = (hmod + oft_rva) as *const u64;
                     let mut iat_thunk = (hmod + (*desc).first_thunk as usize) as *mut usize;
                     while *orig_thunk != 0 && *iat_thunk != 0 {

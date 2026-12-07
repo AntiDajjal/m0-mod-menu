@@ -220,6 +220,12 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     if !cfg.keep_drawn_pipelines {
         plan.push(("LARP_KEEP_DRAWN_PIPELINES", "0".into()));
     }
+    if cfg.keep_world_load {
+        plan.push(("LARP_KEEP_WORLD_LOAD", "1".into()));
+    }
+    if let Some(v) = cfg.descriptor_stripes.env_val() {
+        plan.push(("LARP_DESCRIPTOR_STRIPES", v.to_owned()));
+    }
     // Background shader compiler threads (`make.rs`) — leave unset on Auto so Larp uses
     // smart CPU+RAM scaling (100% logical cores on menu hold, 75% in-world!)
     if let Some(v) = cfg.preload_threads.env_val() {
@@ -297,6 +303,15 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
             plan.push(("LARP_REFLEX_SLEEP", "0".into()));
         }
     }
+    // Strictly vendor-safe AMD Radeon switches (LarpCity v1.2.4-amd; NEVER emitted on NVIDIA/Intel!)
+    if hw.is_amd {
+        if cfg.amd_antilag2 {
+            plan.push(("LARP_ANTILAG2", "1".into()));
+        }
+        if let Some(v) = cfg.fsr_fg_version.env_val() {
+            plan.push(("LARP_FSR_FG_VERSION", v.to_owned()));
+        }
+    }
     if cfg.keep_game_taa {
         plan.push(("LARP_KEEP_GAME_TAA", "1".into()));
     }
@@ -307,7 +322,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         plan.push(("LARP_COPY_MEMO", "1".into()));
     }
 
-    // Display, Borderless Flip, Aspect Stretch, HDR10, Mouse Camera, Keyboard Driving, HUDLESS FG, DualSense, Trainer
+    // Display, Borderless Flip, Tearing, Aspect Stretch, HDR10, Prompts, Mouse Camera, Keyboard Driving, HUDLESS FG, Pacing, DualSense, Trainer
     plan.push((
         "LARP_DISPLAY_MODE",
         cfg.display_mode.env_val().to_owned(),
@@ -321,12 +336,18 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
             plan.push(("LARP_BORDERLESS_EXACT", "1".into()));
         }
     }
+    if cfg.no_tearing {
+        plan.push(("LARP_NO_TEARING", "1".into()));
+    }
     if cfg.stretch_aspect {
         plan.push(("LARP_STRETCH", "1".into()));
     }
     if cfg.hdr_enabled {
         plan.push(("LARP_HDR", "1".into()));
         plan.push(("DARNER_HDR", "1".into()));
+    }
+    if cfg.prompts_mode != crate::config::PromptsModeOpt::Auto {
+        plan.push(("LARP_PROMPTS", cfg.prompts_mode.env_val().to_owned()));
     }
     if let Some(v) = cfg.mouse_camera.env_val() {
         plan.push(("LARP_MOUSE_CAMERA", v.to_owned()));
@@ -342,6 +363,9 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
     if !cfg.fg_pace_made {
         plan.push(("LARP_FG_PACE_MADE", "0".into()));
+    }
+    if cfg.even_pacing {
+        plan.push(("LARP_EVEN_PACING", "1".into()));
     }
     plan.push(("LARP_DS_TRIGGERS", u8::from(cfg.ds_triggers).to_string()));
     if cfg.trainer_compat {
@@ -416,6 +440,14 @@ pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionRep
             set_early("LARP_BORDERLESS_EXACT", "1", rep);
         }
     }
+    if cfg.no_tearing {
+        set_early("LARP_NO_TEARING", "1", rep);
+    } else {
+        remove_env_var("LARP_NO_TEARING");
+    }
+    if cfg.prompts_mode != crate::config::PromptsModeOpt::Auto {
+        set_early("LARP_PROMPTS", cfg.prompts_mode.env_val(), rep);
+    }
     set_early("LARP_CORES", cfg.cores_mode.env_val(), rep);
     set_early("LARP_DS_TRIGGERS", &u8::from(cfg.ds_triggers).to_string(), rep);
     if cfg.trainer_compat {
@@ -487,6 +519,24 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if cfg.keep_drawn_pipelines {
         remove_env_var("LARP_KEEP_DRAWN_PIPELINES");
+    }
+    if !cfg.keep_world_load {
+        remove_env_var("LARP_KEEP_WORLD_LOAD");
+    }
+    if cfg.descriptor_stripes.env_val().is_none() {
+        remove_env_var("LARP_DESCRIPTOR_STRIPES");
+    }
+    if !cfg.no_tearing {
+        remove_env_var("LARP_NO_TEARING");
+    }
+    if !cfg.even_pacing {
+        remove_env_var("LARP_EVEN_PACING");
+    }
+    if !hw.is_amd || !cfg.amd_antilag2 {
+        remove_env_var("LARP_ANTILAG2");
+    }
+    if !hw.is_amd || cfg.fsr_fg_version.env_val().is_none() {
+        remove_env_var("LARP_FSR_FG_VERSION");
     }
     let eff_kept_mips = if cfg.auto_vram_tuning {
         hw.recommended_kept_mips_mb()
@@ -647,6 +697,11 @@ pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
     if env_eq("LARP_OWNERLESS_VIEWS", "0") {
         warnings.push(
             "TRAP: LARP_OWNERLESS_VIEWS=0 disables v1.1.8's host RAM-leak cap (up to 16 GB/hr)!".into(),
+        );
+    }
+    if env_eq("LARP_RESIDENCY_PRIORITY", "0") || env_eq("LARP_RESIDENCY_PRIORITY", "off") {
+        warnings.push(
+            "WARN: LARP_RESIDENCY_PRIORITY=0 disables v1.2.4 WDDM VRAM residency priorities!".into(),
         );
     }
     if env_eq("LARP_PIPELINE_BLOBS", "0") {
@@ -828,16 +883,49 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
     let copy_memo_on = std::env::var("LARP_COPY_MEMO")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
-    let v120_caches_row = SwitchAuditRow {
-        key: "LARP_TEXTURE_AT_CACHE",
-        label: "v1.2.0 Lookup Caches",
-        live_value: match (tex_cache_on, copy_memo_on) {
-            (true, true) => "Tex + Copy ON".into(),
-            (true, false) => "Tex Cache ON".into(),
-            (false, true) => "Copy Memo ON".into(),
-            (false, false) => "Default (Off)".into(),
+    let world_load_on = std::env::var("LARP_KEEP_WORLD_LOAD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let stripes_val = std::env::var("LARP_DESCRIPTOR_STRIPES")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| s == "1" || s == "2");
+    let mut cache_parts: Vec<&str> = Vec::new();
+    if world_load_on {
+        cache_parts.push("WorldPSO");
+    }
+    if tex_cache_on {
+        cache_parts.push("Tex");
+    }
+    if copy_memo_on {
+        cache_parts.push("Copy");
+    }
+    if let Some(ref s) = stripes_val {
+        cache_parts.push(if s == "2" { "16K-Lock" } else { "1K-Lock" });
+    }
+    let v124_caches_row = SwitchAuditRow {
+        key: "LARP_KEEP_WORLD_LOAD",
+        label: "v1.2.4 Engine Caches",
+        live_value: if cache_parts.is_empty() {
+            "Default (Off)".into()
+        } else {
+            cache_parts.join(" + ")
         },
         optimal: true,
+    };
+
+    let residency_ok = !std::env::var("LARP_RESIDENCY_PRIORITY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+    let residency_row = SwitchAuditRow {
+        key: "LARP_RESIDENCY_PRIORITY",
+        label: "WDDM Residency Priority",
+        live_value: if residency_ok {
+            "ON (Default)".into()
+        } else {
+            "OFF (0)".into()
+        },
+        optimal: residency_ok,
     };
 
     vec![
@@ -845,9 +933,10 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         fg_row,
         fg_hudless_row,
         fast_paths_row,
+        residency_row,
         drawn_pso_row,
         shadow_fix_row,
-        v120_caches_row,
+        v124_caches_row,
         ownerless_row,
         rt_pool_row,
         borderless_flip_row,
@@ -1442,6 +1531,25 @@ fn detect_options_ini_schema(options_ini_path: &Path) -> OptionsIniSchema {
     }
 }
 
+fn is_valid_strict_stream_budget(v: &str) -> bool {
+    v == "default"
+        || (!v.is_empty()
+            && v.len() <= 7
+            && !v.starts_with('0')
+            && v.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_strict_fsr_fg_version(v: &str) -> bool {
+    if v == "default" {
+        return true;
+    }
+    let parts: Vec<&str> = v.split('.').collect();
+    (1..=3).contains(&parts.len())
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn sanitize_unsupported_options_lines(
     lines: &mut [String],
     allowed: &std::collections::HashSet<String>,
@@ -1449,15 +1557,38 @@ fn sanitize_unsupported_options_lines(
     let mut cleaned = 0usize;
     for line in lines.iter_mut() {
         let t = line.trim();
-        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
             continue;
         }
-        if let Some((k_raw, _)) = t.split_once('=') {
+        if t.starts_with('[') {
+            *line = format!("; [M0-cleaned unsupported section] {t}");
+            cleaned += 1;
+            continue;
+        }
+        if let Some((k_raw, v_raw)) = t.split_once('=') {
             let k = k_raw.trim().to_ascii_lowercase();
+            let v = v_raw
+                .split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             if !k.is_empty() && !allowed.contains(&k) {
                 *line = format!("; [M0-cleaned unsupported key] {t}");
                 cleaned += 1;
+            } else if k == "frame_rate" && !matches!(v.as_str(), "30" | "40" | "60") {
+                *line = "frame_rate = 60".to_owned();
+                cleaned += 1;
+            } else if k == "stream_budget" && !is_valid_strict_stream_budget(&v) {
+                *line = "stream_budget = default".to_owned();
+                cleaned += 1;
+            } else if k == "fsr_fg_version" && !is_valid_strict_fsr_fg_version(&v) {
+                *line = "fsr_fg_version = default".to_owned();
+                cleaned += 1;
             }
+        } else {
+            *line = format!("; [M0-cleaned malformed line] {t}");
+            cleaned += 1;
         }
     }
     cleaned
@@ -1600,9 +1731,15 @@ pub fn sync_options_ini_at(
             ("flight_mouse", "default".to_owned()),
             ("fg_hudless", "default".to_owned()),
             ("fg_pace_made", "default".to_owned()),
+            ("even_pacing", "0".to_owned()),
+            ("antilag2", "0".to_owned()),
+            ("fsr_fg_version", "default".to_owned()),
+            ("no_tearing", "0".to_owned()),
             ("keep_drawn_pipelines", "default".to_owned()),
+            ("keep_world_load", "0".to_owned()),
             ("texture_at_cache", "0".to_owned()),
             ("copy_memo", "0".to_owned()),
+            ("descriptor_stripes", "0".to_owned()),
             ("kept_mips_mb", "default".to_owned()),
             ("nvidia_shadow_replace", "default".to_owned()),
             ("reflex_sleep", "default".to_owned()),
@@ -1679,12 +1816,32 @@ pub fn sync_options_ini_at(
                 "fg_pace_made",
                 if cfg.fg_pace_made { "default" } else { "0" }.to_owned(),
             ),
+            ("even_pacing", u8::from(cfg.even_pacing).to_string()),
+            (
+                "antilag2",
+                if hw.is_amd && cfg.amd_antilag2 { "1" } else { "0" }.to_owned(),
+            ),
+            (
+                "fsr_fg_version",
+                if hw.is_amd {
+                    cfg.fsr_fg_version.ini_val()
+                } else {
+                    "default"
+                }
+                .to_owned(),
+            ),
+            ("no_tearing", u8::from(cfg.no_tearing).to_string()),
             (
                 "keep_drawn_pipelines",
                 if cfg.keep_drawn_pipelines { "default" } else { "0" }.to_owned(),
             ),
+            ("keep_world_load", u8::from(cfg.keep_world_load).to_string()),
             ("texture_at_cache", u8::from(cfg.texture_at_cache).to_string()),
             ("copy_memo", u8::from(cfg.copy_memo).to_string()),
+            (
+                "descriptor_stripes",
+                cfg.descriptor_stripes.ini_val().to_owned(),
+            ),
             ("kept_mips_mb", kept_mips_str),
             (
                 "nvidia_shadow_replace",
@@ -2408,6 +2565,146 @@ foreach ($line in Get-Content $Ini) {
                 "Unexpected unsupported key written to strict options.ini: {line}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larpcity_v124_and_v124_amd_strict_launch_ps1_and_vendor_safety() {
+        let dir = std::env::temp_dir().join(format!(
+            "m0_larpcity_v124_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // 1. Exact LarpCity v1.2.4 (Windows NVIDIA) inline strict $opt launch.ps1
+        let v124_nv_launch = r#"
+$opt = @{ frame_rate = '60'; stream_budget = 'default' }
+if (Test-Path $ini) {
+    foreach ($line in Get-Content $ini) {
+        if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
+        $opt[$k] = $v
+    }
+}
+"#;
+        std::fs::write(bin_dir.join("launch.ps1"), v124_nv_launch).unwrap();
+        let opt_path = dir.join("options.ini");
+        std::fs::write(
+            &opt_path,
+            "; Legacy v1.2.3 options.ini\r\nframe_rate = default\r\nstream_budget = default\r\nalias_share = 0\r\npipeline_wait_ms = 8\r\nfsr_fg_version = 3.1\r\n",
+        )
+        .unwrap();
+
+        let cleaned = repair_options_ini_at(&opt_path).unwrap();
+        assert_eq!(cleaned, 4);
+        let repaired_nv = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(repaired_nv.contains("frame_rate = 60"));
+
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C02,
+            vram_mb: 16_384,
+        });
+        let mut cfg_nv = BoostConfig::for_hardware(&hw_nv);
+        cfg_nv.keep_world_load = true;
+        cfg_nv.descriptor_stripes = crate::config::DescriptorStripesMode::Medium1024;
+        cfg_nv.no_tearing = true;
+        cfg_nv.even_pacing = true;
+        cfg_nv.cores_mode = crate::config::CoresMode::Ccd;
+        cfg_nv.prompts_mode = crate::config::PromptsModeOpt::PlayStation;
+        // Even if AMD toggles were flipped in config, NVIDIA must NEVER emit AMD-only env vars!
+        cfg_nv.amd_antilag2 = true;
+        cfg_nv.fsr_fg_version = crate::config::FsrFgVersionMode::V31;
+
+        let plan_nv = build_switch_plan(&cfg_nv, &hw_nv);
+        assert!(plan_nv.contains(&("LARP_KEEP_WORLD_LOAD", "1".into())));
+        assert!(plan_nv.contains(&("LARP_DESCRIPTOR_STRIPES", "1".into())));
+        assert!(plan_nv.contains(&("LARP_NO_TEARING", "1".into())));
+        assert!(plan_nv.contains(&("LARP_EVEN_PACING", "1".into())));
+        assert!(plan_nv.contains(&("LARP_CORES", "ccd".into())));
+        assert!(plan_nv.contains(&("LARP_PROMPTS", "playstation".into())));
+        assert!(!plan_nv.iter().any(|(k, _)| *k == "LARP_ANTILAG2"));
+        assert!(!plan_nv.iter().any(|(k, _)| *k == "LARP_FSR_FG_VERSION"));
+
+        sync_options_ini_at(&opt_path, &cfg_nv, &hw_nv).unwrap();
+        let nv_ini = std::fs::read_to_string(&opt_path).unwrap();
+        for line in nv_ini.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+                continue;
+            }
+            let k = t.split_once('=').unwrap().0.trim().to_ascii_lowercase();
+            assert!(
+                matches!(k.as_str(), "frame_rate" | "stream_budget"),
+                "Unexpected key in LarpCity v1.2.4 NVIDIA options.ini: {line}"
+            );
+        }
+
+        // 2. Exact LarpCity v1.2.4-amd inline strict $opt launch.ps1 (adds fsr_fg_version!)
+        let v124_amd_launch = r#"
+$opt = @{ frame_rate = '60'; stream_budget = 'default'; fsr_fg_version = 'default' }
+if (Test-Path $ini) {
+    foreach ($line in Get-Content $ini) {
+        if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
+        $opt[$k] = $v
+    }
+}
+"#;
+        std::fs::write(bin_dir.join("launch.ps1"), v124_amd_launch).unwrap();
+
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 9070 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            vram_mb: 16_384,
+        });
+        let mut cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        cfg_amd.keep_world_load = true;
+        cfg_amd.descriptor_stripes = crate::config::DescriptorStripesMode::High16384;
+        cfg_amd.no_tearing = true;
+        cfg_amd.even_pacing = true;
+        cfg_amd.amd_antilag2 = true;
+        cfg_amd.fsr_fg_version = crate::config::FsrFgVersionMode::V31;
+
+        let plan_amd = build_switch_plan(&cfg_amd, &hw_amd);
+        assert!(plan_amd.contains(&("LARP_KEEP_WORLD_LOAD", "1".into())));
+        assert!(plan_amd.contains(&("LARP_DESCRIPTOR_STRIPES", "2".into())));
+        assert!(plan_amd.contains(&("LARP_NO_TEARING", "1".into())));
+        assert!(plan_amd.contains(&("LARP_EVEN_PACING", "1".into())));
+        assert!(plan_amd.contains(&("LARP_ANTILAG2", "1".into())));
+        assert!(plan_amd.contains(&("LARP_FSR_FG_VERSION", "3.1".into())));
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_DLSS_PRESET"));
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_NVIDIA_SHADOW_REPLACE"));
+
+        sync_options_ini_at(&opt_path, &cfg_amd, &hw_amd).unwrap();
+        let amd_ini = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(amd_ini.contains("fsr_fg_version = 3.1"));
+        assert!(amd_ini.contains("stream_budget = 3000"));
+        for line in amd_ini.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+                continue;
+            }
+            let k = t.split_once('=').unwrap().0.trim().to_ascii_lowercase();
+            assert!(
+                matches!(k.as_str(), "frame_rate" | "stream_budget" | "fsr_fg_version"),
+                "Unexpected key in LarpCity v1.2.4-amd options.ini: {line}"
+            );
+        }
+
+        // 3. Verify LARP_RESIDENCY_PRIORITY=0 warning in detect_env_traps
+        set_env_var("LARP_RESIDENCY_PRIORITY", "0");
+        assert!(
+            detect_env_traps(&hw_nv)
+                .iter()
+                .any(|w| w.contains("LARP_RESIDENCY_PRIORITY"))
+        );
+        remove_env_var("LARP_RESIDENCY_PRIORITY");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
