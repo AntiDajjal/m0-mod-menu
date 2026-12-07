@@ -1591,7 +1591,10 @@ fn install_hwnd_subclass(hwnd: HWND) {
 }
 
 fn is_menu_nav_vk(vk: u32) -> bool {
+    let wp = m0_mod_menu::waypoint_key_vk();
     vk == m0_mod_menu::open_key_vk()
+        || vk == m0_mod_menu::trainer_key_vk()
+        || (wp != 0 && vk == wp)
         || matches!(
             vk,
             0x09 | 0x21
@@ -1611,8 +1614,6 @@ fn is_menu_nav_vk(vk: u32) -> bool {
                 | 0x65
                 | 0x66
                 | 0x68
-                | 0x73
-                | 0x75
         )
 }
 
@@ -1756,8 +1757,10 @@ unsafe extern "system" fn subclassed_wndproc(
         }
         return 0;
     }
-    // Swallow F4 (Built-In Trainer) and F6 (Waypoint TP) on plain WM_KEYDOWN (never WM_SYSKEYDOWN so Alt+F4 still works!).
-    if msg == WM_KEYDOWN && matches!(wvk, 0x73 | 0x75) {
+    // Swallow configured Trainer and Waypoint hotkeys on plain WM_KEYDOWN (never WM_SYSKEYDOWN so Alt+F4 still works!).
+    let trainer_vk = m0_mod_menu::trainer_key_vk();
+    let wp_vk = m0_mod_menu::waypoint_key_vk();
+    if msg == WM_KEYDOWN && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk)) {
         let is_repeat = (lparam & (1 << 30)) != 0;
         if !is_repeat || is_vk_swallowed(wvk) {
             mark_vk_swallowed(wvk);

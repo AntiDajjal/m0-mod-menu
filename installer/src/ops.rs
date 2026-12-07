@@ -1,7 +1,83 @@
 //! Self-contained M0 Mod Menu installation, uninstallation, payload verification,
-//! and automatic Larp folder discovery (zero external scripts or dependencies).
+//! hotkey configuration, and automatic Larp folder discovery (zero external scripts or dependencies).
 
 use std::path::{Path, PathBuf};
+
+use m0_mod_menu::config::{BoostConfig, HardwareProfile, vk_display_name};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotkeySettings {
+    pub open_vk: u32,
+    pub trainer_vk: u32,
+    pub waypoint_vk: u32,
+    pub auto_check_updates: bool,
+}
+
+impl Default for HotkeySettings {
+    fn default() -> Self {
+        Self {
+            open_vk: 0x2D,     // Insert
+            trainer_vk: 0x73,  // F4
+            waypoint_vk: 0x75, // F6
+            auto_check_updates: true,
+        }
+    }
+}
+
+/// Loads saved hotkeys & auto-update preference from `Larp\M0ModMenu\M0Config.ini` if present.
+pub fn load_hotkeys_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> HotkeySettings {
+    let ini = larp_dir.join("M0ModMenu").join("M0Config.ini");
+    if !ini.is_file() {
+        return HotkeySettings::default();
+    }
+    let cfg = BoostConfig::load_from_file(&ini, hw);
+    HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        auto_check_updates: cfg.auto_check_updates,
+    }
+}
+
+/// Saves hotkeys & auto-update toggle into `Larp\M0ModMenu\M0Config.ini` (preserving all existing
+/// tuned settings, or creating a hardware-auto-tuned config if none exists yet).
+pub fn save_hotkeys_to_larp(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<(HotkeySettings, String), String> {
+    let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find bin\\larp.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = larp_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed to save {}: {e}", m0_dir.join("M0Config.ini").display()))?;
+    let sanitized = HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        auto_check_updates: cfg.auto_check_updates,
+    };
+    let summary = format!(
+        "Saved keybinds & updater -> {}  (Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Update={})",
+        saved_path.display(),
+        vk_display_name(sanitized.open_vk),
+        vk_display_name(sanitized.trainer_vk),
+        vk_display_name(sanitized.waypoint_vk),
+        if sanitized.auto_check_updates { "ON" } else { "OFF" }
+    );
+    Ok((sanitized, summary))
+}
 
 mod meta {
     include!(concat!(env!("OUT_DIR"), "/payload_meta.rs"));
@@ -183,8 +259,12 @@ pub fn is_m0_installed(larp_dir: &Path) -> bool {
     dll.is_file() && is_m0_proxy_dll(&dll)
 }
 
-/// Installs or updates M0 Mod Menu cleanly into `larp_dir`.
-pub fn install_m0(raw_path: &Path) -> Result<Vec<String>, String> {
+/// Installs or updates M0 Mod Menu cleanly into `larp_dir` and saves configured hotkeys/updater.
+pub fn install_m0(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
     let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
         format!(
             "Could not find bin\\larp.exe inside:\r\n{}\r\n\r\nPlease select your Larp folder (or the GTA VI folder containing Larp\\).",
@@ -256,8 +336,17 @@ pub fn install_m0(raw_path: &Path) -> Result<Vec<String>, String> {
         log.push("Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into());
     }
 
+    // Write configured hotkeys + hardware-auto-tuned M0Config.ini (preserving any existing user config!)
+    let (saved_hk, hk_msg) = save_hotkeys_to_larp(&larp_dir, hw, hk)?;
+    log.push(hk_msg);
+
     log.push("READY! Launch Larp normally — M0 auto-tunes on first launch.".into());
-    log.push("Hotkeys: [Insert] M0 Menu  |  [F4] GTA VI Trainer  |  [Tab] Switch  |  [F6] Waypoint".into());
+    log.push(format!(
+        "Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
+        vk_display_name(saved_hk.open_vk),
+        vk_display_name(saved_hk.trainer_vk),
+        vk_display_name(saved_hk.waypoint_vk),
+    ));
     Ok(log)
 }
 
@@ -345,9 +434,28 @@ mod tests {
         // Normalize works from parent folder too!
         assert_eq!(normalize_larp_dir(&tmp), Some(larp.clone()));
 
-        let ilog = install_m0(&tmp).expect("install M0");
+        let hw = HardwareProfile::default();
+        let custom_hk = HotkeySettings {
+            open_vk: 0x24,     // Home
+            trainer_vk: 0x7A,  // F11
+            waypoint_vk: 0x7B, // F12
+            auto_check_updates: false,
+        };
+        let ilog = install_m0(&tmp, &hw, custom_hk).expect("install M0");
         assert!(!ilog.is_empty());
         assert!(is_m0_installed(&larp));
+        assert_eq!(load_hotkeys_from_larp(&larp, &hw), custom_hk);
+
+        // Standalone hotkey update persists cleanly without reinstalling
+        let updated_hk = HotkeySettings {
+            open_vk: 0x2D,    // Insert
+            trainer_vk: 0x72, // F3
+            waypoint_vk: 0x00, // Off
+            auto_check_updates: true,
+        };
+        let (saved_hk, _) = save_hotkeys_to_larp(&larp, &hw, updated_hk).expect("save hotkeys");
+        assert_eq!(saved_hk, updated_hk);
+        assert_eq!(load_hotkeys_from_larp(&larp, &hw), updated_hk);
         assert_eq!(
             std::fs::read(larp.join("bin").join("dxgi_chain.dll")).unwrap(),
             b"MZthirdparty-reshade"

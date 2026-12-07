@@ -1968,6 +1968,9 @@ pub struct BoostConfig {
 
     // --- UI & Input ---
     pub open_vk: u32,
+    pub trainer_vk: u32,
+    pub waypoint_vk: u32,
+    pub auto_check_updates: bool,
     pub quick_hotkeys: bool,
     pub mouse_nav: bool,
     pub theme: ThemeId,
@@ -2072,7 +2075,10 @@ impl BoostConfig {
             },
             auto_tuned_vram_mb: hw.vram_mb,
 
-            open_vk: 0x2D, // Insert (zero collision with Trainer F4, Protag Swap F5, Waypoint F6, Larp F7-F10!)
+            open_vk: 0x2D,    // Insert (zero collision with Larp F7-F10!)
+            trainer_vk: 0x73, // F4 (Built-In GTA VI Trainer)
+            waypoint_vk: 0x75, // F6 (Instant Waypoint Teleport, 0 = Off)
+            auto_check_updates: true,
             quick_hotkeys: true,
             mouse_nav: true,
             theme: ThemeId::M0Neon,
@@ -2160,6 +2166,9 @@ impl BoostConfig {
     /// Re-runs full hardware auto-tuning while preserving personal UI & input preferences.
     pub fn apply_hardware_auto_tune(&mut self, hw: &HardwareProfile) {
         let keep_vk = self.open_vk;
+        let keep_trainer_vk = self.trainer_vk;
+        let keep_wp_vk = self.waypoint_vk;
+        let keep_upd = self.auto_check_updates;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
@@ -2176,6 +2185,9 @@ impl BoostConfig {
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
+        self.trainer_vk = keep_trainer_vk;
+        self.waypoint_vk = keep_wp_vk;
+        self.auto_check_updates = keep_upd;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
@@ -2199,6 +2211,9 @@ impl BoostConfig {
 
     pub fn apply_preset(&mut self, preset: SmartPreset, hw: &HardwareProfile) {
         let keep_vk = self.open_vk;
+        let keep_trainer_vk = self.trainer_vk;
+        let keep_wp_vk = self.waypoint_vk;
+        let keep_upd = self.auto_check_updates;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
@@ -2238,6 +2253,9 @@ impl BoostConfig {
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
+        self.trainer_vk = keep_trainer_vk;
+        self.waypoint_vk = keep_wp_vk;
+        self.auto_check_updates = keep_upd;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
@@ -2396,13 +2414,22 @@ impl BoostConfig {
     }
 
     pub fn sanitize_guardrails(&mut self) {
-        // Avoid colliding with Built-In Trainer (F4), Protagonist Swap (F5), Waypoint TP (F6),
-        // and Larp's own F7 (First-Person), F8 (Auto-Center), F9 (Perf Overlay), F10 (Settings)!
-        if self.open_vk < 0x08
-            || self.open_vk > 0xFE
-            || matches!(self.open_vk, 0x73 | 0x74 | 0x75 | 0x76 | 0x77 | 0x78 | 0x79)
+        // Reserve Larp native keys (F5, F7..F10) and prevent duplicate bindings across the 3 hotkeys!
+        if !is_safe_hotkey_vk(self.trainer_vk, false) {
+            self.trainer_vk = 0x73; // F4
+        }
+        if !is_safe_hotkey_vk(self.waypoint_vk, true) || self.waypoint_vk == self.trainer_vk {
+            self.waypoint_vk = if self.trainer_vk != 0x75 { 0x75 } else { 0x00 };
+        }
+        if !is_safe_hotkey_vk(self.open_vk, false)
+            || self.open_vk == self.trainer_vk
+            || (self.waypoint_vk != 0 && self.open_vk == self.waypoint_vk)
         {
-            self.open_vk = 0x2D;
+            self.open_vk = OPEN_VK_CHOICES
+                .iter()
+                .copied()
+                .find(|&k| k != self.trainer_vk && k != self.waypoint_vk)
+                .unwrap_or(0x2D);
         }
         self.render_thread_priority = self.render_thread_priority.clamp(-1, 2);
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
@@ -2508,6 +2535,9 @@ impl BoostConfig {
             F10PictureTarget::from_u32(get_u32("f10_picture_target", cfg.f10_picture_target as u32));
 
         cfg.open_vk = get_u32("open_vk", cfg.open_vk);
+        cfg.trainer_vk = get_u32("trainer_vk", cfg.trainer_vk);
+        cfg.waypoint_vk = get_u32("waypoint_vk", cfg.waypoint_vk);
+        cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
         cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
         cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
         if let Some(t) = map.get("theme") {
@@ -2653,6 +2683,9 @@ impl BoostConfig {
              \r\n\
              [UI]\r\n\
              open_vk=0x{:02X}\r\n\
+             trainer_vk=0x{:02X}\r\n\
+             waypoint_vk=0x{:02X}\r\n\
+             auto_check_updates={}\r\n\
              quick_hotkeys={}\r\n\
              mouse_nav={}\r\n\
              theme={}\r\n\
@@ -2743,6 +2776,9 @@ impl BoostConfig {
             self.active_profile.to_ini_str(),
             self.f10_picture_target as u32,
             self.open_vk,
+            self.trainer_vk,
+            self.waypoint_vk,
+            b_u8(self.auto_check_updates),
             b_u8(self.quick_hotkeys),
             b_u8(self.mouse_nav),
             self.theme.name(),
@@ -2863,25 +2899,183 @@ fn b_u8(v: bool) -> u8 {
     u8::from(v)
 }
 
+/// Returns `true` when `vk` is a safe keyboard hotkey (never collides with mouse buttons,
+/// modifiers, arrow/menu nav keys, WASD movement, or Larp's reserved `F5` / `F7..F10`).
+pub fn is_safe_hotkey_vk(vk: u32, allow_off: bool) -> bool {
+    if vk == 0 {
+        return allow_off;
+    }
+    if !(0x08..=0xFE).contains(&vk) {
+        return false;
+    }
+    // Block Larp native / system / navigation / WASD keys
+    !matches!(
+        vk,
+        0x08 | 0x09 | 0x0D | 0x10..=0x12 | 0x1B | 0x20 | 0x25..=0x28 | 0x5B | 0x5C
+            | 0x41 | 0x44 | 0x53 | 0x57 // A, D, S, W
+            | 0x74 | 0x76 | 0x77 | 0x78 | 0x79 // F5, F7, F8, F9, F10
+            | 0xA0..=0xA5 // L/R Shift, Ctrl, Alt
+    )
+}
+
 pub fn vk_display_name(vk: u32) -> &'static str {
     match vk {
-        0x2D => "Insert",
-        0x24 => "Home",
-        0x23 => "End",
+        0x00 => "Off",
+        0x13 => "Pause",
         0x21 => "PgUp",
         0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x30 => "0",
+        0x31 => "1",
+        0x32 => "2",
+        0x33 => "3",
+        0x34 => "4",
+        0x35 => "5",
+        0x36 => "6",
+        0x37 => "7",
+        0x38 => "8",
+        0x39 => "9",
+        0x41 => "A",
+        0x42 => "B",
+        0x43 => "C",
+        0x44 => "D",
+        0x45 => "E",
+        0x46 => "F",
+        0x47 => "G",
+        0x48 => "H",
+        0x49 => "I",
+        0x4A => "J",
+        0x4B => "K",
+        0x4C => "L",
+        0x4D => "M",
+        0x4E => "N",
+        0x4F => "O",
+        0x50 => "P",
+        0x51 => "Q",
+        0x52 => "R",
+        0x53 => "S",
+        0x54 => "T",
+        0x55 => "U",
+        0x56 => "V",
+        0x57 => "W",
+        0x58 => "X",
+        0x59 => "Y",
+        0x5A => "Z",
+        0x60 => "Num 0",
+        0x61 => "Num 1",
+        0x62 => "Num 2",
+        0x63 => "Num 3",
+        0x64 => "Num 4",
+        0x65 => "Num 5",
+        0x66 => "Num 6",
+        0x67 => "Num 7",
+        0x68 => "Num 8",
+        0x69 => "Num 9",
+        0x6A => "Num *",
+        0x6B => "Num +",
+        0x6D => "Num -",
+        0x6E => "Num .",
+        0x6F => "Num /",
+        0x70 => "F1",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
         0x75 => "F6",
         0x76 => "F7",
         0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "~",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         _ => "Custom",
     }
 }
 
-/// Safe hotkeys that NEVER conflict with Built-In Trainer (F4), Protagonist Swap (F5),
-/// Waypoint Teleport (F6), or Larp's F7..F10.
-pub const OPEN_VK_CHOICES: &[u32] = &[0x2D, 0x24, 0x23, 0x21, 0x22, 0x7A, 0x7B];
+/// Parses a human-readable key name (`Insert`, `Home`, `F4`, `F11`, `Num*`, `M`, `Off`, `0x2D`)
+/// into a Win32 virtual-key code.
+pub fn parse_hotkey_name(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    match s.to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "off" | "none" | "disabled" => Some(0x00),
+        "pause" | "break" => Some(0x13),
+        "pgup" | "pageup" => Some(0x21),
+        "pgdn" | "pagedown" => Some(0x22),
+        "end" => Some(0x23),
+        "home" => Some(0x24),
+        "ins" | "insert" => Some(0x2D),
+        "del" | "delete" => Some(0x2E),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f6" => Some(0x75),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        "num0" | "numpad0" => Some(0x60),
+        "num1" | "numpad1" => Some(0x61),
+        "num2" | "numpad2" => Some(0x62),
+        "num3" | "numpad3" => Some(0x63),
+        "num4" | "numpad4" => Some(0x64),
+        "num5" | "numpad5" => Some(0x65),
+        "num6" | "numpad6" => Some(0x66),
+        "num7" | "numpad7" => Some(0x67),
+        "num8" | "numpad8" => Some(0x68),
+        "num9" | "numpad9" => Some(0x69),
+        "num*" | "nummul" | "multiply" => Some(0x6A),
+        "num+" | "numadd" | "add" => Some(0x6B),
+        "num-" | "numsub" | "subtract" => Some(0x6D),
+        "num." | "decimal" => Some(0x6E),
+        "num/" | "numdiv" | "divide" => Some(0x6F),
+        "~" | "`" | "tilde" => Some(0xC0),
+        "[" => Some(0xDB),
+        "]" => Some(0xDD),
+        "\\" => Some(0xDC),
+        "=" => Some(0xBB),
+        "-" => Some(0xBD),
+        other if other.len() == 1 => {
+            let b = other.as_bytes()[0].to_ascii_uppercase();
+            if b.is_ascii_alphanumeric() {
+                Some(u32::from(b))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Safe hotkeys for M0 Mod Menu (Boost) that never conflict with Larp's F5/F7..F10.
+pub const OPEN_VK_CHOICES: &[u32] = &[
+    0x2D, 0x24, 0x23, 0x21, 0x22, 0x70, 0x71, 0x72, 0x7A, 0x7B, 0x6A, 0x6D, 0xC0,
+];
+
+/// Safe hotkeys for Built-In GTA VI Trainer.
+pub const TRAINER_VK_CHOICES: &[u32] = &[
+    0x73, 0x70, 0x71, 0x72, 0x7A, 0x7B, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x6A, 0x6D,
+];
+
+/// Safe hotkeys for Instant Waypoint Teleport (`0x00` = Off).
+pub const WAYPOINT_VK_CHOICES: &[u32] = &[
+    0x75, 0x70, 0x71, 0x72, 0x7A, 0x7B, 0x24, 0x23, 0x21, 0x22, 0x6F, 0x6B, 0x00,
+];
 
 static BASE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -2955,12 +3149,26 @@ mod tests {
             ActiveProfile::Template(SmartPreset::SmartBalanced)
         );
         assert_eq!(cfg.theme, ThemeId::M0Neon);
-        // F4..F10 (Trainer, Protagonist Swap, Waypoint TP, Larp native) must be sanitized back to Insert (0x2D)!
+        // F4..F10 (Trainer, Larp native, Waypoint TP) must not collide with open_vk!
         for reserved in [0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79] {
             cfg.open_vk = reserved;
             cfg.sanitize_guardrails();
             assert_eq!(cfg.open_vk, 0x2D);
         }
+        // Custom trainer/waypoint hotkeys & auto-update toggle roundtrip cleanly
+        assert_eq!(parse_hotkey_name("Insert"), Some(0x2D));
+        assert_eq!(parse_hotkey_name("F11"), Some(0x7A));
+        assert_eq!(parse_hotkey_name("Off"), Some(0x00));
+        assert_eq!(parse_hotkey_name("m"), Some(0x4D));
+        assert_eq!(vk_display_name(0x4D), "M");
+        cfg.open_vk = 0x24; // Home
+        cfg.trainer_vk = 0x7A; // F11
+        cfg.waypoint_vk = 0x7B; // F12
+        cfg.auto_check_updates = false;
+        cfg.sanitize_guardrails();
+        assert_eq!(cfg.open_vk, 0x24);
+        assert_eq!(cfg.trainer_vk, 0x7A);
+        assert_eq!(cfg.waypoint_vk, 0x7B);
 
         cfg.mark_custom_tweak();
         assert_eq!(cfg.active_profile, ActiveProfile::Custom);
@@ -2988,6 +3196,10 @@ mod tests {
         assert!(BoostConfig::slot_exists(&dir, 2));
         let slot2 = BoostConfig::load_custom_slot(&dir, 2, &hw).expect("load slot 2");
         assert_eq!(slot2.active_profile, ActiveProfile::CustomSlot(2));
+        assert_eq!(slot2.open_vk, 0x24);
+        assert_eq!(slot2.trainer_vk, 0x7A);
+        assert_eq!(slot2.waypoint_vk, 0x7B);
+        assert!(!slot2.auto_check_updates);
         assert_eq!(slot2.fps_cap, 45);
         assert_eq!(slot2.pipeline_wait_ms, 12);
         assert_eq!(slot2.compiler_throttle, CompilerThrottle::WarmupBoost);

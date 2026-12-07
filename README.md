@@ -16,16 +16,17 @@
 </p>
 
 <p align="center">
-  <code>v1.0.0</code> • <code>One-Click .EXE Installer</code> • <code>Pure Rust DX12 Proxy</code> • <code>Zero Copyrighted Game Assets</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.1.0</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
 
 ## Why M0 Mod Menu?
 
-> **Drop it in, launch GTA 6 (Larp), and play.** M0 automatically detects your exact GPU, VRAM, CPU cores, RAM, and monitor refresh rate on first launch — tuning Larp's DX12 engine, DLSS 4.5 / DLSS 5 / FSR upscaling & Frame Gen, DirectStorage NVMe streaming, and thread priorities while putting a full **GTA 6 Trainer + Live Vehicle Showroom + Protagonist Swap** on `[F4]` and `[Insert]`.
+> **Drop it in, launch GTA 6 (Larp), and play.** M0 automatically detects your exact GPU, VRAM, CPU cores, RAM, and monitor refresh rate on first launch — tuning Larp's DX12 engine, DLSS 4.5 / DLSS 5 / FSR upscaling & Frame Gen, DirectStorage NVMe streaming, and thread priorities while putting a full **GTA 6 Trainer + Live Vehicle Showroom + Protagonist Swap** on customizable hotkeys (`[F4]` and `[Insert]` by default).
 
 - **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
+- **Built-In GitHub Auto-Update Checker & Keybind Setup EXE** — Both **`M0-Mod-Menu-Setup.exe`** and the in-game overlay automatically check [GitHub Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) in the background (native Windows WinHTTP, zero bloat, offline-safe, toggleable). Customize your **Menu**, **Trainer**, and **Waypoint Teleport** hotkeys directly from **`M0-Mod-Menu-Setup.exe`** (click-to-bind) or live in-game!
 - **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
 - **100% Vendor-Safe (NVIDIA, AMD & Intel)** — Automatically selects DLSS vs FSR, native DLSS-G / Blackwell MFG vs FSR Frame Gen, Reflex Boost vs Off, and Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel GPUs. Never injects NVIDIA-only switches on AMD Radeon or Intel Arc systems.
 - **Built-In GTA 6 Trainer (`[F4]`)** — Full in-overlay trainer with mouse, keyboard, and gamepad navigation: Player & Superpowers, Story Cash, Vehicle Spawner & Customs, Weapons & 18 Fun Guns, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos, plus full-pool Reset/Unfreeze/NPC reaction recovery.
@@ -58,19 +59,20 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 ## Quick Install
 
-### Option 1 — Native Windows Installer (Recommended)
-1. Download **`M0-Mod-Menu-Setup.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) *(single self-contained `.exe` — no `.cmd`, `.ps1`, or `.sh` scripts needed)*.
+### Option 1 — Native Windows Installer & Keybind Tool (Recommended)
+1. Download **`M0-Mod-Menu-Setup.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) *(single self-contained `.exe` — no `.cmd`, `.ps1`, or `.sh` scripts needed; the game does **not** need to be running)*.
 2. Double-click **`M0-Mod-Menu-Setup.exe`**:
-   - Automatically detects your GPU, VRAM, CPU, RAM & monitor and previews your Auto-Tune plan.
+   - Automatically checks GitHub for newer releases (top-right live badge) and previews your hardware Auto-Tune plan.
    - Automatically finds your **`Larp`** folder (or click **`Browse...`** / drag & drop your `Larp` folder onto the window).
-   - Click **`INSTALL M0 MOD MENU`** — preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`.
+   - *(Optional)* Click **`Menu`**, **`Trainer`**, or **`Waypoint`** under **Hotkey Keybinds** and press any key to bind your custom hotkeys — click **`Save Keys`** anytime, or click **`INSTALL M0 MOD MENU`** to install & save together.
+   - Preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`.
 3. Launch Larp normally (`series-x.cmd` or `series-s.cmd`). On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp"` or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update]` or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.0.0-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.1.0-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -78,12 +80,14 @@ Download **`M0-Mod-Menu-v1.0.0-Manual-Windows-x64.zip`** and copy:
 
 ## Controls & Hotkeys
 
+All three main hotkeys can be customized in **`M0-Mod-Menu-Setup.exe`** (click-to-bind) or live in-game (**HUD, Hotkeys & Themes**):
+
 | Input | Action |
 | --- | --- |
 | **`Insert`** *(customizable)* | Open / Close **M0 Mod Menu** (Boost & Auto-Tune) |
-| **`F4`** | Open / Close **Built-In GTA VI Trainer & Protagonist Swap** |
+| **`F4`** *(customizable)* | Open / Close **Built-In GTA VI Trainer & Protagonist Swap** |
 | **`Tab`** | Switch live between **Boost** and **Trainer** tabs |
-| **`F6`** | Instant **Teleport to Waypoint** (works even when menu is closed) |
+| **`F6`** *(customizable / Off)* | Instant **Teleport to Waypoint** (works even when menu is closed) |
 | **`Ctrl + Insert`** | Toggle Telemetry HUD on/off |
 | **`Alt + Insert`** | Cycle Smart Performance Presets |
 | **`Shift + Insert`** | Toggle optional DLSS 5 Neural Engine *(if installed in `Larp\M0ModMenu\neural\`)* |

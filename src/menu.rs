@@ -6,7 +6,8 @@
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    BoostConfig, HardwareProfile, OPEN_VK_CHOICES, SmartPreset, resolve_stuff_dir, vk_display_name,
+    BoostConfig, HardwareProfile, OPEN_VK_CHOICES, SmartPreset, TRAINER_VK_CHOICES,
+    WAYPOINT_VK_CHOICES, resolve_stuff_dir, vk_display_name,
 };
 use crate::governor;
 use crate::injector;
@@ -47,6 +48,8 @@ pub enum DeferredIo {
     ZipSanitizedLogs,
     LaunchNeuralScreen,
     LaunchZroxMod,
+    CheckGithubUpdateNow,
+    OpenReleasePage(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -280,6 +283,9 @@ pub enum ItemAction {
     CycleTheme,
     ToggleImpactCard,
     CycleOpenHotkey,
+    CycleTrainerHotkey,
+    CycleWaypointHotkey,
+    ToggleAutoCheckUpdates,
     ToggleQuickHotkeys,
     ToggleMouseNav,
 
@@ -290,6 +296,8 @@ pub enum ItemAction {
     LaunchNvidiaHeapFix,
     ZipSanitizedLogs,
     ResetStutters,
+    CheckGithubUpdateNow,
+    OpenReleasePage,
 
     // Built-In GTA VI Trainer (v4.0.0)
     Trainer(crate::trainer_ui::TrainerAction),
@@ -469,6 +477,8 @@ impl BoostMenuState {
     ) -> Self {
         let show_toast = cfg.auto_open_banner_toast;
         let open_name = vk_display_name(cfg.open_vk);
+        let trainer_name = vk_display_name(cfg.trainer_vk);
+        let wp_name = vk_display_name(cfg.waypoint_vk);
         let stuff = resolve_stuff_dir();
         let slot_saved = [
             BoostConfig::slot_exists(&stuff, 1),
@@ -488,9 +498,11 @@ impl BoostMenuState {
             dirty_ui: true,
             toast: show_toast.then(|| Toast {
                 text: format!(
-                    "M0 Mod Menu v{}  •  [{}] Menu  •  [F4] Trainer  •  [F6] Waypoint",
+                    "M0 Mod Menu v{}  •  [{}] Menu  •  [{}] Trainer  •  [{}] Waypoint",
                     env!("CARGO_PKG_VERSION"),
                     open_name,
+                    trainer_name,
+                    wp_name,
                 ),
                 accent_ok: true,
                 expires_at: Instant::now() + Duration::from_secs(7),
@@ -522,13 +534,15 @@ impl BoostMenuState {
         let hw_clone = self.hw.clone();
         self.cfg.apply_hardware_auto_tune(&hw_clone);
         let open_name = vk_display_name(self.cfg.open_vk);
+        let trainer_name = vk_display_name(self.cfg.trainer_vk);
         if self.cfg.auto_open_banner_toast {
             self.toast = Some(Toast {
                 text: format!(
-                    "M0 v{} Auto-Tuned: {}  •  [{}] Menu  •  [F4] Trainer",
+                    "M0 v{} Auto-Tuned: {}  •  [{}] Menu  •  [{}] Trainer",
                     env!("CARGO_PKG_VERSION"),
                     self.hw.hardware_summary(),
                     open_name,
+                    trainer_name,
                 ),
                 accent_ok: true,
                 expires_at: Instant::now() + Duration::from_secs(8),
@@ -1644,12 +1658,57 @@ impl BoostMenuState {
             }
             ItemAction::CycleOpenHotkey => {
                 let d = if delta == 0 { 1 } else { delta };
-                let pos = OPEN_VK_CHOICES
+                let choices: Vec<u32> = OPEN_VK_CHOICES
                     .iter()
-                    .position(|&v| v == self.cfg.open_vk)
-                    .unwrap_or(0) as i32;
-                self.cfg.open_vk =
-                    OPEN_VK_CHOICES[(pos + d).rem_euclid(OPEN_VK_CHOICES.len() as i32) as usize];
+                    .copied()
+                    .filter(|&k| k != self.cfg.trainer_vk && k != self.cfg.waypoint_vk)
+                    .collect();
+                if !choices.is_empty() {
+                    let pos = choices
+                        .iter()
+                        .position(|&v| v == self.cfg.open_vk)
+                        .unwrap_or(0) as i32;
+                    self.cfg.open_vk =
+                        choices[(pos + d).rem_euclid(choices.len() as i32) as usize];
+                }
+                save_auto = true;
+            }
+            ItemAction::CycleTrainerHotkey => {
+                let d = if delta == 0 { 1 } else { delta };
+                let choices: Vec<u32> = TRAINER_VK_CHOICES
+                    .iter()
+                    .copied()
+                    .filter(|&k| k != self.cfg.open_vk && k != self.cfg.waypoint_vk)
+                    .collect();
+                if !choices.is_empty() {
+                    let pos = choices
+                        .iter()
+                        .position(|&v| v == self.cfg.trainer_vk)
+                        .unwrap_or(0) as i32;
+                    self.cfg.trainer_vk =
+                        choices[(pos + d).rem_euclid(choices.len() as i32) as usize];
+                }
+                save_auto = true;
+            }
+            ItemAction::CycleWaypointHotkey => {
+                let d = if delta == 0 { 1 } else { delta };
+                let choices: Vec<u32> = WAYPOINT_VK_CHOICES
+                    .iter()
+                    .copied()
+                    .filter(|&k| k == 0 || (k != self.cfg.open_vk && k != self.cfg.trainer_vk))
+                    .collect();
+                if !choices.is_empty() {
+                    let pos = choices
+                        .iter()
+                        .position(|&v| v == self.cfg.waypoint_vk)
+                        .unwrap_or(0) as i32;
+                    self.cfg.waypoint_vk =
+                        choices[(pos + d).rem_euclid(choices.len() as i32) as usize];
+                }
+                save_auto = true;
+            }
+            ItemAction::ToggleAutoCheckUpdates => {
+                self.cfg.auto_check_updates = !self.cfg.auto_check_updates;
                 save_auto = true;
             }
             ItemAction::ToggleQuickHotkeys => {
@@ -1699,6 +1758,23 @@ impl BoostMenuState {
                 telemetry::reset_stutter_counters();
                 self.push_toast("Reset stutter & hitch counters", true);
             }
+            ItemAction::CheckGithubUpdateNow => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Checking GitHub (AntiDajjal/m0-mod-menu) for updates...", true);
+                io = DeferredIo::CheckGithubUpdateNow;
+            }
+            ItemAction::OpenReleasePage => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                let url = match crate::updater::current_state() {
+                    crate::updater::UpdateState::UpdateAvailable { html_url, .. } => html_url,
+                    _ => crate::updater::RELEASES_PAGE_URL.to_owned(),
+                };
+                io = DeferredIo::OpenReleasePage(url);
+            }
 
             // --- Built-In GTA VI Trainer (v4.0.0) ---
             ItemAction::Trainer(ta) => {
@@ -1743,6 +1819,14 @@ impl BoostMenuState {
     }
 
     pub fn tick_periodic(&mut self) {
+        if let Some((tag, _)) = crate::updater::take_new_update_notice() {
+            self.push_toast(
+                format!(
+                    "M0 Update {tag} available on GitHub! Open Diagnostics -> Open GitHub Releases."
+                ),
+                true,
+            );
+        }
         if let Some(ref toast) = self.toast
             && Instant::now() >= toast.expires_at
         {
@@ -1896,7 +1980,7 @@ impl BoostMenuState {
                     ),
                     MenuItem::divider("QUICK ACTIONS"),
                     MenuItem::submenu_badge(
-                        "M0 GTA VI Trainer [F4]",
+                        &format!("M0 GTA VI Trainer [{}]", vk_display_name(c.trainer_vk)),
                         SubmenuId::TrainerHome,
                         tr_badge,
                         tr_ok,
@@ -2905,8 +2989,32 @@ impl BoostMenuState {
                     vk_display_name(c.open_vk),
                     ItemAction::CycleOpenHotkey,
                     ApplyMode::LiveInstant,
-                    "Default: Insert (zero conflict with F7-F10)",
-                    "Gamepad LB + D-Pad Right always opens the menu too.",
+                    "Default: Insert (also configurable in M0 Setup EXE)",
+                    "Opens M0 Boost menu. Gamepad LB + D-Pad Right always works too.",
+                ),
+                MenuItem::value(
+                    "Trainer Hotkey",
+                    vk_display_name(c.trainer_vk),
+                    ItemAction::CycleTrainerHotkey,
+                    ApplyMode::LiveInstant,
+                    "Default: F4 (opens Built-In GTA VI Trainer directly)",
+                    "Also configurable in M0-Mod-Menu-Setup.exe before launching.",
+                ),
+                MenuItem::value(
+                    "Waypoint TP Hotkey",
+                    vk_display_name(c.waypoint_vk),
+                    ItemAction::CycleWaypointHotkey,
+                    ApplyMode::LiveInstant,
+                    "Default: F6 (instant teleport to map waypoint, or Off)",
+                    "Works anytime in-world even with the menu closed.",
+                ),
+                MenuItem::toggle(
+                    "Auto-Check GitHub Updates",
+                    c.auto_check_updates,
+                    ItemAction::ToggleAutoCheckUpdates,
+                    ApplyMode::LiveInstant,
+                    "Checks AntiDajjal/m0-mod-menu on launch (non-blocking)",
+                    "Quietly checks for newer releases on GitHub; safe when offline.",
                 ),
                 MenuItem::toggle(
                     "Quick Chords",
@@ -2940,7 +3048,38 @@ impl BoostMenuState {
                 let nv = injector::cached_nv_heap_status();
                 let audit = injector::audit_live_switches();
 
+                let upd = crate::updater::current_state();
+                let (upd_detail, upd_ok) = match &upd {
+                    crate::updater::UpdateState::UpToDate { latest_tag } => (
+                        format!("Running v{} (latest on GitHub: {latest_tag}).", env!("CARGO_PKG_VERSION")),
+                        true,
+                    ),
+                    crate::updater::UpdateState::UpdateAvailable { latest_tag, .. } => (
+                        format!("New release {latest_tag} is available on GitHub! Use 'Open GitHub Releases' below."),
+                        false,
+                    ),
+                    crate::updater::UpdateState::Checking => (
+                        "Contacting api.github.com/repos/AntiDajjal/m0-mod-menu...".into(),
+                        true,
+                    ),
+                    crate::updater::UpdateState::Offline(err) => (
+                        format!("Offline ({err}). Click Check for Updates Now to retry."),
+                        true,
+                    ),
+                    crate::updater::UpdateState::Idle => (
+                        "Auto-update check disabled in HUD & Themes (click Check Now below).".into(),
+                        true,
+                    ),
+                };
+
                 let mut rows = vec![
+                    MenuItem::status(
+                        "GitHub Update",
+                        upd.short_badge(),
+                        upd_ok,
+                        "Auto-checks AntiDajjal/m0-mod-menu releases",
+                        upd_detail,
+                    ),
                     MenuItem::status(
                         "Detected Hardware",
                         hw.tuning_tier_label(),
@@ -3067,7 +3206,21 @@ impl BoostMenuState {
                     }
                 }
 
-                rows.push(MenuItem::divider("MAINTENANCE"));
+                rows.push(MenuItem::divider("UPDATES & MAINTENANCE"));
+                rows.push(MenuItem::action_btn(
+                    "Check GitHub for Updates Now",
+                    ItemAction::CheckGithubUpdateNow,
+                    ApplyMode::Action,
+                    "Queries AntiDajjal/m0-mod-menu/releases/latest",
+                    "Runs non-blocking HTTPS check via Windows WinHTTP.",
+                ));
+                rows.push(MenuItem::action_btn(
+                    "Open GitHub Releases Page",
+                    ItemAction::OpenReleasePage,
+                    ApplyMode::Action,
+                    "Opens M0 Mod Menu downloads in your browser",
+                    "Download the latest M0-Mod-Menu-Setup.exe with 1 click.",
+                ));
                 rows.push(MenuItem::action_btn(
                     "Fix NVIDIA Shader Heap",
                     ItemAction::LaunchNvidiaHeapFix,

@@ -15,6 +15,7 @@ pub mod neural_engine;
 pub mod render;
 pub mod telemetry;
 pub mod trainer_ui;
+pub mod updater;
 pub mod veh_preview;
 
 use std::path::PathBuf;
@@ -44,6 +45,8 @@ static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
 static QUICK_HOTKEYS_MIRROR: AtomicBool = AtomicBool::new(true);
 static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(1);
 static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
+static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
+static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
 static FPS_CAP_MIRROR: AtomicU32 = AtomicU32::new(0);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static ACTIVE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -170,6 +173,8 @@ fn sync_mirrors(menu: &BoostMenuState) {
     QUICK_HOTKEYS_MIRROR.store(menu.cfg.quick_hotkeys, Ordering::Relaxed);
     NEURAL_CLARITY_MIRROR.store(menu.cfg.neural_clarity as u8, Ordering::Relaxed);
     OPEN_VK_MIRROR.store(menu.cfg.open_vk, Ordering::Relaxed);
+    TRAINER_VK_MIRROR.store(menu.cfg.trainer_vk, Ordering::Relaxed);
+    WAYPOINT_VK_MIRROR.store(menu.cfg.waypoint_vk, Ordering::Relaxed);
     FPS_CAP_MIRROR.store(menu.cfg.fps_cap, Ordering::Relaxed);
 }
 
@@ -335,6 +340,40 @@ fn run_deferred_io(io: DeferredIo) {
             }
             sync_mirrors(&rt.menu);
         }
+        DeferredIo::CheckGithubUpdateNow => {
+            updater::spawn_check_with_callback(|st| {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                let (msg, ok) = match st {
+                    updater::UpdateState::UpdateAvailable { latest_tag, .. } => (
+                        format!(
+                            "M0 Update Available: {latest_tag}! Click 'Open GitHub Releases' in Diagnostics."
+                        ),
+                        true,
+                    ),
+                    updater::UpdateState::UpToDate { latest_tag } => {
+                        (format!("M0 Mod Menu is up to date ({latest_tag})!"), true)
+                    }
+                    updater::UpdateState::Offline(err) => {
+                        (format!("Update check offline: {err}"), false)
+                    }
+                    _ => ("Checking GitHub for updates...".into(), true),
+                };
+                rt.menu.push_toast(msg, ok);
+                rt.menu.rebuild_items();
+                sync_mirrors(&rt.menu);
+            });
+        }
+        DeferredIo::OpenReleasePage(url) => {
+            let res = updater::open_url_in_browser(&url);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            match res {
+                Ok(()) => rt
+                    .menu
+                    .push_toast("Opened M0 Mod Menu GitHub Releases in your browser!", true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            sync_mirrors(&rt.menu);
+        }
     }
 }
 
@@ -368,6 +407,16 @@ pub fn is_mouse_nav_enabled() -> bool {
 #[inline]
 pub fn open_key_vk() -> u32 {
     OPEN_VK_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn trainer_key_vk() -> u32 {
+    TRAINER_VK_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn waypoint_key_vk() -> u32 {
+    WAYPOINT_VK_MIRROR.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -480,9 +529,11 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
     if should_save {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
+    let auto_check_upd = cfg.auto_check_updates;
     neural_engine::start(&cfg);
     governor::start(cfg);
     injector::spawn_nv_heap_probe(is_nv);
+    updater::spawn_background_check(auto_check_upd);
     ensure_input_thread();
 }
 
@@ -704,13 +755,11 @@ fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
         menu.toggle_open();
         return DeferredIo::None;
     }
-    if vk == 0x73 {
-        // F4: Open/Toggle Built-In GTA VI Trainer
+    if vk == menu.cfg.trainer_vk {
         menu.toggle_trainer();
         return DeferredIo::None;
     }
-    if vk == 0x75 {
-        // F6: Instant Waypoint Teleport (works even with menu closed)
+    if menu.cfg.waypoint_vk != 0 && vk == menu.cfg.waypoint_vk {
         let (msg, ok) = trainer_ui::trainer_quick_waypoint();
         menu.push_toast(msg, ok);
         return DeferredIo::None;
@@ -903,7 +952,8 @@ fn input_poll_loop() {
         let ctrl_down = raw_key_down(0x11);
         let alt_down = raw_key_down(0x12);
 
-        let f4_down = raw_key_down(0x73);
+        let trainer_vk = trainer_key_vk();
+        let f4_down = raw_key_down(trainer_vk as i32);
         if f4_down && !prev_f4_down && !ctrl_down && !alt_down && !shift_down {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.menu.toggle_trainer();
@@ -911,7 +961,8 @@ fn input_poll_loop() {
         }
         prev_f4_down = f4_down;
 
-        let f6_down = raw_key_down(0x75);
+        let waypoint_vk = waypoint_key_vk();
+        let f6_down = waypoint_vk != 0 && raw_key_down(waypoint_vk as i32);
         if f6_down && !prev_f6_down && !ctrl_down && !alt_down && !shift_down {
             let (msg, ok) = trainer_ui::trainer_quick_waypoint();
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());

@@ -881,13 +881,17 @@ impl BoostRenderer {
         let foot_y = body_y + body_h;
         let foot_h = 28;
         self.fill_h_gradient(x, foot_y, w, foot_h, pal.banner_left, pal.footer_bg);
+        let open_k = crate::config::vk_display_name(state.cfg.open_vk);
+        let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
+        let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
         let hint = if is_trainer {
-            "[F4] Trainer   •   [Tab] Boost   •   [F6] Waypoint   •   RClick: Back".to_owned()
+            if state.cfg.waypoint_vk != 0 {
+                format!("[{tr_k}] Trainer   •   [Tab] Boost   •   [{wp_k}] Waypoint   •   RClick: Back")
+            } else {
+                format!("[{tr_k}] Trainer   •   [Tab] Boost   •   RClick: Back")
+            }
         } else {
-            format!(
-                "[{}] Boost   •   [F4] Trainer   •   [Tab] Switch   •   RClick: Back",
-                crate::config::vk_display_name(state.cfg.open_vk)
-            )
+            format!("[{open_k}] Boost   •   [{tr_k}] Trainer   •   [Tab] Switch   •   RClick: Back")
         };
         let hw = self.measure_width(FontKind::UiBold, 13, &hint);
         let hx = (x + (w - hw) / 2).max(x + 10);
