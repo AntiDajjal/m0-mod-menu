@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.3.0</code> • <code>Preset Picker & Direct Series X / S Launcher EXE</code> • <code>1-Click DLSS 5 Downloader</code> • <code>GitHub Auto-Update</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.3.1</code> • <code>English &amp; Türkçe (Turkish) UI</code> • <code>Preset Picker &amp; Direct Series X / S Launcher EXE</code> • <code>1-Click DLSS 5</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -34,6 +34,7 @@
 - **Full Max RT Preset Matrix (Series X & Series S — 2K & 4K)** — Built-in city-safe Max RT templates for **Series X 2K (1440p)**, **Series S 2K (1440p)**, **Series X 4K (2160p)**, and **Series S 4K (2160p)** alongside hardware auto-tune and 5 custom save slots.
 - **Built-In Crash-Shielded Protagonist Swap** — Merged Protagonist Swap `alpha 1.4` engine directly inside the trainer with a 3-layer rapid-swap crash shield (450 ms edit debounce, session streaming dedup, 650 ms live apply cooldown) and zero external DLL or `F5` conflicts.
 - **Live OS & Thread Governor + Telemetry HUD** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, 72-frame frametime sparkline, VRAM/RAM spillover bar, and 100% clean revert (`Stock Clean` A/B compare).
+- **Live Multi-Language UI (`English` & `Türkçe` / Turkish)** — Switch between English and full Turkish localization live in **HUD & Themes → Language / Dil** with zero restart, persisted in `M0Config.ini` (`language=en|tr`) and zero overhead when English is active.
 - **Update-Proof Proxy Architecture** — Zero binary patching of `larp.exe`; automatically chains third-party `dxgi.dll` overlays (ReShade, SpecialK, etc.) as `dxgi_chain.dll`.
 
 ---
@@ -73,7 +74,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.3.0-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.3.1-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -84,7 +85,7 @@ Download **`M0-Mod-Menu-v1.3.0-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.0-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.1-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -147,3 +148,4 @@ Built with gratitude to the open-source GTA / Larp community:
 - [`menyoo-dx12`](https://github.com/joeplenty/menyoo-dx12) (MIT) — Pure-Rust DX12 overlay inspiration & trainer architecture
 - [`protagonist-swap-mod`](https://github.com/Sweet-Victory/protagonist-swap-mod) (GPL-3.0-or-later) — Protagonist & outfit swap engine (`alpha 1.4`)
 - `leonida-formats` (MIT / Apache-2.0) — Cleanroom BCPack texture decompression algorithm
+- [`@eyyun`](https://github.com/eyyun) — Full Turkish (`Türkçe`) i18n localization & Unicode GDI wrapping improvements ([#1](https://github.com/AntiDajjal/m0-mod-menu/pull/1))
