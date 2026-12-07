@@ -336,6 +336,59 @@ pub fn install_m0(
         log.push("Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into());
     }
 
+    // Migrate optional DLSS 5 neural runtime & custom preset slots from legacy Larp\larpBoost\ if present
+    let legacy_dir = larp_dir.join("larpBoost");
+    let legacy_neural = legacy_dir.join("neural");
+    if legacy_neural.is_dir() {
+        let dst_neural = m0_dir.join("neural");
+        if std::fs::create_dir_all(&dst_neural).is_ok()
+            && let Ok(entries) = std::fs::read_dir(&legacy_neural)
+        {
+            let mut copied = 0usize;
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file()
+                    && let Some(name) = src.file_name()
+                {
+                    let dst = dst_neural.join(name);
+                    if !dst.is_file() && std::fs::copy(&src, &dst).is_ok() {
+                        copied += 1;
+                    }
+                }
+            }
+            if copied > 0 {
+                log.push(format!(
+                    "Migrated {copied} DLSS 5 Neural runtime file(s) -> M0ModMenu\\neural\\"
+                ));
+            }
+        }
+    }
+    let legacy_presets = legacy_dir.join("presets");
+    if legacy_presets.is_dir() {
+        let dst_presets = m0_dir.join("presets");
+        if std::fs::create_dir_all(&dst_presets).is_ok()
+            && let Ok(entries) = std::fs::read_dir(&legacy_presets)
+        {
+            let mut copied = 0usize;
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file()
+                    && let Some(name) = src.file_name()
+                {
+                    let dst = dst_presets.join(name);
+                    if !dst.is_file() && std::fs::copy(&src, &dst).is_ok() {
+                        copied += 1;
+                    }
+                }
+            }
+            if copied > 0 {
+                log.push(format!(
+                    "Migrated {copied} saved custom preset slot(s) -> M0ModMenu\\presets\\"
+                ));
+            }
+        }
+    }
+
     // Write configured hotkeys + hardware-auto-tuned M0Config.ini (preserving any existing user config!)
     let (saved_hk, hk_msg) = save_hotkeys_to_larp(&larp_dir, hw, hk)?;
     log.push(hk_msg);
@@ -430,6 +483,9 @@ mod tests {
         std::fs::write(larp.join("bin").join("dxgi.dll"), b"MZthirdparty-reshade").unwrap();
         std::fs::write(larp.join("mods").join("protagonist-swap.dll"), b"MZoldswap").unwrap();
         std::fs::write(larp.join("mods").join("protagonist-swap.ini"), b"lucia=vicki\n").unwrap();
+        std::fs::create_dir_all(larp.join("larpBoost").join("neural")).unwrap();
+        std::fs::write(larp.join("larpBoost").join("neural").join("nvngx.dll"), b"MZnr").unwrap();
+        std::fs::write(larp.join("larpBoost").join("neural").join("nvngx_dlssnr.dll"), b"MZnr2").unwrap();
 
         // Normalize works from parent folder too!
         assert_eq!(normalize_larp_dir(&tmp), Some(larp.clone()));
@@ -463,6 +519,8 @@ mod tests {
         assert!(larp.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
         assert!(larp.join("M0ModMenu").join("trainer").join("names.json").is_file());
         assert!(larp.join("M0ModMenu").join("trainer").join("protagonist-swap.ini").is_file());
+        assert!(larp.join("M0ModMenu").join("neural").join("nvngx.dll").is_file());
+        assert!(larp.join("M0ModMenu").join("neural").join("nvngx_dlssnr.dll").is_file());
         assert!(!larp.join("mods").join("protagonist-swap.dll").exists());
         assert!(larp.join("mods").join("protagonist-swap.dll.disabled-by-m0").is_file());
 

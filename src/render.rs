@@ -507,14 +507,14 @@ impl BoostRenderer {
 
         let title_str = state.submenu.title();
         let avail_title_w = (TAB_SWITCH_X - 8) - (x + 74);
-        let mut title_px = 34;
-        for cand in [34, 30, 27, 24] {
+        let mut title_px = 30;
+        for cand in [30, 27, 24, 22] {
             title_px = cand;
             if self.measure_width(FontKind::Banner, cand, title_str) <= avail_title_w {
                 break;
             }
         }
-        let title_y = y + 10 + (34 - title_px) / 2;
+        let title_y = y + 8 + (30 - title_px) / 2;
         self.draw_text_clipped(
             x + 74,
             title_y,
@@ -559,7 +559,7 @@ impl BoostRenderer {
         };
         self.draw_text_clipped(
             x + 74,
-            y + 52,
+            y + 54,
             x + w - status_w - 28,
             FontKind::MonoBold,
             12,
@@ -569,7 +569,7 @@ impl BoostRenderer {
         );
         self.draw_text_right(
             x + w - 14,
-            y + 52,
+            y + 54,
             x + 180,
             FontKind::MonoBold,
             12,

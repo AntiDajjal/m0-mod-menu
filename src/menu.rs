@@ -2241,31 +2241,43 @@ impl BoostMenuState {
                 } else {
                     "F10 Off (NS FG Ready)".into()
                 };
+                let open_key = crate::config::vk_display_name(c.open_vk);
+                let runtime_detail = if let Some(ref dir) = ns.runtime_dir {
+                    format!(
+                        "{} | Work {}x{} | {} | Dir: {}",
+                        ns.last_status,
+                        ns.work_w,
+                        ns.work_h,
+                        if ns.hdr_active { "HDR10" } else { "SDR" },
+                        dir.display()
+                    )
+                } else {
+                    format!(
+                        "{} | Place nvngx.dll + nvngx_dlssnr.dll + SpoutDX.dll in Larp\\M0ModMenu\\neural\\",
+                        ns.last_status
+                    )
+                };
                 vec![
                     MenuItem::toggle(
                         "DLSS 5 Neural Engine",
                         c.dlss5_enabled,
                         ItemAction::ToggleDlss5Enabled,
                         ApplyMode::LiveInstant,
-                        "Toggle live anytime with Shift+Insert",
-                        "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause.",
+                        "Toggle live anytime with Shift+Menu hotkey",
+                        format!(
+                            "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause (Quick toggle: Shift+{open_key})."
+                        ),
                     ),
                     MenuItem::status(
                         "Engine Status",
                         status_val,
                         status_ok && ns.runtime_found,
                         if ns.runtime_found {
-                            "Optional DLSS 5 runtime ready in Larp\\M0ModMenu\\neural"
+                            "DLSS 5 Neural runtime detected & ready"
                         } else {
                             "Optional DLSS 5 runtime not installed (HLSL Clarity active)"
                         },
-                        format!(
-                            "{} | Work {}x{} | {}",
-                            ns.last_status,
-                            ns.work_w,
-                            ns.work_h,
-                            if ns.hdr_active { "HDR10" } else { "SDR" }
-                        ),
+                        runtime_detail,
                     ),
                     MenuItem::status(
                         "Frame Gen Sync",

@@ -21,6 +21,7 @@ fn main() {
             ("m0_01_main_neon.png", SubmenuId::Main, ThemeId::M0Neon),
             ("m0_02_presets_autotune.png", SubmenuId::Presets, ThemeId::M0Neon),
             ("m0_03_diagnostics_hw.png", SubmenuId::Diagnostics, ThemeId::CyanCyber),
+            ("m0_05_dlss5_engine.png", SubmenuId::Dlss5Engine, ThemeId::M0Neon),
             ("m0_06_trainer_home.png", SubmenuId::TrainerHome, ThemeId::M0Neon),
             ("m0_07_protag_swap.png", SubmenuId::TrainerProtagSwap, ThemeId::ViceMagenta),
         ];

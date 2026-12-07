@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.1.0</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.1.1</code> • <code>One-Click .EXE Installer & Keybind Tool</code> • <code>GitHub Auto-Update Check</code> • <code>Pure Rust DX12 Proxy</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -72,7 +72,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update]` or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.1.0-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.1.1-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 

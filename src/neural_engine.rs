@@ -452,26 +452,34 @@ fn set_status_text(msg: impl Into<String>) {
 }
 
 /// Discovers optional standalone DLSS 5 native worker directory (`nvngx.dll` + `nvngx_dlssnr.dll`).
-/// Checks `M0_NEURAL_DIR` env var -> `Larp\M0ModMenu\neural\` -> `Larp\neural\`.
-pub fn resolve_runtime_dir() -> Option<PathBuf> {
+/// Checks `M0_NEURAL_DIR` -> `Larp\M0ModMenu\neural\` -> `Larp\neural\` -> `Larp\larpBoost\neural\`
+/// -> `Larp\bin\neural\` -> `Larp\NeuralScreen\` -> `Larp\..\NeuralScreen\`.
+pub fn resolve_runtime_dir_from(stuff_dir: &Path, larp_root: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(env_dir) = std::env::var("M0_NEURAL_DIR")
         && !env_dir.trim().is_empty()
     {
         candidates.push(PathBuf::from(env_dir.trim()));
     }
-    candidates.push(resolve_stuff_dir().join("neural"));
-    candidates.push(resolve_larp_root().join("neural"));
+    candidates.push(stuff_dir.join("neural"));
+    candidates.push(larp_root.join("neural"));
+    candidates.push(larp_root.join("larpBoost").join("neural"));
+    candidates.push(larp_root.join("bin").join("neural"));
+    candidates.push(larp_root.join("NeuralScreen"));
+    if let Some(parent) = larp_root.parent() {
+        candidates.push(parent.join("NeuralScreen"));
+    }
 
     for dir in candidates {
-        if dir.join("nvngx.dll").is_file()
-            && dir.join("nvngx_dlssnr.dll").is_file()
-            && dir.join("SpoutDX.dll").is_file()
-        {
+        if dir.join("nvngx.dll").is_file() && dir.join("nvngx_dlssnr.dll").is_file() {
             return Some(dir);
         }
     }
     None
+}
+
+pub fn resolve_runtime_dir() -> Option<PathBuf> {
+    resolve_runtime_dir_from(&resolve_stuff_dir(), &resolve_larp_root())
 }
 
 pub fn register_target_hwnd(hwnd: usize) {
@@ -1544,7 +1552,7 @@ mod win_impl {
             let desired = desired_snapshot();
             if !desired.enabled {
                 clear_live_metrics(EnginePhase::Off);
-                set_status_text("Off — toggle ON in [Insert] -> DLSS 5 Neural Engine");
+                set_status_text("Off — toggle ON in DLSS 5 Neural Engine");
                 let (lock, cv) = ctl();
                 if let Ok(g) = lock.lock() {
                     let _ = cv.wait_timeout(g, Duration::from_millis(250));
@@ -1562,7 +1570,7 @@ mod win_impl {
 
             let Some(runtime_dir) = resolve_runtime_dir() else {
                 clear_live_metrics(EnginePhase::Unavailable);
-                set_status_text("Missing nvngx.dll / nvngx_dlssnr.dll in Larp\\M0ModMenu\\neural");
+                set_status_text("Place nvngx.dll + nvngx_dlssnr.dll in Larp\\M0ModMenu\\neural\\");
                 std::thread::sleep(Duration::from_millis(1000));
                 continue;
             };
@@ -1894,6 +1902,30 @@ mod tests {
         assert_ne!(flags_3x & FRAME_FLAG_EARLY_REPLY, 0);
         assert_eq!((flags_3x >> 9) & 3, 1);
         assert_eq!(flags_3x & FRAME_FLAG_FG_MULT_HIGH, 0);
+    }
+
+    #[test]
+    fn resolve_runtime_dir_finds_m0_and_legacy_larpboost_neural() {
+        let tmp = std::env::temp_dir().join(format!("m0_nr_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        let stuff = larp.join("M0ModMenu");
+        let legacy = larp.join("larpBoost").join("neural");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("nvngx.dll"), b"MZ").unwrap();
+        std::fs::write(legacy.join("nvngx_dlssnr.dll"), b"MZ").unwrap();
+
+        // Fallback discovers legacy Larp\larpBoost\neural\ automatically
+        assert_eq!(resolve_runtime_dir_from(&stuff, &larp), Some(legacy));
+
+        // Primary Larp\M0ModMenu\neural\ takes precedence when present
+        let primary = stuff.join("neural");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::write(primary.join("nvngx.dll"), b"MZ").unwrap();
+        std::fs::write(primary.join("nvngx_dlssnr.dll"), b"MZ").unwrap();
+        assert_eq!(resolve_runtime_dir_from(&stuff, &larp), Some(primary));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(windows)]
