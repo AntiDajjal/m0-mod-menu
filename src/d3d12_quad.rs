@@ -81,7 +81,7 @@ float4 PSMainHdr10(VSOut i) : SV_Target {
 "#;
 
 #[cfg(windows)]
-const QUAD_RING: u32 = 32;
+const QUAD_RING: u32 = 64;
 
 #[cfg(windows)]
 struct QuadPipeline {
@@ -583,6 +583,9 @@ pub fn record_neural_clarity(
     tex_format: DXGI_FORMAT,
     params: [f32; 4],
 ) -> bool {
+    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+        return false;
+    }
     let dev_ptr = device.as_raw() as usize;
     let back_desc = unsafe { back.GetDesc() };
     let rtv_fmt = normalize_rtv_format(back_desc.Format);
@@ -683,6 +686,9 @@ pub fn record_fullscreen_quad(
     texture: &ID3D12Resource,
     tex_format: DXGI_FORMAT,
 ) -> bool {
+    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+        return false;
+    }
     let dev_ptr = device.as_raw() as usize;
     let back_desc = unsafe { back.GetDesc() };
     let rtv_fmt = normalize_rtv_format(back_desc.Format);

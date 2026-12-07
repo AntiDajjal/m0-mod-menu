@@ -1716,8 +1716,19 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended Larp `--stream-budget <MB>` (`0` = default / uncapped for 16 GB+ GPUs).
+    /// Recommended Larp `--stream-budget <MB>` (`0` = default / uncapped for 16 GB+ NVIDIA/Intel;
+    /// explicitly bounded on AMD RDNA 2/3/4 so `amdxc64` never hits 15-min VRAM eviction faults).
     pub fn recommended_stream_budget_mb(&self) -> u32 {
+        if self.is_amd {
+            return match self.vram_tier() {
+                VramTier::Unknown => 0,
+                VramTier::Ultra20GPlus => 3500,
+                VramTier::High16G => 3000,
+                VramTier::Mid12G => 2500,
+                VramTier::Standard8G => 2000,
+                VramTier::Entry => 1500,
+            };
+        }
         match self.vram_tier() {
             VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
             VramTier::Mid12G => 3000,
@@ -1726,8 +1737,15 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended Larp `LARP_ALIAS_SHARE` based on VRAM tier.
+    /// Recommended Larp `LARP_ALIAS_SHARE` based on VRAM tier & vendor.
     pub fn recommended_alias_share(&self) -> AliasShareMode {
+        if self.is_amd {
+            // Shared alias pool prevents RDNA 2/3/4 VRAM fragmentation & 15-min DEVICE_REMOVED crashes.
+            return match self.vram_tier() {
+                VramTier::Unknown => AliasShareMode::Auto,
+                _ => AliasShareMode::Shared,
+            };
+        }
         match self.vram_tier() {
             VramTier::Unknown => AliasShareMode::Auto,
             VramTier::High16G | VramTier::Ultra20GPlus => AliasShareMode::Dedicated,
@@ -1735,8 +1753,17 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended Larp `LARP_KEPT_MIPS_MB` (`0` = Auto on 16 GB+, bounded on 6-12 GB cards).
+    /// Recommended Larp `LARP_KEPT_MIPS_MB` (`0` = Auto on 16 GB+ NVIDIA/Intel, bounded on AMD & 6-12 GB).
     pub fn recommended_kept_mips_mb(&self) -> u32 {
+        if self.is_amd {
+            return match self.vram_tier() {
+                VramTier::Unknown => 0,
+                VramTier::Ultra20GPlus => 1536,
+                VramTier::High16G => 1024,
+                VramTier::Mid12G => 768,
+                VramTier::Standard8G | VramTier::Entry => 512,
+            };
+        }
         match self.vram_tier() {
             VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
             VramTier::Mid12G => 768,
@@ -1746,6 +1773,13 @@ impl HardwareProfile {
 
     /// Recommended sparse DXR ray-tracing positions pool (`LARP_RT_POSITIONS_MB`).
     pub fn recommended_rt_positions_mb(&self) -> u32 {
+        if self.is_amd {
+            // Keep sparse RT triangle buffer conservative on AMD RDNA to prevent sparse page faults.
+            return match self.vram_tier() {
+                VramTier::Ultra20GPlus | VramTier::High16G => 1024,
+                _ => 0,
+            };
+        }
         if self.vram_mb >= 23_000 {
             3072
         } else {
@@ -1758,9 +1792,9 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM.
+    /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM & GPU vendor.
     pub fn recommended_dstorage_staging_mb(&self) -> u32 {
-        if self.total_ram_mb >= 56_000 {
+        let base = if self.total_ram_mb >= 56_000 {
             256
         } else if self.total_ram_mb >= 28_000 {
             128
@@ -1768,6 +1802,21 @@ impl HardwareProfile {
             64
         } else {
             32
+        };
+        if self.is_amd {
+            base.min(64)
+        } else {
+            base
+        }
+    }
+
+    /// Recommended default Neural Clarity mode (`Off` on AMD Radeon so native FSR RCAS sharpens
+    /// cleanly without extra full-res CopyResource + RT passes over FSR 3 swapchains).
+    pub fn recommended_neural_clarity(&self) -> NeuralClarityMode {
+        if self.is_amd {
+            NeuralClarityMode::Off
+        } else {
+            NeuralClarityMode::Natural
         }
     }
 
@@ -2087,6 +2136,7 @@ pub struct BoostConfig {
     pub alias_share: AliasShareMode,
     pub kept_mips_mb: u32,     // 0 = Auto (v1.1.9+ LARP_KEPT_MIPS_MB)
     pub rt_positions_mb: u32,  // 0 = default (sparse reserved pool up to 4095 MiB)
+    pub amd_crash_shield: bool, // LARP_ONE_QUEUE=1 + LARP_RT_WHOLE=1 (RDNA 2/3/4 stability shield)
     pub memory_orphans: bool,
 
     // --- Visuals, DLSS, HDR & QoL ---
@@ -2193,9 +2243,10 @@ impl BoostConfig {
             alias_share: hw.recommended_alias_share(),
             kept_mips_mb: hw.recommended_kept_mips_mb(),
             rt_positions_mb: hw.recommended_rt_positions_mb(),
+            amd_crash_shield: false,
             memory_orphans: false,
 
-            neural_clarity: NeuralClarityMode::Natural,
+            neural_clarity: hw.recommended_neural_clarity(),
             dlss_preset: DlssPresetMode::ModelM,
             nvidia_shadow_replace: hw.recommended_shadow_replace(),
             keep_game_taa: false,
@@ -2257,6 +2308,7 @@ impl BoostConfig {
         let keep_kb_drive = self.keyboard_driving;
         let keep_flight_mouse = self.flight_mouse;
         let keep_ds = self.ds_triggers;
+        let keep_amd_shield = self.amd_crash_shield;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -2277,6 +2329,7 @@ impl BoostConfig {
         self.keyboard_driving = keep_kb_drive;
         self.flight_mouse = keep_flight_mouse;
         self.ds_triggers = keep_ds;
+        self.amd_crash_shield = keep_amd_shield;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
         self.sanitize_guardrails();
     }
@@ -2311,6 +2364,7 @@ impl BoostConfig {
         let keep_tex_cache = self.texture_at_cache;
         let keep_copy_memo = self.copy_memo;
         let keep_auto_zrox = self.auto_launch_zrox;
+        let keep_amd_shield = self.amd_crash_shield;
         let keep_dlss5_enabled = self.dlss5_enabled;
         let keep_dlss5_cap_mode = self.dlss5_capture_mode;
         let keep_dlss5_input_cap = self.dlss5_input_cap;
@@ -2354,6 +2408,7 @@ impl BoostConfig {
         self.texture_at_cache = keep_tex_cache;
         self.copy_memo = keep_copy_memo;
         self.auto_launch_zrox = keep_auto_zrox;
+        self.amd_crash_shield = keep_amd_shield;
         self.dlss5_enabled = keep_dlss5_enabled;
         self.dlss5_capture_mode = keep_dlss5_cap_mode;
         self.dlss5_input_cap = keep_dlss5_input_cap;
@@ -2374,7 +2429,7 @@ impl BoostConfig {
         match preset {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
-                self.neural_clarity = NeuralClarityMode::Natural;
+                self.neural_clarity = hw.recommended_neural_clarity();
             }
             SmartPreset::MaxFpsSeriesS => {
                 self.f10_picture_target = if hw.vram_mb == 0 || hw.vram_mb >= 12_000 {
@@ -2383,12 +2438,16 @@ impl BoostConfig {
                     F10PictureTarget::SeriesS1080Quality2xFg
                 };
                 self.pipeline_wait_ms = 8;
-                self.neural_clarity = NeuralClarityMode::Crisp;
+                self.neural_clarity = if hw.is_amd {
+                    NeuralClarityMode::Off
+                } else {
+                    NeuralClarityMode::Crisp
+                };
             }
             SmartPreset::SeriesXBalanced => {
                 self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
                 self.pipeline_wait_ms = 8;
-                self.neural_clarity = NeuralClarityMode::Natural;
+                self.neural_clarity = hw.recommended_neural_clarity();
             }
             SmartPreset::MaxRtDlss5CitySafe
             | SmartPreset::MaxRtSeriesS2k
@@ -2409,37 +2468,59 @@ impl BoostConfig {
                 self.keep_ram_gb = hw.recommended_keep_ram_gb();
                 self.pipeline_wait_ms = 8;
                 self.preload_threads = PreloadThreadsMode::Auto;
-                self.dstorage_staging_mb = if hw.total_ram_mb >= 28_000 { 256 } else { 64 };
+                self.dstorage_staging_mb = if hw.is_amd {
+                    hw.recommended_dstorage_staging_mb()
+                } else if hw.total_ram_mb >= 28_000 {
+                    256
+                } else {
+                    64
+                };
                 self.dstorage_workers = hw.recommended_dstorage_workers();
                 self.dstorage_cache_gb = hw.recommended_dstorage_cache_gb().max(128);
                 self.auto_vram_tuning = false;
                 self.stream_budget_mb = hw.recommended_stream_budget_mb();
                 self.alias_share = hw.recommended_alias_share();
-                self.rt_positions_mb = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
+                self.kept_mips_mb = hw.recommended_kept_mips_mb();
+                self.rt_positions_mb = if hw.is_amd {
+                    hw.recommended_rt_positions_mb()
+                } else if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
                     2048
                 } else {
                     1024
                 };
-                self.neural_clarity = NeuralClarityMode::RtRealism;
+                self.neural_clarity = if hw.is_amd {
+                    NeuralClarityMode::Off
+                } else {
+                    NeuralClarityMode::RtRealism
+                };
                 self.dlss_preset = DlssPresetMode::ModelM;
             }
             SmartPreset::MaxVisualsRt => {
                 self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
-                self.alias_share = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
+                self.alias_share = if hw.is_amd {
+                    AliasShareMode::Shared
+                } else if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
                     AliasShareMode::Dedicated
                 } else {
                     AliasShareMode::Shared
                 };
+                self.kept_mips_mb = hw.recommended_kept_mips_mb();
+                self.rt_positions_mb = hw.recommended_rt_positions_mb();
                 self.pipeline_wait_ms = 8;
-                self.neural_clarity = NeuralClarityMode::Cinematic;
+                self.neural_clarity = if hw.is_amd {
+                    NeuralClarityMode::Off
+                } else {
+                    NeuralClarityMode::Cinematic
+                };
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
                 self.auto_vram_tuning = false;
                 self.stream_budget_mb = 2500;
                 self.alias_share = AliasShareMode::Shared;
+                self.kept_mips_mb = 512;
                 self.dstorage_staging_mb = 32;
-                self.neural_clarity = NeuralClarityMode::Natural;
+                self.neural_clarity = hw.recommended_neural_clarity();
             }
             SmartPreset::StockClean => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
@@ -2467,6 +2548,7 @@ impl BoostConfig {
                 self.card_budget_mb = 0;
                 self.alias_share = AliasShareMode::Auto;
                 self.rt_positions_mb = 0;
+                self.amd_crash_shield = false;
                 self.memory_orphans = false;
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.nvidia_shadow_replace = ShadowReplaceMode::Auto;
@@ -2692,6 +2774,7 @@ impl BoostConfig {
         }
         cfg.kept_mips_mb = get_u32("kept_mips_mb", cfg.kept_mips_mb);
         cfg.rt_positions_mb = get_u32("rt_positions_mb", cfg.rt_positions_mb);
+        cfg.amd_crash_shield = get_bool("amd_crash_shield", cfg.amd_crash_shield);
         cfg.memory_orphans = get_bool("memory_orphans", cfg.memory_orphans);
 
         if let Some(v) = map.get("neural_clarity") {
@@ -2824,6 +2907,7 @@ impl BoostConfig {
              alias_share={}\r\n\
              kept_mips_mb={}\r\n\
              rt_positions_mb={}\r\n\
+             amd_crash_shield={}\r\n\
              memory_orphans={}\r\n\
              \r\n\
              [VisualsAndQoL]\r\n\
@@ -2912,6 +2996,7 @@ impl BoostConfig {
             self.alias_share.env_val().unwrap_or("auto"),
             self.kept_mips_mb,
             self.rt_positions_mb,
+            b_u8(self.amd_crash_shield),
             b_u8(self.memory_orphans),
             self.neural_clarity as u8,
             self.dlss_preset.env_val(),
@@ -3277,6 +3362,7 @@ mod tests {
         cfg.texture_at_cache = true;
         cfg.copy_memo = true;
         cfg.kept_mips_mb = 512;
+        cfg.amd_crash_shield = true;
         cfg.keep_game_taa = true;
         cfg.reflex_sleep = false;
         cfg.flight_mouse = true;
@@ -3305,6 +3391,7 @@ mod tests {
         assert!(slot2.texture_at_cache);
         assert!(slot2.copy_memo);
         assert_eq!(slot2.kept_mips_mb, 512);
+        assert!(slot2.amd_crash_shield);
         assert!(slot2.keep_game_taa);
         assert!(!slot2.reflex_sleep);
         assert!(slot2.flight_mouse);
@@ -3374,14 +3461,50 @@ mod tests {
         assert_eq!(hw_amd.recommended_upscaler(), "fsr");
         assert_eq!(hw_amd.recommended_frame_generator(), "fsr");
         let cfg_amd = BoostConfig::for_hardware(&hw_amd);
-        assert_eq!(cfg_amd.stream_budget_mb, 3000);
+        assert_eq!(cfg_amd.stream_budget_mb, 2500);
         assert_eq!(cfg_amd.alias_share, AliasShareMode::Shared);
         assert_eq!(cfg_amd.kept_mips_mb, 768);
-        assert_eq!(cfg_amd.rt_positions_mb, 1024);
+        assert_eq!(cfg_amd.rt_positions_mb, 0);
+        assert_eq!(cfg_amd.neural_clarity, NeuralClarityMode::Off);
         assert_eq!(cfg_amd.nvidia_shadow_replace, ShadowReplaceMode::Off);
         assert!(!cfg_amd.reflex_sleep);
         assert_eq!(cfg_amd.dstorage_workers, 6);
         assert_eq!(cfg_amd.cores_mode, CoresMode::Fast);
+
+        // 2b. 20 GB AMD RX 7900 XT (RDNA 3) + 16-thread Ryzen + 32 GB RAM — must stay AMD-safe
+        // (Shared alias, 3500 MB stream cap, 1536 MiB kept mips, 1024 MiB RT pool, 64 MiB staging,
+        // Clarity Off) to prevent 15-minute RDNA 3 DEVICE_REMOVED / amdxc64 page faults!
+        let mut hw_7900xt = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            is_ryzen_or_amd_cpu: true,
+            is_intel_hybrid_cpu: false,
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_7900xt.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        assert!(hw_7900xt.is_amd && hw_7900xt.gpu_arch == GpuArch::AmdRdna3);
+        let mut cfg_7900xt = BoostConfig::for_hardware(&hw_7900xt);
+        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Shared);
+        assert_eq!(cfg_7900xt.stream_budget_mb, 3500);
+        assert_eq!(cfg_7900xt.kept_mips_mb, 1536);
+        assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
+        assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
+        assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);
+        cfg_7900xt.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900xt);
+        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Shared);
+        assert_eq!(cfg_7900xt.stream_budget_mb, 3500);
+        assert_eq!(cfg_7900xt.kept_mips_mb, 1536);
+        assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
+        assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
+        assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);
 
         // 3. 16 GB NVIDIA RTX 5060 Ti + 12-thread Ryzen + 32 GB RAM (Blackwell)
         let mut hw_5060 = HardwareProfile {

@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,3,1,0
-PRODUCTVERSION 1,3,1,0
+FILEVERSION 1,3,2,0
+PRODUCTVERSION 1,3,2,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "M0 Mod Menu"
       VALUE "FileDescription", "M0 Mod Menu Setup — Presets, Direct Game Launcher, Hotkeys & GTA VI Trainer"
-      VALUE "FileVersion", "1.3.1.0"
+      VALUE "FileVersion", "1.3.2.0"
       VALUE "InternalName", "M0-Mod-Menu-Setup"
       VALUE "OriginalFilename", "M0-Mod-Menu-Setup.exe"
       VALUE "ProductName", "M0 Mod Menu"
-      VALUE "ProductVersion", "1.3.1"
+      VALUE "ProductVersion", "1.3.2"
     END
   END
   BLOCK "VarFileInfo"

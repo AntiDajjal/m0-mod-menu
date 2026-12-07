@@ -57,9 +57,10 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, ClipCursor, GWLP_WNDPROC, GetClientRect, IsWindow, SetWindowLongPtrW,
-    ShowCursor, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    ShowCursor, WM_CHAR, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP,
 };
 
 const WM_INPUT: u32 = 0x00FF;
@@ -1248,6 +1249,9 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     let Some(ctx) = reg.ctxs.get_mut(&key) else {
         return;
     };
+    if unsafe { ctx.device.GetDeviceRemovedReason() }.is_err() {
+        return;
+    }
 
     if ctx.mem_last_time.elapsed() >= Duration::from_millis(500) {
         ctx.mem_last_time = Instant::now();
@@ -1309,6 +1313,11 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
     );
     m0_mod_menu::report_swapchain_hdr(is_hdr);
 
+    let clarity_params = m0_mod_menu::neural_clarity_params();
+    if clarity_params.is_some() && ctx.upload.needs_clarity_realloc(&back) {
+        let _ = ctx.wait_idle();
+    }
+
     if unsafe { ctx.allocs[slot].Reset() }.is_err() {
         return;
     }
@@ -1319,7 +1328,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
 
     let mut drew = false;
     let mut back_in_rt = false;
-    if let Some(params) = m0_mod_menu::neural_clarity_params() {
+    if let Some(params) = clarity_params {
         let (transitioned, ok) =
             ctx.upload
                 .record_clarity_pass(&ctx.device, &ctx.cmd_list, &back, params);
@@ -1340,6 +1349,7 @@ fn composite_on_swapchain(sc_raw: *mut c_void) {
         &ctx.cmd_list,
         &back,
         &mut ctx.upload,
+        slot,
     );
 
     let b_out = transition_barrier(
@@ -1736,6 +1746,9 @@ unsafe extern "system" fn subclassed_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == WM_DESTROY {
+        m0_mod_menu::on_game_window_destroyed(hwnd as usize);
+    }
     let menu_open = m0_mod_menu::is_menu_open();
     sync_larp_cursor_for_menu(hwnd, menu_open);
 

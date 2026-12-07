@@ -9,6 +9,7 @@ pub mod config;
 pub mod d3d12_quad;
 pub mod governor;
 pub mod gpu;
+pub mod hdr_ctl;
 pub mod i18n;
 pub mod injector;
 pub mod menu;
@@ -122,6 +123,13 @@ pub fn register_window_hwnd(hwnd: usize) {
 
 pub fn report_swapchain_hdr(is_hdr: bool) {
     neural_engine::report_swapchain_hdr(is_hdr);
+}
+
+pub fn on_game_window_destroyed(hwnd: usize) {
+    let active = ACTIVE_HWND.load(Ordering::Acquire);
+    if active == 0 || active == hwnd {
+        hdr_ctl::restore_windows_hdr_on_exit();
+    }
 }
 
 #[cfg(windows)]
@@ -544,6 +552,7 @@ pub fn record_present_overlay(
     list: &windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList,
     back: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     upload: &mut gpu::OverlayUploadState,
+    slot: usize,
 ) -> bool {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     rt.menu.tick_periodic();
@@ -565,7 +574,7 @@ pub fn record_present_overlay(
         None
     };
 
-    upload.record_upload_and_draw(device, list, back, &rt.renderer.pixels, dirty)
+    upload.record_upload_and_draw(device, list, back, &rt.renderer.pixels, dirty, slot)
 }
 
 pub fn shutdown() {

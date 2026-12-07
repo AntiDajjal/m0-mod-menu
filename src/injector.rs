@@ -233,10 +233,12 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
     plan.push(("LARP_CORES", cfg.cores_mode.env_val().to_owned()));
     // DirectStorage NVMe staging buffer (`dstorage.rs:236`) & cache cap (`store.rs:129`)
-    plan.push((
-        "LARP_DSTORAGE_STAGING_MB",
-        cfg.dstorage_staging_mb.to_string(),
-    ));
+    let eff_ds_staging = if cfg.auto_vram_tuning && hw.is_amd {
+        cfg.dstorage_staging_mb.min(64)
+    } else {
+        cfg.dstorage_staging_mb
+    };
+    plan.push(("LARP_DSTORAGE_STAGING_MB", eff_ds_staging.to_string()));
     if cfg.dstorage_workers > 0 {
         plan.push(("LARP_DSTORAGE_WORKERS", cfg.dstorage_workers.to_string()));
     }
@@ -257,7 +259,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     if let Some(v) = eff_alias.env_val() {
         plan.push(("LARP_ALIAS_SHARE", v.to_owned()));
     }
-    let eff_kept_mips = if cfg.auto_vram_tuning && cfg.kept_mips_mb == 0 {
+    let eff_kept_mips = if cfg.auto_vram_tuning {
         hw.recommended_kept_mips_mb()
     } else {
         cfg.kept_mips_mb
@@ -267,13 +269,17 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
 
     // DXR Ray-Tracing triangle positions sparse pool (`rt.rs:112`, up to 4095 MiB)
-    let eff_rt_pos = if cfg.auto_vram_tuning && cfg.rt_positions_mb == 0 {
+    let eff_rt_pos = if cfg.auto_vram_tuning {
         hw.recommended_rt_positions_mb()
     } else {
         cfg.rt_positions_mb
     };
     if eff_rt_pos > 0 {
         plan.push(("LARP_RT_POSITIONS_MB", eff_rt_pos.to_string()));
+    }
+    if cfg.amd_crash_shield {
+        plan.push(("LARP_ONE_QUEUE", "1".into()));
+        plan.push(("LARP_RT_WHOLE", "1".into()));
     }
     if cfg.memory_orphans {
         plan.push(("LARP_MEMORY_ORPHANS", "1".into()));
@@ -320,6 +326,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
     if cfg.hdr_enabled {
         plan.push(("LARP_HDR", "1".into()));
+        plan.push(("DARNER_HDR", "1".into()));
     }
     if let Some(v) = cfg.mouse_camera.env_val() {
         plan.push(("LARP_MOUSE_CAMERA", v.to_owned()));
@@ -384,8 +391,10 @@ pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionRep
 
     if cfg.hdr_enabled {
         set_early("LARP_HDR", "1", rep);
+        set_early("DARNER_HDR", "1", rep);
     } else {
         remove_env_var("LARP_HDR");
+        remove_env_var("DARNER_HDR");
     }
     set_early("LARP_DISPLAY_MODE", cfg.display_mode.env_val(), rep);
     if cfg.stretch_aspect {
@@ -431,8 +440,21 @@ pub fn apply_phase_a_early(cfg: &BoostConfig, _hw: &HardwareProfile) {
     }
     // Always protect larp.exe from accidental `=0` D3D12 debug layer activation!
     scrub_false_positive_debug_vars(&mut rep);
-    // Inject LARP_HDR=1 and display/boot vars BEFORE CreateDXGIFactory queries IDXGIOutput6!
+    // Inject LARP_HDR=1 / DARNER_HDR=1 and display/boot vars BEFORE CreateDXGIFactory!
     apply_phase_a_boot_display_vars(cfg, &mut rep);
+    // Engage Windows Display HDR via CCD (Win11 24H2 SET_HDR_STATE) BEFORE larp.exe calls
+    // IDXGIOutput6::GetDesc1(), bypassing the in-game Win+Alt+B / ACM revert bug cleanly.
+    if cfg.inject_enabled && cfg.hdr_enabled {
+        match crate::hdr_ctl::ensure_windows_hdr_enabled_for_boot() {
+            Ok(msg) => {
+                crate::config::append_boost_log(&format!("[M0 Mod Menu] HDR10: {msg}"));
+            }
+            Err(err) => {
+                crate::config::append_boost_log(&format!("[M0 Mod Menu] HDR10 WARN: {err}"));
+                rep.warnings.push(format!("HDR10: {err}"));
+            }
+        }
+    }
 }
 
 /// Phase B: runs after real DXGI adapter VRAM/vendor has been probed, right before D3D12
@@ -458,6 +480,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if !cfg.hdr_enabled {
         remove_env_var("LARP_HDR");
+        remove_env_var("DARNER_HDR");
     }
     if cfg.mouse_camera.env_val().is_none() {
         remove_env_var("LARP_MOUSE_CAMERA");
@@ -465,8 +488,17 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if cfg.keep_drawn_pipelines {
         remove_env_var("LARP_KEEP_DRAWN_PIPELINES");
     }
-    if cfg.kept_mips_mb == 0 {
+    let eff_kept_mips = if cfg.auto_vram_tuning {
+        hw.recommended_kept_mips_mb()
+    } else {
+        cfg.kept_mips_mb
+    };
+    if eff_kept_mips == 0 {
         remove_env_var("LARP_KEPT_MIPS_MB");
+    }
+    if !cfg.amd_crash_shield {
+        remove_env_var("LARP_ONE_QUEUE");
+        remove_env_var("LARP_RT_WHOLE");
     }
     if cfg.nvidia_shadow_replace.env_val().is_none() {
         remove_env_var("LARP_NVIDIA_SHADOW_REPLACE");
@@ -541,7 +573,14 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         }
     }
 
+    let hdr_warns: Vec<String> = rep
+        .warnings
+        .iter()
+        .filter(|w| w.starts_with("HDR10:"))
+        .cloned()
+        .collect();
     rep.warnings = detect_env_traps(hw);
+    rep.warnings.extend(hdr_warns);
 }
 
 pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
@@ -579,7 +618,7 @@ pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
             "INFO: LARP_EXPOSURE/LARP_LANGUAGE in env locks those rows in F10 menu.".into(),
         );
     }
-    if env_eq("LARP_ONE_QUEUE", "1") {
+    if !hw.is_amd && env_eq("LARP_ONE_QUEUE", "1") {
         warnings.push("WARN: LARP_ONE_QUEUE=1 serializes async compute onto graphics queue.".into());
     }
     if env_eq("LARP_SHADER_OPT", "0") {
@@ -1507,10 +1546,25 @@ pub fn sync_options_ini_at(
         cfg.alias_share
     };
     let alias_str = eff_alias.env_val().unwrap_or("default");
-    let rt_pos_str = if cfg.rt_positions_mb == 0 {
+    let eff_rt_pos = if cfg.auto_vram_tuning {
+        hw.recommended_rt_positions_mb()
+    } else {
+        cfg.rt_positions_mb
+    };
+    let rt_pos_str = if eff_rt_pos == 0 {
         "default".to_owned()
     } else {
-        cfg.rt_positions_mb.to_string()
+        eff_rt_pos.to_string()
+    };
+    let eff_kept_mips = if cfg.auto_vram_tuning {
+        hw.recommended_kept_mips_mb()
+    } else {
+        cfg.kept_mips_mb
+    };
+    let eff_ds_staging = if cfg.auto_vram_tuning && hw.is_amd {
+        cfg.dstorage_staging_mb.min(64)
+    } else {
+        cfg.dstorage_staging_mb
     };
     let ds_workers_str = if cfg.dstorage_workers == 0 {
         "default".to_owned()
@@ -1563,10 +1617,10 @@ pub fn sync_options_ini_at(
             crate::config::PromptsModeOpt::Auto => "default",
             other => other.env_val(),
         };
-        let kept_mips_str = if cfg.kept_mips_mb == 0 {
+        let kept_mips_str = if eff_kept_mips == 0 {
             "default".to_owned()
         } else {
-            cfg.kept_mips_mb.to_string()
+            eff_kept_mips.to_string()
         };
         vec![
             ("stream_budget", stream_str),
@@ -1599,7 +1653,7 @@ pub fn sync_options_ini_at(
                     .to_owned(),
             ),
             ("cores", cfg.cores_mode.env_val().to_owned()),
-            ("dstorage_staging_mb", cfg.dstorage_staging_mb.to_string()),
+            ("dstorage_staging_mb", eff_ds_staging.to_string()),
             ("dstorage_workers", ds_workers_str),
             ("dstorage_cache_gb", cfg.dstorage_cache_gb.to_string()),
             (
@@ -1926,7 +1980,14 @@ pub fn sync_f10_settings_ini_at(
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
         for &(k, v) in MAX_RT_CITY_SAFE_UNTESTED {
-            upsert_ini_key(&mut lines, Some("untested"), k, v);
+            let eff_v = if hw.is_amd && k == "manual_mip_bias" {
+                "default"
+            } else if hw.is_amd && k == "max_tex_upgrades_per_frame" {
+                "8"
+            } else {
+                v
+            };
+            upsert_ini_key(&mut lines, Some("untested"), k, eff_v);
         }
         lines.retain(|l| l.trim() != LEGACY_RT_MARKER);
         if !lines.iter().any(|l| l.trim() == MAX_RT_MARKER) {
@@ -2020,15 +2081,18 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
         .stderr(Stdio::null())
         .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
 
-        // Scrub stale session LARP_* vars so launch.ps1 loads fresh options.ini cleanly!
+        // Scrub stale session LARP_* / DARNER_HDR vars so launch.ps1 loads fresh options.ini cleanly!
         for (k, _) in std::env::vars_os() {
-            if k.to_string_lossy().to_ascii_uppercase().starts_with("LARP_") {
+            let up = k.to_string_lossy().to_ascii_uppercase();
+            if up.starts_with("LARP_") || up == "DARNER_HDR" {
                 cmd.env_remove(&k);
             }
         }
         cmd.env("M0_OLD_PID", std::process::id().to_string())
             .env("M0_ROOT", &root)
             .env("M0_LAUNCHER", &launcher);
+
+        crate::hdr_ctl::mark_restarting_keep_hdr();
 
         cmd.spawn()
             .map_err(|e| format!("Failed to spawn Larp relauncher: {e}"))?;
@@ -2094,17 +2158,19 @@ mod tests {
         assert!(warns.iter().any(|w| w.contains("LARP_D3D12_DEBUG")));
         remove_env_var("LARP_D3D12_DEBUG");
 
-        // Verify Phase A injects LARP_HDR=1 before CreateDXGIFactory when hdr_enabled=true,
-        // and clears LARP_HDR when hdr_enabled=false!
+        // Verify Phase A injects LARP_HDR=1 + DARNER_HDR=1 before CreateDXGIFactory when hdr_enabled=true,
+        // and clears both when hdr_enabled=false!
         let mut cfg = BoostConfig::for_hardware(&hw);
         cfg.hdr_enabled = true;
         let mut rep_hdr = InjectionReport::default();
         apply_phase_a_boot_display_vars(&cfg, &mut rep_hdr);
         assert_eq!(std::env::var("LARP_HDR").ok().as_deref(), Some("1"));
+        assert_eq!(std::env::var("DARNER_HDR").ok().as_deref(), Some("1"));
 
         cfg.hdr_enabled = false;
         apply_phase_a_boot_display_vars(&cfg, &mut rep_hdr);
         assert!(std::env::var_os("LARP_HDR").is_none());
+        assert!(std::env::var_os("DARNER_HDR").is_none());
     }
 
     #[test]
@@ -2243,6 +2309,43 @@ mod tests {
         assert!(set_amd.contains("upscaler = fsr"));
         assert!(set_amd.contains("frame_generator = fsr"));
         assert!(set_amd.contains("reflex = off"));
+
+        // Verify AMD RX 7900 XT (20 GB RDNA 3) upgrading from an older M0Config.ini with
+        // auto_vram_tuning=true gets live AMD-safe budgets + AMD Crash Shield switches!
+        let mut hw_7900 = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_7900.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let mut cfg_old_7900 = BoostConfig::for_hardware(&hw_7900);
+        cfg_old_7900.auto_vram_tuning = true;
+        cfg_old_7900.alias_share = crate::config::AliasShareMode::Dedicated;
+        cfg_old_7900.kept_mips_mb = 0;
+        cfg_old_7900.rt_positions_mb = 2048;
+        cfg_old_7900.dstorage_staging_mb = 128;
+        cfg_old_7900.amd_crash_shield = true;
+        let plan_7900 = build_switch_plan(&cfg_old_7900, &hw_7900);
+        assert!(plan_7900.contains(&("LARP_ALIAS_SHARE", "1".into())));
+        assert!(plan_7900.contains(&("LARP_KEPT_MIPS_MB", "1536".into())));
+        assert!(plan_7900.contains(&("LARP_RT_POSITIONS_MB", "1024".into())));
+        assert!(plan_7900.contains(&("LARP_DSTORAGE_STAGING_MB", "64".into())));
+        assert!(plan_7900.contains(&("LARP_ONE_QUEUE", "1".into())));
+        assert!(plan_7900.contains(&("LARP_RT_WHOLE", "1".into())));
+        set_env_var("LARP_ONE_QUEUE", "1");
+        assert!(!detect_env_traps(&hw_7900).iter().any(|w| w.contains("LARP_ONE_QUEUE")));
+        remove_env_var("LARP_ONE_QUEUE");
+
+        cfg_old_7900.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900);
+        sync_f10_settings_ini_at(&set_path, &cfg_old_7900, &hw_7900).unwrap();
+        let set_7900 = std::fs::read_to_string(&set_path).unwrap();
+        assert!(set_7900.contains("manual_mip_bias = default"));
+        assert!(set_7900.contains("max_tex_upgrades_per_frame = 8"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

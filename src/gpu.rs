@@ -21,7 +21,6 @@ pub struct OverlayUploadState {
     tex: ID3D12Resource,
     uploads: [ID3D12Resource; UPLOAD_SLOTS],
     mapped: [*mut u8; UPLOAD_SLOTS],
-    slot: usize,
     tex_initialized: bool,
     pending_first_init: bool,
     clarity_tex: Option<(ID3D12Resource, u32, u32, DXGI_FORMAT)>,
@@ -81,7 +80,7 @@ impl OverlayUploadState {
                     &def_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &tex_desc,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut tex_opt,
                 )
@@ -139,13 +138,31 @@ impl OverlayUploadState {
             tex,
             uploads,
             mapped: mapped_arr,
-            slot: 0,
             tex_initialized: false,
             pending_first_init: false,
             clarity_tex: None,
             clarity_initialized: false,
             pending_clarity_init: false,
         })
+    }
+
+    /// Returns `true` if an existing `clarity_tex` must be dropped and recreated (resolution or
+    /// HDR format changed), so the caller drains the command queue (`wait_idle`) beforehand and
+    /// never frees a texture that is still in-flight on AMD/NVIDIA/Intel GPUs.
+    pub fn needs_clarity_realloc(&self, back: &ID3D12Resource) -> bool {
+        let back_desc = unsafe { back.GetDesc() };
+        let rtv_fmt = d3d12_quad::normalize_rtv_format(back_desc.Format);
+        if back_desc.Width == 0
+            || back_desc.Height == 0
+            || !d3d12_quad::is_supported_clarity_format(rtv_fmt)
+        {
+            return false;
+        }
+        let bw = back_desc.Width as u32;
+        let bh = back_desc.Height;
+        self.clarity_tex
+            .as_ref()
+            .is_some_and(|(_, w, h, f)| *w != bw || *h != bh || *f != rtv_fmt)
     }
 
     pub fn record_clarity_pass(
@@ -196,7 +213,7 @@ impl OverlayUploadState {
                     &def_heap,
                     D3D12_HEAP_FLAG_NONE,
                     &tex_desc,
-                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut copy_opt,
                 )
@@ -260,6 +277,7 @@ impl OverlayUploadState {
         back: &ID3D12Resource,
         pixels: &[u32],
         dirty: Option<DirtyRect>,
+        slot: usize,
     ) -> bool {
         self.pending_first_init = false;
         let upload_box = if !self.tex_initialized {
@@ -274,8 +292,7 @@ impl OverlayUploadState {
         };
 
         if let Some(d) = upload_box {
-            let slot = self.slot % UPLOAD_SLOTS;
-            self.slot = self.slot.wrapping_add(1);
+            let slot = slot % UPLOAD_SLOTS;
 
             let w = (d.x1 - d.x0) as usize;
             let h = (d.y1 - d.y0) as usize;

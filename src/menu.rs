@@ -255,6 +255,7 @@ pub enum ItemAction {
     CycleAliasShare,
     CycleKeptMipsMb,
     CycleRtPositionsMb,
+    ToggleAmdCrashShield,
     ToggleMemoryOrphans,
 
     // Visuals, DLSS, HDR & QoL
@@ -1526,12 +1527,13 @@ impl BoostMenuState {
             }
             ItemAction::CycleKeptMipsMb => {
                 let d = if delta == 0 { 1 } else { delta };
-                let vals = [0u32, 512, 1024, 2048];
+                let vals = [0u32, 512, 768, 1024, 1536, 2048];
                 let pos = vals
                     .iter()
                     .position(|&v| v == self.cfg.kept_mips_mb)
                     .unwrap_or(0) as i32;
                 self.cfg.kept_mips_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg.auto_vram_tuning = false;
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -1543,8 +1545,23 @@ impl BoostMenuState {
                     .position(|&v| v == self.cfg.rt_positions_mb)
                     .unwrap_or(0) as i32;
                 self.cfg.rt_positions_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg.auto_vram_tuning = false;
                 custom_tweaked = true;
                 save_auto = true;
+            }
+            ItemAction::ToggleAmdCrashShield => {
+                self.cfg.amd_crash_shield = !self.cfg.amd_crash_shield;
+                custom_tweaked = true;
+                save_auto = true;
+                let on = self.cfg.amd_crash_shield;
+                self.push_toast(
+                    if on {
+                        "AMD Crash Shield ON (1-Queue + Non-Sparse RT) — Click 'Apply & Restart Larp'!"
+                    } else {
+                        "AMD Crash Shield OFF — Click 'Apply & Restart Larp' for default async queues."
+                    },
+                    true,
+                );
             }
             ItemAction::ToggleMemoryOrphans => {
                 self.cfg.memory_orphans = !self.cfg.memory_orphans;
@@ -1598,13 +1615,27 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
                 if self.cfg.hdr_enabled {
-                    self.push_toast(
-                        "Native HDR10 ON (Next Launch) — Turn ON Windows HDR [Win+Alt+B], then restart Larp!",
-                        true,
-                    );
+                    let wst = crate::hdr_ctl::cached_windows_hdr_status();
+                    let (msg, ok) = if wst.queried && !wst.hdr_supported {
+                        (
+                            "Native HDR10 ON — Monitor does not advertise Windows HDR support!",
+                            false,
+                        )
+                    } else if wst.wcg_acm_active {
+                        (
+                            "Native HDR10 ON — Apply & Restart Larp (Tip: disable Win11 ACM in Color Mgmt if HDR reverts)",
+                            true,
+                        )
+                    } else {
+                        (
+                            "Native HDR10 ON — M0 auto-enables Windows HDR on Restart & restores SDR on exit!",
+                            true,
+                        )
+                    };
+                    self.push_toast(msg, ok);
                 } else {
                     self.push_toast(
-                        "Native HDR10 OFF (Next Launch) — Restart Larp to return to SDR.",
+                        "Native HDR10 OFF — Click 'Apply & Restart Larp' to return to SDR.",
                         true,
                     );
                 }
@@ -2566,7 +2597,7 @@ impl BoostMenuState {
                         ItemAction::CycleDlss5HdrMode,
                         ApplyMode::LiveInstant,
                         "Keep Auto to match Larp's live SDR/HDR10 swapchain",
-                        "Controls DLSS 5 worker color space only (does NOT switch monitor HDR; use Win+Alt+B + Native HDR10).",
+                        "Controls DLSS 5 worker color space only (enable Native HDR10 in Visuals & Controls to engage monitor HDR).",
                     ),
                     MenuItem::toggle(
                         "Auto-Pause Clarity",
@@ -2800,6 +2831,16 @@ impl BoostMenuState {
                 } else {
                     c.alias_share
                 };
+                let eff_kept_mips = if c.auto_vram_tuning {
+                    hw.recommended_kept_mips_mb()
+                } else {
+                    c.kept_mips_mb
+                };
+                let eff_rt_pos = if c.auto_vram_tuning {
+                    hw.recommended_rt_positions_mb()
+                } else {
+                    c.rt_positions_mb
+                };
                 vec![
                     MenuItem::status(
                         "Local VRAM",
@@ -2872,27 +2913,47 @@ impl BoostMenuState {
                     ),
                     MenuItem::value(
                         "Kept Texture Mips",
-                        if c.kept_mips_mb == 0 {
+                        if eff_kept_mips == 0 {
                             "Auto".into()
                         } else {
-                            format!("{} MiB", c.kept_mips_mb)
+                            format!("{} MiB", eff_kept_mips)
                         },
                         ItemAction::CycleKeptMipsMb,
                         ApplyMode::SyncSettings,
-                        "Auto on 16 GB; 512 MiB relieves 8-12 GB pressure",
+                        if hw.is_amd {
+                            "AMD RDNA safe cap prevents 15-min VRAM eviction crashes"
+                        } else {
+                            "Auto on 16 GB; 512 MiB relieves 8-12 GB pressure"
+                        },
                         "Caps cached texture mip-level store (v1.1.9+).",
                     ),
                     MenuItem::value(
                         "RT Positions Pool",
-                        if c.rt_positions_mb == 0 {
+                        if eff_rt_pos == 0 {
                             "Default (512M)".into()
                         } else {
-                            format!("{} MiB", c.rt_positions_mb)
+                            format!("{} MiB", eff_rt_pos)
                         },
                         ItemAction::CycleRtPositionsMb,
                         ApplyMode::SyncSettings,
-                        "1536-2048 MiB sparse pool prevents RT overflow",
+                        if hw.is_amd {
+                            "1024 MiB conservative pool avoids AMD sparse RT faults"
+                        } else {
+                            "1536-2048 MiB sparse pool prevents RT overflow"
+                        },
                         "Commits physical VRAM only for active ray-traced triangles.",
+                    ),
+                    MenuItem::toggle(
+                        "AMD Crash Shield (1-Queue + RT)",
+                        c.amd_crash_shield,
+                        ItemAction::ToggleAmdCrashShield,
+                        ApplyMode::SyncSettings,
+                        if hw.is_amd {
+                            "Enable if RX 6000/7000/9000 crashes after 10-20 min"
+                        } else {
+                            "AMD RDNA stability mode (keep OFF on NVIDIA/Intel)"
+                        },
+                        "Sets LARP_ONE_QUEUE=1 + LARP_RT_WHOLE=1 to stop RDNA 3 async-compute & sparse RT page faults.",
                     ),
                     MenuItem::toggle(
                         "Early Orphan Release",
@@ -2905,7 +2966,23 @@ impl BoostMenuState {
                 ]
             }
 
-            SubmenuId::VisualsQol => vec![
+            SubmenuId::VisualsQol => {
+                let win_hdr = crate::hdr_ctl::cached_windows_hdr_status();
+                let sc_hdr = crate::neural_engine::swapchain_is_hdr();
+                let hdr_impact = if sc_hdr {
+                    "Live SwapChain: HDR10 ACTIVE (10-bit PQ Rec.2020)"
+                } else if win_hdr.queried && !win_hdr.hdr_supported {
+                    "Monitor does not advertise Windows HDR support"
+                } else if c.hdr_enabled && win_hdr.wcg_acm_active {
+                    "Win11 ACM active — Restart Larp (or disable ACM in Color Mgmt)"
+                } else if c.hdr_enabled && win_hdr.hdr_active {
+                    "Windows HDR ON — Click Apply & Restart Larp to engage HDR10!"
+                } else if c.hdr_enabled {
+                    "Auto-enables Windows HDR on Restart & restores SDR on exit"
+                } else {
+                    "Auto-enables Windows HDR at boot (bypasses Win+Alt+B revert!)"
+                };
+                vec![
                 MenuItem::value(
                     "Neural Clarity",
                     c.neural_clarity.name(),
@@ -2968,14 +3045,8 @@ impl BoostMenuState {
                     c.hdr_enabled,
                     ItemAction::ToggleHdr,
                     ApplyMode::SyncSettings,
-                    if crate::neural_engine::swapchain_is_hdr() {
-                        "Live SwapChain: HDR10 ACTIVE (10-bit PQ Rec.2020)"
-                    } else if c.hdr_enabled {
-                        "Live: SDR — Turn ON Windows HDR [Win+Alt+B] & restart Larp"
-                    } else {
-                        "Requires Windows HDR [Win+Alt+B] ON before launching Larp"
-                    },
-                    "Injects LARP_HDR=1 at early boot; Larp requires Windows HDR ON first (borderless flip).",
+                    hdr_impact,
+                    "Auto-engages Win11 Display HDR (SET_HDR_STATE) before Larp boots + injects LARP_HDR=1; restores SDR on exit.",
                 ),
                 MenuItem::toggle(
                     "Ultrawide Stretch",
@@ -3058,7 +3129,8 @@ impl BoostMenuState {
                     "Opens Larp F9 stats automatically on launch",
                     "Keep OFF to toggle F9 manually when needed.",
                 ),
-            ],
+            ]
+            }
 
             SubmenuId::HudThemes => vec![
                 MenuItem::toggle(

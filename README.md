@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <code>v1.3.1</code> • <code>English &amp; Türkçe (Turkish) UI</code> • <code>Preset Picker &amp; Direct Series X / S Launcher EXE</code> • <code>1-Click DLSS 5</code> • <code>GPL-3.0-or-later</code>
+  <code>v1.3.2</code> • <code>Auto Win11 HDR10 + AMD RDNA 3 Crash Shield</code> • <code>English &amp; Türkçe UI</code> • <code>Preset Picker &amp; Direct Series X / S Launcher</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -28,7 +28,8 @@
 - **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
 - **Built-In GitHub Auto-Update Checker & Keybind Setup EXE** — Both **`M0-Mod-Menu-Setup.exe`** and the in-game overlay automatically check [GitHub Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) in the background (native Windows WinHTTP, zero bloat, offline-safe, toggleable). Customize your **Menu**, **Trainer**, and **Waypoint Teleport** hotkeys directly from **`M0-Mod-Menu-Setup.exe`** (click-to-bind) or live in-game!
 - **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
-- **100% Vendor-Safe (NVIDIA, AMD & Intel)** — Automatically selects DLSS vs FSR, native DLSS-G / Blackwell MFG vs FSR Frame Gen, Reflex Boost vs Off, and Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel GPUs. Never injects NVIDIA-only switches on AMD Radeon or Intel Arc systems.
+- **Automatic Windows 11 Display HDR10 Engagement (ACM-Safe)** — When **Native HDR10** is enabled, M0 automatically engages Windows Display HDR via Win11 24H2's native `DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE` API *before* `larp.exe` queries `IDXGIOutput6` (bypassing the Windows 11 `Win+Alt+B` / ACM in-game revert bug) and cleanly restores your desktop back to SDR when the game closes.
+- **100% Vendor-Safe (NVIDIA, AMD RDNA 2/3/4 & Intel Arc)** — Automatically selects DLSS vs FSR, native DLSS-G / Blackwell MFG vs FSR Frame Gen, Reflex Boost vs Off, Blackwell `-Od` shadow sidecars vs disabled on AMD/Intel, and **AMD RDNA-safe VRAM/RT/Streaming budgets + 1-click `AMD Crash Shield` (`LARP_ONE_QUEUE=1` + `LARP_RT_WHOLE=1`)** to prevent 15-minute `DEVICE_REMOVED` / `amdxc64` crashes on RX 7900 XT/XTX, 7800 XT, and 9070 XT cards.
 - **Built-In GTA 6 Trainer (`[F4]`)** — Full in-overlay trainer with mouse, keyboard, and gamepad navigation: Player & Superpowers, **Play As Animals (261 GTA 6 species — Panthers, Alligators, Sharks, Dogs, Eagles + Pet Companion & Riding)**, Story Cash, Vehicle Spawner & Customs, Weapons & 18 Fun Guns, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos, plus full-pool Reset/Unfreeze/NPC reaction recovery.
 - **Live Game-Resource Vehicle Showroom & Weapon Armory Previews** — Dynamically decodes official 2D vehicle showroom & weapon armory renders directly from your locally installed `ttdb_ui.ttpf` + `data.rpf` in pure Rust (ZLIB + BCPack + AMD GFX10 detiling + BC7/BC1). **Zero copyrighted game assets are bundled.**
 - **Full Max RT Preset Matrix (Series X & Series S — 2K & 4K)** — Built-in city-safe Max RT templates for **Series X 2K (1440p)**, **Series S 2K (1440p)**, **Series X 4K (2160p)**, and **Series S 4K (2160p)** alongside hardware auto-tune and 5 custom save slots.
@@ -45,16 +46,18 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 | Hardware Class | Upscaler / FG | VRAM Alias & Stream | Kept Mips / RT Pool | CPU / DirectStorage / RAM Floor |
 | --- | --- | --- | --- | --- |
-| **Ultra 20–32 GB** (RTX 4090 / 5090 / RX 7900 XTX) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(AMD)* | Dedicated • Full Stream | Auto Mips • 2048–3072 MiB RT | Auto DS Workers • 128–256 MiB Staging • 12–16 GB RAM Floor *(32–64 GB RAM)* |
-| **High 16 GB** (RTX 5060 Ti / 4070 Ti S / RX 7800 XT / Arc A770) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(AMD/Intel)* | Dedicated • Full Stream | Auto Mips • 1536 MiB RT | 6 DS Workers *(≤12T)* / Auto *(16T+)* • 128 MiB Staging *(32 GB RAM)* |
-| **Mid 10–12 GB** (RTX 4070 / 3080 / RX 6700 XT) | DLSS SR + DLSS/FSR FG *(NV)* / FSR *(AMD)* | Shared • 3000 MB Stream | 768 MiB Mips • 1024 MiB RT | 6 DS Workers *(≤12T)* • 32–64 MiB Staging |
-| **Standard 8 GB** (RTX 4060 / 3060 Ti / RX 6600 / Arc A750) | DLSS SR + DLSS/FSR FG *(NV)* / FSR *(AMD/Intel)* | Shared • 2500 MB Stream | 512 MiB Mips • Default RT | 4 DS Workers *(≤8T)* • 32 MiB Staging • Series S Rec |
+| **Ultra 20–32 GB** (RTX 4090 / 5090) | DLSS 4.5 + 2x–4x FG | Dedicated • Full Stream | Auto Mips • 2048–3072 MiB RT | Auto DS Workers • 128–256 MiB Staging • 12–16 GB RAM Floor *(32–64 GB RAM)* |
+| **AMD RDNA 2/3/4 (12–24 GB)** (RX 7900 XT/XTX / 7800 XT / 9070 XT) | FSR + 2x FSR FG | Shared • 2500–3500 MB Stream | 768–1536 MiB Mips • 0–1024 MiB RT | 64 MiB Staging Cap • Clarity Off *(native FSR RCAS)* • Optional **AMD Crash Shield** |
+| **High 16 GB** (RTX 5060 Ti / 4070 Ti S / Arc A770) | DLSS 4.5 + 2x–4x FG *(NV)* / FSR 2x *(Intel)* | Dedicated • Full Stream | Auto Mips • 1536 MiB RT | 6 DS Workers *(≤12T)* / Auto *(16T+)* • 128 MiB Staging *(32 GB RAM)* |
+| **Mid 10–12 GB** (RTX 4070 / 3080) | DLSS SR + DLSS/FSR FG | Shared • 3000 MB Stream | 768 MiB Mips • 1024 MiB RT | 6 DS Workers *(≤12T)* • 32–64 MiB Staging |
+| **Standard 8 GB** (RTX 4060 / 3060 Ti / RX 6600 / Arc A750) | DLSS SR + DLSS/FSR FG *(NV)* / FSR *(AMD/Intel)* | Shared • 2000–2500 MB Stream | 512 MiB Mips • Default RT | 4 DS Workers *(≤8T)* • 32 MiB Staging • Series S Rec |
 | **Entry 6 GB** (GTX 1660 / RX 6500) | FSR + 2x FSR FG | Shared • 1500 MB Stream | 512 MiB Mips • Default RT | 4 DS Workers • Below Compiler Prio • Series S Rec |
 
 - **NVIDIA RTX 50 (Blackwell):** Enables `-Od` shadow replacement sidecar (`LARP_NVIDIA_SHADOW_REPLACE=od`) to avoid 616–620 driver `ptxas` OOM crashes and unlocks 2x–6x Multi-Frame Generation.
 - **NVIDIA RTX 40 (Ada):** Caps native FG sync at `2x` DLSS-G.
 - **NVIDIA RTX 20/30 (Turing/Ampere):** Uses DLSS Super Resolution paired with `fsr` 2x Frame Gen.
-- **AMD Radeon & Intel Arc:** Skips all NVIDIA-only environment variables (`LARP_DLSS_PRESET`, `LARP_NVIDIA_SHADOW_REPLACE`, `LARP_REFLEX_SLEEP`) and configures FSR + Reflex Off.
+- **AMD Radeon (RX 6000 / 7000 / 9000):** Skips all NVIDIA-only environment variables, enforces RDNA-safe `Shared` alias pools, bounded stream/mip/RT budgets, and `64 MiB` DirectStorage staging to prevent 15-minute `amdxc64` / `DEVICE_REMOVED` page faults, and provides a 1-click **`AMD Crash Shield (1-Queue + RT)`** toggle under **VRAM & Ray Tracing**.
+- **Intel Arc:** Skips NVIDIA-only switches and configures FSR + Reflex Off.
 - **AMD Ryzen & Intel Hybrid (12th–15th Gen / Core Ultra):** Automatically sets `cores = fast` for optimal single-CCD / P-core scheduling.
 
 ---
@@ -74,7 +77,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.3.1-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.3.2-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -85,7 +88,7 @@ Download **`M0-Mod-Menu-v1.3.1-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.1-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.2-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
