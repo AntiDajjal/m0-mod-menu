@@ -256,7 +256,10 @@ pub fn diagnose_bottleneck_with_fg(s: &TelemetrySnapshot, fg_mult: u32) -> Bottl
     } else {
         0.0
     };
-    if s.shared_vram_mb >= 1024 || vram_ratio >= 0.94 {
+    if vram_ratio >= 0.94
+        || s.shared_vram_mb >= 2048
+        || (vram_ratio >= 0.80 && s.shared_vram_mb >= 1024)
+    {
         return BottleneckAdvice {
             severity: BottleneckSeverity::Critical,
             badge: "VRAM SPILLOVER",
@@ -308,7 +311,7 @@ pub fn diagnose_bottleneck_with_fg(s: &TelemetrySnapshot, fg_mult: u32) -> Bottl
         };
     }
 
-    if vram_ratio >= 0.86 || s.shared_vram_mb >= 512 {
+    if vram_ratio >= 0.88 || (vram_ratio >= 0.78 && s.shared_vram_mb >= 768) {
         return BottleneckAdvice {
             severity: BottleneckSeverity::Info,
             badge: "VRAM HEADROOM TIGHT",

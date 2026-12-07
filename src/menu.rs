@@ -1017,18 +1017,25 @@ impl BoostMenuState {
 
             // --- Built-In DLSS 5 Neural Rendering & FG Engine (v3.1.0) ---
             ItemAction::ToggleDlss5Enabled => {
-                self.cfg.dlss5_enabled = !self.cfg.dlss5_enabled;
-                wake_dlss5 = true;
-                save_auto = true;
-                let on = self.cfg.dlss5_enabled;
-                self.push_toast(
-                    if on {
-                        "Built-In DLSS 5 Engine STARTING — DDA 10-bit FP16 + Anti-EcoQoS!"
-                    } else {
-                        "Built-In DLSS 5 Engine STOPPED"
-                    },
-                    true,
-                );
+                if !self.cfg.dlss5_enabled && neural_engine::resolve_runtime_dir().is_none() {
+                    self.push_toast(
+                        "Optional DLSS 5 add-on not installed — use 'Import DLSS 5...' in Setup EXE or drop NeuralScreen DLLs into Larp\\M0ModMenu\\neural\\!",
+                        false,
+                    );
+                } else {
+                    self.cfg.dlss5_enabled = !self.cfg.dlss5_enabled;
+                    wake_dlss5 = true;
+                    save_auto = true;
+                    let on = self.cfg.dlss5_enabled;
+                    self.push_toast(
+                        if on {
+                            "DLSS 5 Neural Engine STARTING — DDA 10-bit FP16 + Anti-EcoQoS!"
+                        } else {
+                            "DLSS 5 Neural Engine STOPPED"
+                        },
+                        true,
+                    );
+                }
             }
             ItemAction::ApplyDlss5PostNrFg => {
                 if delta != 0 {
@@ -2272,24 +2279,29 @@ impl BoostMenuState {
                 let ns = neural_engine::snapshot();
                 let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
                 let fg_conflict = c.dlss5_fg_mult >= 2 && f10_fg >= 2;
-                let status_val = match ns.phase {
-                    neural_engine::EnginePhase::Active => {
-                        if ns.fg_live_mult >= 2 && ns.fg_fps > 0.5 {
-                            format!(
-                                "ON {:.0}nr / {:.0}fg ({}x)",
-                                ns.nr_fps, ns.fg_fps, ns.fg_live_mult
-                            )
-                        } else if ns.nr_fps > 0.5 {
-                            format!(
-                                "ON {:.1} FPS ({})",
-                                ns.nr_fps,
-                                if ns.nvofa_active { "NVOFA" } else { "NR" }
-                            )
-                        } else {
-                            "ACTIVE (NVOFA)".into()
+                let status_val = if !ns.runtime_found {
+                    "ADD-ON REQUIRED".to_owned()
+                } else {
+                    match ns.phase {
+                        neural_engine::EnginePhase::Active => {
+                            if ns.fg_live_mult >= 2 && ns.fg_fps > 0.5 {
+                                format!(
+                                    "ON {:.0}nr / {:.0}fg ({}x)",
+                                    ns.nr_fps, ns.fg_fps, ns.fg_live_mult
+                                )
+                            } else if ns.nr_fps > 0.5 {
+                                format!(
+                                    "ON {:.1} FPS ({})",
+                                    ns.nr_fps,
+                                    if ns.nvofa_active { "NVOFA" } else { "NR" }
+                                )
+                            } else {
+                                "ACTIVE (NVOFA)".into()
+                            }
                         }
+                        neural_engine::EnginePhase::Off => "READY (OFF)".to_owned(),
+                        other => other.label().to_owned(),
                     }
-                    other => other.label().to_owned(),
                 };
                 let status_ok = matches!(
                     ns.phase,
@@ -2309,7 +2321,7 @@ impl BoostMenuState {
                 let open_key = crate::config::vk_display_name(c.open_vk);
                 let runtime_detail = if let Some(ref dir) = ns.runtime_dir {
                     format!(
-                        "{} | Work {}x{} | {} | Dir: {}",
+                        "{} | Work {}x{} | {} | {}",
                         ns.last_status,
                         ns.work_w,
                         ns.work_h,
@@ -2317,18 +2329,19 @@ impl BoostMenuState {
                         dir.display()
                     )
                 } else {
-                    format!(
-                        "{} | Place nvngx.dll + nvngx_dlssnr.dll + SpoutDX.dll in Larp\\M0ModMenu\\neural\\",
-                        ns.last_status
-                    )
+                    "External NeuralScreen DLLs (nvngx.dll + nvngx_dlssnr.dll, 166 MB) are not bundled. Click 'Import DLSS 5' in Setup EXE or copy to Larp\\M0ModMenu\\neural\\.".to_owned()
                 };
                 vec![
                     MenuItem::toggle(
                         "DLSS 5 Neural Engine",
-                        c.dlss5_enabled,
+                        c.dlss5_enabled && ns.runtime_found,
                         ItemAction::ToggleDlss5Enabled,
                         ApplyMode::LiveInstant,
-                        "Toggle live anytime with Shift+Menu hotkey",
+                        if ns.runtime_found {
+                            "Toggle live anytime with Shift+Menu hotkey"
+                        } else {
+                            "Requires optional NeuralScreen add-on (built-in Neural Clarity works free!)"
+                        },
                         format!(
                             "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause (Quick toggle: Shift+{open_key})."
                         ),
@@ -2340,7 +2353,7 @@ impl BoostMenuState {
                         if ns.runtime_found {
                             "DLSS 5 Neural runtime detected & ready"
                         } else {
-                            "Optional DLSS 5 runtime not installed (HLSL Clarity active)"
+                            "Optional external add-on not installed (HLSL Clarity active)"
                         },
                         runtime_detail,
                     ),

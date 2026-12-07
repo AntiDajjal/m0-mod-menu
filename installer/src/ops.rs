@@ -4,6 +4,65 @@
 use std::path::{Path, PathBuf};
 
 use m0_mod_menu::config::{BoostConfig, HardwareProfile, vk_display_name};
+use m0_mod_menu::neural_engine;
+
+const DLSS5_RUNTIME_FILES: &[&str] = &[
+    "nvngx.dll",
+    "nvngx_dlssnr.dll",
+    "nvngx_dlssg.dll",
+    "Spout.dll",
+    "SpoutDX.dll",
+];
+
+fn copy_dlss5_files(src_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dst_dir.display()))?;
+    let mut copied = 0usize;
+    for &name in DLSS5_RUNTIME_FILES {
+        let src = src_dir.join(name);
+        if src.is_file() {
+            let dst = dst_dir.join(name);
+            let need = !dst.is_file()
+                || std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0)
+                    != std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            if need {
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("Failed to copy {name}: {e}"))?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Imports external NeuralScreen / DLSS 5 runtime DLLs (`nvngx.dll` + `nvngx_dlssnr.dll` + `Spout*.dll`)
+/// from a user-selected folder (supports `native\`, `_internal\`, `neural\` subfolders) into `Larp\M0ModMenu\neural\`.
+pub fn import_dlss5_runtime(larp_raw: &Path, src_raw: &Path) -> Result<Vec<String>, String> {
+    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+        format!(
+            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            larp_raw.display()
+        )
+    })?;
+    let Some(found_src) = neural_engine::find_runtime_inside(src_raw) else {
+        return Err(format!(
+            "Could not find nvngx.dll + nvngx_dlssnr.dll inside:\r\n{}\r\n\r\nPlease select your extracted NeuralScreen folder (containing nvngx.dll and nvngx_dlssnr.dll).",
+            src_raw.display()
+        ));
+    };
+    let dst_neural = larp_dir.join("M0ModMenu").join("neural");
+    let copied = copy_dlss5_files(&found_src, &dst_neural)?;
+    Ok(vec![
+        format!("Imported DLSS 5 Neural runtime from: {}", found_src.display()),
+        format!("Installed ({copied} file(s) updated) -> {}", dst_neural.display()),
+        "READY! In-game DLSS 5 Neural Engine is now unlocked.".into(),
+    ])
+}
+
+/// Returns true if `Larp\M0ModMenu\neural\` already contains a ready DLSS 5 runtime.
+pub fn is_dlss5_installed(larp_dir: &Path) -> bool {
+    neural_engine::is_valid_runtime_dir(&larp_dir.join("M0ModMenu").join("neural"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HotkeySettings {
@@ -336,34 +395,26 @@ pub fn install_m0(
         log.push("Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into());
     }
 
-    // Migrate optional DLSS 5 neural runtime & custom preset slots from legacy Larp\larpBoost\ if present
-    let legacy_dir = larp_dir.join("larpBoost");
-    let legacy_neural = legacy_dir.join("neural");
-    if legacy_neural.is_dir() {
-        let dst_neural = m0_dir.join("neural");
-        if std::fs::create_dir_all(&dst_neural).is_ok()
-            && let Ok(entries) = std::fs::read_dir(&legacy_neural)
+    // Auto-discover & migrate optional DLSS 5 neural runtime (larpBoost\neural, Downloads\NeuralScreen*, etc.)
+    let dst_neural = m0_dir.join("neural");
+    if !neural_engine::is_valid_runtime_dir(&dst_neural) {
+        if let Some(found_src) = neural_engine::resolve_runtime_dir_from(&m0_dir, &larp_dir)
+            && found_src != dst_neural
+            && let Ok(copied) = copy_dlss5_files(&found_src, &dst_neural)
+            && copied > 0
         {
-            let mut copied = 0usize;
-            for entry in entries.flatten() {
-                let src = entry.path();
-                if src.is_file()
-                    && let Some(name) = src.file_name()
-                {
-                    let dst = dst_neural.join(name);
-                    if !dst.is_file() && std::fs::copy(&src, &dst).is_ok() {
-                        copied += 1;
-                    }
-                }
-            }
-            if copied > 0 {
-                log.push(format!(
-                    "Migrated {copied} DLSS 5 Neural runtime file(s) -> M0ModMenu\\neural\\"
-                ));
-            }
+            log.push(format!(
+                "Auto-imported {copied} DLSS 5 Neural runtime file(s) from {} -> M0ModMenu\\neural\\",
+                found_src.display()
+            ));
+        } else {
+            log.push("Note: Optional DLSS 5 Neural add-on not found (166 MB NVIDIA DLLs not bundled; built-in Neural Clarity works free — click 'Import DLSS 5' if you have NeuralScreen).".into());
         }
+    } else {
+        log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
     }
-    let legacy_presets = legacy_dir.join("presets");
+
+    let legacy_presets = larp_dir.join("larpBoost").join("presets");
     if legacy_presets.is_dir() {
         let dst_presets = m0_dir.join("presets");
         if std::fs::create_dir_all(&dst_presets).is_ok()

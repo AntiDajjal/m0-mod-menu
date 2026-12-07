@@ -379,7 +379,7 @@ impl EnginePhase {
             Self::Active => "ACTIVE",
             Self::PausedAltTab => "ALT-TABBED (IDLE)",
             Self::Reconfiguring => "UPDATING...",
-            Self::Unavailable => "RUNTIME MISSING",
+            Self::Unavailable => "ADD-ON REQUIRED",
             Self::Error => "ERROR (SEE LOG)",
         }
     }
@@ -451,34 +451,119 @@ fn set_status_text(msg: impl Into<String>) {
     }
 }
 
-/// Discovers optional standalone DLSS 5 native worker directory (`nvngx.dll` + `nvngx_dlssnr.dll`).
-/// Checks `M0_NEURAL_DIR` -> `Larp\M0ModMenu\neural\` -> `Larp\neural\` -> `Larp\larpBoost\neural\`
-/// -> `Larp\bin\neural\` -> `Larp\NeuralScreen\` -> `Larp\..\NeuralScreen\`.
-pub fn resolve_runtime_dir_from(stuff_dir: &Path, larp_root: &Path) -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(env_dir) = std::env::var("M0_NEURAL_DIR")
-        && !env_dir.trim().is_empty()
-    {
-        candidates.push(PathBuf::from(env_dir.trim()));
-    }
-    candidates.push(stuff_dir.join("neural"));
-    candidates.push(larp_root.join("neural"));
-    candidates.push(larp_root.join("larpBoost").join("neural"));
-    candidates.push(larp_root.join("bin").join("neural"));
-    candidates.push(larp_root.join("NeuralScreen"));
-    if let Some(parent) = larp_root.parent() {
-        candidates.push(parent.join("NeuralScreen"));
-    }
+/// Returns `true` when `dir` directly contains the NeuralScreen DLSS 5 host (`nvngx.dll`)
+/// and NVIDIA Neural Rendering DLL (`nvngx_dlssnr.dll`).
+pub fn is_valid_runtime_dir(dir: &Path) -> bool {
+    dir.join("nvngx.dll").is_file() && dir.join("nvngx_dlssnr.dll").is_file()
+}
 
-    for dir in candidates {
-        if dir.join("nvngx.dll").is_file() && dir.join("nvngx_dlssnr.dll").is_file() {
-            return Some(dir);
+/// Checks `dir` and common NeuralScreen sub-layouts (`native\`, `_internal\`, `bin\`, `neural\`).
+pub fn find_runtime_inside(dir: &Path) -> Option<PathBuf> {
+    if is_valid_runtime_dir(dir) {
+        return Some(dir.to_path_buf());
+    }
+    for sub in ["neural", "native", "_internal", "bin", "runtime"] {
+        let p = dir.join(sub);
+        if is_valid_runtime_dir(&p) {
+            return Some(p);
         }
     }
     None
 }
 
+/// Shallow scan of a parent folder (`GTA VI\`, `Downloads\`, `Desktop\`, etc.) for any subfolder
+/// whose name looks like NeuralScreen or DLSS 5.
+fn scan_parent_for_neural_dir(parent: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten().take(64) {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if low.contains("neural") || low.contains("dlss5") || low.contains("dlss 5") || low.contains("dlssnr") {
+            if let Some(found) = find_runtime_inside(&p) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Discovers optional standalone DLSS 5 native worker directory (`nvngx.dll` + `nvngx_dlssnr.dll`).
+/// Checks `M0_NEURAL_DIR` -> `Larp\M0ModMenu\neural\` -> `Larp\neural\` -> `Larp\larpBoost\neural\`
+/// -> `Larp\bin\neural\` -> `Larp\NeuralScreen` / `Larp\DLSS5` -> sibling folders next to `Larp\`
+/// -> common user locations (`Downloads`, `Desktop`, `%LOCALAPPDATA%`).
+pub fn resolve_runtime_dir_from(stuff_dir: &Path, larp_root: &Path) -> Option<PathBuf> {
+    let mut direct = Vec::new();
+    if let Ok(env_dir) = std::env::var("M0_NEURAL_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        direct.push(PathBuf::from(env_dir.trim()));
+    }
+    direct.push(stuff_dir.join("neural"));
+    direct.push(larp_root.join("neural"));
+    direct.push(larp_root.join("larpBoost").join("neural"));
+    direct.push(larp_root.join("bin").join("neural"));
+    direct.push(larp_root.join("NeuralScreen"));
+    direct.push(larp_root.join("DLSS5"));
+    if let Some(parent) = larp_root.parent() {
+        direct.push(parent.join("NeuralScreen"));
+        direct.push(parent.join("DLSS5"));
+        direct.push(parent.join("neural"));
+    }
+
+    for dir in direct {
+        if let Some(found) = find_runtime_inside(&dir) {
+            return Some(found);
+        }
+    }
+
+    if let Some(parent) = larp_root.parent()
+        && let Some(found) = scan_parent_for_neural_dir(parent)
+    {
+        return Some(found);
+    }
+
+    // Also auto-discover if the user extracted NeuralScreen in Downloads, Desktop, or LocalAppData
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let home = PathBuf::from(profile);
+        for sub in ["Downloads", "Desktop", "Documents"] {
+            if let Some(found) = scan_parent_for_neural_dir(&home.join(sub)) {
+                return Some(found);
+            }
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+        && let Some(found) = scan_parent_for_neural_dir(&PathBuf::from(local_app))
+    {
+        return Some(found);
+    }
+    None
+}
+
 pub fn resolve_runtime_dir() -> Option<PathBuf> {
+    static CACHED: OnceLock<Mutex<(Instant, Option<PathBuf>)>> = OnceLock::new();
+    let lock = CACHED.get_or_init(|| {
+        Mutex::new((
+            Instant::now() - Duration::from_secs(60),
+            None,
+        ))
+    });
+    if let Ok(mut g) = lock.lock() {
+        // Return immediately when already found (and still valid) or checked within the last 3s.
+        if let Some(ref p) = g.1
+            && is_valid_runtime_dir(p)
+        {
+            return Some(p.clone());
+        }
+        if g.0.elapsed() < Duration::from_secs(3) {
+            return g.1.clone();
+        }
+        let found = resolve_runtime_dir_from(&resolve_stuff_dir(), &resolve_larp_root());
+        *g = (Instant::now(), found.clone());
+        return found;
+    }
     resolve_runtime_dir_from(&resolve_stuff_dir(), &resolve_larp_root())
 }
 
@@ -1570,7 +1655,7 @@ mod win_impl {
 
             let Some(runtime_dir) = resolve_runtime_dir() else {
                 clear_live_metrics(EnginePhase::Unavailable);
-                set_status_text("Place nvngx.dll + nvngx_dlssnr.dll in Larp\\M0ModMenu\\neural\\");
+                set_status_text("External NeuralScreen files not found");
                 std::thread::sleep(Duration::from_millis(1000));
                 continue;
             };

@@ -152,6 +152,7 @@ mod win_gui {
     const ID_BTN_KEY_WAYPOINT: i32 = 110;
     const ID_BTN_SAVE_KEYS: i32 = 111;
     const ID_CHK_AUTO_UPD: i32 = 112;
+    const ID_BTN_IMPORT_DLSS5: i32 = 113;
 
     const WIN_W: i32 = 640;
     const WIN_H: i32 = 664;
@@ -174,6 +175,7 @@ mod win_gui {
         hwnd_chk_purge: HWND,
         hwnd_edit_log: HWND,
         hwnd_btn_install: HWND,
+        hwnd_btn_import_dlss5: HWND,
         hwnd_btn_uninstall: HWND,
         hwnd_btn_update: HWND,
         hwnd_btn_key_menu: HWND,
@@ -189,6 +191,7 @@ mod win_gui {
         font_small: HFONT,
         path_valid: Cell<bool>,
         already_installed: Cell<bool>,
+        dlss5_ready: Cell<bool>,
         updating_path: Cell<bool>,
         open_vk: Cell<u32>,
         trainer_vk: Cell<u32>,
@@ -435,7 +438,8 @@ mod win_gui {
         refresh_hotkey_buttons(hwnd);
     }
 
-    fn pick_folder_dialog(owner: HWND) -> Option<PathBuf> {
+    fn pick_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
+        let title_w = to_wide(title);
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let res: Option<PathBuf> = (|| {
@@ -444,8 +448,7 @@ mod win_gui {
                 let opts = dlg.GetOptions().ok()?;
                 dlg.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
                     .ok()?;
-                dlg.SetTitle(w!("Select your Larp folder (containing bin\\larp.exe)"))
-                    .ok()?;
+                dlg.SetTitle(PCWSTR(title_w.as_ptr())).ok()?;
                 dlg.Show(Some(owner)).ok()?;
                 let item = dlg.GetResult().ok()?;
                 let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
@@ -491,8 +494,10 @@ mod win_gui {
             let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
             let valid = norm.is_some();
             let installed = norm.as_deref().is_some_and(ops::is_m0_installed);
+            let dlss5_ok = norm.as_deref().is_some_and(ops::is_dlss5_installed);
             st.path_valid.set(valid);
             st.already_installed.set(installed);
+            st.dlss5_ready.set(dlss5_ok);
 
             // Auto-load saved hotkeys from Larp\M0ModMenu\M0Config.ini when switching folders
             if let Some(ref dir) = norm {
@@ -521,8 +526,17 @@ mod win_gui {
             if get_window_text(st.hwnd_btn_install) != install_lbl {
                 set_window_text(st.hwnd_btn_install, install_lbl);
             }
+            let dlss5_lbl = if dlss5_ok {
+                "✓ DLSS 5 READY"
+            } else {
+                "IMPORT DLSS 5..."
+            };
+            if get_window_text(st.hwnd_btn_import_dlss5) != dlss5_lbl {
+                set_window_text(st.hwnd_btn_import_dlss5, dlss5_lbl);
+            }
             unsafe {
                 let _ = InvalidateRect(Some(st.hwnd_btn_install), None, false);
+                let _ = InvalidateRect(Some(st.hwnd_btn_import_dlss5), None, false);
                 let _ = InvalidateRect(Some(st.hwnd_btn_uninstall), None, false);
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
@@ -601,6 +615,20 @@ mod win_gui {
                     (0x00C8_920A, ACCENT_CYAN, 0x0016_0D09, false)
                 } else {
                     (0x00E8_B414, ACCENT_CYAN, 0x0016_0D09, false)
+                }
+            }
+            ID_BTN_IMPORT_DLSS5 => {
+                let ready = with_app(|st| st.dlss5_ready.get()).unwrap_or(false);
+                if ready {
+                    if pressed {
+                        (0x0022_3E28, ACCENT_GREEN, ACCENT_GREEN, true)
+                    } else {
+                        (0x0018_2E20, ACCENT_GREEN, ACCENT_GREEN, true)
+                    }
+                } else if pressed {
+                    (0x0034_2822, ACCENT_CYAN, ACCENT_CYAN, true)
+                } else {
+                    (0x0024_1A16, ACCENT_CYAN, TEXT_MAIN, true)
                 }
             }
             ID_BTN_UNINSTALL => {
@@ -1053,7 +1081,10 @@ mod win_gui {
                     ID_BTN_BROWSE => {
                         with_app(|st| st.capturing_slot.set(0));
                         refresh_hotkey_buttons(hwnd);
-                        if let Some(chosen) = pick_folder_dialog(hwnd) {
+                        if let Some(chosen) = pick_folder_dialog(
+                            hwnd,
+                            "Select your Larp folder (containing bin\\larp.exe)",
+                        ) {
                             let resolved = ops::normalize_larp_dir(&chosen).unwrap_or(chosen);
                             with_app(|st| {
                                 st.updating_path.set(true);
@@ -1061,6 +1092,33 @@ mod win_gui {
                                 st.updating_path.set(false);
                             });
                             refresh_path_status(hwnd);
+                        }
+                    }
+                    ID_BTN_IMPORT_DLSS5 => {
+                        with_app(|st| st.capturing_slot.set(0));
+                        refresh_hotkey_buttons(hwnd);
+                        let larp_str = with_app(|st| get_window_text(st.hwnd_edit_path))
+                            .unwrap_or_default();
+                        if let Some(src_dir) = pick_folder_dialog(
+                            hwnd,
+                            "Select extracted NeuralScreen / DLSS 5 folder (nvngx.dll + nvngx_dlssnr.dll)",
+                        ) {
+                            match ops::import_dlss5_runtime(&PathBuf::from(larp_str.trim()), &src_dir)
+                            {
+                                Ok(lines) => {
+                                    let msg = lines.join("\r\n");
+                                    with_app(|st| set_window_text(st.hwnd_edit_log, &msg));
+                                    refresh_path_status(hwnd);
+                                }
+                                Err(err) => {
+                                    with_app(|st| {
+                                        set_window_text(
+                                            st.hwnd_edit_log,
+                                            &format!("[DLSS 5 IMPORT]\r\n{err}"),
+                                        );
+                                    });
+                                }
+                            }
                         }
                     }
                     ID_BTN_INSTALL => {
@@ -1354,7 +1412,7 @@ mod win_gui {
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
                 20,
                 390,
-                396,
+                296,
                 40,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_INSTALL as isize as *mut c_void)),
@@ -1363,14 +1421,30 @@ mod win_gui {
             )
             .expect("install btn");
 
+            let hwnd_btn_import_dlss5 = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                w!("IMPORT DLSS 5..."),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                326,
+                390,
+                148,
+                40,
+                Some(hwnd),
+                Some(HMENU(ID_BTN_IMPORT_DLSS5 as isize as *mut c_void)),
+                Some(hinst),
+                None,
+            )
+            .expect("import dlss5 btn");
+
             let hwnd_btn_uninstall = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("BUTTON"),
                 w!("UNINSTALL M0"),
                 WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
-                428,
+                484,
                 390,
-                WIN_W - 448,
+                WIN_W - 504,
                 40,
                 Some(hwnd),
                 Some(HMENU(ID_BTN_UNINSTALL as isize as *mut c_void)),
@@ -1439,6 +1513,7 @@ mod win_gui {
                 (hwnd_btn_key_waypoint, font_small),
                 (hwnd_btn_save_keys, font_small),
                 (hwnd_btn_install, font_bold),
+                (hwnd_btn_import_dlss5, font_small),
                 (hwnd_btn_uninstall, font_bold),
                 (hwnd_chk_auto_upd, font_ui),
                 (hwnd_chk_purge, font_ui),
@@ -1458,6 +1533,7 @@ mod win_gui {
                     hwnd_chk_purge,
                     hwnd_edit_log,
                     hwnd_btn_install,
+                    hwnd_btn_import_dlss5,
                     hwnd_btn_uninstall,
                     hwnd_btn_update,
                     hwnd_btn_key_menu,
@@ -1473,6 +1549,7 @@ mod win_gui {
                     font_small,
                     path_valid: Cell::new(false),
                     already_installed: Cell::new(false),
+                    dlss5_ready: Cell::new(false),
                     updating_path: Cell::new(false),
                     open_vk: Cell::new(initial_hk.open_vk),
                     trainer_vk: Cell::new(initial_hk.trainer_vk),
