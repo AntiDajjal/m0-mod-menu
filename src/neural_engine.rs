@@ -583,6 +583,12 @@ pub fn report_swapchain_hdr(is_hdr: bool) {
     }
 }
 
+/// Returns `true` when `larp.exe`'s live DXGI swapchain is actively presenting HDR10 (`R10G10B10A2`) or scRGB (`R16G16B16A16F`).
+#[inline]
+pub fn swapchain_is_hdr() -> bool {
+    SWAPCHAIN_IS_HDR.load(Ordering::Acquire)
+}
+
 /// True when Built-In DLSS 5 is actively running and configured to auto-pause HLSL Clarity.
 #[inline]
 pub fn should_pause_clarity_shader() -> bool {

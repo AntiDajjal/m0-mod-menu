@@ -364,10 +364,61 @@ pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
     }
 }
 
-/// Phase A: runs on the very first DXGI call in `larp.exe` (before adapter enumeration).
-/// Strictly scrubs false-positive debug traps; GPU-vendor switches wait for Phase B once DXGI
+/// Applies GPU-vendor-independent display/HDR/boot switches immediately in Phase A
+/// (before `CreateDXGIFactory` executes) so `larp.exe` always sees `LARP_HDR=1` and display
+/// mode flags even on strict `options.ps1` Larp builds (`2026.12.05+`).
+pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionReport) {
+    if !cfg.inject_enabled {
+        return;
+    }
+    let set_early = |k: &str, v: &str, rep: &mut InjectionReport| {
+        let existing = std::env::var(k).ok();
+        let need = existing
+            .as_deref()
+            .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(v));
+        if need {
+            set_env_var(k, v);
+            rep.injected.push((k.to_owned(), v.to_owned()));
+        }
+    };
+
+    if cfg.hdr_enabled {
+        set_early("LARP_HDR", "1", rep);
+    } else {
+        remove_env_var("LARP_HDR");
+    }
+    set_early("LARP_DISPLAY_MODE", cfg.display_mode.env_val(), rep);
+    if cfg.stretch_aspect {
+        set_early("LARP_STRETCH", "1", rep);
+    } else {
+        remove_env_var("LARP_STRETCH");
+    }
+    match cfg.borderless_flip {
+        crate::config::BorderlessFlipMode::Auto => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+            remove_env_var("LARP_BORDERLESS_EXACT");
+        }
+        crate::config::BorderlessFlipMode::ComposedDsc => {
+            remove_env_var("LARP_BORDERLESS_EXACT");
+            set_early("LARP_BORDERLESS_COMPOSED", "1", rep);
+        }
+        crate::config::BorderlessFlipMode::ExactVrr => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+            set_early("LARP_BORDERLESS_EXACT", "1", rep);
+        }
+    }
+    set_early("LARP_CORES", cfg.cores_mode.env_val(), rep);
+    set_early("LARP_DS_TRIGGERS", &u8::from(cfg.ds_triggers).to_string(), rep);
+    if cfg.trainer_compat {
+        set_early("LARP_TRAINER", "1", rep);
+    }
+}
+
+/// Phase A: runs on the very first DXGI call in `larp.exe` (before `CreateDXGIFactory` executes).
+/// Scrubs false-positive debug traps and injects GPU-independent display/HDR/boot switches
+/// (`LARP_HDR`, `LARP_DISPLAY_MODE`, `LARP_CORES`); GPU-vendor switches run in Phase B once DXGI
 /// identifies whether the user has an NVIDIA, AMD, or Intel GPU.
-pub fn apply_phase_a_early(_cfg: &BoostConfig, _hw: &HardwareProfile) {
+pub fn apply_phase_a_early(cfg: &BoostConfig, _hw: &HardwareProfile) {
     if PHASE_A_DONE.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -380,6 +431,8 @@ pub fn apply_phase_a_early(_cfg: &BoostConfig, _hw: &HardwareProfile) {
     }
     // Always protect larp.exe from accidental `=0` D3D12 debug layer activation!
     scrub_false_positive_debug_vars(&mut rep);
+    // Inject LARP_HDR=1 and display/boot vars BEFORE CreateDXGIFactory queries IDXGIOutput6!
+    apply_phase_a_boot_display_vars(cfg, &mut rep);
 }
 
 /// Phase B: runs after real DXGI adapter VRAM/vendor has been probed, right before D3D12
@@ -2040,6 +2093,18 @@ mod tests {
         let warns = detect_env_traps(&hw);
         assert!(warns.iter().any(|w| w.contains("LARP_D3D12_DEBUG")));
         remove_env_var("LARP_D3D12_DEBUG");
+
+        // Verify Phase A injects LARP_HDR=1 before CreateDXGIFactory when hdr_enabled=true,
+        // and clears LARP_HDR when hdr_enabled=false!
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.hdr_enabled = true;
+        let mut rep_hdr = InjectionReport::default();
+        apply_phase_a_boot_display_vars(&cfg, &mut rep_hdr);
+        assert_eq!(std::env::var("LARP_HDR").ok().as_deref(), Some("1"));
+
+        cfg.hdr_enabled = false;
+        apply_phase_a_boot_display_vars(&cfg, &mut rep_hdr);
+        assert!(std::env::var_os("LARP_HDR").is_none());
     }
 
     #[test]

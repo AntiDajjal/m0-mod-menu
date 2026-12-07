@@ -1596,6 +1596,17 @@ impl BoostMenuState {
                 self.cfg.hdr_enabled = !self.cfg.hdr_enabled;
                 custom_tweaked = true;
                 save_auto = true;
+                if self.cfg.hdr_enabled {
+                    self.push_toast(
+                        "Native HDR10 ON (Next Launch) — Turn ON Windows HDR [Win+Alt+B], then restart Larp!",
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Native HDR10 OFF (Next Launch) — Restart Larp to return to SDR.",
+                        true,
+                    );
+                }
             }
             ItemAction::ToggleStretch => {
                 self.cfg.stretch_aspect = !self.cfg.stretch_aspect;
@@ -2548,8 +2559,8 @@ impl BoostMenuState {
                         c.dlss5_hdr_mode.name(),
                         ItemAction::CycleDlss5HdrMode,
                         ApplyMode::LiveInstant,
-                        "Auto matches Larp SDR or HDR10 swapchain",
-                        "Automatically switches between SDR and 10-bit PQ HDR10.",
+                        "Keep Auto to match Larp's live SDR/HDR10 swapchain",
+                        "Controls DLSS 5 worker color space only (does NOT switch monitor HDR; use Win+Alt+B + Native HDR10).",
                     ),
                     MenuItem::toggle(
                         "Auto-Pause Clarity",
@@ -2951,8 +2962,14 @@ impl BoostMenuState {
                     c.hdr_enabled,
                     ItemAction::ToggleHdr,
                     ApplyMode::SyncSettings,
-                    "Enable only when Windows HDR is active",
-                    "Outputs 10-bit PQ HDR10 with matching Boost overlay.",
+                    if crate::neural_engine::swapchain_is_hdr() {
+                        "Live SwapChain: HDR10 ACTIVE (10-bit PQ Rec.2020)"
+                    } else if c.hdr_enabled {
+                        "Live: SDR — Turn ON Windows HDR [Win+Alt+B] & restart Larp"
+                    } else {
+                        "Requires Windows HDR [Win+Alt+B] ON before launching Larp"
+                    },
+                    "Injects LARP_HDR=1 at early boot; Larp requires Windows HDR ON first (borderless flip).",
                 ),
                 MenuItem::toggle(
                     "Ultrawide Stretch",
