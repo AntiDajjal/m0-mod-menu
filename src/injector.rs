@@ -1456,19 +1456,138 @@ fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, val
     }
 }
 
-/// Extracts valid `options.ini` keys from Larp's strict `bin\options.ps1` (e.g. `larpv2026.12.05+`),
-/// which throws `"not an option"` on any key not present in its `$opt = @{ ... }` schema table.
-pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashSet<String> {
-    let mut keys = std::collections::HashSet::new();
+#[derive(Default)]
+struct StrictOptionsSchema {
+    allowed: std::collections::HashSet<String>,
+    defaults: std::collections::HashMap<String, String>,
+    allowed_values: std::collections::HashMap<String, Vec<String>>,
+}
+
+impl StrictOptionsSchema {
+    /// Normalizes any candidate value for `key` so it is guaranteed to satisfy both the `$opt`
+    /// default convention (`on`/`off` vs `1`/`0` vs `default`) and any explicit `-notin '...'`
+    /// whitelist parsed from `bin\launch.ps1` / `bin\options.ps1`.
+    fn coerce_value(&self, key: &str, raw_val: &str) -> String {
+        let k = key.to_ascii_lowercase();
+        let v = raw_val.trim().to_ascii_lowercase();
+        let def = self.defaults.get(&k).map(String::as_str);
+        let list = self.allowed_values.get(&k);
+
+        let wants_on_off = list.is_some_and(|vals| {
+            vals.iter().any(|x| x == "on")
+                && vals.iter().any(|x| x == "off")
+                && !vals.iter().any(|x| x == "1" || x == "0")
+        }) || matches!(def, Some("on" | "off"));
+
+        let wants_01 = !wants_on_off
+            && (list.is_some_and(|vals| {
+                vals.iter().any(|x| x == "0")
+                    && vals.iter().any(|x| x == "1")
+                    && !vals.iter().any(|x| x == "on" || x == "off")
+            }) || matches!(def, Some("0" | "1")));
+
+        let mut cand = if wants_on_off {
+            match v.as_str() {
+                "on" | "1" | "true" | "yes" => "on".to_owned(),
+                "off" | "0" | "false" | "no" => "off".to_owned(),
+                "default" | "auto" => def.unwrap_or("on").to_owned(),
+                _ => v,
+            }
+        } else if wants_01 {
+            match v.as_str() {
+                "on" | "1" | "true" | "yes" => "1".to_owned(),
+                "off" | "0" | "false" | "no" => "0".to_owned(),
+                "default" | "auto" => def.unwrap_or("0").to_owned(),
+                _ => v,
+            }
+        } else {
+            v
+        };
+
+        if let Some(vals) = list {
+            if !vals.iter().any(|x| x == &cand) {
+                if let Some(d) = def
+                    && vals.iter().any(|x| x == d)
+                {
+                    cand = d.to_owned();
+                } else if let Some(first) = vals.first() {
+                    cand = first.clone();
+                }
+            }
+            return cand;
+        }
+
+        if k == "frame_rate" && !matches!(cand.as_str(), "30" | "40" | "60") {
+            return def
+                .filter(|d| matches!(*d, "30" | "40" | "60"))
+                .unwrap_or("60")
+                .to_owned();
+        }
+        if k == "stream_budget" && !is_valid_strict_stream_budget(&cand) {
+            return def
+                .filter(|d| is_valid_strict_stream_budget(d))
+                .unwrap_or("default")
+                .to_owned();
+        }
+        if k == "fsr_fg_version" && !is_valid_strict_fsr_fg_version(&cand) {
+            return def
+                .filter(|d| is_valid_strict_fsr_fg_version(d))
+                .unwrap_or("default")
+                .to_owned();
+        }
+        cand
+    }
+}
+
+fn parse_ps_string_literals(expr: &str) -> Vec<String> {
+    let bytes = expr.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'{' || b == b';' || b == b'#' {
+            break;
+        }
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            i += 1;
+            let start = i;
+            while i < len && bytes[i] != q {
+                if q == b'"' && bytes[i] == b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            if i <= len {
+                let val = expr[start..i].trim().to_ascii_lowercase();
+                if !val.is_empty() && !val.contains('$') {
+                    out.push(val);
+                }
+            }
+            if i < len {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses strict `options.ini` schema (allowed keys, `$opt` default values, and `-notin` value
+/// allowlists) from `bin\options.ps1` or `bin\launch.ps1` across all Larp builds & forks.
+fn parse_strict_options_schema(src: &str) -> StrictOptionsSchema {
+    let mut schema = StrictOptionsSchema::default();
+    let src = src.trim_start_matches('\u{FEFF}');
     let bytes = src.as_bytes();
     let len = bytes.len();
 
-    // 1. Scan every `@{ ... }` hashtable literal in options.ps1 and capture top-level `key =` entries
-    //    from any hashtable assigned to `$opt` or containing known Larp option names.
+    // 1. Scan every `@{ ... }` hashtable literal and capture `key = default_val` entries.
     let mut i = 0usize;
     while i + 1 < len {
         if bytes[i] == b'@' && bytes[i + 1] == b'{' {
-            // Check if preceded on the same statement by `$opt` (case-insensitive)
             let pre_start = i.saturating_sub(40);
             let pre = src[pre_start..i].to_ascii_lowercase();
             let is_opt_table = pre.contains("$opt") || pre.contains("$default");
@@ -1479,17 +1598,16 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
             let mut in_sq = false;
             let mut in_dq = false;
             let mut in_comment = false;
-            let mut block_keys = Vec::new();
+            let mut block_entries: Vec<(String, Option<String>)> = Vec::new();
             let mut line_start = body_start;
 
-            let flush_entry = |seg: &str, out: &mut Vec<String>| {
-                // Split statements separated by `;` inside a single line
+            let flush_entry = |seg: &str, out: &mut Vec<(String, Option<String>)>| {
                 for stmt in seg.split(';') {
                     let s = stmt.trim();
                     if s.is_empty() || s.starts_with('#') {
                         continue;
                     }
-                    if let Some((lhs, _)) = s.split_once('=') {
+                    if let Some((lhs, rhs)) = s.split_once('=') {
                         let k = lhs
                             .trim()
                             .trim_matches(|c| c == '\'' || c == '"')
@@ -1499,7 +1617,21 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
                             && k.bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                         {
-                            out.push(k);
+                            let v_raw = rhs
+                                .trim()
+                                .trim_matches(|c| c == '\'' || c == '"')
+                                .trim()
+                                .to_ascii_lowercase();
+                            let v_opt = if !v_raw.is_empty()
+                                && !v_raw.contains('$')
+                                && !v_raw.contains('(')
+                                && !v_raw.contains('{')
+                            {
+                                Some(v_raw)
+                            } else {
+                                None
+                            };
+                            out.push((k, v_opt));
                         }
                     }
                 }
@@ -1536,7 +1668,7 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
                 match b {
                     b'#' => {
                         if depth == 1 && j > line_start {
-                            flush_entry(&src[line_start..j], &mut block_keys);
+                            flush_entry(&src[line_start..j], &mut block_entries);
                         }
                         in_comment = true;
                     }
@@ -1545,13 +1677,13 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
                     b'{' => depth += 1,
                     b'}' => {
                         if depth == 1 && j > line_start {
-                            flush_entry(&src[line_start..j], &mut block_keys);
+                            flush_entry(&src[line_start..j], &mut block_entries);
                         }
                         depth -= 1;
                     }
                     b'\n' => {
                         if depth == 1 && j > line_start {
-                            flush_entry(&src[line_start..j], &mut block_keys);
+                            flush_entry(&src[line_start..j], &mut block_entries);
                         }
                         line_start = j + 1;
                     }
@@ -1561,15 +1693,23 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
             }
 
             let looks_like_schema = is_opt_table
-                || block_keys.iter().any(|k| {
+                || block_entries.iter().any(|(k, _)| {
                     matches!(
                         k.as_str(),
-                        "stream_budget" | "frame_rate" | "output_size" | "resolution" | "upscaler"
+                        "stream_budget"
+                            | "frame_rate"
+                            | "output_size"
+                            | "resolution"
+                            | "upscaler"
+                            | "fg_hudless"
                     )
                 });
             if looks_like_schema {
-                for k in block_keys {
-                    keys.insert(k);
+                for (k, v_opt) in block_entries {
+                    if let Some(v) = v_opt {
+                        schema.defaults.entry(k.clone()).or_insert(v);
+                    }
+                    schema.allowed.insert(k);
                 }
             }
             i = j;
@@ -1578,7 +1718,7 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
         }
     }
 
-    // 2. Also pick up explicit `$opt['foo']` / `$opt["foo"]` lookups/assignments.
+    // 2. Pick up explicit `$opt['foo']` lookups + `-notin 'a', 'b'` discrete value allowlists.
     for line in src.lines() {
         let code = line.split('#').next().unwrap_or("");
         let low = code.to_ascii_lowercase();
@@ -1590,25 +1730,42 @@ pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashS
                     .trim()
                     .trim_matches(|c| c == '\'' || c == '"')
                     .trim();
+                let tail = &after[end + 1..];
                 if !k.is_empty()
                     && k.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 {
-                    keys.insert(k.to_owned());
+                    schema.allowed.insert(k.to_owned());
+                    let tail_trim = tail.trim_start();
+                    if let Some(after_op) = tail_trim
+                        .strip_prefix("-notin")
+                        .or_else(|| tail_trim.strip_prefix("-inotin"))
+                    {
+                        let vals = parse_ps_string_literals(after_op);
+                        if !vals.is_empty() {
+                            schema.allowed_values.insert(k.to_owned(), vals);
+                        }
+                    }
                 }
-                rest = &after[end + 1..];
+                rest = tail;
             } else {
                 break;
             }
         }
     }
 
-    keys
+    schema
+}
+
+/// Extracts valid `options.ini` keys from Larp's strict `bin\options.ps1` / `bin\launch.ps1`,
+/// which throws `"not an option"` on any key not present in its `$opt = @{ ... }` schema table.
+pub fn parse_allowed_keys_from_options_ps1(src: &str) -> std::collections::HashSet<String> {
+    parse_strict_options_schema(src).allowed
 }
 
 enum OptionsIniSchema {
-    /// Strict `bin\options.ps1` detected — ONLY these keys are accepted by Larp's launcher.
-    StrictAllowed(std::collections::HashSet<String>),
+    /// Strict `bin\options.ps1` / `bin\launch.ps1` detected — ONLY these keys & values are accepted.
+    StrictAllowed(StrictOptionsSchema),
     /// Strict `bin\options.ps1` detected, but schema couldn't be parsed — never append new keys.
     StrictPreserveExistingOnly,
     /// Legacy / custom `launch.ps1` without strict `options.ps1`.
@@ -1624,19 +1781,19 @@ fn detect_options_ini_schema(options_ini_path: &Path) -> OptionsIniSchema {
     let bin_dir = larp_root.join("bin");
     let opts_ps1 = bin_dir.join("options.ps1");
     if let Ok(src) = std::fs::read_to_string(&opts_ps1) {
-        let allowed = parse_allowed_keys_from_options_ps1(&src);
-        if !allowed.is_empty() {
-            return OptionsIniSchema::StrictAllowed(allowed);
+        let schema = parse_strict_options_schema(&src);
+        if !schema.allowed.is_empty() {
+            return OptionsIniSchema::StrictAllowed(schema);
         }
         return OptionsIniSchema::StrictPreserveExistingOnly;
     }
     let launch_ps1 = bin_dir.join("launch.ps1");
     if let Ok(src) = std::fs::read_to_string(&launch_ps1) {
         let low = src.to_ascii_lowercase();
-        if low.contains("not an option") {
-            let allowed = parse_allowed_keys_from_options_ps1(&src);
-            if !allowed.is_empty() {
-                return OptionsIniSchema::StrictAllowed(allowed);
+        if low.contains("not an option") || low.contains("-notin") {
+            let schema = parse_strict_options_schema(&src);
+            if !schema.allowed.is_empty() {
+                return OptionsIniSchema::StrictAllowed(schema);
             }
             return OptionsIniSchema::StrictPreserveExistingOnly;
         }
@@ -1670,7 +1827,7 @@ fn is_valid_strict_fsr_fg_version(v: &str) -> bool {
 
 fn sanitize_unsupported_options_lines(
     lines: &mut [String],
-    allowed: &std::collections::HashSet<String>,
+    schema: &StrictOptionsSchema,
 ) -> usize {
     let mut cleaned = 0usize;
     for line in lines.iter_mut() {
@@ -1691,18 +1848,15 @@ fn sanitize_unsupported_options_lines(
                 .unwrap_or("")
                 .trim()
                 .to_ascii_lowercase();
-            if !k.is_empty() && !allowed.contains(&k) {
+            if !k.is_empty() && !schema.allowed.contains(&k) {
                 *line = format!("; [M0-cleaned unsupported key] {t}");
                 cleaned += 1;
-            } else if k == "frame_rate" && !matches!(v.as_str(), "30" | "40" | "60") {
-                *line = "frame_rate = 60".to_owned();
-                cleaned += 1;
-            } else if k == "stream_budget" && !is_valid_strict_stream_budget(&v) {
-                *line = "stream_budget = default".to_owned();
-                cleaned += 1;
-            } else if k == "fsr_fg_version" && !is_valid_strict_fsr_fg_version(&v) {
-                *line = "fsr_fg_version = default".to_owned();
-                cleaned += 1;
+            } else if !k.is_empty() {
+                let coerced = schema.coerce_value(&k, &v);
+                if coerced != v {
+                    *line = format!("{k} = {coerced}");
+                    cleaned += 1;
+                }
             }
         } else {
             *line = format!("; [M0-cleaned malformed line] {t}");
@@ -2004,16 +2158,18 @@ pub fn sync_options_ini_at(
     };
 
     match &schema {
-        OptionsIniSchema::StrictAllowed(allowed) => {
-            let cleaned = sanitize_unsupported_options_lines(&mut lines, allowed);
+        OptionsIniSchema::StrictAllowed(strict) => {
+            let cleaned = sanitize_unsupported_options_lines(&mut lines, strict);
             if cleaned > 0 {
                 crate::config::append_boost_log(&format!(
-                    "[M0 Mod Menu] Cleaned {cleaned} unsupported options.ini key(s) for strict Larp options.ps1"
+                    "[M0 Mod Menu] Cleaned/normalized {cleaned} options.ini line(s) for strict Larp launch.ps1"
                 ));
             }
             for (k, v) in pairs {
-                if allowed.contains(&k.to_ascii_lowercase()) {
-                    upsert_ini_key(&mut lines, None, k, &v);
+                let kl = k.to_ascii_lowercase();
+                if strict.allowed.contains(&kl) {
+                    let safe_v = strict.coerce_value(&kl, &v);
+                    upsert_ini_key(&mut lines, None, k, &safe_v);
                 }
             }
         }
@@ -3128,6 +3284,81 @@ if (Test-Path $ini) {
         assert!(audit_amd.iter().any(|a| a.label == "AMD Anti-Lag 2"));
         assert!(!audit_amd.iter().any(|a| a.label == "DLSS Preset"));
         assert!(!audit_amd.iter().any(|a| a.label == "NVIDIA Shadow Fix"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cyberleek_strict_launch_ps1_on_off_booleans_coerce_and_repair_fg_hudless() {
+        let dir = std::env::temp_dir().join(format!("m0_cyberleek_opt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        // Reproduces CYBERLEEK / community launch.ps1 where fg_hudless & hdr require 'off' or 'on'
+        let launch_ps1 = r#"
+$opt = @{
+    frame_rate    = '60'
+    stream_budget = 'default'
+    fg_hudless    = 'on'
+    fg_pace_made  = 'on'
+    hdr           = 'off'
+}
+foreach ($line in Get-Content $ini) {
+    if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
+    $opt[$k] = $v
+}
+if ($opt['frame_rate'] -notin '30', '40', '60') {
+    throw "${ini}: frame_rate is 30, 40 or 60, not $($opt['frame_rate'])"
+}
+if ($opt['fg_hudless'] -notin 'off', 'on') {
+    throw "${ini}: fg_hudless is off or on, not $($opt['fg_hudless'])"
+}
+if ($opt['fg_pace_made'] -notin 'off', 'on') {
+    throw "${ini}: fg_pace_made is off or on, not $($opt['fg_pace_made'])"
+}
+if ($opt['hdr'] -notin 'off', 'on') {
+    throw "${ini}: hdr is off or on, not $($opt['hdr'])"
+}
+"#;
+        std::fs::write(bin_dir.join("launch.ps1"), launch_ps1).unwrap();
+
+        // 1. Existing broken options.ini with `fg_hudless = default` and `hdr = 0` must auto-repair!
+        let opt_path = dir.join("options.ini");
+        std::fs::write(
+            &opt_path,
+            "frame_rate = 60\r\nstream_budget = default\r\nfg_hudless = default\r\nfg_pace_made = 0\r\nhdr = 0\r\n",
+        )
+        .unwrap();
+
+        let repaired_cnt = repair_options_ini_at(&opt_path).unwrap();
+        assert_eq!(repaired_cnt, 3);
+        let repaired = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(repaired.contains("fg_hudless = on"), "repaired:\n{repaired}");
+        assert!(repaired.contains("fg_pace_made = off"), "repaired:\n{repaired}");
+        assert!(repaired.contains("hdr = off"), "repaired:\n{repaired}");
+
+        // 2. sync_options_ini_at must emit 'on'/'off' (NEVER 'default' or '0'/'1') for these keys!
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 5080".into(), 16_384);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.fg_hudless = true;
+        cfg.fg_pace_made = false;
+        cfg.hdr_enabled = true;
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+        let synced = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(synced.contains("fg_hudless = on"), "synced:\n{synced}");
+        assert!(synced.contains("fg_pace_made = off"), "synced:\n{synced}");
+        assert!(synced.contains("hdr = on"), "synced:\n{synced}");
+        assert!(!synced.contains("fg_hudless = default"));
+        assert!(!synced.contains("fg_pace_made = 0"));
+        assert!(!synced.contains("hdr = 1"));
+
+        // Flipping fg_hudless = false emits 'off' cleanly
+        cfg.fg_hudless = false;
+        sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+        let synced_off = std::fs::read_to_string(&opt_path).unwrap();
+        assert!(synced_off.contains("fg_hudless = off"), "synced_off:\n{synced_off}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,5,2,0
-PRODUCTVERSION 1,5,2,0
+FILEVERSION 1,5,3,0
+PRODUCTVERSION 1,5,3,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
       VALUE "FileDescription", "M0 Mod Menu Setup — Vice Glass Companion, Presets, Direct Launcher & Hotkeys"
-      VALUE "FileVersion", "1.5.2.0"
+      VALUE "FileVersion", "1.5.3.0"
       VALUE "InternalName", "M0-Mod-Menu-Setup"
       VALUE "OriginalFilename", "M0-Mod-Menu-Setup.exe"
       VALUE "ProductName", "M0 Mod Menu"
-      VALUE "ProductVersion", "1.5.2"
+      VALUE "ProductVersion", "1.5.3"
     END
   END
   BLOCK "VarFileInfo"
