@@ -153,6 +153,8 @@ pub const LOOP_EX_TRIP_LEAN: u64 = 1 << 54;
 pub const LOOP_EX_TRIP_BATH_SALTS: u64 = 1 << 55;
 pub const LOOP_EX_STREET_VOCAL_CHAOS: u64 = 1 << 56;
 pub const LOOP_EX_AUTO_SOBER_GUARD: u64 = 1 << 57;
+/// M0 v1.6.6: Continuous full-body Burka / Hijab / Niqab modest coverage for world NPCs & player.
+pub const LOOP_EX_BURKA_MODE: u64 = 1 << 58;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -469,6 +471,10 @@ pub enum MainThreadCmd {
     ApplyPlayerUnderwearPreset,
     RestoreDefaultOutfit,
     StripNearbyNpcsClothes,
+    /// M0 v1.6.6: Instant full-body Burka / Hijab / Niqab cover burst on eligible player + nearby NPCs.
+    ApplyBurkaModeNow,
+    /// M0 v1.6.6: Instant full-body Burka / Hijab / Niqab cover on the local player ped only.
+    ApplyBurkaToPlayerNow,
     TeleportToNearestPoiBlip,
     // Wave 2: Water & Sea Level, Vehicle Launch Gun cleanup, Zombie Apocalypse Horde
     SetSeaLevelOffset(f32),
@@ -2062,6 +2068,7 @@ impl BoundedEntCache {
 static WORLD_FROZEN_ENTS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(512));
 static CLONE_KEY_BYPASSED_VEHS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(96));
 static STRIPPED_WORLD_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
+static BURKA_DRESSED_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(512));
 static NO_WITNESS_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
 static NO_OPEN_CARRY_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
 static ONE_SHOT_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
@@ -2072,6 +2079,12 @@ static LAST_VEH_GOD_PTR: AtomicU64 = AtomicU64::new(0);
 static LAST_GRIP_VEH_PTR: AtomicU64 = AtomicU64::new(0);
 static LAST_GRIP_APPLIED_BITS: AtomicU32 = AtomicU32::new(0);
 static STRIP_WORLD_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BURKA_MODE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BURKA_MODE_STYLE: AtomicU8 = AtomicU8::new(crate::wardrobe::BURKA_STYLE_FULL_BURKA);
+static BURKA_MODE_SCOPE: AtomicU8 = AtomicU8::new(crate::wardrobe::BURKA_SCOPE_EVERYONE);
+static BURKA_LAST_PLAYER_PED: AtomicU64 = AtomicU64::new(0);
+static BURKA_DRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
+static POOL_CUR_BURKA: AtomicU32 = AtomicU32::new(0);
 static ONE_SHOT_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PED_RIOT_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAINBO_INPLACE_ALT_PED: AtomicBool = AtomicBool::new(false);
@@ -7029,6 +7042,11 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut q) = METAPED_ITEM_QUEUE.lock() {
         q.clear();
     }
+    if let Ok(mut b) = BURKA_DRESSED_NPCS.lock() {
+        b.clear();
+    }
+    BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+    BURKA_MODE_WAS_ACTIVE.store(false, Ordering::Relaxed);
     if let Ok(mut a) = ACTIVE_METAPED_STREAM.lock() {
         *a = None;
     }
@@ -8798,6 +8816,19 @@ fn step_extra_powers_and_photo_freeze(
         && let Ok(mut cache) = STRIPPED_WORLD_NPCS.try_lock()
     {
         cache.clear();
+    }
+    if (loops_ex & LOOP_EX_BURKA_MODE) != 0 {
+        // Automatically prevent Nudist City from fighting Burka / Hijab Mode!
+        if (loops_ex & LOOP_EX_STRIP_WORLD_NPCS) != 0 {
+            LOOP_MASK_EX.fetch_and(!LOOP_EX_STRIP_WORLD_NPCS, Ordering::AcqRel);
+        }
+        BURKA_MODE_WAS_ACTIVE.store(true, Ordering::Relaxed);
+        step_burka_world_mode(base, rvas, tick);
+    } else if BURKA_MODE_WAS_ACTIVE.swap(false, Ordering::Relaxed) {
+        if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
+            cache.clear();
+        }
+        BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
     }
     if HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed) {
         step_car_launch_impulse(base, rvas);
@@ -10569,6 +10600,19 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::StripNearbyNpcsClothes => {
             apply_strip_nearby_npcs(base, rvas, 80.0, 64);
+        }
+        MainThreadCmd::ApplyBurkaModeNow => {
+            apply_burka_nearby_now(base, rvas, 90.0, 16);
+        }
+        MainThreadCmd::ApplyBurkaToPlayerNow => {
+            if let Some(ped) = read_local_ped(base, rvas)
+                && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+            {
+                let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
+                if apply_burka_to_ped(base, rvas, ped, style, true) {
+                    BURKA_LAST_PLAYER_PED.store(ped, Ordering::Relaxed);
+                }
+            }
         }
         MainThreadCmd::TeleportToNearestPoiBlip => {
             apply_teleport_to_nearest_poi_blip(base, rvas);
@@ -23029,6 +23073,219 @@ fn apply_strip_nearby_npcs(base: u64, rvas: &RvaTable, radius: f32, max_stripped
         }
         if strip_ped_clothes_dynamic(base, rvas, npc) > 0 {
             stripped_peds += 1;
+        }
+    }
+}
+
+/// Sets the active Burka / Hijab / Niqab / Dupatta modest style (`0..4`) and resets the dressed
+/// cache so live peds & player immediately update to the newly picked style.
+pub fn set_burka_mode_style(style: u8) {
+    let clamped = style % crate::wardrobe::BURKA_STYLE_COUNT;
+    BURKA_MODE_STYLE.store(clamped, Ordering::Relaxed);
+    reset_burka_mode_cache();
+}
+
+pub fn burka_mode_style() -> u8 {
+    BURKA_MODE_STYLE.load(Ordering::Relaxed)
+}
+
+/// Sets the active Burka / Hijab target scope (`0=Everyone`, `1=All Women`, `2=World All`,
+/// `3=World Women`, `4=Player Only`) and clears the dressed cache so newly matching peds dress immediately.
+pub fn set_burka_mode_scope(scope: u8) {
+    let clamped = scope % crate::wardrobe::BURKA_SCOPE_COUNT;
+    BURKA_MODE_SCOPE.store(clamped, Ordering::Relaxed);
+    reset_burka_mode_cache();
+}
+
+pub fn burka_mode_scope() -> u8 {
+    BURKA_MODE_SCOPE.load(Ordering::Relaxed)
+}
+
+pub fn burka_dressed_count() -> u64 {
+    BURKA_DRESSED_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn reset_burka_mode_cache() {
+    if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
+        cache.clear();
+    }
+    BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+}
+
+/// Enqueues a single verified MetaPed garment targeting an explicit live `CPed*` (either player or
+/// a specific world NPC) without cross-ped deduplication collisions.
+fn enqueue_metaped_item_for_ped(
+    item_hash: u32,
+    var_hash: u32,
+    target_ped: u64,
+    is_npc: bool,
+    force_stack: bool,
+) {
+    if item_hash == 0 || (is_npc && target_ped <= 0x10000) {
+        return;
+    }
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock()
+        && q.len() < 256
+    {
+        if q.iter().any(|prev| {
+            prev.item_hash == item_hash
+                && prev.var_hash == var_hash
+                && prev.nearest_npc == is_npc
+                && prev.target_ped == target_ped
+        }) {
+            return;
+        }
+        q.push_back(QueuedMetaPedItem {
+            item_hash,
+            var_hash,
+            nearest_npc: is_npc,
+            target_ped: if is_npc { target_ped } else { 0 },
+            force_stack,
+        });
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+        HAS_METAPED_WORK.store(true, Ordering::Release);
+    }
+}
+
+/// Dresses any live MetaPed (`ped`: player, stripper, dancer, story NPC, President, or pedestrian)
+/// in full-body modest coverage (`Full Burka`, `Niqab`, `Hijab`, or `Dupatta`).
+/// Strips all revealing/conflicting categories & hair first (never touching `bodyuppers`/`bodylowers`),
+/// then queues verified rig-matched dark full-coverage garments cleanly via `METAPED_ITEM_QUEUE`.
+fn apply_burka_to_ped(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    style: u8,
+    is_player: bool,
+) -> bool {
+    if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
+        return false;
+    }
+    let mp_type = read_ped_metaped_type(base, rvas, ped);
+    let items = crate::wardrobe::burka_garments_for_ped(style, mp_type);
+    if items.is_empty() {
+        return false;
+    }
+    // Clear bikinis, tank tops, shorts, skirts, dresses, shades, hats & hair in one atomic call
+    // (preserves `bodyuppers` / `bodylowers` so zero floating heads or invisible limbs!).
+    remove_metaped_categories_on_ped(base, rvas, ped, &crate::wardrobe::BURKA_CLEAR_CATS);
+    for &item_hash in items {
+        enqueue_metaped_item_for_ped(item_hash, 0, ped, !is_player, true);
+    }
+    BURKA_DRESSED_COUNT.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// 1-click burst: immediately dresses eligible local player + up to `max_npcs` nearby live human
+/// NPCs (strippers, dancers, pedestrians, story NPCs, President) within `radius` meters!
+fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usize) {
+    let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
+    let scope = BURKA_MODE_SCOPE.load(Ordering::Relaxed);
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) && ped_has_metaped(base, rvas, player) {
+        let p_mp = read_ped_metaped_type(base, rvas, player);
+        if crate::wardrobe::burka_should_affect_ped(scope, true, p_mp)
+            && apply_burka_to_ped(base, rvas, player, style, true)
+        {
+            BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
+        }
+    }
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let nearby = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.ped_pool,
+        ppos,
+        radius,
+        &[player],
+        48,
+    );
+    let mut dressed = 0usize;
+    for &(_, npc) in &nearby {
+        if dressed >= max_npcs {
+            break;
+        }
+        if !is_safe_human_npc(base, rvas, npc, player) {
+            continue;
+        }
+        let npc_mp = read_ped_metaped_type(base, rvas, npc);
+        if !crate::wardrobe::burka_should_affect_ped(scope, false, npc_mp) {
+            continue;
+        }
+        if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
+            let _ = cache.insert(npc);
+        }
+        if apply_burka_to_ped(base, rvas, npc, style, false) {
+            dressed += 1;
+        }
+    }
+}
+
+/// Continuous world loop (`LOOP_EX_BURKA_MODE`): dresses the player immediately when eligible and
+/// smoothly covers every newly spawned nearby human NPC (strippers, beachgoers, dancers, President,
+/// story characters, pedestrians) within 90 m without stalling `g_MetaPedQueueA` or dropping FPS!
+fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
+    let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
+    let scope = BURKA_MODE_SCOPE.load(Ordering::Relaxed);
+    let Some(player) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        && BURKA_LAST_PLAYER_PED.load(Ordering::Relaxed) != player
+        && ped_has_metaped(base, rvas, player)
+    {
+        let p_mp = read_ped_metaped_type(base, rvas, player);
+        if crate::wardrobe::burka_should_affect_ped(scope, true, p_mp) {
+            if apply_burka_to_ped(base, rvas, player, style, true) {
+                BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
+            }
+        } else {
+            BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
+        }
+    }
+
+    if tick % 15 != 11 || METAPED_QUEUE_LEN.load(Ordering::Relaxed) >= 18 {
+        return;
+    }
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
+        return;
+    };
+    let nearby = trainer::find_nearby_entities_in_pool_budgeted(
+        base,
+        rvas,
+        rvas.ped_pool,
+        ppos,
+        90.0,
+        &[player],
+        16,
+        &POOL_CUR_BURKA,
+        96,
+    );
+    let mut queued_peds = 0usize;
+    for &(_, npc) in &nearby {
+        if queued_peds >= 2 {
+            break;
+        }
+        if !is_safe_human_npc(base, rvas, npc, player) {
+            continue;
+        }
+        let npc_mp = read_ped_metaped_type(base, rvas, npc);
+        if !crate::wardrobe::burka_should_affect_ped(scope, false, npc_mp) {
+            continue;
+        }
+        let is_new = BURKA_DRESSED_NPCS
+            .try_lock()
+            .map(|mut c| c.insert(npc))
+            .unwrap_or(true);
+        if !is_new {
+            continue;
+        }
+        if apply_burka_to_ped(base, rvas, npc, style, false) {
+            queued_peds += 1;
         }
     }
 }
@@ -39471,7 +39728,7 @@ fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: 
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return;
     }
-    let mut buf = [0u32; 16];
+    let mut buf = [0u32; 32];
     let mut n = 0usize;
     for &c in cats {
         if c != 0 && n < buf.len() && !buf[..n].contains(&c) {
@@ -41811,6 +42068,7 @@ fn apply_sober_up_and_reset_goofy_ex(base: u64, rvas: &RvaTable, restore_charact
             | LOOP_EX_TRIP_BATH_SALTS
             | LOOP_EX_STREET_VOCAL_CHAOS
             | LOOP_EX_STRIP_WORLD_NPCS
+            | LOOP_EX_BURKA_MODE
             | LOOP_EX_MAYHEM_TRAFFIC
             | LOOP_EX_BREATHE_FIRE
             | LOOP_EX_GHOST_RIDER
@@ -41830,6 +42088,7 @@ fn apply_sober_up_and_reset_goofy_ex(base: u64, rvas: &RvaTable, restore_charact
     );
     GOOFY_PREV_LOOP_BITS.store(0, Ordering::Relaxed);
     CARRIED_PED_PTR.store(0, Ordering::Relaxed);
+    reset_burka_mode_cache();
 
     // 3. Clear all arbitrator layers & restore exact captured VanillaBaseline!
     if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {

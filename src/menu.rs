@@ -5607,4 +5607,105 @@ mod tests {
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }
+
+    #[test]
+    fn burka_hijab_mode_toggles_cycles_and_mutually_excludes_nudist_city() {
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+        use m0_trainer_engine::wardrobe;
+
+        // Ensure a clean starting baseline for Burka & Nudist loops.
+        eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, false);
+        eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
+        hook::set_burka_mode_style(wardrobe::BURKA_STYLE_FULL_BURKA);
+        hook::set_burka_mode_scope(wardrobe::BURKA_SCOPE_EVERYONE);
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        // 1. Verify Wardrobe Hub exposes Burka / Hijab Mode controls.
+        menu.submenu = SubmenuId::TrainerWardrobeHub;
+        menu.rebuild_items();
+        let toggle_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleBurkaMode))
+            .expect("TrainerWardrobeHub must expose ToggleBurkaMode");
+        let style_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleBurkaStyle))
+            .expect("TrainerWardrobeHub must expose CycleBurkaStyle");
+        let scope_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleBurkaScope))
+            .expect("TrainerWardrobeHub must expose CycleBurkaScope");
+        assert!(
+            menu.items.iter().any(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ApplyBurkaPlayerNow)
+            }),
+            "TrainerWardrobeHub must expose ApplyBurkaPlayerNow"
+        );
+        assert!(
+            menu.items.iter().any(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ApplyBurkaNearbyNow)
+            }),
+            "TrainerWardrobeHub must expose ApplyBurkaNearbyNow"
+        );
+
+        // 2. Toggle Burka Mode ON while Nudist City is ON -> Nudist City must auto-disable!
+        eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, true);
+        menu.cursor = toggle_pos;
+        let _ = menu.activate(0);
+        assert!(eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE));
+        assert!(
+            !eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS),
+            "Enabling Burka Mode must auto-disable Nudist City"
+        );
+
+        // 3. Cycle through all 4 modest styles and wrap cleanly (0 -> 1 -> 2 -> 3 -> 0).
+        for expected in [1u8, 2, 3, 0] {
+            menu.cursor = style_pos;
+            let _ = menu.activate(1);
+            assert_eq!(hook::burka_mode_style(), expected);
+        }
+
+        // 4. Cycle through all 5 scopes and wrap cleanly (0 -> 1 -> 2 -> 3 -> 4 -> 0).
+        for expected in [1u8, 2, 3, 4, 0] {
+            menu.cursor = scope_pos;
+            let _ = menu.activate(1);
+            assert_eq!(hook::burka_mode_scope(), expected);
+        }
+
+        // 5. Switch to Florida Man / Chaos Crowd submenu and enable Nudist City -> Burka Mode must auto-disable!
+        menu.submenu = SubmenuId::TrainerFloridaMan;
+        menu.rebuild_items();
+        assert!(
+            menu.items.iter().any(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleBurkaMode)
+            }),
+            "TrainerFloridaMan must also expose ToggleBurkaMode"
+        );
+        let nudist_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleNudistCity))
+            .expect("TrainerFloridaMan must expose ToggleNudistCity");
+        menu.cursor = nudist_pos;
+        let _ = menu.activate(0);
+        assert!(eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS));
+        assert!(
+            !eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
+            "Enabling Nudist City must auto-disable Burka Mode"
+        );
+
+        // Cleanly restore static flags so other tests see untouched defaults.
+        eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, false);
+        eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
+        hook::set_burka_mode_style(wardrobe::BURKA_STYLE_FULL_BURKA);
+        hook::set_burka_mode_scope(wardrobe::BURKA_SCOPE_EVERYONE);
+    }
 }

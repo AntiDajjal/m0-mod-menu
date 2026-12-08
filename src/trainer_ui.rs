@@ -631,6 +631,11 @@ pub enum TrainerAction {
     StreakerStripSelf,
     StripNearbyNpcs,
     ToggleNudistCity,
+    ToggleBurkaMode,
+    CycleBurkaStyle,
+    CycleBurkaScope,
+    ApplyBurkaNearbyNow,
+    ApplyBurkaPlayerNow,
     RestoreDefaultOutfit,
     CycleFreakBodyPreset,
     CycleWalkStyle,
@@ -4406,6 +4411,19 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::action_btn("Streaker Mode (Strip Self)", act(TrainerAction::StreakerStripSelf), ApplyMode::Action, "Strips your character down to underwear", "Click Restore Default Outfit anytime."),
                 MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
                 MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
+                MenuItem::toggle(
+                    "Burka / Hijab City Mode",
+                    eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
+                    act(TrainerAction::ToggleBurkaMode),
+                    ApplyMode::LiveInstant,
+                    "Continuously covers everyone (strippers, President, NPCs & player) in full-body modest wear",
+                    format!(
+                        "{} • {} • Covered: {} (pick Style/Scope in Wardrobe & Outfits)",
+                        m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
+                        m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
+                        hook::burka_dressed_count()
+                    ),
+                ),
                 MenuItem::action_btn("Restore Default Outfit", act(TrainerAction::RestoreDefaultOutfit), ApplyMode::Action, "Instantly puts your character's clothes back on", "Clean wardrobe restore."),
                 MenuItem::action_btn("Reset Goofy Character & All Goofy Mods [Ctrl+F5]", act(TrainerAction::SoberUpAllGoofy), ApplyMode::Action, "Switches morphed NPC/animal characters back to your story protagonist + resets all goofy mods", "Also clears trips, morphs, walk style & chaos spawns."),
                 MenuItem::divider("BODY FREAK-SHOW & VOICE"),
@@ -4633,6 +4651,50 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ApplyMode::LiveInstant,
                     "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
                     "Pullover hoodies always clear bulky inner layers automatically.",
+                ),
+                MenuItem::divider("BURKA / HIJAB FULL-COVER MODE"),
+                MenuItem::toggle(
+                    "Burka / Hijab Mode (World + Player)",
+                    eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
+                    act(TrainerAction::ToggleBurkaMode),
+                    ApplyMode::LiveInstant,
+                    "Full-body modest cover for everyone — strippers, President, pedestrians, Lucia & Jason!",
+                    format!(
+                        "Auto-covers newly spawned NPCs within 90 m • Covered so far: {}",
+                        hook::burka_dressed_count()
+                    ),
+                ),
+                MenuItem::value(
+                    "Modest Coverage Style",
+                    m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize
+                        % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
+                    act(TrainerAction::CycleBurkaStyle),
+                    ApplyMode::LiveInstant,
+                    "Full Burka (Veiled) | Niqab (Face Veil + Abaya) | Hijab / Chador | Dupatta (Navy & Emerald)",
+                    "Uses 100% verified native GTA VI MetaPed layers with hair & bikini pre-clear.",
+                ),
+                MenuItem::value(
+                    "Burka Target Scope",
+                    m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize
+                        % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
+                    act(TrainerAction::CycleBurkaScope),
+                    ApplyMode::LiveInstant,
+                    "Everyone (All Peds + Player) | All Women (Female NPCs + Lucia) | World Only | Player Only",
+                    "Switch to 'All Women' for women-only mode or 'Everyone' for strippers, President & all peds.",
+                ),
+                MenuItem::action_btn(
+                    "Cover Player Now (Burka / Hijab)",
+                    act(TrainerAction::ApplyBurkaPlayerNow),
+                    ApplyMode::Action,
+                    "Instantly dresses your character in the selected Burka / Niqab / Hijab / Dupatta style",
+                    "Clears hair & under-layers cleanly so nothing clips through the hood or mask.",
+                ),
+                MenuItem::action_btn(
+                    "Cover All Nearby Peds Now (Burst)",
+                    act(TrainerAction::ApplyBurkaNearbyNow),
+                    ApplyMode::Action,
+                    "Immediately covers eligible player + nearby strippers, club dancers & NPCs within 90 m",
+                    "Great inside clubs, Vice Beach, or crowded streets!",
                 ),
                 MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
                 MenuItem::submenu_badge(
@@ -6839,6 +6901,9 @@ pub fn execute_trainer_action(
         }
         ToggleNudistCity => {
             let on = !eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS);
+            if on {
+                eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, false);
+            }
             eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, on);
             return Some((
                 if on {
@@ -6848,6 +6913,66 @@ pub fn execute_trainer_action(
                 },
                 true,
             ));
+        }
+        ToggleBurkaMode => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE);
+            if on {
+                eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
+                hook::reset_burka_mode_cache();
+            }
+            eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, on);
+            if on && eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
+            }
+            let style_name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES
+                [hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()];
+            let scope_name = m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES
+                [hook::burka_mode_scope() as usize % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()];
+            return Some((
+                if on {
+                    format!("Burka / Hijab Mode ON — {style_name} ({scope_name})")
+                } else {
+                    "Burka / Hijab Mode OFF".into()
+                },
+                true,
+            ));
+        }
+        CycleBurkaStyle => {
+            let cnt = m0_trainer_engine::wardrobe::BURKA_STYLE_COUNT as usize;
+            let cur = hook::burka_mode_style() as usize % cnt;
+            let next = step_idx(cur, cnt, delta) as u8;
+            hook::set_burka_mode_style(next);
+            if eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE) && eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
+            }
+            let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[next as usize];
+            return Some((format!("Modest Style: {name}"), true));
+        }
+        CycleBurkaScope => {
+            let cnt = m0_trainer_engine::wardrobe::BURKA_SCOPE_COUNT as usize;
+            let cur = hook::burka_mode_scope() as usize % cnt;
+            let next = step_idx(cur, cnt, delta) as u8;
+            hook::set_burka_mode_scope(next);
+            if eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE) && eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
+            }
+            let name = m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[next as usize];
+            return Some((format!("Burka Target Scope: {name}"), true));
+        }
+        ApplyBurkaNearbyNow => {
+            hook::reset_burka_mode_cache();
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
+            }
+            return Some(("Covering player & nearby NPCs in Burka / Hijab!".into(), true));
+        }
+        ApplyBurkaPlayerNow => {
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBurkaToPlayerNow);
+            }
+            let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES
+                [hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()];
+            return Some((format!("Player covered: {name}"), true));
         }
         RestoreDefaultOutfit => {
             if let Some(w) = require_attached_or_warn() {
