@@ -1,33 +1,77 @@
-//! Clean 1920x1080 premultiplied-BGRA DX12 UI renderer (`v1.0.0`) for `M0 Mod Menu`,
-//! featuring the embedded M0 squircle emblem, crisp aligned typography, integrated status badges,
-//! clickable Back pill, scrollbar, aligned pill toggles, compact Quick-Info card, and telemetry HUD.
+//! Vice Glass 1920x1080 premultiplied-BGRA DX12 UI renderer for `M0 Mod Menu`.
+//!
+//! Features:
+//! - Centralized Vice Glass dark glassmorphic tokens (`theme.rs`) — glare-free in HDR10.
+//! - Delta-time exponential damping animation engine (`animator.rs`) — identical at 60/144/300Hz.
+//! - Anti-aliased SDF rounded cards, 3-stop Cyan->Violet->Magenta top hairlines, soft cyan active
+//!   row glow pill, animated pill toggle switches, hybrid gradient sliders, segmented step dots,
+//!   categorized DLSS 5 sub-tab bar, docked Smart Inspector with pulsing LIVE dot & amber callouts,
+//!   and miniature keycap footer badges.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-const M0_BADGE_RAW: &[u8] = include_bytes!("../assets/m0_badge_52.bin");
-const M0_BADGE_SZ: usize = 52;
-
-fn m0_badge_pixels() -> &'static [u32] {
-    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
-    PIXELS.get_or_init(|| {
-        M0_BADGE_RAW
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
-    })
-}
-
+use crate::animator::OverlayAnimator;
 use crate::config::{HudCorner, Language, Rgba};
 use crate::governor;
 use crate::i18n;
 use crate::injector;
 use crate::menu::{
-    ApplyMode, BoostMenuState, INFO_W, INFO_X, ItemRight, MAX_VISIBLE_ROWS, MENU_BANNER_H,
-    MENU_ROW_H, MENU_SUB_H, MENU_W, MENU_X, MENU_Y, TAB_BOOST_W, TAB_SWITCH_H, TAB_SWITCH_W,
-    TAB_SWITCH_X, TAB_SWITCH_Y, TAB_TRAINER_W,
+    ApplyMode, BoostMenuState, DLSS5_SUBTAB_H, DLSS5_SUBTABS, INFO_W, INFO_X, ItemRight,
+    MAX_VISIBLE_ROWS, MENU_BANNER_H, MENU_ROW_H, MENU_SUB_H, MENU_W, MENU_X, MENU_Y,
+    PRESET_CHIP_H, PRESET_CHIP_W, PRESET_CHIP_X, PRESET_CHIP_Y, SLIDER_TRACK_W, SLIDER_VAL_RESERVE,
+    TAB_BOOST_W, TAB_SWITCH_H, TAB_SWITCH_W, TAB_SWITCH_X, TAB_SWITCH_Y, TAB_TRAINER_W,
 };
 use crate::telemetry::{self, BottleneckSeverity};
+use crate::theme::{self, ViceGlassTheme, lerp_rgba, scale_alpha, with_alpha};
+use crate::ui_widgets::{CanvasBuf, blend_premul};
+
+const M0_BADGE_RAW: &[u8] = include_bytes!("../assets/m0_badge_52.bin");
+const M0_BADGE_SZ: usize = 52;
+const HEADER_BADGE_SZ: usize = 34;
+
+fn m0_badge_pixels_34() -> &'static [u32] {
+    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
+    PIXELS.get_or_init(|| {
+        let src: Vec<u32> = M0_BADGE_RAW
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        downsample_premul(&src, M0_BADGE_SZ, M0_BADGE_SZ, HEADER_BADGE_SZ, HEADER_BADGE_SZ)
+    })
+}
+
+fn downsample_premul(src: &[u32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u32> {
+    let mut out = vec![0u32; dw * dh];
+    for dy in 0..dh {
+        let fy = (dy as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        for dx in 0..dw {
+            let fx = (dx as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, sw as isize - 1) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let p00 = src[y0 * sw + x0];
+            let p10 = src[y0 * sw + x1];
+            let p01 = src[y1 * sw + x0];
+            let p11 = src[y1 * sw + x1];
+            let bilerp = |shift: u32| -> u32 {
+                let c00 = ((p00 >> shift) & 0xFF) as f32;
+                let c10 = ((p10 >> shift) & 0xFF) as f32;
+                let c01 = ((p01 >> shift) & 0xFF) as f32;
+                let c11 = ((p11 >> shift) & 0xFF) as f32;
+                let top = c00 + (c10 - c00) * tx;
+                let bot = c01 + (c11 - c01) * tx;
+                (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+            };
+            out[dy * dw + dx] =
+                (bilerp(24) << 24) | (bilerp(16) << 16) | (bilerp(8) << 8) | bilerp(0);
+        }
+    }
+    out
+}
 
 pub const CANVAS_W: usize = 1920;
 pub const CANVAS_H: usize = 1080;
@@ -91,45 +135,11 @@ impl DirtyRect {
     }
 }
 
-#[inline(always)]
-fn pack_premul(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    let af = u32::from(a);
-    let pr = (u32::from(r) * af + 127) / 255;
-    let pg = (u32::from(g) * af + 127) / 255;
-    let pb = (u32::from(b) * af + 127) / 255;
-    (af << 24) | (pr << 16) | (pg << 8) | pb
-}
-
-#[inline(always)]
-fn blend_premul(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
-    if a == 0 {
-        return dst;
-    }
-    if a == 255 || dst == 0 {
-        return pack_premul(r, g, b, a);
-    }
-    let sa = u32::from(a);
-    let inv = 255 - sa;
-    let sr = (u32::from(r) * sa + 127) / 255;
-    let sg = (u32::from(g) * sa + 127) / 255;
-    let sb = (u32::from(b) * sa + 127) / 255;
-
-    let da = (dst >> 24) & 0xFF;
-    let dr = (dst >> 16) & 0xFF;
-    let dg = (dst >> 8) & 0xFF;
-    let db = dst & 0xFF;
-
-    let oa = (sa + (da * inv + 127) / 255).min(255);
-    let or = (sr + (dr * inv + 127) / 255).min(255);
-    let og = (sg + (dg * inv + 127) / 255).min(255);
-    let ob = (sb + (db * inv + 127) / 255).min(255);
-    (oa << 24) | (or << 16) | (og << 8) | ob
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontKind {
     Banner,
     UiBold,
+    UiMedium,
     UiRegular,
     MonoBold,
     Italic,
@@ -232,18 +242,19 @@ impl GdiTextEngine {
     fn font_for(&mut self, kind: FontKind, px_h: i32) -> windows::Win32::Graphics::Gdi::HFONT {
         use windows::Win32::Graphics::Gdi::{
             ANTIALIASED_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
-            FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_HEAVY, FW_NORMAL, FW_SEMIBOLD,
+            FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
         };
         use windows::core::PCWSTR;
         if let Some(&f) = self.fonts.get(&(kind, px_h)) {
             return f;
         }
         let (face, weight, italic) = match kind {
-            FontKind::Banner => ("Impact", FW_HEAVY.0 as i32, 0u32),
-            FontKind::UiBold => ("Bahnschrift SemiCondensed", FW_SEMIBOLD.0 as i32, 0),
-            FontKind::UiRegular => ("Segoe UI", FW_NORMAL.0 as i32, 0),
-            FontKind::MonoBold => ("Consolas", FW_BOLD.0 as i32, 0),
-            FontKind::Italic => ("Segoe UI", FW_SEMIBOLD.0 as i32, 1),
+            FontKind::Banner => ("Segoe UI Variable Display", FW_BOLD.0 as i32, 0u32),
+            FontKind::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 0),
+            FontKind::UiMedium => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32, 0),
+            FontKind::UiRegular => ("Segoe UI Variable Text", FW_NORMAL.0 as i32, 0),
+            FontKind::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32, 0),
+            FontKind::Italic => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 1),
         };
         let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
         let hfont = unsafe {
@@ -270,7 +281,7 @@ impl GdiTextEngine {
 
     fn rasterize(&mut self, kind: FontKind, px_h: i32, text: &str) -> &CachedGlyph {
         let key = (kind, px_h, text.to_owned());
-        if self.cache.len() > 512 && !self.cache.contains_key(&key) {
+        if self.cache.len() > 768 && !self.cache.contains_key(&key) {
             self.cache.clear();
         }
         if !self.cache.contains_key(&key) {
@@ -303,7 +314,9 @@ impl GdiTextEngine {
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
             let w = (sz.cx as usize + 6).min(TEXT_SCRATCH_W);
-            let h = (sz.cy as usize + 4).max(px_h.max(1) as usize).min(TEXT_SCRATCH_H);
+            let h = (sz.cy as usize + 4)
+                .max(px_h.max(1) as usize)
+                .min(TEXT_SCRATCH_H);
 
             let slice = std::slice::from_raw_parts_mut(self.bits, TEXT_SCRATCH_W * h);
             for y in 0..h {
@@ -341,6 +354,7 @@ impl GdiTextEngine {
 pub struct BoostRenderer {
     pub pixels: Vec<u32>,
     pub prev_dirty: DirtyRect,
+    pub anim: OverlayAnimator,
     #[cfg(windows)]
     gdi: Option<GdiTextEngine>,
 }
@@ -350,12 +364,37 @@ impl BoostRenderer {
         Self {
             pixels: vec![0u32; CANVAS_W * CANVAS_H],
             prev_dirty: DirtyRect::empty(),
+            anim: OverlayAnimator::new(),
             #[cfg(windows)]
             gdi: GdiTextEngine::new(),
         }
     }
 
+    /// True if any overlay animation (open/close fade, row slide, tab glide, toggle) is active.
+    #[inline]
+    pub fn is_animating(&self) -> bool {
+        self.anim.is_animating()
+    }
+
+    /// True if the menu needs drawing (open or mid fade-out).
+    #[inline]
+    pub fn is_menu_visible(&self, state: &BoostMenuState) -> bool {
+        self.anim.is_visible(state.open)
+    }
+
+    /// Deterministic settled render (snaps animations cleanly — used for snapshots & unit tests).
     pub fn render(&mut self, state: &BoostMenuState) -> DirtyRect {
+        self.anim.snap_to(state);
+        self.render_current(state)
+    }
+
+    /// Live high-refresh animated render (steps delta-time damping at 60Hz / 144Hz / 300Hz).
+    pub fn render_animated(&mut self, state: &BoostMenuState, dt_secs: f32) -> DirtyRect {
+        let _ = self.anim.step(state, dt_secs);
+        self.render_current(state)
+    }
+
+    fn render_current(&mut self, state: &BoostMenuState) -> DirtyRect {
         if !self.prev_dirty.is_empty() {
             let d = self.prev_dirty;
             for y in d.y0 as usize..d.y1 as usize {
@@ -364,18 +403,20 @@ impl BoostRenderer {
         }
 
         let mut cur_dirty = DirtyRect::empty();
-        let pal = state.cfg.theme.palette();
+        let vg = ViceGlassTheme::for_theme(state.cfg.theme);
 
-        if state.open {
-            self.draw_main_menu(state, &pal, &mut cur_dirty);
+        let open_t = self.anim.open_t.cur.clamp(0.0, 1.0);
+        if open_t > 0.015 {
+            let slide_y = ((1.0 - open_t) * 10.0).round() as i32;
+            self.draw_main_menu(state, &vg, open_t, slide_y, &mut cur_dirty);
             if state.cfg.show_impact_card {
-                self.draw_impact_card(state, &pal, &mut cur_dirty);
+                self.draw_inspector_card(state, &vg, open_t, slide_y, &mut cur_dirty);
             }
         }
 
         let mut hud_bottom_right_top = None;
         if state.cfg.hud_enabled {
-            hud_bottom_right_top = self.draw_telemetry_hud(state, &pal, &mut cur_dirty);
+            hud_bottom_right_top = self.draw_telemetry_hud(state, &vg, &mut cur_dirty);
         }
 
         if let Some(ref toast) = state.toast {
@@ -384,7 +425,7 @@ impl BoostRenderer {
                 toast_txt.as_ref(),
                 toast.accent_ok,
                 hud_bottom_right_top,
-                &pal,
+                &vg,
                 &mut cur_dirty,
             );
         }
@@ -397,238 +438,405 @@ impl BoostRenderer {
     fn draw_main_menu(
         &mut self,
         state: &BoostMenuState,
-        pal: &crate::config::ThemePalette,
+        vg: &ViceGlassTheme,
+        alpha_mul: f32,
+        slide_y: i32,
         dirty: &mut DirtyRect,
     ) {
         let x = MENU_X;
-        let y = MENU_Y;
+        let y = MENU_Y + slide_y;
         let w = MENU_W;
-
-        let banner_h = MENU_BANNER_H;
-        self.fill_h_gradient(x, y, w, banner_h, pal.banner_left, pal.banner_right);
-        self.draw_halftone_dots(
-            x + w - 156,
-            y + 6,
-            148,
-            banner_h - 12,
-            Rgba::new(255, 255, 255, 32),
-        );
-        self.fill_rect(x, y, w, 2, Rgba::new(255, 255, 255, 115));
-
         let lang = state.cfg.language;
         let is_trainer = state.submenu.is_trainer();
         let tr_st = m0_trainer_engine::status();
 
-        // Sleek top-right segmented mode switcher: [ BOOST | TRAINER ]
-        self.fill_rect(
-            TAB_SWITCH_X,
-            TAB_SWITCH_Y,
-            TAB_SWITCH_W,
-            TAB_SWITCH_H,
-            Rgba::new(8, 12, 20, 212),
-        );
-        if !is_trainer {
-            self.fill_rect(
-                TAB_SWITCH_X + 1,
-                TAB_SWITCH_Y + 1,
-                TAB_BOOST_W - 1,
-                TAB_SWITCH_H - 2,
-                Rgba::new(244, 250, 255, 248),
-            );
-            self.fill_rect(
-                TAB_SWITCH_X + 1,
-                TAB_SWITCH_Y + TAB_SWITCH_H - 3,
-                TAB_BOOST_W - 1,
-                2,
-                pal.accent,
-            );
+        let (start, end) = state.visible_window();
+        let has_scroll = state.items.len() > MAX_VISIBLE_ROWS;
+        let subtabs_h = if state.has_dlss5_subtabs() {
+            DLSS5_SUBTAB_H
         } else {
-            self.fill_rect(
-                TAB_SWITCH_X + TAB_BOOST_W,
-                TAB_SWITCH_Y + 1,
-                TAB_TRAINER_W - 1,
-                TAB_SWITCH_H - 2,
-                Rgba::new(244, 250, 255, 248),
+            0
+        };
+        let sub_y = y + MENU_BANNER_H;
+        let subtab_y = sub_y + MENU_SUB_H;
+        let body_y = subtab_y + subtabs_h;
+        let row_h = MENU_ROW_H;
+        let body_h = (end - start) as i32 * row_h + 10;
+        let foot_y = body_y + body_h;
+        let foot_h = 32;
+        let total_h = (foot_y + foot_h) - y;
+
+        // 1. Subtle ambient drop shadow + Base Vice Glass rounded container (12px radius)
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.draw_soft_shadow(
+                x,
+                y,
+                w,
+                total_h,
+                theme::RADIUS_PANEL,
+                (118.0 * alpha_mul) as u8,
             );
-            self.fill_rect(
-                TAB_SWITCH_X + TAB_BOOST_W,
-                TAB_SWITCH_Y + TAB_SWITCH_H - 3,
-                TAB_TRAINER_W - 1,
+            c.fill_rounded_rect(
+                x,
+                y,
+                w,
+                total_h,
+                theme::RADIUS_PANEL,
+                scale_alpha(vg.glass_bg, alpha_mul),
+            );
+            // Frosted slightly deeper footer base inside bottom corners
+            c.fill_rounded_rect(
+                x + 1,
+                foot_y,
+                w - 2,
+                foot_h - 1,
+                theme::RADIUS_PANEL - 1,
+                scale_alpha(vg.footer_bg, alpha_mul),
+            );
+            c.fill_rect(
+                x + 1,
+                foot_y,
+                w - 2,
+                10,
+                scale_alpha(vg.footer_bg, alpha_mul),
+            );
+            // Signature 2px Vice Glass Cyan -> Violet -> Magenta top accent hairline
+            c.draw_top_accent_line(
+                x,
+                y,
+                w,
                 2,
-                pal.accent,
+                10,
+                scale_alpha(vg.grad_left, alpha_mul),
+                scale_alpha(vg.grad_mid, alpha_mul),
+                scale_alpha(vg.grad_right, alpha_mul),
+            );
+            // Crisp hairline dividers between Header, Breadcrumb, and Footer
+            c.fill_rect(
+                x + 12,
+                sub_y - 1,
+                w - 24,
+                1,
+                scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
+            );
+            c.fill_rect(
+                x + 12,
+                body_y - 1,
+                w - 24,
+                1,
+                scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
+            );
+            c.fill_rect(
+                x + 12,
+                foot_y,
+                w - 24,
+                1,
+                scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
             );
         }
-        self.stroke_rect(
-            TAB_SWITCH_X,
-            TAB_SWITCH_Y,
-            TAB_SWITCH_W,
-            TAB_SWITCH_H,
-            Rgba::new(255, 255, 255, 130),
-        );
-        let boost_tab_txt = i18n::tab_boost_label(lang);
-        let btw = self.measure_width(FontKind::MonoBold, 12, boost_tab_txt);
-        self.draw_text_clipped(
-            TAB_SWITCH_X + ((TAB_BOOST_W - btw) / 2).max(4),
-            TAB_SWITCH_Y + 5,
-            TAB_SWITCH_X + TAB_BOOST_W - 3,
-            FontKind::MonoBold,
-            12,
-            boost_tab_txt,
-            if !is_trainer {
-                pal.selection_text
-            } else {
-                Rgba::new(218, 232, 246, 232)
-            },
-            false,
-        );
-        let trainer_tab_txt = i18n::tab_trainer_label(tr_st.active_cheats, lang);
-        let ttw = self.measure_width(FontKind::MonoBold, 12, &trainer_tab_txt);
-        let tx = TAB_SWITCH_X + TAB_BOOST_W;
-        self.draw_text_clipped(
-            tx + ((TAB_TRAINER_W - ttw) / 2).max(4),
-            TAB_SWITCH_Y + 5,
-            tx + TAB_TRAINER_W - 3,
-            FontKind::MonoBold,
-            12,
-            &trainer_tab_txt,
-            if is_trainer {
-                pal.selection_text
-            } else if tr_st.active_cheats > 0 {
-                Rgba::new(112, 252, 174, 255)
-            } else {
-                Rgba::new(218, 232, 246, 232)
-            },
-            false,
-        );
 
-        // Crisp embedded M0 carbon-glass squircle emblem inside top-left of banner
-        self.blit_premul_image(x + 12, y + 12, M0_BADGE_SZ, M0_BADGE_SZ, m0_badge_pixels());
+        // 2. Compact Header Bar (56px): M0 glowing emblem + Title + Version pill + BOOST|TRAINER + AUTO-TUNED chip
+        self.blit_premul_image_alpha(
+            x + 12,
+            y + 11,
+            HEADER_BADGE_SZ,
+            HEADER_BADGE_SZ,
+            m0_badge_pixels_34(),
+            alpha_mul,
+        );
 
         let title_str = i18n::submenu_title(state.submenu, lang);
-        let avail_title_w = (TAB_SWITCH_X - 8) - (x + 74);
-        let mut title_px = 30;
-        for cand in [30, 27, 24, 22] {
+        let ver_txt = format!("v{}", env!("CARGO_PKG_VERSION"));
+        let ver_w = self.measure_width(FontKind::MonoBold, 11, &ver_txt) + 12;
+        let title_max_x = (TAB_SWITCH_X - 8 - ver_w - 6).max(x + 120);
+        let mut title_px = 18;
+        for cand in [18, 16, 15] {
             title_px = cand;
-            if self.measure_width(FontKind::Banner, cand, title_str) <= avail_title_w {
+            if self.measure_width(FontKind::Banner, cand, title_str) <= (title_max_x - (x + 54)) {
                 break;
             }
         }
-        let title_y = y + 8 + (30 - title_px) / 2;
+        let title_w = self
+            .measure_width(FontKind::Banner, title_px, title_str)
+            .min(title_max_x - (x + 54));
         self.draw_text_clipped(
-            x + 74,
-            title_y,
-            TAB_SWITCH_X - 8,
+            x + 54,
+            y + 18 + (18 - title_px) / 2,
+            title_max_x,
             FontKind::Banner,
             title_px,
             title_str,
-            Rgba::new(255, 255, 255, 255),
-            true,
+            scale_alpha(theme::TEXT_PRIMARY, alpha_mul),
+            false,
         );
 
-        let (status_raw, status_col) = if is_trainer {
+        // Subtle version pill next to title
+        let vx = (x + 54 + title_w + 6).min(TAB_SWITCH_X - ver_w - 8);
+        let vy = y + 19;
+        if vx + ver_w <= TAB_SWITCH_X - 6 {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                vx,
+                vy,
+                ver_w,
+                18,
+                9,
+                scale_alpha(theme::SURFACE_CARD, alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                vx,
+                vy,
+                ver_w,
+                18,
+                9,
+                scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+            );
+            let _ = c;
+            self.draw_text_clipped(
+                vx + 6,
+                vy + 2,
+                vx + ver_w - 4,
+                FontKind::MonoBold,
+                11,
+                &ver_txt,
+                scale_alpha(theme::TEXT_MUTED, alpha_mul),
+                false,
+            );
+        }
+
+        // Animated segmented pill toggle: [ BOOST | TRAINER ]
+        let tab_y = TAB_SWITCH_Y + slide_y;
+        let tab_t = self.anim.mode_tab.cur.clamp(0.0, 1.0);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                TAB_SWITCH_X,
+                tab_y,
+                TAB_SWITCH_W,
+                TAB_SWITCH_H,
+                13,
+                scale_alpha(theme::SURFACE_WELL, alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                TAB_SWITCH_X,
+                tab_y,
+                TAB_SWITCH_W,
+                TAB_SWITCH_H,
+                13,
+                scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+            );
+            // Animated sliding active capsule
+            let pill_x = TAB_SWITCH_X as f32 + 2.0 + (TAB_BOOST_W as f32 - 2.0) * tab_t;
+            let pill_w =
+                (TAB_BOOST_W as f32 - 2.0) + ((TAB_TRAINER_W - TAB_BOOST_W) as f32) * tab_t;
+            c.fill_rounded_rect(
+                pill_x.round() as i32,
+                tab_y + 2,
+                pill_w.round() as i32,
+                TAB_SWITCH_H - 4,
+                11,
+                scale_alpha(with_alpha(vg.accent, 38), alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                pill_x.round() as i32,
+                tab_y + 2,
+                pill_w.round() as i32,
+                TAB_SWITCH_H - 4,
+                11,
+                scale_alpha(with_alpha(vg.accent, 145), alpha_mul),
+            );
+        }
+        let boost_tab_txt = i18n::tab_boost_label(lang);
+        let btw = self.measure_width(FontKind::MonoBold, 11, boost_tab_txt);
+        self.draw_text_clipped(
+            TAB_SWITCH_X + ((TAB_BOOST_W - btw) / 2).max(4),
+            tab_y + 6,
+            TAB_SWITCH_X + TAB_BOOST_W - 2,
+            FontKind::MonoBold,
+            11,
+            boost_tab_txt,
+            scale_alpha(
+                if !is_trainer {
+                    vg.accent
+                } else {
+                    theme::TEXT_MUTED
+                },
+                alpha_mul,
+            ),
+            false,
+        );
+        let trainer_tab_txt = i18n::tab_trainer_label(tr_st.active_cheats, lang);
+        let ttw = self.measure_width(FontKind::MonoBold, 11, &trainer_tab_txt);
+        let tx = TAB_SWITCH_X + TAB_BOOST_W;
+        self.draw_text_clipped(
+            tx + ((TAB_TRAINER_W - ttw) / 2).max(4),
+            tab_y + 6,
+            tx + TAB_TRAINER_W - 2,
+            FontKind::MonoBold,
+            11,
+            &trainer_tab_txt,
+            scale_alpha(
+                if is_trainer {
+                    vg.accent
+                } else if tr_st.active_cheats > 0 {
+                    theme::SEMANTIC_SUCCESS
+                } else {
+                    theme::TEXT_MUTED
+                },
+                alpha_mul,
+            ),
+            false,
+        );
+
+        // Right interactive preset/status chip (`AUTO-TUNED` / `RESTART` / `LIVE`)
+        let chip_y = PRESET_CHIP_Y + slide_y;
+        let (chip_raw, chip_col, chip_bg) = if is_trainer {
             if tr_st.attached {
                 (
-                    format!("LIVE • {} RVAs", tr_st.rva_count),
-                    Rgba::new(124, 255, 186, 255),
+                    "LIVE".to_owned(),
+                    theme::SEMANTIC_SUCCESS,
+                    Rgba::new(16, 185, 129, 30),
                 )
             } else if tr_st.rvas_loaded {
                 (
-                    format!("READY • {} RVAs", tr_st.rva_count),
-                    Rgba::new(230, 248, 255, 245),
+                    "READY".to_owned(),
+                    vg.accent,
+                    with_alpha(vg.accent, 26),
                 )
             } else {
-                ("RVAS MISSING".to_owned(), Rgba::new(255, 156, 160, 255))
+                (
+                    "NO RVAS".to_owned(),
+                    theme::SEMANTIC_DANGER,
+                    Rgba::new(239, 68, 68, 32),
+                )
             }
         } else if state.needs_restart() {
             (
-                "RESTART NEEDED".to_owned(),
-                Rgba::new(255, 224, 122, 255),
+                "RESTART".to_owned(),
+                theme::SEMANTIC_WARNING,
+                Rgba::new(245, 158, 11, 32),
             )
         } else {
+            let short = match state.cfg.active_profile {
+                crate::config::ActiveProfile::Template(p) => match p {
+                    crate::config::SmartPreset::SmartBalanced => "AUTO-TUNED",
+                    crate::config::SmartPreset::MaxFpsSeriesS => "PERFORMANCE",
+                    crate::config::SmartPreset::SeriesXBalanced => "BALANCED",
+                    crate::config::SmartPreset::MaxVisualsRt
+                    | crate::config::SmartPreset::MaxRtDlss5CitySafe
+                    | crate::config::SmartPreset::MaxRtSeriesX4k => "QUALITY RT",
+                    crate::config::SmartPreset::MaxRtSeriesS2k
+                    | crate::config::SmartPreset::MaxRtSeriesS4k => "SERIES S RT",
+                    crate::config::SmartPreset::LowVramSafe => "LOW-VRAM",
+                    crate::config::SmartPreset::StockClean => "STOCK",
+                },
+                crate::config::ActiveProfile::Custom => "CUSTOM",
+                crate::config::ActiveProfile::CustomSlot(_) => "SLOT",
+            };
             (
-                state.cfg.active_profile.badge().to_owned(),
-                Rgba::new(236, 248, 255, 242),
+                short.to_owned(),
+                vg.accent,
+                with_alpha(vg.accent, 24),
             )
         };
-        let status_txt = i18n::tr(lang, &status_raw);
-        let status_w = self.measure_width(FontKind::MonoBold, 12, &status_txt);
-        let subtitle = if is_trainer {
-            format!("GTA VI 1.0.2.1  •  v{}", env!("CARGO_PKG_VERSION"))
-        } else {
-            format!("M0 ENGINE  •  v{}", env!("CARGO_PKG_VERSION"))
-        };
+        let chip_txt = i18n::tr(lang, &chip_raw);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                PRESET_CHIP_X,
+                chip_y,
+                PRESET_CHIP_W,
+                PRESET_CHIP_H,
+                13,
+                scale_alpha(chip_bg, alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                PRESET_CHIP_X,
+                chip_y,
+                PRESET_CHIP_W,
+                PRESET_CHIP_H,
+                13,
+                scale_alpha(with_alpha(chip_col, 118), alpha_mul),
+            );
+            c.fill_circle_aa(
+                (PRESET_CHIP_X + 10) as f32,
+                (chip_y + PRESET_CHIP_H / 2) as f32,
+                2.8,
+                scale_alpha(chip_col, alpha_mul),
+            );
+        }
         self.draw_text_clipped(
-            x + 74,
-            y + 54,
-            x + w - status_w - 28,
+            PRESET_CHIP_X + 17,
+            chip_y + 6,
+            PRESET_CHIP_X + PRESET_CHIP_W - 6,
             FontKind::MonoBold,
-            12,
-            &subtitle,
-            Rgba::new(236, 248, 255, 232),
-            true,
-        );
-        self.draw_text_right(
-            x + w - 14,
-            y + 54,
-            x + 180,
-            FontKind::MonoBold,
-            12,
-            &status_txt,
-            status_col,
+            11,
+            chip_txt.as_ref(),
+            scale_alpha(chip_col, alpha_mul),
+            false,
         );
 
-        let sub_y = y + banner_h;
-        let sub_h = MENU_SUB_H;
-        self.fill_rect(x, sub_y, w, sub_h, Rgba::new(12, 16, 24, 246));
-        self.fill_rect(x, sub_y + sub_h - 1, w, 1, pal.border);
+        // 3. Breadcrumb & Back Pill Row (32px)
         let (sel_num, sel_total) = state.selectable_counts();
         let count_str = format!("{sel_num} / {sel_total}");
-        let count_w = self.measure_width(FontKind::MonoBold, 13, &count_str);
+        let count_w = self.measure_width(FontKind::MonoBold, 12, &count_str);
         let crumb_max_x = x + w - count_w - 24;
         if !state.submenu.is_root() {
             let bx = x + 12;
             let by = sub_y + 5;
-            let bw = 74;
+            let bw = 72;
             let bh = 22;
-            self.fill_rect(bx, by, bw, bh, Rgba::new(255, 255, 255, 16));
-            self.stroke_rect(
-                bx,
-                by,
-                bw,
-                bh,
-                Rgba::new(pal.accent.r, pal.accent.g, pal.accent.b, 165),
-            );
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(theme::SURFACE_CARD, alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    bx,
+                    by,
+                    bw,
+                    bh,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(with_alpha(vg.accent, 115), alpha_mul),
+                );
+            }
             let back_txt = i18n::back_label(lang);
-            let btw = self.measure_width(FontKind::UiBold, 13, back_txt);
+            let btw = self.measure_width(FontKind::UiBold, 12, back_txt);
             self.draw_text_clipped(
                 bx + ((bw - btw) / 2).max(4),
                 by + 3,
                 bx + bw - 4,
                 FontKind::UiBold,
-                13,
+                12,
                 back_txt,
-                pal.accent,
+                scale_alpha(vg.accent, alpha_mul),
                 false,
             );
             self.draw_text_clipped(
-                x + 96,
-                sub_y + 7,
+                x + 94,
+                sub_y + 8,
                 crumb_max_x,
-                FontKind::UiBold,
-                14,
+                FontKind::MonoBold,
+                11,
                 i18n::submenu_breadcrumb(state.submenu, lang),
-                Rgba::new(216, 232, 248, 245),
+                scale_alpha(theme::TEXT_MUTED, alpha_mul),
                 false,
             );
         } else {
             self.draw_text_clipped(
-                x + 18,
-                sub_y + 7,
+                x + 16,
+                sub_y + 8,
                 crumb_max_x,
-                FontKind::UiBold,
-                14,
+                FontKind::MonoBold,
+                11,
                 i18n::submenu_breadcrumb(state.submenu, lang),
-                pal.accent,
+                scale_alpha(theme::TEXT_MUTED, alpha_mul),
                 false,
             );
         }
@@ -637,291 +845,572 @@ impl BoostRenderer {
             sub_y + 8,
             x + 16,
             FontKind::MonoBold,
-            13,
+            12,
             &count_str,
-            Rgba::new(186, 204, 224, 235),
+            scale_alpha(theme::TEXT_MUTED, alpha_mul),
         );
 
-        let (start, end) = state.visible_window();
-        let has_scroll = state.items.len() > MAX_VISIBLE_ROWS;
-        let body_y = sub_y + sub_h;
-        let row_h = MENU_ROW_H;
-        let body_h = (end - start) as i32 * row_h + 6;
-        self.fill_rect(x, body_y, w, body_h, pal.body_bg);
+        // 4. Categorized Sub-Tab Bar for DLSS 5 Engine (4 sleek pills, animated sliding active indicator)
+        if state.has_dlss5_subtabs() {
+            let inner_x = x + 12;
+            let inner_w = w - 24;
+            let tab_w = inner_w / DLSS5_SUBTABS.len() as i32;
+            let bar_y = subtab_y + 3;
+            let bar_h = DLSS5_SUBTAB_H - 7;
+            let slide_idx = self.anim.dlss5_subtab.cur.clamp(0.0, 3.0);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    inner_x,
+                    bar_y,
+                    inner_w,
+                    bar_h,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(theme::SURFACE_WELL, alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    inner_x,
+                    bar_y,
+                    inner_w,
+                    bar_h,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
+                );
+                let active_x = inner_x as f32 + 2.0 + slide_idx * tab_w as f32;
+                c.fill_rounded_rect(
+                    active_x.round() as i32,
+                    bar_y + 2,
+                    tab_w - 4,
+                    bar_h - 4,
+                    6,
+                    scale_alpha(with_alpha(vg.accent, 34), alpha_mul),
+                );
+                c.draw_top_accent_line(
+                    active_x.round() as i32,
+                    bar_y + bar_h - 3,
+                    tab_w - 4,
+                    2,
+                    10,
+                    scale_alpha(vg.grad_left, alpha_mul),
+                    scale_alpha(vg.grad_mid, alpha_mul),
+                    scale_alpha(vg.grad_right, alpha_mul),
+                );
+            }
+            for (ti, &label) in DLSS5_SUBTABS.iter().enumerate() {
+                let tx0 = inner_x + (ti as i32) * tab_w;
+                let tlbl = i18n::tr(lang, label);
+                let lw = self.measure_width(FontKind::UiBold, 12, tlbl.as_ref());
+                let is_act = ti as u8 == state.dlss5_tab;
+                self.draw_text_clipped(
+                    tx0 + ((tab_w - lw) / 2).max(4),
+                    bar_y + 5,
+                    tx0 + tab_w - 4,
+                    FontKind::UiBold,
+                    12,
+                    tlbl.as_ref(),
+                    scale_alpha(
+                        if is_act {
+                            theme::TEXT_PRIMARY
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                        alpha_mul,
+                    ),
+                    false,
+                );
+            }
+        }
 
+        // 5. Menu Rows + Smoothly Sliding Vice Glass Active Selection Pill
         let right_pad_x = if has_scroll { x + w - 22 } else { x + w - 16 };
-        let row_fill_w = if has_scroll { w - 12 } else { w - 4 };
+        let row_x = x + 8;
+        let row_w = if has_scroll { w - 22 } else { w - 16 };
+
+        // Alternating subtle glass striping for visual scannability
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            for (slot, idx) in (start..end).enumerate() {
+                if !state.items[idx].is_divider && slot % 2 == 1 {
+                    let ry = body_y + 4 + (slot as i32) * row_h;
+                    c.fill_rounded_rect(
+                        row_x,
+                        ry + 2,
+                        row_w,
+                        row_h - 4,
+                        theme::RADIUS_CONTROL,
+                        scale_alpha(theme::ROW_ALT_TINT, alpha_mul),
+                    );
+                }
+            }
+
+            // Smooth vertically damped active selection glass pill + 3px glowing left bar!
+            if state.selected_item().is_some_and(|it| !it.is_divider) {
+                let active_y = (body_y + 4) as f32 + self.anim.cursor_slot.cur * row_h as f32;
+                let ay = active_y.round() as i32;
+                c.fill_rounded_rect(
+                    row_x,
+                    ay + 2,
+                    row_w,
+                    row_h - 4,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(vg.row_active_bg, alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    row_x,
+                    ay + 2,
+                    row_w,
+                    row_h - 4,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(vg.row_active_border, alpha_mul),
+                );
+                c.draw_glow_left_bar(row_x + 1, ay + 2, row_h - 4, scale_alpha(vg.accent, alpha_mul));
+            }
+        }
 
         for (slot, idx) in (start..end).enumerate() {
             let item = &state.items[idx];
-            let ry = body_y + 3 + (slot as i32) * row_h;
+            let ry = body_y + 4 + (slot as i32) * row_h;
             let selected = idx == state.cursor;
 
             if item.is_divider {
                 let tr_div = i18n::tr(lang, &item.label);
                 let div_txt = i18n::uppercase(lang, tr_div.as_ref());
-                let tw = self.measure_width(FontKind::MonoBold, 12, &div_txt).min(w - 56);
+                let tw = self
+                    .measure_width(FontKind::MonoBold, 11, &div_txt)
+                    .min(w - 56);
                 self.draw_text_clipped(
                     x + 18,
-                    ry + 13,
+                    ry + 14,
                     right_pad_x,
                     FontKind::MonoBold,
-                    12,
+                    11,
                     &div_txt,
-                    pal.accent,
+                    scale_alpha(theme::TEXT_MUTED, alpha_mul),
                     false,
                 );
                 let line_x = x + 18 + tw + 10;
                 if line_x < right_pad_x {
-                    self.fill_rect(
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.fill_rect(
                         line_x,
                         ry + 20,
                         right_pad_x - line_x,
                         1,
-                        Rgba::new(150, 175, 200, 62),
+                        scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
                     );
                 }
                 continue;
             }
 
-            if selected {
-                self.fill_rect(x + 2, ry + 1, row_fill_w, row_h - 2, pal.selection_bg);
-                self.fill_rect(x + 2, ry + 1, 4, row_h - 2, pal.accent);
-            } else if slot % 2 == 1 {
-                self.fill_rect(
-                    x + 2,
-                    ry + 1,
-                    row_fill_w,
-                    row_h - 2,
-                    Rgba::new(255, 255, 255, 7),
-                );
-            }
-
-            let toggle_pw = if lang == Language::Turkish { 58 } else { 48 };
             let right_reserve = match &item.right {
-                ItemRight::None => 22,
-                ItemRight::Submenu => 38,
+                ItemRight::None => 20,
+                ItemRight::Submenu => 34,
                 ItemRight::SubmenuBadge(tag, _) => {
                     let ttag = i18n::tr(lang, tag);
-                    let tw = (self.measure_width(FontKind::MonoBold, 12, ttag.as_ref()) + 14).max(40);
-                    tw + 40
+                    (self.measure_width(FontKind::MonoBold, 11, ttag.as_ref()) + 16).max(44) + 34
                 }
-                ItemRight::Toggle(_) => toggle_pw + 26,
-                ItemRight::Value(val) => {
+                ItemRight::Toggle(_) => 64,
+                ItemRight::Slider { .. } => SLIDER_TRACK_W + SLIDER_VAL_RESERVE + 24,
+                ItemRight::Value(val) | ItemRight::Segmented { text: val, .. } => {
                     let tval = i18n::tr(lang, val);
                     let f = format!("‹  {}  ›", tval);
-                    (self.measure_width(FontKind::UiBold, 16, &f) + 28).min(246)
+                    (self.measure_width(FontKind::UiBold, 14, &f) + 24).min(242)
                 }
                 ItemRight::StatusOk(val, _) => {
                     let tval = i18n::tr(lang, val);
-                    (self.measure_width(FontKind::MonoBold, 14, tval.as_ref()) + 28).min(246)
+                    (self.measure_width(FontKind::MonoBold, 12, tval.as_ref()) + 34).min(248)
                 }
             };
 
             let fg = if selected {
-                pal.selection_text
+                theme::TEXT_PRIMARY
             } else {
-                Rgba::new(236, 242, 250, 248)
+                theme::TEXT_SECONDARY
             };
             let tr_label = i18n::tr(lang, &item.label);
             self.draw_text_clipped(
-                x + 18,
-                ry + 9,
-                right_pad_x - right_reserve + 10,
-                FontKind::UiBold,
-                17,
+                x + 20,
+                ry + 11,
+                right_pad_x - right_reserve + 8,
+                if selected {
+                    FontKind::UiBold
+                } else {
+                    FontKind::UiMedium
+                },
+                14,
                 tr_label.as_ref(),
-                fg,
+                scale_alpha(fg, alpha_mul),
                 false,
             );
 
             match &item.right {
                 ItemRight::None => {}
                 ItemRight::Submenu => {
-                    let chev_col = if selected { pal.selection_text } else { pal.accent };
+                    let chev_col = if selected {
+                        vg.accent
+                    } else {
+                        theme::TEXT_MUTED
+                    };
                     self.draw_text_right(
-                        right_pad_x,
-                        ry + 7,
+                        right_pad_x - 2,
+                        ry + 8,
                         right_pad_x - 24,
                         FontKind::UiBold,
-                        20,
+                        18,
                         "›",
-                        chev_col,
+                        scale_alpha(chev_col, alpha_mul),
                     );
                 }
                 ItemRight::SubmenuBadge(tag, ok) => {
                     let ttag = i18n::tr(lang, tag);
-                    let tag_w = (self.measure_width(FontKind::MonoBold, 12, ttag.as_ref()) + 14).max(40);
+                    let tag_w =
+                        (self.measure_width(FontKind::MonoBold, 11, ttag.as_ref()) + 16).max(44);
                     let px = right_pad_x - 18 - tag_w;
-                    let py = ry + 9;
+                    let py = ry + 10;
                     let ph = 20;
-                    let (bg, border, txt_col) = if selected {
+                    let (bg, border, txt_col) = if *ok {
                         (
-                            Rgba::new(10, 16, 26, 170),
-                            Rgba::new(255, 255, 255, 110),
-                            if *ok {
-                                Rgba::new(118, 252, 178, 255)
-                            } else {
-                                Rgba::new(226, 236, 248, 245)
-                            },
-                        )
-                    } else if *ok {
-                        (
-                            Rgba::new(16, 84, 52, 225),
-                            Rgba::new(66, 232, 146, 220),
-                            Rgba::new(138, 255, 192, 255),
+                            Rgba::new(16, 185, 129, 34),
+                            Rgba::new(16, 185, 129, 130),
+                            theme::SEMANTIC_SUCCESS,
                         )
                     } else {
                         (
-                            Rgba::new(26, 32, 44, 220),
-                            Rgba::new(118, 138, 164, 120),
-                            Rgba::new(178, 194, 212, 235),
+                            theme::SURFACE_CARD,
+                            theme::BORDER_MEDIUM,
+                            theme::TEXT_MUTED,
                         )
                     };
-                    self.fill_rect(px, py, tag_w, ph, bg);
-                    self.stroke_rect(px, py, tag_w, ph, border);
-                    let tw = self.measure_width(FontKind::MonoBold, 12, ttag.as_ref());
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.fill_rounded_rect(px, py, tag_w, ph, 10, scale_alpha(bg, alpha_mul));
+                        c.stroke_rounded_rect(
+                            px,
+                            py,
+                            tag_w,
+                            ph,
+                            10,
+                            scale_alpha(border, alpha_mul),
+                        );
+                    }
+                    let tw = self.measure_width(FontKind::MonoBold, 11, ttag.as_ref());
                     self.draw_text_clipped(
                         px + ((tag_w - tw) / 2).max(4),
                         py + 3,
-                        px + tag_w - 3,
+                        px + tag_w - 4,
                         FontKind::MonoBold,
-                        12,
+                        11,
                         ttag.as_ref(),
-                        txt_col,
+                        scale_alpha(txt_col, alpha_mul),
                         false,
                     );
-                    let chev_col = if selected { pal.selection_text } else { pal.accent };
                     self.draw_text_right(
-                        right_pad_x,
-                        ry + 7,
+                        right_pad_x - 2,
+                        ry + 8,
                         right_pad_x - 20,
                         FontKind::UiBold,
-                        20,
+                        18,
                         "›",
-                        chev_col,
+                        scale_alpha(
+                            if selected {
+                                vg.accent
+                            } else {
+                                theme::TEXT_MUTED
+                            },
+                            alpha_mul,
+                        ),
                     );
                 }
                 ItemRight::Toggle(on) => {
-                    let pw = toggle_pw;
-                    let ph = 22;
-                    let px = right_pad_x - pw;
-                    let py = ry + 8;
-                    let tag = i18n::toggle_label(*on, lang);
-                    let (bg, border, txt_col) = if *on {
-                        (
-                            Rgba::new(22, 138, 78, 248),
-                            Rgba::new(98, 248, 170, 255),
-                            Rgba::new(255, 255, 255, 255),
-                        )
+                    let t = if slot < MAX_VISIBLE_ROWS {
+                        self.anim.toggle_t[slot]
+                    } else if *on {
+                        1.0
                     } else {
-                        (
-                            Rgba::new(34, 38, 48, 242),
-                            Rgba::new(152, 86, 94, 195),
-                            Rgba::new(240, 152, 158, 245),
-                        )
+                        0.0
                     };
-                    self.fill_rect(px, py, pw, ph, bg);
-                    self.stroke_rect(px, py, pw, ph, border);
-                    let tw = self.measure_width(FontKind::MonoBold, 13, tag);
-                    self.draw_text_clipped(
-                        px + ((pw - tw) / 2).max(4),
-                        py + 3,
-                        px + pw - 3,
+                    let sw_w = 40;
+                    let sw_h = 20;
+                    let sx = right_pad_x - sw_w - 2;
+                    let sy = ry + (row_h - sw_h) / 2;
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.draw_toggle_switch(sx, sy, sw_w, sw_h, t, vg.toggle_on, alpha_mul);
+                }
+                ItemRight::Slider { text, fraction } => {
+                    let frac = if slot < MAX_VISIBLE_ROWS {
+                        self.anim.slider_t[slot]
+                    } else {
+                        *fraction
+                    };
+                    let track_x1 = right_pad_x - SLIDER_VAL_RESERVE - 10;
+                    let track_x0 = track_x1 - SLIDER_TRACK_W;
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.draw_slider_track(
+                            track_x0,
+                            ry + row_h / 2,
+                            SLIDER_TRACK_W,
+                            frac,
+                            vg.grad_left,
+                            vg.grad_mid,
+                            vg.grad_right,
+                            selected,
+                            alpha_mul,
+                        );
+                    }
+                    let tval = i18n::tr(lang, text);
+                    let formatted = format!("‹ {} ›", tval);
+                    let val_col = if selected {
+                        vg.accent
+                    } else {
+                        theme::TEXT_SECONDARY
+                    };
+                    self.draw_text_right(
+                        right_pad_x - 2,
+                        ry + 12,
+                        track_x1 + 4,
                         FontKind::MonoBold,
-                        13,
-                        tag,
-                        txt_col,
-                        false,
+                        12,
+                        &formatted,
+                        scale_alpha(val_col, alpha_mul),
+                    );
+                }
+                ItemRight::Segmented { text, index, count } => {
+                    let tval = i18n::tr(lang, text);
+                    let formatted = format!("‹  {}  ›", tval);
+                    let val_col = if selected {
+                        vg.accent
+                    } else {
+                        theme::TEXT_PRIMARY
+                    };
+                    self.draw_text_right(
+                        right_pad_x - 2,
+                        ry + 6,
+                        right_pad_x - right_reserve + 14,
+                        FontKind::UiBold,
+                        14,
+                        &formatted,
+                        scale_alpha(val_col, alpha_mul),
+                    );
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.draw_step_dots(
+                        right_pad_x - 6,
+                        ry + 31,
+                        *index,
+                        *count,
+                        vg.accent,
+                        alpha_mul,
                     );
                 }
                 ItemRight::Value(val) => {
                     let tval = i18n::tr(lang, val);
                     let formatted = format!("‹  {}  ›", tval);
-                    let val_col = if selected { pal.selection_text } else { pal.accent };
+                    let val_col = if selected {
+                        vg.accent
+                    } else {
+                        theme::TEXT_PRIMARY
+                    };
                     self.draw_text_right(
-                        right_pad_x,
-                        ry + 10,
-                        right_pad_x - right_reserve + 18,
+                        right_pad_x - 2,
+                        ry + 11,
+                        right_pad_x - right_reserve + 14,
                         FontKind::UiBold,
-                        16,
+                        14,
                         &formatted,
-                        val_col,
+                        scale_alpha(val_col, alpha_mul),
                     );
                 }
                 ItemRight::StatusOk(val, ok) => {
                     let tval = i18n::tr(lang, val);
-                    let col = if selected {
-                        pal.selection_text
-                    } else if *ok {
-                        Rgba::new(82, 240, 152, 255)
+                    let col = if *ok {
+                        theme::SEMANTIC_SUCCESS
                     } else {
-                        Rgba::new(255, 176, 78, 255)
+                        theme::SEMANTIC_WARNING
                     };
-                    self.draw_text_right(
-                        right_pad_x,
-                        ry + 10,
-                        right_pad_x - right_reserve + 18,
+                    let pill_w =
+                        (self.measure_width(FontKind::MonoBold, 11, tval.as_ref()) + 22).min(238);
+                    let px = right_pad_x - pill_w - 2;
+                    let py = ry + 10;
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.fill_rounded_rect(
+                            px,
+                            py,
+                            pill_w,
+                            20,
+                            10,
+                            scale_alpha(with_alpha(col, 28), alpha_mul),
+                        );
+                        c.stroke_rounded_rect(
+                            px,
+                            py,
+                            pill_w,
+                            20,
+                            10,
+                            scale_alpha(with_alpha(col, 95), alpha_mul),
+                        );
+                        c.fill_circle_aa(
+                            (px + 9) as f32,
+                            (py + 10) as f32,
+                            2.6,
+                            scale_alpha(col, alpha_mul),
+                        );
+                    }
+                    self.draw_text_clipped(
+                        px + 16,
+                        py + 3,
+                        px + pill_w - 4,
                         FontKind::MonoBold,
-                        14,
+                        11,
                         tval.as_ref(),
-                        col,
+                        scale_alpha(col, alpha_mul),
+                        false,
                     );
                 }
             }
         }
 
+        // Slim rounded scrollbar
         if has_scroll {
             let total = state.items.len();
-            let track_x = x + w - 7;
-            let track_y = body_y + 6;
-            let track_h = (body_h - 12).max(24);
-            self.fill_rect(track_x, track_y, 3, track_h, Rgba::new(255, 255, 255, 24));
+            let track_x = x + w - 9;
+            let track_y = body_y + 8;
+            let track_h = (body_h - 16).max(24);
             let thumb_h = ((MAX_VISIBLE_ROWS as f32 / total as f32) * track_h as f32)
                 .round()
                 .clamp(24.0, track_h as f32) as i32;
             let max_start = (total - MAX_VISIBLE_ROWS).max(1) as f32;
             let thumb_y = track_y
                 + ((start as f32 / max_start) * (track_h - thumb_h) as f32).round() as i32;
-            self.fill_rect(track_x, thumb_y, 3, thumb_h, pal.accent);
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                track_x,
+                track_y,
+                3,
+                track_h,
+                2,
+                scale_alpha(Rgba::new(255, 255, 255, 20), alpha_mul),
+            );
+            c.fill_rounded_rect(
+                track_x,
+                thumb_y,
+                3,
+                thumb_h,
+                2,
+                scale_alpha(vg.accent, alpha_mul),
+            );
         }
 
-        let foot_y = body_y + body_h;
-        let foot_h = 28;
-        self.fill_h_gradient(x, foot_y, w, foot_h, pal.banner_left, pal.footer_bg);
+        // 6. Minimalist Frosted Footer Bar with Miniature Keycap Badges
         let open_k = crate::config::vk_display_name(state.cfg.open_vk);
         let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
-        let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
-        let hint = i18n::footer_hint(
-            lang,
-            is_trainer,
-            &open_k,
-            &tr_k,
-            &wp_k,
-            state.cfg.waypoint_vk != 0,
-        );
-        let hw = self.measure_width(FontKind::UiBold, 13, &hint);
-        let hx = (x + (w - hw) / 2).max(x + 10);
-        self.draw_text_clipped(
-            hx,
-            foot_y + 6,
-            x + w - 10,
-            FontKind::UiBold,
-            13,
-            &hint,
-            Rgba::new(248, 252, 255, 245),
-            true,
-        );
+        let hints: [(&str, &str); 4] = if lang == Language::Turkish {
+            [
+                (open_k, "Boost"),
+                (tr_k, "Trainer"),
+                ("Tab", "Geçiş"),
+                ("RMB", "Geri"),
+            ]
+        } else if state.has_dlss5_subtabs() {
+            [
+                (open_k, "Boost"),
+                ("Q / E", "Tabs"),
+                ("Tab", "Switch"),
+                ("RMB", "Back"),
+            ]
+        } else {
+            [
+                (open_k, "Boost"),
+                (tr_k, "Trainer"),
+                ("Tab", "Switch"),
+                ("RMB", "Back"),
+            ]
+        };
+        let mut cursor_x = x + 16;
+        for (key_txt, desc_txt) in hints {
+            let kw = self.measure_width(FontKind::MonoBold, 11, key_txt) + 12;
+            let dw = self.measure_width(FontKind::UiMedium, 11, desc_txt);
+            if cursor_x + kw + dw + 14 > x + w - 12 {
+                break;
+            }
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    cursor_x,
+                    foot_y + 7,
+                    kw,
+                    18,
+                    5,
+                    scale_alpha(theme::SURFACE_KEYCAP, alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    cursor_x,
+                    foot_y + 7,
+                    kw,
+                    18,
+                    5,
+                    scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+                );
+            }
+            self.draw_text_clipped(
+                cursor_x + 6,
+                foot_y + 9,
+                cursor_x + kw - 3,
+                FontKind::MonoBold,
+                11,
+                key_txt,
+                scale_alpha(theme::TEXT_PRIMARY, alpha_mul),
+                false,
+            );
+            self.draw_text_clipped(
+                cursor_x + kw + 5,
+                foot_y + 9,
+                x + w - 12,
+                FontKind::UiMedium,
+                11,
+                desc_txt,
+                scale_alpha(theme::TEXT_MUTED, alpha_mul),
+                false,
+            );
+            cursor_x += kw + dw + 18;
+        }
+        let credit = format!("by {}", crate::updater::CREATOR_NAME);
+        let cred_w = self.measure_width(FontKind::UiMedium, 11, &credit);
+        if cursor_x + 8 < x + w - cred_w - 14 {
+            self.draw_text_clipped(
+                x + w - cred_w - 14,
+                foot_y + 9,
+                x + w - 10,
+                FontKind::UiMedium,
+                11,
+                &credit,
+                scale_alpha(theme::TEXT_MUTED, alpha_mul * 0.88),
+                false,
+            );
+        }
 
-        let total_h = (foot_y + foot_h) - y;
-        self.stroke_rect(x, y, w, total_h, pal.border);
-        dirty.include(x - 2, y - 2, x + w + 2, foot_y + foot_h + 4);
+        // Crisp 1px outer glass border
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.stroke_rounded_rect(
+                x,
+                y,
+                w,
+                total_h,
+                theme::RADIUS_PANEL,
+                scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+            );
+        }
+
+        dirty.include(x - 10, y - 6, x + w + 10, foot_y + foot_h + 12);
     }
 
-    fn draw_impact_card(
+    fn draw_inspector_card(
         &mut self,
         state: &BoostMenuState,
-        pal: &crate::config::ThemePalette,
+        vg: &ViceGlassTheme,
+        alpha_mul: f32,
+        slide_y: i32,
         dirty: &mut DirtyRect,
     ) {
         let Some(item) = state.selected_item() else {
@@ -929,21 +1418,31 @@ impl BoostRenderer {
         };
         let lang = state.cfg.language;
         let x = INFO_X;
-        let y = MENU_Y;
+        let y = MENU_Y + slide_y;
         let w = INFO_W;
-        let max_text_x = x + w - 14;
+        let max_text_x = x + w - 16;
+        let content_alpha = alpha_mul * self.anim.inspector_fade.cur.clamp(0.25, 1.0);
 
         let tr_impact = i18n::tr(lang, item.impact);
+        let impact_upper = tr_impact.to_ascii_uppercase();
+        let is_advisory = impact_upper.contains("F10 FG")
+            || impact_upper.contains("CONFLICT")
+            || impact_upper.contains("RESTART")
+            || impact_upper.contains("ADD-ON")
+            || impact_upper.contains("REQUIRES")
+            || impact_upper.contains("CAUTION")
+            || impact_upper.contains("AVOID");
         let impact_lines = if tr_impact.is_empty() {
             Vec::new()
         } else {
-            wrap_text(tr_impact.as_ref(), 46)
+            wrap_text(tr_impact.as_ref(), if is_advisory { 42 } else { 46 })
         };
         let impact_box_h = if impact_lines.is_empty() {
             0
         } else {
-            10 + (impact_lines.len().min(2) as i32) * 18
+            14 + (impact_lines.len().min(2) as i32) * 18
         };
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PreviewKind {
             Vehicle,
@@ -978,42 +1477,107 @@ impl BoostRenderer {
             None => (0, 0),
         };
         let tr_detail = i18n::tr(lang, &item.detail);
-        let detail_lines = wrap_text(tr_detail.as_ref(), 50);
-        let detail_h = (detail_lines.len().min(3) as i32) * 19;
-        let footer_extra = if is_trainer { 22 } else { 0 };
-        let h = (118 + preview_box_h + preview_gap + impact_box_h + detail_h + footer_extra)
-            .max(if is_trainer { 196 } else { 172 });
+        let detail_lines = wrap_text(tr_detail.as_ref(), 48);
+        let detail_h = (detail_lines.len().min(4) as i32) * 20;
+        let strip_h = 56;
+        let h = (84 + preview_box_h + preview_gap + impact_box_h + detail_h + strip_h + 24)
+            .max(220);
 
-        self.fill_rect(x, y, w, h, pal.card_bg);
-        self.fill_h_gradient(x, y, w, 3, pal.banner_left, pal.banner_right);
-        self.stroke_rect(x, y, w, h, pal.border);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.draw_soft_shadow(
+                x,
+                y,
+                w,
+                h,
+                theme::RADIUS_PANEL,
+                (112.0 * alpha_mul) as u8,
+            );
+            c.fill_rounded_rect(
+                x,
+                y,
+                w,
+                h,
+                theme::RADIUS_PANEL,
+                scale_alpha(vg.glass_bg, alpha_mul),
+            );
+            c.draw_top_accent_line(
+                x,
+                y,
+                w,
+                2,
+                10,
+                scale_alpha(vg.grad_left, alpha_mul),
+                scale_alpha(vg.grad_mid, alpha_mul),
+                scale_alpha(vg.grad_right, alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                x,
+                y,
+                w,
+                h,
+                theme::RADIUS_PANEL,
+                scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+            );
+        }
 
+        // Top row: Pulsing green LIVE indicator + Mode pill + optional 2D render metadata
         let badge_col = match item.mode {
-            ApplyMode::LiveInstant => Rgba::new(42, 224, 134, 255),
-            ApplyMode::PreDeviceAuto => pal.accent,
-            ApplyMode::SyncSettings => Rgba::new(252, 188, 56, 255),
-            ApplyMode::Action => Rgba::new(186, 138, 255, 255),
-            ApplyMode::Info => Rgba::new(152, 182, 212, 255),
+            ApplyMode::LiveInstant => theme::SEMANTIC_SUCCESS,
+            ApplyMode::PreDeviceAuto => vg.accent,
+            ApplyMode::SyncSettings => theme::SEMANTIC_WARNING,
+            ApplyMode::Action => theme::ACCENT_VIOLET,
+            ApplyMode::Info => theme::TEXT_MUTED,
         };
         let badge_txt = i18n::apply_mode_badge(item.mode, lang);
-        let badge_w = (self.measure_width(FontKind::MonoBold, 12, badge_txt) + 26).min(w - 28);
-        self.fill_rect(x + 14, y + 12, badge_w, 20, Rgba::new(255, 255, 255, 14));
-        self.stroke_rect(
-            x + 14,
-            y + 12,
-            badge_w,
-            20,
-            Rgba::new(badge_col.r, badge_col.g, badge_col.b, 120),
-        );
-        self.fill_circle(x + 24, y + 22, 2, badge_col);
+        let badge_w = (self.measure_width(FontKind::MonoBold, 11, badge_txt) + 26).min(w - 32);
+        let pulse = if item.mode == ApplyMode::LiveInstant {
+            self.anim.live_pulse()
+        } else {
+            1.0
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                x + 16,
+                y + 14,
+                badge_w,
+                22,
+                11,
+                scale_alpha(with_alpha(badge_col, 26), content_alpha),
+            );
+            c.stroke_rounded_rect(
+                x + 16,
+                y + 14,
+                badge_w,
+                22,
+                11,
+                scale_alpha(with_alpha(badge_col, 115), content_alpha),
+            );
+            // Pulsing halo around LIVE dot
+            if item.mode == ApplyMode::LiveInstant {
+                c.fill_circle_aa(
+                    (x + 26) as f32,
+                    (y + 25) as f32,
+                    5.2,
+                    scale_alpha(with_alpha(badge_col, (75.0 * pulse) as u8), content_alpha),
+                );
+            }
+            c.fill_circle_aa(
+                (x + 26) as f32,
+                (y + 25) as f32,
+                2.8,
+                scale_alpha(badge_col, content_alpha * pulse),
+            );
+        }
         self.draw_text_clipped(
-            x + 31,
-            y + 15,
-            x + 14 + badge_w - 4,
+            x + 34,
+            y + 18,
+            x + 16 + badge_w - 4,
             FontKind::MonoBold,
-            12,
+            11,
             badge_txt,
-            badge_col,
+            scale_alpha(badge_col, content_alpha),
             false,
         );
 
@@ -1021,41 +1585,60 @@ impl BoostRenderer {
             let meta_tag = format!("{}×{} {}", thumb.src_w, thumb.src_h, thumb.fmt_tag);
             self.draw_text_right(
                 max_text_x,
-                y + 15,
-                x + 14 + badge_w + 8,
+                y + 18,
+                x + 16 + badge_w + 8,
                 FontKind::MonoBold,
-                12,
+                11,
                 &meta_tag,
-                pal.accent,
+                scale_alpha(vg.accent, content_alpha),
             );
         }
 
+        // Feature Title
         let tr_card_label = i18n::tr(lang, &item.label);
         self.draw_text_clipped(
-            x + 14,
-            y + 40,
+            x + 16,
+            y + 44,
             max_text_x,
-            FontKind::UiBold,
-            19,
+            FontKind::Banner,
+            17,
             tr_card_label.as_ref(),
-            Rgba::new(246, 250, 255, 255),
+            scale_alpha(theme::TEXT_PRIMARY, content_alpha),
             false,
         );
 
-        let mut cy = y + 68;
+        // Optional Live 2D Preview Card (Vehicle Showroom / Weapon Armory / Wildlife Compendium)
+        let mut cy = y + 72;
         if let Some(lookup) = catalog_preview {
-            let pw = (w - 28).min(crate::veh_preview::THUMB_W as i32);
+            let pw = (w - 32).min(crate::veh_preview::THUMB_W as i32);
             match lookup {
                 crate::veh_preview::PreviewLookup::Ready(thumb) => {
-                    self.blit_premul_image(x + 14, cy, thumb.w, thumb.h, &thumb.pixels);
-                    // Subtle bottom scrim + crisp resource badge
-                    self.fill_rect(
-                        x + 15,
-                        cy + thumb.h as i32 - 22,
-                        pw - 2,
-                        21,
-                        Rgba::new(8, 12, 20, 152),
+                    self.blit_premul_image_alpha(
+                        x + 16,
+                        cy,
+                        thumb.w,
+                        thumb.h,
+                        &thumb.pixels,
+                        content_alpha,
                     );
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.fill_rect(
+                            x + 17,
+                            cy + thumb.h as i32 - 22,
+                            pw - 2,
+                            21,
+                            scale_alpha(Rgba::new(7, 9, 14, 178), content_alpha),
+                        );
+                        c.stroke_rounded_rect(
+                            x + 16,
+                            cy,
+                            pw,
+                            thumb.h as i32,
+                            theme::RADIUS_CONTROL,
+                            scale_alpha(with_alpha(vg.accent, 140), content_alpha),
+                        );
+                    }
                     let src_badge = i18n::tr(
                         lang,
                         match preview_kind {
@@ -1065,52 +1648,73 @@ impl BoostRenderer {
                         },
                     );
                     self.draw_text_clipped(
-                        x + 22,
+                        x + 24,
                         cy + thumb.h as i32 - 18,
-                        x + 14 + pw - 8,
+                        x + 16 + pw - 8,
                         FontKind::MonoBold,
                         11,
                         src_badge.as_ref(),
-                        Rgba::new(232, 246, 255, 240),
+                        scale_alpha(theme::TEXT_PRIMARY, content_alpha),
                         false,
-                    );
-                    self.stroke_rect(
-                        x + 14,
-                        cy,
-                        pw,
-                        thumb.h as i32,
-                        Rgba::new(pal.accent.r, pal.accent.g, pal.accent.b, 185),
                     );
                     cy += thumb.h as i32 + preview_gap;
                 }
                 crate::veh_preview::PreviewLookup::Loading => {
                     let ph = crate::veh_preview::THUMB_H as i32;
-                    self.fill_rect(x + 14, cy, pw, ph, Rgba::new(14, 18, 28, 232));
-                    self.stroke_rect(
-                        x + 14,
-                        cy,
-                        pw,
-                        ph,
-                        Rgba::new(pal.accent.r, pal.accent.g, pal.accent.b, 120),
-                    );
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.fill_rounded_rect(
+                            x + 16,
+                            cy,
+                            pw,
+                            ph,
+                            theme::RADIUS_CARD,
+                            scale_alpha(theme::SURFACE_CARD, content_alpha),
+                        );
+                        c.stroke_rounded_rect(
+                            x + 16,
+                            cy,
+                            pw,
+                            ph,
+                            theme::RADIUS_CARD,
+                            scale_alpha(with_alpha(vg.accent, 96), content_alpha),
+                        );
+                    }
                     let msg = i18n::tr(lang, "LOADING FROM TTDB_UI.TTPF...");
-                    let mw = self.measure_width(FontKind::MonoBold, 12, msg.as_ref());
+                    let mw = self.measure_width(FontKind::MonoBold, 11, msg.as_ref());
                     self.draw_text_clipped(
-                        x + 14 + ((pw - mw) / 2).max(8),
+                        x + 16 + ((pw - mw) / 2).max(8),
                         cy + (ph / 2) - 7,
-                        x + 14 + pw - 8,
+                        x + 16 + pw - 8,
                         FontKind::MonoBold,
-                        12,
+                        11,
                         msg.as_ref(),
-                        pal.accent,
+                        scale_alpha(vg.accent, content_alpha),
                         false,
                     );
                     cy += ph + preview_gap;
                 }
                 crate::veh_preview::PreviewLookup::Unavailable => {
                     let ph = 38;
-                    self.fill_rect(x + 14, cy, pw, ph, Rgba::new(16, 20, 30, 224));
-                    self.stroke_rect(x + 14, cy, pw, ph, Rgba::new(130, 150, 178, 110));
+                    {
+                        let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                        c.fill_rounded_rect(
+                            x + 16,
+                            cy,
+                            pw,
+                            ph,
+                            theme::RADIUS_CONTROL,
+                            scale_alpha(theme::SURFACE_CARD, content_alpha),
+                        );
+                        c.stroke_rounded_rect(
+                            x + 16,
+                            cy,
+                            pw,
+                            ph,
+                            theme::RADIUS_CONTROL,
+                            scale_alpha(theme::BORDER_MEDIUM, content_alpha),
+                        );
+                    }
                     let msg = i18n::tr(
                         lang,
                         match preview_kind {
@@ -1121,97 +1725,166 @@ impl BoostRenderer {
                     );
                     let mw = self.measure_width(FontKind::MonoBold, 11, msg.as_ref());
                     self.draw_text_clipped(
-                        x + 14 + ((pw - mw) / 2).max(6),
+                        x + 16 + ((pw - mw) / 2).max(6),
                         cy + 12,
-                        x + 14 + pw - 6,
+                        x + 16 + pw - 6,
                         FontKind::MonoBold,
                         11,
                         msg.as_ref(),
-                        Rgba::new(186, 204, 224, 230),
+                        scale_alpha(theme::TEXT_MUTED, content_alpha),
                         false,
                     );
                     cy += ph + preview_gap;
                 }
             }
         }
+
+        // Smart Callout Pill (Amber Warning Pill for advisory hints; subtle Cyan pill for impact tips)
         if !impact_lines.is_empty() {
-            self.fill_rect(x + 14, cy, w - 28, impact_box_h, pal.accent_dim);
-            self.fill_rect(x + 14, cy, 3, impact_box_h, pal.accent);
+            let (bg, border, txt_col) = if is_advisory {
+                (
+                    Rgba::new(245, 158, 11, 34),
+                    Rgba::new(245, 158, 11, 130),
+                    Rgba::new(253, 224, 138, 255),
+                )
+            } else {
+                (
+                    with_alpha(vg.accent, 22),
+                    with_alpha(vg.accent, 78),
+                    theme::TEXT_PRIMARY,
+                )
+            };
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    x + 16,
+                    cy,
+                    w - 32,
+                    impact_box_h,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(bg, content_alpha),
+                );
+                c.stroke_rounded_rect(
+                    x + 16,
+                    cy,
+                    w - 32,
+                    impact_box_h,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(border, content_alpha),
+                );
+                if is_advisory {
+                    c.draw_warning_icon(
+                        x + 30,
+                        cy + impact_box_h / 2,
+                        scale_alpha(theme::SEMANTIC_WARNING, content_alpha),
+                    );
+                } else {
+                    c.fill_rounded_rect(
+                        x + 17,
+                        cy + 4,
+                        3,
+                        (impact_box_h - 8).max(4),
+                        2,
+                        scale_alpha(vg.accent, content_alpha),
+                    );
+                }
+            }
+            let text_x = if is_advisory { x + 44 } else { x + 28 };
             for (i, line) in impact_lines.iter().take(2).enumerate() {
                 self.draw_text_clipped(
-                    x + 23,
-                    cy + 5 + (i as i32) * 18,
-                    max_text_x - 4,
+                    text_x,
+                    cy + 7 + (i as i32) * 18,
+                    max_text_x - 6,
                     FontKind::UiBold,
-                    14,
+                    13,
                     line,
-                    Rgba::new(242, 252, 255, 255),
+                    scale_alpha(txt_col, content_alpha),
                     false,
                 );
             }
             cy += impact_box_h + 10;
         }
 
-        for (i, line) in detail_lines.iter().take(3).enumerate() {
+        // Clean description text (1.45 line height = 20px)
+        for (i, line) in detail_lines.iter().take(4).enumerate() {
             self.draw_text_clipped(
-                x + 14,
-                cy + (i as i32) * 19,
+                x + 16,
+                cy + (i as i32) * 20,
                 max_text_x,
                 FontKind::UiRegular,
-                14,
+                13,
                 line,
-                Rgba::new(206, 220, 234, 242),
+                scale_alpha(theme::TEXT_SECONDARY, content_alpha),
                 false,
             );
         }
 
-        let sep_y = y + h - if is_trainer { 52 } else { 32 };
-        self.fill_rect(x + 14, sep_y, w - 28, 1, Rgba::new(255, 255, 255, 24));
+        // Bottom Live Hardware & Performance Telemetry Strip (#121622 card inside inspector)
+        let strip_y = y + h - strip_h - 12;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                x + 12,
+                strip_y,
+                w - 24,
+                strip_h,
+                theme::RADIUS_CONTROL,
+                scale_alpha(theme::SURFACE_CARD, alpha_mul),
+            );
+            c.stroke_rounded_rect(
+                x + 12,
+                strip_y,
+                w - 24,
+                strip_h,
+                theme::RADIUS_CONTROL,
+                scale_alpha(theme::BORDER_SUBTLE, alpha_mul),
+            );
+        }
+
         if is_trainer {
             let tr = m0_trainer_engine::status();
             let (hook_raw, hook_col) = if tr.attached {
                 (
-                    format!("HOOK: ATTACHED ({} RVAs)", tr.rva_count),
-                    Rgba::new(82, 246, 158, 255),
+                    format!("HOOK LIVE • {} RVAs", tr.rva_count),
+                    theme::SEMANTIC_SUCCESS,
                 )
             } else if tr.rvas_loaded {
                 (
-                    format!("HOOK: STANDBY ({} RVAs)", tr.rva_count),
-                    pal.accent,
+                    format!("STANDBY • {} RVAs", tr.rva_count),
+                    vg.accent,
                 )
             } else {
-                (
-                    "HOOK: RVAS MISSING".to_owned(),
-                    Rgba::new(255, 118, 122, 255),
-                )
+                ("RVAS MISSING".to_owned(), theme::SEMANTIC_DANGER)
             };
             let hook_txt = i18n::tr(lang, &hook_raw);
             let cheats_raw = format!("{} ACTIVE", tr.active_cheats);
             let cheats_txt = i18n::tr(lang, &cheats_raw);
-            let cheats_col = if tr.active_cheats > 0 {
-                Rgba::new(108, 252, 174, 255)
-            } else {
-                Rgba::new(172, 192, 212, 225)
-            };
-            let cw = self.measure_width(FontKind::MonoBold, 12, cheats_txt.as_ref());
+            let cw = self.measure_width(FontKind::MonoBold, 11, cheats_txt.as_ref());
             self.draw_text_clipped(
-                x + 14,
-                sep_y + 8,
-                max_text_x - cw - 8,
+                x + 22,
+                strip_y + 9,
+                max_text_x - cw - 12,
                 FontKind::MonoBold,
-                12,
+                11,
                 hook_txt.as_ref(),
-                hook_col,
+                scale_alpha(hook_col, alpha_mul),
                 false,
             );
             self.draw_text_right(
-                max_text_x,
-                sep_y + 8,
-                x + 14,
+                max_text_x - 6,
+                strip_y + 9,
+                x + 22,
                 FontKind::MonoBold,
-                12,
+                11,
                 cheats_txt.as_ref(),
-                cheats_col,
+                scale_alpha(
+                    if tr.active_cheats > 0 {
+                        theme::SEMANTIC_SUCCESS
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    alpha_mul,
+                ),
             );
             let line2 = if let Some(xyz) = tr.world.player_xyz {
                 let hp_s = tr
@@ -1236,54 +1909,89 @@ impl BoostRenderer {
                     xyz[0], xyz[1], xyz[2], hp_s, tr.wanted_level, veh_s
                 )
             } else if lang == Language::Turkish {
-                format!(
-                    "ATLAS {}  •  [F6] İŞARET  •  [F5] GÜVENLİ DEĞİŞİM",
-                    tr.location_count
-                )
+                format!("ATLAS {}  •  [F6] İŞARET  •  [F5] GÜVENLİ", tr.location_count)
             } else {
-                format!(
-                    "ATLAS {}  •  [F6] WAYPOINT  •  [F5] SWAP SAFE",
-                    tr.location_count
-                )
+                format!("ATLAS {}  •  [F6] WAYPOINT  •  [F5] SWAP SAFE", tr.location_count)
             };
             self.draw_text_clipped(
-                x + 14,
-                sep_y + 27,
-                max_text_x,
+                x + 22,
+                strip_y + 30,
+                max_text_x - 6,
                 FontKind::MonoBold,
-                12,
+                11,
                 &line2,
-                Rgba::new(186, 206, 224, 235),
+                scale_alpha(theme::TEXT_MUTED, alpha_mul),
                 false,
             );
         } else {
-            let status_line = format!(
-                "{} {}G  •  {}T  •  {}G RAM  •  {}",
+            let t = telemetry::latest();
+            let hw_line = format!(
+                "{} {}G  •  {}T  •  {}G RAM",
                 state.hw.short_gpu_name(),
                 state.hw.vram_gb_rounded(),
                 state.hw.logical_cpus,
                 state.hw.total_ram_gb_rounded(),
-                state.hw.recommended_upscaler().to_ascii_uppercase(),
             );
+            let upsc = state.hw.recommended_upscaler().to_ascii_uppercase();
             self.draw_text_clipped(
-                x + 14,
-                sep_y + 9,
-                max_text_x,
+                x + 22,
+                strip_y + 9,
+                max_text_x - 56,
                 FontKind::MonoBold,
-                12,
-                &status_line,
-                pal.accent,
+                11,
+                &hw_line,
+                scale_alpha(theme::TEXT_PRIMARY, alpha_mul),
+                false,
+            );
+            self.draw_text_right(
+                max_text_x - 6,
+                strip_y + 9,
+                x + 22,
+                FontKind::MonoBold,
+                11,
+                &upsc,
+                scale_alpha(vg.accent, alpha_mul),
+            );
+            let perf_line = if t.fps > 0.5 {
+                format!(
+                    "LIVE {:.1} FPS  •  {:.1} ms  •  1% {:.0}",
+                    t.fps, t.frame_ms, t.one_pct_low_fps
+                )
+            } else {
+                format!(
+                    "{}  •  {}x{} @ {}Hz",
+                    state.hw.tuning_tier_label(),
+                    state.hw.display_w,
+                    state.hw.display_h,
+                    state.hw.display_hz
+                )
+            };
+            self.draw_text_clipped(
+                x + 22,
+                strip_y + 30,
+                max_text_x - 6,
+                FontKind::MonoBold,
+                11,
+                &perf_line,
+                scale_alpha(
+                    if t.fps > 0.5 {
+                        theme::SEMANTIC_SUCCESS
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    alpha_mul,
+                ),
                 false,
             );
         }
 
-        dirty.include(x - 2, y - 2, x + w + 2, y + h + 2);
+        dirty.include(x - 10, y - 6, x + w + 10, y + h + 12);
     }
 
     fn draw_telemetry_hud(
         &mut self,
         state: &BoostMenuState,
-        pal: &crate::config::ThemePalette,
+        vg: &ViceGlassTheme,
         dirty: &mut DirtyRect,
     ) -> Option<i32> {
         let t = telemetry::latest();
@@ -1292,40 +2000,44 @@ impl BoostRenderer {
         let show_dlss5_row = state.cfg.dlss5_enabled
             || ns.phase != crate::neural_engine::EnginePhase::Off;
         let fg_mult = injector::active_framegen_multiplier();
-        let w = 464i32;
-        let base_h = if state.cfg.hud_sparkline { 160 } else { 118 };
+        let w = 468i32;
+        let base_h = if state.cfg.hud_sparkline { 166 } else { 122 };
         let h = if show_dlss5_row { base_h + 18 } else { base_h };
         let margin = 36i32;
         let (x, y) = match state.cfg.hud_corner {
-            HudCorner::BottomLeft => (44, CANVAS_H as i32 - h - margin),
-            HudCorner::TopRight => (CANVAS_W as i32 - w - 44, 48),
-            HudCorner::BottomRight => (CANVAS_W as i32 - w - 44, CANVAS_H as i32 - h - margin),
+            HudCorner::BottomLeft => (40, CANVAS_H as i32 - h - margin),
+            HudCorner::TopRight => (CANVAS_W as i32 - w - 40, 44),
+            HudCorner::BottomRight => (CANVAS_W as i32 - w - 40, CANVAS_H as i32 - h - margin),
             HudCorner::TopLeft => {
                 if state.open {
-                    (44, CANVAS_H as i32 - h - margin)
+                    (40, CANVAS_H as i32 - h - margin)
                 } else {
-                    (44, 48)
+                    (40, 44)
                 }
             }
         };
-        let max_x = x + w - 12;
+        let max_x = x + w - 14;
 
-        self.fill_rect(x, y, w, h, pal.card_bg);
-        self.fill_h_gradient(x, y, w, 3, pal.banner_left, pal.banner_right);
-        self.stroke_rect(x, y, w, h, pal.border);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.draw_soft_shadow(x, y, w, h, theme::RADIUS_PANEL, 100);
+            c.fill_rounded_rect(x, y, w, h, theme::RADIUS_PANEL, vg.glass_bg);
+            c.draw_top_accent_line(x, y, w, 2, 10, vg.grad_left, vg.grad_mid, vg.grad_right);
+            c.stroke_rounded_rect(x, y, w, h, theme::RADIUS_PANEL, theme::BORDER_MEDIUM);
+        }
 
         let base_fps = match fg_mult {
             Some(m) if m >= 2 => t.fps / (m as f32),
             _ => t.fps,
         };
         let fps_col = if base_fps < 1.0 {
-            Rgba::new(180, 198, 216, 255)
+            theme::TEXT_MUTED
         } else if base_fps < 15.0 {
-            Rgba::new(255, 78, 86, 255)
+            theme::SEMANTIC_DANGER
         } else if base_fps < 20.0 {
-            Rgba::new(255, 198, 66, 255)
+            theme::SEMANTIC_WARNING
         } else {
-            Rgba::new(66, 242, 152, 255)
+            theme::SEMANTIC_SUCCESS
         };
         let fps_txt = if t.fps > 0.5 {
             format!("{:5.1} FPS", t.fps)
@@ -1333,14 +2045,14 @@ impl BoostRenderer {
             "  --.- FPS".into()
         };
         self.draw_text_clipped(
-            x + 12,
-            y + 8,
-            x + 150,
+            x + 14,
+            y + 10,
+            x + 154,
             FontKind::MonoBold,
-            24,
+            22,
             &fps_txt,
             fps_col,
-            true,
+            false,
         );
 
         let ft_txt = if let Some(mult) = fg_mult
@@ -1357,38 +2069,38 @@ impl BoostRenderer {
             )
         };
         self.draw_text_clipped(
-            x + 152,
-            y + 14,
+            x + 156,
+            y + 15,
             max_x,
             FontKind::MonoBold,
-            13,
+            12,
             &ft_txt,
-            Rgba::new(212, 224, 236, 240),
+            theme::TEXT_SECONDARY,
             false,
         );
 
         let (b_bg, b_fg) = match t.bottleneck.severity {
-            BottleneckSeverity::Optimal => {
-                (Rgba::new(18, 88, 56, 220), Rgba::new(98, 248, 170, 255))
-            }
-            BottleneckSeverity::Info => (Rgba::new(22, 68, 98, 220), pal.accent),
-            BottleneckSeverity::Warn => (Rgba::new(112, 74, 14, 225), Rgba::new(255, 206, 86, 255)),
-            BottleneckSeverity::Critical => {
-                (Rgba::new(124, 24, 30, 235), Rgba::new(255, 118, 122, 255))
-            }
+            BottleneckSeverity::Optimal => (Rgba::new(16, 185, 129, 34), theme::SEMANTIC_SUCCESS),
+            BottleneckSeverity::Info => (with_alpha(vg.accent, 28), vg.accent),
+            BottleneckSeverity::Warn => (Rgba::new(245, 158, 11, 34), theme::SEMANTIC_WARNING),
+            BottleneckSeverity::Critical => (Rgba::new(239, 68, 68, 38), theme::SEMANTIC_DANGER),
         };
         let lang = state.cfg.language;
         let b_badge = i18n::tr(lang, t.bottleneck.badge);
         let badge_w =
-            (self.measure_width(FontKind::MonoBold, 12, b_badge.as_ref()) + 14).min(176);
-        let bx = x + w - badge_w - 10;
-        self.fill_rect(bx, y + 36, badge_w, 19, b_bg);
+            (self.measure_width(FontKind::MonoBold, 11, b_badge.as_ref()) + 16).min(176);
+        let bx = x + w - badge_w - 14;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(bx, y + 38, badge_w, 20, 10, b_bg);
+            c.stroke_rounded_rect(bx, y + 38, badge_w, 20, 10, with_alpha(b_fg, 110));
+        }
         self.draw_text_clipped(
-            bx + 7,
-            y + 39,
+            bx + 8,
+            y + 41,
             bx + badge_w - 4,
             FontKind::MonoBold,
-            12,
+            11,
             b_badge.as_ref(),
             b_fg,
             false,
@@ -1411,59 +2123,61 @@ impl BoostRenderer {
         };
         self.draw_text_clipped(
             x + 14,
-            y + 39,
-            bx - 6,
+            y + 41,
+            bx - 8,
             FontKind::MonoBold,
-            12,
+            11,
             &stut,
             if restart_req {
-                Rgba::new(255, 206, 86, 255)
+                theme::SEMANTIC_WARNING
             } else {
-                Rgba::new(168, 188, 208, 235)
+                theme::TEXT_MUTED
             },
             false,
         );
 
-        let mut cursor_y = y + 60;
+        let mut cursor_y = y + 64;
         if state.cfg.hud_sparkline {
-            let gx = x + 12;
-            let gw = w - 24;
+            let gx = x + 14;
+            let gw = w - 28;
             let gh = 36;
-            self.fill_rect(gx, cursor_y, gw, gh, Rgba::new(5, 8, 13, 210));
-            self.stroke_rect(gx, cursor_y, gw, gh, Rgba::new(255, 255, 255, 26));
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(gx, cursor_y, gw, gh, 6, theme::TERMINAL_BG);
+                c.stroke_rounded_rect(gx, cursor_y, gw, gh, 6, theme::BORDER_SUBTLE);
+                let fg_div = fg_mult.unwrap_or(1).max(1) as f32;
+                let max_ms = 90.0f32 / fg_div;
+                let thresh_30 = 33.3f32 / fg_div;
+                let thresh_warn = 46.0f32 / fg_div;
+                let thresh_15 = 66.7f32 / fg_div;
+                let y_30 = cursor_y + gh - ((thresh_30 / max_ms) * gh as f32) as i32;
+                let y_15 = cursor_y + gh - ((thresh_15 / max_ms) * gh as f32) as i32;
+                c.fill_rect(gx + 3, y_30, gw - 6, 1, Rgba::new(16, 185, 129, 48));
+                c.fill_rect(gx + 3, y_15, gw - 6, 1, Rgba::new(239, 68, 68, 70));
 
-            let fg_div = fg_mult.unwrap_or(1).max(1) as f32;
-            let max_ms = 90.0f32 / fg_div;
-            let thresh_30 = 33.3f32 / fg_div;
-            let thresh_warn = 46.0f32 / fg_div;
-            let thresh_15 = 66.7f32 / fg_div;
-            let y_30 = cursor_y + gh - ((thresh_30 / max_ms) * gh as f32) as i32;
-            let y_15 = cursor_y + gh - ((thresh_15 / max_ms) * gh as f32) as i32;
-            self.fill_rect(gx + 1, y_30, gw - 2, 1, Rgba::new(66, 224, 152, 55));
-            self.fill_rect(gx + 1, y_15, gw - 2, 1, Rgba::new(255, 78, 86, 85));
-
-            let n = t.sparkline_len;
-            if n > 0 {
-                let bar_w = (gw as f32 / telemetry::SPARKLINE_LEN as f32).max(2.0);
-                for i in 0..n {
-                    let ms = t.sparkline[i].clamp(1.0, max_ms);
-                    let bh = ((ms / max_ms) * (gh - 2) as f32).round() as i32;
-                    let sx = gx + 1 + (i as f32 * bar_w) as i32;
-                    let bw = (bar_w as i32 - 1).max(2).min(gx + gw - 1 - sx);
-                    if bw <= 0 {
-                        continue;
+                let n = t.sparkline_len;
+                if n > 0 {
+                    let bar_w = ((gw - 6) as f32 / telemetry::SPARKLINE_LEN as f32).max(2.0);
+                    for i in 0..n {
+                        let ms = t.sparkline[i].clamp(1.0, max_ms);
+                        let bh = ((ms / max_ms) * (gh - 4) as f32).round() as i32;
+                        let sx = gx + 3 + (i as f32 * bar_w) as i32;
+                        let bw = (bar_w as i32 - 1).max(2).min(gx + gw - 3 - sx);
+                        if bw <= 0 {
+                            continue;
+                        }
+                        let col = if ms >= thresh_15 {
+                            theme::SEMANTIC_DANGER
+                        } else if ms >= thresh_warn {
+                            theme::SEMANTIC_WARNING
+                        } else {
+                            lerp_rgba(vg.grad_left, vg.grad_mid, i as f32 / n.max(1) as f32)
+                        };
+                        c.fill_rect(sx, cursor_y + gh - 2 - bh, bw, bh.max(1), col);
                     }
-                    let col = if ms >= thresh_15 {
-                        Rgba::new(255, 78, 86, 235)
-                    } else if ms >= thresh_warn {
-                        Rgba::new(255, 198, 66, 225)
-                    } else {
-                        pal.accent
-                    };
-                    self.fill_rect(sx, cursor_y + gh - 1 - bh, bw, bh.max(1), col);
                 }
             }
-            cursor_y += gh + 6;
+            cursor_y += gh + 8;
         }
 
         let vram_pct = if t.vram_budget_mb > 0 {
@@ -1472,11 +2186,11 @@ impl BoostRenderer {
             0.0
         };
         let vram_bar_col = if t.shared_vram_mb >= 1024 || vram_pct >= 0.92 {
-            Rgba::new(255, 78, 86, 240)
+            theme::SEMANTIC_DANGER
         } else if vram_pct >= 0.84 {
-            Rgba::new(255, 198, 66, 235)
+            theme::SEMANTIC_WARNING
         } else {
-            Rgba::new(56, 226, 152, 230)
+            theme::SEMANTIC_SUCCESS
         };
         let vram_lbl = format!(
             "VRAM {:.1}/{:.1}G | PC:{:.2}G",
@@ -1485,25 +2199,25 @@ impl BoostRenderer {
             t.shared_vram_mb as f32 / 1024.0
         );
         let bar_x = x + 332;
-        let bar_w = w - 344;
+        let bar_w = w - 346;
         self.draw_text_clipped(
-            x + 12,
+            x + 14,
             cursor_y,
             bar_x - 8,
             FontKind::MonoBold,
-            13,
+            12,
             &vram_lbl,
-            Rgba::new(220, 234, 246, 245),
+            theme::TEXT_PRIMARY,
             false,
         );
-        self.fill_rect(bar_x, cursor_y + 4, bar_w, 8, Rgba::new(255, 255, 255, 24));
-        self.fill_rect(
-            bar_x,
-            cursor_y + 4,
-            ((bar_w as f32) * vram_pct) as i32,
-            8,
-            vram_bar_col,
-        );
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(bar_x, cursor_y + 4, bar_w, 6, 3, theme::SLIDER_TRACK_BG);
+            let fw = ((bar_w as f32) * vram_pct).round() as i32;
+            if fw >= 3 {
+                c.fill_rounded_rect(bar_x, cursor_y + 4, fw, 6, 3, vram_bar_col);
+            }
+        }
 
         let ram_paging = crate::telemetry::is_ram_paging_pressure(&t);
         let ram_lbl = if ram_paging {
@@ -1521,19 +2235,18 @@ impl BoostRenderer {
                 t.pc_free_ram_mb as f32 / 1024.0
             )
         };
-        let ram_col = if ram_paging {
-            Rgba::new(255, 198, 66, 250)
-        } else {
-            Rgba::new(182, 202, 222, 235)
-        };
         self.draw_text_clipped(
-            x + 12,
+            x + 14,
             cursor_y + 18,
             max_x,
             FontKind::MonoBold,
-            12,
+            11,
             &ram_lbl,
-            ram_col,
+            if ram_paging {
+                theme::SEMANTIC_WARNING
+            } else {
+                theme::TEXT_MUTED
+            },
             false,
         );
 
@@ -1547,13 +2260,13 @@ impl BoostRenderer {
             if gov.timer_1ms_active { "ON" } else { "OFF" },
         );
         self.draw_text_clipped(
-            x + 12,
-            cursor_y + 35,
+            x + 14,
+            cursor_y + 34,
             max_x,
             FontKind::MonoBold,
-            12,
+            11,
             &gov_lbl,
-            pal.accent,
+            vg.accent,
             false,
         );
 
@@ -1587,24 +2300,24 @@ impl BoostRenderer {
                 ),
             };
             let ns_col = match ns.phase {
-                crate::neural_engine::EnginePhase::Active => Rgba::new(98, 248, 170, 255),
+                crate::neural_engine::EnginePhase::Active => theme::SEMANTIC_SUCCESS,
                 crate::neural_engine::EnginePhase::Error
-                | crate::neural_engine::EnginePhase::Unavailable => Rgba::new(255, 118, 122, 255),
-                _ => Rgba::new(255, 206, 86, 255),
+                | crate::neural_engine::EnginePhase::Unavailable => theme::SEMANTIC_DANGER,
+                _ => theme::SEMANTIC_WARNING,
             };
             self.draw_text_clipped(
-                x + 12,
-                cursor_y + 52,
+                x + 14,
+                cursor_y + 50,
                 max_x,
                 FontKind::MonoBold,
-                12,
+                11,
                 &ns_line,
                 ns_col,
                 false,
             );
         }
 
-        dirty.include(x - 2, y - 2, x + w + 2, y + h + 2);
+        dirty.include(x - 10, y - 6, x + w + 10, y + h + 12);
         (state.cfg.hud_corner == HudCorner::BottomRight).then_some(y)
     }
 
@@ -1613,98 +2326,58 @@ impl BoostRenderer {
         text: &str,
         accent_ok: bool,
         hud_br_top: Option<i32>,
-        pal: &crate::config::ThemePalette,
+        vg: &ViceGlassTheme,
         dirty: &mut DirtyRect,
     ) {
         let max_w = 780i32;
-        let tw = self.measure_width(FontKind::UiBold, 16, text).clamp(240, max_w - 36);
-        let w = (tw + 36).min(max_w);
+        let tw = self
+            .measure_width(FontKind::UiBold, 14, text)
+            .clamp(240, max_w - 40);
+        let w = (tw + 40).min(max_w);
         let h = 38;
-        let x = CANVAS_W as i32 - w - 44;
+        let x = CANVAS_W as i32 - w - 40;
         let y = match hud_br_top {
             Some(top) => top - h - 12,
             None => CANVAS_H as i32 - h - 36,
         };
         let bar = if accent_ok {
-            pal.accent
+            vg.accent
         } else {
-            Rgba::new(255, 92, 92, 255)
+            theme::SEMANTIC_DANGER
         };
-        self.fill_rect(x, y, w, h, Rgba::new(10, 14, 22, 238));
-        self.fill_rect(x, y, 5, h, bar);
-        self.stroke_rect(x, y, w, h, bar);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.draw_soft_shadow(x, y, w, h, theme::RADIUS_CARD, 96);
+            c.fill_rounded_rect(x, y, w, h, theme::RADIUS_CARD, vg.glass_bg);
+            c.draw_glow_left_bar(x + 2, y + 3, h - 6, bar);
+            c.stroke_rounded_rect(x, y, w, h, theme::RADIUS_CARD, with_alpha(bar, 118));
+        }
         self.draw_text_clipped(
-            x + 16,
-            y + 9,
-            x + w - 12,
+            x + 18,
+            y + 10,
+            x + w - 14,
             FontKind::UiBold,
-            16,
+            14,
             text,
-            Rgba::new(242, 248, 255, 255),
+            theme::TEXT_PRIMARY,
             false,
         );
-        dirty.include(x - 2, y - 2, x + w + 2, y + h + 2);
+        dirty.include(x - 10, y - 6, x + w + 10, y + h + 12);
     }
 
-    fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
-        if w <= 0 || h <= 0 || c.a == 0 {
+    fn blit_premul_image_alpha(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        img_w: usize,
+        img_h: usize,
+        src: &[u32],
+        alpha_mul: f32,
+    ) {
+        if img_w == 0 || img_h == 0 || src.len() < img_w * img_h || alpha_mul <= 0.01 {
             return;
         }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
-        let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
-        if x1 <= x0 || y1 <= y0 {
-            return;
-        }
-        if c.a == 255 {
-            let p = pack_premul(c.r, c.g, c.b, 255);
-            for py in y0..y1 {
-                self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1].fill(p);
-            }
-        } else {
-            for py in y0..y1 {
-                let row = &mut self.pixels[py * CANVAS_W + x0..py * CANVAS_W + x1];
-                for dst in row.iter_mut() {
-                    *dst = blend_premul(*dst, c.r, c.g, c.b, c.a);
-                }
-            }
-        }
-    }
-
-    fn fill_h_gradient(&mut self, x: i32, y: i32, w: i32, h: i32, left: Rgba, right: Rgba) {
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let x0 = x.max(0) as usize;
-        let y0 = y.max(0) as usize;
-        let x1 = (x + w).min(CANVAS_W as i32).max(0) as usize;
-        let y1 = (y + h).min(CANVAS_H as i32).max(0) as usize;
-        let denom = (w - 1).max(1) as f32;
-        for px in x0..x1 {
-            let t = ((px as i32 - x) as f32 / denom).clamp(0.0, 1.0);
-            let r = (left.r as f32 + (right.r as f32 - left.r as f32) * t) as u8;
-            let g = (left.g as f32 + (right.g as f32 - left.g as f32) * t) as u8;
-            let b = (left.b as f32 + (right.b as f32 - left.b as f32) * t) as u8;
-            let a = (left.a as f32 + (right.a as f32 - left.a as f32) * t) as u8;
-            for py in y0..y1 {
-                let idx = py * CANVAS_W + px;
-                self.pixels[idx] = blend_premul(self.pixels[idx], r, g, b, a);
-            }
-        }
-    }
-
-    fn stroke_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
-        self.fill_rect(x, y, w, 1, c);
-        self.fill_rect(x, y + h - 1, w, 1, c);
-        self.fill_rect(x, y, 1, h, c);
-        self.fill_rect(x + w - 1, y, 1, h, c);
-    }
-
-    fn blit_premul_image(&mut self, dx: i32, dy: i32, img_w: usize, img_h: usize, src: &[u32]) {
-        if img_w == 0 || img_h == 0 || src.len() < img_w * img_h {
-            return;
-        }
+        let mul = (alpha_mul.clamp(0.0, 1.0) * 255.0).round() as u32;
         for sy in 0..img_h {
             let py = dy + sy as i32;
             if py < 0 || py >= CANVAS_H as i32 {
@@ -1718,14 +2391,21 @@ impl BoostRenderer {
                     continue;
                 }
                 let sp = src[src_row + sx];
-                let sa = (sp >> 24) & 0xFF;
+                let raw_a = (sp >> 24) & 0xFF;
+                if raw_a == 0 {
+                    continue;
+                }
+                let sa = (raw_a * mul + 127) / 255;
                 if sa == 0 {
                     continue;
                 }
                 let di = dst_row + px as usize;
-                if sa == 255 {
+                if sa == 255 && mul == 255 {
                     self.pixels[di] = sp;
                 } else {
+                    let sr = (((sp >> 16) & 0xFF) * mul + 127) / 255;
+                    let sg = (((sp >> 8) & 0xFF) * mul + 127) / 255;
+                    let sb = ((sp & 0xFF) * mul + 127) / 255;
                     let inv = 255 - sa;
                     let dp = self.pixels[di];
                     let da = (dp >> 24) & 0xFF;
@@ -1733,49 +2413,11 @@ impl BoostRenderer {
                     let dg = (dp >> 8) & 0xFF;
                     let db = dp & 0xFF;
                     let oa = (sa + (da * inv + 127) / 255).min(255);
-                    let or = (((sp >> 16) & 0xFF) + (dr * inv + 127) / 255).min(255);
-                    let og = (((sp >> 8) & 0xFF) + (dg * inv + 127) / 255).min(255);
-                    let ob = ((sp & 0xFF) + (db * inv + 127) / 255).min(255);
+                    let or = (sr + (dr * inv + 127) / 255).min(255);
+                    let og = (sg + (dg * inv + 127) / 255).min(255);
+                    let ob = (sb + (db * inv + 127) / 255).min(255);
                     self.pixels[di] = (oa << 24) | (or << 16) | (og << 8) | ob;
                 }
-            }
-        }
-    }
-
-    fn fill_circle(&mut self, cx: i32, cy: i32, radius: i32, c: Rgba) {
-        let r2 = radius * radius;
-        for dy in -radius..=radius {
-            let py = cy + dy;
-            if py < 0 || py >= CANVAS_H as i32 {
-                continue;
-            }
-            for dx in -radius..=radius {
-                let px = cx + dx;
-                if px < 0 || px >= CANVAS_W as i32 {
-                    continue;
-                }
-                if dx * dx + dy * dy <= r2 {
-                    let idx = py as usize * CANVAS_W + px as usize;
-                    self.pixels[idx] = blend_premul(self.pixels[idx], c.r, c.g, c.b, c.a);
-                }
-            }
-        }
-    }
-
-    fn draw_halftone_dots(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
-        let step = 11;
-        for gy in (0..h).step_by(step) {
-            for gx in (0..w).step_by(step) {
-                let t = gx as f32 / w.max(1) as f32;
-                let r = if t > 0.65 {
-                    3
-                } else if t > 0.30 {
-                    2
-                } else {
-                    1
-                };
-                let alpha = ((c.a as f32) * (0.35 + 0.65 * t)) as u8;
-                self.fill_circle(x + gx + 4, y + gy + 4, r, Rgba::new(c.r, c.g, c.b, alpha));
             }
         }
     }
@@ -1816,7 +2458,7 @@ impl BoostRenderer {
         color: Rgba,
         shadow: bool,
     ) {
-        if max_x <= x {
+        if max_x <= x || color.a == 0 {
             return;
         }
         #[cfg(windows)]
@@ -1828,13 +2470,13 @@ impl BoostRenderer {
             if shadow {
                 blit_alpha_mask_clipped(
                     &mut self.pixels,
-                    x + 2,
-                    y + 2,
+                    x + 1,
+                    y + 1,
                     max_x,
                     glyph.w,
                     glyph.h,
                     &glyph.alpha,
-                    Rgba::new(0, 0, 0, (color.a as u16 * 190 / 255) as u8),
+                    Rgba::new(0, 0, 0, (color.a as u16 * 165 / 255) as u8),
                 );
             }
             blit_alpha_mask_clipped(

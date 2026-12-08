@@ -537,6 +537,10 @@ pub fn run_preview_window() {
                 };
                 LRESULT(0)
             }
+            WM_LBUTTONUP => {
+                crate::on_canvas_mouse_up();
+                LRESULT(0)
+            }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 let (cx, cy) = to_canvas(lparam);
                 let _ = crate::on_canvas_mouse_click(cx, cy, msg == WM_RBUTTONDOWN);

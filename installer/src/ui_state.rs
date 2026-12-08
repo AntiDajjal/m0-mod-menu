@@ -1,0 +1,481 @@
+//! Pure UI state, hit-testing geometry, download telemetry, and activity log model for the
+//! Vice Glass Desktop Setup Launcher (`M0-Mod-Menu-Setup.exe`).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use m0_mod_menu::animator::damp;
+use m0_mod_menu::config::HardwareProfile;
+use m0_mod_menu::updater::UpdateState;
+
+use crate::ops;
+
+/// Logical DIP dimensions (`780x560` default, scaled crisply for 100% / 125% / 150% / 200% DPI).
+pub const BASE_W: i32 = 780;
+pub const BASE_H: i32 = 560;
+pub const TOPBAR_H: i32 = 48;
+pub const SIDEBAR_W: i32 = 164;
+pub const CONTENT_X: i32 = SIDEBAR_W;
+pub const CONTENT_W: i32 = BASE_W - SIDEBAR_W;
+pub const DRAWER_MAX_H: i32 = 204;
+
+/// Native path input box placement (in logical DIP coordinates, visible on Dashboard tab only).
+pub const PATH_EDIT_X: i32 = CONTENT_X + 42;
+pub const PATH_EDIT_Y: i32 = 250;
+pub const PATH_EDIT_W: i32 = CONTENT_W - 186;
+pub const PATH_EDIT_H: i32 = 26;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavTab {
+    Dashboard = 0,
+    Keybinds = 1,
+    Settings = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogSeverity {
+    Info,
+    Success,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub stamp: String,
+    pub severity: LogSeverity,
+    pub text: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl UiRect {
+    pub const fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    #[inline]
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x && px < self.x + self.w && py >= self.y && py < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitId {
+    None,
+    TitleDrag,
+    BtnMinimize,
+    BtnClose,
+    BtnUpdatePill,
+    NavDashboard,
+    NavKeybinds,
+    NavSettings,
+    BtnSupportCreator,
+    BtnActivityLog,
+    BtnBrowse,
+    BtnPresetPrev,
+    BtnPresetName,
+    BtnPresetNext,
+    BtnPresetApply,
+    BtnLaunchX,
+    BtnLaunchS,
+    BtnInstallPrimary,
+    BtnDlss5,
+    KeyCardMenu,
+    KeyCardTrainer,
+    KeyCardWaypoint,
+    BtnSaveKeys,
+    ToggleAutoUpdate,
+    TogglePurge,
+    BtnDangerUninstall,
+    ModalBackdrop,
+    ModalCancelUninstall,
+    ModalConfirmUninstall,
+    DrawerCopyLog,
+    DrawerClose,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DownloadTelemetry {
+    pub active: bool,
+    pub stage: String,
+    pub done_bytes: u64,
+    pub total_bytes: u64,
+    pub started_at: Option<Instant>,
+    pub speed_mbps: f64,
+    pub eta_secs: u64,
+}
+
+impl DownloadTelemetry {
+    pub fn fraction(&self) -> f32 {
+        if self.stage.eq_ignore_ascii_case("Extracting") {
+            1.0
+        } else if self.total_bytes > 0 {
+            (self.done_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        }
+    }
+
+    pub fn update_progress(&mut self, done: u64, total: u64, stage: String) {
+        self.active = true;
+        let start = *self.started_at.get_or_insert_with(Instant::now);
+        self.done_bytes = done;
+        self.total_bytes = total;
+        self.stage = stage;
+        let elapsed = start.elapsed().as_secs_f64().max(0.1);
+        self.speed_mbps = (done as f64 / (1024.0 * 1024.0)) / elapsed;
+        if total > done && self.speed_mbps > 0.05 {
+            let rem_mb = (total - done) as f64 / (1024.0 * 1024.0);
+            self.eta_secs = (rem_mb / self.speed_mbps).ceil().min(999.0) as u64;
+        } else {
+            self.eta_secs = 0;
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.stage.clear();
+        self.done_bytes = 0;
+        self.total_bytes = 0;
+        self.started_at = None;
+        self.speed_mbps = 0.0;
+        self.eta_secs = 0;
+    }
+}
+
+pub struct LauncherState {
+    pub hw: HardwareProfile,
+    pub active_tab: NavTab,
+    pub hover_id: HitId,
+    pub pressed_id: HitId,
+    pub larp_path_text: String,
+    pub path_valid: bool,
+    pub already_installed: bool,
+    pub dlss5_ready: bool,
+    pub open_vk: u32,
+    pub trainer_vk: u32,
+    pub waypoint_vk: u32,
+    pub auto_check_updates: bool,
+    pub purge_on_uninstall: bool,
+    pub keys_dirty: bool,
+    pub selected_preset: ops::PresetChoice,
+    pub preset_dirty: bool,
+    /// `0` = idle, `1` = capturing Menu, `2` = Trainer, `3` = Waypoint.
+    pub capturing_slot: u8,
+    pub last_loaded_dir: Option<PathBuf>,
+    pub update_state: UpdateState,
+    pub download: DownloadTelemetry,
+    pub log_drawer_open: bool,
+    pub log_unread_error: bool,
+    pub log_scroll: usize,
+    pub logs: Vec<LogEntry>,
+    pub confirm_uninstall_open: bool,
+    pub dropzone_hover: bool,
+    pub copied_log_until: Option<Instant>,
+
+    // Smooth exponential-damped animation channels (60Hz / 144Hz / 300Hz invariant)
+    pub nav_pill_y: f32,
+    pub drawer_t: f32,
+    pub modal_t: f32,
+    pub toggle_upd_t: f32,
+    pub toggle_purge_t: f32,
+    pub dl_progress_t: f32,
+    pub anim_clock: f32,
+    pub last_tick: Instant,
+
+    /// Populated by renderer every paint so hit-testing matches painted geometry pixel-for-pixel.
+    pub hit_rects: Vec<(UiRect, HitId)>,
+}
+
+impl LauncherState {
+    pub fn new(
+        hw: HardwareProfile,
+        initial_dir: Option<PathBuf>,
+        initial_hk: ops::HotkeySettings,
+        initial_preset: ops::PresetChoice,
+    ) -> Self {
+        let larp_path_text = initial_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let path_valid = initial_dir.is_some();
+        let already_installed = initial_dir.as_deref().is_some_and(ops::is_m0_installed);
+        let dlss5_ready = initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
+
+        let mut st = Self {
+            hw,
+            active_tab: NavTab::Dashboard,
+            hover_id: HitId::None,
+            pressed_id: HitId::None,
+            larp_path_text,
+            path_valid,
+            already_installed,
+            dlss5_ready,
+            open_vk: initial_hk.open_vk,
+            trainer_vk: initial_hk.trainer_vk,
+            waypoint_vk: initial_hk.waypoint_vk,
+            auto_check_updates: initial_hk.auto_check_updates,
+            purge_on_uninstall: false,
+            keys_dirty: false,
+            selected_preset: initial_preset,
+            preset_dirty: false,
+            capturing_slot: 0,
+            last_loaded_dir: initial_dir,
+            update_state: UpdateState::Idle,
+            download: DownloadTelemetry::default(),
+            log_drawer_open: false,
+            log_unread_error: false,
+            log_scroll: 0,
+            logs: Vec::new(),
+            confirm_uninstall_open: false,
+            dropzone_hover: false,
+            copied_log_until: None,
+            nav_pill_y: 0.0,
+            drawer_t: 0.0,
+            modal_t: 0.0,
+            toggle_upd_t: if initial_hk.auto_check_updates { 1.0 } else { 0.0 },
+            toggle_purge_t: 0.0,
+            dl_progress_t: 0.0,
+            anim_clock: 0.0,
+            last_tick: Instant::now(),
+            hit_rects: Vec::with_capacity(32),
+        };
+        st.push_log(
+            LogSeverity::Info,
+            format!(
+                "Detected {} ({} GB VRAM, {}T CPU, {} GB RAM, {}x{} @ {}Hz)",
+                st.hw.short_gpu_name(),
+                st.hw.vram_gb_rounded(),
+                st.hw.logical_cpus,
+                st.hw.total_ram_gb_rounded(),
+                st.hw.display_w,
+                st.hw.display_h,
+                st.hw.display_hz
+            ),
+        );
+        if st.path_valid {
+            st.push_log(
+                LogSeverity::Success,
+                format!("Auto-detected Larp folder: {}", st.larp_path_text),
+            );
+        } else {
+            st.push_log(
+                LogSeverity::Warn,
+                "Select or drag & drop your Larp folder (containing bin\\larp.exe).",
+            );
+        }
+        st
+    }
+
+    pub fn current_hotkeys(&self) -> ops::HotkeySettings {
+        ops::HotkeySettings {
+            open_vk: self.open_vk,
+            trainer_vk: self.trainer_vk,
+            waypoint_vk: self.waypoint_vk,
+            auto_check_updates: self.auto_check_updates,
+        }
+    }
+
+    pub fn push_log(&mut self, severity: LogSeverity, text: impl Into<String>) {
+        let secs = self.anim_clock as u64;
+        let stamp = format!("{:02}:{:02}", (secs / 60) % 60, secs % 60);
+        for line in text.into().lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            self.logs.push(LogEntry {
+                stamp: stamp.clone(),
+                severity,
+                text: trimmed.to_owned(),
+            });
+        }
+        if self.logs.len() > 250 {
+            let excess = self.logs.len() - 250;
+            self.logs.drain(0..excess);
+        }
+        if severity == LogSeverity::Error {
+            self.log_drawer_open = true;
+            self.log_unread_error = true;
+        }
+        self.log_scroll = 0; // pin to newest lines
+    }
+
+    pub fn all_log_text(&self) -> String {
+        let mut out = String::new();
+        for e in &self.logs {
+            let tag = match e.severity {
+                LogSeverity::Info => "INFO",
+                LogSeverity::Success => "OK  ",
+                LogSeverity::Warn => "WARN",
+                LogSeverity::Error => "ERR ",
+            };
+            out.push_str(&format!("[{}] [{}] {}\r\n", e.stamp, tag, e.text));
+        }
+        out
+    }
+
+    pub fn hit_test(&self, lx: i32, ly: i32) -> HitId {
+        // Iterate in reverse paint order so modals & drawers capture hits before background cards.
+        for &(rc, id) in self.hit_rects.iter().rev() {
+            if rc.contains(lx, ly) {
+                return id;
+            }
+        }
+        if ly < TOPBAR_H && lx < BASE_W - 84 {
+            return HitId::TitleDrag;
+        }
+        HitId::None
+    }
+
+    pub fn step_animations(&mut self, dt_secs: f32) -> bool {
+        let dt = dt_secs.clamp(0.0, 0.05);
+        self.anim_clock += dt;
+        let mut moved = false;
+
+        let target_nav = self.active_tab as usize as f32;
+        let next_nav = damp(self.nav_pill_y, target_nav, 18.0, dt);
+        if (next_nav - self.nav_pill_y).abs() > 1e-4 {
+            moved = true;
+        }
+        self.nav_pill_y = next_nav;
+
+        let target_drawer = if self.log_drawer_open { 1.0 } else { 0.0 };
+        let next_drawer = damp(self.drawer_t, target_drawer, 18.0, dt);
+        if (next_drawer - self.drawer_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.drawer_t = next_drawer;
+
+        let target_modal = if self.confirm_uninstall_open { 1.0 } else { 0.0 };
+        let next_modal = damp(self.modal_t, target_modal, 22.0, dt);
+        if (next_modal - self.modal_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.modal_t = next_modal;
+
+        let t_upd = if self.auto_check_updates { 1.0 } else { 0.0 };
+        let next_upd = damp(self.toggle_upd_t, t_upd, 20.0, dt);
+        if (next_upd - self.toggle_upd_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_upd_t = next_upd;
+
+        let t_purge = if self.purge_on_uninstall { 1.0 } else { 0.0 };
+        let next_purge = damp(self.toggle_purge_t, t_purge, 20.0, dt);
+        if (next_purge - self.toggle_purge_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_purge_t = next_purge;
+
+        let t_dl = self.download.fraction();
+        let next_dl = damp(self.dl_progress_t, t_dl, 12.0, dt);
+        if (next_dl - self.dl_progress_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.dl_progress_t = next_dl;
+
+        if self.capturing_slot != 0 || self.download.active {
+            moved = true;
+        }
+        if let Some(until) = self.copied_log_until
+            && Instant::now() >= until
+        {
+            self.copied_log_until = None;
+            moved = true;
+        }
+        moved
+    }
+
+    pub fn needs_animation_timer(&self) -> bool {
+        (self.nav_pill_y - self.active_tab as usize as f32).abs() > 0.002
+            || (self.drawer_t - if self.log_drawer_open { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.modal_t - if self.confirm_uninstall_open { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.toggle_upd_t - if self.auto_check_updates { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.toggle_purge_t - if self.purge_on_uninstall { 1.0 } else { 0.0 }).abs() > 0.002
+            || self.capturing_slot != 0
+            || self.download.active
+            || self.copied_log_until.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_telemetry_progress_and_reset() {
+        let mut dl = DownloadTelemetry::default();
+        assert!(!dl.active);
+        assert_eq!(dl.fraction(), 0.0);
+
+        dl.update_progress(58_000_000, 116_000_000, "Downloading".into());
+        assert!(dl.active);
+        assert!((dl.fraction() - 0.5).abs() < 0.01);
+        assert!(dl.speed_mbps > 0.0);
+
+        dl.update_progress(116_000_000, 116_000_000, "Extracting".into());
+        assert_eq!(dl.fraction(), 1.0);
+        assert_eq!(dl.eta_secs, 0);
+
+        dl.reset();
+        assert!(!dl.active);
+        assert_eq!(dl.fraction(), 0.0);
+    }
+
+    #[test]
+    fn error_log_auto_opens_drawer_and_animations_settle() {
+        let hw = HardwareProfile::default();
+        let mut st = LauncherState::new(
+            hw,
+            None,
+            ops::HotkeySettings::default(),
+            ops::PresetChoice::SmartBalanced,
+        );
+        assert!(!st.log_drawer_open);
+
+        st.push_log(LogSeverity::Info, "Informational step");
+        assert!(!st.log_drawer_open);
+
+        st.push_log(LogSeverity::Error, "Simulated failure");
+        assert!(st.log_drawer_open);
+        assert!(st.log_unread_error);
+        assert!(st.needs_animation_timer());
+
+        // Step exponential damping cleanly until settled (zero idle CPU).
+        for _ in 0..80 {
+            st.step_animations(1.0 / 60.0);
+        }
+        assert!((st.drawer_t - 1.0).abs() < 0.005);
+        assert!(!st.needs_animation_timer());
+    }
+
+    #[test]
+    fn hit_test_prioritizes_modal_over_background_and_title_drag() {
+        let hw = HardwareProfile::default();
+        let mut st = LauncherState::new(
+            hw,
+            None,
+            ops::HotkeySettings::default(),
+            ops::PresetChoice::SmartBalanced,
+        );
+        // Top bar open space triggers native frameless drag
+        assert_eq!(st.hit_test(240, 18), HitId::TitleDrag);
+
+        // Background card vs top-most modal button
+        st.hit_rects.push((UiRect::new(100, 100, 200, 50), HitId::BtnInstallPrimary));
+        st.hit_rects.push((UiRect::new(0, 0, BASE_W, BASE_H), HitId::ModalBackdrop));
+        st.hit_rects.push((UiRect::new(120, 110, 80, 30), HitId::ModalConfirmUninstall));
+
+        assert_eq!(st.hit_test(150, 120), HitId::ModalConfirmUninstall);
+        assert_eq!(st.hit_test(250, 120), HitId::ModalBackdrop);
+        assert_eq!(st.hit_test(240, 18), HitId::ModalBackdrop);
+    }
+}

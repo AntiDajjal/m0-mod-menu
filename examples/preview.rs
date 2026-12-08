@@ -43,6 +43,20 @@ fn main() {
             m0_mod_menu::render_snapshot_png_lang(&out, sub, theme, lang).expect("render shot");
             println!("Wrote {}", out.display());
         }
+        m0_mod_menu::render_dlss5_tab_snapshot_png(
+            &dir.join("m0_05a_dlss5_neural.png"),
+            0,
+            5,
+            ThemeId::M0Neon,
+        )
+        .expect("render dlss5 neural tab");
+        m0_mod_menu::render_dlss5_tab_snapshot_png(
+            &dir.join("m0_05b_dlss5_boost_fg.png"),
+            1,
+            4,
+            ThemeId::M0Neon,
+        )
+        .expect("render dlss5 boost_fg tab");
         let veh_shots = [
             ("m0_09_veh_showroom_bcpack.png", "carbonizzare", ThemeId::M0Neon),
             ("m0_10_veh_showroom_zlib.png", "dominator", ThemeId::CyanCyber),

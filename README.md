@@ -10,13 +10,14 @@
 
 <p align="center">
   <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Download-M0--Mod--Menu--Setup.exe-00E5FF?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download Setup EXE"></a>
+  <a href="https://buymeacoffee.com/m012"><img src="https://img.shields.io/badge/Support-Moiz%20Chouhan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=0B0E18" alt="Support Moiz Chouhan on Buy Me a Coffee"></a>
   <img src="https://img.shields.io/badge/GTA%206%20PC%20Port-Larp%20DX12-DE1A8E?style=for-the-badge" alt="GTA 6 PC Port Larp">
   <img src="https://img.shields.io/badge/DLSS%204.5%20%2F%20DLSS%205-FSR%20%26%20MFG-16C66A?style=for-the-badge" alt="DLSS 5 and FSR">
   <img src="https://img.shields.io/badge/Auto--Tune-NVIDIA%20%7C%20AMD%20%7C%20Intel-6F42C1?style=for-the-badge" alt="Auto-Tune All GPUs">
 </p>
 
 <p align="center">
-  <code>v1.3.7</code> • <code>Full LarpCity v1.2.4 &amp; v1.2.4-amd Support</code> • <code>Live Wildlife, Weapon &amp; Vehicle Previews</code> • <code>English &amp; Türkçe UI</code> • <code>GPL-3.0-or-later</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.4.0</code> • <code>Vice Glass UI</code> • <code>Full LarpCity v1.2.4 &amp; v1.2.4-amd Support</code> • <code>English &amp; Türkçe UI</code> • <code>GPL-3.0-or-later</code>
 </p>
 
 ---
@@ -78,7 +79,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.3.7-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.4.0-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -89,7 +90,7 @@ Download **`M0-Mod-Menu-v1.3.7-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.3.7-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.4.0-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -116,17 +117,21 @@ All three main hotkeys can be customized in **`M0-Mod-Menu-Setup.exe`** (click-t
 
 ## Screenshots
 
-| M0 Mod Menu (Auto-Tuned Home) | Hardware Auto-Tune & Presets |
+| Vice Glass Desktop Companion (Dashboard) | Vice Glass Keybinds Matrix |
 | :---: | :---: |
-| ![M0 Mod Menu Home](docs/screenshots/m0_01_main_neon.png) | ![Presets & Auto-Tune](docs/screenshots/m0_02_presets_autotune.png) |
+| ![Vice Glass Setup Dashboard](docs/screenshots/setup_01_dashboard.png) | ![Vice Glass Setup Keybinds](docs/screenshots/setup_03_keybinds.png) |
 
-| Built-In Protagonist Swap | Live Game-Resource Vehicle Showroom |
+| M0 Mod Menu (Vice Glass Home) | DLSS 5 Neural Engine (Categorized Tabs & Sliders) |
 | :---: | :---: |
-| ![Protagonist Swap](docs/screenshots/m0_07_protag_swap.png) | ![Vehicle Showroom](docs/screenshots/m0_09_veh_showroom_bcpack.png) |
+| ![M0 Mod Menu Home](docs/screenshots/m0_01_main_neon.png) | ![DLSS 5 Engine](docs/screenshots/m0_05b_dlss5_boost_fg.png) |
 
-| Live Game-Resource Weapon Armory | DLSS 5 Neural Engine |
+| Hardware Auto-Tune & Presets | Built-In Protagonist Swap |
 | :---: | :---: |
-| ![Weapon Armory](docs/screenshots/m0_11_wep_armory_rifle.png) | ![DLSS 5 Engine](docs/screenshots/m0_05_dlss5_engine.png) |
+| ![Presets & Auto-Tune](docs/screenshots/m0_02_presets_autotune.png) | ![Protagonist Swap](docs/screenshots/m0_07_protag_swap.png) |
+
+| Live Game-Resource Vehicle Showroom | Live Game-Resource Weapon Armory |
+| :---: | :---: |
+| ![Vehicle Showroom](docs/screenshots/m0_09_veh_showroom_bcpack.png) | ![Weapon Armory](docs/screenshots/m0_11_wep_armory_rifle.png) |
 
 ---
 
@@ -145,6 +150,8 @@ This runs the full workspace unit test suite (including the 6-PC hardware auto-t
 ---
 
 ## License & Credits
+
+Created & maintained by **[Moiz Chouhan](https://buymeacoffee.com/m012)** ([Buy Me a Coffee](https://buymeacoffee.com/m012)).
 
 Licensed under **GNU GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
 

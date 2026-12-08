@@ -16,23 +16,37 @@ use crate::telemetry;
 
 pub const MAX_VISIBLE_ROWS: usize = 12;
 
-// Exact 1920x1080 canvas geometry shared with `render.rs` for pixel-accurate mouse hit-testing.
-pub const MENU_X: i32 = 44;
-pub const MENU_Y: i32 = 48;
-pub const MENU_W: i32 = 504;
-pub const MENU_BANNER_H: i32 = 76;
+// Exact 1920x1080 Vice Glass canvas geometry shared with `render.rs` for pixel-accurate mouse hit-testing.
+pub const MENU_X: i32 = 40;
+pub const MENU_Y: i32 = 44;
+pub const MENU_W: i32 = 548;
+pub const MENU_BANNER_H: i32 = 56;
 pub const MENU_SUB_H: i32 = 32;
-pub const MENU_ROW_H: i32 = 38;
-pub const INFO_X: i32 = MENU_X + MENU_W + 14;
-pub const INFO_W: i32 = 388;
+pub const DLSS5_SUBTAB_H: i32 = 34;
+pub const MENU_ROW_H: i32 = 40;
+pub const INFO_X: i32 = MENU_X + MENU_W + 8;
+pub const INFO_W: i32 = 404;
 
-// Segmented BOOST | TRAINER mode switcher inside the top-right banner.
-pub const TAB_BOOST_W: i32 = 76;
-pub const TAB_TRAINER_W: i32 = 104;
-pub const TAB_SWITCH_H: i32 = 24;
+// Interactive AUTO-TUNED / Preset chip at top-right of the compact header bar.
+pub const PRESET_CHIP_W: i32 = 100;
+pub const PRESET_CHIP_H: i32 = 26;
+pub const PRESET_CHIP_X: i32 = MENU_X + MENU_W - PRESET_CHIP_W - 12;
+pub const PRESET_CHIP_Y: i32 = MENU_Y + 15;
+
+// Segmented BOOST | TRAINER pill immediately left of the Preset chip.
+pub const TAB_BOOST_W: i32 = 72;
+pub const TAB_TRAINER_W: i32 = 92;
+pub const TAB_SWITCH_H: i32 = 26;
 pub const TAB_SWITCH_W: i32 = TAB_BOOST_W + TAB_TRAINER_W;
-pub const TAB_SWITCH_X: i32 = MENU_X + MENU_W - TAB_SWITCH_W - 14;
-pub const TAB_SWITCH_Y: i32 = MENU_Y + 12;
+pub const TAB_SWITCH_X: i32 = PRESET_CHIP_X - TAB_SWITCH_W - 8;
+pub const TAB_SWITCH_Y: i32 = MENU_Y + 15;
+
+// Hybrid slider geometry inside rows (right-aligned value + 84px draggable gradient track).
+pub const SLIDER_TRACK_W: i32 = 84;
+pub const SLIDER_VAL_RESERVE: i32 = 102;
+
+/// Categorized sub-tab labels for `SubmenuId::Dlss5Engine` (eliminating 23-item flat scrolling).
+pub const DLSS5_SUBTABS: [&str; 4] = ["Neural Engine", "Boost & FG", "Display & HDR", "Presets"];
 
 #[derive(Clone, Debug)]
 pub enum DeferredIo {
@@ -189,6 +203,17 @@ pub enum ItemRight {
     SubmenuBadge(String, bool),
     Toggle(bool),
     Value(String),
+    /// Hybrid gradient progress slider (`0.0..=1.0`) + `<` `>` stepper + monospace value readout.
+    Slider {
+        text: String,
+        fraction: f32,
+    },
+    /// Segmented multi-option enum selector with visual step dots (`index` of `count`).
+    Segmented {
+        text: String,
+        index: usize,
+        count: usize,
+    },
     StatusOk(String, bool),
 }
 
@@ -314,6 +339,7 @@ pub enum ItemAction {
     ResetStutters,
     CheckGithubUpdateNow,
     OpenReleasePage,
+    OpenSupportPage,
 
     // Built-In GTA VI Trainer (v4.0.0)
     Trainer(crate::trainer_ui::TrainerAction),
@@ -419,6 +445,54 @@ impl MenuItem {
         }
     }
 
+    pub(crate) fn slider(
+        label: &str,
+        val: impl Into<String>,
+        fraction: f32,
+        action: ItemAction,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::Slider {
+                text: val.into(),
+                fraction: fraction.clamp(0.0, 1.0),
+            },
+            action,
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn segmented(
+        label: &str,
+        val: impl Into<String>,
+        index: usize,
+        count: usize,
+        action: ItemAction,
+        mode: ApplyMode,
+        impact: &'static str,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            label: label.to_owned(),
+            right: ItemRight::Segmented {
+                text: val.into(),
+                index,
+                count: count.max(2),
+            },
+            action,
+            is_divider: false,
+            mode,
+            impact,
+            detail: detail.into(),
+        }
+    }
+
     pub(crate) fn action_btn(
         label: &str,
         action: ItemAction,
@@ -479,6 +553,13 @@ pub struct BoostMenuState {
     pub pending_first_boot_tune: bool,
     pub trainer: crate::trainer_ui::TrainerUiState,
     pub ghost_preview_hash: u64,
+    /// Active categorized sub-tab inside `SubmenuId::Dlss5Engine` (`0..=3`).
+    pub dlss5_tab: u8,
+    /// Active row index while dragging a hybrid slider track with the left mouse button.
+    pub dragging_slider_idx: Option<usize>,
+    /// Latest canvas pointer coordinates for wheel fine-adjustment & hover cues.
+    pub last_mouse_cx: i32,
+    pub last_mouse_cy: i32,
 }
 
 impl BoostMenuState {
@@ -529,6 +610,10 @@ impl BoostMenuState {
             pending_first_boot_tune,
             trainer: crate::trainer_ui::TrainerUiState::default(),
             ghost_preview_hash: 0,
+            dlss5_tab: 0,
+            dragging_slider_idx: None,
+            last_mouse_cx: -1,
+            last_mouse_cy: -1,
         };
         st.rebuild_items();
         st
@@ -680,6 +765,71 @@ impl BoostMenuState {
         None
     }
 
+    pub fn hit_test_preset_chip(&self, cx: i32, cy: i32) -> bool {
+        if !self.open || !self.cfg.mouse_nav || self.submenu.is_trainer() {
+            return false;
+        }
+        cx >= PRESET_CHIP_X
+            && cx <= PRESET_CHIP_X + PRESET_CHIP_W
+            && cy >= PRESET_CHIP_Y - 2
+            && cy <= PRESET_CHIP_Y + PRESET_CHIP_H + 2
+    }
+
+    #[inline]
+    pub fn has_dlss5_subtabs(&self) -> bool {
+        self.submenu == SubmenuId::Dlss5Engine
+    }
+
+    #[inline]
+    pub fn body_top_y(&self) -> i32 {
+        MENU_Y
+            + MENU_BANNER_H
+            + MENU_SUB_H
+            + if self.has_dlss5_subtabs() {
+                DLSS5_SUBTAB_H
+            } else {
+                0
+            }
+            + 3
+    }
+
+    pub fn set_dlss5_tab(&mut self, tab: u8) {
+        let clamped = tab.min(3);
+        if self.submenu == SubmenuId::Dlss5Engine && self.dlss5_tab != clamped {
+            self.dlss5_tab = clamped;
+            self.cursor = 0;
+            self.dragging_slider_idx = None;
+            self.rebuild_items();
+            self.dirty_ui = true;
+        }
+    }
+
+    pub fn cycle_dlss5_tab(&mut self, delta: i32) {
+        if self.submenu != SubmenuId::Dlss5Engine {
+            return;
+        }
+        let next = (self.dlss5_tab as i32 + delta).rem_euclid(DLSS5_SUBTABS.len() as i32) as u8;
+        self.set_dlss5_tab(next);
+    }
+
+    pub fn hit_test_dlss5_subtabs(&self, cx: i32, cy: i32) -> Option<u8> {
+        if !self.open || !self.cfg.mouse_nav || !self.has_dlss5_subtabs() {
+            return None;
+        }
+        let bar_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H;
+        if cy < bar_y || cy > bar_y + DLSS5_SUBTAB_H {
+            return None;
+        }
+        let inner_x = MENU_X + 12;
+        let inner_w = MENU_W - 24;
+        if cx < inner_x || cx >= inner_x + inner_w {
+            return None;
+        }
+        let tab_w = inner_w / DLSS5_SUBTABS.len() as i32;
+        let idx = ((cx - inner_x) / tab_w.max(1)).clamp(0, 3) as u8;
+        Some(idx)
+    }
+
     pub fn selected_item(&self) -> Option<&MenuItem> {
         self.items.get(self.cursor)
     }
@@ -790,7 +940,7 @@ impl BoostMenuState {
         if cx < MENU_X || cx >= MENU_X + MENU_W {
             return None;
         }
-        let body_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H + 3;
+        let body_y = self.body_top_y();
         let (start, end) = self.visible_window();
         let body_h = (end - start) as i32 * MENU_ROW_H;
         if cy < body_y || cy >= body_y + body_h {
@@ -816,21 +966,174 @@ impl BoostMenuState {
             && cy <= sub_y + MENU_SUB_H - 2
     }
 
-    /// On a `‹ Value ›` row, clicking the left portion of the value steps `-1` and clicking
-    /// the right portion (or the label) steps `+1` — super intuitive mouse adjustment!
+    /// Returns `(track_x0, track_x1)` for the hybrid slider bar on row `idx`.
+    pub fn slider_track_bounds(&self, idx: usize) -> Option<(i32, i32)> {
+        let item = self.items.get(idx)?;
+        if !matches!(item.right, ItemRight::Slider { .. }) {
+            return None;
+        }
+        let has_scroll = self.items.len() > MAX_VISIBLE_ROWS;
+        let right_pad_x = if has_scroll {
+            MENU_X + MENU_W - 22
+        } else {
+            MENU_X + MENU_W - 16
+        };
+        let track_x1 = right_pad_x - SLIDER_VAL_RESERVE - 10;
+        let track_x0 = track_x1 - SLIDER_TRACK_W;
+        Some((track_x0, track_x1))
+    }
+
+    /// Hit-tests the draggable hybrid slider track (with 6px horizontal forgiveness).
+    pub fn hit_test_slider_track(&self, cx: i32, cy: i32) -> Option<(usize, f32)> {
+        let idx = self.hit_test_canvas(cx, cy)?;
+        let (tx0, tx1) = self.slider_track_bounds(idx)?;
+        if cx >= tx0 - 6 && cx <= tx1 + 6 {
+            let frac = ((cx - tx0) as f32 / (tx1 - tx0).max(1) as f32).clamp(0.0, 1.0);
+            Some((idx, frac))
+        } else {
+            None
+        }
+    }
+
+    /// True if pointer `(cx, cy)` hovers over a right-side value/slider/segmented control
+    /// (so mouse-wheel scroll fine-adjusts that control instead of moving the row cursor!).
+    pub fn is_hovering_value_control(&self, cx: i32, cy: i32) -> bool {
+        let Some(idx) = self.hit_test_canvas(cx, cy) else {
+            return false;
+        };
+        let is_adjustable = matches!(
+            self.items[idx].right,
+            ItemRight::Value(_) | ItemRight::Slider { .. } | ItemRight::Segmented { .. }
+        );
+        is_adjustable && cx >= MENU_X + MENU_W - 210
+    }
+
+    /// On a `‹ Value ›` / `Slider` / `Segmented` row, clicking the left portion steps `-1`
+    /// and clicking the right portion steps `+1` — intuitive mouse stepper ergonomics!
     pub fn hit_test_value_click_delta(&self, cx: i32, idx: usize) -> i32 {
-        if let Some(item) = self.items.get(idx)
-            && matches!(item.right, ItemRight::Value(_))
-        {
-            let right_edge = MENU_X + MENU_W - 14;
-            let left_zone_start = right_edge - 176;
-            let split_mid = right_edge - 88;
-            if cx >= left_zone_start && cx < split_mid {
-                return -1;
+        if let Some(item) = self.items.get(idx) {
+            match item.right {
+                ItemRight::Value(_) | ItemRight::Segmented { .. } => {
+                    let right_edge = MENU_X + MENU_W - 16;
+                    let left_zone_start = right_edge - 188;
+                    let split_mid = right_edge - 94;
+                    if cx >= left_zone_start && cx < split_mid {
+                        return -1;
+                    }
+                    return 1;
+                }
+                ItemRight::Slider { .. } => {
+                    let right_edge = MENU_X + MENU_W - 16;
+                    let val_left = right_edge - SLIDER_VAL_RESERVE;
+                    let split_mid = val_left + SLIDER_VAL_RESERVE / 2;
+                    if cx >= val_left && cx < split_mid {
+                        return -1;
+                    }
+                    return 1;
+                }
+                _ => {}
             }
-            return 1;
         }
         0
+    }
+
+    /// Directly snaps a hybrid slider action to `frac` (`0.0..=1.0`) for smooth drag scrubbing.
+    pub fn set_slider_fraction(&mut self, idx: usize, frac: f32) -> DeferredIo {
+        let Some(action) = self.items.get(idx).map(|it| it.action) else {
+            return DeferredIo::None;
+        };
+        self.cursor = idx;
+        let f = frac.clamp(0.0, 1.0);
+        let pick_u32 = |vals: &[u32]| -> u32 {
+            let i = (f * (vals.len() - 1) as f32).round() as usize;
+            vals[i.min(vals.len() - 1)]
+        };
+        let pick_i32 = |vals: &[i32]| -> i32 {
+            let i = (f * (vals.len() - 1) as f32).round() as usize;
+            vals[i.min(vals.len() - 1)]
+        };
+        let mut wake_dlss5 = false;
+        let mut wake_gov = false;
+        let mut changed = false;
+        match action {
+            ItemAction::CycleDlss5Intensity => {
+                let v = pick_u32(&[30, 50, 70, 85, 100]);
+                if self.cfg.dlss5_intensity_pct != v {
+                    self.cfg.dlss5_intensity_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LocalTone => {
+                let v = pick_u32(&[0, 25, 50, 75, 90, 120, 150]);
+                if self.cfg.dlss5_local_tone_pct != v {
+                    self.cfg.dlss5_local_tone_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LocalStructure => {
+                let v = pick_u32(&[25, 50, 75, 100, 125, 150, 175]);
+                if self.cfg.dlss5_local_structure_pct != v {
+                    self.cfg.dlss5_local_structure_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5SkinStructure => {
+                let v = pick_i32(&[-100, 50, 100, 150]);
+                if self.cfg.dlss5_skin_structure_pct != v {
+                    self.cfg.dlss5_skin_structure_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5WorkScale => {
+                let v = pick_u32(&[50, 55, 65, 75, 85, 100]);
+                if self.cfg.dlss5_work_scale_pct != v {
+                    self.cfg.dlss5_work_scale_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5InputCap => {
+                let v = pick_u32(&[0, 30, 45, 60, 90, 120]);
+                if self.cfg.dlss5_input_cap != v {
+                    self.cfg.dlss5_input_cap = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5SplitWipe => {
+                let v = pick_u32(&[0, 25, 50, 75]);
+                if self.cfg.dlss5_split_pct != v {
+                    self.cfg.dlss5_split_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleFpsCap => {
+                let v = pick_u32(&[0, 30, 40, 45, 50, 60, 72, 90, 120, 144, 165, 240]);
+                if self.cfg.fps_cap != v {
+                    self.cfg.fps_cap = v;
+                    wake_gov = true;
+                    changed = true;
+                }
+            }
+            _ => return DeferredIo::None,
+        }
+        if !changed {
+            return DeferredIo::None;
+        }
+        if wake_gov {
+            governor::update_config(&self.cfg);
+        }
+        if wake_dlss5 {
+            neural_engine::update_config(&self.cfg);
+        }
+        self.rebuild_items();
+        self.dirty_ui = true;
+        DeferredIo::SaveIniSilent(self.cfg.clone())
     }
 
     pub fn is_inside_menu_card(&self, cx: i32, cy: i32) -> bool {
@@ -838,7 +1141,7 @@ impl BoostMenuState {
             return false;
         }
         let (start, end) = self.visible_window();
-        let total_h = MENU_BANNER_H + MENU_SUB_H + (end - start) as i32 * MENU_ROW_H + 36;
+        let total_h = (self.body_top_y() - MENU_Y) + (end - start) as i32 * MENU_ROW_H + 38;
         let in_main =
             cx >= MENU_X && cx <= MENU_X + MENU_W && cy >= MENU_Y && cy <= MENU_Y + total_h;
         let in_impact = self.cfg.show_impact_card
@@ -846,11 +1149,19 @@ impl BoostMenuState {
             && cx >= INFO_X
             && cx <= INFO_X + INFO_W
             && cy >= MENU_Y
-            && cy <= MENU_Y + 480;
+            && cy <= MENU_Y + 520;
         in_main || in_impact
     }
 
-    pub fn on_mouse_hover(&mut self, cx: i32, cy: i32) {
+    pub fn on_mouse_hover(&mut self, cx: i32, cy: i32) -> DeferredIo {
+        self.last_mouse_cx = cx;
+        self.last_mouse_cy = cy;
+        if let Some(drag_idx) = self.dragging_slider_idx
+            && let Some((tx0, tx1)) = self.slider_track_bounds(drag_idx)
+        {
+            let frac = ((cx - tx0) as f32 / (tx1 - tx0).max(1) as f32).clamp(0.0, 1.0);
+            return self.set_slider_fraction(drag_idx, frac);
+        }
         if let Some(idx) = self.hit_test_canvas(cx, cy)
             && idx != self.cursor
         {
@@ -858,6 +1169,11 @@ impl BoostMenuState {
             self.sync_vehicle_preview();
             self.dirty_ui = true;
         }
+        DeferredIo::None
+    }
+
+    pub fn on_mouse_up(&mut self) {
+        self.dragging_slider_idx = None;
     }
 
     pub fn selectable_counts(&self) -> (usize, usize) {
@@ -1924,6 +2240,20 @@ impl BoostMenuState {
                 };
                 io = DeferredIo::OpenReleasePage(url);
             }
+            ItemAction::OpenSupportPage => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast(
+                    format!(
+                        "Opening {}'s support page ({})...",
+                        crate::updater::CREATOR_NAME,
+                        crate::updater::SUPPORT_URL
+                    ),
+                    true,
+                );
+                io = DeferredIo::OpenReleasePage(crate::updater::SUPPORT_URL.to_owned());
+            }
 
             // --- Built-In GTA VI Trainer (v4.0.0) ---
             ItemAction::Trainer(ta) => {
@@ -2453,230 +2783,306 @@ impl BoostMenuState {
                 } else {
                     "Click 'DOWNLOAD DLSS 5' in M0-Mod-Menu-Setup.exe to auto-download & install into Larp\\M0ModMenu\\neural\\ (built-in Neural Clarity works without it).".to_owned()
                 };
-                vec![
-                    MenuItem::toggle(
-                        "DLSS 5 Neural Engine",
-                        c.dlss5_enabled && ns.runtime_found,
-                        ItemAction::ToggleDlss5Enabled,
-                        ApplyMode::LiveInstant,
-                        if ns.runtime_found {
-                            "Toggle live anytime with Shift+Menu hotkey"
-                        } else {
-                            "Requires optional NeuralScreen add-on (built-in Neural Clarity works free!)"
-                        },
-                        format!(
-                            "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause (Quick toggle: Shift+{open_key})."
+                let frac_of_u32 = |val: u32, vals: &[u32]| -> f32 {
+                    let pos = vals.iter().position(|&v| v == val).unwrap_or(0);
+                    pos as f32 / (vals.len() - 1).max(1) as f32
+                };
+                let frac_of_i32 = |val: i32, vals: &[i32]| -> f32 {
+                    let pos = vals.iter().position(|&v| v == val).unwrap_or(0);
+                    pos as f32 / (vals.len() - 1).max(1) as f32
+                };
+                let fg_idx = [0u32, 2, 3, 4, 5, 6]
+                    .iter()
+                    .position(|&v| v == c.dlss5_fg_mult)
+                    .unwrap_or(0);
+                let interval_idx = match c.dlss5_nr_interval {
+                    2 => 1,
+                    3 => 2,
+                    _ => 0,
+                };
+                let cap_idx = match c.dlss5_capture_mode {
+                    crate::config::Dlss5CaptureMode::DdaDisplay => 0,
+                    crate::config::Dlss5CaptureMode::WgcWindow => 1,
+                };
+                let prof_idx = c.dlss5_profile as usize;
+                let style_idx = c.dlss5_style as usize;
+                let hdr_idx = c.dlss5_hdr_mode as usize;
+
+                match self.dlss5_tab {
+                    // Tab 0: Neural Engine (Relighting, Strength, Cadence & Stabilizer)
+                    0 => vec![
+                        MenuItem::toggle(
+                            "DLSS 5 Neural Engine",
+                            c.dlss5_enabled && ns.runtime_found,
+                            ItemAction::ToggleDlss5Enabled,
+                            ApplyMode::LiveInstant,
+                            if ns.runtime_found {
+                                "Toggle live anytime with Shift+Menu hotkey"
+                            } else {
+                                "Requires optional NeuralScreen add-on (built-in Neural Clarity works free!)"
+                            },
+                            format!(
+                                "Headless 10-bit FP16 DDA engine with Anti-EcoQoS and 2s Alt-Tab pause (Quick toggle: Shift+{open_key})."
+                            ),
                         ),
-                    ),
-                    MenuItem::status(
-                        "Engine Status",
-                        status_val,
-                        status_ok && ns.runtime_found,
-                        if ns.runtime_found {
-                            "DLSS 5 Neural runtime detected & ready"
-                        } else {
-                            "Optional external add-on not installed (HLSL Clarity active)"
-                        },
-                        runtime_detail,
-                    ),
-                    MenuItem::status(
-                        "Frame Gen Sync",
-                        f10_status_txt,
-                        !fg_conflict,
-                        if fg_conflict {
-                            "Conflict: turn Larp F10 Frame Gen OFF"
-                        } else {
-                            "Clean — no double Frame Gen stacking"
-                        },
-                        "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only).",
-                    ),
-                    MenuItem::divider("QUICK PRESETS"),
-                    MenuItem::action_btn(
-                        "Classic Smooth (3x FG)",
-                        ItemAction::ApplyDlss5PostNrFg,
-                        ApplyMode::LiveInstant,
-                        "DDA 10-bit + 60 Cap + Faithful + Full 3x FG",
-                        "Matches smooth NeuralScreen tuning. Turn Larp F10 Frame Gen OFF.",
-                    ),
-                    MenuItem::action_btn(
-                        "Natural + 3x FG",
-                        ItemAction::ApplyDlss5Balanced,
-                        ApplyMode::LiveInstant,
-                        "Stronger Natural look + DDA 10-bit + Full 3x FG",
-                        "Full 100% Natural relighting with 65% Boost. Turn F10 Frame Gen OFF.",
-                    ),
-                    MenuItem::action_btn(
-                        "NR Only (Keep F10 FG)",
-                        ItemAction::ApplyDlss5MaxFps,
-                        ApplyMode::LiveInstant,
-                        "Pairs cleanly with Larp v1.1.12 F10 2x-6x MFG",
-                        "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off.",
-                    ),
-                    MenuItem::action_btn(
-                        "Cinema HDR (75% + 3x)",
-                        ItemAction::ApplyDlss5CinemaHdr,
-                        ApplyMode::LiveInstant,
-                        "Richer lighting + 75% Boost + Auto HDR10",
-                        "Cinematic relighting with Full Quality 3x DLSS-G.",
-                    ),
-                    MenuItem::divider("CAPTURE & PACING"),
-                    MenuItem::value(
-                        "Capture Backend",
-                        c.dlss5_capture_mode.name(),
-                        ItemAction::CycleDlss5CaptureMode,
-                        ApplyMode::LiveInstant,
-                        "DDA 10-bit is smoothest; use WGC only for OBS",
-                        "DDA captures 10-bit FP16 synced to DWM. WGC allows OBS overlay capture.",
-                    ),
-                    MenuItem::value(
-                        "Input Frame Cap",
-                        if c.dlss5_input_cap == 0 {
-                            "Uncapped".into()
-                        } else if c.dlss5_input_cap == 60 {
-                            "60 FPS".into()
-                        } else {
-                            format!("{} FPS", c.dlss5_input_cap)
-                        },
-                        ItemAction::CycleDlss5InputCap,
-                        ApplyMode::LiveInstant,
-                        "Recommended: 60 FPS for steady DLSS-G pacing",
-                        "Monotonic frame pacer prevents GPU starvation and catch-up bursts.",
-                    ),
-                    MenuItem::divider("RELIGHTING (LIVE)"),
-                    MenuItem::value(
-                        "Look Profile",
-                        c.dlss5_profile.name(),
-                        ItemAction::CycleDlss5Profile,
-                        ApplyMode::LiveInstant,
-                        "Faithful (subtle), Natural, Cinematic, Overdrive",
-                        "Sets calibrated Style, Intensity, Tone, Structure, and Skin live.",
-                    ),
-                    MenuItem::value(
-                        "Look Style",
-                        c.dlss5_style.name(),
-                        ItemAction::CycleDlss5Style,
-                        ApplyMode::LiveInstant,
-                        "Changes neural relighting model live in 0ms",
-                        "Switch between Sharp, Natural, and Cinematic neural models.",
-                    ),
-                    MenuItem::value(
-                        "Intensity",
-                        format!("{}%", c.dlss5_intensity_pct),
-                        ItemAction::CycleDlss5Intensity,
-                        ApplyMode::LiveInstant,
-                        "Overall DLSS 5 neural blend (70% = clean)",
-                        "Lower for subtle realism, raise to 100% for maximum relighting.",
-                    ),
-                    MenuItem::value(
-                        "Local Tone",
-                        format!("{:.2}", c.dlss5_local_tone_pct as f32 / 100.0),
-                        ItemAction::CycleDlss5LocalTone,
-                        ApplyMode::LiveInstant,
-                        "Shadow and highlight depth (0.25-0.50 ideal)",
-                        "Lower keeps nights punchy; higher lifts shadows dramatically.",
-                    ),
-                    MenuItem::value(
-                        "Local Structure",
-                        format!("{:.2}", c.dlss5_local_structure_pct as f32 / 100.0),
-                        ItemAction::CycleDlss5LocalStructure,
-                        ApplyMode::LiveInstant,
-                        "Material and micro-surface detail (0.75-1.00)",
-                        "Sharpens roads, walls, foliage, and reflections via neural pass.",
-                    ),
-                    MenuItem::value(
-                        "Skin Structure",
-                        if c.dlss5_skin_structure_pct < 0 {
-                            "Off".into()
-                        } else {
-                            format!("{:.2}", c.dlss5_skin_structure_pct as f32 / 100.0)
-                        },
-                        ItemAction::CycleDlss5SkinStructure,
-                        ApplyMode::LiveInstant,
-                        "Portrait and cutscene skin texture detail",
-                        "Off leaves faces natural; 1.00+ sharpens close-up skin detail.",
-                    ),
-                    MenuItem::divider("BOOST & FRAME GEN"),
-                    MenuItem::value(
-                        "Work Scale",
-                        if c.dlss5_work_scale_pct >= 100 {
-                            "100% Native".into()
-                        } else {
-                            format!("{}% Boost", c.dlss5_work_scale_pct)
-                        },
-                        ItemAction::CycleDlss5WorkScale,
-                        ApplyMode::LiveInstant,
-                        "65% Boost = 2x faster NR with full 1440p sharpness",
-                        "Adds the neural delta onto your native frame so UI stays 1:1 sharp.",
-                    ),
-                    MenuItem::value(
-                        "NR Interval",
-                        match c.dlss5_nr_interval {
-                            2 => "Every 2nd",
-                            3 => "Every 3rd",
-                            _ => "Every Frame",
-                        },
-                        ItemAction::CycleDlss5Interval,
-                        ApplyMode::LiveInstant,
-                        "Every Frame is cleanest; 2nd Frame boosts FPS",
-                        "Carries neural edits via NVOFA motion between full evaluations.",
-                    ),
-                    MenuItem::toggle(
-                        "Temporal Stabilizer",
-                        c.dlss5_stabilizer,
-                        ItemAction::ToggleDlss5Stabilizer,
-                        ApplyMode::LiveInstant,
-                        "Recommended ON — cuts shimmer by ~45%",
-                        "Stabilizes neural deltas without delaying native pixels.",
-                    ),
-                    MenuItem::value(
-                        "Split Comparison",
-                        if c.dlss5_split_pct == 0 {
-                            "Off".into()
-                        } else {
-                            format!("{}% Split", c.dlss5_split_pct)
-                        },
-                        ItemAction::CycleDlss5SplitWipe,
-                        ApplyMode::LiveInstant,
-                        "Live Before / After divider on screen",
-                        "Left shows raw Larp; right shows DLSS 5 Neural Rendering.",
-                    ),
-                    MenuItem::value(
-                        "DLSS 5 Frame Gen",
-                        if c.dlss5_fg_mult < 2 {
-                            "Off".into()
-                        } else {
-                            format!("{}x DLSS-G", c.dlss5_fg_mult)
-                        },
-                        ItemAction::CycleDlss5FgMult,
-                        ApplyMode::LiveInstant,
-                        "Post-NR DLSS-G 2x-6x (turn F10 FG OFF)",
-                        "Generates frames after DLSS 5 NR on a dedicated present queue.",
-                    ),
-                    MenuItem::toggle(
-                        "FG Lite (Preset C)",
-                        c.dlss5_fg_lite,
-                        ItemAction::ToggleDlss5FgLite,
-                        ApplyMode::LiveInstant,
-                        "Recommended OFF for Full Quality DLSS-G",
-                        "OFF gives cleaner motion; ON uses lighter Preset C blending.",
-                    ),
-                    MenuItem::value(
-                        "HDR10 Mode",
-                        c.dlss5_hdr_mode.name(),
-                        ItemAction::CycleDlss5HdrMode,
-                        ApplyMode::LiveInstant,
-                        "Keep Auto to match Larp's live SDR/HDR10 swapchain",
-                        "Controls DLSS 5 worker color space only (enable Native HDR10 in Visuals & Controls to engage monitor HDR).",
-                    ),
-                    MenuItem::toggle(
-                        "Auto-Pause Clarity",
-                        c.dlss5_pause_clarity,
-                        ItemAction::ToggleDlss5PauseClarity,
-                        ApplyMode::LiveInstant,
-                        "Recommended ON — avoids double post-processing",
-                        "Pauses HLSL Clarity while DLSS 5 runs and restores it when off.",
-                    ),
-                ]
+                        MenuItem::status(
+                            "Engine Status",
+                            status_val,
+                            status_ok && ns.runtime_found,
+                            if ns.runtime_found {
+                                "DLSS 5 Neural runtime detected & ready"
+                            } else {
+                                "Optional external add-on not installed (HLSL Clarity active)"
+                            },
+                            runtime_detail,
+                        ),
+                        MenuItem::segmented(
+                            "Look Profile",
+                            c.dlss5_profile.name(),
+                            prof_idx,
+                            4,
+                            ItemAction::CycleDlss5Profile,
+                            ApplyMode::LiveInstant,
+                            "Faithful (subtle), Natural, Cinematic, Overdrive",
+                            "Sets calibrated Style, Intensity, Tone, Structure, and Skin live.",
+                        ),
+                        MenuItem::segmented(
+                            "Look Style",
+                            c.dlss5_style.name(),
+                            style_idx,
+                            3,
+                            ItemAction::CycleDlss5Style,
+                            ApplyMode::LiveInstant,
+                            "Changes neural relighting model live in 0ms",
+                            "Switch between Sharp, Natural, and Cinematic neural models.",
+                        ),
+                        MenuItem::slider(
+                            "Intensity",
+                            format!("{}%", c.dlss5_intensity_pct),
+                            frac_of_u32(c.dlss5_intensity_pct, &[30, 50, 70, 85, 100]),
+                            ItemAction::CycleDlss5Intensity,
+                            ApplyMode::LiveInstant,
+                            "Overall DLSS 5 neural blend (70% = clean)",
+                            "Lower for subtle realism, raise to 100% for maximum relighting.",
+                        ),
+                        MenuItem::slider(
+                            "Local Tone",
+                            format!("{:.2}", c.dlss5_local_tone_pct as f32 / 100.0),
+                            frac_of_u32(c.dlss5_local_tone_pct, &[0, 25, 50, 75, 90, 120, 150]),
+                            ItemAction::CycleDlss5LocalTone,
+                            ApplyMode::LiveInstant,
+                            "Shadow and highlight depth (0.25-0.50 ideal)",
+                            "Lower keeps nights punchy; higher lifts shadows dramatically.",
+                        ),
+                        MenuItem::slider(
+                            "Local Structure",
+                            format!("{:.2}", c.dlss5_local_structure_pct as f32 / 100.0),
+                            frac_of_u32(
+                                c.dlss5_local_structure_pct,
+                                &[25, 50, 75, 100, 125, 150, 175],
+                            ),
+                            ItemAction::CycleDlss5LocalStructure,
+                            ApplyMode::LiveInstant,
+                            "Material and micro-surface detail (0.75-1.00)",
+                            "Sharpens roads, walls, foliage, and reflections via neural pass.",
+                        ),
+                        MenuItem::slider(
+                            "Skin Structure",
+                            if c.dlss5_skin_structure_pct < 0 {
+                                "Off".into()
+                            } else {
+                                format!("{:.2}", c.dlss5_skin_structure_pct as f32 / 100.0)
+                            },
+                            frac_of_i32(c.dlss5_skin_structure_pct, &[-100, 50, 100, 150]),
+                            ItemAction::CycleDlss5SkinStructure,
+                            ApplyMode::LiveInstant,
+                            "Portrait and cutscene skin texture detail",
+                            "Off leaves faces natural; 1.00+ sharpens close-up skin detail.",
+                        ),
+                        MenuItem::segmented(
+                            "NR Interval",
+                            match c.dlss5_nr_interval {
+                                2 => "Every 2nd",
+                                3 => "Every 3rd",
+                                _ => "Every Frame",
+                            },
+                            interval_idx,
+                            3,
+                            ItemAction::CycleDlss5Interval,
+                            ApplyMode::LiveInstant,
+                            "Every Frame is cleanest; 2nd Frame boosts FPS",
+                            "Carries neural edits via NVOFA motion between full evaluations.",
+                        ),
+                        MenuItem::toggle(
+                            "Temporal Stabilizer",
+                            c.dlss5_stabilizer,
+                            ItemAction::ToggleDlss5Stabilizer,
+                            ApplyMode::LiveInstant,
+                            "Recommended ON — cuts shimmer by ~45%",
+                            "Stabilizes neural deltas without delaying native pixels.",
+                        ),
+                    ],
+                    // Tab 1: Boost & Frame Gen
+                    1 => vec![
+                        MenuItem::status(
+                            "Frame Gen Sync",
+                            f10_status_txt,
+                            !fg_conflict,
+                            if fg_conflict {
+                                "Conflict: turn Larp F10 Frame Gen OFF"
+                            } else {
+                                "Clean — no double Frame Gen stacking"
+                            },
+                            "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only).",
+                        ),
+                        MenuItem::segmented(
+                            "Capture Backend",
+                            c.dlss5_capture_mode.name(),
+                            cap_idx,
+                            2,
+                            ItemAction::CycleDlss5CaptureMode,
+                            ApplyMode::LiveInstant,
+                            "DDA 10-bit is smoothest; use WGC only for OBS",
+                            "DDA captures 10-bit FP16 synced to DWM. WGC allows OBS overlay capture.",
+                        ),
+                        MenuItem::slider(
+                            "Input Frame Cap",
+                            if c.dlss5_input_cap == 0 {
+                                "Uncapped".into()
+                            } else {
+                                format!("{} FPS", c.dlss5_input_cap)
+                            },
+                            frac_of_u32(c.dlss5_input_cap, &[0, 30, 45, 60, 90, 120]),
+                            ItemAction::CycleDlss5InputCap,
+                            ApplyMode::LiveInstant,
+                            "Recommended: 60 FPS for steady DLSS-G pacing",
+                            "Monotonic frame pacer prevents GPU starvation and catch-up bursts.",
+                        ),
+                        MenuItem::slider(
+                            "Work Scale",
+                            if c.dlss5_work_scale_pct >= 100 {
+                                "100% Native".into()
+                            } else {
+                                format!("{}% Boost", c.dlss5_work_scale_pct)
+                            },
+                            frac_of_u32(c.dlss5_work_scale_pct, &[50, 55, 65, 75, 85, 100]),
+                            ItemAction::CycleDlss5WorkScale,
+                            ApplyMode::LiveInstant,
+                            "65% Boost = 2x faster NR with full 1440p sharpness",
+                            "Adds the neural delta onto your native frame so UI stays 1:1 sharp.",
+                        ),
+                        MenuItem::segmented(
+                            "DLSS 5 Frame Gen",
+                            if c.dlss5_fg_mult < 2 {
+                                "Off".into()
+                            } else {
+                                format!("{}x DLSS-G", c.dlss5_fg_mult)
+                            },
+                            fg_idx,
+                            6,
+                            ItemAction::CycleDlss5FgMult,
+                            ApplyMode::LiveInstant,
+                            "Post-NR DLSS-G 2x-6x (turn F10 FG OFF)",
+                            "Generates frames after DLSS 5 NR on a dedicated present queue.",
+                        ),
+                        MenuItem::toggle(
+                            "FG Lite (Preset C)",
+                            c.dlss5_fg_lite,
+                            ItemAction::ToggleDlss5FgLite,
+                            ApplyMode::LiveInstant,
+                            "Recommended OFF for Full Quality DLSS-G",
+                            "OFF gives cleaner motion; ON uses lighter Preset C blending.",
+                        ),
+                        MenuItem::slider(
+                            "Split Comparison",
+                            if c.dlss5_split_pct == 0 {
+                                "Off".into()
+                            } else {
+                                format!("{}% Split", c.dlss5_split_pct)
+                            },
+                            frac_of_u32(c.dlss5_split_pct, &[0, 25, 50, 75]),
+                            ItemAction::CycleDlss5SplitWipe,
+                            ApplyMode::LiveInstant,
+                            "Live Before / After divider on screen",
+                            "Left shows raw Larp; right shows DLSS 5 Neural Rendering.",
+                        ),
+                    ],
+                    // Tab 2: Display & HDR
+                    2 => vec![
+                        MenuItem::segmented(
+                            "HDR10 Mode",
+                            c.dlss5_hdr_mode.name(),
+                            hdr_idx,
+                            3,
+                            ItemAction::CycleDlss5HdrMode,
+                            ApplyMode::LiveInstant,
+                            "Keep Auto to match Larp's live SDR/HDR10 swapchain",
+                            "Controls DLSS 5 worker color space only (enable Native HDR10 in Visuals & Controls to engage monitor HDR).",
+                        ),
+                        MenuItem::toggle(
+                            "Auto-Pause Clarity",
+                            c.dlss5_pause_clarity,
+                            ItemAction::ToggleDlss5PauseClarity,
+                            ApplyMode::LiveInstant,
+                            "Recommended ON — avoids double post-processing",
+                            "Pauses HLSL Clarity while DLSS 5 runs and restores it when off.",
+                        ),
+                        MenuItem::status(
+                            "Engine Status",
+                            status_val,
+                            status_ok && ns.runtime_found,
+                            if ns.runtime_found {
+                                "Active color space & work buffer"
+                            } else {
+                                "Optional external add-on not installed (HLSL Clarity active)"
+                            },
+                            runtime_detail,
+                        ),
+                    ],
+                    // Tab 3: Presets & Quick Reset
+                    _ => vec![
+                        MenuItem::action_btn(
+                            "Classic Smooth (3x FG)",
+                            ItemAction::ApplyDlss5PostNrFg,
+                            ApplyMode::LiveInstant,
+                            "DDA 10-bit + 60 Cap + Faithful + Full 3x FG (turn F10 FG OFF)",
+                            "Matches smooth NeuralScreen tuning. Turn Larp F10 Frame Gen OFF.",
+                        ),
+                        MenuItem::action_btn(
+                            "Natural + 3x FG",
+                            ItemAction::ApplyDlss5Balanced,
+                            ApplyMode::LiveInstant,
+                            "Stronger Natural look + DDA 10-bit + Full 3x FG (turn F10 FG OFF)",
+                            "Full 100% Natural relighting with 65% Boost. Turn F10 Frame Gen OFF.",
+                        ),
+                        MenuItem::action_btn(
+                            "NR Only (Keep F10 FG)",
+                            ItemAction::ApplyDlss5MaxFps,
+                            ApplyMode::LiveInstant,
+                            "Pairs cleanly with Larp v1.2.4 F10 2x-6x MFG",
+                            "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off.",
+                        ),
+                        MenuItem::action_btn(
+                            "Cinema HDR (75% + 3x)",
+                            ItemAction::ApplyDlss5CinemaHdr,
+                            ApplyMode::LiveInstant,
+                            "Richer lighting + 75% Boost + Auto HDR10 (turn F10 FG OFF)",
+                            "Cinematic relighting with Full Quality 3x DLSS-G.",
+                        ),
+                        MenuItem::divider("SYSTEM RESET"),
+                        MenuItem::action_btn(
+                            "Reset to Hardware Auto-Tune",
+                            ItemAction::AutoTuneForHardware,
+                            ApplyMode::Action,
+                            "Recalibrates all boost & VRAM settings for your GPU/CPU/RAM",
+                            format!(
+                                "Restores hardware-calibrated defaults for {} ({}G VRAM).",
+                                hw.short_gpu_name(),
+                                hw.vram_gb_rounded()
+                            ),
+                        ),
+                    ],
+                }
             }
 
             SubmenuId::LiveGovernor => vec![
@@ -3545,6 +3951,13 @@ impl BoostMenuState {
                     "Download the latest M0-Mod-Menu-Setup.exe with 1 click.",
                 ));
                 rows.push(MenuItem::action_btn(
+                    "Support Creator — Moiz Chouhan",
+                    ItemAction::OpenSupportPage,
+                    ApplyMode::Action,
+                    "buymeacoffee.com/m012",
+                    "Created by Moiz Chouhan. Opens Buy Me a Coffee in your browser to support M0 Mod Menu development.",
+                ));
+                rows.push(MenuItem::action_btn(
                     "Fix NVIDIA Shader Heap",
                     ItemAction::LaunchNvidiaHeapFix,
                     ApplyMode::Action,
@@ -3662,5 +4075,58 @@ mod tests {
         assert!(menu.items.iter().any(|i| i.label == "Weapon Category"));
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerWeapons);
+    }
+
+    #[test]
+    fn vice_glass_dlss5_subtabs_sliders_and_preset_chip_work() {
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        // Interactive top-right preset chip hit-test & quick cycle
+        assert!(menu.hit_test_preset_chip(PRESET_CHIP_X + 12, PRESET_CHIP_Y + 8));
+        let _ = menu.cycle_quick_preset();
+
+        // Enter DLSS 5 Engine and verify 4 categorized sub-tabs eliminate 23-row flat scrolling
+        menu.submenu = SubmenuId::Dlss5Engine;
+        for tab in 0..DLSS5_SUBTABS.len() as u8 {
+            menu.set_dlss5_tab(tab);
+            assert_eq!(menu.dlss5_tab, tab);
+            assert!(
+                menu.items.len() <= 12,
+                "tab {tab} should stay compact (got {} items)",
+                menu.items.len()
+            );
+        }
+
+        // Tab 0 (Neural Engine): verify Local Tone slider responds to set_slider_fraction
+        menu.set_dlss5_tab(0);
+        let tone_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::CycleDlss5LocalTone)
+            .expect("Local Tone slider row");
+        assert!(matches!(menu.items[tone_idx].right, ItemRight::Slider { .. }));
+        let _ = menu.set_slider_fraction(tone_idx, 0.5);
+        assert_eq!(menu.cfg.dlss5_local_tone_pct, 75);
+        let _ = menu.set_slider_fraction(tone_idx, 1.0);
+        assert_eq!(menu.cfg.dlss5_local_tone_pct, 150);
+
+        // Tab 1 (Boost & FG): verify Work Scale slider + DLSS 5 Frame Gen segmented selector
+        menu.set_dlss5_tab(1);
+        let scale_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::CycleDlss5WorkScale)
+            .expect("Work Scale slider row");
+        let _ = menu.set_slider_fraction(scale_idx, 0.0);
+        assert_eq!(menu.cfg.dlss5_work_scale_pct, 50);
+        let fg_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 Frame Gen row");
+        assert!(matches!(menu.items[fg_idx].right, ItemRight::Segmented { .. }));
     }
 }

@@ -9,6 +9,8 @@ use std::sync::{Mutex, OnceLock};
 pub const GITHUB_REPO_OWNER: &str = "AntiDajjal";
 pub const GITHUB_REPO_NAME: &str = "m0-mod-menu";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/AntiDajjal/m0-mod-menu/releases/latest";
+pub const CREATOR_NAME: &str = "Moiz Chouhan";
+pub const SUPPORT_URL: &str = "https://buymeacoffee.com/m012";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateState {

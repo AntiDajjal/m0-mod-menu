@@ -3,6 +3,7 @@
 //! Trainer with live game-resource vehicle showroom, and crash-shielded Protagonist Swap.
 
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+pub mod animator;
 pub mod bcpack;
 pub mod bcn_decode;
 pub mod config;
@@ -16,7 +17,9 @@ pub mod menu;
 pub mod neural_engine;
 pub mod render;
 pub mod telemetry;
+pub mod theme;
 pub mod trainer_ui;
+pub mod ui_widgets;
 pub mod updater;
 pub mod veh_preview;
 
@@ -33,6 +36,7 @@ struct Runtime {
     menu: BoostMenuState,
     renderer: BoostRenderer,
     last_hud_redraw: Instant,
+    last_frame_at: Instant,
     cached_preview_bg: Vec<u32>,
 }
 
@@ -41,6 +45,7 @@ static INPUT_STARTED: AtomicBool = AtomicBool::new(false);
 static STOP_INPUT: AtomicBool = AtomicBool::new(false);
 
 static MENU_OPEN_MIRROR: AtomicBool = AtomicBool::new(false);
+static ANIMATING_MIRROR: AtomicBool = AtomicBool::new(false);
 static MOUSE_NAV_MIRROR: AtomicBool = AtomicBool::new(true);
 static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(false);
 static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
@@ -188,6 +193,7 @@ fn runtime() -> &'static Mutex<Runtime> {
             menu,
             renderer: BoostRenderer::new(),
             last_hud_redraw: Instant::now() - Duration::from_secs(1),
+            last_frame_at: Instant::now(),
             cached_preview_bg: Vec::new(),
         })
     })
@@ -425,6 +431,7 @@ pub fn neural_clarity_params() -> Option<[f32; 4]> {
 #[inline]
 pub fn has_overlay_to_draw() -> bool {
     MENU_OPEN_MIRROR.load(Ordering::Acquire)
+        || ANIMATING_MIRROR.load(Ordering::Acquire)
         || HUD_ENABLED_MIRROR.load(Ordering::Acquire)
         || TOAST_ACTIVE_MIRROR.load(Ordering::Acquire)
         || NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed) != 0
@@ -468,8 +475,18 @@ pub fn on_canvas_mouse_move(cx: i32, cy: i32) {
     if !is_menu_open() || !is_mouse_nav_enabled() {
         return;
     }
+    let io = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let io = rt.menu.on_mouse_hover(cx, cy);
+        sync_mirrors(&rt.menu);
+        io
+    };
+    run_deferred_io(io);
+}
+
+pub fn on_canvas_mouse_up() {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-    rt.menu.on_mouse_hover(cx, cy);
+    rt.menu.on_mouse_up();
 }
 
 pub fn on_canvas_mouse_click(cx: i32, cy: i32, is_right: bool) -> bool {
@@ -478,19 +495,34 @@ pub fn on_canvas_mouse_click(cx: i32, cy: i32, is_right: bool) -> bool {
     }
     let (consumed, io) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        if !is_right && let Some(to_trainer) = rt.menu.hit_test_mode_tabs(cx, cy) {
+        if !is_right && rt.menu.hit_test_preset_chip(cx, cy) {
+            let io = rt.menu.cycle_quick_preset();
+            sync_mirrors(&rt.menu);
+            (true, io)
+        } else if !is_right && let Some(to_trainer) = rt.menu.hit_test_mode_tabs(cx, cy) {
             rt.menu.switch_mode_tab(to_trainer);
+            sync_mirrors(&rt.menu);
+            (true, DeferredIo::None)
+        } else if !is_right && let Some(tab) = rt.menu.hit_test_dlss5_subtabs(cx, cy) {
+            rt.menu.set_dlss5_tab(tab);
             sync_mirrors(&rt.menu);
             (true, DeferredIo::None)
         } else if !is_right && rt.menu.hit_test_back_button(cx, cy) {
             rt.menu.go_back();
             sync_mirrors(&rt.menu);
             (true, DeferredIo::None)
+        } else if !is_right && let Some((idx, frac)) = rt.menu.hit_test_slider_track(cx, cy) {
+            rt.menu.dragging_slider_idx = Some(idx);
+            let io = rt.menu.set_slider_fraction(idx, frac);
+            sync_mirrors(&rt.menu);
+            (true, io)
         } else if let Some(idx) = rt.menu.hit_test_canvas(cx, cy) {
             rt.menu.cursor = idx;
             let io = if is_right {
                 match rt.menu.items[idx].right {
-                    menu::ItemRight::Value(_) => rt.menu.activate(-1),
+                    menu::ItemRight::Value(_)
+                    | menu::ItemRight::Slider { .. }
+                    | menu::ItemRight::Segmented { .. } => rt.menu.activate(-1),
                     menu::ItemRight::Toggle(_) => rt.menu.activate(0),
                     _ => {
                         rt.menu.go_back();
@@ -585,18 +617,37 @@ pub fn record_present_overlay(
     rt.menu.tick_periodic();
     sync_mirrors(&rt.menu);
 
-    let want_draw = rt.menu.open || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some();
+    let now = Instant::now();
+    let dt = now.duration_since(rt.last_frame_at).as_secs_f32().clamp(0.0005, 0.05);
+    rt.last_frame_at = now;
+
+    let menu_visible = rt.renderer.is_menu_visible(&rt.menu);
+    let animating = rt.renderer.is_animating();
+    ANIMATING_MIRROR.store(animating || (menu_visible && !rt.menu.open), Ordering::Release);
+
+    let want_draw = menu_visible || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some();
     if !want_draw {
         return false;
     }
 
     let hud_tick =
         rt.menu.cfg.hud_enabled && rt.last_hud_redraw.elapsed() >= Duration::from_millis(200);
-    let dirty = if rt.menu.dirty_ui || hud_tick {
+    // Gentle 20Hz live pulse refresh when the inspector LIVE badge is visible; full frame-rate when animating!
+    let live_pulse_tick = rt.menu.open
+        && rt.menu.cfg.show_impact_card
+        && rt.last_hud_redraw.elapsed() >= Duration::from_millis(50);
+    let dirty = if rt.menu.dirty_ui || animating || hud_tick || live_pulse_tick {
         rt.menu.dirty_ui = false;
-        rt.last_hud_redraw = Instant::now();
+        if hud_tick || live_pulse_tick {
+            rt.last_hud_redraw = now;
+        }
         let Runtime { menu, renderer, .. } = &mut *rt;
-        Some(renderer.render(menu))
+        let d = renderer.render_animated(menu, dt);
+        ANIMATING_MIRROR.store(
+            renderer.is_animating() || (renderer.is_menu_visible(menu) && !menu.open),
+            Ordering::Release,
+        );
+        Some(d)
     } else {
         None
     };
@@ -827,6 +878,32 @@ pub fn render_weapon_armory_snapshot_png(
     gpu::write_preview_png(path, &renderer.pixels)
 }
 
+pub fn render_dlss5_tab_snapshot_png(
+    path: &std::path::Path,
+    tab: u8,
+    cursor: usize,
+    theme: config::ThemeId,
+) -> std::io::Result<()> {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if rt.menu.hw.vram_mb == 0 {
+        rt.menu.hw.probe_dxgi_now();
+    }
+    let hw_clone = rt.menu.hw.clone();
+    rt.menu.cfg.apply_hardware_auto_tune(&hw_clone);
+    rt.menu.cfg.theme = theme;
+    rt.menu.cfg.hud_enabled = true;
+    rt.menu.cfg.hud_sparkline = true;
+    rt.menu.cfg.show_impact_card = true;
+    rt.menu.open = true;
+    rt.menu.submenu = menu::SubmenuId::Dlss5Engine;
+    rt.menu.dlss5_tab = tab.min(3);
+    rt.menu.rebuild_items();
+    rt.menu.cursor = cursor.min(rt.menu.items.len().saturating_sub(1));
+    let Runtime { menu, renderer, .. } = &mut *rt;
+    let _ = renderer.render(menu);
+    gpu::write_preview_png(path, &renderer.pixels)
+}
+
 pub fn render_animal_snapshot_png(
     path: &std::path::Path,
     name_substr: &str,
@@ -920,6 +997,14 @@ fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
     match vk {
         0x09 => {
             menu.switch_mode_tab(!menu.submenu.is_trainer());
+            DeferredIo::None
+        }
+        0x51 | 0xDB if menu.has_dlss5_subtabs() => {
+            menu.cycle_dlss5_tab(-1);
+            DeferredIo::None
+        }
+        0x45 | 0xDD if menu.has_dlss5_subtabs() => {
+            menu.cycle_dlss5_tab(1);
             DeferredIo::None
         }
         0x26 | 0x68 => {
@@ -1069,16 +1154,16 @@ fn raw_key_down(vk: i32) -> bool {
 
 #[cfg(windows)]
 fn input_poll_loop() {
-    const NAV_VKS: [u32; 18] = [
+    const NAV_VKS: [u32; 22] = [
         0x09, 0x26, 0x28, 0x25, 0x27, 0x21, 0x22, 0x24, 0x23, 0x0D, 0x08, 0x1B, 0x68, 0x62, 0x64,
-        0x66, 0x65, 0x60,
+        0x66, 0x65, 0x60, 0x51, 0x45, 0xDB, 0xDD,
     ];
     let mut prev_open_down = false;
     let mut prev_f4_down = false;
     let mut prev_f6_down = false;
-    let mut prev_nav_down = [false; 18];
-    let mut hold_since: [Option<Instant>; 18] = [None; 18];
-    let mut last_rep: [Instant; 18] = [Instant::now(); 18];
+    let mut prev_nav_down = [false; 22];
+    let mut hold_since: [Option<Instant>; 22] = [None; 22];
+    let mut last_rep: [Instant; 22] = [Instant::now(); 22];
 
     let xinput = resolve_xinput_get_state();
     let mut prev_pad_chord = false;
@@ -1092,7 +1177,7 @@ fn input_poll_loop() {
             prev_open_down = false;
             prev_f4_down = false;
             prev_f6_down = false;
-            prev_nav_down = [false; 18];
+            prev_nav_down = [false; 22];
             prev_pad_chord = false;
             prev_pad_buttons = 0;
             continue;
@@ -1256,8 +1341,8 @@ fn input_poll_loop() {
 
         if !is_menu_open() {
             PENDING_WHEEL.store(0, Ordering::Relaxed);
-            prev_nav_down = [false; 18];
-            hold_since = [None; 18];
+            prev_nav_down = [false; 22];
+            hold_since = [None; 22];
             continue;
         }
 
@@ -1265,12 +1350,26 @@ fn input_poll_loop() {
         if wheel != 0 {
             let steps = (wheel / 120).clamp(-5, 5);
             if steps != 0 {
-                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                let dir = if steps > 0 { -1 } else { 1 };
-                for _ in 0..steps.abs() {
-                    rt.menu.move_cursor(dir);
-                }
-                sync_mirrors(&rt.menu);
+                let io = {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    let mx = rt.menu.last_mouse_cx;
+                    let my = rt.menu.last_mouse_cy;
+                    let mut last_io = DeferredIo::None;
+                    if rt.menu.is_hovering_value_control(mx, my) {
+                        let delta = if steps > 0 { 1 } else { -1 };
+                        for _ in 0..steps.abs() {
+                            last_io = rt.menu.activate(delta);
+                        }
+                    } else {
+                        let dir = if steps > 0 { -1 } else { 1 };
+                        for _ in 0..steps.abs() {
+                            rt.menu.move_cursor(dir);
+                        }
+                    }
+                    sync_mirrors(&rt.menu);
+                    last_io
+                };
+                run_deferred_io(io);
             }
         }
 

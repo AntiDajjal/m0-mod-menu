@@ -1963,8 +1963,11 @@ fn subclassed_wndproc_intercept(
     let menu_open = m0_mod_menu::is_menu_open();
     sync_larp_cursor_for_menu(hwnd, menu_open);
 
-    if msg == WM_LBUTTONUP && MOUSE_CONSUMED_L.swap(false, Ordering::Relaxed) {
-        return Some(0);
+    if msg == WM_LBUTTONUP {
+        m0_mod_menu::on_canvas_mouse_up();
+        if MOUSE_CONSUMED_L.swap(false, Ordering::Relaxed) {
+            return Some(0);
+        }
     }
     if msg == WM_RBUTTONUP && MOUSE_CONSUMED_R.swap(false, Ordering::Relaxed) {
         return Some(0);

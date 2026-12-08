@@ -1,0 +1,2261 @@
+//! Double-buffered 32-bit BGRA "Vice Glass" renderer for `M0-Mod-Menu-Setup.exe`.
+//!
+//! Uses the shared `m0_mod_menu::theme` design tokens and `m0_mod_menu::ui_widgets::CanvasBuf`
+//! anti-aliased SDF primitives so the Desktop Launcher and In-Game Overlay feel like one
+//! unified flagship product.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use m0_mod_menu::config::{Rgba, vk_display_name};
+use m0_mod_menu::theme::{self, lerp_rgba, scale_alpha, with_alpha};
+use m0_mod_menu::ui_widgets::{CanvasBuf, blend_premul};
+use m0_mod_menu::updater::UpdateState;
+
+use crate::ui_state::{
+    BASE_H, BASE_W, CONTENT_X, CONTENT_W, DRAWER_MAX_H, HitId, LauncherState, LogSeverity, NavTab,
+    PATH_EDIT_H, PATH_EDIT_W, PATH_EDIT_X, PATH_EDIT_Y, SIDEBAR_W, TOPBAR_H, UiRect,
+};
+
+const M0_BADGE_RAW: &[u8] = include_bytes!("../../assets/m0_badge_52.bin");
+const M0_BADGE_SRC: usize = 52;
+const TOP_BADGE_SZ: usize = 28;
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn m0_badge_pixels_28() -> &'static [u32] {
+    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
+    PIXELS.get_or_init(|| {
+        let src: Vec<u32> = M0_BADGE_RAW
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let mut out = vec![0u32; TOP_BADGE_SZ * TOP_BADGE_SZ];
+        for dy in 0..TOP_BADGE_SZ {
+            let fy = (dy as f32 + 0.5) * (M0_BADGE_SRC as f32 / TOP_BADGE_SZ as f32) - 0.5;
+            let y0 = (fy.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
+            let y1 = (y0 + 1).min(M0_BADGE_SRC - 1);
+            let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+            for dx in 0..TOP_BADGE_SZ {
+                let fx = (dx as f32 + 0.5) * (M0_BADGE_SRC as f32 / TOP_BADGE_SZ as f32) - 0.5;
+                let x0 = (fx.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
+                let x1 = (x0 + 1).min(M0_BADGE_SRC - 1);
+                let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+                let p00 = src[y0 * M0_BADGE_SRC + x0];
+                let p10 = src[y0 * M0_BADGE_SRC + x1];
+                let p01 = src[y1 * M0_BADGE_SRC + x0];
+                let p11 = src[y1 * M0_BADGE_SRC + x1];
+                let bilerp = |shift: u32| -> u32 {
+                    let c00 = ((p00 >> shift) & 0xFF) as f32;
+                    let c10 = ((p10 >> shift) & 0xFF) as f32;
+                    let c01 = ((p01 >> shift) & 0xFF) as f32;
+                    let c11 = ((p11 >> shift) & 0xFF) as f32;
+                    let top = c00 + (c10 - c00) * tx;
+                    let bot = c01 + (c11 - c01) * tx;
+                    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+                };
+                out[dy * TOP_BADGE_SZ + dx] =
+                    (bilerp(24) << 24) | (bilerp(16) << 16) | (bilerp(8) << 8) | bilerp(0);
+            }
+        }
+        out
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum FontRole {
+    Title,
+    UiBold,
+    UiMed,
+    UiReg,
+    MonoBold,
+    MonoReg,
+}
+
+#[derive(Clone)]
+struct CachedText {
+    w: usize,
+    h: usize,
+    alpha: Vec<u8>,
+}
+
+const SCRATCH_W: usize = 640;
+const SCRATCH_H: usize = 64;
+
+#[cfg(windows)]
+struct TextCache {
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    hbmp: windows::Win32::Graphics::Gdi::HBITMAP,
+    orig_bmp: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    orig_font: Option<windows::Win32::Graphics::Gdi::HGDIOBJ>,
+    bits: *mut u32,
+    fonts: HashMap<(FontRole, i32), windows::Win32::Graphics::Gdi::HFONT>,
+    glyphs: HashMap<(FontRole, i32, String), CachedText>,
+}
+
+#[cfg(windows)]
+impl Drop for TextCache {
+    fn drop(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteDC, DeleteObject, SelectObject};
+        unsafe {
+            if let Some(f) = self.orig_font {
+                let _ = SelectObject(self.hdc, f);
+            }
+            if !self.orig_bmp.is_invalid() {
+                let _ = SelectObject(self.hdc, self.orig_bmp);
+            }
+            for (_, f) in self.fonts.drain() {
+                let _ = DeleteObject(f.into());
+            }
+            if !self.hbmp.is_invalid() {
+                let _ = DeleteObject(self.hbmp.into());
+            }
+            if !self.hdc.is_invalid() {
+                let _ = DeleteDC(self.hdc);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl TextCache {
+    fn new() -> Option<Self> {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject, SetBkMode, TRANSPARENT,
+        };
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            if hdc.is_invalid() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SCRATCH_W as i32,
+                    biHeight: -(SCRATCH_H as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let Ok(hbmp) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            else {
+                let _ = DeleteDC(hdc);
+                return None;
+            };
+            if bits.is_null() {
+                let _ = DeleteObject(hbmp.into());
+                let _ = DeleteDC(hdc);
+                return None;
+            }
+            let orig_bmp = SelectObject(hdc, hbmp.into());
+            let _ = SetBkMode(hdc, TRANSPARENT);
+            Some(Self {
+                hdc,
+                hbmp,
+                orig_bmp,
+                orig_font: None,
+                bits: bits.cast::<u32>(),
+                fonts: HashMap::new(),
+                glyphs: HashMap::new(),
+            })
+        }
+    }
+
+    fn font_for(&mut self, role: FontRole, px: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+        use windows::Win32::Graphics::Gdi::{
+            ANTIALIASED_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
+            FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
+        };
+        use windows::core::PCWSTR;
+        if let Some(&f) = self.fonts.get(&(role, px)) {
+            return f;
+        }
+        let (face, weight) = match role {
+            FontRole::Title => ("Segoe UI Variable Display", FW_BOLD.0 as i32),
+            FontRole::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32),
+            FontRole::UiMed => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32),
+            FontRole::UiReg => ("Segoe UI Variable Text", FW_NORMAL.0 as i32),
+            FontRole::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32),
+            FontRole::MonoReg => ("Cascadia Mono", FW_NORMAL.0 as i32),
+        };
+        let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+        let hfont = unsafe {
+            CreateFontW(
+                -px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(ANTIALIASED_QUALITY.0),
+                0,
+                PCWSTR(wide.as_ptr()),
+            )
+        };
+        self.fonts.insert((role, px), hfont);
+        hfont
+    }
+
+    fn rasterize(&mut self, role: FontRole, px: i32, text: &str) -> &CachedText {
+        let key = (role, px, text.to_owned());
+        if self.glyphs.len() > 768 && !self.glyphs.contains_key(&key) {
+            self.glyphs.clear();
+        }
+        if !self.glyphs.contains_key(&key) {
+            let g = self.rasterize_uncached(role, px, text);
+            self.glyphs.insert(key.clone(), g);
+        }
+        self.glyphs.get(&key).expect("just inserted")
+    }
+
+    fn rasterize_uncached(&mut self, role: FontRole, px: i32, text: &str) -> CachedText {
+        use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
+        use windows::Win32::Graphics::Gdi::{
+            DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GdiFlush,
+            GetTextExtentPoint32W, SelectObject, SetTextColor,
+        };
+        let hfont = self.font_for(role, px);
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return CachedText {
+                w: 0,
+                h: px.max(1) as usize,
+                alpha: Vec::new(),
+            };
+        }
+        unsafe {
+            let prev = SelectObject(self.hdc, hfont.into());
+            if self.orig_font.is_none() && !prev.is_invalid() {
+                self.orig_font = Some(prev);
+            }
+            let mut sz = SIZE::default();
+            let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
+            let w = (sz.cx as usize + 6).min(SCRATCH_W);
+            let h = (sz.cy as usize + 4).max(px.max(1) as usize).min(SCRATCH_H);
+            let slice = std::slice::from_raw_parts_mut(self.bits, SCRATCH_W * h);
+            for y in 0..h {
+                slice[y * SCRATCH_W..y * SCRATCH_W + w].fill(0);
+            }
+            SetTextColor(self.hdc, COLORREF(0x00FF_FFFF));
+            let mut rc = RECT {
+                left: 1,
+                top: 1,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            let _ = DrawTextW(
+                self.hdc,
+                &mut wide,
+                &mut rc,
+                DT_LEFT | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX,
+            );
+            let _ = GdiFlush();
+            let mut alpha = vec![0u8; w * h];
+            for y in 0..h {
+                let srow = &slice[y * SCRATCH_W..y * SCRATCH_W + w];
+                let drow = &mut alpha[y * w..(y + 1) * w];
+                for x in 0..w {
+                    drow[x] = ((srow[x] >> 8) & 0xFF) as u8;
+                }
+            }
+            CachedText { w, h, alpha }
+        }
+    }
+}
+
+pub struct LauncherRenderer {
+    pub pixels: Vec<u32>,
+    pub w: usize,
+    pub h: usize,
+    #[cfg(windows)]
+    text: Option<TextCache>,
+}
+
+impl LauncherRenderer {
+    pub fn new() -> Self {
+        let w = BASE_W as usize;
+        let h = BASE_H as usize;
+        Self {
+            pixels: vec![0u32; w * h],
+            w,
+            h,
+            #[cfg(windows)]
+            text: TextCache::new(),
+        }
+    }
+
+    /// Renders the complete Vice Glass Desktop Setup Launcher into `self.pixels` and updates
+    /// `state.hit_rects`. When `draw_path_text` is true (used for headless PNG snapshots), also
+    /// draws the Larp folder path inside the path box where the native Win32 `EDIT` sits live.
+    pub fn render(&mut self, state: &mut LauncherState, draw_path_text: bool) {
+        state.hit_rects.clear();
+
+        // 1. Base Vice Glass Window Surface (#090B10) + Sidebar (#0C0F17) + Top Signature Hairline
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rect(0, 0, BASE_W, BASE_H, theme::BASE_GLASS_SOLID);
+            // Subtle ambient top radial cyan/magenta atmospheric tint (ultra-subtle 4% glow)
+            c.fill_rounded_rect(
+                CONTENT_X + 20,
+                -40,
+                320,
+                140,
+                70,
+                Rgba::new(0, 240, 255, 9),
+            );
+            c.fill_rounded_rect(
+                BASE_W - 260,
+                -30,
+                280,
+                140,
+                70,
+                Rgba::new(168, 85, 247, 8),
+            );
+            // Sidebar rail
+            c.fill_rect(0, TOPBAR_H, SIDEBAR_W, BASE_H - TOPBAR_H, theme::SIDEBAR_BG);
+            c.fill_rect(SIDEBAR_W, TOPBAR_H, 1, BASE_H - TOPBAR_H, theme::BORDER_SUBTLE);
+            // Top bar surface & separator
+            c.fill_rect(0, 0, BASE_W, TOPBAR_H, Rgba::new(11, 14, 22, 255));
+            c.fill_rect(0, TOPBAR_H - 1, BASE_W, 1, theme::BORDER_SUBTLE);
+            // Signature 2px Cyan -> Violet -> Magenta top accent line
+            c.draw_top_accent_line(
+                0,
+                0,
+                BASE_W,
+                2,
+                0,
+                theme::ACCENT_CYAN,
+                theme::ACCENT_VIOLET,
+                theme::ACCENT_MAGENTA,
+            );
+        }
+
+        // 2. Top Bar: M0 emblem + Title + version pill + Update Pill + Min/Close buttons
+        self.draw_topbar(state);
+
+        // 3. Left Navigation Rail (164px)
+        self.draw_sidebar(state);
+
+        // 4. Active Content View
+        match state.active_tab {
+            NavTab::Dashboard => self.draw_dashboard(state, draw_path_text),
+            NavTab::Keybinds => self.draw_keybinds(state),
+            NavTab::Settings => self.draw_settings(state),
+        }
+
+        // 5. Collapsible Activity Log Terminal Drawer (overlays bottom of content pane cleanly)
+        if state.drawer_t > 0.02 {
+            self.draw_activity_drawer(state);
+        }
+
+        // 6. Glassmorphic Uninstall Confirmation Modal
+        if state.modal_t > 0.02 {
+            self.draw_uninstall_modal(state);
+        }
+
+        // Outer subtle 1px border around frameless window
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.stroke_rounded_rect(0, 0, BASE_W, BASE_H, 10, theme::BORDER_MEDIUM);
+        }
+    }
+
+    fn draw_topbar(&mut self, state: &mut LauncherState) {
+        self.blit_premul(16, 10, TOP_BADGE_SZ, TOP_BADGE_SZ, m0_badge_pixels_28());
+
+        self.draw_text(
+            52,
+            13,
+            230,
+            FontRole::Title,
+            15,
+            "M0 MOD MENU",
+            theme::TEXT_PRIMARY,
+        );
+        let title_w = self.measure(FontRole::Title, 15, "M0 MOD MENU");
+        let ver_txt = format!("v{APP_VERSION}");
+        let vw = self.measure(FontRole::MonoBold, 11, &ver_txt) + 12;
+        let vx = 52 + title_w + 8;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(vx, 15, vw, 18, 9, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(vx, 15, vw, 18, 9, theme::BORDER_MEDIUM);
+        }
+        self.draw_text(
+            vx + 6,
+            17,
+            vx + vw - 3,
+            FontRole::MonoBold,
+            11,
+            &ver_txt,
+            theme::TEXT_MUTED,
+        );
+
+        // Minimize & Close window controls (rightmost 76px)
+        let close_rc = UiRect::new(BASE_W - 40, 8, 32, 32);
+        let min_rc = UiRect::new(BASE_W - 76, 8, 32, 32);
+        state.hit_rects.push((min_rc, HitId::BtnMinimize));
+        state.hit_rects.push((close_rc, HitId::BtnClose));
+
+        let min_hov = state.hover_id == HitId::BtnMinimize;
+        let close_hov = state.hover_id == HitId::BtnClose;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if min_hov {
+                c.fill_rounded_rect(min_rc.x, min_rc.y, min_rc.w, min_rc.h, 8, Rgba::new(255, 255, 255, 18));
+            }
+            if close_hov {
+                c.fill_rounded_rect(close_rc.x, close_rc.y, close_rc.w, close_rc.h, 8, Rgba::new(239, 68, 68, 210));
+            }
+            // Minimize dash
+            c.fill_rect(
+                min_rc.x + 11,
+                min_rc.y + 16,
+                10,
+                2,
+                if min_hov { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+            );
+            // Close X (crisp diagonal pixels)
+            let xcol = if close_hov { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED };
+            for i in 0..9 {
+                c.fill_rect(close_rc.x + 12 + i, close_rc.y + 12 + i, 2, 2, xcol);
+                c.fill_rect(close_rc.x + 20 - i, close_rc.y + 12 + i, 2, 2, xcol);
+            }
+        }
+
+        // Interactive Update Status Pill
+        let (upd_txt, upd_col, upd_bg) = match &state.update_state {
+            UpdateState::Idle => (
+                "Check Updates".to_owned(),
+                theme::TEXT_SECONDARY,
+                theme::SURFACE_CARD,
+            ),
+            UpdateState::Checking => (
+                "Checking GitHub...".to_owned(),
+                theme::ACCENT_CYAN,
+                with_alpha(theme::ACCENT_CYAN, 24),
+            ),
+            UpdateState::UpToDate { latest_tag } => (
+                format!("Up to date ({latest_tag})"),
+                theme::SEMANTIC_SUCCESS,
+                Rgba::new(16, 185, 129, 26),
+            ),
+            UpdateState::UpdateAvailable { latest_tag, .. } => (
+                format!("Update {latest_tag} Available"),
+                theme::SEMANTIC_WARNING,
+                Rgba::new(245, 158, 11, 36),
+            ),
+            UpdateState::Offline(_) => (
+                "Offline — Retry".to_owned(),
+                theme::TEXT_MUTED,
+                theme::SURFACE_CARD,
+            ),
+        };
+        let uw = (self.measure(FontRole::MonoBold, 11, &upd_txt) + 28).clamp(112, 214);
+        let upd_rc = UiRect::new(min_rc.x - uw - 12, 11, uw, 26);
+        state.hit_rects.push((upd_rc, HitId::BtnUpdatePill));
+        let upd_hov = state.hover_id == HitId::BtnUpdatePill;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(upd_rc.x, upd_rc.y, upd_rc.w, upd_rc.h, 13, upd_bg);
+            c.stroke_rounded_rect(
+                upd_rc.x,
+                upd_rc.y,
+                upd_rc.w,
+                upd_rc.h,
+                13,
+                with_alpha(upd_col, if upd_hov { 200 } else { 105 }),
+            );
+            c.fill_circle_aa(
+                (upd_rc.x + 11) as f32,
+                (upd_rc.y + 13) as f32,
+                3.0,
+                upd_col,
+            );
+        }
+        self.draw_text(
+            upd_rc.x + 20,
+            upd_rc.y + 6,
+            upd_rc.x + upd_rc.w - 6,
+            FontRole::MonoBold,
+            11,
+            &upd_txt,
+            upd_col,
+        );
+    }
+
+    fn draw_sidebar(&mut self, state: &mut LauncherState) {
+        let nav_top = TOPBAR_H + 16;
+        let nav_h = 38;
+        let nav_gap = 6;
+        let nav_x = 12;
+        let nav_w = SIDEBAR_W - 24;
+
+        // Smooth vertically damped active indicator pill
+        let pill_y = nav_top as f32 + state.nav_pill_y * (nav_h + nav_gap) as f32;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                nav_x,
+                pill_y.round() as i32,
+                nav_w,
+                nav_h,
+                theme::RADIUS_CONTROL,
+                theme::ROW_ACTIVE_TINT,
+            );
+            c.stroke_rounded_rect(
+                nav_x,
+                pill_y.round() as i32,
+                nav_w,
+                nav_h,
+                theme::RADIUS_CONTROL,
+                Rgba::new(0, 240, 255, 76),
+            );
+            c.draw_glow_left_bar(nav_x + 1, pill_y.round() as i32, nav_h, theme::ACCENT_CYAN);
+        }
+
+        let items = [
+            (NavTab::Dashboard, HitId::NavDashboard, "Dashboard"),
+            (NavTab::Keybinds, HitId::NavKeybinds, "Keybinds"),
+            (NavTab::Settings, HitId::NavSettings, "Settings"),
+        ];
+        for (idx, (tab, hit, label)) in items.iter().enumerate() {
+            let iy = nav_top + idx as i32 * (nav_h + nav_gap);
+            let rc = UiRect::new(nav_x, iy, nav_w, nav_h);
+            state.hit_rects.push((rc, *hit));
+            let active = state.active_tab == *tab;
+            let hovered = state.hover_id == *hit;
+            if hovered && !active {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    theme::RADIUS_CONTROL,
+                    Rgba::new(255, 255, 255, 10),
+                );
+            }
+            let ic_col = if active {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_MUTED
+            };
+            self.draw_nav_icon(*tab, rc.x + 14, rc.y + 12, ic_col);
+            self.draw_text(
+                rc.x + 36,
+                rc.y + 10,
+                rc.x + rc.w - 18,
+                if active { FontRole::UiBold } else { FontRole::UiMed },
+                14,
+                label,
+                if active {
+                    theme::TEXT_PRIMARY
+                } else if hovered {
+                    theme::TEXT_SECONDARY
+                } else {
+                    theme::TEXT_MUTED
+                },
+            );
+            if *tab == NavTab::Keybinds && state.keys_dirty {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, theme::SEMANTIC_WARNING);
+            }
+        }
+
+        // Sidebar Creator & Support Card (Moiz Chouhan • buymeacoffee.com/m012)
+        let sup_rc = UiRect::new(12, BASE_H - 124, SIDEBAR_W - 24, 62);
+        state.hit_rects.push((sup_rc, HitId::BtnSupportCreator));
+        let sup_hov = state.hover_id == HitId::BtnSupportCreator;
+        let sup_prs = state.pressed_id == HitId::BtnSupportCreator;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                sup_rc.x,
+                sup_rc.y,
+                sup_rc.w,
+                sup_rc.h,
+                theme::RADIUS_CONTROL,
+                if sup_prs {
+                    Rgba::new(245, 158, 11, 38)
+                } else if sup_hov {
+                    Rgba::new(245, 158, 11, 24)
+                } else {
+                    theme::SURFACE_WELL
+                },
+            );
+            c.stroke_rounded_rect(
+                sup_rc.x,
+                sup_rc.y,
+                sup_rc.w,
+                sup_rc.h,
+                theme::RADIUS_CONTROL,
+                if sup_hov || sup_prs {
+                    with_alpha(theme::SEMANTIC_WARNING, 185)
+                } else {
+                    with_alpha(theme::SEMANTIC_WARNING, 66)
+                },
+            );
+            c.fill_circle_aa(
+                (sup_rc.x + 12) as f32,
+                (sup_rc.y + 14) as f32,
+                2.5,
+                theme::SEMANTIC_WARNING,
+            );
+        }
+        self.draw_text(
+            sup_rc.x + 20,
+            sup_rc.y + 8,
+            sup_rc.x + sup_rc.w - 8,
+            FontRole::MonoBold,
+            9,
+            "CREATED BY",
+            theme::TEXT_MUTED,
+        );
+        self.draw_text(
+            sup_rc.x + 10,
+            sup_rc.y + 22,
+            sup_rc.x + sup_rc.w - 8,
+            FontRole::UiBold,
+            13,
+            m0_mod_menu::updater::CREATOR_NAME,
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            sup_rc.x + 10,
+            sup_rc.y + 42,
+            sup_rc.x + sup_rc.w - 6,
+            FontRole::MonoBold,
+            10,
+            "★ Buy Me a Coffee ↗",
+            theme::SEMANTIC_WARNING,
+        );
+
+        // Bottom Sidebar Utility: Activity Log drawer toggle button
+        let log_rc = UiRect::new(12, BASE_H - 52, SIDEBAR_W - 24, 36);
+        state.hit_rects.push((log_rc, HitId::BtnActivityLog));
+        let log_hov = state.hover_id == HitId::BtnActivityLog;
+        let log_open = state.log_drawer_open;
+        let dot_col = if state.download.active {
+            theme::ACCENT_CYAN
+        } else if state.log_unread_error {
+            theme::SEMANTIC_DANGER
+        } else if log_open {
+            theme::SEMANTIC_SUCCESS
+        } else {
+            theme::TEXT_MUTED
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                log_rc.x,
+                log_rc.y,
+                log_rc.w,
+                log_rc.h,
+                theme::RADIUS_CONTROL,
+                if log_open {
+                    with_alpha(theme::ACCENT_CYAN, 26)
+                } else if log_hov {
+                    Rgba::new(26, 32, 48, 255)
+                } else {
+                    theme::SURFACE_CARD
+                },
+            );
+            c.stroke_rounded_rect(
+                log_rc.x,
+                log_rc.y,
+                log_rc.w,
+                log_rc.h,
+                theme::RADIUS_CONTROL,
+                if log_open || log_hov {
+                    theme::BORDER_HOVER_CYAN
+                } else {
+                    theme::BORDER_SUBTLE
+                },
+            );
+            let pulse = if state.download.active || state.log_unread_error {
+                0.65 + 0.35 * (state.anim_clock * 5.0).sin()
+            } else {
+                1.0
+            };
+            c.fill_circle_aa(
+                (log_rc.x + 14) as f32,
+                (log_rc.y + 18) as f32,
+                3.2,
+                scale_alpha(dot_col, pulse),
+            );
+        }
+        self.draw_text(
+            log_rc.x + 25,
+            log_rc.y + 10,
+            log_rc.x + log_rc.w - 30,
+            FontRole::UiMed,
+            13,
+            "Activity Log",
+            if log_open {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        let cnt_txt = format!("{}", state.logs.len().min(99));
+        self.draw_text_right(
+            log_rc.x + log_rc.w - 10,
+            log_rc.y + 11,
+            log_rc.x + 90,
+            FontRole::MonoBold,
+            11,
+            &cnt_txt,
+            theme::TEXT_MUTED,
+        );
+    }
+
+    fn draw_nav_icon(&mut self, tab: NavTab, x: i32, y: i32, col: Rgba) {
+        let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+        match tab {
+            NavTab::Dashboard => {
+                // 2x2 crisp Bento grid icon
+                c.fill_rounded_rect(x, y, 6, 6, 2, col);
+                c.fill_rounded_rect(x + 8, y, 6, 6, 2, with_alpha(col, 150));
+                c.fill_rounded_rect(x, y + 8, 6, 6, 2, with_alpha(col, 150));
+                c.fill_rounded_rect(x + 8, y + 8, 6, 6, 2, col);
+            }
+            NavTab::Keybinds => {
+                // Stylized keycap icon
+                c.stroke_rounded_rect(x, y + 1, 14, 12, 3, col);
+                c.fill_rect(x + 4, y + 5, 6, 2, col);
+                c.fill_rect(x + 3, y + 9, 8, 2, with_alpha(col, 150));
+            }
+            NavTab::Settings => {
+                // 2 slider rails icon
+                c.fill_rect(x, y + 3, 14, 2, with_alpha(col, 130));
+                c.fill_circle_aa((x + 10) as f32, (y + 4) as f32, 2.6, col);
+                c.fill_rect(x, y + 10, 14, 2, with_alpha(col, 130));
+                c.fill_circle_aa((x + 4) as f32, (y + 11) as f32, 2.6, col);
+            }
+        }
+    }
+
+    fn draw_dashboard(&mut self, state: &mut LauncherState, draw_path_text: bool) {
+        let pad = 20;
+        let cx = CONTENT_X + pad;
+        let cw = CONTENT_W - pad * 2; // 576px
+
+        // =========================================================================
+        // 1. HARDWARE & AUTO-TUNE BENTO CARD (y = 64..204, h = 140)
+        // =========================================================================
+        let hw_y = 64;
+        let hw_h = 140;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, hw_y, cw, hw_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(cx, hw_y, cw, hw_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+        }
+        self.draw_text(
+            cx + 16,
+            hw_y + 13,
+            cx + 250,
+            FontRole::MonoBold,
+            11,
+            "HARDWARE & AUTO-TUNE",
+            theme::TEXT_MUTED,
+        );
+        let tier_badge = format!("AUTO-TUNE  •  {}", state.hw.tuning_tier_label());
+        let tbw = (self.measure(FontRole::MonoBold, 11, &tier_badge) + 18).min(320);
+        let tbx = cx + cw - tbw - 14;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                tbx,
+                hw_y + 10,
+                tbw,
+                20,
+                10,
+                with_alpha(theme::ACCENT_CYAN, 26),
+            );
+            c.stroke_rounded_rect(
+                tbx,
+                hw_y + 10,
+                tbw,
+                20,
+                10,
+                with_alpha(theme::ACCENT_CYAN, 95),
+            );
+        }
+        self.draw_text(
+            tbx + 9,
+            hw_y + 13,
+            tbx + tbw - 6,
+            FontRole::MonoBold,
+            11,
+            &tier_badge,
+            theme::ACCENT_CYAN,
+        );
+
+        // 3 structured stat pills side-by-side
+        let pill_gap = 10;
+        let pill_w = (cw - 32 - pill_gap * 2) / 3;
+        let pill_y = hw_y + 38;
+        let pill_h = 52;
+        let gpu_val = format!(
+            "{} • {}GB",
+            state.hw.short_gpu_name(),
+            state.hw.vram_gb_rounded()
+        );
+        let cpu_raw = state.hw.short_cpu_name();
+        let cpu_trim = cpu_raw
+            .strip_prefix("AMD ")
+            .or_else(|| cpu_raw.strip_prefix("Intel "))
+            .unwrap_or(&cpu_raw);
+        let cpu_val = format!(
+            "{cpu_trim} • {}GB",
+            state.hw.total_ram_gb_rounded()
+        );
+        let disp_val = format!(
+            "{}×{} @ {}Hz",
+            state.hw.display_w, state.hw.display_h, state.hw.display_hz
+        );
+        let stats = [
+            ("GPU", gpu_val.as_str(), theme::ACCENT_CYAN),
+            ("CPU & RAM", cpu_val.as_str(), theme::ACCENT_VIOLET),
+            ("DISPLAY", disp_val.as_str(), theme::ACCENT_MAGENTA),
+        ];
+        for (i, (lbl, val, dot)) in stats.iter().enumerate() {
+            let px = cx + 16 + i as i32 * (pill_w + pill_gap);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(px, pill_y, pill_w, pill_h, 8, theme::SURFACE_WELL);
+                c.stroke_rounded_rect(px, pill_y, pill_w, pill_h, 8, theme::BORDER_SUBTLE);
+                c.fill_circle_aa((px + 12) as f32, (pill_y + 14) as f32, 2.6, *dot);
+            }
+            self.draw_text(
+                px + 20,
+                pill_y + 8,
+                px + pill_w - 8,
+                FontRole::MonoBold,
+                10,
+                lbl,
+                theme::TEXT_MUTED,
+            );
+            let val_px = if self.measure(FontRole::MonoBold, 12, val) > pill_w - 18 {
+                11
+            } else {
+                12
+            };
+            self.draw_text(
+                px + 10,
+                pill_y + 26,
+                px + pill_w - 8,
+                FontRole::MonoBold,
+                val_px,
+                val,
+                theme::TEXT_PRIMARY,
+            );
+        }
+
+        // Highlighted Active Plan Strip
+        let plan_y = hw_y + 100;
+        let plan_h = 28;
+        let plan_txt = format!(
+            "ACTIVE PLAN: {} + {} FG {}x  •  {} VRAM  •  {}",
+            state.hw.recommended_upscaler().to_ascii_uppercase(),
+            state.hw.recommended_frame_generator().to_ascii_uppercase(),
+            state.hw.max_native_fg_mult(),
+            state.hw.recommended_alias_share().name(),
+            state.hw.recommended_console_hint()
+        );
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                cx + 16,
+                plan_y,
+                cw - 32,
+                plan_h,
+                7,
+                Rgba::new(16, 185, 129, 24),
+            );
+            c.stroke_rounded_rect(
+                cx + 16,
+                plan_y,
+                cw - 32,
+                plan_h,
+                7,
+                Rgba::new(16, 185, 129, 86),
+            );
+            c.fill_circle_aa(
+                (cx + 28) as f32,
+                (plan_y + 14) as f32,
+                3.0,
+                theme::SEMANTIC_SUCCESS,
+            );
+        }
+        self.draw_text(
+            cx + 38,
+            plan_y + 7,
+            cx + cw - 22,
+            FontRole::MonoBold,
+            11,
+            &plan_txt,
+            theme::SEMANTIC_SUCCESS,
+        );
+
+        // =========================================================================
+        // 2. GAME DIRECTORY DROPZONE (y = 216..312, h = 96)
+        // =========================================================================
+        let dz_y = 216;
+        let dz_h = 96;
+        let dz_border = if state.dropzone_hover {
+            theme::ACCENT_CYAN
+        } else if state.path_valid {
+            Rgba::new(255, 255, 255, 34)
+        } else {
+            with_alpha(theme::SEMANTIC_WARNING, 128)
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                cx,
+                dz_y,
+                cw,
+                dz_h,
+                theme::RADIUS_CARD,
+                if state.dropzone_hover {
+                    Rgba::new(0, 240, 255, 18)
+                } else {
+                    theme::SURFACE_CARD
+                },
+            );
+            c.stroke_rounded_rect_dashed(cx, dz_y, cw, dz_h, theme::RADIUS_CARD, dz_border);
+            // Input well behind native Win32 EDIT control
+            c.fill_rounded_rect(
+                PATH_EDIT_X - 6,
+                PATH_EDIT_Y - 4,
+                PATH_EDIT_W + 12,
+                PATH_EDIT_H + 8,
+                theme::RADIUS_CONTROL,
+                theme::SURFACE_WELL,
+            );
+            c.stroke_rounded_rect(
+                PATH_EDIT_X - 6,
+                PATH_EDIT_Y - 4,
+                PATH_EDIT_W + 12,
+                PATH_EDIT_H + 8,
+                theme::RADIUS_CONTROL,
+                theme::BORDER_MEDIUM,
+            );
+        }
+        self.draw_text(
+            cx + 16,
+            dz_y + 11,
+            cx + 240,
+            FontRole::MonoBold,
+            11,
+            "LARP FOLDER (DRAG & DROP)",
+            theme::TEXT_MUTED,
+        );
+        let (st_txt, st_col) = if state.path_valid {
+            if state.already_installed {
+                ("✓ Valid Larp Folder • Ready to Update", theme::SEMANTIC_SUCCESS)
+            } else {
+                ("✓ Valid Larp Folder • Ready to Install", theme::SEMANTIC_SUCCESS)
+            }
+        } else {
+            ("Select Larp folder containing bin\\larp.exe", theme::SEMANTIC_WARNING)
+        };
+        self.draw_text_right(
+            cx + cw - 16,
+            dz_y + 11,
+            cx + 210,
+            FontRole::MonoBold,
+            11,
+            st_txt,
+            st_col,
+        );
+
+        if draw_path_text {
+            let shown = if state.larp_path_text.is_empty() {
+                "D:\\Games\\GTA VI\\Larp"
+            } else {
+                state.larp_path_text.as_str()
+            };
+            self.draw_text(
+                PATH_EDIT_X + 2,
+                PATH_EDIT_Y + 5,
+                PATH_EDIT_X + PATH_EDIT_W - 4,
+                FontRole::MonoReg,
+                13,
+                shown,
+                theme::TEXT_PRIMARY,
+            );
+        }
+
+        // Sleek Browse button right of input well (aligned flush to card inner right margin)
+        let browse_w = 88;
+        let browse_x = cx + cw - 16 - browse_w;
+        let browse_rc = UiRect::new(browse_x, PATH_EDIT_Y - 4, browse_w, PATH_EDIT_H + 8);
+        state.hit_rects.push((browse_rc, HitId::BtnBrowse));
+        self.draw_glass_button(
+            browse_rc,
+            "Browse",
+            theme::ACCENT_CYAN,
+            state.hover_id == HitId::BtnBrowse,
+            state.pressed_id == HitId::BtnBrowse,
+        );
+
+        self.draw_text(
+            cx + 16,
+            dz_y + 73,
+            cx + cw - 16,
+            FontRole::UiReg,
+            11,
+            "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini.",
+            theme::TEXT_MUTED,
+        );
+
+        // =========================================================================
+        // 3. PRESET & DIRECT LAUNCH BENTO PAIR (y = 324..426, h = 102)
+        // =========================================================================
+        let row3_y = 324;
+        let row3_h = 102;
+        let left_w = 356;
+        let right_x = cx + left_w + 12;
+        let right_w = cw - left_w - 12; // 208px
+
+        // Left: Performance Preset Selector Card
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, row3_y, left_w, row3_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(
+                cx,
+                row3_y,
+                left_w,
+                row3_h,
+                theme::RADIUS_CARD,
+                if state.preset_dirty {
+                    with_alpha(theme::SEMANTIC_WARNING, 130)
+                } else {
+                    theme::BORDER_SUBTLE
+                },
+            );
+        }
+        self.draw_text(
+            cx + 14,
+            row3_y + 11,
+            cx + left_w - 14,
+            FontRole::MonoBold,
+            11,
+            if state.preset_dirty {
+                "PERFORMANCE PRESET  •  UNSAVED"
+            } else {
+                "PERFORMANCE PRESET"
+            },
+            if state.preset_dirty {
+                theme::SEMANTIC_WARNING
+            } else {
+                theme::TEXT_MUTED
+            },
+        );
+        let prev_rc = UiRect::new(cx + 14, row3_y + 34, 28, 32);
+        let name_rc = UiRect::new(cx + 46, row3_y + 34, 198, 32);
+        let next_rc = UiRect::new(cx + 248, row3_y + 34, 28, 32);
+        let apply_rc = UiRect::new(cx + 282, row3_y + 34, 60, 32);
+        state.hit_rects.push((prev_rc, HitId::BtnPresetPrev));
+        state.hit_rects.push((name_rc, HitId::BtnPresetName));
+        state.hit_rects.push((next_rc, HitId::BtnPresetNext));
+        state.hit_rects.push((apply_rc, HitId::BtnPresetApply));
+
+        self.draw_glass_button(
+            prev_rc,
+            "‹",
+            theme::ACCENT_CYAN,
+            state.hover_id == HitId::BtnPresetPrev,
+            state.pressed_id == HitId::BtnPresetPrev,
+        );
+        self.draw_glass_button(
+            name_rc,
+            state.selected_preset.name(),
+            if state.preset_dirty {
+                theme::SEMANTIC_WARNING
+            } else {
+                theme::TEXT_SECONDARY
+            },
+            state.hover_id == HitId::BtnPresetName,
+            state.pressed_id == HitId::BtnPresetName,
+        );
+        self.draw_glass_button(
+            next_rc,
+            "›",
+            theme::ACCENT_CYAN,
+            state.hover_id == HitId::BtnPresetNext,
+            state.pressed_id == HitId::BtnPresetNext,
+        );
+        self.draw_glass_button(
+            apply_rc,
+            if state.preset_dirty { "Apply*" } else { "Apply" },
+            if state.preset_dirty {
+                theme::SEMANTIC_WARNING
+            } else {
+                theme::SEMANTIC_SUCCESS
+            },
+            state.hover_id == HitId::BtnPresetApply,
+            state.pressed_id == HitId::BtnPresetApply,
+        );
+        let summary = state.selected_preset.summary();
+        let sum_px = if self.measure(FontRole::UiReg, 11, summary) > left_w - 28 {
+            10
+        } else {
+            11
+        };
+        self.draw_text(
+            cx + 14,
+            row3_y + 74,
+            cx + left_w - 12,
+            FontRole::UiReg,
+            sum_px,
+            summary,
+            theme::TEXT_MUTED,
+        );
+
+        // Right: Direct Game Launcher Card (Series X / Series S)
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                right_x,
+                row3_y,
+                right_w,
+                row3_h,
+                theme::RADIUS_CARD,
+                theme::SURFACE_CARD,
+            );
+            c.stroke_rounded_rect(
+                right_x,
+                row3_y,
+                right_w,
+                row3_h,
+                theme::RADIUS_CARD,
+                theme::BORDER_SUBTLE,
+            );
+        }
+        self.draw_text(
+            right_x + 14,
+            row3_y + 11,
+            right_x + right_w - 14,
+            FontRole::MonoBold,
+            11,
+            "DIRECT LAUNCH",
+            theme::TEXT_MUTED,
+        );
+        let lx_rc = UiRect::new(right_x + 12, row3_y + 34, (right_w - 30) / 2, 32);
+        let ls_rc = UiRect::new(lx_rc.x + lx_rc.w + 6, row3_y + 34, (right_w - 30) / 2, 32);
+        state.hit_rects.push((lx_rc, HitId::BtnLaunchX));
+        state.hit_rects.push((ls_rc, HitId::BtnLaunchS));
+        self.draw_glass_button(
+            lx_rc,
+            "▶ Series X",
+            if state.path_valid {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_MUTED
+            },
+            state.hover_id == HitId::BtnLaunchX,
+            state.pressed_id == HitId::BtnLaunchX,
+        );
+        self.draw_glass_button(
+            ls_rc,
+            "▶ Series S",
+            if state.path_valid {
+                theme::ACCENT_MAGENTA
+            } else {
+                theme::TEXT_MUTED
+            },
+            state.hover_id == HitId::BtnLaunchS,
+            state.pressed_id == HitId::BtnLaunchS,
+        );
+        self.draw_text(
+            right_x + 14,
+            row3_y + 74,
+            right_x + right_w - 12,
+            FontRole::UiReg,
+            11,
+            "Or use series-x / s.cmd",
+            theme::TEXT_MUTED,
+        );
+
+        // =========================================================================
+        // 4. PRIMARY ACTION & DEDICATED DOWNLOAD PROGRESS DOCK (y = 438..540)
+        // =========================================================================
+        let dock_y = 438;
+        if state.download.active {
+            let dock_h = 84;
+            let frac = state.dl_progress_t.clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round() as u32;
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(cx, dock_y, cw, dock_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+                c.stroke_rounded_rect(
+                    cx,
+                    dock_y,
+                    cw,
+                    dock_h,
+                    theme::RADIUS_CARD,
+                    with_alpha(theme::ACCENT_CYAN, 115),
+                );
+                let pulse = 0.65 + 0.35 * (state.anim_clock * 5.0).sin();
+                c.fill_circle_aa(
+                    (cx + 22) as f32,
+                    (dock_y + 22) as f32,
+                    4.0,
+                    scale_alpha(theme::ACCENT_CYAN, pulse),
+                );
+                // Full-width gradient progress track (8px high)
+                let bx = cx + 16;
+                let by = dock_y + 40;
+                let bw = cw - 32;
+                c.fill_rounded_rect(bx, by, bw, 8, 4, theme::SURFACE_WELL);
+                let fill_w = ((bw as f32) * frac).round() as i32;
+                if fill_w >= 4 {
+                    c.fill_rounded_h_gradient_3(
+                        bx,
+                        by,
+                        fill_w,
+                        8,
+                        4,
+                        theme::ACCENT_CYAN,
+                        theme::ACCENT_VIOLET,
+                        theme::ACCENT_MAGENTA,
+                    );
+                }
+            }
+            let stage_title = if state.download.stage.eq_ignore_ascii_case("Extracting") {
+                "Verifying CRC-32 & Extracting DLSS 5 Neural Engine..."
+            } else {
+                "Downloading DLSS 5 Neural Engine Runtime..."
+            };
+            self.draw_text(
+                cx + 34,
+                dock_y + 13,
+                cx + cw - 70,
+                FontRole::UiBold,
+                13,
+                stage_title,
+                theme::TEXT_PRIMARY,
+            );
+            let pct_s = format!("{pct}%");
+            self.draw_text_right(
+                cx + cw - 16,
+                dock_y + 13,
+                cx + cw - 90,
+                FontRole::MonoBold,
+                14,
+                &pct_s,
+                theme::ACCENT_CYAN,
+            );
+            let done_mb = state.download.done_bytes as f64 / (1024.0 * 1024.0);
+            let tot_mb = if state.download.total_bytes > 0 {
+                state.download.total_bytes as f64 / (1024.0 * 1024.0)
+            } else {
+                116.3
+            };
+            let mb_txt = format!("{done_mb:.1} / {tot_mb:.1} MB");
+            self.draw_text(
+                cx + 16,
+                dock_y + 57,
+                cx + 260,
+                FontRole::MonoReg,
+                12,
+                &mb_txt,
+                theme::TEXT_SECONDARY,
+            );
+            let rate_txt = if state.download.stage.eq_ignore_ascii_case("Extracting") {
+                "CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
+            } else if state.download.speed_mbps > 0.05 {
+                format!(
+                    "{:.1} MB/s  •  ETA {}s",
+                    state.download.speed_mbps, state.download.eta_secs
+                )
+            } else {
+                "Connecting to GitHub CDN...".to_owned()
+            };
+            self.draw_text_right(
+                cx + cw - 16,
+                dock_y + 57,
+                cx + 230,
+                FontRole::MonoReg,
+                12,
+                &rate_txt,
+                theme::TEXT_MUTED,
+            );
+        } else {
+            let pri_w = 368;
+            let pri_rc = UiRect::new(cx, dock_y, pri_w, 48);
+            let dl_rc = UiRect::new(cx + pri_w + 12, dock_y, cw - pri_w - 12, 48);
+            state.hit_rects.push((pri_rc, HitId::BtnInstallPrimary));
+            state.hit_rects.push((dl_rc, HitId::BtnDlss5));
+
+            let pri_hov = state.hover_id == HitId::BtnInstallPrimary;
+            let pri_prs = state.pressed_id == HitId::BtnInstallPrimary;
+            let pri_label = if state.already_installed {
+                "UPDATE M0 MOD MENU"
+            } else {
+                "INSTALL M0 MOD MENU"
+            };
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                let bright = if pri_prs { 0.85 } else if pri_hov { 1.0 } else { 0.92 };
+                c.fill_rounded_h_gradient_3(
+                    pri_rc.x,
+                    pri_rc.y,
+                    pri_rc.w,
+                    pri_rc.h,
+                    theme::RADIUS_CONTROL,
+                    scale_alpha(theme::ACCENT_CYAN, bright),
+                    scale_alpha(theme::ACCENT_VIOLET, bright),
+                    scale_alpha(theme::ACCENT_MAGENTA, bright),
+                );
+                if pri_hov {
+                    c.stroke_rounded_rect(
+                        pri_rc.x,
+                        pri_rc.y,
+                        pri_rc.w,
+                        pri_rc.h,
+                        theme::RADIUS_CONTROL,
+                        Rgba::new(255, 255, 255, 130),
+                    );
+                }
+            }
+            let plw = self.measure(FontRole::Title, 15, pri_label);
+            self.draw_text(
+                pri_rc.x + ((pri_rc.w - plw) / 2).max(8),
+                pri_rc.y + 15,
+                pri_rc.x + pri_rc.w - 8,
+                FontRole::Title,
+                15,
+                pri_label,
+                Rgba::new(255, 255, 255, 255),
+            );
+
+            let (dl_lbl, dl_accent) = if state.dlss5_ready {
+                ("✓ DLSS 5 Ready", theme::SEMANTIC_SUCCESS)
+            } else {
+                ("Download DLSS 5", theme::ACCENT_CYAN)
+            };
+            self.draw_glass_button(
+                dl_rc,
+                dl_lbl,
+                dl_accent,
+                state.hover_id == HitId::BtnDlss5,
+                state.pressed_id == HitId::BtnDlss5,
+            );
+            self.draw_text(
+                cx + 2,
+                dock_y + 58,
+                cx + cw - 2,
+                FontRole::UiReg,
+                11,
+                "All Boost, Trainer & Live Previews work out of the box. Shift+Click DLSS 5 to import a local folder.",
+                theme::TEXT_MUTED,
+            );
+        }
+    }
+
+    fn draw_keybinds(&mut self, state: &mut LauncherState) {
+        let pad = 20;
+        let cx = CONTENT_X + pad;
+        let cw = CONTENT_W - pad * 2;
+
+        self.draw_text(
+            cx,
+            66,
+            cx + cw,
+            FontRole::Title,
+            18,
+            "Hotkey Matrix",
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            cx,
+            92,
+            cx + cw,
+            FontRole::UiReg,
+            13,
+            "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini.",
+            theme::TEXT_MUTED,
+        );
+
+        let gap = 12;
+        let card_w = (cw - gap * 2) / 3;
+        let card_y = 126;
+        let card_h = 166;
+        let slots = [
+            (
+                1u8,
+                HitId::KeyCardMenu,
+                "M0 BOOST MENU",
+                vk_display_name(state.open_vk),
+                "Open / close Boost overlay",
+                theme::ACCENT_CYAN,
+            ),
+            (
+                2u8,
+                HitId::KeyCardTrainer,
+                "GTA VI TRAINER",
+                vk_display_name(state.trainer_vk),
+                "Open Trainer & Swap",
+                theme::ACCENT_VIOLET,
+            ),
+            (
+                3u8,
+                HitId::KeyCardWaypoint,
+                "WAYPOINT TP",
+                vk_display_name(state.waypoint_vk),
+                "Instant map teleport",
+                theme::ACCENT_MAGENTA,
+            ),
+        ];
+
+        for (i, (slot_id, hit, title, key_name, sub, accent)) in slots.iter().enumerate() {
+            let x = cx + i as i32 * (card_w + gap);
+            let rc = UiRect::new(x, card_y, card_w, card_h);
+            state.hit_rects.push((rc, *hit));
+            let capturing = state.capturing_slot == *slot_id;
+            let hovered = state.hover_id == *hit;
+            let pulse = if capturing {
+                0.55 + 0.45 * (state.anim_clock * 6.0).sin()
+            } else {
+                1.0
+            };
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    theme::RADIUS_CARD,
+                    if capturing {
+                        with_alpha(theme::ACCENT_CYAN, 24)
+                    } else if hovered {
+                        Rgba::new(22, 27, 42, 255)
+                    } else {
+                        theme::SURFACE_CARD
+                    },
+                );
+                c.stroke_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    theme::RADIUS_CARD,
+                    if capturing {
+                        scale_alpha(theme::ACCENT_CYAN, pulse)
+                    } else if hovered {
+                        with_alpha(*accent, 130)
+                    } else {
+                        theme::BORDER_SUBTLE
+                    },
+                );
+                // Top accent pill dot
+                c.fill_circle_aa((rc.x + 16) as f32, (rc.y + 20) as f32, 3.2, *accent);
+
+                // Interactive physical 3D Keycap Pill centered inside card
+                let kw = rc.w - 36;
+                let kh = 52;
+                let kx = rc.x + 18;
+                let ky = rc.y + 52;
+                c.fill_rounded_rect(kx, ky + 3, kw, kh, 10, Rgba::new(5, 7, 12, 230));
+                c.fill_rounded_rect(kx, ky, kw, kh, 10, theme::SURFACE_KEYCAP);
+                c.stroke_rounded_rect(
+                    kx,
+                    ky,
+                    kw,
+                    kh,
+                    10,
+                    if capturing {
+                        scale_alpha(theme::ACCENT_CYAN, pulse)
+                    } else {
+                        with_alpha(*accent, 118)
+                    },
+                );
+                c.fill_rect(kx + 10, ky + 1, kw - 20, 1, Rgba::new(255, 255, 255, 38));
+            }
+            self.draw_text(
+                rc.x + 26,
+                rc.y + 13,
+                rc.x + rc.w - 10,
+                FontRole::MonoBold,
+                11,
+                title,
+                theme::TEXT_MUTED,
+            );
+            let cap_txt = if capturing { "Press any key..." } else { key_name };
+            let cap_px = if capturing { 13 } else { 18 };
+            let cap_role = if capturing {
+                FontRole::UiBold
+            } else {
+                FontRole::MonoBold
+            };
+            let tw = self.measure(cap_role, cap_px, cap_txt);
+            self.draw_text(
+                rc.x + ((rc.w - tw) / 2).max(10),
+                rc.y + 52 + (52 - cap_px) / 2 - 2,
+                rc.x + rc.w - 10,
+                cap_role,
+                cap_px,
+                cap_txt,
+                if capturing {
+                    theme::ACCENT_CYAN
+                } else {
+                    theme::TEXT_PRIMARY
+                },
+            );
+            let sw = self.measure(FontRole::UiReg, 12, sub);
+            self.draw_text(
+                rc.x + ((rc.w - sw) / 2).max(8),
+                rc.y + 124,
+                rc.x + rc.w - 8,
+                FontRole::UiReg,
+                12,
+                sub,
+                theme::TEXT_MUTED,
+            );
+        }
+
+        // Conflict Guard Banner
+        let guard_y = 308;
+        let guard_h = 84;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                cx,
+                guard_y,
+                cw,
+                guard_h,
+                theme::RADIUS_CARD,
+                Rgba::new(245, 158, 11, 20),
+            );
+            c.stroke_rounded_rect(
+                cx,
+                guard_y,
+                cw,
+                guard_h,
+                theme::RADIUS_CARD,
+                Rgba::new(245, 158, 11, 95),
+            );
+            c.draw_warning_icon(cx + 24, guard_y + 26, theme::SEMANTIC_WARNING);
+        }
+        self.draw_text(
+            cx + 42,
+            guard_y + 16,
+            cx + cw - 16,
+            FontRole::UiBold,
+            13,
+            "Built-In Hotkey Conflict Guard",
+            Rgba::new(253, 224, 138, 255),
+        );
+        self.draw_text(
+            cx + 42,
+            guard_y + 38,
+            cx + cw - 16,
+            FontRole::UiReg,
+            12,
+            "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture.",
+            theme::TEXT_SECONDARY,
+        );
+        self.draw_text(
+            cx + 42,
+            guard_y + 56,
+            cx + cw - 16,
+            FontRole::UiReg,
+            12,
+            "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer.",
+            theme::TEXT_MUTED,
+        );
+
+        // Floating Unsaved Changes / Save Keys Bar
+        let bar_y = 468;
+        let bar_h = 54;
+        let save_rc = UiRect::new(cx + cw - 142, bar_y + 9, 130, 36);
+        state.hit_rects.push((save_rc, HitId::BtnSaveKeys));
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                cx,
+                bar_y,
+                cw,
+                bar_h,
+                theme::RADIUS_CARD,
+                if state.keys_dirty {
+                    Rgba::new(16, 185, 129, 26)
+                } else {
+                    theme::SURFACE_CARD
+                },
+            );
+            c.stroke_rounded_rect(
+                cx,
+                bar_y,
+                cw,
+                bar_h,
+                theme::RADIUS_CARD,
+                if state.keys_dirty {
+                    Rgba::new(16, 185, 129, 120)
+                } else {
+                    theme::BORDER_SUBTLE
+                },
+            );
+            c.fill_circle_aa(
+                (cx + 20) as f32,
+                (bar_y + 27) as f32,
+                3.6,
+                if state.keys_dirty {
+                    theme::SEMANTIC_WARNING
+                } else {
+                    theme::SEMANTIC_SUCCESS
+                },
+            );
+        }
+        self.draw_text(
+            cx + 32,
+            bar_y + 18,
+            save_rc.x - 12,
+            FontRole::UiBold,
+            13,
+            if state.keys_dirty {
+                "Unsaved hotkey changes — click Save Keys to apply"
+            } else {
+                "Hotkeys synced with M0Config.ini"
+            },
+            if state.keys_dirty {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+        self.draw_glass_button(
+            save_rc,
+            if state.keys_dirty { "Save Keys *" } else { "Save Keys" },
+            theme::SEMANTIC_SUCCESS,
+            state.hover_id == HitId::BtnSaveKeys,
+            state.pressed_id == HitId::BtnSaveKeys,
+        );
+    }
+
+    fn draw_settings(&mut self, state: &mut LauncherState) {
+        let pad = 20;
+        let cx = CONTENT_X + pad;
+        let cw = CONTENT_W - pad * 2;
+
+        self.draw_text(
+            cx,
+            66,
+            cx + cw,
+            FontRole::Title,
+            18,
+            "Settings & Maintenance",
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            cx,
+            92,
+            cx + cw,
+            FontRole::UiReg,
+            13,
+            "Manage GitHub auto-updates, saved configuration behavior, and clean uninstallation.",
+            theme::TEXT_MUTED,
+        );
+
+        // Preferences Card with custom animated Toggle Switches
+        let pref_y = 126;
+        let pref_h = 132;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 66, cw - 32, 1, theme::BORDER_SUBTLE);
+        }
+
+        let row1_rc = UiRect::new(cx + 8, pref_y + 8, cw - 16, 52);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 72, cw - 16, 52);
+        state.hit_rects.push((row1_rc, HitId::ToggleAutoUpdate));
+        state.hit_rects.push((row2_rc, HitId::TogglePurge));
+
+        for (rc, hit, title, desc, anim_t, on_col) in [
+            (
+                row1_rc,
+                HitId::ToggleAutoUpdate,
+                "Auto-check GitHub for updates on launch",
+                "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
+                state.toggle_upd_t,
+                theme::SEMANTIC_SUCCESS,
+            ),
+            (
+                row2_rc,
+                HitId::TogglePurge,
+                "Delete saved M0ModMenu settings when uninstalling",
+                "Also removes M0Config.ini, saved slots, and Protagonist Swap settings on uninstall.",
+                state.toggle_purge_t,
+                theme::SEMANTIC_WARNING,
+            ),
+        ] {
+            if state.hover_id == hit {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 8, Rgba::new(255, 255, 255, 8));
+            }
+            self.draw_text(
+                rc.x + 10,
+                rc.y + 8,
+                rc.x + rc.w - 72,
+                FontRole::UiBold,
+                13,
+                title,
+                theme::TEXT_PRIMARY,
+            );
+            self.draw_text(
+                rc.x + 10,
+                rc.y + 28,
+                rc.x + rc.w - 72,
+                FontRole::UiReg,
+                11,
+                desc,
+                theme::TEXT_MUTED,
+            );
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 15, 44, 22, anim_t, on_col, 1.0);
+        }
+
+        // Config Path Info Card
+        let info_y = 272;
+        let info_h = 74;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+        }
+        self.draw_text(
+            cx + 16,
+            info_y + 12,
+            cx + cw - 16,
+            FontRole::MonoBold,
+            11,
+            "ACTIVE CONFIGURATION PATH",
+            theme::TEXT_MUTED,
+        );
+        let cfg_display = if state.larp_path_text.is_empty() {
+            "(Select a Larp folder on Dashboard first)".to_owned()
+        } else {
+            format!("{}\\M0ModMenu\\M0Config.ini", state.larp_path_text.trim_end_matches('\\'))
+        };
+        self.draw_text(
+            cx + 16,
+            info_y + 36,
+            cx + cw - 16,
+            FontRole::MonoReg,
+            12,
+            &cfg_display,
+            theme::ACCENT_CYAN,
+        );
+
+        // Isolated Red-Tinted Danger Zone Card
+        let dz_y = 364;
+        let dz_h = 136;
+        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 78, 162, 38);
+        state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                cx,
+                dz_y,
+                cw,
+                dz_h,
+                theme::RADIUS_CARD,
+                Rgba::new(239, 68, 68, 22),
+            );
+            c.stroke_rounded_rect(
+                cx,
+                dz_y,
+                cw,
+                dz_h,
+                theme::RADIUS_CARD,
+                Rgba::new(239, 68, 68, 102),
+            );
+            c.draw_warning_icon(cx + 24, dz_y + 24, theme::SEMANTIC_DANGER);
+        }
+        self.draw_text(
+            cx + 42,
+            dz_y + 15,
+            cx + cw - 16,
+            FontRole::MonoBold,
+            12,
+            "DANGER ZONE",
+            theme::SEMANTIC_DANGER,
+        );
+        self.draw_text(
+            cx + 16,
+            dz_y + 42,
+            cx + cw - 16,
+            FontRole::UiReg,
+            12,
+            "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll.",
+            theme::TEXT_SECONDARY,
+        );
+        self.draw_text(
+            cx + 16,
+            dz_y + 88,
+            uninst_rc.x - 12,
+            FontRole::UiReg,
+            12,
+            if state.purge_on_uninstall {
+                "Purge ON: saved M0ModMenu settings will also be deleted."
+            } else {
+                "Purge OFF: your saved M0Config.ini & presets will be kept."
+            },
+            theme::TEXT_MUTED,
+        );
+        self.draw_glass_button(
+            uninst_rc,
+            "Uninstall M0",
+            theme::SEMANTIC_DANGER,
+            state.hover_id == HitId::BtnDangerUninstall,
+            state.pressed_id == HitId::BtnDangerUninstall,
+        );
+    }
+
+    fn draw_activity_drawer(&mut self, state: &mut LauncherState) {
+        let t = state.drawer_t.clamp(0.0, 1.0);
+        let dh = ((DRAWER_MAX_H as f32) * t).round() as i32;
+        if dh < 12 {
+            return;
+        }
+        let dx = CONTENT_X + 1;
+        let dw = CONTENT_W - 2;
+        let dy = BASE_H - dh;
+
+        let copy_rc = UiRect::new(dx + dw - 142, dy + 6, 86, 24);
+        let close_rc = UiRect::new(dx + dw - 48, dy + 6, 36, 24);
+        state.hit_rects.push((UiRect::new(dx, dy, dw, dh), HitId::None));
+        state.hit_rects.push((copy_rc, HitId::DrawerCopyLog));
+        state.hit_rects.push((close_rc, HitId::DrawerClose));
+
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rect(dx, dy, dw, dh, theme::TERMINAL_BG);
+            c.fill_rect(dx, dy, dw, 1, with_alpha(theme::ACCENT_CYAN, 110));
+            c.fill_rect(dx, dy + 1, dw, 35, Rgba::new(11, 14, 22, 255));
+            c.fill_rect(dx, dy + 36, dw, 1, theme::BORDER_SUBTLE);
+        }
+        self.draw_text(
+            dx + 14,
+            dy + 11,
+            dx + 220,
+            FontRole::MonoBold,
+            11,
+            "ACTIVITY LOG  •  CONSOLE",
+            theme::ACCENT_CYAN,
+        );
+        let copied = state.copied_log_until.is_some();
+        self.draw_glass_button(
+            copy_rc,
+            if copied { "✓ Copied!" } else { "Copy Log" },
+            if copied {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::ACCENT_CYAN
+            },
+            state.hover_id == HitId::DrawerCopyLog,
+            state.pressed_id == HitId::DrawerCopyLog,
+        );
+        self.draw_glass_button(
+            close_rc,
+            "×",
+            theme::TEXT_MUTED,
+            state.hover_id == HitId::DrawerClose,
+            state.pressed_id == HitId::DrawerClose,
+        );
+
+        // Render syntax-colored monospace lines
+        let line_h = 18;
+        let area_y = dy + 42;
+        let area_h = (dh - 48).max(0);
+        let max_lines = (area_h / line_h).max(0) as usize;
+        let total = state.logs.len();
+        let max_scroll = total.saturating_sub(max_lines);
+        let scroll = state.log_scroll.min(max_scroll);
+        let end = total.saturating_sub(scroll);
+        let start = end.saturating_sub(max_lines);
+
+        for (slot, entry) in state.logs[start..end].iter().enumerate() {
+            let ly = area_y + slot as i32 * line_h;
+            let (tag, col) = match entry.severity {
+                LogSeverity::Info => ("INFO", theme::ACCENT_CYAN),
+                LogSeverity::Success => ("OK  ", theme::SEMANTIC_SUCCESS),
+                LogSeverity::Warn => ("WARN", theme::SEMANTIC_WARNING),
+                LogSeverity::Error => ("ERR ", theme::SEMANTIC_DANGER),
+            };
+            self.draw_text(
+                dx + 14,
+                ly,
+                dx + 58,
+                FontRole::MonoReg,
+                11,
+                &entry.stamp,
+                theme::TEXT_MUTED,
+            );
+            self.draw_text(dx + 60, ly, dx + 100, FontRole::MonoBold, 11, tag, col);
+            self.draw_text(
+                dx + 104,
+                ly,
+                dx + dw - 18,
+                FontRole::MonoReg,
+                11,
+                &entry.text,
+                theme::TEXT_SECONDARY,
+            );
+        }
+
+        // Custom slim scrollbar
+        if total > max_lines && area_h > 20 {
+            let track_x = dx + dw - 9;
+            let thumb_h = ((max_lines as f32 / total as f32) * area_h as f32)
+                .round()
+                .clamp(20.0, area_h as f32) as i32;
+            let frac = 1.0 - (scroll as f32 / max_scroll.max(1) as f32);
+            let thumb_y = area_y + ((area_h - thumb_h) as f32 * frac).round() as i32;
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(track_x, area_y, 4, area_h, 2, Rgba::new(255, 255, 255, 18));
+            c.fill_rounded_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(theme::ACCENT_CYAN, 170));
+        }
+    }
+
+    fn draw_uninstall_modal(&mut self, state: &mut LauncherState) {
+        let a = state.modal_t.clamp(0.0, 1.0);
+        let mw = 420;
+        let mh = 200;
+        let mx = (BASE_W - mw) / 2;
+        let my = (BASE_H - mh) / 2 + ((1.0 - a) * 10.0).round() as i32;
+
+        let cancel_rc = UiRect::new(mx + mw - 270, my + mh - 52, 114, 36);
+        let confirm_rc = UiRect::new(mx + mw - 146, my + mh - 52, 130, 36);
+        state
+            .hit_rects
+            .push((UiRect::new(0, 0, BASE_W, BASE_H), HitId::ModalBackdrop));
+        state.hit_rects.push((cancel_rc, HitId::ModalCancelUninstall));
+        state
+            .hit_rects
+            .push((confirm_rc, HitId::ModalConfirmUninstall));
+
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rect(
+                0,
+                0,
+                BASE_W,
+                BASE_H,
+                Rgba::new(4, 6, 10, (186.0 * a) as u8),
+            );
+            c.draw_soft_shadow(mx, my, mw, mh, 12, (150.0 * a) as u8);
+            c.fill_rounded_rect(
+                mx,
+                my,
+                mw,
+                mh,
+                12,
+                scale_alpha(theme::SURFACE_CARD, a),
+            );
+            c.fill_rect(
+                mx + 12,
+                my,
+                mw - 24,
+                2,
+                scale_alpha(theme::SEMANTIC_DANGER, a),
+            );
+            c.stroke_rounded_rect(
+                mx,
+                my,
+                mw,
+                mh,
+                12,
+                scale_alpha(Rgba::new(239, 68, 68, 135), a),
+            );
+            c.draw_warning_icon(mx + 28, my + 32, scale_alpha(theme::SEMANTIC_DANGER, a));
+        }
+        self.draw_text(
+            mx + 48,
+            my + 22,
+            mx + mw - 16,
+            FontRole::Title,
+            16,
+            "Uninstall M0 Mod Menu?",
+            scale_alpha(theme::TEXT_PRIMARY, a),
+        );
+        self.draw_text(
+            mx + 20,
+            my + 62,
+            mx + mw - 20,
+            FontRole::UiReg,
+            13,
+            "This removes dxgi.dll from Larp\\bin and restores any",
+            scale_alpha(theme::TEXT_SECONDARY, a),
+        );
+        self.draw_text(
+            mx + 20,
+            my + 82,
+            mx + mw - 20,
+            FontRole::UiReg,
+            13,
+            "chained third-party overlay automatically.",
+            scale_alpha(theme::TEXT_SECONDARY, a),
+        );
+        self.draw_text(
+            mx + 20,
+            my + 110,
+            mx + mw - 20,
+            FontRole::MonoBold,
+            11,
+            if state.purge_on_uninstall {
+                "PURGE ENABLED: Saved M0Config.ini & slots will be deleted."
+            } else {
+                "Saved M0Config.ini & presets will be preserved."
+            },
+            scale_alpha(
+                if state.purge_on_uninstall {
+                    theme::SEMANTIC_DANGER
+                } else {
+                    theme::TEXT_MUTED
+                },
+                a,
+            ),
+        );
+        self.draw_glass_button(
+            cancel_rc,
+            "Cancel",
+            theme::TEXT_SECONDARY,
+            state.hover_id == HitId::ModalCancelUninstall,
+            state.pressed_id == HitId::ModalCancelUninstall,
+        );
+        self.draw_glass_button(
+            confirm_rc,
+            "Yes, Uninstall",
+            theme::SEMANTIC_DANGER,
+            state.hover_id == HitId::ModalConfirmUninstall,
+            state.pressed_id == HitId::ModalConfirmUninstall,
+        );
+    }
+
+    fn draw_glass_button(
+        &mut self,
+        rc: UiRect,
+        label: &str,
+        accent: Rgba,
+        hovered: bool,
+        pressed: bool,
+    ) {
+        let bg = if pressed {
+            with_alpha(accent, 46)
+        } else if hovered {
+            with_alpha(accent, 30)
+        } else {
+            theme::SURFACE_WELL
+        };
+        let border = if hovered || pressed {
+            with_alpha(accent, 195)
+        } else {
+            with_alpha(accent, 92)
+        };
+        let fg = if hovered || pressed {
+            theme::TEXT_PRIMARY
+        } else {
+            lerp_rgba(theme::TEXT_PRIMARY, accent, 0.35)
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, bg);
+            c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, border);
+        }
+        let px = if rc.h <= 26 { 11 } else { 13 };
+        let tw = self.measure(FontRole::UiBold, px, label);
+        self.draw_text(
+            rc.x + ((rc.w - tw) / 2).max(4),
+            rc.y + (rc.h - px) / 2 - 2,
+            rc.x + rc.w - 4,
+            FontRole::UiBold,
+            px,
+            label,
+            fg,
+        );
+    }
+
+    fn blit_premul(&mut self, dx: i32, dy: i32, iw: usize, ih: usize, src: &[u32]) {
+        for sy in 0..ih {
+            let py = dy + sy as i32;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            for sx in 0..iw {
+                let px = dx + sx as i32;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let sp = src[sy * iw + sx];
+                let sa = (sp >> 24) & 0xFF;
+                if sa == 0 {
+                    continue;
+                }
+                let di = py as usize * self.w + px as usize;
+                if sa == 255 {
+                    self.pixels[di] = sp;
+                } else {
+                    let inv = 255 - sa;
+                    let dp = self.pixels[di];
+                    let or = (((sp >> 16) & 0xFF) + (((dp >> 16) & 0xFF) * inv + 127) / 255).min(255);
+                    let og = (((sp >> 8) & 0xFF) + (((dp >> 8) & 0xFF) * inv + 127) / 255).min(255);
+                    let ob = ((sp & 0xFF) + ((dp & 0xFF) * inv + 127) / 255).min(255);
+                    self.pixels[di] = (0xFF << 24) | (or << 16) | (og << 8) | ob;
+                }
+            }
+        }
+    }
+
+    fn measure(&mut self, role: FontRole, px: i32, text: &str) -> i32 {
+        #[cfg(windows)]
+        {
+            if let Some(ref mut tc) = self.text {
+                return tc.rasterize(role, px, text).w as i32;
+            }
+        }
+        (text.len() as i32) * (px / 2).max(6)
+    }
+
+    fn draw_text_right(
+        &mut self,
+        right_x: i32,
+        y: i32,
+        min_x: i32,
+        role: FontRole,
+        px: i32,
+        text: &str,
+        color: Rgba,
+    ) {
+        let w = (self.measure(role, px, text) - 5).max(0);
+        let x = (right_x - w).max(min_x);
+        self.draw_text(x, y, right_x + 4, role, px, text, color);
+    }
+
+    fn draw_text(
+        &mut self,
+        x: i32,
+        y: i32,
+        max_x: i32,
+        role: FontRole,
+        px: i32,
+        text: &str,
+        color: Rgba,
+    ) {
+        if max_x <= x || color.a == 0 {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let Some(ref mut tc) = self.text else {
+                return;
+            };
+            let g = tc.rasterize(role, px, text).clone();
+            let xlim = max_x.min(self.w as i32);
+            for gy in 0..g.h {
+                let py = y + gy as i32;
+                if py < 0 || py >= self.h as i32 {
+                    continue;
+                }
+                let row_off = py as usize * self.w;
+                let m_off = gy * g.w;
+                for gx in 0..g.w {
+                    let px_x = x + gx as i32;
+                    if px_x < 0 {
+                        continue;
+                    }
+                    if px_x >= xlim {
+                        break;
+                    }
+                    let cov = g.alpha[m_off + gx];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = ((u32::from(cov) * u32::from(color.a) + 127) / 255) as u8;
+                    let idx = row_off + px_x as usize;
+                    self.pixels[idx] = blend_premul(self.pixels[idx], color.r, color.g, color.b, a);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y, max_x, role, px, text, color);
+        }
+    }
+}
+
+/// Writes a 32-bit BGRA software canvas as a clean PNG (for developer visual QA snapshots).
+pub fn write_canvas_png(path: &std::path::Path, pixels: &[u32], w: usize, h: usize) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut raw = Vec::with_capacity(h * (1 + w * 4));
+    for y in 0..h {
+        raw.push(0u8);
+        for x in 0..w {
+            let p = pixels[y * w + x];
+            raw.push(((p >> 16) & 0xFF) as u8);
+            raw.push(((p >> 8) & 0xFF) as u8);
+            raw.push((p & 0xFF) as u8);
+            raw.push(255u8);
+        }
+    }
+    let compressed = zlib_rs::compress_slice(
+        &mut vec![0u8; raw.len() + 64 * 1024],
+        &raw,
+        zlib_rs::DeflateConfig::default(),
+    )
+    .0
+    .to_vec();
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= u32::from(b);
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut png = Vec::with_capacity(compressed.len() + 128);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(w as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(h as u32).to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 6;
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &compressed);
+    push_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png)
+}
