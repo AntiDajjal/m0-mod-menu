@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.5.3</code> • <code>Vice Glass UI</code> • <code>NVIDIA DLSS 5 + RTX 40/50 MFG</code> • <code>AMD FSR 4.1.2 + AMDLSS5 / NeuralHub Hub</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.5.4</code> • <code>Vice Glass UI</code> • <code>SHA-256 Auto-Updater</code> • <code>NVIDIA DLSS 5 + RTX 40/50 MFG</code> • <code>AMD FSR 4.1.2 + AMDLSS5 / NeuralHub Hub</code> • <code>English &amp; Türkçe UI</code>
 </p>
 
 ---
@@ -28,7 +28,7 @@
 
 - **Full LarpCity `v1.2.4` & `v1.2.4-amd` Engine Support** — Native controls for all new LarpCity `v1.2.4` switches (`LARP_KEEP_WORLD_LOAD` world-entry PSO residency, `LARP_DESCRIPTOR_STRIPES` 64/1024/16384 lock striping, `LARP_NO_TEARING`, `LARP_CORES=ccd` first-CCD Ryzen 9 placement, `LARP_EVEN_PACING`, WDDM `LARP_RESIDENCY_PRIORITY` audit, and strictly vendor-safe AMD Radeon `LARP_ANTILAG2` + `LARP_FSR_FG_VERSION` / `fsr_fg_version` pinning) plus automatic strict `launch.ps1` `options.ini` auto-repair on install and game launch.
 - **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
-- **Built-In GitHub Auto-Update Checker & Keybind Setup EXE** — Both **`M0-Mod-Menu-Setup.exe`** and the in-game overlay automatically check [GitHub Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) in the background (native Windows WinHTTP, zero bloat, offline-safe, toggleable). Customize your **Menu**, **Trainer**, and **Waypoint Teleport** hotkeys directly from **`M0-Mod-Menu-Setup.exe`** (click-to-bind) or live in-game!
+- **Built-In SHA-256 Verified Auto-Updater (Setup EXE + In-Game Live DLL Swap)** — Both **`M0-Mod-Menu-Setup.exe`** and the in-game **`dxgi.dll`** automatically check [GitHub Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest), download new releases over HTTPS via native Windows WinHTTP, verify exact **SHA-256** checksums against `SHA256SUMS.txt` + PE markers, and atomically update themselves without losing settings (`M0-Mod-Menu-Setup.exe` self-swaps & relaunches + syncs Larp; in-game `dxgi.dll` live-swaps `dxgi.dll` + `rvas.json` + `names.json` in the background so the new version loads cleanly on next launch or `Apply & Restart Larp` — offline-safe and toggleable!). Customize **Menu**, **Trainer**, and **Waypoint Teleport** hotkeys in Setup or live in-game!
 - **DLSS 4.5 / DLSS 5 Neural Engine & Live Neural Clarity Shader** — Built-in zero-restart SDR / HDR10 / scRGB Neural Clarity & RT contact-shadow shader plus native headless **DLSS 5 Neural Rendering & 2x–6x Frame Gen** controller (10-bit DDA capture, NVOFA hardware optical flow, live Before/After split wipe, and automatic F10 Frame Gen sync).
 - **Automatic Windows 11 Display HDR10 Engagement (ACM-Safe)** — When **Native HDR10** is enabled, M0 automatically engages Windows Display HDR via Win11 24H2's native `DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE` API *before* `larp.exe` queries `IDXGIOutput6` (bypassing the Windows 11 `Win+Alt+B` / ACM in-game revert bug) and cleanly restores your desktop back to SDR when the game closes.
 - **100% Vendor-Safe Universal Build (NVIDIA, AMD RDNA 2/3/4 & Intel Arc)** — One single release auto-adapts to your GPU (no separate AMD download needed). On AMD Radeon, M0 unlocks **1-click official AMD FSR 4.1.2 + FSR 3.1.6 + FSR-FG 4.0.2** (FidelityFX SDK v2.4.0, MIT, SHA-256 verified), full **`[Insert] → AMD DLSS 5 & FSR 4.1 Hub`** for **`AMDLSS5` v2.5** & **`DLSS-NR-on-AMD` (`NeuralHub` v0.9)** coexistence, Anti-Lag 2, Upscaler/FG backend selection, FSR Auto-Exposure control, and RDNA-safe VRAM/RT budgets + **`AMD Crash Shield` (`LARP_ONE_QUEUE=1` + `LARP_RT_WHOLE=1`)**.
@@ -76,10 +76,10 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 3. Click **`▶ LAUNCH SERIES X`** or **`▶ LAUNCH SERIES S`** directly inside **`M0-Mod-Menu-Setup.exe`** to open GTA 6 — **or** launch normally anytime using your existing **`series-x.cmd`** / **`series-s.cmd`** files in your `Larp` folder. On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.5.3-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.5.4-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 

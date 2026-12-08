@@ -2509,6 +2509,7 @@ pub struct BoostConfig {
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
     pub quick_hotkeys: bool,
     pub mouse_nav: bool,
     pub language: Language,
@@ -2632,6 +2633,7 @@ impl BoostConfig {
             trainer_vk: 0x73, // F4 (Built-In GTA VI Trainer)
             waypoint_vk: 0x75, // F6 (Instant Waypoint Teleport, 0 = Off)
             auto_check_updates: true,
+            auto_install_updates: true,
             quick_hotkeys: true,
             mouse_nav: true,
             language: Language::English,
@@ -2757,6 +2759,7 @@ impl BoostConfig {
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
+        let keep_auto_inst = self.auto_install_updates;
         let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
@@ -2789,6 +2792,7 @@ impl BoostConfig {
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
+        self.auto_install_updates = keep_auto_inst;
         self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
@@ -2828,6 +2832,7 @@ impl BoostConfig {
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
+        let keep_auto_inst = self.auto_install_updates;
         let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
@@ -2885,6 +2890,7 @@ impl BoostConfig {
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
+        self.auto_install_updates = keep_auto_inst;
         self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
@@ -3232,6 +3238,7 @@ impl BoostConfig {
         cfg.trainer_vk = get_u32("trainer_vk", cfg.trainer_vk);
         cfg.waypoint_vk = get_u32("waypoint_vk", cfg.waypoint_vk);
         cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
+        cfg.auto_install_updates = get_bool("auto_install_updates", cfg.auto_install_updates);
         cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
         cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
         if let Some(l) = map.get("language") {
@@ -3410,6 +3417,7 @@ impl BoostConfig {
              trainer_vk=0x{:02X}\r\n\
              waypoint_vk=0x{:02X}\r\n\
              auto_check_updates={}\r\n\
+             auto_install_updates={}\r\n\
              quick_hotkeys={}\r\n\
              mouse_nav={}\r\n\
              language={}\r\n\
@@ -3518,6 +3526,7 @@ impl BoostConfig {
             self.trainer_vk,
             self.waypoint_vk,
             b_u8(self.auto_check_updates),
+            b_u8(self.auto_install_updates),
             b_u8(self.quick_hotkeys),
             b_u8(self.mouse_nav),
             self.language.ini_val(),
@@ -3920,6 +3929,7 @@ mod tests {
         cfg.trainer_vk = 0x7A; // F11
         cfg.waypoint_vk = 0x7B; // F12
         cfg.auto_check_updates = false;
+        cfg.auto_install_updates = false;
         cfg.sanitize_guardrails();
         assert_eq!(cfg.open_vk, 0x24);
         assert_eq!(cfg.trainer_vk, 0x7A);
@@ -3963,6 +3973,7 @@ mod tests {
         assert_eq!(slot2.trainer_vk, 0x7A);
         assert_eq!(slot2.waypoint_vk, 0x7B);
         assert!(!slot2.auto_check_updates);
+        assert!(!slot2.auto_install_updates);
         assert_eq!(slot2.fps_cap, 45);
         assert_eq!(slot2.pipeline_wait_ms, 12);
         assert_eq!(slot2.compiler_throttle, CompilerThrottle::WarmupBoost);

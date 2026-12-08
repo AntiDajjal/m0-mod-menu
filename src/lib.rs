@@ -392,8 +392,18 @@ fn run_deferred_io(io: DeferredIo) {
                 let (msg, ok) = match st {
                     updater::UpdateState::UpdateAvailable { latest_tag, .. } => (
                         format!(
-                            "M0 Update Available: {latest_tag}! Click 'Open GitHub Releases' in Diagnostics."
+                            "M0 Update Available: {latest_tag}! Click 'Download & Install M0 Update' in Diagnostics."
                         ),
+                        true,
+                    ),
+                    updater::UpdateState::UpdateApplied { latest_tag, .. } => (
+                        format!(
+                            "M0 {latest_tag} already installed! Click 'Apply & Restart Larp' to load it."
+                        ),
+                        true,
+                    ),
+                    updater::UpdateState::Downloading { latest_tag, .. } => (
+                        format!("Downloading M0 {latest_tag} in background..."),
                         true,
                     ),
                     updater::UpdateState::UpToDate { latest_tag } => {
@@ -405,6 +415,17 @@ fn run_deferred_io(io: DeferredIo) {
                     _ => ("Checking GitHub for updates...".into(), true),
                 };
                 rt.menu.push_toast(msg, ok);
+                rt.menu.rebuild_items();
+                sync_mirrors(&rt.menu);
+            });
+        }
+        DeferredIo::InstallGithubUpdateNow => {
+            updater::spawn_in_game_install_update(|res| {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok(msg) => rt.menu.push_toast(msg, true),
+                    Err(e) => rt.menu.push_toast(e, false),
+                }
                 rt.menu.rebuild_items();
                 sync_mirrors(&rt.menu);
             });
@@ -639,14 +660,16 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
     let auto_check_upd = cfg.auto_check_updates;
+    let auto_install_upd = cfg.auto_install_updates;
     if let Some(msg) = ada_mfg::take_pending_log() {
         config::append_boost_log(&msg);
     }
+    updater::cleanup_stale_larp_update_files();
     neural_engine::report_gpu_arch(&hw_snap);
     neural_engine::start(&cfg);
     governor::start(cfg);
     injector::spawn_nv_heap_probe(is_nv);
-    updater::spawn_background_check(auto_check_upd);
+    updater::spawn_background_check_and_auto_update(auto_check_upd, auto_install_upd);
     ensure_input_thread();
 }
 

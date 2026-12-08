@@ -59,6 +59,10 @@ fn parse_cli_hotkeys(args: &[String]) -> ops::HotkeySettings {
         }
         if a.eq_ignore_ascii_case("--no-auto-update") {
             hk.auto_check_updates = false;
+            hk.auto_install_updates = false;
+        }
+        if a.eq_ignore_ascii_case("--no-auto-install") {
+            hk.auto_install_updates = false;
         }
         i += 1;
     }
@@ -183,6 +187,7 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
     st.nav_pill_y = 2.0;
     st.keys_dirty = false;
     st.toggle_upd_t = 1.0;
+    st.toggle_auto_inst_t = 1.0;
     st.toggle_purge_t = 0.0;
     renderer.render(&mut st, true);
     ui_render::write_canvas_png(
@@ -235,8 +240,34 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn cleanup_previous_setup_backups_async() {
+    let Ok(cur_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = cur_exe.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let exe_name = cur_exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("M0-Mod-Menu-Setup.exe")
+        .to_owned();
+    let _ = std::thread::Builder::new()
+        .name("m0-cleanup-old-exe".into())
+        .spawn(move || {
+            for attempt in 0..12 {
+                let removed = updater::cleanup_stale_old_files(&dir, &exe_name);
+                if removed > 0 || attempt >= 11 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(125));
+            }
+        });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    cleanup_previous_setup_backups_async();
 
     // Developer visual QA snapshot mode (renders all Vice Glass desktop views to PNGs)
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--snapshot-gui") {
@@ -320,6 +351,10 @@ fn main() {
         }
         if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-update")) {
             hk.auto_check_updates = false;
+            hk.auto_install_updates = false;
+        }
+        if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-install")) {
+            hk.auto_install_updates = false;
         }
         match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
             Ok(lines) => {
@@ -405,10 +440,98 @@ fn main() {
         }
     }
 
-    // Optional drag-and-drop onto M0-Mod-Menu-Setup.exe icon
-    let initial_arg = args.get(1).map(PathBuf::from);
+    if args.len() >= 2 && args[1].eq_ignore_ascii_case("--self-update") {
+        let mut larp_arg: Option<PathBuf> = None;
+        let mut i = 2usize;
+        while i < args.len() {
+            if args[i].eq_ignore_ascii_case("--larp-dir")
+                && let Some(v) = args.get(i + 1)
+            {
+                larp_arg = Some(PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        match updater::check_latest_github_release_blocking(APP_VERSION) {
+            UpdateState::UpToDate { latest_tag } => {
+                println!("[M0] Already up to date ({latest_tag}).");
+                std::process::exit(0);
+            }
+            UpdateState::UpdateAvailable {
+                latest_tag,
+                setup_exe_url: Some(exe_url),
+                sha256sums_url,
+                ..
+            } => {
+                match updater::self_update_setup_exe_blocking(
+                    &latest_tag,
+                    &exe_url,
+                    sha256sums_url.as_deref(),
+                    larp_arg.as_deref(),
+                    |done, total, stage| {
+                        if total > 0 {
+                            let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
+                            println!("[M0 UPDATE] {stage}: {pct:.0}%");
+                        } else {
+                            println!("[M0 UPDATE] {stage}");
+                        }
+                    },
+                ) {
+                    Ok(res) => {
+                        println!(
+                            "[M0] Updated to {} (SHA-256 verified={}) -> {}",
+                            res.latest_tag,
+                            res.sha256_verified,
+                            res.relaunched_exe.display()
+                        );
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("[M0 ERROR] Self-update failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            UpdateState::UpdateAvailable { latest_tag, .. } => {
+                eprintln!("[M0 ERROR] Release {latest_tag} has no Setup EXE asset.");
+                std::process::exit(1);
+            }
+            UpdateState::Offline(e) => {
+                eprintln!("[M0 ERROR] GitHub offline: {e}");
+                std::process::exit(1);
+            }
+            _ => std::process::exit(0),
+        }
+    }
+
+    // Parse optional --post-update <prev_ver> / --larp-dir <path> (from self-update relaunch)
+    // or a direct drag-and-drop path onto M0-Mod-Menu-Setup.exe.
+    let mut initial_arg: Option<PathBuf> = None;
+    let mut post_update_from: Option<String> = None;
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a.eq_ignore_ascii_case("--post-update") {
+            if let Some(prev) = args.get(idx + 1) {
+                post_update_from = Some(prev.clone());
+                idx += 2;
+                continue;
+            }
+        } else if a.eq_ignore_ascii_case("--larp-dir") {
+            if let Some(dir) = args.get(idx + 1) {
+                initial_arg = Some(PathBuf::from(dir));
+                idx += 2;
+                continue;
+            }
+        } else if !a.starts_with("--") && initial_arg.is_none() {
+            initial_arg = Some(PathBuf::from(a));
+        }
+        idx += 1;
+    }
+
     #[cfg(windows)]
-    win_gui::run_gui(initial_arg);
+    win_gui::run_gui(initial_arg, post_update_from);
 }
 
 #[cfg(windows)]
@@ -465,6 +588,7 @@ mod win_gui {
     const WM_APP_UPDATE_DONE: u32 = WM_APP + 1;
     const WM_APP_DLSS5_PROGRESS: u32 = WM_APP + 2;
     const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
+    const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const CF_UNICODETEXT_FMT: u32 = 13;
@@ -478,6 +602,8 @@ mod win_gui {
 
     static DLSS5_PROGRESS: OnceLock<Mutex<Dlss5ProgressMsg>> = OnceLock::new();
     static DLSS5_RESULT: OnceLock<Mutex<Option<Result<Vec<String>, String>>>> = OnceLock::new();
+    static SELF_UPDATE_RESULT: OnceLock<Mutex<Option<Result<updater::SelfUpdateResult, String>>>> =
+        OnceLock::new();
 
     fn dlss5_progress_lock() -> &'static Mutex<Dlss5ProgressMsg> {
         DLSS5_PROGRESS.get_or_init(|| Mutex::new(Dlss5ProgressMsg::default()))
@@ -485,6 +611,10 @@ mod win_gui {
 
     fn dlss5_result_lock() -> &'static Mutex<Option<Result<Vec<String>, String>>> {
         DLSS5_RESULT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn self_update_result_lock() -> &'static Mutex<Option<Result<updater::SelfUpdateResult, String>>> {
+        SELF_UPDATE_RESULT.get_or_init(|| Mutex::new(None))
     }
 
     struct AppContext {
@@ -680,6 +810,87 @@ mod win_gui {
         });
     }
 
+    fn start_setup_self_update(
+        hwnd: HWND,
+        latest_tag: String,
+        setup_exe_url: String,
+        sha256sums_url: Option<String>,
+    ) {
+        let larp_opt = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            if st.download.active {
+                return None;
+            }
+            st.capturing_slot = 0;
+            st.active_tab = NavTab::Dashboard;
+            st.self_update_tag = latest_tag.clone();
+            st.download.reset();
+            st.download.active = true;
+            st.download.kind = crate::ui_state::DownloadKind::M0SelfUpdate;
+            st.download.stage = "Connecting".to_owned();
+            st.download.started_at = Some(Instant::now());
+            st.dl_progress_t = 0.0;
+            st.update_state = UpdateState::Downloading {
+                latest_tag: latest_tag.clone(),
+                done_bytes: 0,
+                total_bytes: 0,
+                stage: "Connecting".to_owned(),
+            };
+            st.push_log(
+                LogSeverity::Info,
+                format!(
+                    "Auto-updating M0 Mod Menu to {latest_tag} (SHA-256 verified) from GitHub..."
+                ),
+            );
+            let p = PathBuf::from(st.larp_path_text.trim());
+            Some(ops::normalize_larp_dir(&p))
+        })
+        .flatten();
+
+        let Some(larp_dir) = larp_opt else {
+            return;
+        };
+        request_repaint(hwnd);
+
+        let hwnd_raw = hwnd.0 as usize;
+        let _ = std::thread::Builder::new()
+            .name("m0-setup-self-update".into())
+            .spawn(move || {
+                let res = updater::self_update_setup_exe_blocking(
+                    &latest_tag,
+                    &setup_exe_url,
+                    sha256sums_url.as_deref(),
+                    larp_dir.as_deref(),
+                    |done, total, stage| {
+                        if let Ok(mut g) = dlss5_progress_lock().lock() {
+                            g.done = done;
+                            g.total = total;
+                            g.stage = stage.to_owned();
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_APP_DLSS5_PROGRESS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    },
+                );
+                if let Ok(mut g) = self_update_result_lock().lock() {
+                    *g = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_SELF_UPDATE_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
+    }
+
     fn refresh_path_status(hwnd: HWND, raw_override: Option<String>) {
         let raw = match raw_override {
             Some(s) => s,
@@ -708,7 +919,9 @@ mod win_gui {
                 st.trainer_vk = hk.trainer_vk;
                 st.waypoint_vk = hk.waypoint_vk;
                 st.auto_check_updates = hk.auto_check_updates;
+                st.auto_install_updates = hk.auto_install_updates;
                 st.toggle_upd_t = if hk.auto_check_updates { 1.0 } else { 0.0 };
+                st.toggle_auto_inst_t = if hk.auto_install_updates { 1.0 } else { 0.0 };
                 st.keys_dirty = false;
                 let preset = ops::load_preset_from_larp(dir, &st.hw);
                 st.selected_preset = preset;
@@ -867,24 +1080,34 @@ mod win_gui {
                 let _ = DestroyWindow(hwnd);
             },
             HitId::BtnUpdatePill => {
+                let busy = with_app(|ctx| ctx.ui.borrow().download.active).unwrap_or(false);
+                if busy {
+                    return;
+                }
+                let shift_down = unsafe { GetKeyState(0x10) < 0 };
                 let state = updater::current_state();
                 match state {
                     UpdateState::UpdateAvailable {
                         latest_tag,
                         html_url,
                         setup_exe_url,
+                        sha256sums_url,
+                        ..
                     } => {
-                        let target = setup_exe_url.as_deref().unwrap_or(&html_url);
-                        let _ = updater::open_url_in_browser(&html_url);
-                        with_app(|ctx| {
-                            let mut st = ctx.ui.borrow_mut();
-                            st.push_log(
-                                LogSeverity::Success,
-                                format!("Opened GitHub Release {latest_tag}: {html_url} (EXE: {target})"),
-                            );
-                        });
-                        request_repaint(hwnd);
+                        if shift_down || setup_exe_url.is_none() {
+                            let _ = updater::open_url_in_browser(&html_url);
+                            with_app(|ctx| {
+                                ctx.ui.borrow_mut().push_log(
+                                    LogSeverity::Info,
+                                    format!("Opened GitHub Release {latest_tag}: {html_url}"),
+                                );
+                            });
+                            request_repaint(hwnd);
+                        } else if let Some(exe_url) = setup_exe_url {
+                            start_setup_self_update(hwnd, latest_tag, exe_url, sha256sums_url);
+                        }
                     }
+                    UpdateState::Downloading { .. } => {}
                     _ => {
                         with_app(|ctx| {
                             ctx.ui.borrow_mut().push_log(
@@ -1343,6 +1566,7 @@ mod win_gui {
                             st.trainer_vk = saved.trainer_vk;
                             st.waypoint_vk = saved.waypoint_vk;
                             st.auto_check_updates = saved.auto_check_updates;
+                            st.auto_install_updates = saved.auto_install_updates;
                             st.keys_dirty = false;
                             st.push_log(LogSeverity::Success, msg);
                         });
@@ -1382,6 +1606,40 @@ mod win_gui {
                             LogSeverity::Info,
                             format!(
                                 "GitHub auto-check on launch set to {} (applies on install).",
+                                if enabled { "ON" } else { "OFF" }
+                            ),
+                        );
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::ToggleAutoInstall => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.auto_install_updates = !st.auto_install_updates;
+                    let enabled = st.auto_install_updates;
+                    if st.path_valid && st.already_installed {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let hk = st.current_hotkeys();
+                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                            Ok(_) => st.push_log(
+                                LogSeverity::Success,
+                                format!(
+                                    "Automatic M0 updates (SHA-256 verified) set to {} (saved to M0Config.ini).",
+                                    if enabled { "ON" } else { "OFF" }
+                                ),
+                            ),
+                            Err(e) => st.push_log(
+                                LogSeverity::Warn,
+                                format!("Could not persist setting yet: {e}"),
+                            ),
+                        }
+                    } else {
+                        st.keys_dirty = true;
+                        st.push_log(
+                            LogSeverity::Info,
+                            format!(
+                                "Automatic M0 updates (SHA-256 verified) set to {} (applies on install).",
                                 if enabled { "ON" } else { "OFF" }
                             ),
                         );
@@ -1721,20 +1979,41 @@ mod win_gui {
             }
             WM_APP_UPDATE_DONE => {
                 let state = updater::current_state();
-                with_app(|ctx| {
+                let auto_start: Option<(String, String, Option<String>)> = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
+                    let mut trigger = None;
                     if let UpdateState::UpdateAvailable {
                         ref latest_tag,
                         ref html_url,
+                        ref setup_exe_url,
+                        ref sha256sums_url,
                         ..
                     } = state
                     {
-                        st.push_log(
-                            LogSeverity::Warn,
-                            format!(
-                                "New GitHub release {latest_tag} available (running v{APP_VERSION}) — click top-right pill: {html_url}"
-                            ),
-                        );
+                        if st.auto_install_updates
+                            && st.post_update_from.is_none()
+                            && !st.download.active
+                            && let Some(ref exe_url) = *setup_exe_url
+                        {
+                            st.push_log(
+                                LogSeverity::Info,
+                                format!(
+                                    "New GitHub release {latest_tag} found (running v{APP_VERSION}) — starting automatic SHA-256 verified update..."
+                                ),
+                            );
+                            trigger = Some((
+                                latest_tag.clone(),
+                                exe_url.clone(),
+                                sha256sums_url.clone(),
+                            ));
+                        } else {
+                            st.push_log(
+                                LogSeverity::Warn,
+                                format!(
+                                    "New GitHub release {latest_tag} available (running v{APP_VERSION}) — click top-right pill to 1-click update (Shift+Click for notes: {html_url})."
+                                ),
+                            );
+                        }
                     } else if let UpdateState::UpToDate { ref latest_tag } = state {
                         st.push_log(
                             LogSeverity::Success,
@@ -1742,8 +2021,59 @@ mod win_gui {
                         );
                     }
                     st.update_state = state;
-                });
-                request_repaint(hwnd);
+                    trigger
+                })
+                .flatten();
+                if let Some((tag, exe_url, sums_url)) = auto_start {
+                    start_setup_self_update(hwnd, tag, exe_url, sums_url);
+                } else {
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_SELF_UPDATE_DONE => {
+                let res = self_update_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                match res {
+                    Some(Ok(done)) => {
+                        with_app(|ctx| {
+                            ctx.ui.borrow_mut().push_log(
+                                LogSeverity::Success,
+                                format!(
+                                    "Updated to {} (SHA-256 verified={}) — relaunching {}...",
+                                    done.latest_tag,
+                                    done.sha256_verified,
+                                    done.relaunched_exe.display()
+                                ),
+                            );
+                        });
+                        unsafe {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                    Some(Err(err)) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.download.reset();
+                            st.dl_progress_t = 0.0;
+                            st.update_state = updater::current_state();
+                            st.status_banner = Some((
+                                format!("✗ Auto-Update Error: {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(9),
+                            ));
+                            st.push_log(LogSeverity::Error, format!("Auto-Update Error: {err}"));
+                            st.push_log(
+                                LogSeverity::Info,
+                                "Tip: Hold Shift + click the top-right update pill to open GitHub Releases in your browser.",
+                            );
+                        });
+                        request_repaint(hwnd);
+                    }
+                    None => {}
+                }
                 LRESULT(0)
             }
             WM_APP_DLSS5_PROGRESS => {
@@ -1886,7 +2216,7 @@ mod win_gui {
         (scale, phys_w, phys_h)
     }
 
-    pub fn run_gui(initial_arg: Option<PathBuf>) {
+    pub fn run_gui(initial_arg: Option<PathBuf>, post_update_from: Option<String>) {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         }
@@ -1907,7 +2237,8 @@ mod win_gui {
             .map(|d| ops::load_preset_from_larp(d, &hw))
             .unwrap_or(ops::PresetChoice::SmartBalanced);
 
-        let ui_state = LauncherState::new(hw, initial_dir.clone(), initial_hk, initial_preset);
+        let mut ui_state = LauncherState::new(hw, initial_dir.clone(), initial_hk, initial_preset);
+        ui_state.post_update_from = post_update_from.clone();
         let renderer = LauncherRenderer::new();
 
         unsafe {
@@ -2045,8 +2376,84 @@ mod win_gui {
             }
             refresh_path_status(hwnd, Some(init_path_text));
 
-            // Start non-blocking background GitHub Releases update check if enabled
-            if initial_hk.auto_check_updates {
+            if let Some(prev_ver) = post_update_from {
+                // Newly relaunched after self-update: auto-sync Larp\bin\dxgi.dll + trainer DB if
+                // M0 is already installed and larp.exe is closed (loop-proof: skip re-check!).
+                let sync_res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.update_state = UpdateState::UpToDate {
+                        latest_tag: format!("v{APP_VERSION}"),
+                    };
+                    if st.path_valid && st.already_installed && !ops::is_larp_running() {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let hk = st.current_hotkeys();
+                        match ops::install_m0(&p, &st.hw, hk) {
+                            Ok(lines) => {
+                                for l in lines {
+                                    st.push_log(LogSeverity::Success, l);
+                                }
+                                st.status_banner = Some((
+                                    format!(
+                                        "✓ Auto-updated M0 (v{prev_ver} → v{APP_VERSION}) & synced Larp!"
+                                    ),
+                                    true,
+                                    Instant::now() + Duration::from_secs(10),
+                                ));
+                                true
+                            }
+                            Err(e) => {
+                                st.push_log(
+                                    LogSeverity::Warn,
+                                    format!("Updated Setup to v{APP_VERSION}; Larp sync note: {e}"),
+                                );
+                                st.status_banner = Some((
+                                    format!(
+                                        "✓ Updated Setup to v{APP_VERSION}! Click UPDATE M0 to sync Larp."
+                                    ),
+                                    true,
+                                    Instant::now() + Duration::from_secs(10),
+                                ));
+                                false
+                            }
+                        }
+                    } else if st.path_valid && st.already_installed && ops::is_larp_running() {
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!(
+                                "Updated Setup EXE (v{prev_ver} → v{APP_VERSION}). Close larp.exe & click UPDATE M0 to sync dxgi.dll."
+                            ),
+                        );
+                        st.status_banner = Some((
+                            format!(
+                                "✓ Updated Setup to v{APP_VERSION}! Close Larp & click UPDATE M0."
+                            ),
+                            true,
+                            Instant::now() + Duration::from_secs(10),
+                        ));
+                        false
+                    } else {
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!("Auto-updated M0 Mod Menu Setup (v{prev_ver} → v{APP_VERSION})!"),
+                        );
+                        st.status_banner = Some((
+                            format!(
+                                "✓ Auto-updated M0 Mod Menu Setup (v{prev_ver} → v{APP_VERSION})!"
+                            ),
+                            true,
+                            Instant::now() + Duration::from_secs(10),
+                        ));
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if sync_res {
+                    refresh_path_status(hwnd, None);
+                } else {
+                    request_repaint(hwnd);
+                }
+            } else if initial_hk.auto_check_updates {
+                // Start non-blocking background GitHub Releases update check if enabled
                 trigger_github_update_check(hwnd);
             }
 

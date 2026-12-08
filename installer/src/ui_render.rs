@@ -450,9 +450,19 @@ impl LauncherRenderer {
                 Rgba::new(16, 185, 129, 26),
             ),
             UpdateState::UpdateAvailable { latest_tag, .. } => (
-                format!("Update {latest_tag} Available"),
+                format!("⬇ Update to {latest_tag}"),
                 theme::SEMANTIC_WARNING,
                 Rgba::new(245, 158, 11, 36),
+            ),
+            UpdateState::Downloading { latest_tag, .. } => (
+                format!("Updating {latest_tag}..."),
+                theme::ACCENT_CYAN,
+                with_alpha(theme::ACCENT_CYAN, 30),
+            ),
+            UpdateState::UpdateApplied { latest_tag, .. } => (
+                format!("✓ Updated ({latest_tag})"),
+                theme::SEMANTIC_SUCCESS,
+                Rgba::new(16, 185, 129, 30),
             ),
             UpdateState::Offline(_) => (
                 "Offline — Retry".to_owned(),
@@ -1245,17 +1255,32 @@ impl LauncherRenderer {
                     );
                 }
             }
-            let is_fsr_dl = state.download.kind == crate::ui_state::DownloadKind::AmdFsr240;
-            let stage_title = if is_fsr_dl {
-                if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                    "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)..."
+            let dl_kind = state.download.kind;
+            let is_fsr_dl = dl_kind == crate::ui_state::DownloadKind::AmdFsr240;
+            let is_self_upd = dl_kind == crate::ui_state::DownloadKind::M0SelfUpdate;
+            let stage_title: String = if is_self_upd {
+                let tag = if state.self_update_tag.is_empty() {
+                    "latest"
                 } else {
-                    "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)..."
+                    state.self_update_tag.as_str()
+                };
+                if state.download.stage.eq_ignore_ascii_case("Applying") {
+                    format!("Swapping & Relaunching M0 Mod Menu {tag}...")
+                } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                    format!("Verifying SHA-256 & Signature for M0 {tag}...")
+                } else {
+                    format!("Auto-Updating M0 Mod Menu to {tag}...")
+                }
+            } else if is_fsr_dl {
+                if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                    "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)...".to_owned()
+                } else {
+                    "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)...".to_owned()
                 }
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                "Verifying CRC-32 & Extracting DLSS 5 Neural Engine..."
+                "Verifying CRC-32 & Extracting DLSS 5 Neural Engine...".to_owned()
             } else {
-                "Downloading DLSS 5 Neural Engine Runtime..."
+                "Downloading DLSS 5 Neural Engine Runtime...".to_owned()
             };
             self.draw_text(
                 cx + 34,
@@ -1263,7 +1288,7 @@ impl LauncherRenderer {
                 cx + cw - 70,
                 FontRole::UiBold,
                 13,
-                stage_title,
+                &stage_title,
                 theme::TEXT_PRIMARY,
             );
             let pct_s = format!("{pct}%");
@@ -1279,6 +1304,8 @@ impl LauncherRenderer {
             let done_mb = state.download.done_bytes as f64 / (1024.0 * 1024.0);
             let tot_mb = if state.download.total_bytes > 0 {
                 state.download.total_bytes as f64 / (1024.0 * 1024.0)
+            } else if is_self_upd {
+                7.2
             } else if is_fsr_dl {
                 83.3
             } else {
@@ -1294,7 +1321,11 @@ impl LauncherRenderer {
                 &mb_txt,
                 theme::TEXT_SECONDARY,
             );
-            let rate_txt = if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
+            let rate_txt = if is_self_upd && state.download.stage.eq_ignore_ascii_case("Applying") {
+                "Atomic Swap  •  Relaunching Updated M0 Setup...".to_owned()
+            } else if is_self_upd && state.download.stage.eq_ignore_ascii_case("Verifying") {
+                "Checking SHA256SUMS.txt  •  PE Marker Guard".to_owned()
+            } else if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
                 "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\".to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
                 "CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
@@ -1724,20 +1755,23 @@ impl LauncherRenderer {
             theme::TEXT_MUTED,
         );
 
-        // Preferences Card with custom animated Toggle Switches
-        let pref_y = 126;
-        let pref_h = 132;
+        // Preferences Card with 3 custom animated Toggle Switches
+        let pref_y = 116;
+        let pref_h = 156;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
             c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 66, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 52, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 104, cw - 32, 1, theme::BORDER_SUBTLE);
         }
 
-        let row1_rc = UiRect::new(cx + 8, pref_y + 8, cw - 16, 52);
-        let row2_rc = UiRect::new(cx + 8, pref_y + 72, cw - 16, 52);
+        let row1_rc = UiRect::new(cx + 8, pref_y + 4, cw - 16, 44);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 56, cw - 16, 44);
+        let row3_rc = UiRect::new(cx + 8, pref_y + 108, cw - 16, 44);
         state.hit_rects.push((row1_rc, HitId::ToggleAutoUpdate));
-        state.hit_rects.push((row2_rc, HitId::TogglePurge));
+        state.hit_rects.push((row2_rc, HitId::ToggleAutoInstall));
+        state.hit_rects.push((row3_rc, HitId::TogglePurge));
 
         for (rc, hit, title, desc, anim_t, on_col) in [
             (
@@ -1750,9 +1784,17 @@ impl LauncherRenderer {
             ),
             (
                 row2_rc,
+                HitId::ToggleAutoInstall,
+                "Auto-download & install M0 updates (SHA-256 verified)",
+                "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
+                state.toggle_auto_inst_t,
+                theme::ACCENT_CYAN,
+            ),
+            (
+                row3_rc,
                 HitId::TogglePurge,
                 "Delete saved M0ModMenu settings when uninstalling",
-                "Also removes M0Config.ini, saved slots, and Protagonist Swap settings on uninstall.",
+                "Also removes M0Config.ini, saved slots, and Protagonist Swap settings.",
                 state.toggle_purge_t,
                 theme::SEMANTIC_WARNING,
             ),
@@ -1763,7 +1805,7 @@ impl LauncherRenderer {
             }
             self.draw_text(
                 rc.x + 10,
-                rc.y + 8,
+                rc.y + 5,
                 rc.x + rc.w - 72,
                 FontRole::UiBold,
                 13,
@@ -1772,7 +1814,7 @@ impl LauncherRenderer {
             );
             self.draw_text(
                 rc.x + 10,
-                rc.y + 28,
+                rc.y + 24,
                 rc.x + rc.w - 72,
                 FontRole::UiReg,
                 11,
@@ -1780,12 +1822,12 @@ impl LauncherRenderer {
                 theme::TEXT_MUTED,
             );
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 15, 44, 22, anim_t, on_col, 1.0);
+            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 11, 44, 22, anim_t, on_col, 1.0);
         }
 
         // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card (available on every GPU!)
-        let info_y = 266;
-        let info_h = 90;
+        let info_y = 282;
+        let info_h = 88;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
@@ -1876,9 +1918,9 @@ impl LauncherRenderer {
         );
 
         // Isolated Red-Tinted Danger Zone Card
-        let dz_y = 368;
-        let dz_h = 136;
-        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 78, 162, 38);
+        let dz_y = 380;
+        let dz_h = 128;
+        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 72, 162, 38);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -1920,7 +1962,7 @@ impl LauncherRenderer {
         );
         self.draw_text(
             cx + 16,
-            dz_y + 88,
+            dz_y + 82,
             uninst_rc.x - 12,
             FontRole::UiReg,
             12,

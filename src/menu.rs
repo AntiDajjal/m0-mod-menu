@@ -65,6 +65,7 @@ pub enum DeferredIo {
     LaunchNeuralScreen,
     LaunchZroxMod,
     CheckGithubUpdateNow,
+    InstallGithubUpdateNow,
     OpenReleasePage(String),
     ApplyAmdF10Profile(bool),
 }
@@ -342,6 +343,7 @@ pub enum ItemAction {
     CycleTrainerHotkey,
     CycleWaypointHotkey,
     ToggleAutoCheckUpdates,
+    ToggleAutoInstallUpdates,
     ToggleQuickHotkeys,
     ToggleMouseNav,
 
@@ -353,6 +355,7 @@ pub enum ItemAction {
     ZipSanitizedLogs,
     ResetStutters,
     CheckGithubUpdateNow,
+    InstallGithubUpdateNow,
     OpenReleasePage,
     OpenSupportPage,
 
@@ -2341,6 +2344,10 @@ impl BoostMenuState {
                 self.cfg.auto_check_updates = !self.cfg.auto_check_updates;
                 save_auto = true;
             }
+            ItemAction::ToggleAutoInstallUpdates => {
+                self.cfg.auto_install_updates = !self.cfg.auto_install_updates;
+                save_auto = true;
+            }
             ItemAction::ToggleQuickHotkeys => {
                 self.cfg.quick_hotkeys = !self.cfg.quick_hotkeys;
                 save_auto = true;
@@ -2394,6 +2401,13 @@ impl BoostMenuState {
                 }
                 self.push_toast("Checking GitHub (AntiDajjal/m0-mod-menu) for updates...", true);
                 io = DeferredIo::CheckGithubUpdateNow;
+            }
+            ItemAction::InstallGithubUpdateNow => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Checking & auto-updating M0 Mod Menu (SHA-256 verified)...", true);
+                io = DeferredIo::InstallGithubUpdateNow;
             }
             ItemAction::OpenReleasePage => {
                 if delta != 0 {
@@ -2463,10 +2477,21 @@ impl BoostMenuState {
     }
 
     pub fn tick_periodic(&mut self) {
+        if let Some(tag) = crate::updater::take_update_applied_notice() {
+            self.push_toast(
+                format!(
+                    "M0 {tag} auto-installed (SHA-256 verified)! Active next launch or Apply & Restart Larp."
+                ),
+                true,
+            );
+            if self.open && self.submenu == SubmenuId::Diagnostics {
+                self.rebuild_items();
+            }
+        }
         if let Some((tag, _)) = crate::updater::take_new_update_notice() {
             self.push_toast(
                 format!(
-                    "M0 Update {tag} available on GitHub! Open Diagnostics -> Open GitHub Releases."
+                    "M0 Update {tag} available on GitHub! Open Diagnostics -> Download & Install M0 Update."
                 ),
                 true,
             );
@@ -4327,6 +4352,14 @@ impl BoostMenuState {
                     "Quietly checks for newer releases on GitHub; safe when offline.",
                 ),
                 MenuItem::toggle(
+                    "Auto-Install M0 Updates",
+                    c.auto_install_updates,
+                    ItemAction::ToggleAutoInstallUpdates,
+                    ApplyMode::LiveInstant,
+                    "Auto-downloads & SHA-256 verifies new M0 releases",
+                    "Live-swaps dxgi.dll + trainer DB in background (activates next launch).",
+                ),
+                MenuItem::toggle(
                     "Quick Chords",
                     c.quick_hotkeys,
                     ItemAction::ToggleQuickHotkeys,
@@ -4368,8 +4401,27 @@ impl BoostMenuState {
                         true,
                     ),
                     crate::updater::UpdateState::UpdateAvailable { latest_tag, .. } => (
-                        format!("New release {latest_tag} is available on GitHub! Use 'Open GitHub Releases' below."),
+                        format!("New release {latest_tag} is available on GitHub! Click 'Download & Install M0 Update' below."),
                         false,
+                    ),
+                    crate::updater::UpdateState::Downloading {
+                        latest_tag,
+                        done_bytes,
+                        total_bytes,
+                        stage,
+                    } => {
+                        let mb = *done_bytes as f64 / (1024.0 * 1024.0);
+                        let tot = *total_bytes as f64 / (1024.0 * 1024.0);
+                        let info = if *total_bytes > 0 {
+                            format!("{stage} M0 {latest_tag} ({mb:.1} / {tot:.1} MB, SHA-256 verified)...")
+                        } else {
+                            format!("{stage} M0 {latest_tag} from GitHub...")
+                        };
+                        (info, true)
+                    }
+                    crate::updater::UpdateState::UpdateApplied { latest_tag, .. } => (
+                        format!("M0 {latest_tag} installed (SHA-256 verified)! Active on next launch or Apply & Restart Larp."),
+                        true,
                     ),
                     crate::updater::UpdateState::Checking => (
                         "Contacting api.github.com/repos/AntiDajjal/m0-mod-menu...".into(),
@@ -4538,6 +4590,24 @@ impl BoostMenuState {
                 }
 
                 rows.push(MenuItem::divider("UPDATES & MAINTENANCE"));
+                if let crate::updater::UpdateState::UpdateApplied { ref latest_tag, .. } = upd {
+                    let restart_lbl = format!("Restart Larp to Load {latest_tag}");
+                    rows.push(MenuItem::action_btn(
+                        &restart_lbl,
+                        ItemAction::SyncAndRestart,
+                        ApplyMode::Action,
+                        "Cleanly restarts Larp into the newly installed M0 version",
+                        "dxgi.dll + trainer DB are already swapped & SHA-256 verified.",
+                    ));
+                } else {
+                    rows.push(MenuItem::action_btn(
+                        "Download & Install M0 Update",
+                        ItemAction::InstallGithubUpdateNow,
+                        ApplyMode::Action,
+                        "1-click SHA-256 verified auto-update (dxgi.dll + trainer DB)",
+                        "Downloads latest release in background and live-swaps cleanly without losing settings.",
+                    ));
+                }
                 rows.push(MenuItem::action_btn(
                     "Check GitHub for Updates Now",
                     ItemAction::CheckGithubUpdateNow,

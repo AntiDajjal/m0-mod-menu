@@ -95,6 +95,7 @@ pub enum HitId {
     KeyCardWaypoint,
     BtnSaveKeys,
     ToggleAutoUpdate,
+    ToggleAutoInstall,
     TogglePurge,
     BtnDangerUninstall,
     ModalBackdrop,
@@ -109,6 +110,7 @@ pub enum DownloadKind {
     #[default]
     NvidiaDlss5,
     AmdFsr240,
+    M0SelfUpdate,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +129,8 @@ impl DownloadTelemetry {
     pub fn fraction(&self) -> f32 {
         if self.stage.eq_ignore_ascii_case("Extracting")
             || self.stage.eq_ignore_ascii_case("Verifying")
+            || self.stage.eq_ignore_ascii_case("Applying")
+            || self.stage.eq_ignore_ascii_case("Installing")
         {
             1.0
         } else if self.total_bytes > 0 {
@@ -178,6 +182,7 @@ pub struct LauncherState {
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
     pub purge_on_uninstall: bool,
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
@@ -186,6 +191,8 @@ pub struct LauncherState {
     pub capturing_slot: u8,
     pub last_loaded_dir: Option<PathBuf>,
     pub update_state: UpdateState,
+    pub self_update_tag: String,
+    pub post_update_from: Option<String>,
     pub download: DownloadTelemetry,
     pub log_drawer_open: bool,
     pub log_unread_error: bool,
@@ -202,6 +209,7 @@ pub struct LauncherState {
     pub drawer_t: f32,
     pub modal_t: f32,
     pub toggle_upd_t: f32,
+    pub toggle_auto_inst_t: f32,
     pub toggle_purge_t: f32,
     pub dl_progress_t: f32,
     pub anim_clock: f32,
@@ -246,6 +254,7 @@ impl LauncherState {
             trainer_vk: initial_hk.trainer_vk,
             waypoint_vk: initial_hk.waypoint_vk,
             auto_check_updates: initial_hk.auto_check_updates,
+            auto_install_updates: initial_hk.auto_install_updates,
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -253,6 +262,8 @@ impl LauncherState {
             capturing_slot: 0,
             last_loaded_dir: initial_dir,
             update_state: UpdateState::Idle,
+            self_update_tag: String::new(),
+            post_update_from: None,
             download: DownloadTelemetry::default(),
             log_drawer_open: false,
             log_unread_error: false,
@@ -266,6 +277,7 @@ impl LauncherState {
             drawer_t: 0.0,
             modal_t: 0.0,
             toggle_upd_t: if initial_hk.auto_check_updates { 1.0 } else { 0.0 },
+            toggle_auto_inst_t: if initial_hk.auto_install_updates { 1.0 } else { 0.0 },
             toggle_purge_t: 0.0,
             dl_progress_t: 0.0,
             anim_clock: 0.0,
@@ -305,6 +317,7 @@ impl LauncherState {
             trainer_vk: self.trainer_vk,
             waypoint_vk: self.waypoint_vk,
             auto_check_updates: self.auto_check_updates,
+            auto_install_updates: self.auto_install_updates,
         }
     }
 
@@ -393,6 +406,13 @@ impl LauncherState {
         }
         self.toggle_upd_t = next_upd;
 
+        let t_ai = if self.auto_install_updates { 1.0 } else { 0.0 };
+        let next_ai = damp(self.toggle_auto_inst_t, t_ai, 20.0, dt);
+        if (next_ai - self.toggle_auto_inst_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_auto_inst_t = next_ai;
+
         let t_purge = if self.purge_on_uninstall { 1.0 } else { 0.0 };
         let next_purge = damp(self.toggle_purge_t, t_purge, 20.0, dt);
         if (next_purge - self.toggle_purge_t).abs() > 1e-4 {
@@ -430,6 +450,8 @@ impl LauncherState {
             || (self.drawer_t - if self.log_drawer_open { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.modal_t - if self.confirm_uninstall_open { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_upd_t - if self.auto_check_updates { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.toggle_auto_inst_t - if self.auto_install_updates { 1.0 } else { 0.0 }).abs()
+                > 0.002
             || (self.toggle_purge_t - if self.purge_on_uninstall { 1.0 } else { 0.0 }).abs() > 0.002
             || self.capturing_slot != 0
             || self.download.active

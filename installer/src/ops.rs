@@ -1027,6 +1027,7 @@ pub fn apply_preset_to_larp(
     cfg.trainer_vk = hk.trainer_vk;
     cfg.waypoint_vk = hk.waypoint_vk;
     cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
     cfg.sanitize_guardrails();
     let saved_path = cfg
         .save(&m0_dir)
@@ -1430,6 +1431,7 @@ pub struct HotkeySettings {
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
 }
 
 impl Default for HotkeySettings {
@@ -1439,6 +1441,7 @@ impl Default for HotkeySettings {
             trainer_vk: 0x73,  // F4
             waypoint_vk: 0x75, // F6
             auto_check_updates: true,
+            auto_install_updates: true,
         }
     }
 }
@@ -1455,6 +1458,7 @@ pub fn load_hotkeys_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> HotkeySe
         trainer_vk: cfg.trainer_vk,
         waypoint_vk: cfg.waypoint_vk,
         auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
     }
 }
 
@@ -1477,6 +1481,7 @@ pub fn save_hotkeys_to_larp(
     cfg.trainer_vk = hk.trainer_vk;
     cfg.waypoint_vk = hk.waypoint_vk;
     cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
     cfg.sanitize_guardrails();
     let saved_path = cfg
         .save(&m0_dir)
@@ -1486,14 +1491,16 @@ pub fn save_hotkeys_to_larp(
         trainer_vk: cfg.trainer_vk,
         waypoint_vk: cfg.waypoint_vk,
         auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
     };
     let summary = format!(
-        "Saved keybinds & updater -> {}  (Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Update={})",
+        "Saved keybinds & updater -> {}  (Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
         saved_path.display(),
         vk_display_name(sanitized.open_vk),
         vk_display_name(sanitized.trainer_vk),
         vk_display_name(sanitized.waypoint_vk),
-        if sanitized.auto_check_updates { "ON" } else { "OFF" }
+        if sanitized.auto_check_updates { "ON" } else { "OFF" },
+        if sanitized.auto_install_updates { "ON" } else { "OFF" }
     );
     Ok((sanitized, summary))
 }
@@ -1722,6 +1729,7 @@ pub fn install_m0(
             dst_dll.display()
         )
     })?;
+    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
     log.push(format!(
         "Installed dxgi.dll ({:.2} MB) -> {}",
         dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
@@ -1855,6 +1863,8 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
         log.push("bin\\dxgi.dll was already absent".into());
     }
 
+    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+
     if chain_dll.is_file() && !dst_dll.is_file() {
         std::fs::rename(&chain_dll, &dst_dll)
             .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
@@ -1914,6 +1924,7 @@ mod tests {
             trainer_vk: 0x7A,  // F11
             waypoint_vk: 0x7B, // F12
             auto_check_updates: false,
+            auto_install_updates: false,
         };
         let ilog = install_m0(&tmp, &hw, custom_hk).expect("install M0");
         assert!(!ilog.is_empty());
@@ -1926,6 +1937,7 @@ mod tests {
             trainer_vk: 0x72, // F3
             waypoint_vk: 0x00, // Off
             auto_check_updates: true,
+            auto_install_updates: true,
         };
         let (saved_hk, _) = save_hotkeys_to_larp(&larp, &hw, updated_hk).expect("save hotkeys");
         assert_eq!(saved_hk, updated_hk);
