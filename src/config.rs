@@ -2524,6 +2524,7 @@ pub struct BoostConfig {
     // --- Live OS & Larp Thread Governor ---
     pub governor_enabled: bool,
     pub audio_guard_xma: bool,
+    pub dsp_reverb_bypass: bool,
     pub render_thread_priority: i32,
     pub dstorage_thread_priority: i32,
     pub compiler_throttle: CompilerThrottle,
@@ -2647,6 +2648,7 @@ impl BoostConfig {
 
             governor_enabled: true,
             audio_guard_xma: true,
+            dsp_reverb_bypass: false,
             render_thread_priority: 1,
             dstorage_thread_priority: 0,
             compiler_throttle: hw.recommended_compiler_throttle(),
@@ -2775,6 +2777,7 @@ impl BoostConfig {
         let keep_kb_drive = self.keyboard_driving;
         let keep_flight_mouse = self.flight_mouse;
         let keep_ds = self.ds_triggers;
+        let keep_dsp_reverb = self.dsp_reverb_bypass;
         let keep_amd_shield = self.amd_crash_shield;
         let keep_world_load = self.keep_world_load;
         let keep_desc_stripes = self.descriptor_stripes;
@@ -2808,6 +2811,7 @@ impl BoostConfig {
         self.keyboard_driving = keep_kb_drive;
         self.flight_mouse = keep_flight_mouse;
         self.ds_triggers = keep_ds;
+        self.dsp_reverb_bypass = keep_dsp_reverb;
         self.amd_crash_shield = keep_amd_shield;
         self.keep_world_load = keep_world_load;
         self.descriptor_stripes = keep_desc_stripes;
@@ -2866,6 +2870,7 @@ impl BoostConfig {
         let keep_copy_memo = self.copy_memo;
         let keep_desc_stripes = self.descriptor_stripes;
         let keep_auto_zrox = self.auto_launch_zrox;
+        let keep_dsp_reverb = self.dsp_reverb_bypass;
         let keep_amd_shield = self.amd_crash_shield;
         let keep_dlss5_enabled = self.dlss5_enabled;
         let keep_dlss5_cap_mode = self.dlss5_capture_mode;
@@ -2924,6 +2929,7 @@ impl BoostConfig {
         self.copy_memo = keep_copy_memo;
         self.descriptor_stripes = keep_desc_stripes;
         self.auto_launch_zrox = keep_auto_zrox;
+        self.dsp_reverb_bypass = keep_dsp_reverb;
         self.amd_crash_shield = keep_amd_shield;
         self.dlss5_enabled = keep_dlss5_enabled;
         self.dlss5_capture_mode = keep_dlss5_cap_mode;
@@ -3043,6 +3049,7 @@ impl BoostConfig {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
                 self.governor_enabled = false;
                 self.audio_guard_xma = false;
+                self.dsp_reverb_bypass = false;
                 self.render_thread_priority = 0;
                 self.dstorage_thread_priority = 0;
                 self.compiler_throttle = CompilerThrottle::Off;
@@ -3261,6 +3268,7 @@ impl BoostConfig {
 
         cfg.governor_enabled = get_bool("governor_enabled", cfg.governor_enabled);
         cfg.audio_guard_xma = get_bool("audio_guard_xma", cfg.audio_guard_xma);
+        cfg.dsp_reverb_bypass = get_bool("dsp_reverb_bypass", cfg.dsp_reverb_bypass);
         cfg.render_thread_priority = get_i32("render_thread_priority", cfg.render_thread_priority);
         cfg.dstorage_thread_priority =
             get_i32("dstorage_thread_priority", cfg.dstorage_thread_priority);
@@ -3432,6 +3440,7 @@ impl BoostConfig {
              [LiveGovernor]\r\n\
              governor_enabled={}\r\n\
              audio_guard_xma={}\r\n\
+             dsp_reverb_bypass={}\r\n\
              render_thread_priority={}\r\n\
              dstorage_thread_priority={}\r\n\
              compiler_throttle={}\r\n\
@@ -3539,6 +3548,7 @@ impl BoostConfig {
             b_u8(self.auto_open_banner_toast),
             b_u8(self.governor_enabled),
             b_u8(self.audio_guard_xma),
+            b_u8(self.dsp_reverb_bypass),
             self.render_thread_priority,
             self.dstorage_thread_priority,
             self.compiler_throttle as u8,
@@ -3950,6 +3960,7 @@ mod tests {
         cfg.cores_mode = CoresMode::Ccd;
         cfg.kept_mips_mb = 512;
         cfg.amd_crash_shield = true;
+        cfg.dsp_reverb_bypass = true;
         cfg.keep_game_taa = true;
         cfg.reflex_sleep = false;
         cfg.no_tearing = true;
@@ -3984,6 +3995,7 @@ mod tests {
         assert!(slot2.texture_at_cache);
         assert!(slot2.copy_memo);
         assert_eq!(slot2.descriptor_stripes, DescriptorStripesMode::Medium1024);
+        assert!(slot2.dsp_reverb_bypass);
         assert_eq!(slot2.cores_mode, CoresMode::Ccd);
         assert_eq!(slot2.kept_mips_mb, 512);
         assert!(slot2.amd_crash_shield);

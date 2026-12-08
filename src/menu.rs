@@ -258,6 +258,7 @@ pub enum ItemAction {
     // Live OS Governor
     ToggleGovernor,
     ToggleAudioGuard,
+    ToggleDspReverbBypass,
     CycleRenderPriority,
     CycleDstoragePriority,
     CycleCompilerThrottle,
@@ -1739,6 +1740,11 @@ impl BoostMenuState {
                 self.cfg.audio_guard_xma = !self.cfg.audio_guard_xma;
                 custom_tweaked = true;
                 wake_gov = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDspReverbBypass => {
+                self.cfg.dsp_reverb_bypass = !self.cfg.dsp_reverb_bypass;
+                custom_tweaked = true;
                 save_auto = true;
             }
             ItemAction::CycleRenderPriority => {
@@ -3624,6 +3630,14 @@ impl BoostMenuState {
                     ApplyMode::LiveInstant,
                     "Stops voice/radio crackle + locks audio heap",
                     "Pins XMA audio thread to Highest (+2) and enables audio RAM lock.",
+                ),
+                MenuItem::toggle(
+                    "DSP Reverb Bypass (v1.2.6)",
+                    c.dsp_reverb_bypass,
+                    ItemAction::ToggleDspReverbBypass,
+                    ApplyMode::PreDeviceAuto,
+                    "Sets LARP_DSP_REVERB=0 to cut CPU audio stutter",
+                    "Bypasses CPU convolution reverb (LarpCity v1.2.6-rc.2+). Slightly drier sound; off by default.",
                 ),
                 MenuItem::value(
                     "Render Thread Priority",

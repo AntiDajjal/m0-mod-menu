@@ -255,6 +255,10 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         plan.push(("LARP_XMA_PRIORITY", "2".into()));
         plan.push(("LARP_AUDIO_LOCK", "1".into()));
     }
+    // LarpCity v1.2.6-rc.2+: optional CPU convolution reverb bypass (`LARP_DSP_REVERB=0`) for audio stutter testing
+    if cfg.dsp_reverb_bypass {
+        plan.push(("LARP_DSP_REVERB", "0".into()));
+    }
 
     // VRAM alias pool sharing (`cardmem.rs:255`) & kept mip cap (`LARP_KEPT_MIPS_MB`)
     let eff_alias = if cfg.auto_vram_tuning {
@@ -476,6 +480,11 @@ pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionRep
     if cfg.trainer_compat {
         set_early("LARP_TRAINER", "1", rep);
     }
+    if cfg.dsp_reverb_bypass {
+        set_early("LARP_DSP_REVERB", "0", rep);
+    } else {
+        remove_env_var("LARP_DSP_REVERB");
+    }
 }
 
 /// Phase A: runs on the very first DXGI call in `larp.exe` (before `CreateDXGIFactory` executes).
@@ -652,6 +661,9 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if !cfg.audio_guard_xma {
         remove_env_var("LARP_AUDIO_LOCK");
+    }
+    if !cfg.dsp_reverb_bypass {
+        remove_env_var("LARP_DSP_REVERB");
     }
 
     let plan = build_switch_plan(cfg, hw);
@@ -1067,6 +1079,7 @@ pub fn audit_live_switches_for(hw: &HardwareProfile) -> Vec<SwitchAuditRow> {
         check("LARP_DSTORAGE_CACHE_GB", "DirectStorage Cache Cap", "any"),
         check("LARP_XMA_PRIORITY", "XMA Audio Priority", "2"),
         check("LARP_AUDIO_LOCK", "Audio Heap RAM Lock", "1"),
+        check("LARP_DSP_REVERB", "Audio DSP Reverb Bypass", "any"),
         check("LARP_ALIAS_SHARE", "VRAM Alias Pool Share", "any"),
         check("LARP_MOUSE_CAMERA", "Direct 1:1 Mouse Camera", "any"),
         check("LARP_DISPLAY_MODE", "Startup Display Mode", "*"),
@@ -3361,5 +3374,36 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(synced_off.contains("fg_hudless = off"), "synced_off:\n{synced_off}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_v126_rc2_dsp_reverb_bypass_switch_injects_and_resets_on_stock_clean() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 5060 Ti".into(), 16_384);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+
+        // Off by default (stock convolution reverb enabled)
+        assert!(!cfg.dsp_reverb_bypass);
+        let plan_default = build_switch_plan(&cfg, &hw);
+        assert!(
+            !plan_default.iter().any(|(k, _)| *k == "LARP_DSP_REVERB"),
+            "LARP_DSP_REVERB must stay unset by default"
+        );
+
+        // Enabling bypass emits LARP_DSP_REVERB=0
+        cfg.dsp_reverb_bypass = true;
+        let plan_on = build_switch_plan(&cfg, &hw);
+        assert!(
+            plan_on
+                .iter()
+                .any(|(k, v)| *k == "LARP_DSP_REVERB" && v == "0"),
+            "dsp_reverb_bypass=true must emit LARP_DSP_REVERB=0"
+        );
+
+        // Preserved across non-stock presets, cleanly disabled on StockClean
+        cfg.apply_preset(crate::config::SmartPreset::SeriesXBalanced, &hw);
+        assert!(cfg.dsp_reverb_bypass);
+        cfg.apply_preset(crate::config::SmartPreset::StockClean, &hw);
+        assert!(!cfg.dsp_reverb_bypass);
     }
 }
