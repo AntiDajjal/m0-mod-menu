@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.6.4</code> • <code>Protagonist Swap Alpha 2.0 (Anti-Flicker + HD Pin)</code> • <code>Smart-Fit Wardrobe &amp; Live 3D Preview</code> • <code>M0 Chaos &amp; Goofy Sandbox</code> • <code>Vice Glass UI</code> • <code>SHA-256 Auto-Updater</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.6.5</code> • <code>Protagonist Swap Alpha 2.0 (Managed StreamReq24 + Anti-Flicker)</code> • <code>Smart-Fit Wardrobe &amp; Live 3D Preview</code> • <code>M0 Chaos &amp; Goofy Sandbox</code> • <code>Vice Glass UI</code> • <code>SHA-256 Auto-Updater</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
 </p>
 
 ---
@@ -79,7 +79,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.6.4-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.6.5-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 

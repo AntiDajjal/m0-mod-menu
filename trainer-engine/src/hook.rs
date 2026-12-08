@@ -26936,14 +26936,36 @@ fn read_ped_model_hash64(ped: u64) -> Option<u64> {
     (h64 != 0).then_some(h64)
 }
 
-/// Resolves `0 = Male`, `1 = Female` MetaPed catalog type for a live ped via `get_metaped_type`.
-fn read_ped_metaped_type(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
-    if rvas.fn_get_metaped_type == 0 {
-        return 0;
+/// Resolves verified story-protagonist MetaPed gender strictly from exact 64-bit model hash:
+/// `protag_model_hash_0` (`0x6b13b6b43f959856` = Lucia) -> `Some(1)` (Female),
+/// `protag_model_hash_1` (`0xfbf1dae41545b75d` = Jason) -> `Some(0)` (Male).
+#[inline]
+fn resolve_protag_metaped_type_from_hash(rvas: &RvaTable, h64: u64) -> Option<u8> {
+    if h64 == 0 {
+        return None;
     }
+    if rvas.protag_model_hash_0 != 0 && h64 == rvas.protag_model_hash_0 {
+        return Some(1);
+    }
+    if rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1 {
+        return Some(0);
+    }
+    None
+}
+
+/// Resolves `0 = Male`, `1 = Female` MetaPed catalog type for a live ped.
+/// Always checks verified protagonist hashes (`Lucia -> 1`, `Jason -> 0`) FIRST so Strict Active
+/// Rig never misclassifies Lucia as Male when `is_ped_protag_male`/`female` RVAs are protag A/B!
+fn read_ped_metaped_type(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
     let Some(h64) = read_ped_model_hash64(ped) else {
         return 0;
     };
+    if let Some(mp) = resolve_protag_metaped_type_from_hash(rvas, h64) {
+        return mp;
+    }
+    if rvas.fn_get_metaped_type == 0 {
+        return 0;
+    }
     let get_type: extern "system" fn(u64) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_get_metaped_type) as usize) };
     get_type(h64)
@@ -33976,47 +33998,27 @@ fn apply_give_inventory_item(base: u64, rvas: &RvaTable, item_hash32: u32, quant
     granted
 }
 
-/// W8F / M0 v1.6.2: Refreshes `ACTIVE_PLAYER_METAPED_TYPE` (`0 = Male`, `1 = Female`, `2 = Other`)
-/// from the live player ped. Uses native `fn_is_ped_protag_female` / `fn_is_ped_protag_male` first,
-/// then `fn_get_metaped_type(h64)`, then verified protagonist model hashes
-/// (`protag_model_hash_0 = Lucia = 1`, `protag_model_hash_1 = Jason = 0`).
+/// W8F / M0 v1.6.5: Refreshes `ACTIVE_PLAYER_METAPED_TYPE` (`0 = Male`, `1 = Female`, `2 = Other`)
+/// from the live player ped. Checks verified protagonist 64-bit model hashes FIRST
+/// (`protag_model_hash_0 = Lucia = 1`, `protag_model_hash_1 = Jason = 0`), then `fn_get_metaped_type`
+/// so Strict Active Rig NEVER shows Male clothes on Lucia!
 fn refresh_active_ped_metaped_type(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    let h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    let Some(h64) = read_ped_model_hash64(ped) else {
+        return;
+    };
     LAST_METAPED_TYPE_PED.store(ped, Ordering::Relaxed);
     LAST_METAPED_TYPE_MODEL.store(h64, Ordering::Relaxed);
 
-    if rvas.fn_is_ped_protag_female != 0 {
-        let is_f: extern "system" fn(u64) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_female) as usize) };
-        if is_f(ped) != 0 {
-            ACTIVE_PLAYER_METAPED_TYPE.store(1, Ordering::Relaxed);
-            return;
-        }
-    }
-    if rvas.fn_is_ped_protag_male != 0 {
-        let is_m: extern "system" fn(u64) -> u8 =
-            unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_male) as usize) };
-        if is_m(ped) != 0 {
-            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
-            return;
-        }
+    if let Some(mp) = resolve_protag_metaped_type_from_hash(rvas, h64) {
+        ACTIVE_PLAYER_METAPED_TYPE.store(mp, Ordering::Relaxed);
+        return;
     }
     if rvas.fn_get_metaped_type != 0 {
         let mp = read_ped_metaped_type(base, rvas, ped);
         ACTIVE_PLAYER_METAPED_TYPE.store(mp, Ordering::Relaxed);
-        return;
-    }
-    if h64 != 0 {
-        if rvas.protag_model_hash_0 != 0 && h64 == rvas.protag_model_hash_0 {
-            // `player_story000_00` = Lucia (Female = 1)
-            ACTIVE_PLAYER_METAPED_TYPE.store(1, Ordering::Relaxed);
-        } else if rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1 {
-            // `player_story000_01` = Jason (Male = 0)
-            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
-        }
     }
 }
 
@@ -39788,13 +39790,7 @@ fn apply_equip_functional_bag(base: u64, rvas: &RvaTable, bag_idx: u8) {
     // 2. Dual-layer equip: strap harness + full-body 3D Backpack/Duffel mesh in TWO separate
     //    non-conflicting categories after stripping ALL 5 bag categories so nothing ever clips!
     if ped > 0x10000 && ped_has_metaped(base, rvas, ped) {
-        let is_female = if rvas.fn_is_ped_protag_female != 0 {
-            let is_f: extern "system" fn(u64) -> u8 =
-                unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_female) as usize) };
-            is_f(ped) != 0
-        } else {
-            read_ped_metaped_type(base, rvas, ped) == 1
-        };
+        let is_female = read_ped_metaped_type(base, rvas, ped) == 1;
         let visual_hash = select_functional_bag_visual_hash(rvas, bag_idx, is_female);
         let body_hash = select_functional_bag_body_hash(rvas, bag_idx, is_female);
         remove_metaped_categories_on_ped(
@@ -45383,5 +45379,24 @@ mod tests {
             let _ = VirtualFree(rx_stub.cast(), 0, MEM_RELEASE);
             let _ = VirtualFree(fake_page.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[test]
+    fn protag_hash_metaped_gender_strictly_maps_lucia_female_and_jason_male() {
+        let mut rvas = RvaTable::default();
+        rvas.protag_model_hash_0 = 0x6b13_b6b4_3f95_9856; // Lucia (`player_story000_00`)
+        rvas.protag_model_hash_1 = 0xfbf1_dae4_1545_b75d; // Jason (`player_story000_01`)
+        assert_eq!(
+            resolve_protag_metaped_type_from_hash(&rvas, rvas.protag_model_hash_0),
+            Some(1),
+            "Lucia MUST resolve to Female (1)"
+        );
+        assert_eq!(
+            resolve_protag_metaped_type_from_hash(&rvas, rvas.protag_model_hash_1),
+            Some(0),
+            "Jason MUST resolve to Male (0)"
+        );
+        assert_eq!(resolve_protag_metaped_type_from_hash(&rvas, 0), None);
+        assert_eq!(resolve_protag_metaped_type_from_hash(&rvas, 0x1234_5678), None);
     }
 }
