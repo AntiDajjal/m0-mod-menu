@@ -1,9 +1,14 @@
-//! Built-in Protagonist Swap Engine (adapted from Protagonist Swap Mod alpha 1.4, GPL-3.0-or-later)
-//! integrated directly into `m0-trainer-engine` with a 3-layer rapid-swap crash shield:
-//!   1. 450 ms UI edit debounce (scrolling past intermediate characters never blasts `LOAD_LOOK`).
-//!   2. Session-wide `(model_number, look_12b)` streaming request dedup (eliminates `take()` +
-//!      `put_on()` double-calls and cycling leaks that triggered RAGE9 `0x80000003` at `LOAD_LOOK+0xBD`).
-//!   3. 650 ms cooldown between live `dress_player` / `LOAD_LOOK` applications.
+//! Built-in Protagonist Swap Engine (adapted from Protagonist Swap Mod alpha 2.0, GPL-3.0-or-later)
+//! integrated directly into `m0-trainer-engine` with M0's 4-layer crash shield and rendering-glitch fixes:
+//!   1. All 312 GTA VI story characters + Lucia-as-Jason / Jason-as-Lucia + Vicki's Base Skin (native
+//!      MetaPed composer removing only `BASE_SKIN_OFF`, keeping `0x4ddc4266` for intact skin shading).
+//!   2. Self-identity guard in `Lead::worn()` preventing mesh flicker / self-re-interception on copied
+//!      and composed looks.
+//!   3. Main-thread-only `ready_early_safe()` & cold-load `MAIN_TID` capture so save-load outfits stream
+//!      before composition (zero floating clothes / missing torso), while worker threads (`BUILD_PED`)
+//!      stay strictly read-only.
+//!   4. Post-swap 2-pass MetaPed expression rebind (`hook::schedule_external_fit_rebind`), 500 ms UI
+//!      edit debounce, session `(model_number, look_12b)` streaming dedup, and 800 ms cooldown.
 //!
 //! No separate DLL, no Win32 GDI popup window, no IAT key hooks, and zero `F5` conflict with Larp.
 
@@ -15,8 +20,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-pub const ENGINE_VERSION: &str = "alpha 1.4 (Built-In)";
+pub const ENGINE_VERSION: &str = "alpha 2.0 (Built-In)";
 pub const LEADS: usize = 2;
+
+/// Protagonist model keys (`player_story000_00` = Lucia, `player_story000_01` = Jason).
+pub const LEAD_KEYS: [u64; LEADS] = [0x6b13_b6b4_3f95_9856, 0xfbf1_dae4_1545_b75d];
+/// Vicki's model key (`cs_vicki`), which gains an extra composed "Base Skin" look.
+pub const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
+
+const TESTED: [&[&str]; LEADS] = [
+    &["vicki", "mandy", "baelux", "roxy"],
+    &["cal", "boobie", "drequan", "raul", "brian"],
+];
+const OWN_KIND: [u8; LEADS] = [b'f', b'm'];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wardrobe {
@@ -25,32 +41,120 @@ pub enum Wardrobe {
     Auto,
 }
 
+/// Segregated roster groups in a lead's character list (matching Alpha 2.0).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Group {
+    Own,
+    Main,
+    Same,
+    Unknown,
+    Other,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Character {
     pub id: &'static str,
     pub name: &'static str,
     pub key: u64,
+    /// `b'f'` female, `b'm'` male, `b'?'` unspecified, `0` the lead themselves.
+    pub kind: u8,
 }
 
-pub const LUCIA_AS: &[Character] = &[
-    Character { id: "lucia", name: "Lucia (herself)", key: 0 },
-    Character { id: "vicki", name: "Vicki", key: 0x6307_3d1e_e4a0_783a },
-    Character { id: "mandy", name: "Mandy", key: 0x9546_0bfd_b390_7738 },
-    Character { id: "baelux", name: "Bae-Luxe", key: 0x83b2_f7d6_6155_d398 },
-    Character { id: "roxy", name: "Roxy", key: 0x607d_06da_3e30_8a2c },
-];
+static ROSTERS: [OnceLock<Vec<Character>>; LEADS] = [OnceLock::new(), OnceLock::new()];
 
-pub const JASON_AS: &[Character] = &[
-    Character { id: "jason", name: "Jason (himself)", key: 0 },
-    Character { id: "cal", name: "Cal", key: 0x78b2_6fde_4636_0cd8 },
-    Character { id: "boobie", name: "Boobie Ike", key: 0x1ac3_3233_2a7e_7c3f },
-    Character { id: "drequan", name: "Dre'Quan", key: 0x7bec_e054_2858_499b },
-    Character { id: "raul", name: "Raul", key: 0x0520_920f_df95_1443 },
-    Character { id: "brian", name: "Brian Heder", key: 0xb691_2a80_ed6c_91a8 },
-];
-
+/// Dynamic Alpha 2.0 roster for each lead (314 entries: Own -> Main Cast + Other Lead -> Same-Kind
+/// Story NPCs -> Unknown-Kind Story NPCs -> Cross-Gender Experimental Story NPCs).
 pub fn roster(lead: usize) -> &'static [Character] {
-    if lead == 0 { LUCIA_AS } else { JASON_AS }
+    let l = lead.min(1);
+    ROSTERS[l].get_or_init(|| {
+        let all = crate::protag_roster::ALL;
+        let make = |c: &(&'static str, &'static str, u64, u8)| Character {
+            id: c.0,
+            name: c.1,
+            key: c.2,
+            kind: c.3,
+        };
+        let mut list = Vec::with_capacity(all.len() + 2);
+        list.push(Character {
+            id: ["lucia", "jason"][l],
+            name: ["Lucia (herself)", "Jason (himself)"][l],
+            key: 0,
+            kind: 0,
+        });
+        list.extend(
+            TESTED[l]
+                .iter()
+                .filter_map(|id| all.iter().find(|c| c.0 == *id))
+                .map(make),
+        );
+        // Each lead can also play as the other protagonist at the end of the Main Cast.
+        list.push(Character {
+            id: ["jason", "lucia"][l],
+            name: ["Jason", "Lucia"][l],
+            key: LEAD_KEYS[1 - l],
+            kind: OWN_KIND[1 - l],
+        });
+        let rest = |kind: u8| {
+            all.iter()
+                .filter(move |c| c.3 == kind && !TESTED[l].contains(&c.0))
+        };
+        let other = if l == 0 { b'm' } else { b'f' };
+        list.extend(rest(OWN_KIND[l]).map(make));
+        list.extend(rest(b'?').map(make));
+        list.extend(rest(other).map(make));
+        list
+    })
+}
+
+/// Group classification of the character at `index` in `roster(lead)`.
+pub fn group(lead: usize, index: usize) -> Group {
+    let l = lead.min(1);
+    let list = roster(l);
+    let kind = list[index.min(list.len() - 1)].kind;
+    if index == 0 {
+        Group::Own
+    } else if index <= TESTED[l].len() + 1 {
+        Group::Main
+    } else if kind == OWN_KIND[l] {
+        Group::Same
+    } else if kind == b'?' {
+        Group::Unknown
+    } else {
+        Group::Other
+    }
+}
+
+/// Number of Main Cast fast-stepper entries (`Own` + tested cast + other lead).
+pub fn quick(lead: usize) -> usize {
+    2 + TESTED[lead.min(1)].len()
+}
+
+/// Returns `true` when the character at `index` uses the opposite gender's look on the lead's
+/// skeleton (experimental — may show stretched hands/wrists on the lead's own rig).
+pub fn other_kind(lead: usize, index: usize) -> bool {
+    let l = lead.min(1);
+    let list = roster(l);
+    let kind = list[index.min(list.len() - 1)].kind;
+    index != 0 && kind != b'?' && kind != OWN_KIND[l]
+}
+
+/// Indices into `roster(lead)` of the 5 most recently picked non-default characters (newest first).
+pub fn recent(lead: usize) -> Vec<usize> {
+    let l = lead.min(1);
+    let ids = RECENT.lock().map(|r| r[l].clone()).unwrap_or_default();
+    ids.iter()
+        .filter_map(|id| roster(l).iter().position(|c| c.id == *id))
+        .collect()
+}
+
+/// Extra mod-composed looks appended after a character's native story looks (1 for Vicki's Base Skin).
+pub fn extra_looks(lead: usize) -> usize {
+    usize::from(character(lead).key == VICKI_KEY)
+}
+
+/// True when `look_idx` selects Vicki's composed Base Skin look (`look_idx == known_count`).
+pub fn is_base_skin_index(lead: usize, look_idx: usize, known_count: usize) -> bool {
+    extra_looks(lead) > 0 && known_count > 0 && look_idx == known_count
 }
 
 /// Lead swap resolution state for UI feedback.
@@ -68,13 +172,19 @@ pub struct SwapStatusSnapshot {
     pub lucia_char_idx: usize,
     pub lucia_look: usize,
     pub lucia_look_count: usize,
+    pub lucia_extra_looks: usize,
     pub lucia_wardrobe_on: bool,
     pub lucia_status: usize,
+    pub lucia_other_kind: bool,
+    pub lucia_skin_worn: bool,
     pub jason_char_idx: usize,
     pub jason_look: usize,
     pub jason_look_count: usize,
+    pub jason_extra_looks: usize,
     pub jason_wardrobe_on: bool,
     pub jason_status: usize,
+    pub jason_other_kind: bool,
+    pub jason_skin_worn: bool,
     pub pending_debounce: bool,
     pub note: String,
 }
@@ -90,6 +200,9 @@ static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
 static PLACES: AtomicBool = AtomicBool::new(false);
 static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// Preserved for full Alpha 2.0 INI roundtrip compatibility (body switch stays disabled in Alpha 2.0).
+static BODY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+static RECENT: Mutex<[Vec<&'static str>; LEADS]> = Mutex::new([Vec::new(), Vec::new()]);
 static FILE_LOCK: Mutex<()> = Mutex::new(());
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
@@ -118,6 +231,14 @@ static FORCE_REAPPLY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool:
 /// Worker-thread `BUILD_PED` deferred revert check: when a reverted lead spawns on a worker
 /// thread with an uncached composed outfit, stores the 12B handle for main-thread inspection.
 static PENDING_REVERT_CHECK: [Mutex<Option<[u8; 12]>>; LEADS] = [Mutex::new(None), Mutex::new(None)];
+
+/// Called by `hook.rs` on RAGE9's main simulation thread so `MAIN_TID` is already known before the
+/// very first session load (`CREATE_PLAYER` / `APPLY_OUTFIT`).
+pub fn note_main_thread_id(tid: u32) {
+    if tid != 0 && MAIN_TID.load(Relaxed) != tid {
+        MAIN_TID.store(tid, Relaxed);
+    }
+}
 
 fn now_ms() -> u64 {
     let t0 = START_EPOCH.get_or_init(Instant::now);
@@ -191,19 +312,45 @@ pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
 }
 
+fn body_text(lead: usize) -> &'static str {
+    if BODY[lead.min(1)].load(Relaxed) {
+        "theirs"
+    } else {
+        "own"
+    }
+}
+
+fn recent_text(lead: usize) -> String {
+    RECENT
+        .lock()
+        .map(|r| r[lead.min(1)].join(", "))
+        .unwrap_or_default()
+}
+
+fn record_recent(lead: usize, id: &'static str) {
+    let l = lead.min(1);
+    if let Ok(mut r) = RECENT.lock() {
+        r[l].retain(|x| *x != id);
+        r[l].insert(0, id);
+        r[l].truncate(5);
+    }
+}
+
 const INI_HEAD: &str = "\
-; Built-in Protagonist Swap settings (Larp Boost DX12 Trainer [F4] -> Protagonist Swap).
+; Built-in Protagonist Swap settings (M0 Mod Menu [F4] -> Protagonist Swap • Alpha 2.0).
 ; mod: on, or off (both leads as the game has them).
-; lucia: lucia (herself), vicki, mandy, baelux, roxy.   lucia_look: outfit index from 0.
+; lucia: lucia (herself), or any of 312+ story character ids (vicki, mandy, baelux, roxy, jason, mia, ...).   lucia_look: outfit index from 0.
 ; wardrobe / jason_wardrobe: off (keep chosen outfit) or on (in-game wardrobe/shops).
-; jason: jason (himself), cal, boobie, drequan, raul, brian.   jason_look: outfit index from 0.
+; jason: jason (himself), or any of 312+ story character ids (cal, boobie, drequan, raul, brian, lucia, ...).   jason_look: outfit index from 0.
 ; swap_places: on (no doubles in scenes) or off.
+; lucia_body, jason_body: preserved for Alpha 2.0 compatibility.
+; lucia_recent, jason_recent: last 5 characters picked in the Story Roster picker.
 ";
 
 fn format_ini() -> String {
     let head: String = INI_HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -214,6 +361,10 @@ fn format_ini() -> String {
         if swap_places() { "on" } else { "off" },
         if swapped(0) { "yes" } else { "no" },
         if swapped(1) { "yes" } else { "no" },
+        body_text(0),
+        body_text(1),
+        recent_text(0),
+        recent_text(1),
     )
 }
 
@@ -248,6 +399,25 @@ fn parse_ini_text(text: &str) {
                 WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed);
             }
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
+            "jason_body" => BODY[1].store(v == "theirs", Relaxed),
+            "lucia_recent" | "jason_recent" => {
+                let lead = usize::from(k == "jason_recent");
+                let ids: Vec<&'static str> = v
+                    .split(',')
+                    .filter_map(|id| {
+                        let trimmed = id.trim();
+                        roster(lead)
+                            .iter()
+                            .find(|c| c.key != 0 && c.id == trimmed)
+                            .map(|c| c.id)
+                    })
+                    .take(5)
+                    .collect();
+                if let Ok(mut r) = RECENT.lock() {
+                    r[lead] = ids;
+                }
+            }
             "lucia_was_swapped" => {
                 if matches!(v.as_str(), "yes" | "on" | "1") {
                     SWAPPED[0].store(true, Relaxed);
@@ -320,7 +490,7 @@ pub fn init(trainer_dir: &Path) {
     } else if let Ok(text) = std::fs::read_to_string(&target) {
         parse_ini_text(&text);
     }
-    set_status_note("Ready — waiting for GTA VI 1.0.2.1");
+    set_status_note("Alpha 2.0 Ready — waiting for GTA VI 1.0.2.1");
 }
 
 pub fn set_enabled(on: bool) {
@@ -333,16 +503,48 @@ pub fn set_enabled(on: bool) {
     log_line(&format!("ui: mod {}", if on { "ON" } else { "OFF" }));
 }
 
+/// Selects any character by exact index in `roster(lead)` (used by the 312+ Story Roster picker).
+pub fn set_character(lead: usize, index: usize) -> &'static str {
+    let l = lead.min(1);
+    let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let r = roster(l);
+    let clamped = index.min(r.len() - 1);
+    CHARACTER[l].store(clamped, Relaxed);
+    LOOK[l].store(0, Relaxed);
+    if r[clamped].key != 0 {
+        SWAPPED[l].store(true, Relaxed);
+        record_recent(l, r[clamped].id);
+    }
+    FORCE_REAPPLY[l].store(true, Relaxed);
+    mark_ui_edited();
+    save_locked();
+    log_line(&format!(
+        "ui: {} picked {} ({})",
+        ["Lucia", "Jason"][l], r[clamped].name, r[clamped].id
+    ));
+    r[clamped].name
+}
+
+/// Steps cleanly through the lead's Main Cast fast-stepper (`0..quick(lead)`). If the lead is
+/// currently set to a deep story NPC (`>= quick(lead)`), `+` returns to Own (`0`) and `-` jumps
+/// to the end of Main Cast (`quick(lead) - 1`).
 pub fn cycle_character(lead: usize, delta: i32) -> &'static str {
     let l = lead.min(1);
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let r = roster(l);
+    let q = quick(l).min(r.len());
+    let cur = character_index(l);
     let step = if delta == 0 { 1 } else { delta };
-    let next = (character_index(l) as i32 + step).rem_euclid(r.len() as i32) as usize;
+    let next = if cur >= q {
+        if step > 0 { 0 } else { q.saturating_sub(1) }
+    } else {
+        (cur as i32 + step).rem_euclid(q as i32) as usize
+    };
     CHARACTER[l].store(next, Relaxed);
     LOOK[l].store(0, Relaxed);
     if r[next].key != 0 {
         SWAPPED[l].store(true, Relaxed);
+        record_recent(l, r[next].id);
     }
     FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
@@ -358,16 +560,29 @@ pub fn cycle_look(lead: usize, delta: i32) -> Option<(usize, usize)> {
     }
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let known_count = looks_count(l);
-    let count = if known_count > 0 { known_count } else { 32 };
+    let extra = extra_looks(l);
+    let total = if known_count > 0 {
+        known_count + extra
+    } else {
+        32
+    };
     let step = if delta == 0 { 1 } else { delta };
-    let next = (look(l) as i32 + step).rem_euclid(count as i32) as usize;
+    let next = (look(l) as i32 + step).rem_euclid(total as i32) as usize;
     LOOK[l].store(next, Relaxed);
     // Keeping a picked outfit switches that lead's wardrobe OFF so the game doesn't overwrite it.
     WARDROBE[l].store(0, Relaxed);
     FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
-    log_line(&format!("ui: {}'s outfit -> {next}", ["Lucia", "Jason"][l]));
+    log_line(&format!(
+        "ui: {}'s outfit -> {next}{}",
+        ["Lucia", "Jason"][l],
+        if is_base_skin_index(l, next, known_count) {
+            " (Base Skin)"
+        } else {
+            ""
+        }
+    ));
     Some((next, known_count))
 }
 
@@ -438,26 +653,46 @@ pub fn lead_status(lead: usize) -> usize {
     }
 }
 
+pub fn skin_worn(lead: usize) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::skin_worn(lead.min(1))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = lead;
+        false
+    }
+}
+
 pub fn status_snapshot() -> SwapStatusSnapshot {
     let note = STATUS_NOTE
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| "Standby".into());
+    let l_idx = character_index(0);
+    let j_idx = character_index(1);
     SwapStatusSnapshot {
         installed: HOOKS_INSTALLED.load(Relaxed),
         external_dll_detected: EXTERNAL_DLL_SEEN.load(Relaxed),
         enabled: !restore(),
         swap_places: swap_places(),
-        lucia_char_idx: character_index(0),
+        lucia_char_idx: l_idx,
         lucia_look: look(0),
         lucia_look_count: looks_count(0),
+        lucia_extra_looks: extra_looks(0),
         lucia_wardrobe_on: wardrobe(0) != Wardrobe::Off,
         lucia_status: lead_status(0),
-        jason_char_idx: character_index(1),
+        lucia_other_kind: other_kind(0, l_idx),
+        lucia_skin_worn: skin_worn(0),
+        jason_char_idx: j_idx,
         jason_look: look(1),
         jason_look_count: looks_count(1),
+        jason_extra_looks: extra_looks(1),
         jason_wardrobe_on: wardrobe(1) != Wardrobe::Off,
         jason_status: lead_status(1),
+        jason_other_kind: other_kind(1, j_idx),
+        jason_skin_worn: skin_worn(1),
         pending_debounce: PENDING_DEBOUNCE.load(Relaxed),
         note,
     }
@@ -510,7 +745,7 @@ pub fn uninstall() {
 }
 
 // ---------------------------------------------------------------------------
-// Windows Implementation (Game 1.0.2.1 Memory, Hooks & Wears State Machine)
+// Windows Implementation (Game 1.0.2.1 Memory, Hooks, Composer & Wears Engine)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -862,7 +1097,7 @@ mod win_impl {
         Err("game thread stayed inside target prologue".into())
     }
 
-    // --- GTA VI 1.0.2.1 RVAs (verified alpha 1.4) ---
+    // --- GTA VI 1.0.2.1 RVAs (verified Alpha 2.0) ---
     const MAP_COUNT: usize = 0x076d_5cd4;
     const MAP_BUCKETS: usize = 0x076d_5cd8;
     const IN_USE: usize = 0x076d_5cc0;
@@ -894,8 +1129,13 @@ mod win_impl {
     const RECORD_WARDROBE: usize = 0x21c;
     const MOST_LOOKS: usize = 128;
 
-    const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
-    const JASON_KEY: u64 = 0xfbf1_dae4_1545_b75d;
+    /// Vicki's Base Skin exclusions: removes only the 4 outerwear pieces (`5981b546`, `54451fcd`,
+    /// `11a1bdcf`, `b9871841`) and intentionally KEEPS `0x4ddc4266` to prevent pale skin-shader
+    /// glitches on her base body (Alpha 2.0 `wears.rs`).
+    const BASE_SKIN_OFF: [u32; 4] = [0x5981_b546, 0x5445_1fcd, 0x11a1_bdcf, 0xb987_1841];
+
+    const LUCIA_KEY: u64 = LEAD_KEYS[0];
+    const JASON_KEY: u64 = LEAD_KEYS[1];
 
     #[rustfmt::skip]
     const LUCIA_BODY: [u32; 28] = [
@@ -917,6 +1157,47 @@ mod win_impl {
     static IN_TICK: AtomicBool = AtomicBool::new(false);
     static TICKS: AtomicU64 = AtomicU64::new(0);
 
+    #[repr(C, align(16))]
+    struct Sixteen([u8; 16]);
+
+    /// Native GTA VI MetaPed Outfit Composer (verified Alpha 2.0 RVAs) used for Vicki's Base Skin.
+    struct Composer {
+        alloc: unsafe extern "C" fn(*mut u32, *mut u8, u8),
+        release: unsafe extern "C" fn(u32),
+        clear: unsafe extern "C" fn(u32),
+        add: unsafe extern "C" fn(*const u32, u32, u8, u8) -> u8,
+        entry_of: unsafe extern "C" fn(u32) -> u64,
+        recompute: unsafe extern "C" fn(u64),
+        make: unsafe extern "C" fn(*mut u8, u64, u8, *const u8, *const u8, *const u8),
+        lock: unsafe extern "C" fn(usize),
+        unlock: unsafe extern "C" fn(usize),
+        the_lock: usize,
+    }
+
+    fn composer() -> Composer {
+        unsafe {
+            Composer {
+                alloc: std::mem::transmute(at(0x01ad_8d40)),
+                release: std::mem::transmute(at(0x01ad_8a70)),
+                clear: std::mem::transmute(at(0x0277_50b0)),
+                add: std::mem::transmute(at(0x01d8_e120)),
+                entry_of: std::mem::transmute(at(0x0277_2490)),
+                recompute: std::mem::transmute(at(0x0277_43b0)),
+                make: std::mem::transmute(at(0x007a_0e80)),
+                lock: std::mem::transmute(at(0x0000_4b40)),
+                unlock: std::mem::transmute(at(0x04d9_dab0)),
+                the_lock: at(0x0789_5ab8),
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PrepareOutcome {
+        AlreadyReady,
+        FreshlyTaken,
+        Failed,
+    }
+
     struct Lead {
         index: usize,
         name: &'static str,
@@ -935,6 +1216,17 @@ mod win_impl {
         busy: AtomicBool,
         loaded: AtomicBool,
         wearing_pieces: Mutex<Pieces>,
+        /// Vicki's Base Skin composer state (Alpha 2.0):
+        /// `skin_state` = allocated composer handle; `skin_files` = 16B handle of Vicki's last
+        /// regular look (used for RPF streaming); `skin_worn` = active flag; `skin_made` = built
+        /// in current session; `skin_stale` = old session handle must be released; `skin_retry` =
+        /// frame countdown when newly composed base skin needs retry on live ped.
+        skin_state: AtomicUsize,
+        skin_files: AtomicUsize,
+        skin_worn: AtomicBool,
+        skin_made: AtomicBool,
+        skin_stale: AtomicBool,
+        skin_retry: AtomicUsize,
         seen: Mutex<Option<(u64, usize, bool)>>,
     }
 
@@ -958,6 +1250,12 @@ mod win_impl {
                 busy: AtomicBool::new(false),
                 loaded: AtomicBool::new(true),
                 wearing_pieces: Mutex::new(Vec::new()),
+                skin_state: AtomicUsize::new(0),
+                skin_files: AtomicUsize::new(0),
+                skin_worn: AtomicBool::new(false),
+                skin_made: AtomicBool::new(false),
+                skin_stale: AtomicBool::new(false),
+                skin_retry: AtomicUsize::new(0),
                 seen: Mutex::new(None),
             }
         }
@@ -984,6 +1282,11 @@ mod win_impl {
         } else {
             NOT_YET
         }
+    }
+
+    pub fn skin_worn(lead: usize) -> bool {
+        let l = &LEAD_STATE[lead];
+        l.other.load(Relaxed) == character(lead).key && l.skin_worn.load(Relaxed)
     }
 
     #[inline]
@@ -1180,24 +1483,173 @@ mod win_impl {
                 && self.look.load(Relaxed) != 0
         }
 
+        /// Returns the 16B handle whose RPF files the active look requires (`skin_files` for
+        /// Vicki's composed Base Skin, or `look` for regular character outfits).
+        fn files_look(&self) -> usize {
+            if self.skin_worn.load(Relaxed) {
+                let sf = self.skin_files.load(Relaxed);
+                if sf != 0 {
+                    return sf;
+                }
+            }
+            self.look.load(Relaxed)
+        }
+
         /// Main-thread-only preparation: resolves character model/looks and calls `LOAD_LOOK`.
-        fn prepare_on_main_thread(&self) -> bool {
+        fn prepare_on_main_thread(&self) -> PrepareOutcome {
             if !is_main_thread() {
-                return self.is_ready_to_wear();
+                return if self.is_ready_to_wear() {
+                    PrepareOutcome::AlreadyReady
+                } else {
+                    PrepareOutcome::Failed
+                };
             }
             let key = character(self.index).key;
             if key == 0 || restore() || !self.known() {
-                return false;
+                return PrepareOutcome::Failed;
             }
             if self.other.load(Relaxed) == key {
-                return self.status.load(Relaxed) == READY;
+                return if self.status.load(Relaxed) == READY {
+                    PrepareOutcome::AlreadyReady
+                } else {
+                    PrepareOutcome::Failed
+                };
             }
             if self.busy.swap(true, Relaxed) {
-                return false;
+                return PrepareOutcome::Failed;
             }
             let taken = self.take(key);
             self.busy.store(false, Relaxed);
-            taken
+            if taken {
+                PrepareOutcome::FreshlyTaken
+            } else {
+                PrepareOutcome::Failed
+            }
+        }
+
+        /// Composes Vicki's Base Skin (Alpha 2.0): removes only `BASE_SKIN_OFF` from her last look
+        /// via RAGE9's native MetaPed composer under `the_lock`, keeping `0x4ddc4266` intact so skin
+        /// shading renders cleanly with zero pale-patch glitches.
+        fn base_skin(&self, number: u32, count: usize, filed: u32) -> Option<[u8; 16]> {
+            if !is_main_thread() || count == 0 {
+                return None;
+            }
+            let who = character(self.index).name;
+            let (last, _) = look_of(number, count - 1);
+            let files = match self.skin_files.load(Relaxed) {
+                0 => {
+                    let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
+                    self.skin_files.store(fresh.as_ptr() as usize, Relaxed);
+                    fresh.as_ptr() as usize
+                }
+                there => there,
+            };
+            unsafe { std::ptr::copy_nonoverlapping(last.as_ptr(), files as *mut u8, 12) };
+            let _ = ask_files_dedup(self.number.load(Relaxed) as u32, files);
+            let Some(whole) = look_pieces(files as u64).filter(|p| !p.is_empty()) else {
+                log_line(&format!(
+                    "{} wears: {who}'s base skin: look {} pieces unavailable",
+                    self.name,
+                    count - 1
+                ));
+                return None;
+            };
+            let pieces: Pieces = whole
+                .iter()
+                .filter(|p| !BASE_SKIN_OFF.contains(&p.0))
+                .copied()
+                .collect();
+            let c = composer();
+            let mut out = Sixteen([0; 16]);
+            let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
+            let stale = self.skin_stale.swap(false, Relaxed);
+            let mut made = false;
+            unsafe {
+                (c.lock)(c.the_lock);
+                let mut state = self.skin_state.load(Relaxed) as u32;
+                if state != 0 && stale {
+                    (c.clear)(state);
+                    (c.release)(state);
+                    state = 0;
+                }
+                if state == 0 {
+                    let (mut fresh, mut reused) = (0u32, 0u8);
+                    (c.alloc)(&mut fresh, &mut reused, 1);
+                    if fresh != 0 && fresh != u32::MAX {
+                        state = fresh;
+                    }
+                    self.skin_state.store(state as usize, Relaxed);
+                }
+                if state != 0 {
+                    (c.clear)(state);
+                    for piece in &pieces {
+                        let pair = [piece.0, piece.1];
+                        (c.add)(pair.as_ptr(), state, 0, 0);
+                    }
+                    let entry = (c.entry_of)(state) as usize;
+                    if entry >= 0x1_0000 && mem_u32(entry + 4).is_some() {
+                        if mem_u32(entry + 4) == Some(0) {
+                            ((entry + 4) as *mut u32).write_unaligned(filed ^ 0x5a5a_0015);
+                        }
+                        (c.recompute)(entry as u64);
+                        (c.make)(
+                            out.0.as_mut_ptr(),
+                            entry as u64,
+                            1,
+                            place.0.as_ptr(),
+                            blocks[0].as_ptr(),
+                            blocks[1].as_ptr(),
+                        );
+                        made = out.0[..8] != [0u8; 8];
+                    }
+                }
+                (c.unlock)(c.the_lock);
+            }
+            log_line(&format!(
+                "{} wears: {who}'s base skin ({} -> {} pieces): {}",
+                self.name,
+                whole.len(),
+                pieces.len(),
+                if made { "composed" } else { "failed" }
+            ));
+            if !made {
+                return None;
+            }
+            if let Ok(mut held) = self.wearing_pieces.lock() {
+                *held = pieces;
+            }
+            self.skin_made.store(true, Relaxed);
+            Some(out.0)
+        }
+
+        /// Rebuilds Vicki's Base Skin cleanly once per new session (old composer states expire on
+        /// session reload; rebuilding prevents dangling/invisible outfit handles).
+        fn skin_again(&self) {
+            if !is_main_thread() || !self.skin_worn.load(Relaxed) || self.skin_made.load(Relaxed) {
+                return;
+            }
+            let key = character(self.index).key;
+            if key == 0
+                || restore()
+                || self.other.load(Relaxed) != key
+                || self.status.load(Relaxed) != READY
+            {
+                return;
+            }
+            let (Some(other), look_ptr) = (lookup(key), self.look.load(Relaxed)) else {
+                return;
+            };
+            if look_ptr < 0x1_0000 {
+                return;
+            }
+            self.skin_made.store(true, Relaxed);
+            if let Some(made) = self.base_skin(
+                other.number,
+                self.looks.load(Relaxed).max(1),
+                self.filed.load(Relaxed) as u32,
+            ) {
+                unsafe { std::ptr::copy_nonoverlapping(made.as_ptr(), look_ptr as *mut u8, 12) };
+            }
         }
 
         fn take(&self, key: u64) -> bool {
@@ -1207,6 +1659,8 @@ mod win_impl {
             let who = character(self.index).name;
             self.other_number.store(NO_MODEL as usize, Relaxed);
             self.other_record.store(0, Relaxed);
+            self.skin_worn.store(false, Relaxed);
+            self.skin_retry.store(0, Relaxed);
             let Some(other) = lookup(key) else {
                 self.looks.store(0, Relaxed);
                 self.status.store(NOT_FOUND, Relaxed);
@@ -1218,8 +1672,8 @@ mod win_impl {
             let mut count = 0;
             let mut first = 0u32;
             while filed != 0 && count < MOST_LOOKS {
-                let (look, under) = look_of(other.number, count);
-                let id = u32::from_le_bytes([look[0], look[1], look[2], look[3]]);
+                let (look_bytes, under) = look_of(other.number, count);
+                let id = u32::from_le_bytes([look_bytes[0], look_bytes[1], look_bytes[2], look_bytes[3]]);
                 if under != filed || (count > 0 && id == first) {
                     break;
                 }
@@ -1232,11 +1686,21 @@ mod win_impl {
                 self.looks.store(0, Relaxed);
                 self.status.store(NO_LOOKS, Relaxed);
                 self.other.store(key, Relaxed);
-                log_line(&format!("{} wears: {who} has no looks", self.name));
+                log_line(&format!("{} wears: {who} has no looks (cannot be worn)", self.name));
                 return false;
             }
-            let index = look(self.index).min(count - 1);
-            let (new, _) = look_of(other.number, index);
+            let asked = look(self.index).min(count - 1 + extra_looks(self.index));
+            let skin = if asked == count {
+                self.base_skin(other.number, count, filed)
+            } else {
+                None
+            };
+            let index = if skin.is_some() {
+                count
+            } else {
+                asked.min(count - 1)
+            };
+            let new = skin.unwrap_or_else(|| look_of(other.number, index).0);
             let look_ptr = match self.look.load(Relaxed) {
                 0 => {
                     let fresh: &'static mut [u8; 16] = Box::leak(Box::new([0u8; 16]));
@@ -1246,8 +1710,11 @@ mod win_impl {
                 there => there,
             };
             unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look_ptr as *mut u8, 12) };
-            let _ = ask_files_dedup(self.number.load(Relaxed) as u32, look_ptr);
-            self.note_pieces(look_ptr);
+            self.skin_worn.store(skin.is_some(), Relaxed);
+            if skin.is_none() {
+                let _ = ask_files_dedup(self.number.load(Relaxed) as u32, look_ptr);
+                self.note_pieces(look_ptr);
+            }
             self.filed.store(filed as usize, Relaxed);
             self.looks.store(count, Relaxed);
             self.other_number.store(other.number as usize, Relaxed);
@@ -1256,14 +1723,16 @@ mod win_impl {
             self.status.store(READY, Relaxed);
             self.other.store(key, Relaxed);
             log_line(&format!(
-                "{} wears: {who} (model {}, look {index}/{count})",
-                self.name, other.number
+                "{} wears: {who} (model {}, look {index}/{count}{})",
+                self.name,
+                other.number,
+                if skin.is_some() { " base skin" } else { "" }
             ));
             true
         }
 
         fn dress_player(&self, look_ptr: usize, what: &str) -> bool {
-            if !is_main_thread() {
+            if !is_main_thread() || look_ptr < 0x1_0000 {
                 return false;
             }
             let targets = find_live_lead_peds(self.record.load(Relaxed) as u64);
@@ -1301,7 +1770,11 @@ mod win_impl {
                         block1.0.as_ptr(),
                     )
                 };
-                if done == 0 {
+                if done != 0 {
+                    // Schedule 2-pass MetaPed expression fit rebind (+6 & +16 ticks) so swapped
+                    // heads/shoulders/collars rebind corrective deformers with zero rendering glitch!
+                    crate::hook::schedule_external_fit_rebind(ped);
+                } else {
                     all_taken = false;
                 }
             }
@@ -1314,27 +1787,63 @@ mod win_impl {
             all_taken
         }
 
-        fn put_on(&self) {
-            if !self.prepare_on_main_thread() {
-                return;
-            }
-            let Some(other) = lookup(self.other.load(Relaxed)) else {
-                return;
-            };
-            let count = self.looks.load(Relaxed).max(1);
-            let index = look(self.index).min(count - 1);
-            let (new, under) = look_of(other.number, index);
-            if under as usize != self.filed.load(Relaxed) {
+        fn put_on(&self, outcome: PrepareOutcome) {
+            if outcome == PrepareOutcome::Failed {
                 return;
             }
             let look_ptr = self.look.load(Relaxed);
-            unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look_ptr as *mut u8, 12) };
-            // Deduplicated: if `take()` just requested this exact look, this is a zero-cost no-op.
-            let _ = ask_files_dedup(self.number.load(Relaxed) as u32, look_ptr);
-            self.note_pieces(look_ptr);
-            let taken = self.dress_player(look_ptr, character(self.index).name);
-            if !taken {
-                // Assets are still streaming from RPF; retry cleanly on the main thread without re-calling LOAD_LOOK.
+            if look_ptr < 0x1_0000 {
+                return;
+            }
+            // If `take()` did NOT just run this tick (e.g. outfit index changed on the same
+            // character, or forced reapply), resolve the requested outfit or Vicki's Base Skin now.
+            if outcome == PrepareOutcome::AlreadyReady {
+                let Some(other) = lookup(self.other.load(Relaxed)) else {
+                    return;
+                };
+                let count = self.looks.load(Relaxed).max(1);
+                let asked = look(self.index).min(count - 1 + extra_looks(self.index));
+                let skin = if asked == count {
+                    self.base_skin(other.number, count, self.filed.load(Relaxed) as u32)
+                } else {
+                    None
+                };
+                let index = if skin.is_some() {
+                    count
+                } else {
+                    asked.min(count - 1)
+                };
+                let new = match skin {
+                    Some(made) => made,
+                    None => {
+                        let (new, under) = look_of(other.number, index);
+                        if under as usize != self.filed.load(Relaxed) {
+                            return;
+                        }
+                        new
+                    }
+                };
+                unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look_ptr as *mut u8, 12) };
+                self.skin_worn.store(skin.is_some(), Relaxed);
+                if skin.is_none() {
+                    let _ = ask_files_dedup(self.number.load(Relaxed) as u32, look_ptr);
+                    self.note_pieces(look_ptr);
+                }
+            }
+            let is_skin = self.skin_worn.load(Relaxed);
+            let what = if is_skin {
+                "base skin"
+            } else {
+                character(self.index).name
+            };
+            let taken = self.dress_player(look_ptr, what);
+            if is_skin {
+                // Freshly composed base skins sometimes need a few frames to register; retry
+                // cleanly every 10th frame up to 60 frames (matching Alpha 2.0).
+                self.skin_retry.store(if taken { 0 } else { 60 }, Relaxed);
+                PENDING_RETRY_COUNT[self.index].store(0, Relaxed);
+            } else if !taken {
+                // Assets are still streaming from RPF; retry gently on main thread without re-calling LOAD_LOOK.
                 PENDING_RETRY_COUNT[self.index].store(5, Relaxed);
                 PENDING_RETRY_AT_MS[self.index].store(now_ms().saturating_add(DEFERRED_RETRY_MS), Relaxed);
             } else {
@@ -1343,6 +1852,7 @@ mod win_impl {
         }
 
         fn take_off(&self) {
+            self.skin_retry.store(0, Relaxed);
             let own = self.own_look.load(Relaxed);
             if !self.known() || own == 0 {
                 return;
@@ -1361,8 +1871,13 @@ mod win_impl {
             if self.loaded.swap(true, Relaxed) || look_ptr == 0 {
                 return;
             }
+            let files = if look_ptr as usize == self.look.load(Relaxed) {
+                self.files_look()
+            } else {
+                look_ptr as usize
+            };
             if is_main_thread() {
-                let _ = ask_files_dedup(self.number.load(Relaxed) as u32, look_ptr as usize);
+                let _ = ask_files_dedup(self.number.load(Relaxed) as u32, files);
             } else {
                 // Defer `LOAD_LOOK` to main thread `tick()` — never invoke on worker threads!
                 self.loaded.store(false, Relaxed);
@@ -1384,7 +1899,7 @@ mod win_impl {
                 let Some(pieces) = look_pieces(appearance) else {
                     // Worker thread (`BUILD_PED`) cannot allocate RAGE9 outfit state to inspect an
                     // uncached composed look — hand the 12B handle to main-thread `tick()` so a
-                    // saved swapped NPC outfit (e.g. Mandy on Lucia) is still cleanly reverted!
+                    // saved swapped NPC outfit is still cleanly reverted!
                     if !is_main_thread() {
                         let mut h12 = [0u8; 12];
                         if mem_bytes(appearance as usize, &mut h12)
@@ -1405,6 +1920,16 @@ mod win_impl {
                 let held = whole.iter().filter(|p| pieces.contains(p)).count();
                 let bodiless = !whole.is_empty() && held * 3 < whole.len() * 2;
                 return bodiless.then_some(own);
+            }
+            // RENDERING GLITCH FIX #1 (Alpha 2.0 `wears.rs:660-665`):
+            // The worn look itself asked for again (game copies ped look to cutscene/mirror/another
+            // ped, OR composed Vicki Base Skin) must NEVER be re-replaced or treated as bodiless!
+            let ours = self.look.load(Relaxed);
+            if ours != 0
+                && mem_u64(appearance as usize).is_some()
+                && mem_u64(appearance as usize) == mem_u64(ours)
+            {
+                return None;
             }
             if composed {
                 let mode = wardrobe(self.index);
@@ -1476,6 +2001,28 @@ mod win_impl {
             if let Ok(mut held) = self.wearing_pieces.lock() {
                 *held = pieces;
             }
+        }
+    }
+
+    /// RENDERING GLITCH FIX #2 (Alpha 2.0 `ready_early`, crash-shielded for M0):
+    /// Pre-loads the target character's look & rebuilds Vicki's Base Skin on the FIRST main-thread
+    /// ped dress/build of a session so RAGE9 has all files streamed BEFORE composing save outfits
+    /// (eliminating partial/bodiless floating-clothes spawns!), while keeping worker threads 100%
+    /// read-only and never bypassing UI edit debounce!
+    fn ready_early_safe() {
+        if !is_main_thread() || restore() || PENDING_DEBOUNCE.load(Relaxed) {
+            return;
+        }
+        for lead in &LEAD_STATE {
+            let key = character(lead.index).key;
+            if key != 0
+                && lead.other.load(Relaxed) != key
+                && lead.known()
+                && lookup(key).is_some()
+            {
+                let _ = lead.prepare_on_main_thread();
+            }
+            lead.skin_again();
         }
     }
 
@@ -1587,8 +2134,9 @@ mod win_impl {
         if regs.rcx < 0x1_0000 {
             return;
         }
-        // Read-only inside hook: NEVER call `take()`/`LOAD_LOOK` here (would bypass UI debounce
-        // and crash if called off the main simulation thread!).
+        // Main-thread-only early streaming & base-skin rebuild (never runs off main thread or
+        // while user is actively scrolling the menu!).
+        ready_early_safe();
         let record = mem_u64(regs.rcx as usize + 0x20);
         let Some(lead) = record.and_then(lead_of_record) else {
             if let Some(lead) = record.and_then(|r| {
@@ -1640,8 +2188,9 @@ mod win_impl {
 
     unsafe extern "C" fn build_entered(regs: *mut Regs) {
         let regs = unsafe { &mut *regs };
-        // `BUILD_PED` frequently runs on RAGE9 ped-factory worker threads with zeroed TLS!
-        // Keep this hook 100% read-only (zero `LOAD_LOOK` / zero `take()`).
+        // `BUILD_PED` often runs on RAGE9 ped-factory worker threads with zeroed TLS:
+        // `ready_early_safe()` is strictly a no-op off main thread, keeping worker calls 100% read-only!
+        ready_early_safe();
         let number = (regs.rcx as u32 & NO_MODEL) as usize;
         let Some(lead) = LEAD_STATE
             .iter()
@@ -1666,19 +2215,38 @@ mod win_impl {
         if IN_TICK.load(Relaxed) {
             return;
         }
+        // `CREATE_PLAYER` executes on RAGE9's main simulation thread; capture `MAIN_TID` on cold
+        // session boot if `tick()` hasn't fired yet so early look streaming succeeds on frame 0!
+        let tid = unsafe { GetCurrentThreadId() };
+        let _ = MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed);
+
         // New session: clear session-scoped streaming dedup & piece caches cleanly.
         if let Ok(mut asked) = ASKED_FILES.lock() {
             asked.clear();
         }
+        if let Ok(mut last) = WEARS_LAST.lock() {
+            *last = None;
+        }
+        if let Ok(mut seen) = PIECES_SEEN.lock() {
+            seen.clear();
+        }
+        if let Ok(mut said) = GUARDED.lock() {
+            said.clear();
+        }
         for lead in &LEAD_STATE {
             PENDING_RETRY_COUNT[lead.index].store(0, Relaxed);
+            lead.skin_retry.store(0, Relaxed);
             lead.loaded.store(false, Relaxed);
+            // Composed base skin states expire across sessions — mark stale so `base_skin()`
+            // releases the old state cleanly and composes a fresh one for this session.
+            lead.skin_made.store(false, Relaxed);
+            lead.skin_stale.store(true, Relaxed);
             lead.stand_in_asked.store(false, Relaxed);
             if is_main_thread() {
-                if lead.prepare_on_main_thread() {
+                if lead.prepare_on_main_thread() != PrepareOutcome::Failed {
                     let _ = ask_files_dedup(
                         lead.number.load(Relaxed) as u32,
-                        lead.look.load(Relaxed),
+                        lead.files_look(),
                     );
                 } else if swapped(lead.index)
                     && !restore()
@@ -1700,22 +2268,13 @@ mod win_impl {
                 }
             }
         }
-        if let Ok(mut last) = WEARS_LAST.lock() {
-            *last = None;
-        }
-        if let Ok(mut seen) = PIECES_SEEN.lock() {
-            seen.clear();
-        }
-        if let Ok(mut said) = GUARDED.lock() {
-            said.clear();
-        }
     }
 
-    /// Game main-thread tick with 4-layer crash shield:
+    /// Game main-thread tick with 4-layer crash shield + Alpha 2.0 Base Skin retry:
     /// 1. Captures `MAIN_TID` so `LOAD_LOOK` NEVER runs on worker threads (`BUILD_PED` etc.).
     /// 2. Enforces 500 ms UI debounce & 800 ms live-apply cooldown.
     /// 3. Deduplicates `(model_number, look_12b)` requests per session.
-    /// 4. Retries `deferred` dress calls gently on the main thread while assets stream in.
+    /// 4. Retries `deferred` dress calls & freshly composed Base Skin gently on the main thread.
     unsafe extern "C" fn tick(_regs: *mut Regs) {
         let tid = unsafe { GetCurrentThreadId() };
         if MAIN_TID.load(Relaxed) != tid {
@@ -1723,7 +2282,7 @@ mod win_impl {
         }
         if TICKS.fetch_add(1, Relaxed) == 0 {
             log_line(&format!(
-                "built-in protagonist swap tick active (main_tid={tid})"
+                "built-in protagonist swap alpha 2.0 tick active (main_tid={tid})"
             ));
         }
         if IN_TICK.swap(true, Relaxed) {
@@ -1737,13 +2296,25 @@ mod win_impl {
 
         let cur_ms = now_ms();
 
-        // Drain deferred main-thread file syncs queued by worker threads.
+        // Drain deferred main-thread file syncs, Base Skin frame retries, and worker revert checks.
         for lead in &LEAD_STATE {
             let i = lead.index;
+            // Base Skin rapid retry (every 10th frame up to 60 frames, Alpha 2.0 `wears.rs:1202`).
+            let left = lead.skin_retry.load(Relaxed);
+            if left > 0 {
+                lead.skin_retry.store(left - 1, Relaxed);
+                if left % 10 == 0
+                    && lead.skin_worn.load(Relaxed)
+                    && lead.dress_player(lead.look.load(Relaxed), "base skin retry")
+                {
+                    lead.skin_retry.store(0, Relaxed);
+                }
+            }
+
             if PENDING_FILES_SYNC[i].swap(false, Relaxed) {
                 if lead.is_ready_to_wear() {
-                    let look_ptr = lead.look.load(Relaxed);
-                    if ask_files_dedup(lead.number.load(Relaxed) as u32, look_ptr) {
+                    let files = lead.files_look();
+                    if ask_files_dedup(lead.number.load(Relaxed) as u32, files) {
                         lead.loaded.store(true, Relaxed);
                     }
                 } else if swapped(i)
@@ -1760,9 +2331,6 @@ mod win_impl {
             if PENDING_STANDIN_SYNC[i].swap(false, Relaxed) && lead.played() {
                 lead.stand_in_files();
             }
-            // Inspect any uncached composed appearance seen by `BUILD_PED` on a worker thread
-            // while this lead is reverted to default; if it's an old swapped NPC outfit (e.g. Mandy),
-            // force a clean main-thread `take_off()` revert!
             let deferred_h12 = PENDING_REVERT_CHECK[i]
                 .try_lock()
                 .ok()
@@ -1813,14 +2381,14 @@ mod win_impl {
                     continue;
                 };
                 if seen.is_none() {
-                    // Initial session startup: ALWAYS resolve `own_look`/`record` for BOTH leads
-                    // so `worn()` and live reverts work immediately even when booting with `mod=off`
-                    // or `lucia=lucia` on a savegame that saved a swapped NPC outfit!
                     *seen = Some(now_tuple);
                     drop(seen);
                     let known = lead.known();
                     if !now_tuple.2 && lead.other.load(Relaxed) != key && known {
-                        let _ = lead.prepare_on_main_thread();
+                        let outcome = lead.prepare_on_main_thread();
+                        if outcome == PrepareOutcome::FreshlyTaken {
+                            lead.put_on(outcome);
+                        }
                         applied_any = true;
                         break;
                     } else if now_tuple.2 && swapped(i) && known {
@@ -1843,10 +2411,14 @@ mod win_impl {
                 if !before.2 || forced {
                     lead.take_off();
                 }
-            } else if lead.prepare_on_main_thread() {
-                lead.put_on();
             } else {
-                lead.take_off();
+                let outcome = lead.prepare_on_main_thread();
+                if outcome != PrepareOutcome::Failed {
+                    lead.put_on(outcome);
+                } else {
+                    // Character cannot be worn (NO_LOOKS / NOT_FOUND): never leave previous glitch!
+                    lead.take_off();
+                }
             }
             // Apply at most ONE lead per cooldown window so simultaneous swaps never overlap.
             break;
@@ -1879,7 +2451,8 @@ mod win_impl {
                         PENDING_RETRY_COUNT[i].store(0, Relaxed);
                     } else {
                         PENDING_RETRY_COUNT[i].store(rem - 1, Relaxed);
-                        PENDING_RETRY_AT_MS[i].store(cur_ms.saturating_add(DEFERRED_RETRY_MS), Relaxed);
+                        PENDING_RETRY_AT_MS[i]
+                            .store(cur_ms.saturating_add(DEFERRED_RETRY_MS), Relaxed);
                     }
                     applied_any = true;
                     break;
@@ -1968,8 +2541,8 @@ mod win_impl {
             *g = patches;
         }
         HOOKS_INSTALLED.store(true, Relaxed);
-        set_status_note("5 hooks ACTIVE • 450ms crash-guard • 0 F5 conflict");
-        log_line("installed 5 built-in protagonist swap hooks cleanly");
+        set_status_note("Alpha 2.0 • 5 hooks + Base Skin composer + fit rebind");
+        log_line("installed 5 built-in protagonist swap alpha 2.0 hooks cleanly");
         Ok(())
     }
 
@@ -1993,14 +2566,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ini_roundtrip_and_roster_cycling_work() {
-        let dir = std::env::temp_dir().join("larp_pswap_unit_test");
+    fn alpha20_roster_groups_recent_and_ini_roundtrip_work() {
+        let dir = std::env::temp_dir().join("larp_pswap_a20_unit_test");
         let _ = std::fs::remove_dir_all(&dir);
         init(&dir);
 
-        assert_eq!(roster(0).len(), 5);
-        assert_eq!(roster(1).len(), 6);
+        // Alpha 2.0: all 312 story characters + Own + Other Lead = 314 entries per lead!
+        assert_eq!(roster(0).len(), crate::protag_roster::ALL.len() + 2);
+        assert_eq!(roster(1).len(), crate::protag_roster::ALL.len() + 2);
+        assert_eq!(quick(0), 6); // Lucia, Vicki, Mandy, Bae-Luxe, Roxy, Jason
+        assert_eq!(quick(1), 7); // Jason, Cal, Boobie, Dre'Quan, Raul, Brian, Lucia
 
+        // Verify group segregation & cross-gender experimental flag.
+        assert_eq!(group(0, 0), Group::Own);
+        assert_eq!(group(0, 1), Group::Main); // Vicki
+        assert!(!other_kind(0, 1));
+        assert_eq!(group(0, 5), Group::Main); // Lucia as Jason
+        assert_eq!(roster(0)[5].id, "jason");
+        assert!(other_kind(0, 5));
+        assert_eq!(roster(1)[6].id, "lucia");
+        assert!(other_kind(1, 6));
+
+        // Vicki gets 1 extra look (Base Skin).
+        assert_eq!(set_character(0, 1), "Vicki");
+        assert_eq!(extra_looks(0), 1);
+        assert!(is_base_skin_index(0, 15, 15));
+        assert!(!is_base_skin_index(0, 14, 15));
+
+        // Picking a deep story character (Mia) from the 312+ roster works & records Recent.
+        let mia_idx = roster(0)
+            .iter()
+            .position(|c| c.id == "mia")
+            .expect("Mia present in Alpha 2.0 roster");
+        assert_eq!(group(0, mia_idx), Group::Same);
+        assert!(!other_kind(0, mia_idx));
+        assert_eq!(set_character(0, mia_idx), "Mia");
+        assert_eq!(extra_looks(0), 0);
+        assert_eq!(recent(0).first().copied(), Some(mia_idx));
+
+        // Main Cast fast-stepper wraps cleanly back to Own from deep roster pick.
+        assert_eq!(cycle_character(0, 1), "Lucia (herself)");
         let name_l = cycle_character(0, 2); // Lucia -> Mandy
         assert_eq!(name_l, "Mandy");
         assert!(swapped(0));
@@ -2026,13 +2631,13 @@ mod tests {
         assert!(written.contains("lucia = mandy"));
         assert!(written.contains("jason = cal"));
         assert!(written.contains("swap_places = on"));
+        assert!(written.contains("lucia_recent = "));
+        assert!(written.contains("mia"));
 
         reset_both_to_default();
         assert_eq!(character(0).id, "lucia");
         assert_eq!(character(1).id, "jason");
         assert!(!swap_places());
-        // Explicit revert/toggle actions must arm `FORCE_REAPPLY` so live world companion peds
-        // (e.g. Lucia standing next to Jason) are ALWAYS redressed even if `seen` already matched!
         assert!(FORCE_REAPPLY[0].swap(false, Relaxed));
         assert!(FORCE_REAPPLY[1].swap(false, Relaxed));
         set_enabled(false);

@@ -96,6 +96,35 @@ pub const LOOT_BAG_TYPES: &[&str] = &[
     "Beach Cooler",
 ];
 pub const FL_MAN_MODES: &[&str] = &["Spawn Ahead", "Play As (Morph)"];
+pub const PROTAG_ROSTER_PAGE_SIZE: usize = 18;
+pub const PROTAG_ROSTER_GROUPS: [&str; 6] = [
+    "Main Cast (Tested)",
+    "Recent Picks",
+    "Same-Rig Safe Cast",
+    "Other Story NPCs",
+    "Cross-Gender (Exp.)",
+    "All 312+ Characters",
+];
+
+fn filtered_protag_roster_indices(lead: usize, group_filter: usize) -> Vec<usize> {
+    use eng::protag_swap as ps;
+    let r = ps::roster(lead);
+    match group_filter {
+        0 => (0..ps::quick(lead).min(r.len())).collect(),
+        1 => ps::recent(lead),
+        2 => (0..r.len())
+            .filter(|&i| ps::group(lead, i) == ps::Group::Same)
+            .collect(),
+        3 => (0..r.len())
+            .filter(|&i| ps::group(lead, i) == ps::Group::Unknown)
+            .collect(),
+        4 => (0..r.len())
+            .filter(|&i| ps::group(lead, i) == ps::Group::Other)
+            .collect(),
+        _ => (0..r.len()).collect(),
+    }
+}
+
 pub const WARDROBE_PAGE_SIZE: usize = 20;
 pub const WARDROBE_GENDERS: &[(&str, &str)] = &[
     ("Strict Active Rig (Auto)", "auto"),
@@ -250,6 +279,9 @@ pub struct TrainerUiState {
     pub rainbo_traffic: bool,
     pub ped_role_idx: usize,
     pub ped_filter_idx: usize,
+    pub protag_roster_lead: usize,
+    pub protag_roster_group: usize,
+    pub protag_roster_page: usize,
     pub animal_filter_idx: usize,
     pub animal_mode_idx: usize,
     // Goofy & Shady Mods (v1.6.0)
@@ -344,6 +376,9 @@ impl Default for TrainerUiState {
             rainbo_traffic: false,
             ped_role_idx: 0, // Bodyguard
             ped_filter_idx: 0,
+            protag_roster_lead: 0, // Lucia
+            protag_roster_group: 0, // Main Cast (Tested)
+            protag_roster_page: 0,
             animal_filter_idx: 0,
             animal_mode_idx: 0, // Play As (Morph)
             chaos_profile_idx: 0,
@@ -546,13 +581,18 @@ pub enum TrainerAction {
     CyclePedFilter,
     SpawnPed(u64),
 
-    // Built-In Protagonist Swap (merged alpha 1.4 w/ rapid-swap crash shield)
+    // Built-In Protagonist Swap (Alpha 2.0: 312+ story characters, Vicki Base Skin & glitch shield)
     ToggleProtagSwapMod,
     CycleProtagChar(usize),
     CycleProtagLook(usize),
     ToggleProtagWardrobe(usize),
     ToggleProtagSwapPlaces,
     ResetProtagSwapDefaults,
+    OpenProtagRoster(usize),
+    CycleProtagRosterLead,
+    CycleProtagRosterGroup,
+    CycleProtagRosterPage,
+    SelectProtagRosterChar(usize, usize),
 
     // Play As Animals & Pet Companions (261 GTA VI Wildlife / Predators / Dogs / Birds / Sharks)
     RestoreHumanSkin,
@@ -2111,18 +2151,18 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     badge,
                     !eng::protag_swap::restore(),
                     ApplyMode::LiveInstant,
-                    "Play as Vicki, Mandy, Bae-Luxe, Roxy, Cal, Boobie, Raul & more",
-                    "Merged alpha 1.4 swap engine w/ outfits, wardrobe, Swap Places & crash guard.",
+                    "Play as 312+ story characters, Vicki Base Skin, Lucia/Jason swap & more",
+                    "Alpha 2.0 swap engine w/ 312+ story cast, Base Skin composer & glitch shield.",
                 )
             } else {
                 MenuItem::submenu_badge(
                     "Protagonist Swap",
                     SubmenuId::TrainerProtagSwap,
-                    "BUILT-IN",
+                    "ALPHA 2.0",
                     eng::protag_swap::is_installed(),
                     ApplyMode::LiveInstant,
-                    "Play as Vicki, Mandy, Bae-Luxe, Roxy, Cal, Boobie, Raul & more",
-                    "Merged alpha 1.4 swap engine w/ outfits, wardrobe, Swap Places & crash guard.",
+                    "Play as 312+ story characters, Vicki Base Skin, Lucia/Jason swap & more",
+                    "Alpha 2.0 swap engine w/ 312+ story cast, Base Skin composer & glitch shield.",
                 )
             });
 
@@ -3653,16 +3693,21 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let l_char = ps::character(0);
             let j_char = ps::character(1);
 
-            let fmt_char = |c: &ps::Character, lead_st: usize| -> String {
+            let fmt_char = |c: &ps::Character, lead_st: usize, is_other: bool| -> String {
                 match lead_st {
                     ps::NO_LOOKS if c.key != 0 => format!("{} (no looks)", c.name),
                     ps::NOT_FOUND if c.key != 0 => format!("{} (missing)", c.name),
+                    _ if is_other => format!("{} (exp)", c.name),
                     _ => c.name.to_owned(),
                 }
             };
-            let fmt_look = |c: &ps::Character, cur: usize, cnt: usize| -> String {
+            let fmt_look = |lead: usize, c: &ps::Character, cur: usize, cnt: usize, extra: usize| -> String {
                 if c.key == 0 {
                     "-".into()
+                } else if ps::is_base_skin_index(lead, cur, cnt) {
+                    "Base Skin".into()
+                } else if cnt > 0 && extra > 0 {
+                    format!("{}  (0..{} + Base)", cur.min(cnt - 1), cnt - 1)
                 } else if cnt > 0 {
                     format!("{}  (0..{})", cur.min(cnt - 1), cnt - 1)
                 } else {
@@ -3680,11 +3725,14 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 if snap.pending_debounce {
                     "APPLYING"
                 } else {
-                    "ACTIVE"
+                    "ALPHA 2.0"
                 }
             } else {
                 "STANDBY"
             };
+
+            let l_roster_cnt = ps::roster(0).len().saturating_sub(1);
+            let j_roster_cnt = ps::roster(1).len().saturating_sub(1);
 
             vec![
                 MenuItem::toggle(
@@ -3693,23 +3741,31 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     act(TrainerAction::ToggleProtagSwapMod),
                     ApplyMode::LiveInstant,
                     "Master switch — OFF restores both leads to vanilla immediately",
-                    "Merged alpha 1.4 engine w/ 450ms rapid-swap crash guard & zero F5 conflict.",
+                    "Alpha 2.0 engine w/ self-identity guard, early streaming, fit rebind & zero F5 conflict.",
                 ),
                 MenuItem::divider("LUCIA"),
                 MenuItem::value(
                     "Lucia Plays As",
-                    fmt_char(l_char, snap.lucia_status),
+                    fmt_char(l_char, snap.lucia_status, snap.lucia_other_kind),
                     act(TrainerAction::CycleProtagChar(0)),
                     ApplyMode::LiveInstant,
-                    "Lucia, Vicki, Mandy, Bae-Luxe, or Roxy (debounced 450ms)",
-                    "Scroll freely — waits 450ms after your last click before streaming look files.",
+                    "Quick Main Cast: Lucia, Vicki, Mandy, Bae-Luxe, Roxy, or Jason",
+                    "Scroll Main Cast freely (500ms crash-guard) or open the 312+ Story Roster below.",
+                ),
+                MenuItem::value(
+                    "Browse Story Roster (Lucia)",
+                    format!("{l_roster_cnt} CHARS >"),
+                    act(TrainerAction::OpenProtagRoster(0)),
+                    ApplyMode::LiveInstant,
+                    "All 312+ GTA VI story characters segregated by rig fit & Recent Picks",
+                    "Same-Rig Safe Cast fits Lucia cleanly; Cross-Gender characters are marked Experimental.",
                 ),
                 MenuItem::value(
                     &look_label(l_char, "Lucia"),
-                    fmt_look(l_char, snap.lucia_look, snap.lucia_look_count),
+                    fmt_look(0, l_char, snap.lucia_look, snap.lucia_look_count, snap.lucia_extra_looks),
                     act(TrainerAction::CycleProtagLook(0)),
                     ApplyMode::LiveInstant,
-                    "Cycles that character's built-in story outfits (0..N)",
+                    "Cycles built-in story outfits (plus Vicki's composed Base Skin)",
                     "Picking an outfit turns Lucia's Wardrobe OFF so the game keeps this look.",
                 ),
                 MenuItem::toggle(
@@ -3723,18 +3779,26 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::divider("JASON"),
                 MenuItem::value(
                     "Jason Plays As",
-                    fmt_char(j_char, snap.jason_status),
+                    fmt_char(j_char, snap.jason_status, snap.jason_other_kind),
                     act(TrainerAction::CycleProtagChar(1)),
                     ApplyMode::LiveInstant,
-                    "Jason, Cal, Boobie Ike, Dre'Quan, Raul, or Brian Heder",
-                    "Includes alpha 1.4 return-to-self body guard & deduplicated look streaming.",
+                    "Quick Main Cast: Jason, Cal, Boobie, Dre'Quan, Raul, Brian, or Lucia",
+                    "Includes Alpha 2.0 return-to-self body guard, early streaming & fit rebind.",
+                ),
+                MenuItem::value(
+                    "Browse Story Roster (Jason)",
+                    format!("{j_roster_cnt} CHARS >"),
+                    act(TrainerAction::OpenProtagRoster(1)),
+                    ApplyMode::LiveInstant,
+                    "All 312+ GTA VI story characters segregated by rig fit & Recent Picks",
+                    "Same-Rig Safe Cast fits Jason cleanly; Cross-Gender characters are marked Experimental.",
                 ),
                 MenuItem::value(
                     &look_label(j_char, "Jason"),
-                    fmt_look(j_char, snap.jason_look, snap.jason_look_count),
+                    fmt_look(1, j_char, snap.jason_look, snap.jason_look_count, snap.jason_extra_looks),
                     act(TrainerAction::CycleProtagLook(1)),
                     ApplyMode::LiveInstant,
-                    "Cycles that character's built-in story outfits (0..N)",
+                    "Cycles built-in story outfits (plus Vicki's composed Base Skin)",
                     "Picking an outfit turns Jason's Wardrobe OFF so the game keeps this look.",
                 ),
                 MenuItem::toggle(
@@ -3765,10 +3829,114 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Built-In Swap Engine",
                     engine_badge,
                     snap.installed && !snap.external_dll_detected,
-                    "Alpha 1.4 hooks merged directly into M0 Mod Menu",
+                    "Alpha 2.0 hooks + Base Skin composer + rendering glitch fixes",
                     snap.note,
                 ),
             ]
+        }
+
+        SubmenuId::TrainerProtagRoster => {
+            use eng::protag_swap as ps;
+            let lead = tr.protag_roster_lead.min(1);
+            let lead_name = if lead == 0 { "Lucia" } else { "Jason" };
+            let group_idx = tr.protag_roster_group.min(PROTAG_ROSTER_GROUPS.len() - 1);
+            let roster = ps::roster(lead);
+            let active_idx = ps::character_index(lead);
+            let indices = filtered_protag_roster_indices(lead, group_idx);
+            let total_chars = indices.len();
+            let total_pages = total_chars.div_ceil(PROTAG_ROSTER_PAGE_SIZE).max(1);
+            let page = tr.protag_roster_page.min(total_pages - 1);
+            let start = page * PROTAG_ROSTER_PAGE_SIZE;
+            let end = (start + PROTAG_ROSTER_PAGE_SIZE).min(total_chars);
+
+            let mut rows = vec![
+                MenuItem::value(
+                    "Target Lead",
+                    lead_name,
+                    act(TrainerAction::CycleProtagRosterLead),
+                    ApplyMode::LiveInstant,
+                    "Switches which protagonist this 312+ character picker assigns",
+                    "Left/Right switches between Lucia and Jason cleanly.",
+                ),
+                MenuItem::value(
+                    "Roster Group",
+                    PROTAG_ROSTER_GROUPS[group_idx],
+                    act(TrainerAction::CycleProtagRosterGroup),
+                    ApplyMode::LiveInstant,
+                    "Segregates 312+ story characters by Tested, Recent, Rig Fit & Cross-Gender",
+                    "Same-Rig Safe Cast avoids stretched hands; Cross-Gender is experimental.",
+                ),
+                MenuItem::value(
+                    "Page",
+                    format!("{} / {}  ({total_chars} chars)", page + 1, total_pages),
+                    act(TrainerAction::CycleProtagRosterPage),
+                    ApplyMode::LiveInstant,
+                    "Paginates 18 story characters per page",
+                    "Use Left/Right or Enter to flip pages.",
+                ),
+                MenuItem::divider(&format!(
+                    "{} — {}",
+                    lead_name.to_ascii_uppercase(),
+                    PROTAG_ROSTER_GROUPS[group_idx].to_ascii_uppercase()
+                )),
+            ];
+
+            if indices.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Recent Picks Yet",
+                    "EMPTY",
+                    false,
+                    "Pick any story character from Main Cast or Same-Rig Safe Cast first",
+                    "Your 5 most recently chosen story characters are saved here automatically.",
+                ));
+            } else {
+                for &idx in &indices[start..end] {
+                    let c = &roster[idx];
+                    let is_active = idx == active_idx;
+                    let is_cross = ps::other_kind(lead, idx);
+                    let grp = ps::group(lead, idx);
+                    let badge = if is_active {
+                        "ACTIVE".to_owned()
+                    } else if c.key == ps::VICKI_KEY {
+                        "TESTED • BASE".to_owned()
+                    } else if is_cross {
+                        "EXP • CROSS-RIG".to_owned()
+                    } else {
+                        match grp {
+                            ps::Group::Own => "DEFAULT".to_owned(),
+                            ps::Group::Main => "TESTED".to_owned(),
+                            ps::Group::Same => "FIT OK".to_owned(),
+                            ps::Group::Unknown => "STORY NPC".to_owned(),
+                            ps::Group::Other => "EXP • CROSS-RIG".to_owned(),
+                        }
+                    };
+                    let detail = if is_cross {
+                        format!(
+                            "Experimental cross-gender rig ({}) • ID: {} • May stretch hands on {lead_name}'s skeleton.",
+                            if c.kind == b'm' { "Male look" } else { "Female look" },
+                            c.id
+                        )
+                    } else if c.key == ps::VICKI_KEY {
+                        format!("Tested main cast • Includes composed Base Skin look • ID: {}", c.id)
+                    } else if c.key == 0 {
+                        format!("Restores {lead_name} to vanilla protagonist model.")
+                    } else {
+                        format!(
+                            "Alpha 2.0 story character • ID: {} • Key: 0x{:016X}",
+                            c.id, c.key
+                        )
+                    };
+                    rows.push(MenuItem::value(
+                        c.name,
+                        badge,
+                        act(TrainerAction::SelectProtagRosterChar(lead, idx)),
+                        ApplyMode::LiveInstant,
+                        "Enter applies character immediately (500ms crash-guard + auto fit rebind)",
+                        detail,
+                    ));
+                }
+            }
+            rows
         }
 
         SubmenuId::TrainerAnimals => {
@@ -5328,6 +5496,8 @@ pub fn execute_trainer_action(
             | ClearZombieHorde
             | SpawnPed(_)
             | ResetProtagSwapDefaults
+            | OpenProtagRoster(_)
+            | SelectProtagRosterChar(_, _)
             | ReloadTrainerFiles
             | FixWorldPrompts
             | RollChaosEffectNow
@@ -6279,7 +6449,7 @@ pub fn execute_trainer_action(
             return Some((format!("Spawned {} ped", PED_ROLES[tr.ped_role_idx]), true));
         }
 
-        // --- Built-In Protagonist Swap ---
+        // --- Built-In Protagonist Swap (Alpha 2.0) ---
         ToggleProtagSwapMod => {
             let now_on = eng::protag_swap::restore();
             eng::protag_swap::set_enabled(now_on);
@@ -6291,19 +6461,21 @@ pub fn execute_trainer_action(
         CycleProtagChar(lead) => {
             let who = eng::protag_swap::cycle_character(lead, delta);
             let lead_name = if lead == 0 { "Lucia" } else { "Jason" };
-            return Some((format!("{lead_name} -> {who} (applying in 0.45s)"), true));
+            return Some((format!("{lead_name} -> {who} (applying in 0.5s)"), true));
         }
         CycleProtagLook(lead) => {
             if let Some((idx, cnt)) = eng::protag_swap::cycle_look(lead, delta) {
                 let c = eng::protag_swap::character(lead);
-                let label = if cnt > 0 {
+                let label = if eng::protag_swap::is_base_skin_index(lead, idx, cnt) {
+                    format!("{} outfit -> Base Skin", c.name)
+                } else if cnt > 0 {
                     format!("{} outfit -> {idx}/{}", c.name, cnt - 1)
                 } else {
                     format!("{} outfit -> {idx}", c.name)
                 };
                 return Some((label, true));
             }
-            return Some(("Pick a side character first to cycle outfits".into(), false));
+            return Some(("Pick a character first to cycle outfits".into(), false));
         }
         ToggleProtagWardrobe(lead) => {
             let on = eng::protag_swap::toggle_wardrobe(lead);
@@ -6326,6 +6498,38 @@ pub fn execute_trainer_action(
         ResetProtagSwapDefaults => {
             eng::protag_swap::reset_both_to_default();
             return Some(("Reset Lucia & Jason to default protagonists".into(), true));
+        }
+        OpenProtagRoster(lead) => {
+            tr.protag_roster_lead = lead.min(1);
+            tr.protag_roster_page = 0;
+        }
+        CycleProtagRosterLead => {
+            tr.protag_roster_lead = (tr.protag_roster_lead + 1) % 2;
+            tr.protag_roster_page = 0;
+        }
+        CycleProtagRosterGroup => {
+            tr.protag_roster_group = step_idx(tr.protag_roster_group, PROTAG_ROSTER_GROUPS.len(), delta);
+            tr.protag_roster_page = 0;
+        }
+        CycleProtagRosterPage => {
+            let lead = tr.protag_roster_lead.min(1);
+            let grp = tr.protag_roster_group.min(PROTAG_ROSTER_GROUPS.len() - 1);
+            let pages = filtered_protag_roster_indices(lead, grp)
+                .len()
+                .div_ceil(PROTAG_ROSTER_PAGE_SIZE)
+                .max(1);
+            tr.protag_roster_page = step_idx(tr.protag_roster_page, pages, delta);
+        }
+        SelectProtagRosterChar(lead, idx) => {
+            let l = lead.min(1);
+            let who = eng::protag_swap::set_character(l, idx);
+            let lead_name = if l == 0 { "Lucia" } else { "Jason" };
+            let warn = if eng::protag_swap::other_kind(l, idx) {
+                " [Experimental cross-rig]"
+            } else {
+                ""
+            };
+            return Some((format!("{lead_name} -> {who}{warn} (applying in 0.5s)"), true));
         }
 
         // --- Play As Animals & Pet Companions ---

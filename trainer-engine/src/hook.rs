@@ -7264,6 +7264,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
     IN_MAIN_TICK.with(|c| c.set(true));
     let _reentrancy_guard = MainTickReentrancyGuard;
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    if tick == 1 || tick % 300 == 0 {
+        crate::protag_swap::note_main_thread_id(unsafe {
+            windows_sys::Win32::System::Threading::GetCurrentThreadId()
+        });
+    }
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
     }
@@ -34047,6 +34053,12 @@ fn schedule_post_equip_fit_rebind(ped: u64, now_tick: u64) {
         });
         HAS_POST_EQUIP_REBIND.store(true, Ordering::Release);
     }
+}
+
+/// Allows built-in `protag_swap` to schedule our 2-pass MetaPed expression fit rebind cleanly
+/// right after dressing a protagonist or swapped world companion ped.
+pub(crate) fn schedule_external_fit_rebind(ped: u64) {
+    schedule_post_equip_fit_rebind(ped, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
 }
 
 fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64) {

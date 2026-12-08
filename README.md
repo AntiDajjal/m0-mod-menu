@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.6.2</code> • <code>Smart-Fit Wardrobe &amp; Live 3D Preview</code> • <code>M0 Chaos &amp; Goofy Sandbox</code> • <code>Vice Glass UI</code> • <code>SHA-256 Auto-Updater</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.6.3</code> • <code>Protagonist Swap Alpha 2.0 (312+ Cast)</code> • <code>Smart-Fit Wardrobe &amp; Live 3D Preview</code> • <code>M0 Chaos &amp; Goofy Sandbox</code> • <code>Vice Glass UI</code> • <code>SHA-256 Auto-Updater</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
 </p>
 
 ---
@@ -35,7 +35,7 @@
 - **Built-In GTA 6 Trainer (`[F4]`) + Smart-Fit Wardrobe & Body Studio (`v1.6.2`) + M0 Chaos & Goofy Sandbox (`v1.6.0`)** — All-in-one single mod menu with mouse, keyboard, and gamepad navigation: **Segregated Wardrobe & Body Studio** (*Auto-Fit Anti-Clip Engine that clears conflicting under-layers + 2-pass expression fit rebind + strict Lucia/Jason rig segregation; Live 3D On-Ped Hover Try-On Preview + Vice Glass Fabric/Swatch Studio Cards across all 9,987 wearables, 353+ segregated outfits, 1,057 grooming styles & 1,458 area-grouped tattoos; 4 dedicated clothing departments — Tops & Outerwear, Bottoms & Underwear, Headwear & Face, Footwear & Accessories — with dynamic Style Sub-Filters, Jacket Layering, Quick-Clear Slot Manager, JSON Outfit+Body saves, 16 Official Body Shapes & 27-Axis Granular Body Sculptor*), **M0 Chaos & Goofy Sandbox** (*Multi-Slot Chaos Roulette w/ Vice Glass 4-bar HUD stack & M0 News Banner, Florida Man & Cryptids, Cursed Rides, Arbitrated Trips & Shady Black Market, Street Flashmobs, Joke Arsenal, Full Rainbomizer & Whale/Gator Sky-Drops*), Player & Superpowers, **Play As Animals (261 GTA 6 species)**, **Weapon Selector (Armory) + 21 Fun Guns**, Story Cash, Vehicle Spawner & Customs, Teleport Atlas + `[F6]` Instant Waypoint Teleport, World/Time/Weather/Gravity/Flood, Bodyguards & Chaos.
 - **Live Game-Resource Vehicle Showroom, Weapon Armory & Wildlife Previews** — Dynamically decodes official 2D vehicle showroom, weapon armory, and **255-species wildlife compendium** renders directly from your locally installed `ttdb_ui.ttpf` + `data.rpf` in pure Rust (ZLIB + BCPack + AMD GFX10 detiling + BC7/BC1). **Zero copyrighted game assets are bundled.**
 - **Full Max RT Preset Matrix (Series X & Series S — 2K & 4K)** — Built-in city-safe Max RT templates for **Series X 2K (1440p)**, **Series S 2K (1440p)**, **Series X 4K (2160p)**, and **Series S 4K (2160p)** alongside hardware auto-tune and 5 custom save slots.
-- **Built-In Crash-Shielded Protagonist Swap** — Merged Protagonist Swap `alpha 1.4` engine directly inside the trainer with a 3-layer rapid-swap crash shield (450 ms edit debounce, session streaming dedup, 650 ms live apply cooldown) and zero external DLL or `F5` conflicts.
+- **Built-In Glitch-Free Protagonist Swap (`Alpha 2.0`)** — Upgraded built-in Protagonist Swap `alpha 2.0` engine inside `[F4] → Protagonist Swap` featuring all **312+ GTA 6 story characters** cleanly segregated into **Main Cast (Tested)**, **Recent Picks**, **Same-Rig Safe Cast**, **Other Story NPCs**, and **Cross-Gender (Experimental)**, plus **Lucia ↔ Jason cross-swapping**, **Vicki's Base Skin** via native MetaPed composer (`0x4ddc4266` preserved), self-identity flicker guard, main-thread early look pre-streaming, 2-pass post-swap MetaPed expression fit rebind, 4-layer rapid-swap crash shield, and zero external DLL or `F5` conflicts.
 - **Live OS & Thread Governor + Telemetry HUD** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, 72-frame frametime sparkline, VRAM/RAM spillover bar, and 100% clean revert (`Stock Clean` A/B compare).
 - **Live Multi-Language UI (`English` & `Türkçe` / Turkish)** — Switch between English and full Turkish localization live in **HUD & Themes → Language / Dil** with zero restart, persisted in `M0Config.ini` (`language=en|tr`) and zero overhead when English is active.
 - **Update-Proof Proxy Architecture** — Zero binary patching of `larp.exe`; automatically chains third-party `dxgi.dll` overlays (ReShade, SpecialK, etc.) as `dxgi_chain.dll`.
@@ -79,7 +79,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.6.2-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.6.3-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 

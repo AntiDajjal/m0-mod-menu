@@ -5,6 +5,7 @@
 
 # Packaged release archives
 /release/
+/dist/
 
 # Local user configs, caches, and logs
 M0Config.ini

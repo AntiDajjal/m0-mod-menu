@@ -12,6 +12,7 @@ pub mod hook;
 pub mod menu;
 pub mod names;
 pub mod plugins;
+pub mod protag_roster;
 pub mod protag_swap;
 pub mod scripts;
 pub mod trainer;

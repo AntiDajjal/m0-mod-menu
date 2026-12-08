@@ -86,6 +86,7 @@ pub enum SubmenuId {
     TrainerHome,
     TrainerPlayer,
     TrainerProtagSwap,
+    TrainerProtagRoster,
     TrainerAnimals,
     TrainerMoney,
     TrainerVehicles,
@@ -124,6 +125,7 @@ impl SubmenuId {
             Self::TrainerHome
                 | Self::TrainerPlayer
                 | Self::TrainerProtagSwap
+                | Self::TrainerProtagRoster
                 | Self::TrainerAnimals
                 | Self::TrainerMoney
                 | Self::TrainerVehicles
@@ -189,6 +191,7 @@ impl SubmenuId {
             Self::TrainerHome => "M0 TRAINER",
             Self::TrainerPlayer => "PLAYER & POWERS",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP",
+            Self::TrainerProtagRoster => "STORY ROSTER (312+)",
             Self::TrainerAnimals => "PLAY AS ANIMALS",
             Self::TrainerMoney => "MONEY & CASH",
             Self::TrainerVehicles => "VEHICLE SPAWNER",
@@ -233,7 +236,8 @@ impl SubmenuId {
             Self::Diagnostics => "HARDWARE & LIVE DIAGNOSTICS",
             Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
             Self::TrainerPlayer => "PLAYER & SUPERPOWERS",
-            Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  BUILT-IN",
+            Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  ALPHA 2.0",
+            Self::TrainerProtagRoster => "312+ STORY CHARACTERS  •  ALPHA 2.0",
             Self::TrainerAnimals => "ANIMAL MORPH, PETS & RIDING",
             Self::TrainerMoney => "STORY MODE CASH",
             Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
@@ -2620,6 +2624,19 @@ impl BoostMenuState {
             }
 
             // --- Built-In GTA VI Trainer (v4.0.0) ---
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::OpenProtagRoster(lead)) => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.trainer.protag_roster_lead = lead.min(1);
+                self.trainer.protag_roster_page = 0;
+                self.stack.push((self.submenu, self.cursor));
+                self.submenu = SubmenuId::TrainerProtagRoster;
+                self.cursor = 0;
+                self.rebuild_items();
+                self.dirty_ui = true;
+                return DeferredIo::None;
+            }
             ItemAction::Trainer(ta) => {
                 if let Some((msg, ok)) =
                     crate::trainer_ui::execute_trainer_action(ta, delta, &mut self.trainer)
@@ -2698,6 +2715,7 @@ impl BoostMenuState {
                     self.submenu,
                     SubmenuId::TrainerHome
                         | SubmenuId::TrainerProtagSwap
+                        | SubmenuId::TrainerProtagRoster
                         | SubmenuId::TrainerAnimals
                         | SubmenuId::TrainerStatus
                         | SubmenuId::TrainerVehicles
@@ -5505,5 +5523,88 @@ mod tests {
         assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Head & Face"), 4);
         assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Neck"), 4);
         assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Misc"), 5);
+    }
+
+    #[test]
+    fn protag_swap_alpha20_segregated_roster_navigation() {
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // 1. Open Protagonist Swap submenu from TrainerHome.
+        let pswap_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerProtagSwap))
+            .expect("TrainerHome must contain Protagonist Swap entry");
+        menu.cursor = pswap_pos;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerProtagSwap);
+
+        // 2. Open the 312+ Story Roster picker for Jason directly.
+        let jason_roster_pos = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::OpenProtagRoster(1))
+            })
+            .expect("TrainerProtagSwap must contain Jason Story Roster button");
+        menu.cursor = jason_roster_pos;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerProtagRoster);
+        assert_eq!(menu.trainer.protag_roster_lead, 1);
+        assert!(!crate::i18n::submenu_title(
+            SubmenuId::TrainerProtagRoster,
+            crate::config::Language::Turkish
+        )
+        .is_empty());
+        assert!(!crate::i18n::submenu_breadcrumb(
+            SubmenuId::TrainerProtagRoster,
+            crate::config::Language::Turkish
+        )
+        .is_empty());
+
+        // 3. Cycle through all 6 segregated roster groups and verify pagination stays compact.
+        let grp_pos = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action
+                    == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleProtagRosterGroup)
+            })
+            .expect("Roster Group stepper missing");
+        for expected_grp in 1..crate::trainer_ui::PROTAG_ROSTER_GROUPS.len() {
+            menu.cursor = grp_pos;
+            let _ = menu.activate(1);
+            assert_eq!(menu.trainer.protag_roster_group, expected_grp);
+            assert!(
+                menu.items.len() <= 24,
+                "Roster page should stay compact (<= 24 rows), got {}",
+                menu.items.len()
+            );
+        }
+
+        // 4. On "All 312+ Characters" (group 5), page forward cleanly.
+        let page_pos = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action
+                    == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleProtagRosterPage)
+            })
+            .expect("Roster Page stepper missing");
+        menu.cursor = page_pos;
+        let _ = menu.activate(1);
+        assert_eq!(menu.trainer.protag_roster_page, 1);
+
+        // 5. Back returns cleanly to TrainerProtagSwap -> TrainerHome.
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerProtagSwap);
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }
 }
