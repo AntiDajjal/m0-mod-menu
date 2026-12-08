@@ -1722,7 +1722,11 @@ pub fn repair_options_ini_at(path: &Path) -> Result<usize, String> {
     let schema = detect_options_ini_schema(path);
     let existing =
         std::fs::read_to_string(path).map_err(|e| format!("read options.ini failed: {e}"))?;
-    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut lines: Vec<String> = existing
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::to_owned)
+        .collect();
 
     let cleaned = match schema {
         OptionsIniSchema::StrictAllowed(ref allowed) => {
@@ -1772,7 +1776,11 @@ pub fn sync_options_ini_at(
     }
 
     let schema = detect_options_ini_schema(path);
-    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let mut lines: Vec<String> = existing
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .map(str::to_owned)
+        .collect();
 
     let eff_stream = if cfg.auto_vram_tuning {
         hw.recommended_stream_budget_mb()

@@ -1108,6 +1108,7 @@ pub fn resolve_larp_launcher(larp_dir: &Path, series_s: bool) -> Result<LarpLaun
             "Series X.bat",
             "play-series-x.cmd",
             "launch-series-x.cmd",
+            "series.cmd",
             "play.cmd",
             "launch.cmd",
         ]
@@ -1139,8 +1140,34 @@ pub fn resolve_larp_launcher(larp_dir: &Path, series_s: bool) -> Result<LarpLaun
     ))
 }
 
-/// Validates `Larp\game-dir.txt` when `bin\launch.ps1` (or `launch.ps1`) requires it so users get
-/// an immediate, actionable diagnostic instead of a console window flashing closed.
+/// Reads a text file cleanly handling UTF-8 BOM (`EF BB BF`), UTF-16 LE (`FF FE`), and UTF-16 BE
+/// (`FE FF`) encodings written by Windows PowerShell 5.1 `Set-Content -Encoding utf8` / `Out-File`.
+pub fn read_text_strip_bom(path: &Path) -> std::io::Result<String> {
+    let bytes = std::fs::read(path)?;
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Ok(String::from_utf8_lossy(&bytes[3..]).into_owned())
+    } else if bytes.starts_with(&[0xFF, 0xFE]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&u16s))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        Ok(String::from_utf16_lossy(&u16s))
+    } else {
+        Ok(String::from_utf8_lossy(&bytes)
+            .trim_start_matches('\u{FEFF}')
+            .to_owned())
+    }
+}
+
+/// Advisory check for `Larp\game-dir.txt` when `bin\launch.ps1` (or `launch.ps1`) references it.
+/// Handles PowerShell 5.1 UTF-8 BOM (`EF BB BF`), UTF-16 LE/BE, quotes, and relative paths.
+/// Used as a non-blocking warning — NEVER blocks launching an existing `series-x.cmd` / `series-s.cmd`.
 pub fn validate_larp_game_dir_if_needed(larp_dir: &Path) -> Result<(), String> {
     let ps1 = [larp_dir.join("bin").join("launch.ps1"), larp_dir.join("launch.ps1")]
         .into_iter()
@@ -1148,7 +1175,7 @@ pub fn validate_larp_game_dir_if_needed(larp_dir: &Path) -> Result<(), String> {
     let Some(ps1_path) = ps1 else {
         return Ok(());
     };
-    let Ok(src) = std::fs::read_to_string(&ps1_path) else {
+    let Ok(src) = read_text_strip_bom(&ps1_path) else {
         return Ok(());
     };
     if !src.to_ascii_lowercase().contains("game-dir.txt") {
@@ -1157,29 +1184,35 @@ pub fn validate_larp_game_dir_if_needed(larp_dir: &Path) -> Result<(), String> {
     let game_file = larp_dir.join("game-dir.txt");
     if !game_file.is_file() {
         return Err(format!(
-            "Missing {}! Run configure.cmd inside your Larp folder once to point Larp at GTA VI, then launch again.",
+            "Note: {} not found — if Larp asks for the game folder, run configure.cmd once.",
             game_file.display()
         ));
     }
-    let first_line = std::fs::read_to_string(&game_file)
-        .unwrap_or_default()
+    let text = read_text_strip_bom(&game_file).unwrap_or_default();
+    let first_line = text
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim_start_matches('\u{FEFF}').trim())
         .find(|l| !l.is_empty())
         .unwrap_or("")
         .trim_matches('"')
         .to_owned();
     if first_line.is_empty() {
         return Err(format!(
-            "{} is empty! Run configure.cmd inside your Larp folder to set your GTA VI folder.",
+            "Note: {} is empty — if Larp asks for the game folder, run configure.cmd once.",
             game_file.display()
         ));
     }
-    let title_exe = PathBuf::from(&first_line).join("game_scarlett_master.exe");
+    let raw_dir = PathBuf::from(&first_line);
+    let resolved_dir = if raw_dir.is_absolute() {
+        raw_dir
+    } else {
+        larp_dir.join(raw_dir)
+    };
+    let title_exe = resolved_dir.join("game_scarlett_master.exe");
     if !title_exe.is_file() {
         return Err(format!(
-            "game-dir.txt points to missing game_scarlett_master.exe ({}). Run configure.cmd inside your Larp folder to update the path.",
-            title_exe.display()
+            "Note: game-dir.txt points to {} (game_scarlett_master.exe not seen directly there — run configure.cmd if Larp fails to start).",
+            resolved_dir.display()
         ));
     }
     Ok(())
@@ -1309,7 +1342,8 @@ pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, Strin
     if is_larp_running() {
         return Err("larp.exe is already running! Close the active game window before launching again.".into());
     }
-    validate_larp_game_dir_if_needed(&larp_dir)?;
+    // Non-blocking advisory only: never prevent a working series-x.cmd / series-s.cmd from launching!
+    let advisory = validate_larp_game_dir_if_needed(&larp_dir).err();
     // Auto-repair options.ini against strict LarpCity v1.2.4+ launch.ps1 / options.ps1 before launching!
     let _ = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"));
     remove_zone_identifier(&larp_dir.join("bin").join("launch.ps1"));
@@ -1374,9 +1408,15 @@ pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, Strin
     }
 
     let mode = if series_s { "Series S" } else { "Series X" };
-    Ok(format!(
-        "Launched GTA 6 (Larp — {mode}) via {launched_name}!"
-    ))
+    if let Some(note) = advisory {
+        Ok(format!(
+            "Launched GTA 6 (Larp — {mode}) via {launched_name}! ({note})"
+        ))
+    } else {
+        Ok(format!(
+            "Launched GTA 6 (Larp — {mode}) via {launched_name}!"
+        ))
+    }
 }
 
 #[cfg(not(windows))]
@@ -2061,8 +2101,24 @@ mod tests {
         // Invalid path in game-dir.txt must also fail cleanly
         std::fs::write(larp.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
         assert!(validate_larp_game_dir_if_needed(&larp).is_err());
-        // Valid game_scarlett_master.exe passes validation
+        // Valid game_scarlett_master.exe passes validation — including UTF-8 BOM written by PowerShell 5.1 configure.ps1!
         std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        let mut bom_utf8 = vec![0xEFu8, 0xBB, 0xBF];
+        bom_utf8.extend_from_slice(game.to_string_lossy().as_bytes());
+        bom_utf8.extend_from_slice(b"\r\n");
+        std::fs::write(larp.join("game-dir.txt"), &bom_utf8).unwrap();
+        assert!(validate_larp_game_dir_if_needed(&larp).is_ok());
+
+        // UTF-16 LE BOM written by PowerShell Out-File also parses cleanly
+        let mut bom_u16 = vec![0xFFu8, 0xFE];
+        for cu in game.to_string_lossy().encode_utf16() {
+            bom_u16.extend_from_slice(&cu.to_le_bytes());
+        }
+        std::fs::write(larp.join("game-dir.txt"), &bom_u16).unwrap();
+        assert!(validate_larp_game_dir_if_needed(&larp).is_ok());
+
+        // Relative path in game-dir.txt resolves cleanly against larp_dir
+        std::fs::write(larp.join("game-dir.txt"), b"..\\GTA VI\r\n").unwrap();
         assert!(validate_larp_game_dir_if_needed(&larp).is_ok());
 
         // 2. Alternate .bat launcher variant resolves cleanly
