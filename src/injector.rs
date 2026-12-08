@@ -631,6 +631,13 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         }
     }
 
+    // Strictly on RTX 40 (Ada) when MFG Unlocker is enabled: arm our in-memory sm_89 temporal
+    // midpoint PTX fix BEFORE NGX loads nvngx_dlssg.dll so 3x/4x/6x frames interpolate at true
+    // 1/4, 2/4, 3/4 timestamps instead of duplicating t=0.5 midpoints.
+    if cfg.mfg_unlocker && hw.supports_ada_builtin_mfg_unlock() {
+        crate::ada_mfg::arm_temporal_midpoint_fix();
+    }
+
     let hdr_warns: Vec<String> = rep
         .warnings
         .iter()
@@ -943,7 +950,16 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         key: "LARP_MFG_UNLOCKER",
         label: "RTX 40 MFG Unlocker",
         live_value: if mfg_unlocker_on {
-            "ON (Ada 3x-6x)".into()
+            if crate::ada_mfg::is_midpoint_patched() {
+                format!(
+                    "ON (Ada 3x-6x + Midpoint x{})",
+                    crate::ada_mfg::patched_descriptor_count()
+                )
+            } else if crate::ada_mfg::is_armed() {
+                "ON (Ada 3x-6x, Midpoint Armed)".into()
+            } else {
+                "ON (Ada 3x-6x)".into()
+            }
         } else {
             "OFF (Native)".into()
         },

@@ -3635,7 +3635,7 @@ impl BoostMenuState {
                     } else {
                         "NVIDIA RTX 40 only (safely ignored on AMD/Intel)"
                     },
-                    "Sets LARP_MFG_UNLOCKER=1 so Larp's built-in Ada unlocker enables 3x, 4x, 5x, and 6x DLSS Frame Generation on RTX 40-series (nvngx_dlssg 310.7+).",
+                    "Sets LARP_MFG_UNLOCKER=1 + applies our in-memory sm_89 temporal midpoint PTX fix on nvngx_dlssg.dll (310.7–310.9+) so 3x/4x/6x frames interpolate at true 1/4, 2/4, 3/4 timestamps instead of duplicated t=0.5 midpoints.",
                 ),
                 MenuItem::toggle(
                     "Even Frame Pacing (v1.2.4)",

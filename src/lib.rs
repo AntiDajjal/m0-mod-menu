@@ -3,6 +3,7 @@
 //! Trainer with live game-resource vehicle showroom, and crash-shielded Protagonist Swap.
 
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
+pub mod ada_mfg;
 pub mod animator;
 pub mod bcpack;
 pub mod bcn_decode;
@@ -598,6 +599,9 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
     let auto_check_upd = cfg.auto_check_updates;
+    if let Some(msg) = ada_mfg::take_pending_log() {
+        config::append_boost_log(&msg);
+    }
     neural_engine::report_gpu_arch(&hw_snap);
     neural_engine::start(&cfg);
     governor::start(cfg);
@@ -616,6 +620,9 @@ pub fn record_present_overlay(
 ) -> bool {
     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
     rt.menu.tick_periodic();
+    if let Some(msg) = ada_mfg::take_pending_log() {
+        config::append_boost_log(&msg);
+    }
     sync_mirrors(&rt.menu);
 
     let now = Instant::now();
@@ -658,6 +665,7 @@ pub fn record_present_overlay(
 
 pub fn shutdown() {
     STOP_INPUT.store(true, Ordering::Release);
+    ada_mfg::disarm_temporal_midpoint_fix();
     veh_preview::shutdown();
     m0_trainer_engine::shutdown();
     neural_engine::shutdown();

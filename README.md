@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.4.1</code> • <code>Vice Glass UI</code> • <code>RTX 40/50 DLSS 5 &amp; 3x–6x MFG</code> • <code>Full LarpCity v1.2.4 Support</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.4.2</code> • <code>Vice Glass UI</code> • <code>RTX 40/50 DLSS 5 &amp; 3x–6x MFG</code> • <code>Full LarpCity v1.2.4 Support</code> • <code>English &amp; Türkçe UI</code>
 </p>
 
 ---
@@ -56,7 +56,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 | **Entry 6 GB** (GTX 1660 / RX 6500) | FSR + 2x FSR FG | Shared • 1500 MB Stream | 512 MiB Mips • Default RT | 4 DS Workers • Below Compiler Prio • Series S Rec |
 
 - **NVIDIA RTX 50 (Blackwell):** Enables `-Od` shadow replacement sidecar (`LARP_NVIDIA_SHADOW_REPLACE=od`) to avoid 616–620 driver `ptxas` OOM crashes and unlocks 2x–6x Multi-Frame Generation.
-- **NVIDIA RTX 40 (Ada):** Automatically enables Larp v1.2.4's built-in **Ada MFG Unlocker** (`LARP_MFG_UNLOCKER=1` — unlocks native **3x–6x DLSS Multi-Frame Generation** with zero external DLLs) and passes **`NS_ARCH_SPOOF=1`** inside the isolated DLSS 5 worker so DLSS 5 Neural Rendering & Post-NR FG run out of the box on RTX 40-series cards (both toggleable in-game).
+- **NVIDIA RTX 40 (Ada):** Automatically enables Larp v1.2.4's built-in **Ada MFG Unlocker** (`LARP_MFG_UNLOCKER=1`) **plus M0's in-memory `sm_89` Temporal Midpoint PTX Fix** (true `1/4, 2/4, 3/4` interpolated frames on 3x–6x MFG instead of duplicated `t=0.5` midpoints, zero files modified on disk, zero external DLLs) and passes **`NS_ARCH_SPOOF=1`** inside the isolated DLSS 5 worker so DLSS 5 Neural Rendering runs out of the box on RTX 40-series cards (both toggleable in-game).
 - **NVIDIA RTX 20/30 (Turing/Ampere):** Uses DLSS Super Resolution paired with `fsr` 2x Frame Gen.
 - **AMD Radeon (RX 6000 / 7000 / 9000):** Skips all NVIDIA-only environment variables, enforces RDNA-safe `Shared` alias pools, bounded stream/mip/RT budgets, and `64 MiB` DirectStorage staging to prevent 15-minute `amdxc64` / `DEVICE_REMOVED` page faults, and provides a 1-click **`AMD Crash Shield (1-Queue + RT)`** toggle under **VRAM & Ray Tracing**.
 - **Intel Arc:** Skips NVIDIA-only switches and configures FSR + Reflex Off.
@@ -79,7 +79,7 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.4.1-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.4.2-Manual-Windows-x64.zip`** and copy:
 - `dxgi.dll` → `Larp\bin\dxgi.dll`
 - `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 
@@ -90,7 +90,7 @@ Download **`M0-Mod-Menu-v1.4.1-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.4.1-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.4.2-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -160,3 +160,4 @@ Built with gratitude to the open-source GTA / Larp community:
 - [`protagonist-swap-mod`](https://github.com/Sweet-Victory/protagonist-swap-mod) (GPL-3.0-or-later) — Protagonist & outfit swap engine (`alpha 1.4`)
 - `leonida-formats` (MIT / Apache-2.0) — Cleanroom BCPack texture decompression algorithm
 - [`@eyyun`](https://github.com/eyyun) — Full Turkish (`Türkçe`) i18n localization & Unicode GDI wrapping improvements ([#1](https://github.com/AntiDajjal/m0-mod-menu/pull/1))
+- [`KleberMotta/OptiScaler-DLSS5-MFG-RTX40`](https://github.com/KleberMotta/OptiScaler-DLSS5-MFG-RTX40) & RenoDX (MIT) — RTX 40 (Ada) `sm_89` temporal midpoint PTX correction algorithm for true 3x/4x/6x MFG frame timestamps
