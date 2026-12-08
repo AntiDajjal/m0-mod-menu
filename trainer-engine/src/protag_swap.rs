@@ -223,6 +223,11 @@ static STATUS_NOTE: Mutex<String> = Mutex::new(String::new());
 static MAIN_TID: AtomicU32 = AtomicU32::new(0);
 static PENDING_RETRY_COUNT: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 static PENDING_RETRY_AT_MS: [AtomicU64; LEADS] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// One-shot HD LOD0 promotion watcher: when `DRESS` runs 1ms after `LOAD_LOOK` (before HD assets
+/// finish streaming from RPF), watches `IS_MODEL_AND_LOOK_LOADED` and runs ONE clean HD promotion
+/// dress as soon as HD meshes/textures are resident so characters never stick in PS1 SLOD!
+static HD_PROMOTE_DEADLINE_MS: [AtomicU64; LEADS] = [AtomicU64::new(0), AtomicU64::new(0)];
+static HD_PROMOTE_NEXT_POLL_MS: [AtomicU64; LEADS] = [AtomicU64::new(0), AtomicU64::new(0)];
 static PENDING_FILES_SYNC: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 static PENDING_STANDIN_SYNC: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// Explicit reapply request set by UI toggles/resets so toggling Mod OFF or picking
@@ -231,6 +236,118 @@ static FORCE_REAPPLY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool:
 /// Worker-thread `BUILD_PED` deferred revert check: when a reverted lead spawns on a worker
 /// thread with an uncached composed outfit, stores the 12B handle for main-thread inspection.
 static PENDING_REVERT_CHECK: [Mutex<Option<[u8; 12]>>; LEADS] = [Mutex::new(None), Mutex::new(None)];
+
+/// Anti-flicker repeat-dress guard for `WRAPPER_DRESS_SITE`:
+/// - Non-composed repeats (`kind != 3`) within 2 s are skipped immediately (upstream repeat filter).
+/// - Composed repeats (`kind == 3`) when `wardrobe == Wardrobe::Off`: lets Call #1 & #2 execute
+///   (zero risk of hanging save-loads, cutscenes, or 2-step transitions), then skips Call #3+ of
+///   the exact same `(ped, look_12b, r8, r9, target_look_u64)` within 5 s so GTA VI's ~1 s ambient
+///   outfit sync loop (`0x19e4ecd`, observed firing 1,003x/session!) NEVER tears down the swapped
+///   character's HD drawable back to low-poly SLOD!
+/// - When `wardrobe != Wardrobe::Off` (On/Auto), composed outfits are NEVER skipped.
+#[derive(Clone, Copy, Debug)]
+struct RepeatEntry {
+    asked: (u64, [u8; 12], u8, u32),
+    target_u64: u64,
+    last_seen: Instant,
+    consecutive: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RepeatGuard {
+    slots: [Option<RepeatEntry>; 4],
+    next_evict: usize,
+}
+
+impl RepeatGuard {
+    const fn new() -> Self {
+        Self {
+            slots: [None; 4],
+            next_evict: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.slots = [None; 4];
+        self.next_evict = 0;
+    }
+
+    fn should_skip(
+        &mut self,
+        asked: (u64, [u8; 12], u8, u32),
+        target_u64: u64,
+        wardrobe_off: bool,
+        now: Instant,
+    ) -> bool {
+        let composed = asked.1[8] & 0x0f == 3;
+        if let Some(prev) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|e| e.asked == asked && e.target_u64 == target_u64)
+        {
+            let elapsed = now.duration_since(prev.last_seen);
+            prev.last_seen = now;
+            if !composed {
+                if elapsed < Duration::from_millis(2000) {
+                    prev.consecutive = prev.consecutive.saturating_add(1);
+                    return true;
+                }
+                prev.consecutive = 1;
+                return false;
+            }
+            if wardrobe_off && elapsed < Duration::from_millis(5000) {
+                prev.consecutive = prev.consecutive.saturating_add(1);
+                return prev.consecutive >= 3;
+            }
+            prev.consecutive = 1;
+            return false;
+        }
+        let slot = self.next_evict % self.slots.len();
+        self.next_evict = (slot + 1) % self.slots.len();
+        self.slots[slot] = Some(RepeatEntry {
+            asked,
+            target_u64,
+            last_seen: now,
+            consecutive: 1,
+        });
+        false
+    }
+}
+
+/// Pure fail-closed decision for whether a game-composed (`kind == 3`) outfit may pass through
+/// onto a swapped lead when `wardrobe` is `On` or `Auto`:
+/// - `Wardrobe::Off`: NEVER allowed through (always wears the selected character look).
+/// - `pieces_available == false` (e.g. `BUILD_PED` running on a worker thread where `look_pieces`
+///   cannot inspect uncached outfits) or `worn_total == 0`: **FAIL-CLOSED (`false`)** so a
+///   bodiless floating-T-shirt save outfit can NEVER slip through on load!
+/// - Otherwise requires at least 2/3 of the worn character's body/clothes pieces (`held * 3 >= of * 2`),
+///   and on `Wardrobe::Auto` (Lucia) also rejects outfits containing Lucia's own body parts.
+fn should_allow_composed_outfit(
+    mode: Wardrobe,
+    pieces_available: bool,
+    is_lucias_body: bool,
+    held: usize,
+    worn_total: usize,
+) -> bool {
+    if mode == Wardrobe::Off || !pieces_available || worn_total == 0 {
+        return false;
+    }
+    let bodiless = !is_lucias_body && held * 3 < worn_total * 2;
+    match mode {
+        Wardrobe::On => !bodiless,
+        Wardrobe::Auto => !is_lucias_body && !bodiless,
+        Wardrobe::Off => false,
+    }
+}
+
+static WEARS_REPEAT_GUARD: Mutex<RepeatGuard> = Mutex::new(RepeatGuard::new());
+
+fn reset_repeat_guard() {
+    if let Ok(mut g) = WEARS_REPEAT_GUARD.lock() {
+        g.reset();
+    }
+}
 
 /// Called by `hook.rs` on RAGE9's main simulation thread so `MAIN_TID` is already known before the
 /// very first session load (`CREATE_PLAYER` / `APPLY_OUTFIT`).
@@ -248,6 +365,7 @@ fn now_ms() -> u64 {
 fn mark_ui_edited() {
     LAST_UI_EDIT_MS.store(now_ms().max(1), Relaxed);
     PENDING_DEBOUNCE.store(true, Relaxed);
+    reset_repeat_guard();
 }
 
 fn set_status_note(msg: impl Into<String>) {
@@ -597,6 +715,7 @@ pub fn toggle_wardrobe(lead: usize) -> bool {
         false
     };
     save_locked();
+    reset_repeat_guard();
     log_line(&format!(
         "ui: {}'s wardrobe {}",
         ["Lucia", "Jason"][l],
@@ -1125,6 +1244,9 @@ mod win_impl {
     const DEFAULT_LOOK: usize = 0x05b5_6080;
     const LOAD_LOOK: usize = 0x05ba_fa20;
     const OUTFIT_RECORD_OF: usize = 0x0277_8940;
+    const OUTFIT_RECORD_LOD_OFF: usize = 0x39;
+    const PIN_OUTFIT_RECORD: usize = 0x01db_7ca0;
+    const IS_MODEL_AND_LOOK_LOADED: usize = 0x0032_ac60;
     const DRESS: usize = 0x019e_4e60;
     const RECORD_WARDROBE: usize = 0x21c;
     const MOST_LOOKS: usize = 128;
@@ -1146,14 +1268,17 @@ mod win_impl {
     ];
 
     static BASE: AtomicUsize = AtomicUsize::new(0);
-    static WEARS_LAST: Mutex<Option<((u64, [u8; 12], u8, u32), Instant)>> = Mutex::new(None);
-    const WEARS_RUN: Duration = Duration::from_millis(1000);
+    static WEARS_SKIPPED: AtomicU64 = AtomicU64::new(0);
     type Pieces = Vec<(u32, u32)>;
     static PIECES_SEEN: Mutex<Vec<((u32, u32), Option<Pieces>)>> = Mutex::new(Vec::new());
     static GUARDED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
-    /// Session-wide dedup of `(model_number, look_12bytes)` passed to `LOAD_LOOK` so we NEVER
-    /// spam/leak duplicate `strRequest` slots (root-cause fix for `0x80000003` at `LOAD_LOOK+0xBD`).
-    static ASKED_FILES: Mutex<Vec<(u32, [u8; 12])>> = Mutex::new(Vec::new());
+    /// Session-wide dedup of `(model_number, look_id, filed, resolved_12b)` passed to `LOAD_LOOK`:
+    /// prevents duplicate `strRequest` slot leaks (`0x80000003` at `LOAD_LOOK+0xBD`) while preserving
+    /// `LOAD_LOOK`'s resolved HD LOD mask (`resolved_12b[10]`) when switching back to a character!
+    static ASKED_FILES: Mutex<Vec<(u32, u32, u32, [u8; 12])>> = Mutex::new(Vec::new());
+    /// Session-wide dedup of `(look_id, filed)` pinned via `PIN_OUTFIT_RECORD` (`0x01db_7ca0`) so
+    /// swapped characters' HD LOD0 drawables stay resident and never evict down to PS1 SLOD!
+    static PINNED_LOOKS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
     static IN_TICK: AtomicBool = AtomicBool::new(false);
     static TICKS: AtomicU64 = AtomicU64::new(0);
 
@@ -1399,6 +1524,8 @@ mod win_impl {
     type DefaultLook = unsafe extern "C" fn(*mut u8, u32, u32);
     type LoadLook = unsafe extern "C" fn(*mut u8, u32, *const u8, u8);
     type OutfitRecordOf = unsafe extern "C" fn(*const u8) -> u64;
+    type PinOutfitRecord = unsafe extern "C" fn(*const u8);
+    type IsModelAndLookLoaded = unsafe extern "C" fn(u32, *const u8, u8) -> u8;
     type Dress = unsafe extern "C" fn(u64, *const u8, u8, u64, *const u8, *const u8) -> u8;
 
     fn default_look() -> DefaultLook {
@@ -1406,6 +1533,12 @@ mod win_impl {
     }
     fn load_look() -> LoadLook {
         unsafe { std::mem::transmute(at(LOAD_LOOK)) }
+    }
+    fn pin_outfit_record_fn() -> PinOutfitRecord {
+        unsafe { std::mem::transmute(at(PIN_OUTFIT_RECORD)) }
+    }
+    fn is_model_and_look_loaded_fn() -> IsModelAndLookLoaded {
+        unsafe { std::mem::transmute(at(IS_MODEL_AND_LOOK_LOADED)) }
     }
 
     fn look_of(number: u32, index: usize) -> ([u8; 16], u32) {
@@ -1420,11 +1553,50 @@ mod win_impl {
         main != 0 && unsafe { GetCurrentThreadId() } == main
     }
 
+    /// Pins a swapped outfit record once per session via RAGE9's native `PIN_OUTFIT_RECORD`
+    /// (`0x01db_7ca0`) so the VRAM streamer keeps its HD LOD0 meshes/textures resident instead of
+    /// evicting them down to low-poly SLOD.
+    fn pin_look_once(look_ptr: usize) {
+        if !is_main_thread() || look_ptr < 0x1_0000 {
+            return;
+        }
+        let (Some(id), Some(filed)) = (mem_u32(look_ptr), mem_u32(look_ptr + 4)) else {
+            return;
+        };
+        if id == 0 {
+            return;
+        }
+        let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+        let record = unsafe { record_of_fn(look_ptr as *const u8) } as usize;
+        if record < 0x1_0000 {
+            return;
+        }
+        if let Ok(mut pinned) = PINNED_LOOKS.lock() {
+            if pinned.contains(&(id, filed)) {
+                return;
+            }
+            if pinned.len() < 128 {
+                pinned.push((id, filed));
+            }
+        }
+        unsafe { pin_outfit_record_fn()(look_ptr as *const u8) };
+    }
+
+    /// Queries whether RAGE9 has finished streaming the target character's HD look assets.
+    fn is_look_hd_loaded(model_number: u32, look_ptr: usize) -> bool {
+        if !is_main_thread() || model_number == NO_MODEL || look_ptr < 0x1_0000 {
+            return true;
+        }
+        unsafe { is_model_and_look_loaded_fn()(model_number, look_ptr as *const u8, 1) != 0 }
+    }
+
     /// Deduplicated, MAIN-THREAD-ONLY `LOAD_LOOK` wrapper:
     /// - Strictly refuses to invoke `LOAD_LOOK` off RAGE9's main simulation thread (worker threads
     ///   entering `BUILD_PED` have zeroed title TLS `+0x180..+0x1c8`, which triggers RAGE9's
     ///   `0x80000003` assertion at `larp-image+0x9d9c1f` inside `LOAD_LOOK+0xBD`!).
-    /// - Never asks RAGE9 twice for the same `(model_number, look_12b)` in one session.
+    /// - Caches the post-`LOAD_LOOK` 12-byte handle (preserving `LOAD_LOOK`'s resolved HD LOD byte
+    ///   at `+0x0a`) so switching back to a character restores the exact resolved handle without
+    ///   leaking duplicate `strRequest` slots.
     fn ask_files_dedup(number: u32, look: usize) -> bool {
         if !is_main_thread() || look < 0x1_0000 || number == NO_MODEL {
             return false;
@@ -1433,16 +1605,26 @@ mod win_impl {
         if !mem_bytes(look, &mut key12) {
             return false;
         }
-        if let Ok(mut asked) = ASKED_FILES.lock() {
-            if asked.contains(&(number, key12)) {
-                return true;
-            }
-            if asked.len() < 128 {
-                asked.push((number, key12));
-            }
+        let id = u32::from_le_bytes([key12[0], key12[1], key12[2], key12[3]]);
+        let filed = u32::from_le_bytes([key12[4], key12[5], key12[6], key12[7]]);
+        if let Ok(asked) = ASKED_FILES.lock()
+            && let Some(&(_, _, _, resolved12)) =
+                asked.iter().find(|&&(n, i, f, _)| n == number && i == id && f == filed)
+        {
+            unsafe { std::ptr::copy_nonoverlapping(resolved12.as_ptr(), look as *mut u8, 12) };
+            pin_look_once(look);
+            return true;
         }
         let out: &'static mut [u8; 0x40] = Box::leak(Box::new([0u8; 0x40]));
         unsafe { load_look()(out.as_mut_ptr(), number, look as *const u8, 1) };
+        let mut resolved12 = key12;
+        let _ = mem_bytes(look, &mut resolved12);
+        if let Ok(mut asked) = ASKED_FILES.lock()
+            && asked.len() < 128
+        {
+            asked.push((number, id, filed, resolved12));
+        }
+        pin_look_once(look);
         true
     }
 
@@ -1731,11 +1913,21 @@ mod win_impl {
             true
         }
 
-        fn dress_player(&self, look_ptr: usize, what: &str) -> bool {
+        fn dress_player(&self, look_ptr: usize, what: &str, include_world_peds: bool) -> bool {
             if !is_main_thread() || look_ptr < 0x1_0000 {
                 return false;
             }
-            let targets = find_live_lead_peds(self.record.load(Relaxed) as u64);
+            let record_u64 = self.record.load(Relaxed) as u64;
+            let targets = if include_world_peds {
+                find_live_lead_peds(record_u64)
+            } else {
+                let player = local_player();
+                if player >= 0x1_0000 && mem_u64(player as usize + 0x20) == Some(record_u64) {
+                    vec![player]
+                } else {
+                    Vec::new()
+                }
+            };
             if targets.is_empty() {
                 return true;
             }
@@ -1749,6 +1941,9 @@ mod win_impl {
             let Some(token) = mem_u64(record + 0x3d8).filter(|_| record >= 0x1_0000) else {
                 return false;
             };
+            let lod_flags = mem_u8(record + OUTFIT_RECORD_LOD_OFF).unwrap_or(0);
+            let look_lod = mem_u8(look_ptr + 10).unwrap_or(0);
+            pin_look_once(look_ptr);
             #[repr(C, align(32))]
             struct Zero32([u8; 32]);
             let block0 = Zero32([0u8; 32]);
@@ -1770,17 +1965,13 @@ mod win_impl {
                         block1.0.as_ptr(),
                     )
                 };
-                if done != 0 {
-                    // Schedule 2-pass MetaPed expression fit rebind (+6 & +16 ticks) so swapped
-                    // heads/shoulders/collars rebind corrective deformers with zero rendering glitch!
-                    crate::hook::schedule_external_fit_rebind(ped);
-                } else {
+                if done == 0 {
                     all_taken = false;
                 }
             }
             let scope = if world_hits > 0 { " (incl. world ped)" } else { "" };
             log_line(&format!(
-                "dress {} ({what}){scope}: {}",
+                "dress {} ({what}){scope}: {} (look_lod={look_lod:#04x}, rec_lod={lod_flags:#04x})",
                 self.name,
                 if all_taken { "taken" } else { "deferred" }
             ));
@@ -1830,35 +2021,52 @@ mod win_impl {
                     self.note_pieces(look_ptr);
                 }
             }
+            reset_repeat_guard();
             let is_skin = self.skin_worn.load(Relaxed);
             let what = if is_skin {
                 "base skin"
             } else {
                 character(self.index).name
             };
-            let taken = self.dress_player(look_ptr, what);
+            let other_num = self.other_number.load(Relaxed) as u32;
+            let hd_ready_now = is_skin || is_look_hd_loaded(other_num, self.files_look());
+            let taken = self.dress_player(look_ptr, what, false);
             if is_skin {
                 // Freshly composed base skins sometimes need a few frames to register; retry
                 // cleanly every 10th frame up to 60 frames (matching Alpha 2.0).
                 self.skin_retry.store(if taken { 0 } else { 60 }, Relaxed);
                 PENDING_RETRY_COUNT[self.index].store(0, Relaxed);
+                HD_PROMOTE_DEADLINE_MS[self.index].store(0, Relaxed);
             } else if !taken {
                 // Assets are still streaming from RPF; retry gently on main thread without re-calling LOAD_LOOK.
                 PENDING_RETRY_COUNT[self.index].store(5, Relaxed);
                 PENDING_RETRY_AT_MS[self.index].store(now_ms().saturating_add(DEFERRED_RETRY_MS), Relaxed);
+                HD_PROMOTE_DEADLINE_MS[self.index].store(0, Relaxed);
             } else {
                 PENDING_RETRY_COUNT[self.index].store(0, Relaxed);
+                if !hd_ready_now {
+                    // `DRESS` accepted the swap 1ms after `LOAD_LOOK` while HD LOD0 was still
+                    // streaming from disk (causing temporary PS1 SLOD). Watch `is_look_hd_loaded`
+                    // and execute ONE clean HD promotion pass the moment HD finishes loading!
+                    let now = now_ms();
+                    HD_PROMOTE_DEADLINE_MS[self.index].store(now.saturating_add(3500), Relaxed);
+                    HD_PROMOTE_NEXT_POLL_MS[self.index].store(now.saturating_add(250), Relaxed);
+                } else {
+                    HD_PROMOTE_DEADLINE_MS[self.index].store(0, Relaxed);
+                }
             }
         }
 
         fn take_off(&self) {
             self.skin_retry.store(0, Relaxed);
+            HD_PROMOTE_DEADLINE_MS[self.index].store(0, Relaxed);
+            reset_repeat_guard();
             let own = self.own_look.load(Relaxed);
             if !self.known() || own == 0 {
                 return;
             }
             let _ = ask_files_dedup(self.number.load(Relaxed) as u32, own);
-            let taken = self.dress_player(own, "default");
+            let taken = self.dress_player(own, "default", true);
             if !taken {
                 PENDING_RETRY_COUNT[self.index].store(4, Relaxed);
                 PENDING_RETRY_AT_MS[self.index].store(now_ms().saturating_add(DEFERRED_RETRY_MS), Relaxed);
@@ -1898,8 +2106,9 @@ mod win_impl {
                 }
                 let Some(pieces) = look_pieces(appearance) else {
                     // Worker thread (`BUILD_PED`) cannot allocate RAGE9 outfit state to inspect an
-                    // uncached composed look — hand the 12B handle to main-thread `tick()` so a
-                    // saved swapped NPC outfit is still cleanly reverted!
+                    // uncached composed look: hand the 12B handle to main-thread `tick()` AND
+                    // FAIL-CLOSED to `Some(own)` so a previously-swapped save NEVER spawns as a
+                    // bodiless floating T-shirt on load! (Only runs when `swapped(index) == true`.)
                     if !is_main_thread() {
                         let mut h12 = [0u8; 12];
                         if mem_bytes(appearance as usize, &mut h12)
@@ -1907,6 +2116,7 @@ mod win_impl {
                         {
                             *slot = Some(h12);
                         }
+                        return Some(own);
                     }
                     return None;
                 };
@@ -1936,13 +2146,19 @@ mod win_impl {
                 if mode != Wardrobe::Off {
                     let pieces = look_pieces(appearance);
                     let hers = self.index == 0 && pieces.as_ref().is_some_and(|p| lucias_body(p));
-                    let (held, of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
-                    let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
-                    let through = match mode {
-                        Wardrobe::On => !bodiless,
-                        _ => !hers && !bodiless,
-                    };
-                    if through {
+                    let (mut held, mut of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
+                    // If `wearing_pieces` was empty (e.g. session cache cleared during load),
+                    // repopulate on the main thread right now before judging the composed outfit.
+                    if pieces.is_some() && of == 0 && is_main_thread() {
+                        let files = self.files_look();
+                        if files >= 0x1_0000 {
+                            self.note_pieces(files);
+                            if let Some(ref p) = pieces {
+                                (held, of) = self.of_worn(p);
+                            }
+                        }
+                    }
+                    if should_allow_composed_outfit(mode, pieces.is_some(), hers, held, of) {
                         return None;
                     }
                 }
@@ -2005,22 +2221,38 @@ mod win_impl {
     }
 
     /// RENDERING GLITCH FIX #2 (Alpha 2.0 `ready_early`, crash-shielded for M0):
-    /// Pre-loads the target character's look & rebuilds Vicki's Base Skin on the FIRST main-thread
-    /// ped dress/build of a session so RAGE9 has all files streamed BEFORE composing save outfits
-    /// (eliminating partial/bodiless floating-clothes spawns!), while keeping worker threads 100%
-    /// read-only and never bypassing UI edit debounce!
+    /// - Always resolves `lead.known()` (`own_look` + model record) on main thread even if `mod=off`,
+    ///   so the bodiless return-to-self guard is armed BEFORE the first save outfit composes!
+    /// - Pre-loads the target character's look & rebuilds Vicki's Base Skin on the FIRST main-thread
+    ///   ped dress/build of a session (retrying transient `NOT_FOUND` once the model map finishes
+    ///   loading), eliminating floating-T-shirt / invisible-body spawns on every load!
     fn ready_early_safe() {
-        if !is_main_thread() || restore() || PENDING_DEBOUNCE.load(Relaxed) {
+        if !is_main_thread() {
             return;
         }
+        let debouncing = PENDING_DEBOUNCE.load(Relaxed);
+        let is_off = restore();
         for lead in &LEAD_STATE {
+            let known = lead.known();
+            if is_off || debouncing || !known {
+                continue;
+            }
             let key = character(lead.index).key;
-            if key != 0
-                && lead.other.load(Relaxed) != key
-                && lead.known()
-                && lookup(key).is_some()
-            {
-                let _ = lead.prepare_on_main_thread();
+            if key != 0 && lookup(key).is_some() {
+                let needs_take = lead.other.load(Relaxed) != key
+                    || lead.status.load(Relaxed) == NOT_FOUND;
+                if needs_take {
+                    if lead.status.load(Relaxed) == NOT_FOUND {
+                        lead.other.store(0, Relaxed);
+                    }
+                    let _ = lead.prepare_on_main_thread();
+                }
+                if lead.is_ready_to_wear() && !lead.loaded.load(Relaxed) {
+                    let files = lead.files_look();
+                    if ask_files_dedup(lead.number.load(Relaxed) as u32, files) {
+                        lead.loaded.store(true, Relaxed);
+                    }
+                }
             }
             lead.skin_again();
         }
@@ -2163,27 +2395,33 @@ mod win_impl {
         let Some(lead) = mem_u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
             return;
         };
-        if lead.worn(regs.rdx).is_none() {
+        let Some(target_look) = lead.worn(regs.rdx) else {
             return;
-        }
+        };
         let mut look_bytes = [0u8; 12];
         if !mem_bytes(regs.rdx as usize, &mut look_bytes) {
             return;
         }
+        let target_u64 = mem_u64(target_look as usize).unwrap_or(0);
         let asked = (regs.rcx, look_bytes, regs.r8 as u8, regs.r9 as u32);
         let now = Instant::now();
-        let Ok(mut last) = WEARS_LAST.lock() else {
+        let wardrobe_off = wardrobe(lead.index) == Wardrobe::Off;
+        let Ok(mut guard) = WEARS_REPEAT_GUARD.lock() else {
             return;
         };
-        let composed = look_bytes[8] & 0xf == 3;
-        if let Some((before, when)) = last.as_ref()
-            && !composed
-            && *before == asked
-            && now.duration_since(*when) < WEARS_RUN
-        {
+        if guard.should_skip(asked, target_u64, wardrobe_off, now) {
             regs.rax = 1;
+            let n = WEARS_SKIPPED.fetch_add(1, Relaxed) + 1;
+            if n == 1 || n % 50 == 0 {
+                let id = u32::from_le_bytes([look_bytes[0], look_bytes[1], look_bytes[2], look_bytes[3]]);
+                let filed = u32::from_le_bytes([look_bytes[4], look_bytes[5], look_bytes[6], look_bytes[7]]);
+                let kind = u32::from_le_bytes([look_bytes[8], look_bytes[9], look_bytes[10], look_bytes[11]]);
+                log_line(&format!(
+                    "{} anti-flicker: skipped repeat re-dress ({id:#010x}:{filed:#010x} kind={kind:#010x}, {n} skipped)",
+                    lead.name
+                ));
+            }
         }
-        *last = Some((asked, now));
     }
 
     unsafe extern "C" fn build_entered(regs: *mut Regs) {
@@ -2220,13 +2458,14 @@ mod win_impl {
         let tid = unsafe { GetCurrentThreadId() };
         let _ = MAIN_TID.compare_exchange(0, tid, Relaxed, Relaxed);
 
-        // New session: clear session-scoped streaming dedup & piece caches cleanly.
+        // New session: clear session-scoped streaming dedup, pins & piece caches cleanly.
         if let Ok(mut asked) = ASKED_FILES.lock() {
             asked.clear();
         }
-        if let Ok(mut last) = WEARS_LAST.lock() {
-            *last = None;
+        if let Ok(mut pinned) = PINNED_LOOKS.lock() {
+            pinned.clear();
         }
+        reset_repeat_guard();
         if let Ok(mut seen) = PIECES_SEEN.lock() {
             seen.clear();
         }
@@ -2235,6 +2474,7 @@ mod win_impl {
         }
         for lead in &LEAD_STATE {
             PENDING_RETRY_COUNT[lead.index].store(0, Relaxed);
+            HD_PROMOTE_DEADLINE_MS[lead.index].store(0, Relaxed);
             lead.skin_retry.store(0, Relaxed);
             lead.loaded.store(false, Relaxed);
             // Composed base skin states expire across sessions — mark stale so `base_skin()`
@@ -2243,16 +2483,22 @@ mod win_impl {
             lead.skin_stale.store(true, Relaxed);
             lead.stand_in_asked.store(false, Relaxed);
             if is_main_thread() {
-                if lead.prepare_on_main_thread() != PrepareOutcome::Failed {
-                    let _ = ask_files_dedup(
-                        lead.number.load(Relaxed) as u32,
-                        lead.files_look(),
-                    );
-                } else if swapped(lead.index)
-                    && !restore()
-                    && lead.known()
-                    && lead.own_look.load(Relaxed) != 0
-                {
+                let known = lead.known();
+                let key = character(lead.index).key;
+                // Only call `prepare_on_main_thread()` when the model is ALREADY in the model map;
+                // otherwise `take()` would prematurely mark it `NOT_FOUND` before the session map
+                // finishes populating (deferred cleanly to `ready_early_safe()`!).
+                if known && !restore() && key != 0 && lookup(key).is_some() {
+                    if lead.status.load(Relaxed) == NOT_FOUND {
+                        lead.other.store(0, Relaxed);
+                    }
+                    if lead.prepare_on_main_thread() != PrepareOutcome::Failed {
+                        let _ = ask_files_dedup(
+                            lead.number.load(Relaxed) as u32,
+                            lead.files_look(),
+                        );
+                    }
+                } else if swapped(lead.index) && known && lead.own_look.load(Relaxed) != 0 {
                     let _ = ask_files_dedup(
                         lead.number.load(Relaxed) as u32,
                         lead.own_look.load(Relaxed),
@@ -2305,9 +2551,32 @@ mod win_impl {
                 lead.skin_retry.store(left - 1, Relaxed);
                 if left % 10 == 0
                     && lead.skin_worn.load(Relaxed)
-                    && lead.dress_player(lead.look.load(Relaxed), "base skin retry")
+                    && lead.dress_player(lead.look.load(Relaxed), "base skin retry", false)
                 {
                     lead.skin_retry.store(0, Relaxed);
+                }
+            }
+
+            // One-shot HD LOD0 promotion pass: if `put_on()` dressed while HD assets were still
+            // streaming from disk (causing temporary low-poly SLOD), run ONE clean HD dress pass
+            // as soon as `IS_MODEL_AND_LOOK_LOADED` flips true (or once at deadline) then disarm!
+            let hd_deadline = HD_PROMOTE_DEADLINE_MS[i].load(Relaxed);
+            if hd_deadline != 0 && cur_ms >= HD_PROMOTE_NEXT_POLL_MS[i].load(Relaxed) {
+                if !lead.is_ready_to_wear() || lead.skin_worn.load(Relaxed) {
+                    HD_PROMOTE_DEADLINE_MS[i].store(0, Relaxed);
+                } else {
+                    let other_num = lead.other_number.load(Relaxed) as u32;
+                    let ready = is_look_hd_loaded(other_num, lead.files_look());
+                    if ready || cur_ms >= hd_deadline {
+                        HD_PROMOTE_DEADLINE_MS[i].store(0, Relaxed);
+                        let look_ptr = lead.look.load(Relaxed);
+                        if look_ptr >= 0x1_0000 {
+                            reset_repeat_guard();
+                            let _ = lead.dress_player(look_ptr, "HD LOD0 promote", false);
+                        }
+                    } else {
+                        HD_PROMOTE_NEXT_POLL_MS[i].store(cur_ms.saturating_add(250), Relaxed);
+                    }
                 }
             }
 
@@ -2446,7 +2715,7 @@ mod win_impl {
                 };
                 if look_ptr != 0 {
                     let what = if want_off { "default" } else { character(i).name };
-                    let taken = lead.dress_player(look_ptr, what);
+                    let taken = lead.dress_player(look_ptr, what, want_off);
                     if taken || rem <= 1 {
                         PENDING_RETRY_COUNT[i].store(0, Relaxed);
                     } else {
@@ -2541,8 +2810,8 @@ mod win_impl {
             *g = patches;
         }
         HOOKS_INSTALLED.store(true, Relaxed);
-        set_status_note("Alpha 2.0 • 5 hooks + Base Skin composer + fit rebind");
-        log_line("installed 5 built-in protagonist swap alpha 2.0 hooks cleanly");
+        set_status_note("Alpha 2.0 • 5 hooks + anti-flicker + HD pin + Base Skin");
+        log_line("installed 5 built-in protagonist swap alpha 2.0 hooks (anti-flicker + HD pin)");
         Ok(())
     }
 
@@ -2648,5 +2917,73 @@ mod tests {
         assert!(FORCE_REAPPLY[1].swap(false, Relaxed));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn anti_flicker_repeat_guard_stops_composed_spam_when_wardrobe_off_and_preserves_wardrobe_on() {
+        let mut guard = RepeatGuard::new();
+        let t0 = Instant::now();
+        let ped = 0x2626_88ec0u64;
+        // Real composed outfit spam observed 1,003x/session in GTA VI (`kind = 0xff0f0403`).
+        let composed_a: [u8; 12] = [0x61, 0x5f, 0xca, 0x2e, 0xdf, 0xb0, 0x10, 0x58, 0x03, 0x04, 0x0f, 0xff];
+        let composed_b: [u8; 12] = [0xce, 0xfb, 0x00, 0x3d, 0xdf, 0xb0, 0x10, 0x58, 0x03, 0x04, 0x0f, 0xff];
+        let mandy_u64 = 0xd7c0_cdff_efe7_506bu64;
+        let roxy_u64 = 0x1122_3344_5566_7788u64;
+
+        // 1. With wardrobe OFF: Call #1 & #2 execute (zero hang risk), Call #3+ within 5s are skipped!
+        assert!(!guard.should_skip((ped, composed_a, 2, 0), mandy_u64, true, t0));
+        assert!(!guard.should_skip((ped, composed_a, 2, 0), mandy_u64, true, t0 + Duration::from_millis(950)));
+        assert!(guard.should_skip((ped, composed_a, 2, 0), mandy_u64, true, t0 + Duration::from_millis(1900)));
+        assert!(guard.should_skip((ped, composed_a, 2, 0), mandy_u64, true, t0 + Duration::from_millis(3100)));
+
+        // 2. Alternating second composed ID also settles cleanly without evicting composed_a.
+        assert!(!guard.should_skip((ped, composed_b, 2, 0), mandy_u64, true, t0 + Duration::from_millis(3300)));
+        assert!(!guard.should_skip((ped, composed_b, 2, 0), mandy_u64, true, t0 + Duration::from_millis(4200)));
+        assert!(guard.should_skip((ped, composed_b, 2, 0), mandy_u64, true, t0 + Duration::from_millis(5100)));
+        // composed_a is STILL suppressed after composed_b interleaved!
+        assert!(guard.should_skip((ped, composed_a, 2, 0), mandy_u64, true, t0 + Duration::from_millis(5200)));
+
+        // 3. Switching target character (Mandy -> Roxy) immediately allows re-dressing!
+        assert!(!guard.should_skip((ped, composed_a, 2, 0), roxy_u64, true, t0 + Duration::from_millis(5300)));
+
+        // 4. With wardrobe ON/Auto: composed outfits are NEVER skipped (preserves in-game shops/closet).
+        guard.reset();
+        for i in 0..6u64 {
+            assert!(!guard.should_skip(
+                (ped, composed_a, 2, 0),
+                mandy_u64,
+                false,
+                t0 + Duration::from_millis(i * 500)
+            ));
+        }
+
+        // 5. Non-composed (`kind != 3`) repeats within 2s are skipped immediately on Call #2.
+        let non_composed: [u8; 12] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x04, 0x04, 0x03, 0xff];
+        assert!(!guard.should_skip((ped, non_composed, 2, 0), mandy_u64, false, t0));
+        assert!(guard.should_skip((ped, non_composed, 2, 0), mandy_u64, false, t0 + Duration::from_millis(1200)));
+    }
+
+    #[test]
+    fn composed_guard_fails_closed_on_worker_threads_and_blocks_bodiless_floating_shirt() {
+        // Worker-thread `BUILD_PED` where `look_pieces` returns None -> MUST fail closed (false)
+        // so bodiless floating T-shirt + teeth save outfits can NEVER slip through on load!
+        assert!(!should_allow_composed_outfit(Wardrobe::Auto, false, false, 0, 35));
+        assert!(!should_allow_composed_outfit(Wardrobe::On, false, false, 0, 35));
+
+        // Empty `wearing_pieces` (`worn_total == 0`) -> MUST fail closed!
+        assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, false, 0, 0));
+        assert!(!should_allow_composed_outfit(Wardrobe::On, true, false, 0, 0));
+
+        // Bodiless save outfit (e.g. 13-20 pieces: floating shirt + teeth, only 15/35 of worn body) -> BLOCKED!
+        assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, false, 15, 35));
+        assert!(!should_allow_composed_outfit(Wardrobe::On, true, false, 15, 35));
+
+        // Valid full-body wardrobe outfit (28/35 pieces, >= 2/3) -> ALLOWED on On/Auto, BLOCKED on Off!
+        assert!(should_allow_composed_outfit(Wardrobe::Auto, true, false, 28, 35));
+        assert!(should_allow_composed_outfit(Wardrobe::On, true, false, 28, 35));
+        assert!(!should_allow_composed_outfit(Wardrobe::Off, true, false, 28, 35));
+
+        // Lucia's own body on `Wardrobe::Auto` -> BLOCKED (replaced by swapped character).
+        assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, true, 0, 35));
     }
 }
