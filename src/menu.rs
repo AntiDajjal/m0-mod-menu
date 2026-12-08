@@ -95,6 +95,13 @@ pub enum SubmenuId {
     TrainerTeleport,
     TrainerWorld,
     TrainerPeds,
+    TrainerGoofyHub,
+    TrainerChaosRoulette,
+    TrainerFloridaMan,
+    TrainerCursedRides,
+    TrainerBlackMarket,
+    TrainerFlashmobArsenal,
+    TrainerDisasters,
     TrainerStatus,
 }
 
@@ -115,6 +122,13 @@ impl SubmenuId {
                 | Self::TrainerTeleport
                 | Self::TrainerWorld
                 | Self::TrainerPeds
+                | Self::TrainerGoofyHub
+                | Self::TrainerChaosRoulette
+                | Self::TrainerFloridaMan
+                | Self::TrainerCursedRides
+                | Self::TrainerBlackMarket
+                | Self::TrainerFlashmobArsenal
+                | Self::TrainerDisasters
                 | Self::TrainerStatus
         )
     }
@@ -147,6 +161,13 @@ impl SubmenuId {
             Self::TrainerTeleport => "TELEPORT ATLAS",
             Self::TrainerWorld => "WORLD & WEATHER",
             Self::TrainerPeds => "SQUAD & CHAOS",
+            Self::TrainerGoofyHub => "GOOFY & SHADY",
+            Self::TrainerChaosRoulette => "CHAOS ROULETTE",
+            Self::TrainerFloridaMan => "FLORIDA MAN",
+            Self::TrainerCursedRides => "CURSED RIDES",
+            Self::TrainerBlackMarket => "SHADY MARKET",
+            Self::TrainerFlashmobArsenal => "FLASHMOBS & FUN",
+            Self::TrainerDisasters => "DISASTERS",
             Self::TrainerStatus => "TRAINER ENGINE",
         }
     }
@@ -174,6 +195,13 @@ impl SubmenuId {
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
             Self::TrainerWorld => "TIME, WEATHER & PHYSICS",
             Self::TrainerPeds => "BODYGUARDS, NPCS & CHAOS",
+            Self::TrainerGoofyHub => "LEONIDA CHAOS & GOOFY SANDBOX",
+            Self::TrainerChaosRoulette => "TIMED CHAOS ROULETTE & META",
+            Self::TrainerFloridaMan => "FLORIDA MAN & BODY FREAK-SHOW",
+            Self::TrainerCursedRides => "CURSED RIDES & CAR MAYHEM",
+            Self::TrainerBlackMarket => "SHADY BLACK MARKET & TRIPS",
+            Self::TrainerFlashmobArsenal => "DANCE FLASHMOBS & JOKE ARSENAL",
+            Self::TrainerDisasters => "RAINBOMIZER & STREET DISASTERS",
             Self::TrainerStatus => "HOOK & ENGINE STATUS",
         }
     }
@@ -2525,6 +2553,8 @@ impl BoostMenuState {
                         | SubmenuId::TrainerWeapons
                         | SubmenuId::TrainerWeaponArmory
                         | SubmenuId::TrainerPeds
+                        | SubmenuId::TrainerGoofyHub
+                        | SubmenuId::TrainerChaosRoulette
                 ) {
                     self.rebuild_items();
                 }
@@ -5007,5 +5037,75 @@ mod tests {
         menu_nv.submenu = SubmenuId::Diagnostics;
         menu_nv.rebuild_items();
         assert!(menu_nv.items.iter().any(|i| i.label == "NVIDIA Shader Heap"));
+    }
+
+    #[test]
+    fn goofy_and_shady_hub_navigation_and_submenus_stay_compact() {
+        let assets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("trainer");
+        let _ = m0_trainer_engine::names::reload(&assets_dir);
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+
+        // 1. Goofy & Shady Mods hub entry exists on TrainerHome.
+        let hub_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerGoofyHub))
+            .expect("TrainerHome must contain Goofy & Shady Mods entry");
+        menu.cursor = hub_pos;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerGoofyHub);
+        assert!(menu.submenu.is_trainer());
+        assert!(
+            menu.items.len() >= 10 && menu.items.len() <= 16,
+            "TrainerGoofyHub should be compact (10..=16 rows), got {}",
+            menu.items.len()
+        );
+
+        // 2. Enter all 6 pillar submenus, assert non-empty compact structure + clean go_back()!
+        let pillars = [
+            SubmenuId::TrainerChaosRoulette,
+            SubmenuId::TrainerFloridaMan,
+            SubmenuId::TrainerCursedRides,
+            SubmenuId::TrainerBlackMarket,
+            SubmenuId::TrainerFlashmobArsenal,
+            SubmenuId::TrainerDisasters,
+        ];
+        for pillar in pillars {
+            assert!(pillar.is_trainer());
+            let idx = menu
+                .items
+                .iter()
+                .position(|it| it.action == ItemAction::OpenSubmenu(pillar))
+                .unwrap_or_else(|| panic!("Goofy Hub missing pillar {pillar:?}"));
+            menu.cursor = idx;
+            let _ = menu.activate(0);
+            assert_eq!(menu.submenu, pillar);
+            assert!(
+                menu.items.len() >= 8 && menu.items.len() <= 28,
+                "pillar {pillar:?} should stay scannable (8..=28 rows), got {}",
+                menu.items.len()
+            );
+            // Turkish titles & breadcrumbs must never be empty!
+            assert!(!crate::i18n::submenu_title(pillar, crate::config::Language::Turkish).is_empty());
+            assert!(
+                !crate::i18n::submenu_breadcrumb(pillar, crate::config::Language::Turkish)
+                    .is_empty()
+            );
+
+            menu.go_back();
+            assert_eq!(menu.submenu, SubmenuId::TrainerGoofyHub);
+        }
+
+        // 3. Back from TrainerGoofyHub returns cleanly to TrainerHome.
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }
 }

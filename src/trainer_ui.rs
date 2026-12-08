@@ -54,6 +54,48 @@ pub const ANIMAL_FILTERS: &[&str] = &[
     "Sharks & Aquatic",
 ];
 pub const ANIMAL_ACTION_MODES: &[&str] = &["Play As (Morph)", "Summon Invincible Pet"];
+pub const CHAOS_PROFILES: &[(&str, u16, u8)] = &[
+    ("Off", 0, 1),
+    ("15s Insane (4 Slots)", 15, 4),
+    ("25s Classic (2 Slots)", 25, 2),
+    ("30s Classic (3 Slots)", 30, 3),
+    ("40s Chill (1 Slot)", 40, 1),
+];
+pub const FREAK_BODY_PRESETS: &[&str] = &[
+    "Normal (Reset)",
+    "Gigachad / Johnny Bravo",
+    "Absolute Unit (Balloon)",
+    "Slenderman / Noodle",
+    "Tiny Ant-Man Goblin",
+    "Giant Titan (225cm)",
+    "BBL / Pixar Overdrive",
+];
+pub const WALK_STYLES: &[&str] = &["Normal", "Swagger", "Drunk", "Injured", "Gangster"];
+pub const VOCAL_STYLES: &[(&str, u8, u32)] = &[
+    ("Taunt", 3, 0),
+    ("Curse", 4, 0),
+    ("Insult", 8, 0),
+    ("Roar (Animal)", 10, 0),
+    ("Bark (Animal)", 10, 1),
+    ("Scream (Pain)", 0, 6),
+];
+pub const MEME_PLATES: &[&str] = &["FL MAN", "M0 GOD", "SUS 420", "YEET 69", "BYE COP", "NO CAP"];
+pub const SPOONER_ATTACH_PRESETS: &[&str] = &[
+    "Ramp Bumper",
+    "Roof Mount",
+    "Player Hat",
+    "Carry Ahead",
+];
+pub const LOOT_BAG_TYPES: &[&str] = &[
+    "Off (Remove)",
+    "Backpack",
+    "Duffel Bag",
+    "Stash Bag",
+    "Explosives Pack",
+    "Briefcase",
+    "Beach Cooler",
+];
+pub const FL_MAN_MODES: &[&str] = &["Spawn Ahead", "Play As (Morph)"];
 
 #[derive(Clone, Debug)]
 pub struct TrainerUiState {
@@ -87,6 +129,24 @@ pub struct TrainerUiState {
     pub ped_filter_idx: usize,
     pub animal_filter_idx: usize,
     pub animal_mode_idx: usize,
+    // Goofy & Shady Mods (v1.6.0)
+    pub chaos_profile_idx: usize,
+    pub chaos_news_chyron: bool,
+    pub freak_body_idx: usize,
+    pub walk_style_idx: usize,
+    pub vocal_idx: usize,
+    pub meme_plate_idx: usize,
+    pub spooner_attach_idx: usize,
+    pub loot_bag_idx: usize,
+    pub fl_man_mode_idx: usize,
+    pub veh_ice_drift: bool,
+    pub rainbo_peds_on: bool,
+    pub rainbo_outfits_on: bool,
+    pub rainbo_sky_on: bool,
+    pub rainbo_colors_on: bool,
+    pub nightvision_on: bool,
+    pub thermal_on: bool,
+    pub wave_survival_on: bool,
 }
 
 impl Default for TrainerUiState {
@@ -122,6 +182,23 @@ impl Default for TrainerUiState {
             ped_filter_idx: 0,
             animal_filter_idx: 0,
             animal_mode_idx: 0, // Play As (Morph)
+            chaos_profile_idx: 0,
+            chaos_news_chyron: true,
+            freak_body_idx: 0,
+            walk_style_idx: 0,
+            vocal_idx: 0,
+            meme_plate_idx: 0,
+            spooner_attach_idx: 0,
+            loot_bag_idx: 0,
+            fl_man_mode_idx: 0,
+            veh_ice_drift: false,
+            rainbo_peds_on: false,
+            rainbo_outfits_on: false,
+            rainbo_sky_on: false,
+            rainbo_colors_on: false,
+            nightvision_on: false,
+            thermal_on: false,
+            wave_survival_on: false,
         }
     }
 }
@@ -287,6 +364,94 @@ pub enum TrainerAction {
     // Engine & Status
     ReloadTrainerFiles,
     FixWorldPrompts,
+
+    // Goofy & Shady Mods (v1.6.0)
+    RollChaosEffectNow,
+    SoberUpAllGoofy,
+    ToggleAutoSoberGuard,
+    CycleChaosProfile,
+    ToggleChaosNewsChyron,
+    TriggerChaosMetaCombo,
+    TriggerChaosMetaRefill,
+    TriggerChaosMetaClear,
+
+    // Florida Man & Body Freak-Show
+    CycleFlManMode,
+    TriggerFlManPed(u64, bool),
+    StealNearestNpcSkin,
+    StealNearestNpcOutfit,
+    RandomizeMySkinOutfit,
+    RestrainNearestNpc,
+    UnrestrainNearestNpc,
+    ToggleCarryNearestNpc,
+    StreakerStripSelf,
+    StripNearbyNpcs,
+    ToggleNudistCity,
+    RestoreDefaultOutfit,
+    CycleFreakBodyPreset,
+    CycleWalkStyle,
+    CycleVocalize,
+    ToggleStreetVocalChaos,
+
+    // Cursed Rides & Car Mayhem
+    SpawnCursedPreset(u8),
+    ToggleVehWeapons,
+    ToggleVehTowMagnet,
+    ToggleVehSlamStance,
+    ToggleGhostRider,
+    ToggleVehInvisible,
+    ToggleVehIceDrift,
+    CycleMemePlate,
+    CycleSpoonerQuickAttach,
+    SpawnRandomPropCrosshair,
+    SpoonerDetachAllNow,
+
+    // Shady Black Market & Trips
+    ToggleTripAcid,
+    ToggleTripLean,
+    ToggleTripBathSalts,
+    ToggleDrunkMode,
+    ToggleSuperHotTime,
+    ToggleNightvisionFx,
+    ToggleThermalFx,
+    GiveStreetStashPack,
+    GiveHeistKitPack,
+    GiveBoozeMunchiesPack,
+    CycleLootBag,
+
+    // Dance Flashmobs & Joke Arsenal
+    TriggerFlashmob(u32, u32),
+    MassSurrenderFlashmob,
+    StopAllFlashmobAnims,
+    EquipJokeWeaponPack,
+    GiveManureSpray,
+    ArmNearbyNpcsJoke,
+    DisarmNearbyNpcsNow,
+    ToggleBreatheFire,
+    ToggleFlamingHands,
+    ToggleForcefieldBubble,
+    ToggleBlackHoleVortex,
+    TriggerOrbitalStrike,
+    ToggleTranqRounds,
+    LaunchFireworkShowNow,
+
+    // Rainbomizer & Street Disasters
+    ToggleRainboPeds,
+    ToggleRainboOutfits,
+    ToggleRainboSky,
+    ToggleRainboTrafficColors,
+    RainboSwapStreetNow,
+    SkyDropWhalesNow,
+    SkyDropWheelchairsNow,
+    GatorSwampInvasionNow,
+    StripClubStreetPartyNow,
+    SpawnGangWarNow,
+    SpawnEscortConvoyNow,
+    ToggleWaveSurvival,
+    ToggleAntiGravTraffic,
+    ToggleMayhemTraffic,
+    ToggleJumpAround,
+    ToggleSixStarLock,
 }
 
 fn act(a: TrainerAction) -> ItemAction {
@@ -615,6 +780,150 @@ pub fn trainer_quick_waypoint() -> (String, bool) {
     }
 }
 
+/// Global hotkey `Ctrl + F4`: immediately rolls 1 random Chaos Roulette effect!
+pub fn trainer_quick_chaos_roll() -> (String, bool) {
+    if !eng::status().attached {
+        return (
+            "Trainer standby — load into GTA VI world first".to_owned(),
+            false,
+        );
+    }
+    eng::record_last_goofy_action("Instant Chaos Roll", MainThreadCmd::RollChaosEffectNow);
+    if eng::enqueue(MainThreadCmd::RollChaosEffectNow) {
+        ("CHAOS ROLL! Triggered random Leonida effect [Ctrl+F4]".to_owned(), true)
+    } else {
+        ("Failed to queue Chaos Roll".to_owned(), false)
+    }
+}
+
+/// Global hotkey `Ctrl + F5`: 1-click panic clean-up of all Goofy/Trip/Chaos effects!
+pub fn trainer_quick_sober_up() -> (String, bool) {
+    if !eng::status().attached {
+        return (
+            "Trainer standby — load into GTA VI world first".to_owned(),
+            false,
+        );
+    }
+    if eng::enqueue(MainThreadCmd::SoberUpAndResetGoofy) {
+        ("Sobered up & reset all Goofy/Chaos mods [Ctrl+F5]".to_owned(), true)
+    } else {
+        ("Failed to queue Sober-Up reset".to_owned(), false)
+    }
+}
+
+/// Global hotkey `Ctrl + F6`: repeats the most recently triggered Goofy action!
+pub fn trainer_quick_repeat_last_goofy() -> (String, bool) {
+    if !eng::status().attached {
+        return (
+            "Trainer standby — load into GTA VI world first".to_owned(),
+            false,
+        );
+    }
+    let Some(last) = eng::last_goofy_action() else {
+        return (
+            "No Goofy action recorded yet — trigger one in Goofy & Shady Mods first!".to_owned(),
+            false,
+        );
+    };
+    if eng::enqueue(last.cmd) {
+        (format!("Repeated: {} [Ctrl+F6]", last.label), true)
+    } else {
+        (format!("Failed to repeat {}", last.label), false)
+    }
+}
+
+fn goofy_active_badge() -> (String, bool) {
+    let snap = eng::chaos_hud_snapshot();
+    if snap.enabled {
+        return (format!("CHAOS {}", snap.slots.len().max(1)), true);
+    }
+    let trip_on = eng::is_loop_ex(hook::LOOP_EX_TRIP_ACID)
+        || eng::is_loop_ex(hook::LOOP_EX_TRIP_LEAN)
+        || eng::is_loop_ex(hook::LOOP_EX_TRIP_BATH_SALTS)
+        || eng::is_loop_ex(hook::LOOP_EX_SUPER_HOT);
+    if trip_on {
+        return ("TRIP ON".into(), true);
+    }
+    ("CHAOS".into(), true)
+}
+
+fn manifest_ped_btn(
+    entry: &eng::ResolvedHash64,
+    label: &str,
+    aquatic: bool,
+    impact: &'static str,
+    detail: &'static str,
+) -> MenuItem {
+    if let Some(h) = entry.hash_if_available() {
+        MenuItem::action_btn(
+            label,
+            act(TrainerAction::TriggerFlManPed(h, aquatic)),
+            ApplyMode::Action,
+            impact,
+            detail,
+        )
+    } else {
+        MenuItem::status(
+            label,
+            "N/A",
+            false,
+            "Not present in current names.json database",
+            "Gracefully disabled so missing patch assets never spawn null models.",
+        )
+    }
+}
+
+fn manifest_anim_btn(
+    entry: &eng::ResolvedAnim,
+    label: &str,
+    impact: &'static str,
+    detail: &'static str,
+) -> MenuItem {
+    if let Some((d, c, _)) = entry.hashes_if_available() {
+        MenuItem::action_btn(
+            label,
+            act(TrainerAction::TriggerFlashmob(d, c)),
+            ApplyMode::Action,
+            impact,
+            detail,
+        )
+    } else {
+        MenuItem::status(
+            label,
+            "N/A",
+            false,
+            "Animation clip not present in current names.json",
+            "Gracefully disabled on missing patch clips.",
+        )
+    }
+}
+
+fn manifest_cursed_veh_btn(
+    entry: &eng::ResolvedHash64,
+    preset_id: u8,
+    label: &str,
+    impact: &'static str,
+    detail: &'static str,
+) -> MenuItem {
+    if entry.available && entry.hash != 0 {
+        MenuItem::action_btn(
+            label,
+            act(TrainerAction::SpawnCursedPreset(preset_id)),
+            ApplyMode::Action,
+            impact,
+            detail,
+        )
+    } else {
+        MenuItem::status(
+            label,
+            "N/A",
+            false,
+            "Vehicle hash not found in current names.json",
+            "Gracefully disabled on missing vehicle assets.",
+        )
+    }
+}
+
 pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem> {
     let st = eng::status();
 
@@ -684,6 +993,17 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 ApplyMode::LiveInstant,
                 "Transform into Bengal Tiger, Panthers, Alligators, Sharks, Dogs & Eagles",
                 "Smooth camera controls, Sprint [Shift/A], Jump [Space/X], Bite [F/LMB] & live wildlife photos.",
+            ));
+
+            let (goofy_badge, goofy_ok) = goofy_active_badge();
+            rows.push(MenuItem::submenu_badge(
+                "Goofy & Shady Mods",
+                SubmenuId::TrainerGoofyHub,
+                goofy_badge,
+                goofy_ok,
+                ApplyMode::LiveInstant,
+                "Chaos Roulette, Florida Man, Cursed Rides, Trips, Flashmobs & Whale Drops",
+                "6-pillar Leonida Chaos sandbox w/ EffectChannel arbitrator & Ctrl+F4/F5/F6 chords.",
             ));
 
             rows.push(if cash_cap {
@@ -2534,6 +2854,377 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ]
         }
 
+        SubmenuId::TrainerGoofyHub => {
+            let snap = eng::chaos_hud_snapshot();
+            let manifest = eng::goofy_manifest();
+            let (avail, total) = manifest.availability_counts();
+            let managed = eng::goofy_managed_entity_count();
+            let auto_sober = eng::is_auto_sober_guard_enabled();
+            let status_val = if snap.enabled {
+                format!("CHAOS ({} active)", snap.slots.len())
+            } else {
+                format!("READY ({avail}/{total} • {managed}/32)")
+            };
+            vec![
+                MenuItem::status(
+                    "Leonida Chaos Engine",
+                    status_val,
+                    avail > 0,
+                    "Arbitrated channels + 32-entity ring buffer + indoor clearance guard",
+                    "Hotkeys: Ctrl+F4 Roll Chaos | Ctrl+F5 Sober Up | Ctrl+F6 Repeat Last.",
+                ),
+                MenuItem::divider("INSTANT CHAOS"),
+                MenuItem::action_btn(
+                    "Roll 1 Random Chaos Effect Now! [Ctrl+F4]",
+                    act(TrainerAction::RollChaosEffectNow),
+                    ApplyMode::Action,
+                    "Fires 1 random timed or instant effect from the 24-effect pool",
+                    "Never repeats back-to-back; conflicts arbitrated cleanly.",
+                ),
+                if manifest.ped_humpback_whale.available {
+                    MenuItem::action_btn(
+                        "Drop a Humpback Whale From The Sky!",
+                        act(TrainerAction::SkyDropWhalesNow),
+                        ApplyMode::Action,
+                        "Spawns 2 Humpback Whales 18m above the road ahead (indoor-safe)",
+                        "Tracked in 32-entity ManagedEntityRing so ped_pool never saturates.",
+                    )
+                } else {
+                    MenuItem::status(
+                        "Drop a Humpback Whale From The Sky!",
+                        "N/A",
+                        false,
+                        "Humpback Whale hash unavailable in names.json",
+                        "Gracefully disabled on missing asset.",
+                    )
+                },
+                MenuItem::action_btn(
+                    "Sober Up & Reset All Goofy Mods [Ctrl+F5]",
+                    act(TrainerAction::SoberUpAllGoofy),
+                    ApplyMode::Action,
+                    "1-click panic reset restoring exact VanillaBaseline & clearing chaos",
+                    "Stops Chaos Roulette, all Trips, Super-Hot, Morphs & managed sky-drop entities.",
+                ),
+                MenuItem::toggle(
+                    "Auto-Sober on Wasted / Cutscene",
+                    auto_sober,
+                    act(TrainerAction::ToggleAutoSoberGuard),
+                    ApplyMode::LiveInstant,
+                    "Automatically resets goofy physics/scale on death so cameras never desync",
+                    "Recommended ON — prevents Wasted/Busted softlocks.",
+                ),
+                MenuItem::divider("6 GOOFY & SHADY PILLARS"),
+                MenuItem::submenu_badge(
+                    "1. Chaos Roulette (Timed Mod)",
+                    SubmenuId::TrainerChaosRoulette,
+                    if snap.enabled { "LIVE" } else { "24 FX" },
+                    snap.enabled,
+                    ApplyMode::LiveInstant,
+                    "Multi-slot timed Chaos Roulette (1-4 slots), Meta-Effects & Leonida News",
+                    "Compatible effects stack cleanly while Sky/Time/Gravity/Scale conflicts auto-evict.",
+                ),
+                MenuItem::submenu(
+                    "2. Florida Man & Body Freak-Show",
+                    SubmenuId::TrainerFloridaMan,
+                    ApplyMode::Action,
+                    "Leonida cryptids, Naked John, Identity Theft, Handcuff/Carry & 7 Body Morphs",
+                    "Spawn or morph into cursed NPCs, steal outfits, or sculpt Gigachad / Tiny Goblin.",
+                ),
+                MenuItem::submenu(
+                    "3. Cursed Rides & Car Mayhem",
+                    SubmenuId::TrainerCursedRides,
+                    ApplyMode::Action,
+                    "Rocket Wheelchair, Taco Plow, Swamp Airboat, Tow Magnet & Meme Plates",
+                    "Async 60-tick vehicle setup applies plates, RGB paint/neon & physics cleanly.",
+                ),
+                MenuItem::submenu(
+                    "4. Shady Black Market & Trips",
+                    SubmenuId::TrainerBlackMarket,
+                    ApplyMode::LiveInstant,
+                    "Acid, Purple Drank, Bath Salts, Super-Hot Time & real GTA VI Stash Packs",
+                    "Ref-counted EffectChannel arbitrator lets trips stack & unwind losslessly!",
+                ),
+                MenuItem::submenu(
+                    "5. Dance Flashmobs & Joke Arsenal",
+                    SubmenuId::TrainerFlashmobArsenal,
+                    ApplyMode::Action,
+                    "Street Twerk / Pole / Rave Flashmobs, Manure Spray, Breathe Fire & Black Hole",
+                    "Streams clip dicts once and animates up to 28 nearby street NPCs simultaneously!",
+                ),
+                MenuItem::submenu(
+                    "6. Rainbomizer & Street Disasters",
+                    SubmenuId::TrainerDisasters,
+                    ApplyMode::LiveInstant,
+                    "Full Rainbomizer, Gator Invasion, Strip Club Party, Anti-Grav & 6-Star Lock",
+                    "Transform Leonida streets into pure unpredictable comedy.",
+                ),
+            ]
+        }
+
+        SubmenuId::TrainerChaosRoulette => {
+            let snap = eng::chaos_hud_snapshot();
+            let prof_lbl = CHAOS_PROFILES
+                .get(tr.chaos_profile_idx)
+                .map(|p| p.0)
+                .unwrap_or("Off");
+            let live_txt = if snap.enabled {
+                format!(
+                    "{} active • Next {:.0}s • #{}",
+                    snap.slots.len(),
+                    snap.next_roll_secs.ceil(),
+                    snap.total_rolled
+                )
+            } else {
+                format!("Idle • Total rolled: {}", snap.total_rolled)
+            };
+            vec![
+                MenuItem::status(
+                    "Chaos Roulette Status",
+                    live_txt,
+                    snap.enabled,
+                    "Multi-slot scheduler (MAX_ACTIVE_SLOTS = 4) with conflict-group arbitration",
+                    if snap.headline.is_empty() {
+                        "Pick a Chaos Profile below or press Ctrl+F4 anytime for an instant roll!".into()
+                    } else {
+                        snap.headline.clone()
+                    },
+                ),
+                MenuItem::value(
+                    "Chaos Roulette Profile",
+                    prof_lbl,
+                    act(TrainerAction::CycleChaosProfile),
+                    ApplyMode::LiveInstant,
+                    "Off | 15s Insane (4 Slots) | 25s Classic (2) | 30s Classic (3) | 40s Chill (1)",
+                    "Use Left/Right or Enter to switch timer cadence and simultaneous slot cap.",
+                ),
+                MenuItem::toggle(
+                    "Leonida Breaking News Chyron",
+                    tr.chaos_news_chyron,
+                    act(TrainerAction::ToggleChaosNewsChyron),
+                    ApplyMode::LiveInstant,
+                    "Displays live 'Florida Man...' breaking news headlines at bottom-center",
+                    "Zero-RVA Vice Glass overlay strip synced to every rolled chaos effect.",
+                ),
+                MenuItem::action_btn(
+                    "Roll 1 Random Effect Now! [Ctrl+F4]",
+                    act(TrainerAction::RollChaosEffectNow),
+                    ApplyMode::Action,
+                    "Rolls 1 random effect immediately from the 24-effect Leonida pool",
+                    "Whale Drop, 2-Headed Gators, Twerk Flashmob, Acid Sky, Super-Hot, Tiny Ant-Man...",
+                ),
+                MenuItem::divider("META-EFFECTS"),
+                MenuItem::action_btn(
+                    "Combo Time! (3 Rapid Effects)",
+                    act(TrainerAction::TriggerChaosMetaCombo),
+                    ApplyMode::Action,
+                    "Triggers 3 back-to-back random effects spaced over 6 seconds",
+                    "Classic Chaos Mod combo burst — compatible slots stack automatically!",
+                ),
+                MenuItem::action_btn(
+                    "Refill All Active Timers",
+                    act(TrainerAction::TriggerChaosMetaRefill),
+                    ApplyMode::Action,
+                    "Resets remaining duration on every currently running chaos bar to 100%",
+                    "Keep your favorite stacked chaos combo going longer!",
+                ),
+                MenuItem::action_btn(
+                    "Clear Active Chaos Effects",
+                    act(TrainerAction::TriggerChaosMetaClear),
+                    ApplyMode::Action,
+                    "Cleanly expires & reverts all active timed slots without stopping the loop",
+                    "Restores arbitrated channels cleanly via VanillaBaseline.",
+                ),
+                MenuItem::action_btn(
+                    "Stop Chaos & Restore Vanilla [Ctrl+F5]",
+                    act(TrainerAction::SoberUpAllGoofy),
+                    ApplyMode::Action,
+                    "Turns Chaos Roulette OFF and reverts every goofy modification cleanly",
+                    "Guaranteed clean baseline restoration.",
+                ),
+            ]
+        }
+
+        SubmenuId::TrainerFloridaMan => {
+            let m = eng::goofy_manifest();
+            let mode_lbl = FL_MAN_MODES.get(tr.fl_man_mode_idx).copied().unwrap_or("Spawn Ahead");
+            let body_lbl = FREAK_BODY_PRESETS.get(tr.freak_body_idx).copied().unwrap_or("Normal");
+            let walk_lbl = WALK_STYLES.get(tr.walk_style_idx).copied().unwrap_or("Normal");
+            let vocal_lbl = VOCAL_STYLES.get(tr.vocal_idx).map(|v| v.0).unwrap_or("Taunt");
+            vec![
+                MenuItem::divider("FLORIDA MAN & CRYPTIDS"),
+                MenuItem::value(
+                    "Character Action Mode",
+                    mode_lbl,
+                    act(TrainerAction::CycleFlManMode),
+                    ApplyMode::LiveInstant,
+                    "Switch between spawning the character ahead or morphing into them",
+                    "Works for both Leonida cryptids and cursed NPCs.",
+                ),
+                manifest_ped_btn(&m.ped_naked_john, "Naked John", false, "Leonida's most notorious streaker", "Real GTA VI ped from names.json."),
+                manifest_ped_btn(&m.ped_two_headed_gator, "Two-Headed Alligator", false, "Grassrivers mutated swamp legend", "Spawn or morph into the 2-Headed Gator."),
+                manifest_ped_btn(&m.ped_mutated_croc, "Mutated Crocodile", false, "Radioactive Grassrivers apex predator", "Spawn or play as Mutated Crocodile."),
+                manifest_ped_btn(&m.ped_mermaid, "Formaldehyde Mermaid", true, "Cursed Leonida museum cryptid", "Aquatic-safe morph or street spawn."),
+                manifest_ped_btn(&m.ped_swamp_cult, "Swamp Cultist", false, "Gullet Marsh secret cult member", "Real GTA VI event ped."),
+                manifest_ped_btn(&m.ped_strip_dancer, "Strip Club Dancer", false, "Mariana County club dancer", "Pair with Twerk or Pole Dance flashmob!"),
+                manifest_ped_btn(&m.ped_jimmy, "Jimmy De Santa", false, "Classic GTA cameo ped", "Real names.json cameo."),
+                manifest_ped_btn(&m.ped_chimpanzee, "Western Chimpanzee", false, "Return to monke in Vice City", "Real GTA VI animal ped."),
+                MenuItem::divider("IDENTITY THEFT & SHENANIGANS"),
+                MenuItem::action_btn("Steal Nearest NPC's Skin", act(TrainerAction::StealNearestNpcSkin), ApplyMode::Action, "Instantly morphs you into the closest street NPC", "Uses verified BecomeNearestNpc native swap."),
+                MenuItem::action_btn("Steal Nearest NPC's Outfit", act(TrainerAction::StealNearestNpcOutfit), ApplyMode::Action, "Copies the closest NPC's exact clothes onto you", "Uses TakeNearestNpcOutfit native routine."),
+                MenuItem::action_btn("Randomize My Skin & Outfit", act(TrainerAction::RandomizeMySkinOutfit), ApplyMode::Action, "Rolls a random ped & chaotic wardrobe seed", "Instant cursed drip."),
+                MenuItem::action_btn("Handcuff Nearest NPC", act(TrainerAction::RestrainNearestNpc), ApplyMode::Action, "Restrains the closest pedestrian in handcuffs", "Use Uncuff below to release."),
+                MenuItem::action_btn("Uncuff Nearest NPC", act(TrainerAction::UnrestrainNearestNpc), ApplyMode::Action, "Releases cuffs from the closest NPC", "Restores normal AI."),
+                MenuItem::action_btn("Carry / Piggyback Nearest NPC", act(TrainerAction::ToggleCarryNearestNpc), ApplyMode::Action, "Picks up or drops the nearest NPC over your shoulder", "Run around Vice City carrying anyone!"),
+                MenuItem::action_btn("Streaker Mode (Strip Self)", act(TrainerAction::StreakerStripSelf), ApplyMode::Action, "Strips your character down to underwear", "Click Restore Default Outfit anytime."),
+                MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
+                MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
+                MenuItem::action_btn("Restore Default Outfit", act(TrainerAction::RestoreDefaultOutfit), ApplyMode::Action, "Instantly puts your character's clothes back on", "Clean wardrobe restore."),
+                MenuItem::divider("BODY FREAK-SHOW & VOICE"),
+                MenuItem::value("Body Freak Preset", body_lbl, act(TrainerAction::CycleFreakBodyPreset), ApplyMode::LiveInstant, "Normal | Gigachad | Balloon | Slenderman | Tiny Goblin | Titan | BBL", "Arbitrated via EffectChannel — resets cleanly with Sober Up!"),
+                MenuItem::value("Walk Style", walk_lbl, act(TrainerAction::CycleWalkStyle), ApplyMode::LiveInstant, "Normal | Swagger | Drunk | Injured | Gangster", "Applies live movement clipset."),
+                MenuItem::value("Vocalizer (Press Enter)", vocal_lbl, act(TrainerAction::CycleVocalize), ApplyMode::Action, "Taunt | Curse | Insult | Roar | Bark | Scream", "Left/Right picks line; Enter shouts it!"),
+                MenuItem::toggle("Street Trash-Talk Chaos", eng::is_loop_ex(hook::LOOP_EX_STREET_VOCAL_CHAOS), act(TrainerAction::ToggleStreetVocalChaos), ApplyMode::LiveInstant, "Makes nearby street NPCs randomly curse, taunt & roar", "Runs safely at 1 Hz."),
+            ]
+        }
+
+        SubmenuId::TrainerCursedRides => {
+            let m = eng::goofy_manifest();
+            let plate_lbl = MEME_PLATES.get(tr.meme_plate_idx).copied().unwrap_or("FL MAN");
+            let att_lbl = SPOONER_ATTACH_PRESETS
+                .get(tr.spooner_attach_idx)
+                .copied()
+                .unwrap_or("Ramp Bumper");
+            vec![
+                MenuItem::divider("1-CLICK CURSED RIDE PRESETS"),
+                manifest_cursed_veh_btn(&m.veh_wheelchair, 0, "Turbo Rocket Wheelchair (YEET 69)", "6x power + RGB paint/neon + Horn Boost + Car Jump", "Async 60-tick setup guarantees plate & boosts stick!"),
+                manifest_cursed_veh_btn(&m.veh_taco_van, 1, "Taco Truck Ramp Plow (TACO420)", "4x power + Ramp Plow + Horn Boost", "Fling traffic like bowling pins."),
+                manifest_cursed_veh_btn(&m.veh_airboat, 2, "Florida Swamp Airboat (FL MAN)", "5x power + Drive on Water + Car Jump", "Authentic Grassrivers street menace."),
+                manifest_cursed_veh_btn(&m.veh_tow_ring, 3, "Inflatable Tow Ring of Doom", "6x power + RGB Neon + Drive on Water", "The most cursed ride in Leonida."),
+                manifest_cursed_veh_btn(&m.veh_caddy, 4, "Grandpa's Turbo Golf Cart (PAR 420)", "8x power + Ice Drift + Horn Boost", "200 MPH Vice Links terror."),
+                manifest_cursed_veh_btn(&m.veh_bulldozer, 5, "Bulldozer Chaos Rig (M0 GOD)", "5x power + Ramp Plow + Horn Boost", "Unstoppable downtown demolition."),
+                manifest_cursed_veh_btn(&m.veh_airtug, 6, "Airtug Micro-Monster (SUS 420)", "8x power + Car Jump + RGB Paint", "Tiny airport tractor with rocket thrust."),
+                MenuItem::divider("UNTAPPED CAR MAYHEM TOGGLES"),
+                MenuItem::toggle("Vehicle Rockets / Guns", eng::is_loop(hook::LOOP_VEH_WEAPONS), act(TrainerAction::ToggleVehWeapons), ApplyMode::LiveInstant, "Fire rockets/explosive rounds directly from your car", "Works on any vehicle including the Wheelchair!"),
+                MenuItem::toggle("Tow Magnet (Drag Cars)", eng::is_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET), act(TrainerAction::ToggleVehTowMagnet), ApplyMode::LiveInstant, "Magnetically tethers & drags nearby traffic behind you", "Instant rolling wrecking ball."),
+                MenuItem::toggle("Slam Stance Lowrider", eng::is_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE), act(TrainerAction::ToggleVehSlamStance), ApplyMode::LiveInstant, "Drops suspension into extreme slammed lowrider stance", "Live physics suspension tweak."),
+                MenuItem::toggle("Ghost Rider Flaming Wheels", eng::is_loop_ex(hook::LOOP_EX_GHOST_RIDER), act(TrainerAction::ToggleGhostRider), ApplyMode::LiveInstant, "Ignites vehicle tires in continuous hellfire trails", "Zero vehicle self-damage when Veh God is on."),
+                MenuItem::toggle("Invisible Mermaid-Man Car", eng::is_loop(hook::LOOP_VEH_INVISIBLE), act(TrainerAction::ToggleVehInvisible), ApplyMode::LiveInstant, "Turns your vehicle invisible while you float in the air", "Classic SpongeBob invisible boatmobile."),
+                MenuItem::toggle("Zero-Friction Ice Drift", tr.veh_ice_drift, act(TrainerAction::ToggleVehIceDrift), ApplyMode::LiveInstant, "Sets drift mode ON and tire grip to 0.25x ice", "Toggle OFF to restore 1.0x grip."),
+                MenuItem::value("Meme License Plate", plate_lbl, act(TrainerAction::CycleMemePlate), ApplyMode::Action, "FL MAN | M0 GOD | SUS 420 | YEET 69 | BYE COP | NO CAP", "Applies immediately to your active or last vehicle."),
+                MenuItem::divider("SPOONER CONTRAPTIONS"),
+                MenuItem::value("Spooner Quick-Attach Preset", att_lbl, act(TrainerAction::CycleSpoonerQuickAttach), ApplyMode::Action, "Ramp Bumper | Roof Mount | Player Hat | Carry Ahead", "Press Enter to attach selected Spooner object!"),
+                MenuItem::action_btn("Spawn Random Prop at Crosshair", act(TrainerAction::SpawnRandomPropCrosshair), ApplyMode::Action, "Drops a random physics prop 2.5m above your aim point", "Great for makeshift barricades & chaos."),
+                MenuItem::action_btn("Detach All Spooner Objects", act(TrainerAction::SpoonerDetachAllNow), ApplyMode::Action, "Cleanly detaches all glued Spooner contraptions", "Instant reset."),
+            ]
+        }
+
+        SubmenuId::TrainerBlackMarket => {
+            let m = eng::goofy_manifest();
+            let bag_lbl = LOOT_BAG_TYPES.get(tr.loot_bag_idx).copied().unwrap_or("Off");
+            vec![
+                MenuItem::divider("COMPOSABLE TRIPS (ARBITRATED)"),
+                MenuItem::toggle("Acid / Shrooms Trip", eng::is_loop_ex(hook::LOOP_EX_TRIP_ACID), act(TrainerAction::ToggleTripAcid), ApplyMode::LiveInstant, "Rainbow cycling sky + breathing 72-96° FOV + drunk sway", "Ref-counted via EffectArbitrator — restores baseline cleanly on OFF!"),
+                MenuItem::toggle("Purple Drank (Lean) Mode", eng::is_loop_ex(hook::LOOP_EX_TRIP_LEAN), act(TrainerAction::ToggleTripLean), ApplyMode::LiveInstant, "Purple sky tint + 0.55x dreamy slow-mo + 0.45x floaty gravity", "Stacks safely with Super-Hot or Chaos without losing 0.55x!"),
+                MenuItem::toggle("Bath Salts / Anabolics Overdrive", eng::is_loop_ex(hook::LOOP_EX_TRIP_BATH_SALTS), act(TrainerAction::ToggleTripBathSalts), ApplyMode::LiveInstant, "Crimson sky + Gigachad morph + Super Run + Super Punch + Unflinchable", "Full Florida Man boss mode."),
+                MenuItem::toggle("Drunk Mode", eng::is_loop(hook::LOOP_DRUNK_MODE), act(TrainerAction::ToggleDrunkMode), ApplyMode::LiveInstant, "Classic GTA wasted ragdoll wobble & camera sway", "Pure native drunk state."),
+                MenuItem::toggle("Super-Hot Time (Move = Time)", eng::is_loop_ex(hook::LOOP_EX_SUPER_HOT), act(TrainerAction::ToggleSuperHotTime), ApplyMode::LiveInstant, "Time slows to 0.15x when standing still and speeds to 1.0x as you move", "Works on foot AND inside vehicles!"),
+                MenuItem::toggle("Night Vision Goggles FX", tr.nightvision_on, act(TrainerAction::ToggleNightvisionFx), ApplyMode::LiveInstant, "Native green night-vision shader pass", "Zero performance cost."),
+                MenuItem::toggle("Thermal Vision FX", tr.thermal_on, act(TrainerAction::ToggleThermalFx), ApplyMode::LiveInstant, "Native heat-signature predator vision", "Spot every NPC through walls/foliage."),
+                MenuItem::action_btn("1-Click Sober Up [Ctrl+F5]", act(TrainerAction::SoberUpAllGoofy), ApplyMode::Action, "Clears every trip, morph, FOV, sky & timescale back to exact VanillaBaseline", "Instant clean sober state."),
+                MenuItem::divider("SHADY STASH PACKS (REAL GTA VI ITEMS)"),
+                if !m.street_stash_items().is_empty() {
+                    MenuItem::action_btn("Give Street Stash Pack", act(TrainerAction::GiveStreetStashPack), ApplyMode::Action, "Acid, Shrooms, Molly, Purple Drank, Cocaine, Weed, Joint, Vape & Anabolics", "Adds authentic GTA VI inventory items via GiveInventoryItem.")
+                } else {
+                    MenuItem::status("Give Street Stash Pack", "N/A", false, "Stash items missing from names.json", "Gracefully disabled.")
+                },
+                if !m.heist_kit_items().is_empty() {
+                    MenuItem::action_btn("Give Heist & Burglar Kit", act(TrainerAction::GiveHeistKitPack), ApplyMode::Action, "Key Cloner, Lockpick, Stash Bag of Cash, Gold & Diamond Chain", "Real heist tools & loot items.")
+                } else {
+                    MenuItem::status("Give Heist & Burglar Kit", "N/A", false, "Heist items missing from names.json", "Gracefully disabled.")
+                },
+                if !m.booze_munchies_items().is_empty() {
+                    MenuItem::action_btn("Give Booze & Munchies Pack", act(TrainerAction::GiveBoozeMunchiesPack), ApplyMode::Action, "Macbeth Whiskey, Champagne, Barracho Beer, Belial Hot Sauce & Donut", "Full Leonida party pack.")
+                } else {
+                    MenuItem::status("Give Booze & Munchies Pack", "N/A", false, "Consumable items missing from names.json", "Gracefully disabled.")
+                },
+                MenuItem::value("Functional Loot Bag", bag_lbl, act(TrainerAction::CycleLootBag), ApplyMode::Action, "Off | Backpack | Duffel | Stash Bag | Explosives | Briefcase | Cooler", "Equips a visible 3D bag on your character's back."),
+            ]
+        }
+
+        SubmenuId::TrainerFlashmobArsenal => {
+            let m = eng::goofy_manifest();
+            vec![
+                MenuItem::divider("STREET FLASHMOBS (UP TO 28 NPCS)"),
+                manifest_anim_btn(&m.anim_twerk, "Twerk-Pocalypse Flashmob", "Player + up to 28 nearby NPCs start twerking simultaneously", "Streams clip dictionary once, zero hitch!"),
+                manifest_anim_btn(&m.anim_pole_dance, "Strip Club Pole Dance Mob", "Turns the whole sidewalk into Delights Cabaret", "Loops cleanly across ped_pool."),
+                manifest_anim_btn(&m.anim_techno_rave, "Vice Techno Rave Mob", "Max-energy rave dance party within 45m", "Pair with Acid Sky & Fireworks!"),
+                manifest_anim_btn(&m.anim_cringe_dance, "Cringe Awkward Dance Mob", "Everyone does peak awkward hip-hop moves", "Pure comedy clips."),
+                manifest_anim_btn(&m.anim_drunk_dance, "Drunk Street Dance Mob", "Stumbling bar-close dance choreography", "Everyone within 45m joins."),
+                manifest_anim_btn(&m.anim_pushups, "Fitness Cult (Pushups)", "Instant outdoor Leonida bootcamp", "Up to 28 NPCs drop and give you 20."),
+                manifest_anim_btn(&m.anim_yoga, "Sidewalk Yoga Cult", "Synchronized Zen meditation in traffic", "Peaceful chaos."),
+                MenuItem::action_btn("Mass Surrender (Hands Up)", act(TrainerAction::MassSurrenderFlashmob), ApplyMode::Action, "Forces everyone within 60m to put their hands in the air", "Instant stick-up energy."),
+                manifest_anim_btn(&m.anim_sleep_ground, "Mass Sleep Face Down", "Knocks the entire block out cold face-down on the pavement", "Looks like an alien abduction."),
+                MenuItem::action_btn("Stop All Animations", act(TrainerAction::StopAllFlashmobAnims), ApplyMode::Action, "Clears your current scripted dance/emote immediately", "Back to normal controls."),
+                MenuItem::divider("JOKE ARSENAL & SUPERPOWERS"),
+                if !m.joke_pack_weapons().is_empty() {
+                    MenuItem::action_btn("Equip Florida Man Joke Pack", act(TrainerAction::EquipJokeWeaponPack), ApplyMode::Action, "Manure Spray, Wheee Disc, Football, Easter Egg, Coil Shocker, Golf Club...", "Grants 11 verified comedy weapons from names.json.")
+                } else {
+                    MenuItem::status("Equip Florida Man Joke Pack", "N/A", false, "Joke weapons missing from names.json", "Gracefully disabled.")
+                },
+                if m.wep_manure_spray.available {
+                    MenuItem::action_btn("Give Manure Spray (Poop Sprayer)", act(TrainerAction::GiveManureSpray), ApplyMode::Action, "Equips the legendary Manure Spray directly into your hand", "Real GTA VI weapon hash 0x85E41350.")
+                } else {
+                    MenuItem::status("Give Manure Spray (Poop Sprayer)", "N/A", false, "Weapon hash unavailable in names.json", "Gracefully disabled.")
+                },
+                MenuItem::action_btn("Arm Nearby NPCs (Joke / Chaos)", act(TrainerAction::ArmNearbyNpcsJoke), ApplyMode::Action, "Hands Manure Spray / Joke weapons to up to 16 nearby pedestrians", "Watch the neighborhood lose its mind."),
+                MenuItem::action_btn("Disarm Everyone Nearby", act(TrainerAction::DisarmNearbyNpcsNow), ApplyMode::Action, "Strips weapons from up to 24 nearby NPCs", "Instant fistfight arena."),
+                MenuItem::toggle("Breathe Fire", eng::is_loop_ex(hook::LOOP_EX_BREATHE_FIRE), act(TrainerAction::ToggleBreatheFire), ApplyMode::LiveInstant, "Spew a jet of flame straight from your mouth", "Hold attack/fire to roast Leonida."),
+                MenuItem::toggle("Flaming Hands PTFX", eng::is_loop_ex(hook::LOOP_EX_PTFX_HAND_FLAME), act(TrainerAction::ToggleFlamingHands), ApplyMode::LiveInstant, "Ignites both of your hands in blazing visual fire", "Pair with Super Punch!"),
+                MenuItem::toggle("Forcefield Ragdoll Bubble", eng::is_loop_ex(hook::LOOP_EX_FORCEFIELD), act(TrainerAction::ToggleForcefieldBubble), ApplyMode::LiveInstant, "Repels every nearby ped & car outward continuously", "Personal space enforced."),
+                MenuItem::toggle("Black Hole Vortex", eng::is_loop(hook::LOOP_BLACK_HOLE), act(TrainerAction::ToggleBlackHoleVortex), ApplyMode::LiveInstant, "Sucks nearby vehicles & NPCs into a swirling gravity well", "Pure disaster energy."),
+                MenuItem::action_btn("Orbital Laser Strike at Crosshair", act(TrainerAction::TriggerOrbitalStrike), ApplyMode::Action, "Calls down an orbital laser obliteration right where you aim", "Uses exact WorldProbe raycast."),
+                MenuItem::toggle("Tranquilizer Ragdoll Rounds", eng::is_loop_ex(hook::LOOP_EX_TRANQ_ROUNDS), act(TrainerAction::ToggleTranqRounds), ApplyMode::LiveInstant, "Shots instantly ragdoll-tranquilize targets", "Non-lethal slapstick."),
+                MenuItem::action_btn("Launch Firework Show!", act(TrainerAction::LaunchFireworkShowNow), ApplyMode::Action, "Fires a 6-burst celebratory firework barrage overhead", "Lights up Vice City sky."),
+            ]
+        }
+
+        SubmenuId::TrainerDisasters => {
+            let m = eng::goofy_manifest();
+            vec![
+                MenuItem::divider("FULL RAINBOMIZER SUITE"),
+                MenuItem::toggle("Rainbomizer Street Peds (+ Animals)", tr.rainbo_peds_on, act(TrainerAction::ToggleRainboPeds), ApplyMode::LiveInstant, "Randomizes newly spawned pedestrians into wild NPCs & animals", "Expect alligators walking down Ocean Beach."),
+                MenuItem::toggle("Rainbomizer NPC Outfits", tr.rainbo_outfits_on, act(TrainerAction::ToggleRainboOutfits), ApplyMode::LiveInstant, "Randomizes street NPC wardrobe variations on the fly", "Budgeted per-tick so FPS stays locked."),
+                MenuItem::toggle("Rainbomizer Disco Sky", tr.rainbo_sky_on, act(TrainerAction::ToggleRainboSky), ApplyMode::LiveInstant, "Continuously cycles CTimeCycle atmosphere into random neon hues", "Reverts cleanly on OFF."),
+                MenuItem::toggle("Rainbomizer Traffic + Wild Colors", tr.rainbo_colors_on, act(TrainerAction::ToggleRainboTrafficColors), ApplyMode::LiveInstant, "Randomizes traffic models and vibrant paint schemes", "Every intersection becomes a clown show."),
+                MenuItem::action_btn("Swap Street Now!", act(TrainerAction::RainboSwapStreetNow), ApplyMode::Action, "Instantly randomizes nearby street cars & outfits in place", "1-click street scramble."),
+                MenuItem::divider("INSTANT COMEDY DISASTERS"),
+                if m.ped_humpback_whale.available {
+                    MenuItem::action_btn("Drop Humpback Whales From Sky", act(TrainerAction::SkyDropWhalesNow), ApplyMode::Action, "Rains 2 Humpback Whales ahead (indoor-safe + 32-entity cap)", "Classic GTA Chaos mod staple.")
+                } else {
+                    MenuItem::status("Drop Humpback Whales From Sky", "N/A", false, "Whale hash missing from names.json", "Gracefully disabled.")
+                },
+                if m.veh_wheelchair.available {
+                    MenuItem::action_btn("Sky-Drop Obey Wheelchairs!", act(TrainerAction::SkyDropWheelchairsNow), ApplyMode::Action, "Rains 3 Obey Wheelchairs from 14m above the road", "Tracked in ManagedEntityRing.")
+                } else {
+                    MenuItem::status("Sky-Drop Obey Wheelchairs!", "N/A", false, "Wheelchair hash missing from names.json", "Gracefully disabled.")
+                },
+                if m.ped_two_headed_gator.available {
+                    MenuItem::action_btn("Florida Swamp Gator Invasion", act(TrainerAction::GatorSwampInvasionNow), ApplyMode::Action, "Drops Two-Headed Alligators, Mutated Crocs & Swamp Folk!", "Grassrivers comes to Vice City.")
+                } else {
+                    MenuItem::status("Florida Swamp Gator Invasion", "N/A", false, "Gator hash missing from names.json", "Gracefully disabled.")
+                },
+                MenuItem::action_btn("Strip Club Street Party!", act(TrainerAction::StripClubStreetPartyNow), ApplyMode::Action, "Spawns Club Dancers + launches Fireworks + starts Twerk Flashmob", "Instant chaotic block party."),
+                MenuItem::action_btn("Spawn Gang War Shootout Squad", act(TrainerAction::SpawnGangWarNow), ApplyMode::Action, "Spawns rival armed defenders & attackers right in front of you", "Instant street war."),
+                MenuItem::action_btn("Spawn Armed Escort Convoy", act(TrainerAction::SpawnEscortConvoyNow), ApplyMode::Action, "Summons an armed escort vehicle & driver chasing behind you", "VIP Florida Man protection."),
+                MenuItem::toggle("Wave Survival Arena", tr.wave_survival_on, act(TrainerAction::ToggleWaveSurvival), ApplyMode::LiveInstant, "Starts or stops escalating survival waves around your position", "Toggle OFF anytime to end."),
+                MenuItem::divider("WORLD PHYSICS CHAOS"),
+                MenuItem::toggle("Anti-Grav Floating Traffic", eng::is_loop(hook::LOOP_ANTI_GRAV_TRAFFIC), act(TrainerAction::ToggleAntiGravTraffic), ApplyMode::LiveInstant, "Nearby cars lose gravity and drift into the sky", "Instant sci-fi chaos."),
+                MenuItem::toggle("Mayhem Pinball Traffic", eng::is_loop_ex(hook::LOOP_EX_MAYHEM_TRAFFIC), act(TrainerAction::ToggleMayhemTraffic), ApplyMode::LiveInstant, "Traffic accelerates wildly and ricochets off everything", "Classic GTA 3 'Mad Drivers' energy."),
+                MenuItem::toggle("Jump Around!", eng::is_loop(hook::LOOP_JUMP_AROUND), act(TrainerAction::ToggleJumpAround), ApplyMode::LiveInstant, "Every nearby pedestrian and car periodically hops into the air", "Maximum slapstick."),
+                MenuItem::toggle("6-Star Instant Chaos Lock", eng::is_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK), act(TrainerAction::ToggleSixStarLock), ApplyMode::LiveInstant, "Locks maximum 6-star Leonida police response permanently", "Toggle OFF + Clear Wanted to escape."),
+            ]
+        }
+
         _ => Vec::new(),
     }
 }
@@ -2615,6 +3306,43 @@ pub fn execute_trainer_action(
             | ResetProtagSwapDefaults
             | ReloadTrainerFiles
             | FixWorldPrompts
+            | RollChaosEffectNow
+            | SoberUpAllGoofy
+            | TriggerChaosMetaCombo
+            | TriggerChaosMetaRefill
+            | TriggerChaosMetaClear
+            | TriggerFlManPed(_, _)
+            | StealNearestNpcSkin
+            | StealNearestNpcOutfit
+            | RandomizeMySkinOutfit
+            | RestrainNearestNpc
+            | UnrestrainNearestNpc
+            | ToggleCarryNearestNpc
+            | StreakerStripSelf
+            | StripNearbyNpcs
+            | RestoreDefaultOutfit
+            | SpawnCursedPreset(_)
+            | SpawnRandomPropCrosshair
+            | SpoonerDetachAllNow
+            | GiveStreetStashPack
+            | GiveHeistKitPack
+            | GiveBoozeMunchiesPack
+            | TriggerFlashmob(_, _)
+            | MassSurrenderFlashmob
+            | StopAllFlashmobAnims
+            | EquipJokeWeaponPack
+            | GiveManureSpray
+            | ArmNearbyNpcsJoke
+            | DisarmNearbyNpcsNow
+            | TriggerOrbitalStrike
+            | LaunchFireworkShowNow
+            | RainboSwapStreetNow
+            | SkyDropWhalesNow
+            | SkyDropWheelchairsNow
+            | GatorSwampInvasionNow
+            | StripClubStreetPartyNow
+            | SpawnGangWarNow
+            | SpawnEscortConvoyNow
     );
     if is_button_only && delta != 0 {
         return None;
@@ -3668,6 +4396,918 @@ pub fn execute_trainer_action(
             }
             eng::enqueue(MainThreadCmd::FixWorldPrompts);
             return Some(("Recovered world interaction prompts".into(), true));
+        }
+
+        // --- Goofy & Shady Mods (v1.6.0) ---
+        RollChaosEffectNow => return Some(trainer_quick_chaos_roll()),
+        SoberUpAllGoofy => {
+            tr.chaos_profile_idx = 0;
+            tr.freak_body_idx = 0;
+            tr.rainbo_peds_on = false;
+            tr.rainbo_outfits_on = false;
+            tr.rainbo_sky_on = false;
+            tr.rainbo_colors_on = false;
+            tr.nightvision_on = false;
+            tr.thermal_on = false;
+            tr.wave_survival_on = false;
+            tr.veh_ice_drift = false;
+            return Some(trainer_quick_sober_up());
+        }
+        ToggleAutoSoberGuard => {
+            let next = !eng::is_auto_sober_guard_enabled();
+            eng::enqueue(MainThreadCmd::SetAutoSoberGuard(next));
+            return Some((
+                if next {
+                    "Auto-Sober on Wasted/Cutscene ON".into()
+                } else {
+                    "Auto-Sober on Wasted/Cutscene OFF".into()
+                },
+                true,
+            ));
+        }
+        CycleChaosProfile => {
+            tr.chaos_profile_idx = step_idx(tr.chaos_profile_idx, CHAOS_PROFILES.len(), delta);
+            let (lbl, secs, slots) = CHAOS_PROFILES[tr.chaos_profile_idx];
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let enabled = secs > 0;
+            eng::enqueue(MainThreadCmd::SetChaosRoulette {
+                enabled,
+                interval_secs: secs.max(15),
+                max_slots: slots,
+            });
+            return Some((format!("Chaos Roulette: {lbl}"), true));
+        }
+        ToggleChaosNewsChyron => {
+            tr.chaos_news_chyron = !tr.chaos_news_chyron;
+            eng::enqueue(MainThreadCmd::SetChaosNewsChyron(tr.chaos_news_chyron));
+            return Some((
+                if tr.chaos_news_chyron {
+                    "Leonida Breaking News Chyron ON".into()
+                } else {
+                    "Leonida Breaking News Chyron OFF".into()
+                },
+                true,
+            ));
+        }
+        TriggerChaosMetaCombo => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let cmd = MainThreadCmd::TriggerChaosEffect(eng::ChaosEffectId::MetaComboTime);
+            eng::record_last_goofy_action("Combo Time (3x Chaos)", cmd);
+            eng::enqueue(cmd);
+            return Some(("COMBO TIME! Rolling 3 chaos effects over 6 seconds!".into(), true));
+        }
+        TriggerChaosMetaRefill => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::TriggerChaosEffect(
+                eng::ChaosEffectId::MetaRefillTimers,
+            ));
+            return Some(("Refilled all active Chaos timers!".into(), true));
+        }
+        TriggerChaosMetaClear => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::TriggerChaosEffect(
+                eng::ChaosEffectId::MetaClearActive,
+            ));
+            return Some(("Cleared all active timed Chaos effects".into(), true));
+        }
+
+        // --- Florida Man & Body Freak-Show ---
+        CycleFlManMode => {
+            tr.fl_man_mode_idx = step_idx(tr.fl_man_mode_idx, FL_MAN_MODES.len(), delta);
+            return Some((format!("Character Mode: {}", FL_MAN_MODES[tr.fl_man_mode_idx]), true));
+        }
+        TriggerFlManPed(hash64, aquatic) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if hash64 == 0 {
+                return Some(("Asset unavailable in names.json".into(), false));
+            }
+            let name = eng::names::lookup_ped(hash64)
+                .map(|e| e.name)
+                .unwrap_or_else(|| format!("0x{hash64:016X}"));
+            let cmd = if tr.fl_man_mode_idx == 1 {
+                if aquatic || eng::names::lookup_ped(hash64).is_some_and(|e| e.category == PedCatalogCategory::Animal) {
+                    MainThreadCmd::BecomeAnimalSkin { hash64, aquatic }
+                } else {
+                    MainThreadCmd::SpawnPedEx {
+                        hash64,
+                        role: 5,
+                        weapon_hash32: 0,
+                        invincible: false,
+                        add_to_spooner: false,
+                    }
+                }
+            } else {
+                MainThreadCmd::SpawnPedEx {
+                    hash64,
+                    role: 9,
+                    weapon_hash32: 0,
+                    invincible: false,
+                    add_to_spooner: false,
+                }
+            };
+            eng::record_last_goofy_action(format!("Florida Man: {name}"), cmd);
+            eng::enqueue(cmd);
+            return Some((
+                if tr.fl_man_mode_idx == 1 {
+                    format!("Morphing into {name}!")
+                } else {
+                    format!("Spawned {name} ahead!")
+                },
+                true,
+            ));
+        }
+        StealNearestNpcSkin => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Steal Nearest NPC Skin", MainThreadCmd::BecomeNearestNpc);
+            eng::enqueue(MainThreadCmd::BecomeNearestNpc);
+            return Some(("Stealing nearest NPC's identity...".into(), true));
+        }
+        StealNearestNpcOutfit => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let cmd = MainThreadCmd::TakeNearestNpcOutfit { strip_first: false };
+            eng::record_last_goofy_action("Steal Nearest NPC Outfit", cmd);
+            eng::enqueue(cmd);
+            return Some(("Stole nearest NPC's outfit!".into(), true));
+        }
+        RandomizeMySkinOutfit => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action(
+                "Randomize Skin & Outfit",
+                MainThreadCmd::RainboRandomizePlayerAndOutfit,
+            );
+            eng::enqueue(MainThreadCmd::RainboRandomizePlayerAndOutfit);
+            return Some(("Randomized character skin & cursed drip!".into(), true));
+        }
+        RestrainNearestNpc => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Handcuff Nearest NPC", MainThreadCmd::RestrainNearestPed);
+            eng::enqueue(MainThreadCmd::RestrainNearestPed);
+            return Some(("Handcuffed nearest NPC!".into(), true));
+        }
+        UnrestrainNearestNpc => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::UnrestrainNearestPed);
+            return Some(("Uncuffed nearest NPC".into(), true));
+        }
+        ToggleCarryNearestNpc => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ToggleCarryNearestPed);
+            return Some(("Toggled carrying nearest NPC".into(), true));
+        }
+        StreakerStripSelf => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ApplyPlayerUnderwearPreset);
+            return Some(("Streaker Mode activated! (Underwear preset)".into(), true));
+        }
+        StripNearbyNpcs => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Strip Nearby NPCs", MainThreadCmd::StripNearbyNpcsClothes);
+            eng::enqueue(MainThreadCmd::StripNearbyNpcsClothes);
+            return Some(("Stripped nearby street NPCs!".into(), true));
+        }
+        ToggleNudistCity => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS);
+            eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, on);
+            return Some((
+                if on {
+                    "Nudist City ON (ambient NPCs stripped)".into()
+                } else {
+                    "Nudist City OFF".into()
+                },
+                true,
+            ));
+        }
+        RestoreDefaultOutfit => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RestoreDefaultOutfit);
+            return Some(("Restored default outfit".into(), true));
+        }
+        CycleFreakBodyPreset => {
+            tr.freak_body_idx = step_idx(tr.freak_body_idx, FREAK_BODY_PRESETS.len(), delta);
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let cmd = MainThreadCmd::ApplyFreakBodyPreset(tr.freak_body_idx as u8);
+            eng::record_last_goofy_action(
+                format!("Body: {}", FREAK_BODY_PRESETS[tr.freak_body_idx]),
+                cmd,
+            );
+            eng::enqueue(cmd);
+            return Some((
+                format!("Body Preset: {}", FREAK_BODY_PRESETS[tr.freak_body_idx]),
+                true,
+            ));
+        }
+        CycleWalkStyle => {
+            tr.walk_style_idx = step_idx(tr.walk_style_idx, WALK_STYLES.len(), delta);
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::SetMovementClipSetStyle(tr.walk_style_idx as u8));
+            return Some((format!("Walk Style: {}", WALK_STYLES[tr.walk_style_idx]), true));
+        }
+        CycleVocalize => {
+            if delta != 0 {
+                tr.vocal_idx = step_idx(tr.vocal_idx, VOCAL_STYLES.len(), delta);
+                return None;
+            }
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let (lbl, style_idx, pain_type) = VOCAL_STYLES[tr.vocal_idx];
+            let cmd = MainThreadCmd::PedVocalize {
+                style_idx,
+                pain_type,
+            };
+            eng::record_last_goofy_action(format!("Vocalize: {lbl}"), cmd);
+            eng::enqueue(cmd);
+            return Some((format!("Vocalized: {lbl}"), true));
+        }
+        ToggleStreetVocalChaos => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_STREET_VOCAL_CHAOS);
+            eng::set_loop_ex(hook::LOOP_EX_STREET_VOCAL_CHAOS, on);
+            return Some((
+                if on {
+                    "Street Trash-Talk Chaos ON".into()
+                } else {
+                    "Street Trash-Talk Chaos OFF".into()
+                },
+                true,
+            ));
+        }
+
+        // --- Cursed Rides & Car Mayhem ---
+        SpawnCursedPreset(preset_id) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let m = eng::goofy_manifest();
+            let (label, cfg_opt) = match preset_id {
+                0 => (
+                    "Turbo Rocket Wheelchair",
+                    m.veh_wheelchair.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 6.0,
+                        plate: eng::CursedRideConfig::plate_from_str("YEET 69"),
+                        rainbow_paint: true,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: true,
+                        ramp_plow: false,
+                        drive_water: false,
+                        drift_ice: false,
+                    }),
+                ),
+                1 => (
+                    "Taco Truck Ramp Plow",
+                    m.veh_taco_van.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 4.0,
+                        plate: eng::CursedRideConfig::plate_from_str("TACO420"),
+                        rainbow_paint: false,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: false,
+                        ramp_plow: true,
+                        drive_water: false,
+                        drift_ice: false,
+                    }),
+                ),
+                2 => (
+                    "Florida Swamp Airboat",
+                    m.veh_airboat.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 5.0,
+                        plate: eng::CursedRideConfig::plate_from_str("FL MAN"),
+                        rainbow_paint: false,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: true,
+                        ramp_plow: false,
+                        drive_water: true,
+                        drift_ice: false,
+                    }),
+                ),
+                3 => (
+                    "Inflatable Tow Ring of Doom",
+                    m.veh_tow_ring.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 6.0,
+                        plate: eng::CursedRideConfig::plate_from_str("SUS 420"),
+                        rainbow_paint: true,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: true,
+                        ramp_plow: false,
+                        drive_water: true,
+                        drift_ice: false,
+                    }),
+                ),
+                4 => (
+                    "Grandpa's Turbo Golf Cart",
+                    m.veh_caddy.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 8.0,
+                        plate: eng::CursedRideConfig::plate_from_str("PAR 420"),
+                        rainbow_paint: false,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: true,
+                        ramp_plow: false,
+                        drive_water: false,
+                        drift_ice: true,
+                    }),
+                ),
+                5 => (
+                    "Bulldozer Chaos Rig",
+                    m.veh_bulldozer.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 5.0,
+                        plate: eng::CursedRideConfig::plate_from_str("M0 GOD"),
+                        rainbow_paint: false,
+                        rainbow_neon: false,
+                        horn_boost: true,
+                        car_jump: false,
+                        ramp_plow: true,
+                        drive_water: false,
+                        drift_ice: false,
+                    }),
+                ),
+                _ => (
+                    "Airtug Micro-Monster",
+                    m.veh_airtug.hash_if_available().map(|h| eng::CursedRideConfig {
+                        hash64: h,
+                        power_mult: 8.0,
+                        plate: eng::CursedRideConfig::plate_from_str("SUS 420"),
+                        rainbow_paint: true,
+                        rainbow_neon: true,
+                        horn_boost: true,
+                        car_jump: true,
+                        ramp_plow: false,
+                        drive_water: false,
+                        drift_ice: false,
+                    }),
+                ),
+            };
+            let Some(cfg) = cfg_opt else {
+                return Some((format!("{label} unavailable in names.json"), false));
+            };
+            let cmd = MainThreadCmd::SpawnCursedRide(cfg);
+            eng::record_last_goofy_action(format!("Spawn {label}"), cmd);
+            eng::enqueue(cmd);
+            return Some((format!("Spawning {label} (plate: {})...", cfg.plate_str()), true));
+        }
+        ToggleVehWeapons => {
+            let on = !eng::is_loop(hook::LOOP_VEH_WEAPONS);
+            eng::set_loop(hook::LOOP_VEH_WEAPONS, on);
+            return Some((if on { "Vehicle Weapons ON".into() } else { "Vehicle Weapons OFF".into() }, true));
+        }
+        ToggleVehTowMagnet => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET);
+            eng::set_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET, on);
+            return Some((if on { "Tow Magnet ON".into() } else { "Tow Magnet OFF".into() }, true));
+        }
+        ToggleVehSlamStance => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE);
+            eng::set_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE, on);
+            return Some((if on { "Slam Stance Lowrider ON".into() } else { "Slam Stance OFF".into() }, true));
+        }
+        ToggleGhostRider => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_GHOST_RIDER);
+            eng::set_loop_ex(hook::LOOP_EX_GHOST_RIDER, on);
+            eng::set_loop_ex(hook::LOOP_EX_PTFX_WHEEL_FIRE, on);
+            return Some((if on { "Ghost Rider Flaming Wheels ON".into() } else { "Ghost Rider OFF".into() }, true));
+        }
+        ToggleVehInvisible => {
+            let on = !eng::is_loop(hook::LOOP_VEH_INVISIBLE);
+            eng::set_loop(hook::LOOP_VEH_INVISIBLE, on);
+            return Some((if on { "Invisible Boatmobile ON".into() } else { "Vehicle Visible".into() }, true));
+        }
+        ToggleVehIceDrift => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.veh_ice_drift = !tr.veh_ice_drift;
+            eng::enqueue(MainThreadCmd::SetVehicleDriftMode(tr.veh_ice_drift));
+            eng::enqueue(MainThreadCmd::SetVehicleGripMult(if tr.veh_ice_drift { 0.25 } else { 1.0 }));
+            return Some((
+                if tr.veh_ice_drift {
+                    "Zero-Friction Ice Drift ON (0.25x grip)".into()
+                } else {
+                    "Ice Drift OFF (1.0x grip restored)".into()
+                },
+                true,
+            ));
+        }
+        CycleMemePlate => {
+            tr.meme_plate_idx = step_idx(tr.meme_plate_idx, MEME_PLATES.len(), delta);
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let txt = MEME_PLATES[tr.meme_plate_idx];
+            eng::enqueue(MainThreadCmd::SetVehiclePlateText(
+                eng::CursedRideConfig::plate_from_str(txt),
+            ));
+            return Some((format!("License Plate set -> {txt}"), true));
+        }
+        CycleSpoonerQuickAttach => {
+            if delta != 0 {
+                tr.spooner_attach_idx = step_idx(tr.spooner_attach_idx, SPOONER_ATTACH_PRESETS.len(), delta);
+                return None;
+            }
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let lbl = SPOONER_ATTACH_PRESETS[tr.spooner_attach_idx];
+            eng::enqueue(MainThreadCmd::SpoonerQuickAttachPreset(tr.spooner_attach_idx as u8));
+            return Some((format!("Spooner Quick-Attach: {lbl}"), true));
+        }
+        SpawnRandomPropCrosshair => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action(
+                "Spawn Random Prop",
+                MainThreadCmd::SpawnRandomPropAtCrosshair,
+            );
+            eng::enqueue(MainThreadCmd::SpawnRandomPropAtCrosshair);
+            return Some(("Dropped random physics prop at crosshair!".into(), true));
+        }
+        SpoonerDetachAllNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::SpoonerDetachAll);
+            return Some(("Detached all Spooner objects".into(), true));
+        }
+
+        // --- Shady Black Market & Trips ---
+        ToggleTripAcid => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_TRIP_ACID);
+            eng::set_loop_ex(hook::LOOP_EX_TRIP_ACID, on);
+            return Some((if on { "Acid / Shrooms Trip ON (Arbitrated)".into() } else { "Acid Trip OFF — baseline restored".into() }, true));
+        }
+        ToggleTripLean => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_TRIP_LEAN);
+            eng::set_loop_ex(hook::LOOP_EX_TRIP_LEAN, on);
+            return Some((if on { "Purple Drank (Lean) ON (0.55x slow-mo)".into() } else { "Purple Drank OFF — baseline restored".into() }, true));
+        }
+        ToggleTripBathSalts => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_TRIP_BATH_SALTS);
+            eng::set_loop_ex(hook::LOOP_EX_TRIP_BATH_SALTS, on);
+            return Some((if on { "Bath Salts / Anabolics Overdrive ON!".into() } else { "Bath Salts OFF — baseline restored".into() }, true));
+        }
+        ToggleDrunkMode => {
+            let on = !eng::is_loop(hook::LOOP_DRUNK_MODE);
+            eng::set_loop(hook::LOOP_DRUNK_MODE, on);
+            return Some((if on { "Drunk Mode ON".into() } else { "Drunk Mode OFF".into() }, true));
+        }
+        ToggleSuperHotTime => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_SUPER_HOT);
+            eng::set_loop_ex(hook::LOOP_EX_SUPER_HOT, on);
+            return Some((if on { "SUPER-HOT TIME ON (Move = Time Moves!)".into() } else { "Super-Hot Time OFF — prior layer restored".into() }, true));
+        }
+        ToggleNightvisionFx => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.nightvision_on = !tr.nightvision_on;
+            eng::enqueue(MainThreadCmd::SetNativeVisionFx {
+                kind: 0,
+                enable: tr.nightvision_on,
+            });
+            return Some((if tr.nightvision_on { "Night Vision ON".into() } else { "Night Vision OFF".into() }, true));
+        }
+        ToggleThermalFx => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.thermal_on = !tr.thermal_on;
+            eng::enqueue(MainThreadCmd::SetNativeVisionFx {
+                kind: 1,
+                enable: tr.thermal_on,
+            });
+            return Some((if tr.thermal_on { "Thermal Vision ON".into() } else { "Thermal Vision OFF".into() }, true));
+        }
+        GiveStreetStashPack => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let items = eng::goofy_manifest().street_stash_items();
+            for (h, q) in &items {
+                eng::enqueue(MainThreadCmd::GiveInventoryItem {
+                    item_hash32: *h,
+                    quantity: *q,
+                });
+            }
+            return Some((format!("Added {} shady street stash items!", items.len()), true));
+        }
+        GiveHeistKitPack => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let items = eng::goofy_manifest().heist_kit_items();
+            for (h, q) in &items {
+                eng::enqueue(MainThreadCmd::GiveInventoryItem {
+                    item_hash32: *h,
+                    quantity: *q,
+                });
+            }
+            return Some((format!("Added {} heist & burglar kit items!", items.len()), true));
+        }
+        GiveBoozeMunchiesPack => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let items = eng::goofy_manifest().booze_munchies_items();
+            for (h, q) in &items {
+                eng::enqueue(MainThreadCmd::GiveInventoryItem {
+                    item_hash32: *h,
+                    quantity: *q,
+                });
+            }
+            return Some((format!("Added {} Leonida booze & munchies items!", items.len()), true));
+        }
+        CycleLootBag => {
+            tr.loot_bag_idx = step_idx(tr.loot_bag_idx, LOOT_BAG_TYPES.len(), delta);
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if tr.loot_bag_idx == 0 {
+                eng::enqueue(MainThreadCmd::RemoveFunctionalBag);
+            } else {
+                eng::enqueue(MainThreadCmd::EquipFunctionalBag((tr.loot_bag_idx - 1) as u8));
+            }
+            return Some((format!("Loot Bag: {}", LOOT_BAG_TYPES[tr.loot_bag_idx]), true));
+        }
+
+        // --- Dance Flashmobs & Joke Arsenal ---
+        TriggerFlashmob(dict_hash, clip_hash) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let cmd = MainThreadCmd::StreetFlashmobAnim {
+                dict_hash,
+                clip_hash,
+                radius: 45.0,
+                max_npcs: 28,
+                include_player: true,
+            };
+            eng::record_last_goofy_action("Street Dance Flashmob", cmd);
+            eng::enqueue(cmd);
+            return Some(("FLASHMOB! Animating player + up to 28 nearby NPCs!".into(), true));
+        }
+        MassSurrenderFlashmob => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let cmd = MainThreadCmd::MakeNearbyPedsSurrender { radius: 60.0 };
+            eng::record_last_goofy_action("Mass Surrender", cmd);
+            eng::enqueue(cmd);
+            return Some(("Everyone within 60m surrendered!".into(), true));
+        }
+        StopAllFlashmobAnims => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::StopScriptedAnim {
+                nearest_npc: false,
+                immediate: true,
+            });
+            return Some(("Stopped active flashmob animation".into(), true));
+        }
+        EquipJokeWeaponPack => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let weps = eng::goofy_manifest().joke_pack_weapons();
+            for (idx, h) in weps.iter().enumerate() {
+                eng::enqueue(MainThreadCmd::GiveWeapon {
+                    hash32: *h,
+                    award_hash32: 0,
+                    ammo_award_hash32: 0,
+                    equip: idx == 0,
+                });
+            }
+            eng::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+            return Some((format!("Equipped {} Florida Man Joke weapons!", weps.len()), true));
+        }
+        GiveManureSpray => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let Some(h) = eng::goofy_manifest().wep_manure_spray.hash_if_available() else {
+                return Some(("Manure Spray unavailable in names.json".into(), false));
+            };
+            let cmd = MainThreadCmd::GiveWeapon {
+                hash32: h,
+                award_hash32: 0,
+                ammo_award_hash32: 0,
+                equip: true,
+            };
+            eng::record_last_goofy_action("Give Manure Spray", cmd);
+            eng::enqueue(cmd);
+            eng::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+            return Some(("Equipped Manure Spray (Poop Sprayer)!".into(), true));
+        }
+        ArmNearbyNpcsJoke => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let h = eng::goofy_manifest()
+                .wep_manure_spray
+                .hash_if_available()
+                .or_else(|| eng::goofy_manifest().wep_golf_club.hash_if_available())
+                .unwrap_or(0);
+            if h == 0 {
+                return Some(("Joke weapons unavailable in names.json".into(), false));
+            }
+            let cmd = MainThreadCmd::AssignWeaponNearbyNpcs {
+                weapon_hash32: h,
+                max_radius: 45.0,
+                max_count: 16,
+            };
+            eng::record_last_goofy_action("Arm Nearby NPCs (Joke)", cmd);
+            eng::enqueue(cmd);
+            return Some(("Armed up to 16 nearby NPCs with Joke weapons!".into(), true));
+        }
+        DisarmNearbyNpcsNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::DisarmNearbyNpcs {
+                max_radius: 50.0,
+                max_count: 24,
+            });
+            return Some(("Disarmed up to 24 nearby NPCs!".into(), true));
+        }
+        ToggleBreatheFire => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_BREATHE_FIRE);
+            eng::set_loop_ex(hook::LOOP_EX_BREATHE_FIRE, on);
+            return Some((if on { "Breathe Fire ON".into() } else { "Breathe Fire OFF".into() }, true));
+        }
+        ToggleFlamingHands => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_PTFX_HAND_FLAME);
+            eng::set_loop_ex(hook::LOOP_EX_PTFX_HAND_FLAME, on);
+            return Some((if on { "Flaming Hands ON".into() } else { "Flaming Hands OFF".into() }, true));
+        }
+        ToggleForcefieldBubble => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_FORCEFIELD);
+            eng::set_loop_ex(hook::LOOP_EX_FORCEFIELD, on);
+            return Some((if on { "Forcefield Bubble ON".into() } else { "Forcefield OFF".into() }, true));
+        }
+        ToggleBlackHoleVortex => {
+            let on = !eng::is_loop(hook::LOOP_BLACK_HOLE);
+            eng::set_loop(hook::LOOP_BLACK_HOLE, on);
+            return Some((if on { "Black Hole Vortex ON!".into() } else { "Black Hole OFF".into() }, true));
+        }
+        TriggerOrbitalStrike => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Orbital Laser Strike", MainThreadCmd::OrbitalStrikeAtCrosshair);
+            eng::enqueue(MainThreadCmd::OrbitalStrikeAtCrosshair);
+            return Some(("ORBITAL STRIKE INBOUND AT CROSSHAIR!".into(), true));
+        }
+        ToggleTranqRounds => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_TRANQ_ROUNDS);
+            eng::set_loop_ex(hook::LOOP_EX_TRANQ_ROUNDS, on);
+            return Some((if on { "Tranquilizer Ragdoll Rounds ON".into() } else { "Tranq Rounds OFF".into() }, true));
+        }
+        LaunchFireworkShowNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Firework Show", MainThreadCmd::LaunchFireworkShow);
+            eng::enqueue(MainThreadCmd::LaunchFireworkShow);
+            return Some(("Launched 6-burst Leonida Firework Show!".into(), true));
+        }
+
+        // --- Rainbomizer & Street Disasters ---
+        ToggleRainboPeds => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.rainbo_peds_on = !tr.rainbo_peds_on;
+            eng::enqueue(MainThreadCmd::SetRainbomizerPeds {
+                enabled: tr.rainbo_peds_on,
+                include_animals: true,
+            });
+            return Some((if tr.rainbo_peds_on { "Rainbomizer Peds (+ Animals) ON".into() } else { "Rainbomizer Peds OFF".into() }, true));
+        }
+        ToggleRainboOutfits => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.rainbo_outfits_on = !tr.rainbo_outfits_on;
+            eng::enqueue(MainThreadCmd::SetRainbomizerNpcOutfits(tr.rainbo_outfits_on));
+            return Some((if tr.rainbo_outfits_on { "Rainbomizer NPC Outfits ON".into() } else { "Rainbomizer Outfits OFF".into() }, true));
+        }
+        ToggleRainboSky => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.rainbo_sky_on = !tr.rainbo_sky_on;
+            eng::enqueue(MainThreadCmd::SetRainbomizerSky(tr.rainbo_sky_on));
+            return Some((if tr.rainbo_sky_on { "Rainbomizer Disco Sky ON".into() } else { "Rainbomizer Sky OFF".into() }, true));
+        }
+        ToggleRainboTrafficColors => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.rainbo_colors_on = !tr.rainbo_colors_on;
+            eng::enqueue(MainThreadCmd::SetRainbomizerTraffic {
+                enabled: tr.rainbo_colors_on,
+                include_all: true,
+            });
+            eng::enqueue(MainThreadCmd::SetRainbomizerTrafficColors(tr.rainbo_colors_on));
+            return Some((if tr.rainbo_colors_on { "Rainbomizer Traffic + Colors ON".into() } else { "Rainbomizer Traffic OFF".into() }, true));
+        }
+        RainboSwapStreetNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::record_last_goofy_action("Rainbomizer Swap Street", MainThreadCmd::RainbomizerSwapStreetNow);
+            eng::enqueue(MainThreadCmd::RainbomizerSwapStreetNow);
+            return Some(("Scrambled nearby street vehicles & outfits!".into(), true));
+        }
+        SkyDropWhalesNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let Some(h) = eng::goofy_manifest().ped_humpback_whale.hash_if_available() else {
+                return Some(("Humpback Whale unavailable in names.json".into(), false));
+            };
+            let cmd = MainThreadCmd::SkyDropPed {
+                hash64: h,
+                count: 2,
+                height_m: 18.0,
+                role: 9,
+            };
+            eng::record_last_goofy_action("Whale Sky-Drop", cmd);
+            eng::enqueue(cmd);
+            return Some(("WHALE DROP! Dropping 2 Humpback Whales from the sky!".into(), true));
+        }
+        SkyDropWheelchairsNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let Some(h) = eng::goofy_manifest().veh_wheelchair.hash_if_available() else {
+                return Some(("Obey Wheelchair unavailable in names.json".into(), false));
+            };
+            let cmd = MainThreadCmd::SkyDropVehicles {
+                hash64: h,
+                count: 3,
+                height_m: 14.0,
+            };
+            eng::record_last_goofy_action("Wheelchair Sky-Drop", cmd);
+            eng::enqueue(cmd);
+            return Some(("WHEELCHAIR RAIN! Dropping 3 Obey Wheelchairs!".into(), true));
+        }
+        GatorSwampInvasionNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let m = eng::goofy_manifest();
+            if let Some(h) = m.ped_two_headed_gator.hash_if_available() {
+                let cmd = MainThreadCmd::SkyDropPed {
+                    hash64: h,
+                    count: 3,
+                    height_m: 12.0,
+                    role: 9,
+                };
+                eng::record_last_goofy_action("Gator Swamp Invasion", cmd);
+                eng::enqueue(cmd);
+            }
+            if let Some(h) = m.ped_mutated_croc.hash_if_available() {
+                eng::enqueue(MainThreadCmd::SkyDropPed {
+                    hash64: h,
+                    count: 2,
+                    height_m: 10.0,
+                    role: 9,
+                });
+            }
+            return Some(("SWAMP INVASION! Two-Headed Gators & Mutated Crocs incoming!".into(), true));
+        }
+        StripClubStreetPartyNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let m = eng::goofy_manifest();
+            if let Some(h) = m.ped_strip_dancer.hash_if_available() {
+                eng::enqueue(MainThreadCmd::SkyDropPed {
+                    hash64: h,
+                    count: 4,
+                    height_m: 2.5,
+                    role: 9,
+                });
+            }
+            eng::enqueue(MainThreadCmd::LaunchFireworkShow);
+            if let Some((d, c, _)) = m.anim_twerk.hashes_if_available() {
+                let cmd = MainThreadCmd::StreetFlashmobAnim {
+                    dict_hash: d,
+                    clip_hash: c,
+                    radius: 45.0,
+                    max_npcs: 28,
+                    include_player: true,
+                };
+                eng::record_last_goofy_action("Strip Club Street Party", cmd);
+                eng::enqueue(cmd);
+            }
+            return Some(("DELIGHTS STREET PARTY! Dancers + Fireworks + Twerk Mob!".into(), true));
+        }
+        SpawnGangWarNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let m = eng::goofy_manifest();
+            let ped_h = m.ped_party_redneck.hash_if_available().unwrap_or(0);
+            let cmd = MainThreadCmd::SpawnGangWarSquad {
+                hash64: ped_h,
+                weapon_hash32: 0,
+                defenders: 3,
+                attackers: 3,
+            };
+            eng::record_last_goofy_action("Gang War Shootout", cmd);
+            eng::enqueue(cmd);
+            return Some(("Spawned 3v3 Leonida Gang War shootout!".into(), true));
+        }
+        SpawnEscortConvoyNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let m = eng::goofy_manifest();
+            let veh_h = m.veh_caddy.hash_if_available().unwrap_or(0);
+            let ped_h = m.ped_bouncer.hash_if_available().unwrap_or(0);
+            let cmd = MainThreadCmd::SpawnEscortConvoy {
+                veh_hash64: veh_h,
+                ped_hash64: ped_h,
+                weapon_hash32: 0,
+            };
+            eng::record_last_goofy_action("Armed Escort Convoy", cmd);
+            eng::enqueue(cmd);
+            return Some(("Summoned Armed Escort Convoy!".into(), true));
+        }
+        ToggleWaveSurvival => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.wave_survival_on = !tr.wave_survival_on;
+            if tr.wave_survival_on {
+                eng::enqueue(MainThreadCmd::StartWaveSurvival { weapon_hash32: 0 });
+                return Some(("Wave Survival Arena STARTED!".into(), true));
+            } else {
+                eng::enqueue(MainThreadCmd::StopWaveSurvival);
+                return Some(("Wave Survival Arena STOPPED".into(), true));
+            }
+        }
+        ToggleAntiGravTraffic => {
+            let on = !eng::is_loop(hook::LOOP_ANTI_GRAV_TRAFFIC);
+            eng::set_loop(hook::LOOP_ANTI_GRAV_TRAFFIC, on);
+            return Some((if on { "Anti-Grav Floating Traffic ON".into() } else { "Anti-Grav Traffic OFF".into() }, true));
+        }
+        ToggleMayhemTraffic => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_MAYHEM_TRAFFIC);
+            eng::set_loop_ex(hook::LOOP_EX_MAYHEM_TRAFFIC, on);
+            return Some((if on { "Mayhem Pinball Traffic ON".into() } else { "Mayhem Traffic OFF".into() }, true));
+        }
+        ToggleJumpAround => {
+            let on = !eng::is_loop(hook::LOOP_JUMP_AROUND);
+            eng::set_loop(hook::LOOP_JUMP_AROUND, on);
+            return Some((if on { "Jump Around! ON".into() } else { "Jump Around OFF".into() }, true));
+        }
+        ToggleSixStarLock => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK);
+            eng::set_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK, on);
+            return Some((if on { "6-Star Chaos Lock ON!".into() } else { "6-Star Lock OFF".into() }, true));
         }
     }
     None

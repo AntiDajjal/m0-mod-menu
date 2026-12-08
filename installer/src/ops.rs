@@ -1635,7 +1635,7 @@ pub fn auto_detect_larp_dir() -> Option<PathBuf> {
 }
 
 /// Returns true if `larp.exe` is currently running (so we can warn cleanly before overwriting `dxgi.dll`).
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn is_larp_running() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -1672,7 +1672,7 @@ pub fn is_larp_running() -> bool {
     found
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub fn is_larp_running() -> bool {
     false
 }

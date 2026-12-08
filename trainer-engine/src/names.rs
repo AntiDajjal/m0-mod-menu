@@ -309,6 +309,71 @@ pub fn lookup_weapon(hash32: u32) -> Option<String> {
     guard.weapons.get(&hash32).cloned()
 }
 
+/// Finds a ped's 64-bit hash by case-insensitive display/model name (exact match first, then substring).
+pub fn find_ped_hash_by_name(query: &str) -> Option<(u64, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    if let Some((&h, e)) = guard
+        .peds
+        .iter()
+        .find(|(_, e)| e.name.to_ascii_lowercase() == q || e.model.to_ascii_lowercase() == q)
+    {
+        return Some((h, e.name.clone()));
+    }
+    guard
+        .peds
+        .iter()
+        .find(|(_, e)| {
+            e.name.to_ascii_lowercase().contains(&q) || e.model.to_ascii_lowercase().contains(&q)
+        })
+        .map(|(&h, e)| (h, e.name.clone()))
+}
+
+/// Finds a vehicle's 64-bit hash by case-insensitive display name (exact match first, then substring).
+pub fn find_vehicle_hash_by_name(query: &str) -> Option<(u64, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    if let Some((&h, name)) = guard
+        .vehicles
+        .iter()
+        .find(|(_, name)| name.to_ascii_lowercase() == q)
+    {
+        return Some((h, name.clone()));
+    }
+    guard
+        .vehicles
+        .iter()
+        .find(|(_, name)| name.to_ascii_lowercase().contains(&q))
+        .map(|(&h, name)| (h, name.clone()))
+}
+
+/// Finds a weapon's 32-bit hash by case-insensitive display name (exact match first, then substring).
+pub fn find_weapon_hash_by_name(query: &str) -> Option<(u32, String)> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    if let Some((&h, name)) = guard
+        .weapons
+        .iter()
+        .find(|(_, name)| name.to_ascii_lowercase() == q)
+    {
+        return Some((h, name.clone()));
+    }
+    guard
+        .weapons
+        .iter()
+        .find(|(_, name)| name.to_ascii_lowercase().contains(&q))
+        .map(|(&h, name)| (h, name.clone()))
+}
+
 /// Looks up a wardrobe outfit display name by its 32-bit outfit handle/hash.
 pub fn lookup_outfit(hash32: u32) -> Option<String> {
     if hash32 == 0 {

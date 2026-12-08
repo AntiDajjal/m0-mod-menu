@@ -489,6 +489,27 @@ impl BoostRenderer {
             }
         }
 
+        if m0_trainer_engine::chaos_hud_active() {
+            let snap = m0_trainer_engine::chaos_hud_snapshot();
+            if snap.enabled {
+                let (stack_dirty, chyron_dirty) = self.draw_chaos_hud_stack(state, &snap, &vg);
+                if !stack_dirty.is_empty() {
+                    cur_dirty = cur_dirty.union(stack_dirty);
+                    self.active_regions.push(OverlayRegion {
+                        rect: stack_dirty,
+                        anchor: OverlayAnchor::TopRight,
+                    });
+                }
+                if !chyron_dirty.is_empty() {
+                    cur_dirty = cur_dirty.union(chyron_dirty);
+                    self.active_regions.push(OverlayRegion {
+                        rect: chyron_dirty,
+                        anchor: OverlayAnchor::BottomLeft,
+                    });
+                }
+            }
+        }
+
         let upload = self.prev_dirty.union(cur_dirty);
         self.prev_dirty = cur_dirty;
         upload
@@ -2446,6 +2467,214 @@ impl BoostRenderer {
             false,
         );
         dirty.include(x - 10, y - 6, x + w + 10, y + h + 12);
+    }
+
+    /// Compact Vice Glass Chaos HUD stack (up to 4 active effect countdown bars) +
+    /// optional bottom-center Leonida Breaking News Chyron strip.
+    fn draw_chaos_hud_stack(
+        &mut self,
+        state: &BoostMenuState,
+        snap: &m0_trainer_engine::ChaosHudSnapshot,
+        vg: &ViceGlassTheme,
+    ) -> (DirtyRect, DirtyRect) {
+        let mut stack_dirty = DirtyRect::empty();
+        let mut chyron_dirty = DirtyRect::empty();
+        let lang = state.cfg.language;
+
+        // 1. Compact Vice Glass Chaos Stack (Top-Right, auto-offset below Telemetry HUD if both Top-Right).
+        let w = 368i32;
+        let x = CANVAS_W as i32 - w - 40;
+        let top_right_hud = state.cfg.hud_enabled && state.cfg.hud_corner == HudCorner::TopRight;
+        let y = if top_right_hud { 244 } else { 44 };
+        let slot_count = snap.slots.len().min(4);
+        let row_h = 30i32;
+        let h = 34 + (slot_count as i32) * row_h + if slot_count == 0 { 22 } else { 8 };
+
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.draw_soft_shadow(x, y, w, h, theme::RADIUS_CARD, 96);
+            c.fill_rounded_rect(x, y, w, h, theme::RADIUS_CARD, vg.glass_bg);
+            c.draw_top_accent_line(x, y, w, 2, 10, vg.grad_left, vg.grad_mid, vg.grad_right);
+            c.stroke_rounded_rect(x, y, w, h, theme::RADIUS_CARD, with_alpha(vg.accent, 118));
+        }
+
+        let hdr_lbl = i18n::tr(lang, "CHAOS ROULETTE");
+        self.draw_text_clipped(
+            x + 14,
+            y + 8,
+            x + w - 124,
+            FontKind::UiBold,
+            13,
+            hdr_lbl.as_ref(),
+            vg.accent,
+            false,
+        );
+        let next_txt = if snap.interval_secs > 0 && snap.next_roll_secs > 0.05 {
+            if lang == Language::Turkish {
+                format!("SONRAKİ {:.0}s • #{}", snap.next_roll_secs.ceil(), snap.total_rolled)
+            } else {
+                format!("NEXT {:.0}s • #{}", snap.next_roll_secs.ceil(), snap.total_rolled)
+            }
+        } else {
+            format!("#{}", snap.total_rolled)
+        };
+        self.draw_text_right(
+            x + w - 14,
+            y + 9,
+            x + 150,
+            FontKind::MonoBold,
+            11,
+            &next_txt,
+            theme::TEXT_SECONDARY,
+        );
+
+        if slot_count == 0 {
+            let idle_txt = i18n::tr(lang, "Waiting for next roll...");
+            self.draw_text_clipped(
+                x + 14,
+                y + 32,
+                x + w - 14,
+                FontKind::UiRegular,
+                12,
+                idle_txt.as_ref(),
+                theme::TEXT_MUTED,
+                false,
+            );
+        } else {
+            for (i, slot) in snap.slots.iter().take(4).enumerate() {
+                let ry = y + 32 + (i as i32) * row_h;
+                let frac = (slot.remaining_secs / slot.total_secs.max(1.0)).clamp(0.0, 1.0);
+                let bar_w = w - 24;
+                let fill_w = ((bar_w as f32) * frac).round() as i32;
+                let bar_col = if slot.is_instant {
+                    vg.grad_right
+                } else if i % 2 == 0 {
+                    vg.accent
+                } else {
+                    vg.grad_mid
+                };
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.fill_rounded_rect(
+                        x + 12,
+                        ry,
+                        bar_w,
+                        24,
+                        6,
+                        Rgba {
+                            r: 18,
+                            g: 22,
+                            b: 34,
+                            a: 195,
+                        },
+                    );
+                    if fill_w > 3 {
+                        c.fill_rounded_rect(
+                            x + 12,
+                            ry,
+                            fill_w.min(bar_w),
+                            24,
+                            6,
+                            with_alpha(bar_col, 88),
+                        );
+                    }
+                    c.stroke_rounded_rect(x + 12, ry, bar_w, 24, 6, with_alpha(bar_col, 108));
+                }
+                let eff_lbl = i18n::tr(lang, slot.label.as_str());
+                self.draw_text_clipped(
+                    x + 20,
+                    ry + 4,
+                    x + w - 74,
+                    FontKind::UiBold,
+                    12,
+                    eff_lbl.as_ref(),
+                    theme::TEXT_PRIMARY,
+                    false,
+                );
+                let rem_txt = if slot.is_instant {
+                    if lang == Language::Turkish {
+                        "ANLIK".to_owned()
+                    } else {
+                        "BURST".to_owned()
+                    }
+                } else {
+                    format!("{:.0}s", slot.remaining_secs.ceil())
+                };
+                self.draw_text_right(
+                    x + w - 20,
+                    ry + 5,
+                    x + w - 78,
+                    FontKind::MonoBold,
+                    11,
+                    &rem_txt,
+                    bar_col,
+                );
+            }
+        }
+        stack_dirty.include(x - 10, y - 8, x + w + 10, y + h + 12);
+
+        // 2. Optional Leonida Breaking News Chyron Strip (Bottom-Center, zero HUD overlap).
+        if snap.news_chyron && !snap.headline.is_empty() {
+            let cw = 860i32;
+            let ch = 34i32;
+            let cx = (CANVAS_W as i32 - cw) / 2;
+            let cy = CANVAS_H as i32 - ch - 26;
+            let pill_w = 132i32;
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.draw_soft_shadow(cx, cy, cw, ch, theme::RADIUS_CARD, 96);
+                c.fill_rounded_rect(cx, cy, cw, ch, theme::RADIUS_CARD, vg.glass_bg);
+                c.fill_rounded_rect(
+                    cx + 4,
+                    cy + 4,
+                    pill_w,
+                    ch - 8,
+                    6,
+                    Rgba {
+                        r: 220,
+                        g: 32,
+                        b: 82,
+                        a: 232,
+                    },
+                );
+                c.stroke_rounded_rect(
+                    cx,
+                    cy,
+                    cw,
+                    ch,
+                    theme::RADIUS_CARD,
+                    with_alpha(vg.grad_right, 130),
+                );
+            }
+            let badge_txt = if lang == Language::Turkish {
+                "LEONİDA HABER"
+            } else {
+                "LEONIDA NEWS"
+            };
+            self.draw_text_clipped(
+                cx + 12,
+                cy + 9,
+                cx + pill_w,
+                FontKind::MonoBold,
+                11,
+                badge_txt,
+                theme::TEXT_PRIMARY,
+                false,
+            );
+            self.draw_text_clipped(
+                cx + pill_w + 16,
+                cy + 8,
+                cx + cw - 14,
+                FontKind::UiBold,
+                13,
+                &snap.headline,
+                theme::TEXT_PRIMARY,
+                false,
+            );
+            chyron_dirty.include(cx - 10, cy - 8, cx + cw + 10, cy + ch + 10);
+        }
+
+        (stack_dirty, chyron_dirty)
     }
 
     fn blit_premul_image_alpha(

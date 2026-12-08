@@ -486,6 +486,7 @@ pub fn has_overlay_to_draw() -> bool {
         || ANIMATING_MIRROR.load(Ordering::Acquire)
         || HUD_ENABLED_MIRROR.load(Ordering::Acquire)
         || TOAST_ACTIVE_MIRROR.load(Ordering::Acquire)
+        || m0_trainer_engine::chaos_hud_active()
         || NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed) != 0
 }
 
@@ -696,13 +697,15 @@ pub fn record_present_overlay(
     let animating = rt.renderer.is_animating();
     ANIMATING_MIRROR.store(animating || (menu_visible && !rt.menu.open), Ordering::Release);
 
-    let want_draw = menu_visible || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some();
+    let chaos_hud = m0_trainer_engine::chaos_hud_active();
+    let want_draw =
+        menu_visible || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some() || chaos_hud;
     if !want_draw {
         return false;
     }
 
-    let hud_tick =
-        rt.menu.cfg.hud_enabled && rt.last_hud_redraw.elapsed() >= Duration::from_millis(200);
+    let hud_tick = (rt.menu.cfg.hud_enabled || chaos_hud)
+        && rt.last_hud_redraw.elapsed() >= Duration::from_millis(if chaos_hud { 100 } else { 200 });
     // Gentle 20Hz live pulse refresh when the inspector LIVE badge is visible; full frame-rate when animating!
     let live_pulse_tick = rt.menu.open
         && rt.menu.cfg.show_impact_card
@@ -1245,6 +1248,7 @@ fn input_poll_loop() {
     ];
     let mut prev_open_down = false;
     let mut prev_f4_down = false;
+    let mut prev_f5_down = false;
     let mut prev_f6_down = false;
     let mut prev_nav_down = [false; 22];
     let mut hold_since: [Option<Instant>; 22] = [None; 22];
@@ -1261,6 +1265,7 @@ fn input_poll_loop() {
         if !is_our_process_foreground() {
             prev_open_down = false;
             prev_f4_down = false;
+            prev_f5_down = false;
             prev_f6_down = false;
             prev_nav_down = [false; 22];
             prev_pad_chord = false;
@@ -1274,19 +1279,46 @@ fn input_poll_loop() {
 
         let trainer_vk = trainer_key_vk();
         let f4_down = raw_key_down(trainer_vk as i32);
-        if f4_down && !prev_f4_down && !ctrl_down && !alt_down && !shift_down {
-            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-            rt.menu.toggle_trainer();
-            sync_mirrors(&rt.menu);
+        if f4_down && !prev_f4_down && !alt_down && !shift_down {
+            if ctrl_down {
+                // Ctrl + F4: Instant Chaos Roll (works even while menu is closed!)
+                let (msg, ok) = trainer_ui::trainer_quick_chaos_roll();
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.menu.push_toast(msg, ok);
+                rt.menu.dirty_ui = true;
+                sync_mirrors(&rt.menu);
+            } else {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.menu.toggle_trainer();
+                sync_mirrors(&rt.menu);
+            }
         }
         prev_f4_down = f4_down;
 
-        let waypoint_vk = waypoint_key_vk();
-        let f6_down = waypoint_vk != 0 && raw_key_down(waypoint_vk as i32);
-        if f6_down && !prev_f6_down && !ctrl_down && !alt_down && !shift_down {
-            let (msg, ok) = trainer_ui::trainer_quick_waypoint();
+        // Ctrl + F5: 1-Click Panic Sober-Up (strictly requires Ctrl so bare Larp F5 is NEVER touched!)
+        let f5_down = raw_key_down(0x74);
+        if f5_down && !prev_f5_down && ctrl_down && !alt_down && !shift_down {
+            let (msg, ok) = trainer_ui::trainer_quick_sober_up();
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             rt.menu.push_toast(msg, ok);
+            rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        prev_f5_down = f5_down;
+
+        let waypoint_vk = waypoint_key_vk();
+        let f6_down = waypoint_vk != 0 && raw_key_down(waypoint_vk as i32);
+        if f6_down && !prev_f6_down && !alt_down && !shift_down {
+            let (msg, ok) = if ctrl_down {
+                // Ctrl + F6: Repeat Last Goofy Action
+                trainer_ui::trainer_quick_repeat_last_goofy()
+            } else {
+                trainer_ui::trainer_quick_waypoint()
+            };
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.push_toast(msg, ok);
+            rt.menu.dirty_ui = true;
             sync_mirrors(&rt.menu);
         }
         prev_f6_down = f6_down;

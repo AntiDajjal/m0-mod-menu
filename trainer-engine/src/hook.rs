@@ -146,6 +146,13 @@ pub const LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER: u64 = 1 << 48;
 pub const LOOP_EX_UNLOCK_CASH_CAPS: u64 = 1 << 49;
 pub const LOOP_EX_SUPER_PUNCH: u64 = 1 << 50;
 pub const LOOP_EX_TELEKINESIS: u64 = 1 << 51;
+// M0 v1.6.0 Leonida Goofy & Shady Engine loops
+pub const LOOP_EX_SUPER_HOT: u64 = 1 << 52;
+pub const LOOP_EX_TRIP_ACID: u64 = 1 << 53;
+pub const LOOP_EX_TRIP_LEAN: u64 = 1 << 54;
+pub const LOOP_EX_TRIP_BATH_SALTS: u64 = 1 << 55;
+pub const LOOP_EX_STREET_VOCAL_CHAOS: u64 = 1 << 56;
+pub const LOOP_EX_AUTO_SOBER_GUARD: u64 = 1 << 57;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -792,6 +799,37 @@ pub enum MainThreadCmd {
     SetWindSpeed(Option<f32>),
     /// v3.1.6 Schema v36: Live Wind Direction override (`Some(0..360 deg)`) or `None` for instant vanilla restore!
     SetWindDirection(Option<f32>),
+    // M0 v1.6.0 Leonida Goofy & Shady Engine commands
+    SkyDropPed {
+        hash64: u64,
+        count: u8,
+        height_m: f32,
+        role: u8,
+    },
+    SkyDropVehicles {
+        hash64: u64,
+        count: u8,
+        height_m: f32,
+    },
+    StreetFlashmobAnim {
+        dict_hash: u32,
+        clip_hash: u32,
+        radius: f32,
+        max_npcs: u32,
+        include_player: bool,
+    },
+    SpawnCursedRide(crate::goofy::CursedRideConfig),
+    ApplyFreakBodyPreset(u8),
+    SetChaosRoulette {
+        enabled: bool,
+        interval_secs: u16,
+        max_slots: u8,
+    },
+    RollChaosEffectNow,
+    TriggerChaosEffect(crate::goofy::ChaosEffectId),
+    SetChaosNewsChyron(bool),
+    SetAutoSoberGuard(bool),
+    SoberUpAndResetGoofy,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -7241,6 +7279,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
         || ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0
         || HAS_DEFERRED_DESTROY_PEDS.load(Ordering::Relaxed)
+        || HAS_GOOFY_ACTIVE.load(Ordering::Relaxed)
         || (R3_RANDOM_VOICE_ON.load(Ordering::Relaxed)
             && !BRIDGE.menu_open.load(Ordering::Relaxed)
             && ((BRIDGE.pad_buttons.load(Ordering::Relaxed) & PAD_R3) != 0
@@ -8786,6 +8825,7 @@ fn step_extra_powers_and_photo_freeze(
     }
     step_ghost_vehicle_preview(base, rvas, menu_open);
     step_dolly_camera();
+    step_goofy_systems(base, rvas, tick, loops_ex);
     if WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed) && tick % 25 == 0 {
         step_wave_survival(base, rvas, tick);
     }
@@ -11014,6 +11054,63 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SetWindDirection(deg_opt) => {
             apply_wind_direction(base, rvas, deg_opt);
         }
+        MainThreadCmd::SkyDropPed {
+            hash64,
+            count,
+            height_m,
+            role,
+        } => {
+            apply_sky_drop_ped(base, rvas, hash64, count, height_m, role);
+        }
+        MainThreadCmd::SkyDropVehicles {
+            hash64,
+            count,
+            height_m,
+        } => {
+            apply_sky_drop_vehicles(base, rvas, hash64, count, height_m);
+        }
+        MainThreadCmd::StreetFlashmobAnim {
+            dict_hash,
+            clip_hash,
+            radius,
+            max_npcs,
+            include_player,
+        } => {
+            apply_street_flashmob_anim(base, rvas, dict_hash, clip_hash, radius, max_npcs, include_player);
+        }
+        MainThreadCmd::SpawnCursedRide(cfg) => {
+            apply_spawn_cursed_ride(base, rvas, cfg);
+        }
+        MainThreadCmd::ApplyFreakBodyPreset(preset) => {
+            apply_freak_body_preset_cmd(base, rvas, preset);
+        }
+        MainThreadCmd::SetChaosRoulette {
+            enabled,
+            interval_secs,
+            max_slots,
+        } => {
+            apply_set_chaos_roulette(base, rvas, enabled, interval_secs, max_slots);
+        }
+        MainThreadCmd::RollChaosEffectNow => {
+            apply_roll_chaos_effect_now(base, rvas);
+        }
+        MainThreadCmd::TriggerChaosEffect(effect) => {
+            apply_trigger_chaos_effect(base, rvas, effect);
+        }
+        MainThreadCmd::SetChaosNewsChyron(on) => {
+            apply_set_chaos_news_chyron(on);
+        }
+        MainThreadCmd::SetAutoSoberGuard(on) => {
+            GOOFY_AUTO_SOBER_GUARD.store(on, Ordering::Release);
+            if on {
+                LOOP_MASK_EX.fetch_or(LOOP_EX_AUTO_SOBER_GUARD, Ordering::AcqRel);
+            } else {
+                LOOP_MASK_EX.fetch_and(!LOOP_EX_AUTO_SOBER_GUARD, Ordering::AcqRel);
+            }
+        }
+        MainThreadCmd::SoberUpAndResetGoofy => {
+            apply_sober_up_and_reset_goofy(base, rvas);
+        }
     }
 }
 
@@ -11232,7 +11329,8 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     VEH_SLAM_Z_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LOD_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
 
-    // 1. Stop Rainbomizer, Telekinesis, Zombie Apocalypse, Ped Riot, Freeze World, Ghost Preview & Weapon Mods cleanly.
+    // 1. Stop Goofy/Chaos Engine, Rainbomizer, Telekinesis, Zombie Apocalypse, Ped Riot, Freeze World, Ghost Preview & Weapon Mods cleanly.
+    apply_sober_up_and_reset_goofy(base, rvas);
     release_gravity_gun_target();
     release_telekinesis_target();
     apply_set_rainbomizer_traffic(base, rvas, false, false);
@@ -17410,6 +17508,25 @@ fn configure_ped_role(
         if tc > 0x10000 {
             DIAG_PED_TASK_COMP.store(tc, Ordering::Relaxed);
         }
+    }
+    if role == 9 {
+        // M0 Goofy Managed SkyDrop / Chaos Ped: track in ManagedEntityRing (32 cap) and evict oldest cleanly!
+        if invincible {
+            call_damage_proof(base, rvas, npc, true);
+        }
+        if let Ok(mut ring) = GOOFY_ENTITY_RING.try_lock()
+            && let Some(evicted) = ring.push(crate::goofy::ManagedEntityKind::Ped, npc, "skydrop_ped")
+        {
+            match evicted.kind {
+                crate::goofy::ManagedEntityKind::Ped => {
+                    schedule_deferred_ped_destroy(base, rvas, evicted.ptr, 20);
+                }
+                crate::goofy::ManagedEntityKind::Vehicle => {
+                    let _ = destroy_vehicle_safe(base, rvas, evicted.ptr);
+                }
+            }
+        }
+        return;
     }
     if role == 0 {
         if invincible {
@@ -40216,6 +40333,1176 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
         pend.ticks_left -= 1;
         st.pending = Some(pend);
     }
+}
+
+// =================================================================================================
+// M0 v1.6.0: Leonida Chaos & Goofy Engine Main-Thread Glue (`trainer-engine/src/goofy/`)
+// =================================================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct PendingFlashmobJob {
+    params: PlayAnimParams,
+    radius: f32,
+    max_npcs: u32,
+    include_player: bool,
+    ticks_left: u16,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingSkyVehJob {
+    hash64: u64,
+    offset_fwd: f32,
+    offset_right: f32,
+    height_m: f32,
+    waiting_prev_veh: Option<u64>,
+    settle_ticks: u16,
+}
+
+static HAS_GOOFY_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GOOFY_CHAOS_HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GOOFY_AUTO_SOBER_GUARD: AtomicBool = AtomicBool::new(true);
+static GOOFY_PREV_LOOP_BITS: AtomicU64 = AtomicU64::new(0);
+static GOOFY_WAS_DEAD: AtomicBool = AtomicBool::new(false);
+static GOOFY_MANAGED_COUNT: AtomicU32 = AtomicU32::new(0);
+
+static GOOFY_ARBITRATOR: Mutex<crate::goofy::EffectArbitrator> =
+    Mutex::new(crate::goofy::EffectArbitrator::new());
+static GOOFY_ENTITY_RING: Mutex<crate::goofy::ManagedEntityRing> =
+    Mutex::new(crate::goofy::ManagedEntityRing::new());
+static GOOFY_CHAOS: Mutex<Option<crate::goofy::ChaosScheduler>> = Mutex::new(None);
+static GOOFY_CHAOS_HUD_CACHE: Mutex<Option<crate::goofy::ChaosHudSnapshot>> = Mutex::new(None);
+static GOOFY_PENDING_VEH_SETUP: Mutex<crate::goofy::PendingVehicleSetupQueue> =
+    Mutex::new(crate::goofy::PendingVehicleSetupQueue::new());
+static GOOFY_PENDING_FLASHMOB: Mutex<Option<PendingFlashmobJob>> = Mutex::new(None);
+static GOOFY_PENDING_SKY_VEH: Mutex<VecDeque<PendingSkyVehJob>> = Mutex::new(VecDeque::new());
+static GOOFY_SUPER_HOT_PREV_POS: Mutex<Option<[f32; 3]>> = Mutex::new(None);
+static GOOFY_LAST_TICK_INSTANT: Mutex<Option<Instant>> = Mutex::new(None);
+
+const GOOFY_TRACKED_EX_MASK: u64 = LOOP_EX_SUPER_HOT
+    | LOOP_EX_TRIP_ACID
+    | LOOP_EX_TRIP_LEAN
+    | LOOP_EX_TRIP_BATH_SALTS
+    | LOOP_EX_STREET_VOCAL_CHAOS;
+
+/// Fast lock-free check for `render.rs` / `on_present_d3d12`: `true` whenever Chaos HUD should render.
+#[inline]
+pub fn chaos_hud_active() -> bool {
+    GOOFY_CHAOS_HUD_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Returns the latest Vice Glass Chaos HUD stack snapshot (up to 4 bars + Leonida News headline).
+pub fn chaos_hud_snapshot() -> crate::goofy::ChaosHudSnapshot {
+    GOOFY_CHAOS_HUD_CACHE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Returns whether Auto-Sober on Wasted/Cutscene guard is enabled (default: `true`).
+#[inline]
+pub fn is_auto_sober_guard_enabled() -> bool {
+    GOOFY_AUTO_SOBER_GUARD.load(Ordering::Acquire)
+}
+
+/// Returns number of live entities currently tracked in `ManagedEntityRing` (`0..=32`).
+#[inline]
+pub fn goofy_managed_entity_count() -> u32 {
+    GOOFY_MANAGED_COUNT.load(Ordering::Relaxed)
+}
+
+fn sync_goofy_active_flag(loops_ex: u64) {
+    let any_loop = (loops_ex & GOOFY_TRACKED_EX_MASK) != 0
+        || GOOFY_PREV_LOOP_BITS.load(Ordering::Relaxed) != 0;
+    let chaos_on = GOOFY_CHAOS_HUD_ACTIVE.load(Ordering::Relaxed);
+    let arb_on = GOOFY_ARBITRATOR
+        .try_lock()
+        .map(|a| a.any_active())
+        .unwrap_or(false);
+    let pending_veh = GOOFY_PENDING_VEH_SETUP
+        .try_lock()
+        .map(|q| !q.is_empty())
+        .unwrap_or(false);
+    let pending_fm = GOOFY_PENDING_FLASHMOB
+        .try_lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false);
+    let pending_sky = GOOFY_PENDING_SKY_VEH
+        .try_lock()
+        .map(|q| !q.is_empty())
+        .unwrap_or(false);
+    let ring_cleanup = GOOFY_ENTITY_RING
+        .try_lock()
+        .map(|r| r.pending_cleanup_len() > 0)
+        .unwrap_or(false);
+    HAS_GOOFY_ACTIVE.store(
+        any_loop || chaos_on || arb_on || pending_veh || pending_fm || pending_sky || ring_cleanup,
+        Ordering::Release,
+    );
+}
+
+fn publish_chaos_hud(sched: &crate::goofy::ChaosScheduler) {
+    let snap = sched.hud_snapshot();
+    GOOFY_CHAOS_HUD_ACTIVE.store(snap.enabled, Ordering::Release);
+    if let Ok(mut cache) = GOOFY_CHAOS_HUD_CACHE.try_lock() {
+        *cache = Some(snap);
+    }
+}
+
+fn live_sky_baseline() -> Option<[f32; 3]> {
+    if SKY_COLOR_ACTIVE.load(Ordering::Acquire) {
+        Some([
+            f32::from_bits(SKY_COLOR_R_BITS.load(Ordering::Relaxed)),
+            f32::from_bits(SKY_COLOR_G_BITS.load(Ordering::Relaxed)),
+            f32::from_bits(SKY_COLOR_B_BITS.load(Ordering::Relaxed)),
+        ])
+    } else {
+        None
+    }
+}
+
+fn live_fov_baseline() -> f32 {
+    if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_CAM_FOV_LOCK) != 0 {
+        f32::from_bits(CAM_FOV_OVERRIDE_BITS.load(Ordering::Relaxed))
+    } else {
+        0.0
+    }
+}
+
+fn live_timescale_baseline() -> f32 {
+    let t = f32::from_bits(TIME_SCALE_TARGET_BITS.load(Ordering::Relaxed));
+    if t.is_finite() && t > 0.05 { t } else { 1.0 }
+}
+
+fn live_scale_baseline() -> f32 {
+    let s = f32::from_bits(BODY_SCALE_BITS.load(Ordering::Relaxed));
+    if s.is_finite() && s > 0.1 { s } else { 1.0 }
+}
+
+fn apply_resolved_channels(
+    base: u64,
+    rvas: &RvaTable,
+    resolved: crate::goofy::ResolvedChannels,
+) {
+    if let Some(sky) = resolved.sky {
+        match sky {
+            Some(rgb) => apply_sky_color(true, rgb),
+            None => apply_sky_color(false, [0.0, 0.0, 0.0]),
+        }
+    }
+    if let Some(fov) = resolved.fov {
+        apply_camera_fov(base, rvas, fov);
+    }
+    if let Some(ts) = resolved.time_scale {
+        apply_time_scale(base, rvas, ts);
+    }
+    if let Some(grav) = resolved.gravity {
+        apply_world_gravity(base, rvas, grav);
+    }
+    if let Some(sc) = resolved.scale {
+        BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+        apply_player_scale(base, rvas, sc);
+    }
+    if let Some(preset) = resolved.morph_preset {
+        apply_freak_body_morphs_only(base, rvas, preset);
+    }
+}
+
+/// Checks upward Z-clearance via synchronous `worldprobe_raycast_camera` so sky-dropped whales
+/// and wheelchairs never get stuck inside low-ceiling interiors!
+fn compute_sky_drop_clearance_height(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    origin: [f32; 3],
+    requested_height: f32,
+) -> f32 {
+    let want = requested_height.clamp(2.5, 45.0);
+    let ray_start = [origin[0], origin[1], origin[2] + 1.2];
+    if let Some((hit_pt, _)) =
+        worldprobe_raycast_camera(base, rvas, ped, ray_start, [0.0, 0.0, 1.0], want + 2.5)
+    {
+        let clearance = (hit_pt[2] - origin[2]).max(0.0);
+        if clearance < 6.0 {
+            // Indoors / low ceiling detected: reroute cleanly to ground-level offset ahead!
+            return 0.35;
+        }
+        return (clearance - 2.5).clamp(2.0, want);
+    }
+    want
+}
+
+fn drain_goofy_entity_cleanup(base: u64, rvas: &RvaTable) {
+    let to_clean = match GOOFY_ENTITY_RING.try_lock() {
+        Ok(mut ring) => {
+            GOOFY_MANAGED_COUNT.store(ring.len() as u32, Ordering::Relaxed);
+            ring.take_pending_cleanup()
+        }
+        Err(_) => return,
+    };
+    for ent in to_clean {
+        match ent.kind {
+            crate::goofy::ManagedEntityKind::Ped => {
+                schedule_deferred_ped_destroy(base, rvas, ent.ptr, 20);
+            }
+            crate::goofy::ManagedEntityKind::Vehicle => {
+                let _ = destroy_vehicle_safe(base, rvas, ent.ptr);
+            }
+        }
+    }
+}
+
+fn apply_sky_drop_ped(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    count: u8,
+    height_m: f32,
+    role: u8,
+) {
+    if hash64 == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((right, fwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (aim_right, aim_fwd) = trainer::read_camera_mat34(base, rvas)
+        .filter(|(_, cf, _, _)| cf[0].hypot(cf[1]) > 0.05)
+        .map(|(cr, cf, _, _)| (cr, cf))
+        .unwrap_or((right, fwd));
+    let flen = aim_fwd[0].hypot(aim_fwd[1]).max(0.001);
+    let fx = aim_fwd[0] / flen;
+    let fy = aim_fwd[1] / flen;
+    let rlen = aim_right[0].hypot(aim_right[1]).max(0.001);
+    let rx = aim_right[0] / rlen;
+    let ry = aim_right[1] / rlen;
+
+    let safe_h = compute_sky_drop_clearance_height(base, rvas, ped, ppos, height_m);
+    let n = count.clamp(1, 6);
+    let spawn_role = if role == 0 { 9 } else { role };
+    if let Ok(mut q) = PED_SPAWN_QUEUE.try_lock() {
+        for i in 0..n {
+            let spread = (i as f32 - (n as f32 - 1.0) * 0.5) * 3.4;
+            let dist = 10.5 + (i % 2) as f32 * 3.0;
+            let z_off = if safe_h <= 1.0 {
+                0.35
+            } else {
+                safe_h + (i as f32) * 2.2
+            };
+            q.push_back(QueuedPedSpawn {
+                hash64,
+                role: spawn_role,
+                weapon_hash32: 0,
+                invincible: false,
+                add_to_spooner: false,
+                offset_override: Some([
+                    fx * dist + rx * spread,
+                    fy * dist + ry * spread,
+                    z_off,
+                ]),
+                escort_seat: None,
+            });
+        }
+        HAS_PED_SPAWN_QUEUE.store(true, Ordering::Release);
+        HAS_GOOFY_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn apply_sky_drop_vehicles(base: u64, rvas: &RvaTable, hash64: u64, count: u8, height_m: f32) {
+    if hash64 == 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let safe_h = compute_sky_drop_clearance_height(base, rvas, ped, ppos, height_m);
+    let n = count.clamp(1, 4);
+    if let Ok(mut q) = GOOFY_PENDING_SKY_VEH.try_lock() {
+        for i in 0..n {
+            let spread = (i as f32 - (n as f32 - 1.0) * 0.5) * 4.2;
+            let dist = 11.5 + (i as f32) * 2.5;
+            q.push_back(PendingSkyVehJob {
+                hash64,
+                offset_fwd: dist,
+                offset_right: spread,
+                height_m: safe_h + (i as f32) * 2.5,
+                waiting_prev_veh: None,
+                settle_ticks: 0,
+            });
+        }
+        HAS_GOOFY_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_sky_drop_vehicles(base: u64, rvas: &RvaTable) {
+    let mut job = match GOOFY_PENDING_SKY_VEH.try_lock() {
+        Ok(mut q) => match q.pop_front() {
+            Some(j) => j,
+            None => return,
+        },
+        Err(_) => return,
+    };
+
+    if let Some(prev_veh) = job.waiting_prev_veh {
+        let cur = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+        if cur > 0x10000
+            && cur != prev_veh
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, cur)
+        {
+            if let Some(ped) = read_local_ped(base, rvas)
+                && let Some((right, fwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+            {
+                let flen = fwd[0].hypot(fwd[1]).max(0.001);
+                let fx = fwd[0] / flen;
+                let fy = fwd[1] / flen;
+                let rlen = right[0].hypot(right[1]).max(0.001);
+                let rx = right[0] / rlen;
+                let ry = right[1] / rlen;
+                let drop_pos = [
+                    ppos[0] + fx * job.offset_fwd + rx * job.offset_right,
+                    ppos[1] + fy * job.offset_fwd + ry * job.offset_right,
+                    ppos[2] + job.height_m,
+                ];
+                let _ = teleport_entity_native(base, rvas, cur, drop_pos, None, false);
+                set_entity_velocity_native(base, rvas, cur, [0.0, 0.0, -3.5]);
+            }
+            if let Ok(mut ring) = GOOFY_ENTITY_RING.try_lock() {
+                let _ = ring.push(crate::goofy::ManagedEntityKind::Vehicle, cur, "skydrop_veh");
+                GOOFY_MANAGED_COUNT.store(ring.len() as u32, Ordering::Relaxed);
+            }
+            return;
+        }
+        if job.settle_ticks > 1 {
+            job.settle_ticks -= 1;
+            if let Ok(mut q) = GOOFY_PENDING_SKY_VEH.try_lock() {
+                q.push_front(job);
+            }
+        }
+        return;
+    }
+
+    // Start the next vehicle spawn once any prior spawn pipeline is free.
+    if HAS_PENDING_SPAWN.load(Ordering::Relaxed) || HAS_PENDING_VEH_DROP.load(Ordering::Relaxed) {
+        if let Ok(mut q) = GOOFY_PENDING_SKY_VEH.try_lock() {
+            q.push_front(job);
+        }
+        return;
+    }
+    let prev = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+    start_vehicle_spawn(base, rvas, job.hash64, true, false);
+    job.waiting_prev_veh = Some(prev);
+    job.settle_ticks = 70;
+    if let Ok(mut q) = GOOFY_PENDING_SKY_VEH.try_lock() {
+        q.push_front(job);
+    }
+}
+
+fn dispatch_flashmob_now(base: u64, rvas: &RvaTable, job: &PendingFlashmobJob) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if job.include_player {
+        let _ = dispatch_scripted_anim_now(base, rvas, ped, &job.params);
+    }
+    let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let cap = (job.max_npcs as usize).clamp(1, 28);
+    let nearby = trainer::find_nearby_entities_in_pool(
+        base,
+        rvas,
+        rvas.ped_pool,
+        ppos,
+        job.radius.clamp(8.0, 90.0),
+        &[ped],
+        cap,
+    );
+    for (_, npc) in nearby {
+        let _ = dispatch_scripted_anim_now(base, rvas, npc, &job.params);
+    }
+}
+
+fn apply_street_flashmob_anim(
+    base: u64,
+    rvas: &RvaTable,
+    dict_hash: u32,
+    clip_hash: u32,
+    radius: f32,
+    max_npcs: u32,
+    include_player: bool,
+) {
+    if dict_hash == 0 || clip_hash == 0 || rvas.fn_task_play_anim == 0 {
+        return;
+    }
+    let job = PendingFlashmobJob {
+        params: PlayAnimParams::new(dict_hash, clip_hash, true, false, false),
+        radius,
+        max_npcs,
+        include_player,
+        ticks_left: 150,
+    };
+    if ensure_clip_dict_ready(base, rvas, dict_hash) {
+        dispatch_flashmob_now(base, rvas, &job);
+    } else if let Ok(mut slot) = GOOFY_PENDING_FLASHMOB.try_lock() {
+        *slot = Some(job);
+        HAS_GOOFY_ACTIVE.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_flashmob(base: u64, rvas: &RvaTable) {
+    let mut job = match GOOFY_PENDING_FLASHMOB.try_lock() {
+        Ok(mut slot) => match slot.take() {
+            Some(j) => j,
+            None => return,
+        },
+        Err(_) => return,
+    };
+    if ensure_clip_dict_ready(base, rvas, job.params.clip_dict_hash) {
+        dispatch_flashmob_now(base, rvas, &job);
+    } else if job.ticks_left > 1 {
+        job.ticks_left -= 1;
+        if let Ok(mut slot) = GOOFY_PENDING_FLASHMOB.try_lock() {
+            *slot = Some(job);
+        }
+    }
+}
+
+fn apply_spawn_cursed_ride(base: u64, rvas: &RvaTable, cfg: crate::goofy::CursedRideConfig) {
+    if cfg.hash64 == 0 {
+        return;
+    }
+    let prev_veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+    if let Ok(mut q) = GOOFY_PENDING_VEH_SETUP.try_lock() {
+        let _ = q.enqueue(prev_veh, cfg);
+    }
+    HAS_GOOFY_ACTIVE.store(true, Ordering::Release);
+    start_vehicle_spawn(base, rvas, cfg.hash64, true, true);
+}
+
+fn step_pending_cursed_ride_setup(base: u64, rvas: &RvaTable) {
+    let settled = {
+        let cand = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+        if cand > 0x10000
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, cand)
+        {
+            Some(cand)
+        } else {
+            None
+        }
+    };
+    let ready = match GOOFY_PENDING_VEH_SETUP.try_lock() {
+        Ok(mut q) => q.poll_tick(settled),
+        Err(_) => return,
+    };
+    let Some((veh, cfg)) = ready else {
+        return;
+    };
+    if let Ok(mut ring) = GOOFY_ENTITY_RING.try_lock() {
+        let _ = ring.push(crate::goofy::ManagedEntityKind::Vehicle, veh, "cursed_ride");
+        GOOFY_MANAGED_COUNT.store(ring.len() as u32, Ordering::Relaxed);
+    }
+    let plate = cfg.plate_str();
+    if !plate.is_empty() {
+        let _ = apply_vehicle_plate_text_on(base, rvas, veh, plate);
+    }
+    if cfg.power_mult > 1.01 {
+        set_veh_power_mult(cfg.power_mult);
+        LOOP_MASK.fetch_or(LOOP_VEH_POWER, Ordering::AcqRel);
+    }
+    if cfg.rainbow_paint {
+        LOOP_MASK.fetch_or(LOOP_VEH_RAINBOW, Ordering::AcqRel);
+    }
+    if cfg.rainbow_neon {
+        apply_vehicle_neon_enabled(base, rvas, true);
+        apply_vehicle_neon_channels(base, rvas, [true; 4]);
+        LOOP_MASK.fetch_or(LOOP_VEH_RAINBOW_NEON, Ordering::AcqRel);
+    }
+    if cfg.horn_boost {
+        LOOP_MASK.fetch_or(LOOP_VEH_HORN_BOOST, Ordering::AcqRel);
+    }
+    if cfg.car_jump {
+        LOOP_MASK.fetch_or(LOOP_VEH_CAR_JUMP, Ordering::AcqRel);
+    }
+    if cfg.ramp_plow {
+        LOOP_MASK.fetch_or(LOOP_VEH_RAMP_PLOW, Ordering::AcqRel);
+    }
+    if cfg.drive_water {
+        LOOP_MASK.fetch_or(LOOP_VEH_DRIVE_ON_WATER, Ordering::AcqRel);
+    }
+    if cfg.drift_ice {
+        apply_vehicle_drift_mode(base, rvas, true);
+        apply_vehicle_grip_mult(base, rvas, 0.25);
+    }
+}
+
+fn apply_freak_body_morphs_only(base: u64, rvas: &RvaTable, preset: u8) {
+    reset_body_morphs(base, rvas);
+    let morphs = crate::names::body_morphs();
+    let set_matching = |needle: &str, val: f32| {
+        let q = needle.to_ascii_lowercase();
+        for m in &morphs {
+            if m.name.to_ascii_lowercase().contains(&q) {
+                apply_granular_body_morph(base, rvas, m.expr_hash, val, false);
+            }
+        }
+    };
+    match preset {
+        0 => {
+            apply_ped_height_cm(base, rvas, 180);
+        }
+        1 => {
+            // Gigachad / Johnny Bravo
+            set_matching("shoulders", 1.5);
+            set_matching("chest", 1.5);
+            set_matching("biceps", 1.5);
+            set_matching("forearms muscle", 1.5);
+            set_matching("neck", 1.35);
+            set_matching("lats", 1.5);
+            set_matching("abs", 1.5);
+            set_matching("waist", -0.9);
+            set_matching("belly", -0.8);
+        }
+        2 => {
+            // Absolute Unit (Balloon)
+            set_matching("belly", 1.5);
+            set_matching("waist", 1.5);
+            set_matching("hips width", 1.5);
+            set_matching("buttocks size", 1.5);
+            set_matching("buttocks weight", 1.5);
+            set_matching("thighs weight", 1.5);
+            set_matching("upper arms weight", 1.5);
+            set_matching("chest weight", 1.5);
+        }
+        3 => {
+            // Slenderman / Noodle
+            set_matching("belly", -1.0);
+            set_matching("waist", -1.0);
+            set_matching("hips width", -1.0);
+            set_matching("thighs weight", -1.0);
+            set_matching("upper arms weight", -1.0);
+            set_matching("shoulders width", -0.8);
+            apply_ped_height_cm(base, rvas, 220);
+        }
+        4 => {
+            // Tiny Ant-Man Goblin
+            apply_ped_height_cm(base, rvas, 140);
+        }
+        5 => {
+            // Giant Titan
+            set_matching("shoulders", 1.2);
+            set_matching("chest", 1.2);
+            apply_ped_height_cm(base, rvas, 225);
+        }
+        6 => {
+            // BBL / Pixar Overdrive
+            set_matching("buttocks size", 1.5);
+            set_matching("buttocks weight", 1.5);
+            set_matching("buttocks muscle", 1.5);
+            set_matching("hips width", 1.5);
+            set_matching("breasts", 1.5);
+            set_matching("cleavage", 1.5);
+            set_matching("waist", -0.95);
+        }
+        _ => {}
+    }
+}
+
+fn freak_preset_scale(preset: u8) -> f32 {
+    match preset {
+        1 => 1.12,
+        2 => 1.08,
+        3 => 1.38,
+        4 => 0.50,
+        5 => 2.25,
+        _ => 1.00,
+    }
+}
+
+fn apply_freak_body_preset_with_source(
+    base: u64,
+    rvas: &RvaTable,
+    source: crate::goofy::EffectSource,
+    preset: u8,
+) {
+    if preset == 0 {
+        let delta = GOOFY_ARBITRATOR
+            .try_lock()
+            .map(|mut a| a.clear_source_all(source))
+            .unwrap_or_default();
+        apply_resolved_channels(base, rvas, delta);
+        if source == crate::goofy::EffectSource::FreakBodyPreset {
+            apply_freak_body_morphs_only(base, rvas, 0);
+            BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+            apply_player_scale(base, rvas, 1.0);
+        }
+        return;
+    }
+    let scale = freak_preset_scale(preset);
+    let (res_sc, res_mp) = if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+        let sc = arb.set_scale(source, scale, live_scale_baseline());
+        let mp = arb.set_morph_preset(source, preset, 0);
+        (sc, mp)
+    } else {
+        (scale, preset)
+    };
+    BODY_SCALE_BITS.store(res_sc.to_bits(), Ordering::Relaxed);
+    apply_player_scale(base, rvas, res_sc);
+    apply_freak_body_morphs_only(base, rvas, res_mp);
+    HAS_GOOFY_ACTIVE.store(true, Ordering::Release);
+}
+
+fn apply_freak_body_preset_cmd(base: u64, rvas: &RvaTable, preset: u8) {
+    apply_freak_body_preset_with_source(
+        base,
+        rvas,
+        crate::goofy::EffectSource::FreakBodyPreset,
+        preset,
+    );
+}
+
+fn execute_chaos_transitions(
+    base: u64,
+    rvas: &RvaTable,
+    transitions: &[crate::goofy::ChaosTransition],
+) {
+    use crate::goofy::{ChaosEffectId, ChaosTransition, EffectSource, GoofyManifest};
+
+    let manifest = GoofyManifest::resolve_live();
+    for &tr in transitions {
+        match tr {
+            ChaosTransition::InstantTrigger { effect } => match effect {
+                ChaosEffectId::WhaleDrop => {
+                    if let Some(h) = manifest.ped_humpback_whale.hash_if_available() {
+                        apply_sky_drop_ped(base, rvas, h, 2, 18.0, 9);
+                    }
+                }
+                ChaosEffectId::TwoHeadedGatorRain => {
+                    if let Some(h) = manifest.ped_two_headed_gator.hash_if_available() {
+                        apply_sky_drop_ped(base, rvas, h, 4, 14.0, 9);
+                    }
+                }
+                ChaosEffectId::WheelchairRain => {
+                    if let Some(h) = manifest.veh_wheelchair.hash_if_available() {
+                        apply_sky_drop_vehicles(base, rvas, h, 3, 14.0);
+                    }
+                }
+                ChaosEffectId::TwerkFlashmob => {
+                    if let Some((d, c, _)) = manifest.anim_twerk.hashes_if_available() {
+                        apply_street_flashmob_anim(base, rvas, d, c, 45.0, 24, true);
+                    }
+                }
+                ChaosEffectId::PoleDanceFlashmob => {
+                    if let Some((d, c, _)) = manifest.anim_pole_dance.hashes_if_available() {
+                        apply_street_flashmob_anim(base, rvas, d, c, 45.0, 24, true);
+                    }
+                }
+                ChaosEffectId::RandomCursedOutfit => {
+                    apply_rainbo_randomize_player_and_outfit(base, rvas);
+                }
+                ChaosEffectId::YeetCarsSkyward => {
+                    apply_launch_nearby_vehicles(base, rvas, 75.0, 32.0);
+                }
+                ChaosEffectId::EveryoneSurrenders => {
+                    apply_make_nearby_peds_surrender(base, rvas, 60.0);
+                }
+                ChaosEffectId::FireworkRave => {
+                    apply_launch_firework_show(base, rvas);
+                }
+                _ => {}
+            },
+            ChaosTransition::Activate { slot, effect } => {
+                let src = EffectSource::ChaosSlot(slot);
+                match effect {
+                    ChaosEffectId::NudistStreet => {
+                        LOOP_MASK_EX.fetch_or(LOOP_EX_STRIP_WORLD_NPCS, Ordering::AcqRel);
+                        apply_strip_nearby_npcs(base, rvas, 65.0, 32);
+                    }
+                    ChaosEffectId::BlackHoleVortex => {
+                        LOOP_MASK.fetch_or(LOOP_BLACK_HOLE, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::AntiGravTraffic => {
+                        LOOP_MASK.fetch_or(LOOP_ANTI_GRAV_TRAFFIC, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::MayhemPinball => {
+                        LOOP_MASK_EX.fetch_or(LOOP_EX_MAYHEM_TRAFFIC, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::JumpAround => {
+                        LOOP_MASK.fetch_or(LOOP_JUMP_AROUND, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::AcidSkyTrip => {
+                        let rgb = trainer::hsv_to_rgb_f32(280.0, 0.92, 0.95);
+                        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                            let sky = arb.set_sky(src, Some(rgb), live_sky_baseline());
+                            let fov = arb.set_fov(src, 86.0, live_fov_baseline());
+                            if let Some(c) = sky {
+                                apply_sky_color(true, c);
+                            }
+                            apply_camera_fov(base, rvas, fov);
+                        }
+                        LOOP_MASK.fetch_or(LOOP_DRUNK_MODE, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::PurpleDrankSlowMo => {
+                        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                            let sky = arb.set_sky(src, Some([0.62, 0.16, 0.96]), live_sky_baseline());
+                            let ts = arb.set_time_scale(src, 0.55, live_timescale_baseline());
+                            let gr = arb.set_gravity(src, 0.45, 1.0);
+                            if let Some(c) = sky {
+                                apply_sky_color(true, c);
+                            }
+                            apply_time_scale(base, rvas, ts);
+                            apply_world_gravity(base, rvas, gr);
+                        }
+                    }
+                    ChaosEffectId::SuperHotTime => {
+                        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                            let ts = arb.set_time_scale(src, 0.18, live_timescale_baseline());
+                            apply_time_scale(base, rvas, ts);
+                        }
+                    }
+                    ChaosEffectId::TinyAntMan => {
+                        apply_freak_body_preset_with_source(base, rvas, src, 4);
+                    }
+                    ChaosEffectId::GiantTitan => {
+                        apply_freak_body_preset_with_source(base, rvas, src, 5);
+                    }
+                    ChaosEffectId::GigachadMorph => {
+                        apply_freak_body_preset_with_source(base, rvas, src, 1);
+                    }
+                    ChaosEffectId::BalloonMorph => {
+                        apply_freak_body_preset_with_source(base, rvas, src, 2);
+                    }
+                    ChaosEffectId::TsunamiFlood => {
+                        apply_set_sea_level_offset(base, rvas, 15.0);
+                    }
+                    ChaosEffectId::HurricaneWind => {
+                        apply_wind_speed(base, rvas, Some(40.0));
+                    }
+                    ChaosEffectId::MoonGravity => {
+                        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                            let gr = arb.set_gravity(src, 0.16, 1.0);
+                            apply_world_gravity(base, rvas, gr);
+                        }
+                    }
+                    ChaosEffectId::BennyHillTurbo => {
+                        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                            let ts = arb.set_time_scale(src, 2.0, live_timescale_baseline());
+                            apply_time_scale(base, rvas, ts);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ChaosTransition::Deactivate { slot, effect } => {
+                let src = EffectSource::ChaosSlot(slot);
+                let delta = GOOFY_ARBITRATOR
+                    .try_lock()
+                    .map(|mut a| a.clear_source_all(src))
+                    .unwrap_or_default();
+                apply_resolved_channels(base, rvas, delta);
+                match effect {
+                    ChaosEffectId::NudistStreet => {
+                        LOOP_MASK_EX.fetch_and(!LOOP_EX_STRIP_WORLD_NPCS, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::BlackHoleVortex => {
+                        LOOP_MASK.fetch_and(!LOOP_BLACK_HOLE, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::AntiGravTraffic => {
+                        LOOP_MASK.fetch_and(!LOOP_ANTI_GRAV_TRAFFIC, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::MayhemPinball => {
+                        LOOP_MASK_EX.fetch_and(!LOOP_EX_MAYHEM_TRAFFIC, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::JumpAround => {
+                        LOOP_MASK.fetch_and(!LOOP_JUMP_AROUND, Ordering::AcqRel);
+                    }
+                    ChaosEffectId::AcidSkyTrip => {
+                        if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_TRIP_ACID) == 0 {
+                            LOOP_MASK.fetch_and(!LOOP_DRUNK_MODE, Ordering::AcqRel);
+                        }
+                    }
+                    ChaosEffectId::TsunamiFlood => {
+                        apply_reset_water_and_sea_level(base, rvas);
+                    }
+                    ChaosEffectId::HurricaneWind => {
+                        apply_wind_speed(base, rvas, None);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn with_chaos_scheduler<R>(f: impl FnOnce(&mut crate::goofy::ChaosScheduler) -> R) -> Option<R> {
+    let mut g = GOOFY_CHAOS.try_lock().ok()?;
+    let seed = tick_count().wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x6D30_C4A0_5123;
+    let sched = g.get_or_insert_with(|| crate::goofy::ChaosScheduler::new(seed));
+    Some(f(sched))
+}
+
+fn apply_set_chaos_roulette(
+    base: u64,
+    rvas: &RvaTable,
+    enabled: bool,
+    interval_secs: u16,
+    max_slots: u8,
+) {
+    let transitions = with_chaos_scheduler(|sched| {
+        let tr = sched.configure(enabled, interval_secs, max_slots);
+        publish_chaos_hud(sched);
+        tr
+    })
+    .unwrap_or_default();
+    execute_chaos_transitions(base, rvas, &transitions);
+    sync_goofy_active_flag(LOOP_MASK_EX.load(Ordering::Relaxed));
+}
+
+fn apply_roll_chaos_effect_now(base: u64, rvas: &RvaTable) {
+    let transitions = with_chaos_scheduler(|sched| {
+        let tr = sched.roll_random_now();
+        publish_chaos_hud(sched);
+        tr
+    })
+    .unwrap_or_default();
+    execute_chaos_transitions(base, rvas, &transitions);
+    sync_goofy_active_flag(LOOP_MASK_EX.load(Ordering::Relaxed));
+}
+
+fn apply_trigger_chaos_effect(
+    base: u64,
+    rvas: &RvaTable,
+    effect: crate::goofy::ChaosEffectId,
+) {
+    let transitions = with_chaos_scheduler(|sched| {
+        let tr = sched.trigger_effect(effect);
+        publish_chaos_hud(sched);
+        tr
+    })
+    .unwrap_or_default();
+    execute_chaos_transitions(base, rvas, &transitions);
+    sync_goofy_active_flag(LOOP_MASK_EX.load(Ordering::Relaxed));
+}
+
+fn apply_set_chaos_news_chyron(on: bool) {
+    let _ = with_chaos_scheduler(|sched| {
+        sched.news_chyron = on;
+        publish_chaos_hud(sched);
+    });
+}
+
+fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
+    // 1. Stop Chaos Roulette & revert all active slots.
+    let transitions = with_chaos_scheduler(|sched| {
+        let tr = sched.configure(false, sched.interval_secs, sched.max_slots);
+        publish_chaos_hud(sched);
+        tr
+    })
+    .unwrap_or_default();
+    execute_chaos_transitions(base, rvas, &transitions);
+
+    // 2. Clear all Goofy / Trip / Super-Hot / Street Chaos loops cleanly.
+    LOOP_MASK_EX.fetch_and(
+        !(LOOP_EX_SUPER_HOT
+            | LOOP_EX_TRIP_ACID
+            | LOOP_EX_TRIP_LEAN
+            | LOOP_EX_TRIP_BATH_SALTS
+            | LOOP_EX_STREET_VOCAL_CHAOS
+            | LOOP_EX_STRIP_WORLD_NPCS
+            | LOOP_EX_MAYHEM_TRAFFIC
+            | LOOP_EX_BREATHE_FIRE
+            | LOOP_EX_GHOST_RIDER
+            | LOOP_EX_FORCEFIELD
+            | LOOP_EX_PTFX_HAND_FLAME
+            | LOOP_EX_PTFX_WHEEL_FIRE),
+        Ordering::AcqRel,
+    );
+    LOOP_MASK.fetch_and(
+        !(LOOP_DRUNK_MODE
+            | LOOP_BLACK_HOLE
+            | LOOP_ANTI_GRAV_TRAFFIC
+            | LOOP_JUMP_AROUND
+            | LOOP_RAINBOW_TRAFFIC),
+        Ordering::AcqRel,
+    );
+    GOOFY_PREV_LOOP_BITS.store(0, Ordering::Relaxed);
+
+    // 3. Clear all arbitrator layers & restore exact captured VanillaBaseline!
+    if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+        let restored = arb.sober_up_all();
+        apply_resolved_channels(base, rvas, restored);
+    }
+    apply_freak_body_morphs_only(base, rvas, 0);
+    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    apply_player_scale(base, rvas, 1.0);
+    apply_stop_scripted_anim(base, rvas, false, true);
+    apply_reset_water_and_sea_level(base, rvas);
+    apply_wind_speed(base, rvas, None);
+    apply_set_rainbomizer_peds(base, rvas, false, false);
+    apply_set_rainbomizer_traffic(base, rvas, false, false);
+    RAINBO_SKY_ON.store(false, Ordering::Release);
+    RAINBO_NPC_OUTFITS_ON.store(false, Ordering::Release);
+
+    // 4. Clear pending Goofy queues & schedule cleanup for chaos-managed entities.
+    if let Ok(mut q) = GOOFY_PENDING_VEH_SETUP.try_lock() {
+        q.clear();
+    }
+    if let Ok(mut f) = GOOFY_PENDING_FLASHMOB.try_lock() {
+        *f = None;
+    }
+    if let Ok(mut s) = GOOFY_PENDING_SKY_VEH.try_lock() {
+        s.clear();
+    }
+    if let Ok(mut p) = GOOFY_SUPER_HOT_PREV_POS.try_lock() {
+        *p = None;
+    }
+    if let Ok(mut ring) = GOOFY_ENTITY_RING.try_lock() {
+        let drained = ring.drain_all();
+        GOOFY_MANAGED_COUNT.store(0, Ordering::Relaxed);
+        for ent in drained {
+            match ent.kind {
+                crate::goofy::ManagedEntityKind::Ped => {
+                    schedule_deferred_ped_destroy(base, rvas, ent.ptr, 20);
+                }
+                crate::goofy::ManagedEntityKind::Vehicle => {
+                    let _ = destroy_vehicle_safe(base, rvas, ent.ptr);
+                }
+            }
+        }
+    }
+    HAS_GOOFY_ACTIVE.store(false, Ordering::Release);
+}
+
+fn step_goofy_systems(base: u64, rvas: &RvaTable, tick: u64, loops_ex: u64) {
+    let cur_goofy_bits = loops_ex & GOOFY_TRACKED_EX_MASK;
+    let prev_goofy_bits = GOOFY_PREV_LOOP_BITS.swap(cur_goofy_bits, Ordering::AcqRel);
+    let any_work = HAS_GOOFY_ACTIVE.load(Ordering::Relaxed)
+        || cur_goofy_bits != 0
+        || prev_goofy_bits != 0;
+    if !any_work {
+        return;
+    }
+
+    // 1. Drain ManagedEntityRing evicted entities & poll async queues.
+    drain_goofy_entity_cleanup(base, rvas);
+    step_pending_cursed_ride_setup(base, rvas);
+    step_pending_flashmob(base, rvas);
+    step_pending_sky_drop_vehicles(base, rvas);
+
+    // 2. Auto-Sober on Wasted / Cutscene Guard (checked at 4 Hz when active).
+    if GOOFY_AUTO_SOBER_GUARD.load(Ordering::Relaxed) && tick % 15 == 0 {
+        let is_dead = read_local_ped(base, rvas)
+            .and_then(|ped| read_ped_health(base, rvas, ped))
+            .map(|(hp, _)| hp <= 0.5)
+            .unwrap_or(false);
+        let was_dead = GOOFY_WAS_DEAD.swap(is_dead, Ordering::AcqRel);
+        if is_dead && !was_dead {
+            apply_sober_up_and_reset_goofy(base, rvas);
+            return;
+        }
+    }
+
+    // 3. Handle ON -> OFF edge teardown per trip / Super-Hot source cleanly via EffectArbitrator!
+    let turned_off = prev_goofy_bits & !cur_goofy_bits;
+    if turned_off != 0 {
+        if (turned_off & LOOP_EX_TRIP_ACID) != 0 {
+            if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                let d = arb.clear_source_all(crate::goofy::EffectSource::TripAcid);
+                apply_resolved_channels(base, rvas, d);
+            }
+            LOOP_MASK.fetch_and(!LOOP_DRUNK_MODE, Ordering::AcqRel);
+        }
+        if (turned_off & LOOP_EX_TRIP_LEAN) != 0 {
+            if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                let d = arb.clear_source_all(crate::goofy::EffectSource::TripLean);
+                apply_resolved_channels(base, rvas, d);
+            }
+        }
+        if (turned_off & LOOP_EX_TRIP_BATH_SALTS) != 0 {
+            if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                let d = arb.clear_source_all(crate::goofy::EffectSource::TripBathSalts);
+                apply_resolved_channels(base, rvas, d);
+            }
+            LOOP_MASK.fetch_and(!LOOP_SUPER_RUN, Ordering::AcqRel);
+            LOOP_MASK_EX.fetch_and(!(LOOP_EX_SUPER_PUNCH | LOOP_EX_NO_HIT_REACTIONS), Ordering::AcqRel);
+        }
+        if (turned_off & LOOP_EX_SUPER_HOT) != 0 {
+            if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                let d = arb.clear_source_all(crate::goofy::EffectSource::SuperHot);
+                apply_resolved_channels(base, rvas, d);
+            }
+            if let Ok(mut p) = GOOFY_SUPER_HOT_PREV_POS.try_lock() {
+                *p = None;
+            }
+        }
+    }
+
+    // 4. Active Trip Modes & Super-Hot Time (all routed through EffectArbitrator!).
+    let turned_on = cur_goofy_bits & !prev_goofy_bits;
+    if (cur_goofy_bits & LOOP_EX_TRIP_ACID) != 0 && tick % 4 == 0 {
+        let phase = (tick as f32) * 0.04;
+        let hue = (phase * 48.0).rem_euclid(360.0);
+        let rgb = trainer::hsv_to_rgb_f32(hue, 0.92, 0.96);
+        let fov = 84.0 + (phase * 1.4).sin() * 12.0; // 72..96 deg breathing
+        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+            let sky = arb.set_sky(crate::goofy::EffectSource::TripAcid, Some(rgb), live_sky_baseline());
+            let f = arb.set_fov(crate::goofy::EffectSource::TripAcid, fov, live_fov_baseline());
+            if let Some(c) = sky {
+                apply_sky_color(true, c);
+            }
+            apply_camera_fov(base, rvas, f);
+        }
+        LOOP_MASK.fetch_or(LOOP_DRUNK_MODE, Ordering::AcqRel);
+    }
+
+    if (turned_on & LOOP_EX_TRIP_LEAN) != 0 {
+        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+            let sky = arb.set_sky(
+                crate::goofy::EffectSource::TripLean,
+                Some([0.62, 0.16, 0.96]),
+                live_sky_baseline(),
+            );
+            let ts = arb.set_time_scale(
+                crate::goofy::EffectSource::TripLean,
+                0.55,
+                live_timescale_baseline(),
+            );
+            let gr = arb.set_gravity(crate::goofy::EffectSource::TripLean, 0.45, 1.0);
+            if let Some(c) = sky {
+                apply_sky_color(true, c);
+            }
+            apply_time_scale(base, rvas, ts);
+            apply_world_gravity(base, rvas, gr);
+        }
+    }
+
+    if (turned_on & LOOP_EX_TRIP_BATH_SALTS) != 0 {
+        if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+            let sky = arb.set_sky(
+                crate::goofy::EffectSource::TripBathSalts,
+                Some([0.96, 0.12, 0.16]),
+                live_sky_baseline(),
+            );
+            let sc = arb.set_scale(crate::goofy::EffectSource::TripBathSalts, 1.12, live_scale_baseline());
+            let mp = arb.set_morph_preset(crate::goofy::EffectSource::TripBathSalts, 1, 0);
+            if let Some(c) = sky {
+                apply_sky_color(true, c);
+            }
+            BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+            apply_player_scale(base, rvas, sc);
+            apply_freak_body_morphs_only(base, rvas, mp);
+        }
+        LOOP_MASK.fetch_or(LOOP_SUPER_RUN, Ordering::AcqRel);
+        LOOP_MASK_EX.fetch_or(LOOP_EX_SUPER_PUNCH | LOOP_EX_NO_HIT_REACTIONS, Ordering::AcqRel);
+    }
+
+    // Super-Hot Time (either manual toggle OR active Chaos slot): smooth 0.15x..1.0x by player motion!
+    let chaos_super_hot = GOOFY_CHAOS
+        .try_lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().and_then(|s| {
+                s.active_slots()
+                    .iter()
+                    .find(|sl| sl.effect == crate::goofy::ChaosEffectId::SuperHotTime)
+                    .map(|sl| sl.slot_idx)
+            })
+        });
+    if ((cur_goofy_bits & LOOP_EX_SUPER_HOT) != 0 || chaos_super_hot.is_some()) && tick % 2 == 0 {
+        if let Some(ped) = read_local_ped(base, rvas) {
+            let ent = read_current_vehicle(base, rvas).unwrap_or(ped);
+            if let Some((_, _, _, pos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                let speed = if let Ok(mut prev) = GOOFY_SUPER_HOT_PREV_POS.try_lock() {
+                    let dist = prev
+                        .map(|p| {
+                            let dx = pos[0] - p[0];
+                            let dy = pos[1] - p[1];
+                            let dz = pos[2] - p[2];
+                            (dx * dx + dy * dy + dz * dz).sqrt()
+                        })
+                        .unwrap_or(0.0);
+                    *prev = Some(pos);
+                    dist
+                } else {
+                    0.0
+                };
+                let target_ts = (0.15 + (speed * 7.5).clamp(0.0, 0.85)).clamp(0.15, 1.0);
+                let src = if let Some(slot) = chaos_super_hot {
+                    crate::goofy::EffectSource::ChaosSlot(slot)
+                } else {
+                    crate::goofy::EffectSource::SuperHot
+                };
+                if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
+                    let ts = arb.set_time_scale(src, target_ts, live_timescale_baseline());
+                    apply_time_scale(base, rvas, ts);
+                }
+            }
+        }
+    }
+
+    // 5. Street Trash-Talk & Animal Vocal Chaos (`LOOP_EX_STREET_VOCAL_CHAOS`, 1 Hz).
+    if (cur_goofy_bits & LOOP_EX_STREET_VOCAL_CHAOS) != 0 && tick % 60 == 0 {
+        if let Some(ped) = read_local_ped(base, rvas)
+            && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+        {
+            let nearby = trainer::find_nearby_entities_in_pool(
+                base,
+                rvas,
+                rvas.ped_pool,
+                ppos,
+                32.0,
+                &[ped],
+                6,
+            );
+            let hashes = [
+                rvas.speech_hash_taunt,
+                rvas.speech_hash_curse,
+                rvas.speech_hash_insult,
+                rvas.speech_hash_shocked,
+            ];
+            for (i, &(_, npc)) in nearby.iter().enumerate() {
+                let sh = hashes[((tick as usize) + i) % hashes.len()];
+                if sh != 0 && !play_ped_ambient_speech_real(base, rvas, npc, sh) {
+                    let _ = play_animal_vocalization_real(base, rvas, npc, ((tick as usize) + i) % 6);
+                }
+            }
+        }
+    }
+
+    // 6. Advance Chaos Roulette Scheduler (multi-slot + real wall-clock delta!).
+    let dt_secs = if let Ok(mut last) = GOOFY_LAST_TICK_INSTANT.try_lock() {
+        let now = Instant::now();
+        let dt = last
+            .map(|t| now.duration_since(t).as_secs_f32().clamp(0.0, 0.5))
+            .unwrap_or(1.0 / 60.0);
+        *last = Some(now);
+        dt
+    } else {
+        1.0 / 60.0
+    };
+    let chaos_transitions = if let Ok(mut g) = GOOFY_CHAOS.try_lock() {
+        if let Some(sched) = g.as_mut() {
+            let tr = sched.tick(dt_secs);
+            if !tr.is_empty() || tick % 6 == 0 {
+                publish_chaos_hud(sched);
+            }
+            tr
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    if !chaos_transitions.is_empty() {
+        execute_chaos_transitions(base, rvas, &chaos_transitions);
+    }
+
+    sync_goofy_active_flag(LOOP_MASK_EX.load(Ordering::Relaxed));
 }
 
 #[cfg(test)]

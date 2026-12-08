@@ -18,11 +18,11 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v1.5.5 - Building Core DLL, Tests, and Native Setup EXE
+echo  M0 Mod Menu v1.6.0 - Building Core DLL, Tests, and Native Setup EXE
 echo ============================================================================
 echo.
 
-cargo test
+cargo test --workspace
 if errorlevel 1 exit /b 1
 
 echo.

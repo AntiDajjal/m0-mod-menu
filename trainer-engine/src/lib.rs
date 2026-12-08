@@ -7,6 +7,7 @@ macro_rules! tr_noop {
 
 pub mod config;
 pub mod coop;
+pub mod goofy;
 pub mod hook;
 pub mod menu;
 pub mod names;
@@ -56,8 +57,43 @@ pub fn take_telekinesis_wheel_delta() -> i32 {
     TK_WHEEL_DELTA.swap(0, Ordering::Relaxed)
 }
 
+pub use goofy::{
+    ChaosEffectId, ChaosHudSlot, ChaosHudSnapshot, CursedRideConfig, GoofyManifest,
+    LastGoofyAction, ResolvedAnim, ResolvedHash32, ResolvedHash64, ResolvedItem,
+};
 pub use hook::MainThreadCmd;
 pub use names::LocationEntry;
+
+#[inline]
+pub fn chaos_hud_active() -> bool {
+    hook::chaos_hud_active()
+}
+
+pub fn chaos_hud_snapshot() -> ChaosHudSnapshot {
+    hook::chaos_hud_snapshot()
+}
+
+pub fn goofy_manifest() -> GoofyManifest {
+    GoofyManifest::resolve_live()
+}
+
+#[inline]
+pub fn is_auto_sober_guard_enabled() -> bool {
+    hook::is_auto_sober_guard_enabled()
+}
+
+#[inline]
+pub fn goofy_managed_entity_count() -> u32 {
+    hook::goofy_managed_entity_count()
+}
+
+pub fn record_last_goofy_action(label: impl Into<String>, cmd: MainThreadCmd) {
+    goofy::record_last_goofy_action(label, cmd);
+}
+
+pub fn last_goofy_action() -> Option<LastGoofyAction> {
+    goofy::last_goofy_action()
+}
 pub use trainer::{
     CheatVehicleEntry, PedCatalogEntry, RvaTable, WEAPON_CATEGORIES, WeaponCatalogEntry,
     WeatherCatalogEntry, WorldTelemetry,
