@@ -604,7 +604,8 @@ pub enum DlssPresetMode {
     ModelM = 0,
     ModelK = 1,
     ModelJ = 2,
-    ModelE = 3,
+    ModelF = 3,
+    ModelE = 4,
 }
 
 impl DlssPresetMode {
@@ -613,6 +614,7 @@ impl DlssPresetMode {
             Self::ModelM => "M (DLSS 4.5)",
             Self::ModelK => "K (DLSS 4)",
             Self::ModelJ => "J (DLSS 4 Alt)",
+            Self::ModelF => "F (DLSS 3.7 CNN)",
             Self::ModelE => "E (DLSS 3 CNN)",
         }
     }
@@ -622,24 +624,27 @@ impl DlssPresetMode {
             Self::ModelM => "m",
             Self::ModelK => "k",
             Self::ModelJ => "j",
+            Self::ModelF => "f",
             Self::ModelE => "e",
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "k" => Self::ModelK,
-            "j" => Self::ModelJ,
-            "e" => Self::ModelE,
+            "k" | "11" => Self::ModelK,
+            "j" | "10" => Self::ModelJ,
+            "f" | "6" => Self::ModelF,
+            "e" | "5" => Self::ModelE,
             _ => Self::ModelM,
         }
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(4) {
+        match (self as i32 + delta).rem_euclid(5) {
             1 => Self::ModelK,
             2 => Self::ModelJ,
-            3 => Self::ModelE,
+            3 => Self::ModelF,
+            4 => Self::ModelE,
             _ => Self::ModelM,
         }
     }

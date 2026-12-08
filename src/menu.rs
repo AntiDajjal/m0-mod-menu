@@ -3637,8 +3637,8 @@ impl BoostMenuState {
                     c.dlss_preset.name(),
                     ItemAction::CycleDlssPreset,
                     ApplyMode::SyncSettings,
-                    "Preset M (DLSS 4.5) = sharpest motion & foliage",
-                    "Selects the NVIDIA NGX Super Resolution transformer preset.",
+                    "M/K = DLSS 4.5/4 Transformer • F/E = fast CNN (RTX 20/30)",
+                    "Selects the NVIDIA NGX Super Resolution preset (F is sharp & lightweight on RTX 20/30).",
                 ),
                 MenuItem::value(
                     "NVIDIA Shadow Fix",

@@ -41281,6 +41281,7 @@ mod tests {
 
     #[test]
     fn v311_stutter_profiler_cache_and_coalesce_tests() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Lock-free profiler aggregation, spike counting (>2ms), descending max_us sort & atomic drain/reset.
         reset_loop_profile();
         record_loop_profile_us(PROF_TRAFFIC_CHAOS, 400);

@@ -981,7 +981,7 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         borderless_flip_row,
         debug_row,
         check("LARP_PIPELINE_WAIT_MS", "Pipeline Wait Cap (ms)", "*"),
-        check("LARP_DLSS_PRESET", "DLSS Model Preset", "m"),
+        check("LARP_DLSS_PRESET", "DLSS Model Preset", "any"),
         check("LARP_PRELOAD_THREADS", "Preload Shader Workers", "any"),
         check("LARP_SUBRENDER_WORKERS", "Subrender Rec Threads", "any"),
         check("LARP_CORES", "CPU Core Placement", "any"),
@@ -2807,6 +2807,39 @@ if (Test-Path $ini) {
         let plan_amd = build_switch_plan(&cfg_amd, &hw_amd);
         assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_MFG_UNLOCKER"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dlss_preset_f_cycles_parses_and_injects_on_rtx_2070() {
+        use crate::config::DlssPresetMode;
+
+        assert_eq!(DlssPresetMode::from_str("f"), DlssPresetMode::ModelF);
+        assert_eq!(DlssPresetMode::from_str("F"), DlssPresetMode::ModelF);
+        assert_eq!(DlssPresetMode::from_str("6"), DlssPresetMode::ModelF);
+        assert_eq!(DlssPresetMode::ModelF.env_val(), "f");
+        assert_eq!(DlssPresetMode::ModelJ.next(1), DlssPresetMode::ModelF);
+        assert_eq!(DlssPresetMode::ModelF.next(1), DlssPresetMode::ModelE);
+        assert_eq!(DlssPresetMode::ModelE.next(-1), DlssPresetMode::ModelF);
+
+        let mut hw_2070 = HardwareProfile::default();
+        hw_2070.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 2070".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x1F02,
+            vram_mb: 8192,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw_2070);
+        cfg.dlss_preset = DlssPresetMode::ModelF;
+        let plan = build_switch_plan(&cfg, &hw_2070);
+        assert!(plan.contains(&("LARP_DLSS_PRESET", "f".into())));
+
+        // INI round-trip preserves Preset F cleanly
+        let dir = std::env::temp_dir().join(format!("m0_preset_f_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        cfg.save(&dir).unwrap();
+        let reloaded = BoostConfig::load(&dir, &hw_2070);
+        assert_eq!(reloaded.dlss_preset, DlssPresetMode::ModelF);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
