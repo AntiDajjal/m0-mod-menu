@@ -1010,6 +1010,51 @@ impl Dlss5HdrMode {
     }
 }
 
+/// Built-in DLSS 5 GPU architecture spoof mode (`NS_ARCH_SPOOF`) for RTX 40 (Ada) & RTX 30 cards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5ArchSpoofMode {
+    /// Automatic: ON (`NS_ARCH_SPOOF=1`) for RTX 40 / 30 / 20 NVIDIA GPUs, OFF (`0`) for native RTX 50 Blackwell.
+    Auto = 0,
+    /// Force `NS_ARCH_SPOOF=1` inside the isolated DLSS 5 worker.
+    ForceOn = 1,
+    /// Force `NS_ARCH_SPOOF=0` (native GPU architecture reported).
+    ForceOff = 2,
+}
+
+impl Dlss5ArchSpoofMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (RTX 40/30)",
+            Self::ForceOn => "Force ON",
+            Self::ForceOff => "Force OFF",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::ForceOn => "on",
+            Self::ForceOff => "off",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "force_on" => Self::ForceOn,
+            "2" | "0" | "off" | "false" | "force_off" => Self::ForceOff,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::ForceOn,
+            2 => Self::ForceOff,
+            _ => Self::Auto,
+        }
+    }
+}
+
 /// Built-in DLSS 5 capture backend (`DDA1` hardware-paced 10-bit FP16 vs `WGCW` per-window).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dlss5CaptureMode {
@@ -1794,6 +1839,18 @@ impl HardwareProfile {
         if self.supports_dlss_mfg() { 4 } else { 2 }
     }
 
+    /// True on RTX 40-series (Ada Lovelace) where Larp v1.2.4's built-in `LARP_MFG_UNLOCKER=1`
+    /// unlocks native 2x–6x DLSS Multi-Frame Generation with zero external DLLs.
+    pub fn supports_ada_builtin_mfg_unlock(&self) -> bool {
+        self.is_nvidia && self.gpu_arch == GpuArch::NvidiaAda
+    }
+
+    /// True when the isolated DLSS 5 headless worker needs `NS_ARCH_SPOOF=1` to enable
+    /// `nvngx_dlssnr.dll` + `nvngx_dlssg.dll` on pre-Blackwell NVIDIA GPUs (RTX 40 / 30 / 20).
+    pub fn needs_dlss5_arch_spoof(&self) -> bool {
+        self.is_nvidia && self.gpu_arch != GpuArch::NvidiaBlackwell
+    }
+
     pub fn recommended_console_tier(&self) -> &'static str {
         if self.vram_mb > 0 && self.vram_mb < 10_500 {
             "series-s"
@@ -2259,6 +2316,7 @@ pub struct BoostConfig {
     pub flight_mouse: bool, // v1.2.0 pilot-seat mouse flight (LARP_FLIGHT_MOUSE)
     pub fg_hudless: bool,
     pub fg_pace_made: bool, // ON by default; false = LARP_FG_PACE_MADE=0
+    pub mfg_unlocker: bool, // Larp v1.2.4 built-in Ada MFG Unlocker (LARP_MFG_UNLOCKER=1 -> 2x-6x on RTX 40)
     pub even_pacing: bool,  // v1.2.4-amd opt-in LARP_EVEN_PACING=1 (anti-catch-up pacing)
     pub amd_antilag2: bool, // v1.2.4-amd AMD-only LARP_ANTILAG2=1
     pub fsr_fg_version: FsrFgVersionMode, // v1.2.4-amd AMD-only LARP_FSR_FG_VERSION / fsr_fg_version
@@ -2284,6 +2342,7 @@ pub struct BoostConfig {
     pub dlss5_fg_lite: bool,           // false = Full Quality DLSS-G (default!); true = Preset C Lite
     pub dlss5_split_pct: u32,          // 0 = Off, 25/50/75 = Live Before/After Split Wipe
     pub dlss5_hdr_mode: Dlss5HdrMode,  // Auto-Match Larp SwapChain HDR10/SDR
+    pub dlss5_arch_spoof: Dlss5ArchSpoofMode, // Auto = NS_ARCH_SPOOF=1 on RTX 40/30, 0 on RTX 50 Blackwell
     pub dlss5_pause_clarity: bool,     // Auto-pause HLSL Clarity while real DLSS 5 NR runs
 }
 
@@ -2371,6 +2430,7 @@ impl BoostConfig {
             flight_mouse: false,
             fg_hudless: true,
             fg_pace_made: true,
+            mfg_unlocker: hw.supports_ada_builtin_mfg_unlock(),
             even_pacing: false,
             amd_antilag2: false,
             fsr_fg_version: FsrFgVersionMode::Auto,
@@ -2395,10 +2455,31 @@ impl BoostConfig {
             dlss5_fg_lite: false,
             dlss5_split_pct: 0,
             dlss5_hdr_mode: Dlss5HdrMode::Auto,
+            dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
             dlss5_pause_clarity: true,
         };
         cfg.sanitize_guardrails();
         cfg
+    }
+
+    /// Effective native Frame Generation multiplier ceiling for F10 sync & presets.
+    /// Returns `4` (up to `6x` in F10) on RTX 50 Blackwell natively AND on RTX 40 Ada when
+    /// `mfg_unlocker` (`LARP_MFG_UNLOCKER=1`) is enabled; otherwise `2`.
+    pub fn effective_max_fg_mult(&self, hw: &HardwareProfile) -> u32 {
+        if hw.supports_dlss_mfg() || (hw.supports_ada_builtin_mfg_unlock() && self.mfg_unlocker) {
+            4
+        } else {
+            2
+        }
+    }
+
+    /// Resolves whether the isolated DLSS 5 worker should receive `NS_ARCH_SPOOF=1`.
+    pub fn resolve_dlss5_arch_spoof(&self, hw: &HardwareProfile) -> bool {
+        match self.dlss5_arch_spoof {
+            Dlss5ArchSpoofMode::Auto => hw.needs_dlss5_arch_spoof(),
+            Dlss5ArchSpoofMode::ForceOn => true,
+            Dlss5ArchSpoofMode::ForceOff => false,
+        }
     }
 
     /// Re-runs full hardware auto-tuning while preserving personal UI & input preferences.
@@ -2485,6 +2566,7 @@ impl BoostConfig {
         let keep_flight_mouse = self.flight_mouse;
         let keep_fg_hudless = self.fg_hudless;
         let keep_fg_pace_made = self.fg_pace_made;
+        let keep_mfg_unlocker = self.mfg_unlocker;
         let keep_even_pacing = self.even_pacing;
         let keep_amd_antilag2 = self.amd_antilag2;
         let keep_fsr_fg_ver = self.fsr_fg_version;
@@ -2511,6 +2593,7 @@ impl BoostConfig {
         let keep_dlss5_fg = self.dlss5_fg_mult;
         let keep_dlss5_lite = self.dlss5_fg_lite;
         let keep_dlss5_hdr = self.dlss5_hdr_mode;
+        let keep_dlss5_spoof = self.dlss5_arch_spoof;
         let keep_dlss5_pause = self.dlss5_pause_clarity;
 
         *self = Self::for_hardware(hw);
@@ -2535,6 +2618,7 @@ impl BoostConfig {
         self.flight_mouse = keep_flight_mouse;
         self.fg_hudless = keep_fg_hudless;
         self.fg_pace_made = keep_fg_pace_made;
+        self.mfg_unlocker = keep_mfg_unlocker;
         self.even_pacing = keep_even_pacing;
         self.amd_antilag2 = keep_amd_antilag2;
         self.fsr_fg_version = keep_fsr_fg_ver;
@@ -2561,6 +2645,7 @@ impl BoostConfig {
         self.dlss5_fg_mult = keep_dlss5_fg;
         self.dlss5_fg_lite = keep_dlss5_lite;
         self.dlss5_hdr_mode = keep_dlss5_hdr;
+        self.dlss5_arch_spoof = keep_dlss5_spoof;
         self.dlss5_pause_clarity = keep_dlss5_pause;
 
         match preset {
@@ -2956,6 +3041,7 @@ impl BoostConfig {
         cfg.flight_mouse = get_bool("flight_mouse", cfg.flight_mouse);
         cfg.fg_hudless = get_bool("fg_hudless", cfg.fg_hudless);
         cfg.fg_pace_made = get_bool("fg_pace_made", cfg.fg_pace_made);
+        cfg.mfg_unlocker = get_bool("mfg_unlocker", cfg.mfg_unlocker);
         cfg.even_pacing = get_bool("even_pacing", cfg.even_pacing);
         cfg.amd_antilag2 = get_bool("amd_antilag2", cfg.amd_antilag2);
         if let Some(v) = map.get("fsr_fg_version") {
@@ -2991,6 +3077,9 @@ impl BoostConfig {
         cfg.dlss5_split_pct = get_u32("dlss5_split_pct", cfg.dlss5_split_pct);
         if let Some(v) = map.get("dlss5_hdr_mode") {
             cfg.dlss5_hdr_mode = Dlss5HdrMode::from_str(v);
+        }
+        if let Some(v) = map.get("dlss5_arch_spoof") {
+            cfg.dlss5_arch_spoof = Dlss5ArchSpoofMode::from_str(v);
         }
         cfg.dlss5_pause_clarity = get_bool("dlss5_pause_clarity", cfg.dlss5_pause_clarity);
 
@@ -3082,6 +3171,7 @@ impl BoostConfig {
              flight_mouse={}\r\n\
              fg_hudless={}\r\n\
              fg_pace_made={}\r\n\
+             mfg_unlocker={}\r\n\
              even_pacing={}\r\n\
              amd_antilag2={}\r\n\
              fsr_fg_version={}\r\n\
@@ -3107,6 +3197,7 @@ impl BoostConfig {
              dlss5_fg_lite={}\r\n\
              dlss5_split_pct={}\r\n\
              dlss5_hdr_mode={}\r\n\
+             dlss5_arch_spoof={}\r\n\
              dlss5_pause_clarity={}\r\n",
             env!("CARGO_PKG_VERSION"),
             self.auto_tuned_gpu,
@@ -3175,6 +3266,7 @@ impl BoostConfig {
             b_u8(self.flight_mouse),
             b_u8(self.fg_hudless),
             b_u8(self.fg_pace_made),
+            b_u8(self.mfg_unlocker),
             b_u8(self.even_pacing),
             b_u8(self.amd_antilag2),
             self.fsr_fg_version.ini_val(),
@@ -3198,6 +3290,7 @@ impl BoostConfig {
             b_u8(self.dlss5_fg_lite),
             self.dlss5_split_pct,
             self.dlss5_hdr_mode.ini_val(),
+            self.dlss5_arch_spoof.ini_val(),
             b_u8(self.dlss5_pause_clarity),
         )
     }
@@ -3741,6 +3834,11 @@ mod tests {
             F10PictureTarget::SeriesX4kQuality3xFg
         );
         let cfg_4090 = BoostConfig::for_hardware(&hw_4090);
+        assert!(cfg_4090.mfg_unlocker);
+        assert_eq!(cfg_4090.effective_max_fg_mult(&hw_4090), 4);
+        assert!(cfg_4090.resolve_dlss5_arch_spoof(&hw_4090));
+        assert!(!cfg_5060.mfg_unlocker);
+        assert!(!cfg_5060.resolve_dlss5_arch_spoof(&hw_5060));
         assert_eq!(cfg_4090.rt_positions_mb, 3072);
         assert_eq!(cfg_4090.dstorage_workers, 0);
         assert_eq!(cfg_4090.dstorage_staging_mb, 256);

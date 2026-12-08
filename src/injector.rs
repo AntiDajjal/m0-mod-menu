@@ -302,6 +302,11 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         if !cfg.reflex_sleep {
             plan.push(("LARP_REFLEX_SLEEP", "0".into()));
         }
+        // Larp v1.2.4 built-in native Ada MFG Unlocker (unlocks 2x-6x DLSS MFG on RTX 40 with zero external DLLs;
+        // Blackwell RTX 50 already supports native 2x-6x MFG so never inject unnecessarily there).
+        if cfg.mfg_unlocker && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell {
+            plan.push(("LARP_MFG_UNLOCKER", "1".into()));
+        }
     }
     // Strictly vendor-safe AMD Radeon switches (LarpCity v1.2.4-amd; NEVER emitted on NVIDIA/Intel!)
     if hw.is_amd {
@@ -558,6 +563,9 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if cfg.reflex_sleep {
         remove_env_var("LARP_REFLEX_SLEEP");
+    }
+    if !cfg.mfg_unlocker || !hw.is_nvidia || hw.gpu_arch == crate::config::GpuArch::NvidiaBlackwell {
+        remove_env_var("LARP_MFG_UNLOCKER");
     }
     if !cfg.keyboard_driving {
         remove_env_var("LARP_KEYBOARD_DRIVING");
@@ -928,9 +936,24 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         optimal: residency_ok,
     };
 
+    let mfg_unlocker_on = std::env::var("LARP_MFG_UNLOCKER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let mfg_unlocker_row = SwitchAuditRow {
+        key: "LARP_MFG_UNLOCKER",
+        label: "RTX 40 MFG Unlocker",
+        live_value: if mfg_unlocker_on {
+            "ON (Ada 3x-6x)".into()
+        } else {
+            "OFF (Native)".into()
+        },
+        optimal: true,
+    };
+
     vec![
         console_row,
         fg_row,
+        mfg_unlocker_row,
         fg_hudless_row,
         fast_paths_row,
         residency_row,
@@ -1989,7 +2012,7 @@ pub fn sync_f10_settings_ini_at(
 
     let upscaler = hw.recommended_upscaler();
     let frame_gen_backend = hw.recommended_frame_generator();
-    let fg_max = hw.max_native_fg_mult();
+    let fg_max = cfg.effective_max_fg_mult(hw);
     let fg_2x = "2x";
     let fg_3x = if fg_max >= 3 { "3x" } else { "2x" };
     let fg_4x = if fg_max >= 4 { "4x" } else if fg_max >= 3 { "3x" } else { "2x" };
@@ -2705,6 +2728,68 @@ if (Test-Path $ini) {
                 .any(|w| w.contains("LARP_RESIDENCY_PRIORITY"))
         );
         remove_env_var("LARP_RESIDENCY_PRIORITY");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rtx_40_ada_mfg_unlocker_emits_env_and_unlocks_3x_4x_f10_while_vendor_safe() {
+        let dir = std::env::temp_dir().join("m0_ada_mfg_unlocker_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.ini");
+
+        // 1. RTX 4090 (Ada): Auto-Tune enables mfg_unlocker -> injects LARP_MFG_UNLOCKER=1 & writes 4x F10 FG
+        let mut hw_ada = HardwareProfile::default();
+        hw_ada.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let mut cfg_ada = BoostConfig::for_hardware(&hw_ada);
+        assert!(cfg_ada.mfg_unlocker);
+        let plan_ada = build_switch_plan(&cfg_ada, &hw_ada);
+        assert!(plan_ada.contains(&("LARP_MFG_UNLOCKER", "1".into())));
+
+        cfg_ada.f10_picture_target = crate::config::F10PictureTarget::SeriesX4kMaxRtDlss5;
+        sync_f10_settings_ini_at(&settings_path, &cfg_ada, &hw_ada).unwrap();
+        let ini_4x = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(ini_4x.contains("frame_generation = 4x"));
+
+        // Turning mfg_unlocker OFF on Ada cleanly returns to stock 2x cap and omits LARP_MFG_UNLOCKER
+        cfg_ada.mfg_unlocker = false;
+        let plan_ada_off = build_switch_plan(&cfg_ada, &hw_ada);
+        assert!(!plan_ada_off.iter().any(|(k, _)| *k == "LARP_MFG_UNLOCKER"));
+        sync_f10_settings_ini_at(&settings_path, &cfg_ada, &hw_ada).unwrap();
+        let ini_2x = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(ini_2x.contains("frame_generation = 2x"));
+
+        // 2. RTX 5060 Ti (Blackwell): already native 2x-6x -> never emits LARP_MFG_UNLOCKER
+        let mut hw_bw = HardwareProfile::default();
+        hw_bw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+        let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
+        cfg_bw.mfg_unlocker = true; // even if forced on, Blackwell never needs it
+        let plan_bw = build_switch_plan(&cfg_bw, &hw_bw);
+        assert!(!plan_bw.iter().any(|(k, _)| *k == "LARP_MFG_UNLOCKER"));
+
+        // 3. AMD Radeon: NEVER emits LARP_MFG_UNLOCKER even if manually toggled
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XTX".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 24_576,
+        });
+        let mut cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        cfg_amd.mfg_unlocker = true;
+        let plan_amd = build_switch_plan(&cfg_amd, &hw_amd);
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_MFG_UNLOCKER"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -19,7 +19,8 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    BoostConfig, Dlss5CaptureMode, Dlss5HdrMode, resolve_larp_root, resolve_stuff_dir,
+    BoostConfig, Dlss5ArchSpoofMode, Dlss5CaptureMode, Dlss5HdrMode, HardwareProfile,
+    resolve_larp_root, resolve_stuff_dir,
 };
 
 // ---------------------------------------------------------------------------
@@ -267,11 +268,17 @@ pub struct NeuralParams {
     pub fg_lite: bool,
     pub split_pct: u32,
     pub hdr_mode: Dlss5HdrMode,
+    pub arch_spoof: bool,
     pub pause_clarity: bool,
 }
 
 impl NeuralParams {
     pub fn from_config(cfg: &BoostConfig) -> Self {
+        let arch_spoof = match cfg.dlss5_arch_spoof {
+            Dlss5ArchSpoofMode::Auto => GPU_NEEDS_ARCH_SPOOF.load(Ordering::Acquire),
+            Dlss5ArchSpoofMode::ForceOn => true,
+            Dlss5ArchSpoofMode::ForceOff => false,
+        };
         Self {
             enabled: cfg.dlss5_enabled,
             capture_mode: cfg.dlss5_capture_mode,
@@ -292,6 +299,7 @@ impl NeuralParams {
             fg_lite: cfg.dlss5_fg_lite,
             split_pct: cfg.dlss5_split_pct.min(90),
             hdr_mode: cfg.dlss5_hdr_mode,
+            arch_spoof,
             pause_clarity: cfg.dlss5_pause_clarity,
         }
     }
@@ -301,6 +309,7 @@ impl NeuralParams {
             || self.nr_interval != other.nr_interval
             || self.stabilizer != other.stabilizer
             || self.hdr_mode != other.hdr_mode
+            || self.arch_spoof != other.arch_spoof
             || hdr_changed
     }
 
@@ -409,6 +418,7 @@ pub struct NeuralEngineSnapshot {
 
 static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
 static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
+static GPU_NEEDS_ARCH_SPOOF: AtomicBool = AtomicBool::new(false);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
@@ -587,6 +597,16 @@ pub fn report_swapchain_hdr(is_hdr: bool) {
 #[inline]
 pub fn swapchain_is_hdr() -> bool {
     SWAPCHAIN_IS_HDR.load(Ordering::Acquire)
+}
+
+/// Reports the detected host GPU profile so `Dlss5ArchSpoofMode::Auto` automatically passes
+/// `NS_ARCH_SPOOF=1` on RTX 40 (Ada) & RTX 30/20 cards while keeping RTX 50 Blackwell native (`0`).
+pub fn report_gpu_arch(hw: &HardwareProfile) {
+    let need = hw.needs_dlss5_arch_spoof();
+    let prev = GPU_NEEDS_ARCH_SPOOF.swap(need, Ordering::AcqRel);
+    if prev != need {
+        ctl().1.notify_all();
+    }
 }
 
 /// True when Built-In DLSS 5 is actively running and configured to auto-pause HLSL Clarity.
@@ -1621,7 +1641,7 @@ mod win_impl {
                 ("NS_NR_RESIDUAL", Some("1".into())),
                 ("NS_STAB", Some(if params.stabilizer { "1" } else { "0" }.into())),
                 ("NS_HDR", Some(if effective_hdr { "1" } else { "0" }.into())),
-                ("NS_ARCH_SPOOF", Some("0".into())),
+                ("NS_ARCH_SPOOF", Some(if params.arch_spoof { "1" } else { "0" }.into())),
                 ("NS_DRED", Some("0".into())),
                 ("NS_SPOUT", Some("0".into())),
                 ("NS_CLIENT_WATCHDOG_MS", Some("10000".into())),
@@ -2115,7 +2135,7 @@ mod win_impl {
             ));
             let effective_hdr = resolve_effective_hdr(desired.hdr_mode);
             crate::config::append_boost_log(&format!(
-                "[DLSS5] Starting built-in headless engine from {} ({}x{} @ {},{}, cap={}, cap_fps={}, scale={}%, hdr={}, interval={}x, fg={}x, lite={})",
+                "[DLSS5] Starting built-in headless engine from {} ({}x{} @ {},{}, cap={}, cap_fps={}, scale={}%, hdr={}, spoof={}, interval={}x, fg={}x, lite={})",
                 runtime_dir.display(),
                 init_w,
                 init_h,
@@ -2125,6 +2145,7 @@ mod win_impl {
                 desired.input_cap,
                 desired.work_scale_pct,
                 effective_hdr,
+                desired.arch_spoof,
                 desired.nr_interval,
                 desired.fg_mult,
                 desired.fg_lite
@@ -2531,6 +2552,38 @@ mod tests {
         let (_origin, (w, h)) = win_impl::query_physical_display_mode(std::ptr::null())
             .expect("EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) must return primary display mode");
         assert!(w >= 640 && h >= 480, "unexpected physical display size: {w}x{h}");
+    }
+
+    #[test]
+    fn dlss5_arch_spoof_auto_enables_for_rtx_40_ada_and_stays_off_for_blackwell() {
+        let mut hw_ada = HardwareProfile::default();
+        hw_ada.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4080 SUPER".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2702,
+            vram_mb: 16_384,
+        });
+        report_gpu_arch(&hw_ada);
+        let mut cfg = BoostConfig::for_hardware(&hw_ada);
+        assert_eq!(cfg.dlss5_arch_spoof, Dlss5ArchSpoofMode::Auto);
+        assert!(NeuralParams::from_config(&cfg).arch_spoof);
+
+        cfg.dlss5_arch_spoof = Dlss5ArchSpoofMode::ForceOff;
+        assert!(!NeuralParams::from_config(&cfg).arch_spoof);
+
+        let mut hw_bw = HardwareProfile::default();
+        hw_bw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+        report_gpu_arch(&hw_bw);
+        let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
+        assert!(!NeuralParams::from_config(&cfg_bw).arch_spoof);
+
+        cfg_bw.dlss5_arch_spoof = Dlss5ArchSpoofMode::ForceOn;
+        assert!(NeuralParams::from_config(&cfg_bw).arch_spoof);
     }
 
     #[cfg(windows)]

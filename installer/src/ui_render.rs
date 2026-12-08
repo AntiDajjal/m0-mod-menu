@@ -865,11 +865,16 @@ impl LauncherRenderer {
         // Highlighted Active Plan Strip
         let plan_y = hw_y + 100;
         let plan_h = 28;
+        let plan_fg_str = if state.hw.supports_ada_builtin_mfg_unlock() {
+            "4x (Ada MFG)".to_owned()
+        } else {
+            format!("{}x", state.hw.max_native_fg_mult())
+        };
         let plan_txt = format!(
-            "ACTIVE PLAN: {} + {} FG {}x  •  {} VRAM  •  {}",
+            "ACTIVE PLAN: {} + {} FG {}  •  {} VRAM  •  {}",
             state.hw.recommended_upscaler().to_ascii_uppercase(),
             state.hw.recommended_frame_generator().to_ascii_uppercase(),
-            state.hw.max_native_fg_mult(),
+            plan_fg_str,
             state.hw.recommended_alias_share().name(),
             state.hw.recommended_console_hint()
         );

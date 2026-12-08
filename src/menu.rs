@@ -248,6 +248,7 @@ pub enum ItemAction {
     ToggleDlss5FgLite,
     CycleDlss5SplitWipe,
     CycleDlss5HdrMode,
+    CycleDlss5ArchSpoof,
     ToggleDlss5PauseClarity,
 
     // Live OS Governor
@@ -302,6 +303,7 @@ pub enum ItemAction {
     ToggleStretch,
     ToggleFgHudless,
     ToggleFgPaceMade,
+    ToggleMfgUnlocker,
     ToggleEvenPacing,
     ToggleAmdAntiLag2,
     CycleFsrFgVersion,
@@ -1647,6 +1649,21 @@ impl BoostMenuState {
                 wake_dlss5 = true;
                 save_auto = true;
             }
+            ItemAction::CycleDlss5ArchSpoof => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss5_arch_spoof = self.cfg.dlss5_arch_spoof.next(d);
+                wake_dlss5 = true;
+                save_auto = true;
+                let active = self.cfg.resolve_dlss5_arch_spoof(&self.hw);
+                self.push_toast(
+                    format!(
+                        "DLSS 5 Arch Spoof: {} (NS_ARCH_SPOOF={})",
+                        self.cfg.dlss5_arch_spoof.name(),
+                        if active { "1" } else { "0" }
+                    ),
+                    true,
+                );
+            }
             ItemAction::ToggleDlss5PauseClarity => {
                 self.cfg.dlss5_pause_clarity = !self.cfg.dlss5_pause_clarity;
                 wake_dlss5 = true;
@@ -2022,6 +2039,25 @@ impl BoostMenuState {
                 self.cfg.fg_pace_made = !self.cfg.fg_pace_made;
                 custom_tweaked = true;
                 save_auto = true;
+            }
+            ItemAction::ToggleMfgUnlocker => {
+                self.cfg.mfg_unlocker = !self.cfg.mfg_unlocker;
+                custom_tweaked = true;
+                save_auto = true;
+                let msg = if self.cfg.mfg_unlocker {
+                    if self.hw.supports_ada_builtin_mfg_unlock() {
+                        "RTX 40 MFG Unlocker ON (LARP_MFG_UNLOCKER=1) — Apply & Restart Larp for native 3x–6x DLSS MFG!"
+                    } else if self.hw.supports_dlss_mfg() {
+                        "RTX 50 Blackwell already supports native 2x–6x MFG without unlocker."
+                    } else if self.hw.is_nvidia {
+                        "MFG Unlocker ON — RTX 20/30 requires Streamline DLLs + external mfg\\winmm.dll beside larp.exe."
+                    } else {
+                        "MFG Unlocker is NVIDIA-only (safely ignored on AMD/Intel)."
+                    }
+                } else {
+                    "RTX 40 MFG Unlocker OFF — Click 'Apply & Restart Larp' to return to stock 2x cap."
+                };
+                self.push_toast(msg, true);
             }
             ItemAction::ToggleEvenPacing => {
                 self.cfg.even_pacing = !self.cfg.even_pacing;
@@ -2564,7 +2600,7 @@ impl BoostMenuState {
                     format!(
                         "2560x1440 {} Quality, {}x {} FG, keeps all patched RT shaders & trims city draw calls.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.max_native_fg_mult(),
+                        c.effective_max_fg_mult(hw),
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
@@ -2576,7 +2612,7 @@ impl BoostMenuState {
                     format!(
                         "2560x1440 Series S {} Quality, {}x {} FG, lighter CPU/VRAM load with full RT Realism clarity.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.max_native_fg_mult().min(3),
+                        c.effective_max_fg_mult(hw).min(3),
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
@@ -2588,7 +2624,7 @@ impl BoostMenuState {
                     format!(
                         "3840x2160 Series X {} Quality, {}x {} FG, full patched RT shaders & city-safe draw calls.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.max_native_fg_mult(),
+                        c.effective_max_fg_mult(hw),
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
@@ -2992,6 +3028,20 @@ impl BoostMenuState {
                             ApplyMode::LiveInstant,
                             "Recommended OFF for Full Quality DLSS-G",
                             "OFF gives cleaner motion; ON uses lighter Preset C blending.",
+                        ),
+                        MenuItem::segmented(
+                            "RTX 40/30 Arch Spoof",
+                            c.dlss5_arch_spoof.name(),
+                            c.dlss5_arch_spoof as usize,
+                            3,
+                            ItemAction::CycleDlss5ArchSpoof,
+                            ApplyMode::LiveInstant,
+                            if hw.needs_dlss5_arch_spoof() {
+                                "Auto = ON (NS_ARCH_SPOOF=1) for RTX 40 Ada / RTX 30 DLSS 5"
+                            } else {
+                                "Auto = OFF on native RTX 50 Blackwell (zero patch)"
+                            },
+                            "Enables DLSS 5 Neural Rendering & Post-NR FG on RTX 40-series (Ada) and RTX 30 cards inside the isolated worker.",
                         ),
                         MenuItem::slider(
                             "Split Comparison",
@@ -3570,6 +3620,22 @@ impl BoostMenuState {
                     ApplyMode::SyncSettings,
                     "Recommended ON — cuts Frame Gen judder",
                     "Paces generated frames from GPU completion instead of title Present.",
+                ),
+                MenuItem::toggle(
+                    "RTX 40 MFG Unlocker (3x-6x)",
+                    c.mfg_unlocker,
+                    ItemAction::ToggleMfgUnlocker,
+                    ApplyMode::SyncSettings,
+                    if hw.supports_ada_builtin_mfg_unlock() {
+                        "ON — Larp v1.2.4 built-in Ada gate patch unlocks 3x-6x DLSS MFG (zero DLLs)"
+                    } else if hw.supports_dlss_mfg() {
+                        "Not needed on RTX 50 Blackwell (native 2x-6x MFG)"
+                    } else if hw.is_nvidia {
+                        "RTX 20/30 needs Streamline DLLs + mfg\\winmm.dll beside larp.exe"
+                    } else {
+                        "NVIDIA RTX 40 only (safely ignored on AMD/Intel)"
+                    },
+                    "Sets LARP_MFG_UNLOCKER=1 so Larp's built-in Ada unlocker enables 3x, 4x, 5x, and 6x DLSS Frame Generation on RTX 40-series (nvngx_dlssg 310.7+).",
                 ),
                 MenuItem::toggle(
                     "Even Frame Pacing (v1.2.4)",

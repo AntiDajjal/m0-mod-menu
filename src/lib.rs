@@ -582,7 +582,7 @@ pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
 pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
     m0_trainer_engine::init(resolve_trainer_data_dir());
     veh_preview::init();
-    let (cfg, is_nv, should_save) = {
+    let (cfg, hw_snap, is_nv, should_save) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         let mut saved = false;
         if let Some(info) = gpu_info {
@@ -592,12 +592,13 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
             rt.menu.dirty_ui = true;
         }
         sync_mirrors(&rt.menu);
-        (rt.menu.cfg.clone(), rt.menu.hw.is_nvidia, saved)
+        (rt.menu.cfg.clone(), rt.menu.hw.clone(), rt.menu.hw.is_nvidia, saved)
     };
     if should_save {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
     let auto_check_upd = cfg.auto_check_updates;
+    neural_engine::report_gpu_arch(&hw_snap);
     neural_engine::start(&cfg);
     governor::start(cfg);
     injector::spawn_nv_heap_probe(is_nv);
