@@ -17,10 +17,10 @@ use crate::governor;
 use crate::i18n;
 use crate::injector;
 use crate::menu::{
-    ApplyMode, BoostMenuState, DLSS5_SUBTAB_H, DLSS5_SUBTABS, INFO_W, INFO_X, ItemRight,
-    MAX_VISIBLE_ROWS, MENU_BANNER_H, MENU_ROW_H, MENU_SUB_H, MENU_W, MENU_X, MENU_Y,
+    AMD_HUB_SUBTABS, ApplyMode, BoostMenuState, DLSS5_SUBTAB_H, DLSS5_SUBTABS, INFO_W, INFO_X,
+    ItemRight, MAX_VISIBLE_ROWS, MENU_BANNER_H, MENU_ROW_H, MENU_SUB_H, MENU_W, MENU_X, MENU_Y,
     PRESET_CHIP_H, PRESET_CHIP_W, PRESET_CHIP_X, PRESET_CHIP_Y, SLIDER_TRACK_W, SLIDER_VAL_RESERVE,
-    TAB_BOOST_W, TAB_SWITCH_H, TAB_SWITCH_W, TAB_SWITCH_X, TAB_SWITCH_Y, TAB_TRAINER_W,
+    SubmenuId, TAB_BOOST_W, TAB_SWITCH_H, TAB_SWITCH_W, TAB_SWITCH_X, TAB_SWITCH_Y, TAB_TRAINER_W,
 };
 use crate::telemetry::{self, BottleneckSeverity};
 use crate::theme::{self, ViceGlassTheme, lerp_rgba, scale_alpha, with_alpha};
@@ -546,7 +546,11 @@ impl BoostRenderer {
             alpha_mul,
         );
 
-        let title_str = i18n::submenu_title(state.submenu, lang);
+        let title_str = if state.submenu == SubmenuId::Dlss5Engine && state.hw.is_amd {
+            "AMD DLSS 5 & FSR"
+        } else {
+            i18n::submenu_title(state.submenu, lang)
+        };
         let ver_txt = format!("v{}", env!("CARGO_PKG_VERSION"));
         let ver_w = self.measure_width(FontKind::MonoBold, 11, &ver_txt) + 12;
         let title_max_x = (TAB_SWITCH_X - 8 - ver_w - 6).max(x + 120);
@@ -818,13 +822,18 @@ impl BoostRenderer {
                 scale_alpha(vg.accent, alpha_mul),
                 false,
             );
+            let crumb_str = if state.submenu == SubmenuId::Dlss5Engine && state.hw.is_amd {
+                "AMD DLSS 5 & FSR 4.1 HUB"
+            } else {
+                i18n::submenu_breadcrumb(state.submenu, lang)
+            };
             self.draw_text_clipped(
                 x + 94,
                 sub_y + 8,
                 crumb_max_x,
                 FontKind::MonoBold,
                 11,
-                i18n::submenu_breadcrumb(state.submenu, lang),
+                crumb_str,
                 scale_alpha(theme::TEXT_MUTED, alpha_mul),
                 false,
             );
@@ -896,7 +905,12 @@ impl BoostRenderer {
                     scale_alpha(vg.grad_right, alpha_mul),
                 );
             }
-            for (ti, &label) in DLSS5_SUBTABS.iter().enumerate() {
+            let subtab_labels = if state.hw.is_amd {
+                &AMD_HUB_SUBTABS
+            } else {
+                &DLSS5_SUBTABS
+            };
+            for (ti, &label) in subtab_labels.iter().enumerate() {
                 let tx0 = inner_x + (ti as i32) * tab_w;
                 let tlbl = i18n::tr(lang, label);
                 let lw = self.measure_width(FontKind::UiBold, 12, tlbl.as_ref());

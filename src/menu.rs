@@ -47,6 +47,8 @@ pub const SLIDER_VAL_RESERVE: i32 = 102;
 
 /// Categorized sub-tab labels for `SubmenuId::Dlss5Engine` (eliminating 23-item flat scrolling).
 pub const DLSS5_SUBTABS: [&str; 4] = ["Neural Engine", "Boost & FG", "Display & HDR", "Presets"];
+/// AMD-tailored sub-tab labels for `SubmenuId::Dlss5Engine` on Radeon GPUs.
+pub const AMD_HUB_SUBTABS: [&str; 4] = ["AMD Hub", "FSR & FG", "HDR & Shield", "Profiles"];
 
 #[derive(Clone, Debug)]
 pub enum DeferredIo {
@@ -64,6 +66,7 @@ pub enum DeferredIo {
     LaunchZroxMod,
     CheckGithubUpdateNow,
     OpenReleasePage(String),
+    ApplyAmdF10Profile(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +310,15 @@ pub enum ItemAction {
     ToggleEvenPacing,
     ToggleAmdAntiLag2,
     CycleFsrFgVersion,
+    CycleUpscalerChoice,
+    CycleFrameGeneratorChoice,
+    ToggleFsrAutoExposure,
+    ToggleAmdInlineSmallCopies,
+    ApplyAmdNrSafeF10,
+    ApplyAmdFsr4F10,
+    OpenAmdlss5Page,
+    OpenNeuralHubPage,
+    OpenFsrSdkPage,
     CyclePromptsMode,
     CycleMouseCamera,
     ToggleKeyboardDriving,
@@ -2117,6 +2129,75 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::CycleUpscalerChoice => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.upscaler_choice = self
+                    .cfg
+                    .upscaler_choice
+                    .next_for_vendor(d, self.hw.supports_dlss());
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleFrameGeneratorChoice => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.frame_generator_choice = self
+                    .cfg
+                    .frame_generator_choice
+                    .next_for_vendor(d, self.hw.supports_dlss_fg());
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleFsrAutoExposure => {
+                self.cfg.fsr_auto_exposure = !self.cfg.fsr_auto_exposure;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleAmdInlineSmallCopies => {
+                self.cfg.amd_inline_small_copies = !self.cfg.amd_inline_small_copies;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ApplyAmdNrSafeF10 => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.upscaler_choice = crate::config::UpscalerChoiceMode::Fsr;
+                self.cfg.amd_antilag2 = true;
+                self.cfg.neural_clarity = crate::config::NeuralClarityMode::Off;
+                self.restart_needed = true;
+                io = DeferredIo::ApplyAmdF10Profile(true);
+            }
+            ItemAction::ApplyAmdFsr4F10 => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.upscaler_choice = crate::config::UpscalerChoiceMode::Fsr;
+                self.cfg.frame_generator_choice = crate::config::FrameGeneratorChoiceMode::Fsr;
+                self.cfg.amd_antilag2 = true;
+                self.restart_needed = true;
+                io = DeferredIo::ApplyAmdF10Profile(false);
+            }
+            ItemAction::OpenAmdlss5Page => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Opening Wehaveall/AMDLSS5 GitHub Releases...", true);
+                io = DeferredIo::OpenReleasePage(crate::amd_support::AMDLSS5_RELEASES_URL.to_owned());
+            }
+            ItemAction::OpenNeuralHubPage => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Opening danielblnc/DLSS-NR-on-AMD (NeuralHub) Releases...", true);
+                io = DeferredIo::OpenReleasePage(crate::amd_support::NEURALHUB_RELEASES_URL.to_owned());
+            }
+            ItemAction::OpenFsrSdkPage => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Opening official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2)...", true);
+                io = DeferredIo::OpenReleasePage(crate::amd_support::FSR_SDK_REPO_URL.to_owned());
+            }
             ItemAction::CyclePromptsMode => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.prompts_mode = self.cfg.prompts_mode.next(d);
@@ -2453,14 +2534,42 @@ impl BoostMenuState {
         self.items = match self.submenu {
             SubmenuId::Main => {
                 let ns = neural_engine::snapshot();
-                let dlss5_on = c.dlss5_enabled
-                    || ns.phase == neural_engine::EnginePhase::Active;
-                let dlss5_badge = if ns.phase == neural_engine::EnginePhase::Active {
-                    "ON"
-                } else if c.dlss5_enabled {
-                    "ARMED"
+                let larp_root = crate::config::resolve_larp_root();
+                let (dlss5_label, dlss5_badge, dlss5_on, dlss5_impact, dlss5_detail) = if hw.is_amd {
+                    let amd_nr = crate::amd_support::detect_amd_neural_backend(&larp_root);
+                    let fsr_st = crate::amd_support::detect_fsr_runtime(&larp_root);
+                    let (badge, ok) = if amd_nr.is_installed() {
+                        (amd_nr.short_badge(), true)
+                    } else if fsr_st.is_latest_sdk_240() {
+                        ("FSR 4.1.2", true)
+                    } else if fsr_st.is_ready() {
+                        ("FSR OK", true)
+                    } else {
+                        ("AMD HUB", false)
+                    };
+                    (
+                        "AMD DLSS 5 & FSR 4.1 Hub",
+                        badge,
+                        ok,
+                        "AMDLSS5 / NeuralHub coexistence + FSR 4.1.2 SDK 2.4.0",
+                        "Live AMD NR backend detector, FSR 4.1.2 / FG 4.0.2 status, NR-safe F10 profile & links.",
+                    )
                 } else {
-                    "OFF"
+                    let on = c.dlss5_enabled || ns.phase == neural_engine::EnginePhase::Active;
+                    let badge = if ns.phase == neural_engine::EnginePhase::Active {
+                        "ON"
+                    } else if c.dlss5_enabled {
+                        "ARMED"
+                    } else {
+                        "OFF"
+                    };
+                    (
+                        "DLSS 5 Neural Engine",
+                        badge,
+                        on,
+                        "Built-in DLSS 5 NR + 3x FG (Shift+Insert)",
+                        "Headless 10-bit DDA capture, NVOFA motion, and 60 FPS pacer.",
+                    )
                 };
                 let tr_st = m0_trainer_engine::status();
                 let (tr_badge, tr_ok) = if tr_st.active_cheats > 0 {
@@ -2487,13 +2596,13 @@ impl BoostMenuState {
                         ),
                     ),
                     MenuItem::submenu_badge(
-                        "DLSS 5 Neural Engine",
+                        dlss5_label,
                         SubmenuId::Dlss5Engine,
                         dlss5_badge,
                         dlss5_on,
                         ApplyMode::LiveInstant,
-                        "Built-in DLSS 5 NR + 3x FG (Shift+Insert)",
-                        "Headless 10-bit DDA capture, NVOFA motion, and 60 FPS pacer.",
+                        dlss5_impact,
+                        dlss5_detail,
                     ),
                     MenuItem::submenu(
                         "CPU & Thread Governor",
@@ -2520,8 +2629,12 @@ impl BoostMenuState {
                         "Visuals & Controls",
                         SubmenuId::VisualsQol,
                         ApplyMode::LiveInstant,
-                        "Clarity shader, DLSS M, Shadow Fix, HDR & Input",
-                        "Adjusts Neural Clarity, shadow/TAA fixes, mouse camera, and flight.",
+                        if hw.is_amd {
+                            "FSR 4.1.2, Anti-Lag 2, Clarity, HDR & Input"
+                        } else {
+                            "Clarity shader, DLSS M/F, Shadow Fix, HDR & Input"
+                        },
+                        "Adjusts upscaler, frame gen, clarity, HDR, mouse camera, and flight.",
                     ),
                     MenuItem::submenu(
                         "HUD & Themes",
@@ -2534,7 +2647,11 @@ impl BoostMenuState {
                         "Diagnostics",
                         SubmenuId::Diagnostics,
                         ApplyMode::Info,
-                        "Live bottleneck check, NVIDIA heap, and switches",
+                        if hw.is_amd {
+                            "Live bottleneck check, FSR 4.1.2, and switches"
+                        } else {
+                            "Live bottleneck check, NVIDIA heap, and switches"
+                        },
                         "Inspect active v1.2.4 switches, thread priorities, and zip logs.",
                     ),
                     MenuItem::divider("QUICK ACTIONS"),
@@ -2804,6 +2921,231 @@ impl BoostMenuState {
                     "Applies all engine, VRAM, and picture changes immediately.",
                 ),
             ],
+
+            SubmenuId::Dlss5Engine if hw.is_amd => {
+                let larp_root = crate::config::resolve_larp_root();
+                let amd_nr = crate::amd_support::detect_amd_neural_backend(&larp_root);
+                let fsr_st = crate::amd_support::detect_fsr_runtime(&larp_root);
+                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
+                let amd_fg_conflict = amd_nr.is_installed() && f10_fg >= 2;
+                let fsr_tier = crate::amd_support::recommended_fsr_tier_label(hw);
+
+                match self.dlss5_tab {
+                    // Tab 0: AMD Neural Engine & FSR 4.1.2 Hub
+                    0 => vec![
+                        MenuItem::status(
+                            "AMD DLSS 5 Backend",
+                            amd_nr.short_badge(),
+                            amd_nr.is_installed(),
+                            if amd_nr.is_installed() {
+                                "Detected in Larp\\bin — coexists cleanly with M0 dxgi.dll"
+                            } else {
+                                "Optional external AMD DLSS 5 add-on (FSR 4.1.2 works standalone)"
+                            },
+                            format!("{} • {}", amd_nr.display_name(), amd_nr.hotkey_hint()),
+                        ),
+                        MenuItem::status(
+                            "AMD FSR Runtime",
+                            fsr_st.short_badge(),
+                            fsr_st.is_ready(),
+                            if fsr_st.is_latest_sdk_240() {
+                                "Official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
+                            } else if fsr_st.is_ready() {
+                                "Update to FSR 4.1.2 + FG 4.0.2 in M0-Mod-Menu-Setup.exe"
+                            } else {
+                                "Click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe"
+                            },
+                            fsr_st.detail_line(),
+                        ),
+                        MenuItem::status(
+                            "Radeon Compatibility",
+                            format!("{} • {fsr_tier}", hw.gpu_arch.short_name()),
+                            true,
+                            "RDNA 4 / RDNA 3 / RDNA 2 support matrix",
+                            crate::amd_support::amd_arch_support_summary(hw),
+                        ),
+                        MenuItem::value(
+                            "Built-In Neural Clarity",
+                            c.neural_clarity.name(),
+                            ItemAction::CycleNeuralClarity,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost DX12 sharpening fallback (keep Off with AMDLSS5)",
+                            "Built-in M0 HLSL clarity shader works on all AMD cards; keep Off when AMDLSS5/NeuralHub runs.",
+                        ),
+                        MenuItem::divider("OFFICIAL AMD DLSS 5 & FSR DOWNLOADS"),
+                        MenuItem::action_btn(
+                            "Apply AMD NR-Safe F10 Profile",
+                            ItemAction::ApplyAmdNrSafeF10,
+                            ApplyMode::SyncSettings,
+                            "Sets FSR Quality, Sharpening OFF & F10 FG OFF for AMDLSS5 / NeuralHub",
+                            "Prevents neural sharpening halos and double Frame Generation when running AMDLSS5 or NeuralHub.",
+                        ),
+                        MenuItem::action_btn(
+                            "Open AMDLSS5 Releases (RX 9000/7000)",
+                            ItemAction::OpenAmdlss5Page,
+                            ApplyMode::Action,
+                            "Wehaveall/AMDLSS5 v2.5 — Vulkan NR + Neural Apex 2x-6x FG",
+                            "Opens official AMDLSS5 GitHub Releases. Uses version.dll (M0 dxgi.dll imports version.dll cleanly!).",
+                        ),
+                        MenuItem::action_btn(
+                            "Open NeuralHub Releases (RX 9000/7000/6000)",
+                            ItemAction::OpenNeuralHubPage,
+                            ApplyMode::Action,
+                            "danielblnc/DLSS-NR-on-AMD v0.9 — D3D12 + RDNA 2 HIP NR/FG",
+                            "Opens official NeuralHub GitHub Releases. M0 hooks the real swapchain without wrapping (coexists cleanly!).",
+                        ),
+                    ],
+                    // Tab 1: Boost & AMD Frame Gen / FSR Controls
+                    1 => vec![
+                        MenuItem::status(
+                            "Frame Gen Sync",
+                            if amd_fg_conflict {
+                                format!("CONFLICT: F10 {}x + AMD NR!", f10_fg)
+                            } else if f10_fg >= 2 {
+                                format!("F10 {}x FSR FG Active", f10_fg)
+                            } else if amd_nr.is_installed() {
+                                "F10 Off (Apex / NR FG Ready)".into()
+                            } else {
+                                "F10 FG Off".into()
+                            },
+                            !amd_fg_conflict,
+                            if amd_fg_conflict {
+                                "Conflict: turn Larp F10 Frame Gen OFF when using AMDLSS5 Apex / NeuralHub FG"
+                            } else {
+                                "Clean — never stack two Frame Generators at once"
+                            },
+                            "Use either AMDLSS5 Neural Apex / NeuralHub FG (F10 FG OFF) or Larp native FSR-FG 4.0.2 / 3.1.6.",
+                        ),
+                        MenuItem::value(
+                            "Upscaler Backend",
+                            c.upscaler_choice.name(),
+                            ItemAction::CycleUpscalerChoice,
+                            ApplyMode::SyncSettings,
+                            "Auto / AMD FSR (4.1.2 / 3.1.6) / DittoSR / Off",
+                            "Sets LARP_UPSCALER cleanly. Keep Auto or FSR for AMDLSS5 & NeuralHub.",
+                        ),
+                        MenuItem::value(
+                            "Frame Gen Backend",
+                            c.frame_generator_choice.name(),
+                            ItemAction::CycleFrameGeneratorChoice,
+                            ApplyMode::SyncSettings,
+                            "Auto / AMD FSR FG (4.0.2) / Larp MVFG / DittoSR",
+                            "Sets LARP_FRAME_GENERATOR for Larp's F10 Frame Generation.",
+                        ),
+                        MenuItem::value(
+                            "AMD FSR FG Version",
+                            c.fsr_fg_version.name(),
+                            ItemAction::CycleFsrFgVersion,
+                            ApplyMode::SyncSettings,
+                            "Auto = 4.0.2 (SDK 2.4); pin 3.1.6 or 3.1 if RX 9000 FG glitches",
+                            "Sets LARP_FSR_FG_VERSION & fsr_fg_version in options.ini.",
+                        ),
+                        MenuItem::toggle(
+                            "FSR Auto-Exposure",
+                            c.fsr_auto_exposure,
+                            ItemAction::ToggleFsrAutoExposure,
+                            ApplyMode::SyncSettings,
+                            "Turn OFF if FSR causes brightness pumping at night",
+                            "OFF sets LARP_FSR_AUTO_EXPOSURE=0 to disable FFX_UPSCALE_ENABLE_AUTO_EXPOSURE.",
+                        ),
+                        MenuItem::toggle(
+                            "AMD Anti-Lag 2",
+                            c.amd_antilag2,
+                            ItemAction::ToggleAmdAntiLag2,
+                            ApplyMode::SyncSettings,
+                            "Recommended ON on AMD (auto-pauses during Frame Gen)",
+                            "Sets LARP_ANTILAG2=1 on LarpCity AMD builds to reduce input latency.",
+                        ),
+                        MenuItem::toggle(
+                            "Even Frame Pacing",
+                            c.even_pacing,
+                            ItemAction::ToggleEvenPacing,
+                            ApplyMode::SyncSettings,
+                            "Prevents catch-up judder after late frames under FG",
+                            "Sets LARP_EVEN_PACING=1 so frames stay evenly spaced.",
+                        ),
+                    ],
+                    // Tab 2: Display, HDR & Stability
+                    2 => vec![
+                        MenuItem::toggle(
+                            "Native HDR10",
+                            c.hdr_enabled,
+                            ItemAction::ToggleHdr,
+                            ApplyMode::SyncSettings,
+                            "Auto-engages Win11 HDR at boot & restores SDR on exit",
+                            "Sets LARP_HDR=1 + DARNER_HDR=1 before CreateDXGIFactory.",
+                        ),
+                        MenuItem::value(
+                            "Borderless Flip",
+                            c.borderless_flip.name(),
+                            ItemAction::CycleBorderlessFlip,
+                            ApplyMode::SyncSettings,
+                            "Auto works great; Composed fixes high-Hz DSC blackouts",
+                            "Selects Auto, DWM Composed, or Exact VRR direct flip.",
+                        ),
+                        MenuItem::toggle(
+                            "Disable Borderless Tearing",
+                            c.no_tearing,
+                            ItemAction::ToggleNoTearing,
+                            ApplyMode::SyncSettings,
+                            "Fixes borderless tear bands (leave OFF for FreeSync / VRR)",
+                            "Sets LARP_NO_TEARING=1 to disable ALLOW_TEARING on borderless flip.",
+                        ),
+                        MenuItem::toggle(
+                            "AMD Crash Shield (1-Queue + RT)",
+                            c.amd_crash_shield,
+                            ItemAction::ToggleAmdCrashShield,
+                            ApplyMode::SyncSettings,
+                            "Enable if RX 6000/7000/9000 hits DEVICE_REMOVED after 10-20 min",
+                            "Sets LARP_ONE_QUEUE=1 + LARP_RT_WHOLE=1 to prevent RDNA async-compute & sparse RT faults.",
+                        ),
+                        MenuItem::toggle(
+                            "AMD UMA Small Copies",
+                            c.amd_inline_small_copies,
+                            ItemAction::ToggleAmdInlineSmallCopies,
+                            ApplyMode::SyncSettings,
+                            "Opt-in for Ryzen AI / APU / handheld UMA GPUs only",
+                            "Sets LARP_INLINE_SMALL_COPIES=1 (keep OFF on discrete RX 6000/7000/9000 cards).",
+                        ),
+                    ],
+                    // Tab 3: AMD Quick Presets & Links
+                    _ => vec![
+                        MenuItem::action_btn(
+                            "AMD NR-Safe (For AMDLSS5 / NeuralHub)",
+                            ItemAction::ApplyAmdNrSafeF10,
+                            ApplyMode::SyncSettings,
+                            "FSR Quality + Sharpening OFF + F10 FG OFF + Anti-Lag 2 ON",
+                            "Recommended baseline before enabling AMDLSS5 Neural Apex (2x-6x) or NeuralHub NR/FG.",
+                        ),
+                        MenuItem::action_btn(
+                            "Pure FSR 4.1.2 Quality + 2x FSR FG",
+                            ItemAction::ApplyAmdFsr4F10,
+                            ApplyMode::SyncSettings,
+                            "Best native AMD experience without third-party NR mods",
+                            "Writes FSR Quality + 2x FSR FG + Anti-Lag 2 ON to F10 settings.ini (install SDK 2.4.0 via Setup EXE).",
+                        ),
+                        MenuItem::action_btn(
+                            "Open AMD FidelityFX SDK v2.4.0",
+                            ItemAction::OpenFsrSdkPage,
+                            ApplyMode::Action,
+                            "Official MIT AMD FSR 4.1.2 + FSR 3.1.6 + FG 4.0.2 release",
+                            "Or click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe for 1-click SHA-256 verified install.",
+                        ),
+                        MenuItem::divider("SYSTEM RESET"),
+                        MenuItem::action_btn(
+                            "Reset to Hardware Auto-Tune",
+                            ItemAction::AutoTuneForHardware,
+                            ApplyMode::Action,
+                            "Recalibrates all boost & VRAM settings for your Radeon GPU",
+                            format!(
+                                "Restores AMD-calibrated defaults for {} ({}G VRAM).",
+                                hw.short_gpu_name(),
+                                hw.vram_gb_rounded()
+                            ),
+                        ),
+                    ],
+                }
+            }
 
             SubmenuId::Dlss5Engine => {
                 let ns = neural_engine::snapshot();
@@ -3623,47 +3965,89 @@ impl BoostMenuState {
                 } else {
                     "Auto-enables Windows HDR at boot (bypasses Win+Alt+B revert!)"
                 };
-                vec![
-                MenuItem::value(
-                    "Neural Clarity",
-                    c.neural_clarity.name(),
-                    ItemAction::CycleNeuralClarity,
-                    ApplyMode::LiveInstant,
-                    "Live DX12 clarity + RT reflections (auto-pauses in DLSS 5)",
-                    "Zero-halo sharpening and contrast across SDR and HDR10.",
-                ),
-                MenuItem::value(
-                    "DLSS Model Preset",
-                    c.dlss_preset.name(),
-                    ItemAction::CycleDlssPreset,
-                    ApplyMode::SyncSettings,
-                    "M/K = DLSS 4.5/4 Transformer • F/E = fast CNN (RTX 20/30)",
-                    "Selects the NVIDIA NGX Super Resolution preset (F is sharp & lightweight on RTX 20/30).",
-                ),
-                MenuItem::value(
-                    "NVIDIA Shadow Fix",
-                    c.nvidia_shadow_replace.name(),
-                    ItemAction::CycleShadowReplace,
-                    ApplyMode::SyncSettings,
-                    "Auto uses Blackwell -Od sidecar on 616-620 drivers",
-                    "Eliminates blocky shadows without RTX 50 ptxas OOM (v1.1.12).",
-                ),
-                MenuItem::toggle(
+                let mut items = vec![
+                    MenuItem::value(
+                        "Neural Clarity",
+                        c.neural_clarity.name(),
+                        ItemAction::CycleNeuralClarity,
+                        ApplyMode::LiveInstant,
+                        if hw.is_amd {
+                            "Live DX12 clarity shader (keep Off with AMDLSS5 / NeuralHub)"
+                        } else {
+                            "Live DX12 clarity + RT reflections (auto-pauses in DLSS 5)"
+                        },
+                        "Zero-halo sharpening and contrast across SDR and HDR10.",
+                    ),
+                    MenuItem::value(
+                        "Upscaler Backend",
+                        c.upscaler_choice.name(),
+                        ItemAction::CycleUpscalerChoice,
+                        ApplyMode::SyncSettings,
+                        if hw.is_amd {
+                            "Auto = AMD FSR 4.1.2 / 3.1.6 (also supports DittoSR or Off)"
+                        } else {
+                            "Auto = DLSS on RTX / FSR on AMD (supports DittoSR & Off)"
+                        },
+                        "Sets LARP_UPSCALER to select FSR 4.1.2, DittoSR, DLSS, or Title TAA2.",
+                    ),
+                    MenuItem::value(
+                        "Frame Gen Backend",
+                        c.frame_generator_choice.name(),
+                        ItemAction::CycleFrameGeneratorChoice,
+                        ApplyMode::SyncSettings,
+                        if hw.is_amd {
+                            "Auto = AMD FSR FG (4.0.2 / 3.1.6); also Larp MVFG & DittoSR"
+                        } else {
+                            "Auto = DLSS on RTX 40/50, FSR on RTX 20/30; also MVFG & DittoSR"
+                        },
+                        "Sets LARP_FRAME_GENERATOR for Larp's F10 Frame Generation.",
+                    ),
+                ];
+                if !hw.is_amd {
+                    items.push(MenuItem::value(
+                        "DLSS Model Preset",
+                        c.dlss_preset.name(),
+                        ItemAction::CycleDlssPreset,
+                        ApplyMode::SyncSettings,
+                        "M/K = DLSS 4.5/4 Transformer • F/E = fast CNN (RTX 20/30)",
+                        "Selects the NVIDIA NGX Super Resolution preset (F is sharp & lightweight on RTX 20/30).",
+                    ));
+                    items.push(MenuItem::value(
+                        "NVIDIA Shadow Fix",
+                        c.nvidia_shadow_replace.name(),
+                        ItemAction::CycleShadowReplace,
+                        ApplyMode::SyncSettings,
+                        "Auto uses Blackwell -Od sidecar on 616-620 drivers",
+                        "Eliminates blocky shadows without RTX 50 ptxas OOM (v1.1.12).",
+                    ));
+                }
+                items.push(MenuItem::toggle(
                     "Keep Game TAA",
                     c.keep_game_taa,
                     ItemAction::ToggleKeepGameTaa,
                     ApplyMode::SyncSettings,
-                    "Recommended OFF — prevents double blur with DLSS",
+                    "Recommended OFF — prevents double blur with FSR / DLSS",
                     "Larp v1.1.10+ automatically disables game TAA when DLSS/FSR runs.",
-                ),
-                MenuItem::toggle(
-                    "Reflex CPU Sleep",
-                    c.reflex_sleep,
-                    ItemAction::ToggleReflexSleep,
+                ));
+                items.push(MenuItem::toggle(
+                    "FSR Auto-Exposure",
+                    c.fsr_auto_exposure,
+                    ItemAction::ToggleFsrAutoExposure,
                     ApplyMode::SyncSettings,
-                    "ON = lowest input lag; OFF = skip pre-tick sleep",
-                    "Keeps Streamline latency markers active either way.",
-                ),
+                    "ON (Default) — turn OFF if FSR causes brightness pumping at night",
+                    "OFF sets LARP_FSR_AUTO_EXPOSURE=0 to clear FFX_UPSCALE_ENABLE_AUTO_EXPOSURE (AMD FSR only).",
+                ));
+                if !hw.is_amd {
+                    items.push(MenuItem::toggle(
+                        "Reflex CPU Sleep",
+                        c.reflex_sleep,
+                        ItemAction::ToggleReflexSleep,
+                        ApplyMode::SyncSettings,
+                        "ON = lowest input lag; OFF = skip pre-tick sleep",
+                        "Keeps Streamline latency markers active either way.",
+                    ));
+                }
+                items.extend([
                 MenuItem::divider("DISPLAY & FRAME GEN"),
                 MenuItem::value(
                     "Display Mode",
@@ -3721,22 +4105,26 @@ impl BoostMenuState {
                     "Recommended ON — cuts Frame Gen judder",
                     "Paces generated frames from GPU completion instead of title Present.",
                 ),
-                MenuItem::toggle(
-                    "RTX 40 MFG Unlocker (3x-6x)",
-                    c.mfg_unlocker,
-                    ItemAction::ToggleMfgUnlocker,
-                    ApplyMode::SyncSettings,
-                    if hw.supports_ada_builtin_mfg_unlock() {
-                        "ON — Larp v1.2.4 built-in Ada gate patch unlocks 3x-6x DLSS MFG (zero DLLs)"
-                    } else if hw.supports_dlss_mfg() {
-                        "Not needed on RTX 50 Blackwell (native 2x-6x MFG)"
-                    } else if hw.is_nvidia {
-                        "RTX 20/30 needs Streamline DLLs + mfg\\winmm.dll beside larp.exe"
-                    } else {
-                        "NVIDIA RTX 40 only (safely ignored on AMD/Intel)"
-                    },
-                    "Sets LARP_MFG_UNLOCKER=1 + applies our in-memory sm_89 temporal midpoint PTX fix on nvngx_dlssg.dll (310.7–310.9+) so 3x/4x/6x frames interpolate at true 1/4, 2/4, 3/4 timestamps instead of duplicated t=0.5 midpoints.",
-                ),
+                ]);
+                if !hw.is_amd {
+                    items.push(MenuItem::toggle(
+                        "RTX 40 MFG Unlocker (3x-6x)",
+                        c.mfg_unlocker,
+                        ItemAction::ToggleMfgUnlocker,
+                        ApplyMode::SyncSettings,
+                        if hw.supports_ada_builtin_mfg_unlock() {
+                            "ON — Larp v1.2.4 built-in Ada gate patch unlocks 3x-6x DLSS MFG (zero DLLs)"
+                        } else if hw.supports_dlss_mfg() {
+                            "Not needed on RTX 50 Blackwell (native 2x-6x MFG)"
+                        } else if hw.is_nvidia {
+                            "RTX 20/30 needs Streamline DLLs + mfg\\winmm.dll beside larp.exe"
+                        } else {
+                            "NVIDIA RTX 40 only (safely ignored on AMD/Intel)"
+                        },
+                        "Sets LARP_MFG_UNLOCKER=1 + applies our in-memory sm_89 temporal midpoint PTX fix on nvngx_dlssg.dll (310.7–310.9+) so 3x/4x/6x frames interpolate at true 1/4, 2/4, 3/4 timestamps instead of duplicated t=0.5 midpoints.",
+                    ));
+                }
+                items.extend([
                 MenuItem::toggle(
                     "Even Frame Pacing (v1.2.4)",
                     c.even_pacing,
@@ -3751,7 +4139,7 @@ impl BoostMenuState {
                     ItemAction::ToggleAmdAntiLag2,
                     ApplyMode::SyncSettings,
                     if hw.is_amd {
-                        "v1.2.4-amd — driver low-latency pacing (off during FG)"
+                        "v1.2.4-amd — driver low-latency pacing (auto-off during FG)"
                     } else {
                         "AMD Radeon driver only (ignored on NVIDIA/Intel)"
                     },
@@ -3763,12 +4151,24 @@ impl BoostMenuState {
                     ItemAction::CycleFsrFgVersion,
                     ApplyMode::SyncSettings,
                     if hw.is_amd {
-                        "Pin 3.1 to fix RX 9000 4.x FSR Frame Gen issues"
+                        "Auto = 4.0.2 (SDK 2.4); pin 3.1.6 or 3.1 if RX 9000 FG glitches"
                     } else {
-                        "AMD Radeon FSR FG only (ignored on NVIDIA/Intel)"
+                        "Applies when using FSR Frame Gen (Auto / 4.0.2 / 3.1.6 / 3.1)"
                     },
-                    "Sets LARP_FSR_FG_VERSION & fsr_fg_version in options.ini (v1.2.4-amd).",
+                    "Sets LARP_FSR_FG_VERSION & fsr_fg_version in options.ini (SDK 2.4.0).",
                 ),
+                ]);
+                if hw.is_amd {
+                    items.push(MenuItem::toggle(
+                        "AMD UMA Small Copies",
+                        c.amd_inline_small_copies,
+                        ItemAction::ToggleAmdInlineSmallCopies,
+                        ApplyMode::SyncSettings,
+                        "Opt-in for Ryzen AI / APU / handheld UMA GPUs only",
+                        "Sets LARP_INLINE_SMALL_COPIES=1 (keep OFF on discrete RX 6000/7000/9000 GPUs).",
+                    ));
+                }
+                items.extend([
                 MenuItem::divider("CONTROLS & MODS"),
                 MenuItem::value(
                     "Button Prompts",
@@ -3826,7 +4226,8 @@ impl BoostMenuState {
                     "Opens Larp F9 stats automatically on launch",
                     "Keep OFF to toggle F9 manually when needed.",
                 ),
-            ]
+                ]);
+                items
             }
 
             SubmenuId::HudThemes => vec![
@@ -3941,7 +4342,10 @@ impl BoostMenuState {
                 let rep = injector::latest_report();
                 let tel = telemetry::latest();
                 let nv = injector::cached_nv_heap_status();
-                let audit = injector::audit_live_switches();
+                let audit = injector::audit_live_switches_for(hw);
+                let larp_root = crate::config::resolve_larp_root();
+                let fsr_st = crate::amd_support::detect_fsr_runtime(&larp_root);
+                let amd_nr = crate::amd_support::detect_amd_neural_backend(&larp_root);
 
                 let upd = crate::updater::current_state();
                 let (upd_detail, upd_ok) = match &upd {
@@ -4015,17 +4419,35 @@ impl BoostMenuState {
                         "Real-time GPU, VRAM, and RAM check",
                         tel.bottleneck.detail.clone(),
                     ),
-                    MenuItem::status(
-                        "NVIDIA Shader Heap",
-                        nv.label.clone(),
-                        nv.ok,
-                        "2048 MiB prevents Device Removed (0x887A0005)",
-                        if nv.ok {
-                            "NVIDIA shader heap profile is healthy."
-                        } else {
-                            "Still at 512 MiB — click Fix NVIDIA Shader Heap below."
-                        },
-                    ),
+                    if hw.is_amd {
+                        MenuItem::status(
+                            "AMD FSR & Neural",
+                            if amd_nr.is_installed() {
+                                format!("{} • {}", fsr_st.short_badge(), amd_nr.short_badge())
+                            } else {
+                                fsr_st.short_badge()
+                            },
+                            fsr_st.is_ready(),
+                            if fsr_st.is_latest_sdk_240() {
+                                "AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
+                            } else {
+                                "Install/update FSR 4.1.2 via M0-Mod-Menu-Setup.exe"
+                            },
+                            format!("{} | {}", fsr_st.detail_line(), amd_nr.display_name()),
+                        )
+                    } else {
+                        MenuItem::status(
+                            "NVIDIA Shader Heap",
+                            nv.label.clone(),
+                            nv.ok,
+                            "2048 MiB prevents Device Removed (0x887A0005)",
+                            if nv.ok {
+                                "NVIDIA shader heap profile is healthy."
+                            } else {
+                                "Still at 512 MiB — click Fix NVIDIA Shader Heap below."
+                            },
+                        )
+                    },
                     MenuItem::status(
                         "M0 Proxy Hook",
                         format!(
@@ -4123,13 +4545,23 @@ impl BoostMenuState {
                     "buymeacoffee.com/m012",
                     "Created by Moiz Chouhan. Opens Buy Me a Coffee in your browser to support M0 Mod Menu development.",
                 ));
-                rows.push(MenuItem::action_btn(
-                    "Fix NVIDIA Shader Heap",
-                    ItemAction::LaunchNvidiaHeapFix,
-                    ApplyMode::Action,
-                    "Sets 2048 MiB heap via Admin prompt",
-                    "Runs Larp\\fix-nvidia-heap.cmd once to stop 0x887A0005 crashes.",
-                ));
+                if hw.is_amd {
+                    rows.push(MenuItem::action_btn(
+                        "Open AMD FidelityFX SDK 2.4",
+                        ItemAction::OpenFsrSdkPage,
+                        ApplyMode::Action,
+                        "Official MIT FSR 4.1.2 + FSR-FG 4.0.2 GitHub page",
+                        "Opens GPUOpen FidelityFX SDK v2.4.0 (or install with 1 click in M0-Mod-Menu-Setup.exe).",
+                    ));
+                } else {
+                    rows.push(MenuItem::action_btn(
+                        "Fix NVIDIA Shader Heap",
+                        ItemAction::LaunchNvidiaHeapFix,
+                        ApplyMode::Action,
+                        "Sets 2048 MiB heap via Admin prompt",
+                        "Runs Larp\\fix-nvidia-heap.cmd once to stop 0x887A0005 crashes.",
+                    ));
+                }
                 rows.push(MenuItem::action_btn(
                     "Zip Sanitized Logs",
                     ItemAction::ZipSanitizedLogs,
@@ -4392,5 +4824,90 @@ mod tests {
             "RTX 40 with F10 FG Off must show calm ready pill, got: {}",
             fg_row_40.impact
         );
+    }
+
+    #[test]
+    fn amd_radeon_hub_and_vendor_aware_menus_keep_nvidia_intact() {
+        use crate::config::DxgiGpuInfo;
+
+        // 1. AMD Radeon RX 9070 XT
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 9070 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            vram_mb: 16_384,
+        });
+        let cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        let mut menu_amd = BoostMenuState::new(cfg_amd, hw_amd);
+        menu_amd.open = true;
+
+        // Main menu displays AMD DLSS 5 & FSR 4.1 Hub entry
+        assert!(
+            menu_amd.items.iter().any(|i| i.label == "AMD DLSS 5 & FSR 4.1 Hub"),
+            "Main menu on AMD must label hub AMD DLSS 5 & FSR 4.1 Hub"
+        );
+
+        // AMD Hub has 4 compact sub-tabs with zero NVIDIA-only knobs
+        menu_amd.submenu = SubmenuId::Dlss5Engine;
+        for tab in 0..AMD_HUB_SUBTABS.len() as u8 {
+            menu_amd.set_dlss5_tab(tab);
+            assert!(
+                menu_amd.items.len() <= 12,
+                "AMD hub tab {tab} exceeded 12 rows ({})",
+                menu_amd.items.len()
+            );
+            assert!(
+                !menu_amd.items.iter().any(|i| i.label.contains("RTX 40/30")),
+                "AMD hub tab {tab} must not show NVIDIA Arch Spoof"
+            );
+        }
+        menu_amd.set_dlss5_tab(0);
+        assert!(menu_amd.items.iter().any(|i| i.label == "AMD DLSS 5 Backend"));
+        assert!(menu_amd.items.iter().any(|i| i.label == "AMD FSR Runtime"));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::ApplyAmdNrSafeF10));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenAmdlss5Page));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenNeuralHubPage));
+
+        menu_amd.set_dlss5_tab(1);
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::CycleUpscalerChoice));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::CycleFrameGeneratorChoice));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::CycleFsrFgVersion));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::ToggleFsrAutoExposure));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::ToggleAmdAntiLag2));
+
+        // Visuals & Controls on AMD hides NVIDIA-only rows and exposes FSR controls
+        menu_amd.submenu = SubmenuId::VisualsQol;
+        menu_amd.rebuild_items();
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::CycleUpscalerChoice));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::CycleFsrFgVersion));
+        assert!(!menu_amd.items.iter().any(|i| i.action == ItemAction::CycleDlssPreset));
+        assert!(!menu_amd.items.iter().any(|i| i.action == ItemAction::CycleShadowReplace));
+
+        // Diagnostics on AMD shows AMD FSR & Neural and SDK link instead of NVIDIA Shader Heap
+        menu_amd.submenu = SubmenuId::Diagnostics;
+        menu_amd.rebuild_items();
+        assert!(menu_amd.items.iter().any(|i| i.label == "AMD FSR & Neural"));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenFsrSdkPage));
+        assert!(!menu_amd.items.iter().any(|i| i.label == "NVIDIA Shader Heap"));
+
+        // 2. NVIDIA RTX 5080 stays 100% intact
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C02,
+            vram_mb: 16_384,
+        });
+        let cfg_nv = BoostConfig::for_hardware(&hw_nv);
+        let mut menu_nv = BoostMenuState::new(cfg_nv, hw_nv);
+        menu_nv.submenu = SubmenuId::VisualsQol;
+        menu_nv.rebuild_items();
+        assert!(menu_nv.items.iter().any(|i| i.action == ItemAction::CycleDlssPreset));
+        assert!(menu_nv.items.iter().any(|i| i.action == ItemAction::CycleShadowReplace));
+
+        menu_nv.submenu = SubmenuId::Diagnostics;
+        menu_nv.rebuild_items();
+        assert!(menu_nv.items.iter().any(|i| i.label == "NVIDIA Shader Heap"));
     }
 }

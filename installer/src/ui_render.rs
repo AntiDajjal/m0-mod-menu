@@ -865,6 +865,11 @@ impl LauncherRenderer {
         // Highlighted Active Plan Strip
         let plan_y = hw_y + 100;
         let plan_h = 28;
+        let plan_up_str = if state.hw.supports_fsr4_ml() {
+            "FSR 4.1.2".to_owned()
+        } else {
+            state.hw.recommended_upscaler().to_ascii_uppercase()
+        };
         let plan_fg_str = if state.hw.supports_ada_builtin_mfg_unlock() {
             "4x (Ada MFG)".to_owned()
         } else {
@@ -872,7 +877,7 @@ impl LauncherRenderer {
         };
         let plan_txt = format!(
             "ACTIVE PLAN: {} + {} FG {}  •  {} VRAM  •  {}",
-            state.hw.recommended_upscaler().to_ascii_uppercase(),
+            plan_up_str,
             state.hw.recommended_frame_generator().to_ascii_uppercase(),
             plan_fg_str,
             state.hw.recommended_alias_share().name(),
@@ -1240,7 +1245,14 @@ impl LauncherRenderer {
                     );
                 }
             }
-            let stage_title = if state.download.stage.eq_ignore_ascii_case("Extracting") {
+            let is_fsr_dl = state.download.kind == crate::ui_state::DownloadKind::AmdFsr240;
+            let stage_title = if is_fsr_dl {
+                if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                    "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)..."
+                } else {
+                    "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)..."
+                }
+            } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
                 "Verifying CRC-32 & Extracting DLSS 5 Neural Engine..."
             } else {
                 "Downloading DLSS 5 Neural Engine Runtime..."
@@ -1267,6 +1279,8 @@ impl LauncherRenderer {
             let done_mb = state.download.done_bytes as f64 / (1024.0 * 1024.0);
             let tot_mb = if state.download.total_bytes > 0 {
                 state.download.total_bytes as f64 / (1024.0 * 1024.0)
+            } else if is_fsr_dl {
+                83.3
             } else {
                 116.3
             };
@@ -1280,7 +1294,9 @@ impl LauncherRenderer {
                 &mb_txt,
                 theme::TEXT_SECONDARY,
             );
-            let rate_txt = if state.download.stage.eq_ignore_ascii_case("Extracting") {
+            let rate_txt = if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
+                "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\".to_owned()
+            } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
                 "CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
             } else if state.download.speed_mbps > 0.05 {
                 format!(
@@ -1348,10 +1364,29 @@ impl LauncherRenderer {
                 Rgba::new(255, 255, 255, 255),
             );
 
-            let (dl_lbl, dl_accent) = if state.dlss5_ready {
-                ("✓ DLSS 5 Ready", theme::SEMANTIC_SUCCESS)
+            let (dl_lbl, dl_accent, foot_hint) = if state.hw.is_nvidia {
+                let (lbl, col) = if state.dlss5_ready {
+                    ("✓ DLSS 5 Ready", theme::SEMANTIC_SUCCESS)
+                } else {
+                    ("Download DLSS 5", theme::ACCENT_CYAN)
+                };
+                (
+                    lbl,
+                    col,
+                    "All Boost, Trainer & Live Previews work out of the box. Shift+Click DLSS 5 to import a local folder.",
+                )
             } else {
-                ("Download DLSS 5", theme::ACCENT_CYAN)
+                let (lbl, col) = if state.fsr_latest_ready {
+                    ("✓ FSR 4.1.2 Ready", theme::SEMANTIC_SUCCESS)
+                } else {
+                    ("Download FSR 4.1.2", theme::ACCENT_CYAN)
+                };
+                let hint = if state.amd_nr_backend.is_installed() {
+                    "AMD DLSS 5 detected! Coexists cleanly with M0 dxgi.dll. See Settings for AMDLSS5 / NeuralHub links."
+                } else {
+                    "1-click installs AMD FSR 4.1.2 + FG 4.0.2 (RX 9000/7000/6000). See Settings for AMDLSS5 & NeuralHub."
+                };
+                (lbl, col, hint)
             };
             self.draw_glass_button(
                 dl_rc,
@@ -1366,7 +1401,7 @@ impl LauncherRenderer {
                 cx + cw - 2,
                 FontRole::UiReg,
                 11,
-                "All Boost, Trainer & Live Previews work out of the box. Shift+Click DLSS 5 to import a local folder.",
+                foot_hint,
                 theme::TEXT_MUTED,
             );
         }
@@ -1736,9 +1771,9 @@ impl LauncherRenderer {
             c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 15, 44, 22, anim_t, on_col, 1.0);
         }
 
-        // Config Path Info Card
-        let info_y = 272;
-        let info_h = 74;
+        // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card (available on every GPU!)
+        let info_y = 266;
+        let info_h = 90;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
@@ -1746,30 +1781,90 @@ impl LauncherRenderer {
         }
         self.draw_text(
             cx + 16,
-            info_y + 12,
-            cx + cw - 16,
+            info_y + 10,
+            cx + 300,
             FontRole::MonoBold,
             11,
-            "ACTIVE CONFIGURATION PATH",
+            "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS",
             theme::TEXT_MUTED,
         );
-        let cfg_display = if state.larp_path_text.is_empty() {
-            "(Select a Larp folder on Dashboard first)".to_owned()
+        let amd_badge_txt = if state.amd_nr_backend.is_installed() {
+            format!("✓ {}", state.amd_nr_backend.short_badge())
+        } else if state.fsr_latest_ready {
+            "✓ FSR 4.1.2 + FG 4.0.2".to_owned()
         } else {
-            format!("{}\\M0ModMenu\\M0Config.ini", state.larp_path_text.trim_end_matches('\\'))
+            "SDK 2.4.0 (MIT Signed)".to_owned()
+        };
+        self.draw_text_right(
+            cx + cw - 16,
+            info_y + 10,
+            cx + 290,
+            FontRole::MonoBold,
+            10,
+            &amd_badge_txt,
+            if state.fsr_latest_ready || state.amd_nr_backend.is_installed() {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::ACCENT_CYAN
+            },
+        );
+        let cfg_display = if state.larp_path_text.is_empty() {
+            "Config: (Select a Larp folder on Dashboard first)".to_owned()
+        } else {
+            format!("Config: {}\\M0ModMenu\\M0Config.ini", state.larp_path_text.trim_end_matches('\\'))
         };
         self.draw_text(
             cx + 16,
-            info_y + 36,
+            info_y + 27,
             cx + cw - 16,
             FontRole::MonoReg,
-            12,
+            11,
             &cfg_display,
-            theme::ACCENT_CYAN,
+            theme::TEXT_MUTED,
+        );
+        let btn_y = info_y + 48;
+        let btn_h = 32;
+        let fsr_w = 216;
+        let gap = 8;
+        let link_w = (cw - 32 - fsr_w - gap * 2) / 2;
+        let fsr_rc = UiRect::new(cx + 16, btn_y, fsr_w, btn_h);
+        let amdlss_rc = UiRect::new(fsr_rc.x + fsr_w + gap, btn_y, link_w, btn_h);
+        let nh_rc = UiRect::new(amdlss_rc.x + link_w + gap, btn_y, link_w, btn_h);
+        state.hit_rects.push((fsr_rc, HitId::BtnInstallFsr));
+        state.hit_rects.push((amdlss_rc, HitId::BtnOpenAmdlss5));
+        state.hit_rects.push((nh_rc, HitId::BtnOpenNeuralHub));
+        self.draw_glass_button(
+            fsr_rc,
+            if state.fsr_latest_ready {
+                "✓ Update FSR 4.1.2"
+            } else {
+                "Install FSR 4.1.2 (SDK 2.4)"
+            },
+            if state.fsr_latest_ready {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::ACCENT_CYAN
+            },
+            state.hover_id == HitId::BtnInstallFsr,
+            state.pressed_id == HitId::BtnInstallFsr,
+        );
+        self.draw_glass_button(
+            amdlss_rc,
+            "AMDLSS5 2.5 ↗",
+            theme::ACCENT_VIOLET,
+            state.hover_id == HitId::BtnOpenAmdlss5,
+            state.pressed_id == HitId::BtnOpenAmdlss5,
+        );
+        self.draw_glass_button(
+            nh_rc,
+            "NeuralHub 0.9 ↗",
+            theme::ACCENT_MAGENTA,
+            state.hover_id == HitId::BtnOpenNeuralHub,
+            state.pressed_id == HitId::BtnOpenNeuralHub,
         );
 
         // Isolated Red-Tinted Danger Zone Card
-        let dz_y = 364;
+        let dz_y = 368;
         let dz_h = 136;
         let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 78, 162, 38);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));

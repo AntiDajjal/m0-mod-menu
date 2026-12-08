@@ -67,6 +67,17 @@ pub fn is_dlss5_installed(larp_dir: &Path) -> bool {
     neural_engine::is_valid_runtime_dir(&larp_dir.join("M0ModMenu").join("neural"))
 }
 
+/// Returns true if `Larp\bin\fsr\` already contains official AMD FidelityFX SDK v2.4.0+
+/// (`FSR 4.1.2` + `FSR-FG 4.0.2`).
+pub fn is_fsr_latest_installed(larp_dir: &Path) -> bool {
+    m0_mod_menu::amd_support::detect_fsr_runtime(larp_dir).is_latest_sdk_240()
+}
+
+/// Detects any installed AMD DLSS 5 Neural Rendering backend (`AMDLSS5`, `NeuralHub`, `DLSSNR-AMD`).
+pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNeuralBackend {
+    m0_mod_menu::amd_support::detect_amd_neural_backend(larp_dir)
+}
+
 pub const DLSS5_RUNTIME_HOST: &str = "github.com";
 pub const DLSS5_RUNTIME_PATH: &str =
     "/AntiDajjal/m0-mod-menu/releases/download/dlss5-runtime/M0-DLSS5-Runtime.zip";
@@ -507,6 +518,340 @@ where
 
 #[cfg(not(windows))]
 pub fn download_and_install_dlss5_runtime<F>(
+    _larp_raw: &Path,
+    _on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    Err("Direct download supported on Windows only.".into())
+}
+
+/// Downloads the 3 official MIT-licensed, AMD Authenticode-signed FidelityFX SDK v2.4.0 DLLs
+/// (`amd_fidelityfx_loader_dx12.dll` 2.3.0, `amd_fidelityfx_upscaler_dx12.dll` **FSR 4.1.2** + 3.1.6,
+/// `amd_fidelityfx_framegeneration_dx12.dll` **FSR-FG 4.0.2** + 3.1.6) directly from AMD GPUOpen
+/// GitHub via native `winhttp.dll`, verifies exact SHA-256 checksums, and installs into `Larp\bin\fsr\`.
+#[cfg(windows)]
+pub fn download_and_install_fsr_runtime<F>(
+    larp_raw: &Path,
+    mut on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    use std::ffi::c_void;
+    use std::io::{BufWriter, Write};
+
+    use m0_mod_menu::amd_support::{
+        FSR_SDK_240_ASSETS, FSR_SDK_240_TOTAL_BYTES, FSR_SDK_HOST, FSR_SDK_VERSION, sha256_file,
+    };
+
+    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+        format!(
+            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            larp_raw.display()
+        )
+    })?;
+    if is_larp_running() {
+        return Err(
+            "larp.exe is currently running! Close the game first, then click Download FSR 4.1.2 again."
+                .into(),
+        );
+    }
+
+    let dst_fsr = larp_dir.join("bin").join("fsr");
+    std::fs::create_dir_all(&dst_fsr)
+        .map_err(|e| format!("Failed to create {}: {e}", dst_fsr.display()))?;
+
+    type HInternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *mut c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        fn WinHttpQueryDataAvailable(h_request: HInternet, lpdw_number_of_bytes: *mut u32) -> i32;
+        fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    struct HandleGuard(HInternet);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    on_progress(0, FSR_SDK_240_TOTAL_BYTES, "Connecting");
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let agent = w(&format!("M0-Mod-Menu-Setup/{}", env!("CARGO_PKG_VERSION")));
+    let session = HandleGuard(unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err("WinHttpOpen failed — check Windows network settings.".into());
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 60_000);
+    }
+
+    let host = w(FSR_SDK_HOST);
+    let conn = HandleGuard(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if conn.0.is_null() {
+        return Err("Could not connect to raw.githubusercontent.com (AMD GPUOpen).".into());
+    }
+
+    let verb = w("GET");
+    let mut overall_done = 0u64;
+    let mut installed_lines = Vec::new();
+
+    for asset in FSR_SDK_240_ASSETS {
+        let dst_file = dst_fsr.join(asset.filename);
+        // Skip re-downloading if already present with exact verified SHA-256!
+        if dst_file.is_file()
+            && std::fs::metadata(&dst_file).map(|m| m.len()).unwrap_or(0) == asset.expected_size
+            && sha256_file(&dst_file).is_ok_and(|h| h.eq_ignore_ascii_case(asset.expected_sha256))
+        {
+            overall_done += asset.expected_size;
+            on_progress(overall_done, FSR_SDK_240_TOTAL_BYTES, "Downloading");
+            installed_lines.push(format!(
+                "  • {} v{} (already verified — skipped)",
+                asset.filename, asset.version_label
+            ));
+            continue;
+        }
+
+        let tmp_file = dst_fsr.join(format!(".{}.part", asset.filename));
+        let path_w = w(asset.url_path);
+        let req = HandleGuard(unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                verb.as_ptr(),
+                path_w.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        });
+        if req.0.is_null() {
+            return Err(format!("WinHttpOpenRequest failed for {}.", asset.filename));
+        }
+
+        unsafe {
+            if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
+                return Err(format!(
+                    "Could not reach AMD GPUOpen GitHub for {} — check internet connection.",
+                    asset.filename
+                ));
+            }
+            if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
+                return Err(format!("No response from GitHub CDN for {}.", asset.filename));
+            }
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = 4;
+        unsafe {
+            let _ = WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                std::ptr::null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_len,
+                std::ptr::null_mut(),
+            );
+        }
+        if status_code != 200 {
+            return Err(format!(
+                "GitHub returned HTTP {status_code} for official AMD FidelityFX SDK {FSR_SDK_VERSION} ({}).",
+                asset.filename
+            ));
+        }
+
+        let dl_res: Result<u64, String> = (|| {
+            let file = std::fs::File::create(&tmp_file)
+                .map_err(|e| format!("Failed creating temp file {}: {e}", asset.filename))?;
+            let mut writer = BufWriter::with_capacity(256 * 1024, file);
+            let mut buf = vec![0u8; 65_536];
+            let mut file_done = 0u64;
+            let mut last_rep = 0u64;
+            on_progress(overall_done, FSR_SDK_240_TOTAL_BYTES, "Downloading");
+
+            loop {
+                let mut avail = 0u32;
+                if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                    return Err(format!("Connection interrupted while downloading {}.", asset.filename));
+                }
+                if avail == 0 {
+                    break;
+                }
+                let want = (avail as usize).min(buf.len()) as u32;
+                let mut read = 0u32;
+                if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0
+                {
+                    return Err(format!("Failed reading stream for {}.", asset.filename));
+                }
+                if read == 0 {
+                    break;
+                }
+                writer
+                    .write_all(&buf[..read as usize])
+                    .map_err(|e| format!("Disk write error ({}): {e}", asset.filename))?;
+                file_done += u64::from(read);
+                if file_done.saturating_sub(last_rep) >= 262_144
+                    || file_done >= asset.expected_size
+                {
+                    last_rep = file_done;
+                    on_progress(
+                        (overall_done + file_done).min(FSR_SDK_240_TOTAL_BYTES),
+                        FSR_SDK_240_TOTAL_BYTES,
+                        "Downloading",
+                    );
+                }
+            }
+            writer
+                .flush()
+                .map_err(|e| format!("Failed flushing {}: {e}", asset.filename))?;
+            if file_done != asset.expected_size {
+                return Err(format!(
+                    "Size mismatch for {} (got {file_done} bytes, expected {}) — please retry.",
+                    asset.filename, asset.expected_size
+                ));
+            }
+            Ok(file_done)
+        })();
+
+        if let Err(e) = dl_res {
+            let _ = std::fs::remove_file(&tmp_file);
+            return Err(e);
+        }
+
+        on_progress(
+            (overall_done + asset.expected_size).min(FSR_SDK_240_TOTAL_BYTES),
+            FSR_SDK_240_TOTAL_BYTES,
+            "Verifying",
+        );
+        let actual_sha = match sha256_file(&tmp_file) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_file);
+                return Err(format!("Failed hashing {}: {e}", asset.filename));
+            }
+        };
+        if !actual_sha.eq_ignore_ascii_case(asset.expected_sha256) {
+            let _ = std::fs::remove_file(&tmp_file);
+            return Err(format!(
+                "SHA-256 mismatch for {} (expected {}, got {actual_sha}) — please retry.",
+                asset.filename, asset.expected_sha256
+            ));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp_file, &dst_file).or_else(|_| {
+            std::fs::copy(&tmp_file, &dst_file).map(|_| ())
+        }) {
+            let _ = std::fs::remove_file(&tmp_file);
+            return Err(format!("Failed placing {}: {e}", dst_file.display()));
+        }
+        let _ = std::fs::remove_file(&tmp_file);
+        overall_done += asset.expected_size;
+        installed_lines.push(format!(
+            "  • {} v{} ({:.2} MB, SHA-256 verified)",
+            asset.filename,
+            asset.version_label,
+            asset.expected_size as f64 / (1024.0 * 1024.0)
+        ));
+    }
+
+    let mut log = vec![
+        format!(
+            "Installed official AMD FidelityFX SDK v{FSR_SDK_VERSION} (MIT, AMD-signed) -> {}",
+            dst_fsr.display()
+        ),
+    ];
+    log.extend(installed_lines);
+    let amd_nr = detect_amd_nr_backend(&larp_dir);
+    if amd_nr.is_installed() {
+        log.push(format!(
+            "Detected AMD DLSS 5 backend: {} — coexists cleanly with M0!",
+            amd_nr.display_name()
+        ));
+    }
+    log.push(
+        "READY! FSR 4.1.2 ML (RX 9000/7000/6000) + FSR 3.1.6 + FSR-FG 4.0.2 active in Larp F10!"
+            .into(),
+    );
+    Ok(log)
+}
+
+#[cfg(not(windows))]
+pub fn download_and_install_fsr_runtime<F>(
     _larp_raw: &Path,
     _on_progress: F,
 ) -> Result<Vec<String>, String>

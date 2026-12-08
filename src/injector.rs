@@ -308,13 +308,31 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
             plan.push(("LARP_MFG_UNLOCKER", "1".into()));
         }
     }
-    // Strictly vendor-safe AMD Radeon switches (LarpCity v1.2.4-amd; NEVER emitted on NVIDIA/Intel!)
+    // Strictly vendor-safe AMD Radeon & universal FSR / DittoSR / MVFG switches
+    if let Some(v) = cfg.upscaler_choice.env_val() {
+        if v != "dlss" || hw.supports_dlss() {
+            plan.push(("LARP_UPSCALER", v.to_owned()));
+        }
+    }
+    if let Some(v) = cfg.frame_generator_choice.env_val() {
+        if v != "dlss" || hw.supports_dlss_fg() {
+            plan.push(("LARP_FRAME_GENERATOR", v.to_owned()));
+        }
+    }
+    if !cfg.fsr_auto_exposure {
+        plan.push(("LARP_FSR_AUTO_EXPOSURE", "0".into()));
+    }
+    let fsr_fg_applicable = hw.is_amd
+        || cfg.frame_generator_choice == crate::config::FrameGeneratorChoiceMode::Fsr;
+    if fsr_fg_applicable && let Some(v) = cfg.fsr_fg_version.env_val() {
+        plan.push(("LARP_FSR_FG_VERSION", v.to_owned()));
+    }
     if hw.is_amd {
         if cfg.amd_antilag2 {
             plan.push(("LARP_ANTILAG2", "1".into()));
         }
-        if let Some(v) = cfg.fsr_fg_version.env_val() {
-            plan.push(("LARP_FSR_FG_VERSION", v.to_owned()));
+        if cfg.amd_inline_small_copies {
+            plan.push(("LARP_INLINE_SMALL_COPIES", "1".into()));
         }
     }
     if cfg.keep_game_taa {
@@ -540,8 +558,27 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !hw.is_amd || !cfg.amd_antilag2 {
         remove_env_var("LARP_ANTILAG2");
     }
-    if !hw.is_amd || cfg.fsr_fg_version.env_val().is_none() {
+    if !hw.is_amd || !cfg.amd_inline_small_copies {
+        remove_env_var("LARP_INLINE_SMALL_COPIES");
+    }
+    let fsr_fg_applicable = hw.is_amd
+        || cfg.frame_generator_choice == crate::config::FrameGeneratorChoiceMode::Fsr;
+    if !fsr_fg_applicable || cfg.fsr_fg_version.env_val().is_none() {
         remove_env_var("LARP_FSR_FG_VERSION");
+    }
+    if cfg.upscaler_choice.env_val().is_none()
+        || (cfg.upscaler_choice == crate::config::UpscalerChoiceMode::Dlss && !hw.supports_dlss())
+    {
+        remove_env_var("LARP_UPSCALER");
+    }
+    if cfg.frame_generator_choice.env_val().is_none()
+        || (cfg.frame_generator_choice == crate::config::FrameGeneratorChoiceMode::Dlss
+            && !hw.supports_dlss_fg())
+    {
+        remove_env_var("LARP_FRAME_GENERATOR");
+    }
+    if cfg.fsr_auto_exposure {
+        remove_env_var("LARP_FSR_AUTO_EXPOSURE");
     }
     let eff_kept_mips = if cfg.auto_vram_tuning {
         hw.recommended_kept_mips_mb()
@@ -736,6 +773,10 @@ pub struct SwitchAuditRow {
 }
 
 pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
+    audit_live_switches_for(&HardwareProfile::default())
+}
+
+pub fn audit_live_switches_for(hw: &HardwareProfile) -> Vec<SwitchAuditRow> {
     let check = |key: &'static str, label: &'static str, wanted: &str| -> SwitchAuditRow {
         let cur = std::env::var(key).unwrap_or_default();
         let shown = if cur.is_empty() {
@@ -966,22 +1007,59 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         optimal: true,
     };
 
-    vec![
+    let larp_root = resolve_larp_root();
+    let fsr_st = crate::amd_support::detect_fsr_runtime(&larp_root);
+    let fsr_runtime_row = SwitchAuditRow {
+        key: "Larp\\bin\\fsr\\",
+        label: "AMD FSR Runtime",
+        live_value: fsr_st.short_badge(),
+        optimal: fsr_st.is_ready() || !hw.is_amd,
+    };
+    let amd_nr = crate::amd_support::detect_amd_neural_backend(&larp_root);
+    let amd_nr_row = SwitchAuditRow {
+        key: "AMD DLSS 5",
+        label: "AMD Neural Backend",
+        live_value: amd_nr.short_badge().to_owned(),
+        optimal: true,
+    };
+
+    let mut rows = vec![
         console_row,
         fg_row,
-        mfg_unlocker_row,
+        fsr_runtime_row,
+    ];
+    if hw.is_amd {
+        rows.push(amd_nr_row);
+    } else {
+        rows.push(mfg_unlocker_row);
+    }
+    rows.extend([
         fg_hudless_row,
         fast_paths_row,
         residency_row,
         drawn_pso_row,
-        shadow_fix_row,
+    ]);
+    if !hw.is_amd {
+        rows.push(shadow_fix_row);
+    }
+    rows.extend([
         v124_caches_row,
         ownerless_row,
         rt_pool_row,
         borderless_flip_row,
         debug_row,
         check("LARP_PIPELINE_WAIT_MS", "Pipeline Wait Cap (ms)", "*"),
-        check("LARP_DLSS_PRESET", "DLSS Model Preset", "any"),
+        check("LARP_UPSCALER", "Upscaler Backend", "any"),
+        check("LARP_FRAME_GENERATOR", "Frame Generator", "any"),
+    ]);
+    if hw.is_amd {
+        rows.push(check("LARP_FSR_FG_VERSION", "AMD FSR FG Version", "any"));
+        rows.push(check("LARP_FSR_AUTO_EXPOSURE", "FSR Auto-Exposure", "any"));
+        rows.push(check("LARP_ANTILAG2", "AMD Anti-Lag 2", "any"));
+    } else {
+        rows.push(check("LARP_DLSS_PRESET", "DLSS Model Preset", "any"));
+    }
+    rows.extend([
         check("LARP_PRELOAD_THREADS", "Preload Shader Workers", "any"),
         check("LARP_SUBRENDER_WORKERS", "Subrender Rec Threads", "any"),
         check("LARP_CORES", "CPU Core Placement", "any"),
@@ -994,7 +1072,8 @@ pub fn audit_live_switches() -> Vec<SwitchAuditRow> {
         check("LARP_DISPLAY_MODE", "Startup Display Mode", "*"),
         check("LARP_HDR", "Native HDR10 Output", "any"),
         check("LARP_TRAINER", "External Trainer Share", "1"),
-    ]
+    ]);
+    rows
 }
 
 // ---------------------------------------------------------------------------
@@ -1862,7 +1941,9 @@ pub fn sync_options_ini_at(
             ),
             (
                 "fsr_fg_version",
-                if hw.is_amd {
+                if hw.is_amd
+                    || cfg.frame_generator_choice == crate::config::FrameGeneratorChoiceMode::Fsr
+                {
                     cfg.fsr_fg_version.ini_val()
                 } else {
                     "default"
@@ -2026,8 +2107,16 @@ pub fn sync_f10_settings_ini_at(
         }
     }
 
-    let upscaler = hw.recommended_upscaler();
-    let frame_gen_backend = hw.recommended_frame_generator();
+    let upscaler = match cfg.upscaler_choice.env_val() {
+        Some("dlss") if !hw.supports_dlss() => hw.recommended_upscaler(),
+        Some(v) => v,
+        None => hw.recommended_upscaler(),
+    };
+    let frame_gen_backend = match cfg.frame_generator_choice.env_val() {
+        Some("dlss") if !hw.supports_dlss_fg() => hw.recommended_frame_generator(),
+        Some(v) => v,
+        None => hw.recommended_frame_generator(),
+    };
     let fg_max = cfg.effective_max_fg_mult(hw);
     let fg_2x = "2x";
     let fg_3x = if fg_max >= 3 { "3x" } else { "2x" };
@@ -2036,10 +2125,18 @@ pub fn sync_f10_settings_ini_at(
         || (hw.vram_mb > 0 && hw.vram_mb < 10_500);
     let tex_detail = if is_low_vram { "1 level down" } else { "full" };
     let reflex = if hw.is_nvidia { "boost" } else { "off" };
-    let sharp = if cfg.neural_clarity == crate::config::NeuralClarityMode::Off {
-        "0.2"
-    } else {
+    // Resolve Larp root from `Larp\data\7952987A\settings.ini` to detect AMDLSS5 / NeuralHub!
+    let amd_nr_present = hw.is_amd
+        && path
+            .ancestors()
+            .nth(3)
+            .is_some_and(|root| crate::amd_support::detect_amd_neural_backend(root).is_installed());
+    // AMDLSS5 & NeuralHub explicitly require upscaler sharpening = OFF so the neural pass
+    // does not amplify FSR sharpening noise into halos or flickering around characters.
+    let sharp = if amd_nr_present || cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
         "off"
+    } else {
+        "0.2"
     };
 
     let entries: Vec<(&str, &str)> = match cfg.f10_picture_target {
@@ -2158,6 +2255,14 @@ pub fn sync_f10_settings_ini_at(
     for (k, v) in entries {
         upsert_ini_key(&mut lines, Some("picture"), k, v);
     }
+    if hw.is_amd {
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "antilag2",
+            if cfg.amd_antilag2 { "on" } else { "off" },
+        );
+    }
 
     const MAX_RT_MARKER: &str = "; [M0ModMenu:MaxRtCitySafe]";
     const LEGACY_RT_MARKER: &str = "; [LarpBoost:MaxRtCitySafe]";
@@ -2209,6 +2314,67 @@ pub fn sync_f10_settings_ini_at(
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))
+}
+
+/// Applies AMD-optimized F10 `settings.ini` values for either:
+/// - `disable_f10_fg = true`: **AMD DLSS 5 NR-Safe** (`upscaler = fsr`, `upscaler_mode = quality`,
+///   `upscaler_sharpening = off`, `frame_generation = off` for AMDLSS5 Neural Apex / NeuralHub FG,
+///   `antilag2 = on`, `reflex = off`).
+/// - `disable_f10_fg = false`: **Pure FSR 4.1.2 + 2x FSR FG** (`upscaler = fsr`, `upscaler_mode = quality`,
+///   `upscaler_sharpening = 0.2`, `frame_generation = 2x`, `frame_generator = fsr`, `antilag2 = on`,
+///   `reflex = off`).
+pub fn apply_amd_f10_profile_at(path: &Path, disable_f10_fg: bool) -> Result<String, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read settings.ini failed: {e}")),
+    };
+    if path.is_file() {
+        let bak = path.with_extension("ini.pre-boost.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(path, &bak);
+        }
+    }
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let entries: &[(&str, &str)] = if disable_f10_fg {
+        &[
+            ("upscaler", "fsr"),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", "off"),
+            ("frame_generation", "off"),
+            ("frame_generator", "fsr"),
+            ("reflex", "off"),
+            ("antilag2", "on"),
+            ("motion_blur", "off"),
+        ]
+    } else {
+        &[
+            ("upscaler", "fsr"),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", "0.2"),
+            ("frame_generation", "2x"),
+            ("frame_generator", "fsr"),
+            ("reflex", "off"),
+            ("antilag2", "on"),
+            ("motion_blur", "off"),
+        ]
+    };
+    for &(k, v) in entries {
+        upsert_ini_key(&mut lines, Some("picture"), k, v);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
+    Ok(if disable_f10_fg {
+        "Applied AMD NR-Safe F10 profile (FSR Quality, Sharpening OFF, F10 FG OFF for AMDLSS5/NeuralHub) — Restart Larp!".into()
+    } else {
+        "Applied FSR 4.1.2 Quality + 2x FSR FG profile to F10 settings.ini — Restart Larp!".into()
+    })
+}
+
+pub fn apply_amd_f10_profile(disable_f10_fg: bool) -> Result<String, String> {
+    let set_path = resolve_larp_settings_ini_path();
+    apply_amd_f10_profile_at(&set_path, disable_f10_fg)
 }
 
 pub fn sync_to_larp_files(
@@ -2840,6 +3006,99 @@ if (Test-Path $ini) {
         cfg.save(&dir).unwrap();
         let reloaded = BoostConfig::load(&dir, &hw_2070);
         assert_eq!(reloaded.dlss_preset, DlssPresetMode::ModelF);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amd_full_support_fsr_412_switches_ini_roundtrip_and_nr_safe_f10_profile() {
+        use crate::config::{
+            DxgiGpuInfo, FrameGeneratorChoiceMode, FsrFgVersionMode, GpuArch, UpscalerChoiceMode,
+        };
+
+        let mut hw_9070 = HardwareProfile::default();
+        hw_9070.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 9070 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            vram_mb: 16_384,
+        });
+        assert!(hw_9070.is_amd);
+        assert_eq!(hw_9070.gpu_arch, GpuArch::AmdRdna4);
+        assert!(hw_9070.supports_fsr4_ml());
+
+        let mut hw_6800 = HardwareProfile::default();
+        hw_6800.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 6800 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x73BF,
+            vram_mb: 16_384,
+        });
+        assert_eq!(hw_6800.gpu_arch, GpuArch::AmdRdna2);
+        assert!(hw_6800.supports_fsr4_ml()); // SDK 2.4.0 brought FSR 4.1.2 ML to RDNA 2!
+
+        let mut cfg = BoostConfig::for_hardware(&hw_9070);
+        assert!(cfg.amd_antilag2); // Recommended ON by default on AMD
+        cfg.upscaler_choice = UpscalerChoiceMode::Fsr;
+        cfg.frame_generator_choice = FrameGeneratorChoiceMode::Fsr;
+        cfg.fsr_fg_version = FsrFgVersionMode::V402;
+        cfg.fsr_auto_exposure = false;
+        cfg.amd_inline_small_copies = true;
+
+        let plan = build_switch_plan(&cfg, &hw_9070);
+        assert!(plan.contains(&("LARP_UPSCALER", "fsr".into())));
+        assert!(plan.contains(&("LARP_FRAME_GENERATOR", "fsr".into())));
+        assert!(plan.contains(&("LARP_FSR_FG_VERSION", "4.0.2".into())));
+        assert!(plan.contains(&("LARP_FSR_AUTO_EXPOSURE", "0".into())));
+        assert!(plan.contains(&("LARP_ANTILAG2", "1".into())));
+        assert!(plan.contains(&("LARP_INLINE_SMALL_COPIES", "1".into())));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_DLSS_PRESET"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_NVIDIA_SHADOW_REPLACE"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_MFG_UNLOCKER"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_REFLEX_SLEEP"));
+
+        // V316 also emits cleanly
+        cfg.fsr_fg_version = FsrFgVersionMode::V316;
+        let plan_316 = build_switch_plan(&cfg, &hw_9070);
+        assert!(plan_316.contains(&("LARP_FSR_FG_VERSION", "3.1.6".into())));
+
+        // M0Config.ini round-trip preserves all AMD/FSR knobs
+        let dir = std::env::temp_dir().join(format!("m0_amd_v150_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.save(&dir).unwrap();
+        let reloaded = BoostConfig::load(&dir, &hw_9070);
+        assert_eq!(reloaded.upscaler_choice, UpscalerChoiceMode::Fsr);
+        assert_eq!(reloaded.frame_generator_choice, FrameGeneratorChoiceMode::Fsr);
+        assert_eq!(reloaded.fsr_fg_version, FsrFgVersionMode::V316);
+        assert!(!reloaded.fsr_auto_exposure);
+        assert!(reloaded.amd_inline_small_copies);
+        assert!(reloaded.amd_antilag2);
+
+        // 1-click AMD NR-Safe & Pure FSR 4.1.2 F10 profiles
+        let settings_path = dir.join("settings.ini");
+        apply_amd_f10_profile_at(&settings_path, true).unwrap();
+        let nr_ini = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(nr_ini.contains("upscaler = fsr"));
+        assert!(nr_ini.contains("upscaler_mode = quality"));
+        assert!(nr_ini.contains("upscaler_sharpening = off"));
+        assert!(nr_ini.contains("frame_generation = off"));
+        assert!(nr_ini.contains("frame_generator = fsr"));
+        assert!(nr_ini.contains("antilag2 = on"));
+        assert!(nr_ini.contains("reflex = off"));
+
+        apply_amd_f10_profile_at(&settings_path, false).unwrap();
+        let fsr_ini = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(fsr_ini.contains("frame_generation = 2x"));
+        assert!(fsr_ini.contains("frame_generator = fsr"));
+
+        // Live switch audit adapts to AMD (no NVIDIA-only audit rows)
+        let audit_amd = audit_live_switches_for(&hw_9070);
+        assert!(audit_amd.iter().any(|a| a.label == "AMD FSR Runtime"));
+        assert!(audit_amd.iter().any(|a| a.label == "AMD Neural Backend"));
+        assert!(audit_amd.iter().any(|a| a.label == "AMD Anti-Lag 2"));
+        assert!(!audit_amd.iter().any(|a| a.label == "DLSS Preset"));
+        assert!(!audit_amd.iter().any(|a| a.label == "NVIDIA Shadow Fix"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

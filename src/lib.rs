@@ -4,6 +4,7 @@
 
 #[allow(dead_code, unused_imports, unused_variables, clippy::all)]
 pub mod ada_mfg;
+pub mod amd_support;
 pub mod animator;
 pub mod bcpack;
 pub mod bcn_decode;
@@ -410,11 +411,38 @@ fn run_deferred_io(io: DeferredIo) {
             let res = updater::open_url_in_browser(&url);
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             match res {
-                Ok(()) => rt
-                    .menu
-                    .push_toast("Opened M0 Mod Menu GitHub Releases in your browser!", true),
+                Ok(()) => {
+                    let msg = if url.contains("AntiDajjal/m0-mod-menu") {
+                        "Opened M0 Mod Menu GitHub Releases in your browser!"
+                    } else if url.contains("AMDLSS5") {
+                        "Opened Wehaveall/AMDLSS5 Releases in your browser!"
+                    } else if url.contains("DLSS-NR-on-AMD") {
+                        "Opened danielblnc/DLSS-NR-on-AMD (NeuralHub) Releases in your browser!"
+                    } else if url.contains("FidelityFX-SDK") {
+                        "Opened AMD FidelityFX SDK v2.4.0 (FSR 4.1.2) in your browser!"
+                    } else {
+                        "Opened link in your browser!"
+                    };
+                    rt.menu.push_toast(msg, true);
+                }
                 Err(e) => rt.menu.push_toast(e, false),
             }
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::ApplyAmdF10Profile(disable_f10_fg) => {
+            let res = injector::apply_amd_f10_profile(disable_f10_fg);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = rt.menu.cfg.save(&stuff_dir);
+            let _ = injector::sync_options_ini_at(
+                &injector::resolve_options_ini_path(),
+                &rt.menu.cfg,
+                &rt.menu.hw,
+            );
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            rt.menu.rebuild_items();
             sync_mirrors(&rt.menu);
         }
     }

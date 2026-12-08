@@ -87,6 +87,9 @@ pub enum HitId {
     BtnLaunchS,
     BtnInstallPrimary,
     BtnDlss5,
+    BtnInstallFsr,
+    BtnOpenAmdlss5,
+    BtnOpenNeuralHub,
     KeyCardMenu,
     KeyCardTrainer,
     KeyCardWaypoint,
@@ -101,9 +104,17 @@ pub enum HitId {
     DrawerClose,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownloadKind {
+    #[default]
+    NvidiaDlss5,
+    AmdFsr240,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DownloadTelemetry {
     pub active: bool,
+    pub kind: DownloadKind,
     pub stage: String,
     pub done_bytes: u64,
     pub total_bytes: u64,
@@ -114,7 +125,9 @@ pub struct DownloadTelemetry {
 
 impl DownloadTelemetry {
     pub fn fraction(&self) -> f32 {
-        if self.stage.eq_ignore_ascii_case("Extracting") {
+        if self.stage.eq_ignore_ascii_case("Extracting")
+            || self.stage.eq_ignore_ascii_case("Verifying")
+        {
             1.0
         } else if self.total_bytes > 0 {
             (self.done_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
@@ -159,6 +172,8 @@ pub struct LauncherState {
     pub path_valid: bool,
     pub already_installed: bool,
     pub dlss5_ready: bool,
+    pub fsr_latest_ready: bool,
+    pub amd_nr_backend: m0_mod_menu::amd_support::AmdNeuralBackend,
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
@@ -208,6 +223,11 @@ impl LauncherState {
         let path_valid = initial_dir.is_some();
         let already_installed = initial_dir.as_deref().is_some_and(ops::is_m0_installed);
         let dlss5_ready = initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
+        let fsr_latest_ready = initial_dir.as_deref().is_some_and(ops::is_fsr_latest_installed);
+        let amd_nr_backend = initial_dir
+            .as_deref()
+            .map(ops::detect_amd_nr_backend)
+            .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None);
 
         let mut st = Self {
             hw,
@@ -218,6 +238,8 @@ impl LauncherState {
             path_valid,
             already_installed,
             dlss5_ready,
+            fsr_latest_ready,
+            amd_nr_backend,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,
             waypoint_vk: initial_hk.waypoint_vk,

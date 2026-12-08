@@ -419,6 +419,7 @@ pub struct NeuralEngineSnapshot {
 static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
 static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
 static GPU_NEEDS_ARCH_SPOOF: AtomicBool = AtomicBool::new(false);
+static GPU_NON_NVIDIA: AtomicBool = AtomicBool::new(false);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
@@ -600,11 +601,14 @@ pub fn swapchain_is_hdr() -> bool {
 }
 
 /// Reports the detected host GPU profile so `Dlss5ArchSpoofMode::Auto` automatically passes
-/// `NS_ARCH_SPOOF=1` on RTX 40 (Ada) & RTX 30/20 cards while keeping RTX 50 Blackwell native (`0`).
+/// `NS_ARCH_SPOOF=1` on RTX 40 (Ada) & RTX 30/20 cards while keeping RTX 50 Blackwell native (`0`),
+/// and guards AMD/Intel GPUs from launching the NVIDIA-only `nvngx.dll --live` worker.
 pub fn report_gpu_arch(hw: &HardwareProfile) {
+    let non_nv = hw.is_amd || hw.is_intel;
+    let prev_nv = GPU_NON_NVIDIA.swap(non_nv, Ordering::AcqRel);
     let need = hw.needs_dlss5_arch_spoof();
     let prev = GPU_NEEDS_ARCH_SPOOF.swap(need, Ordering::AcqRel);
-    if prev != need {
+    if prev != need || prev_nv != non_nv {
         ctl().1.notify_all();
     }
 }
@@ -2095,6 +2099,15 @@ mod win_impl {
                 continue;
             }
             backoff_until = None;
+
+            if GPU_NON_NVIDIA.load(Ordering::Acquire) {
+                clear_live_metrics(EnginePhase::Unavailable);
+                set_status_text(
+                    "NVIDIA NGX worker is NVIDIA-only — on AMD use AMDLSS5 / NeuralHub + FSR 4.1.2",
+                );
+                std::thread::sleep(Duration::from_millis(1000));
+                continue;
+            }
 
             let Some(runtime_dir) = resolve_runtime_dir() else {
                 clear_live_metrics(EnginePhase::Unavailable);

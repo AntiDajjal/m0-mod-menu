@@ -116,6 +116,35 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("write setup_01_dashboard.png: {e}"))?;
 
+    // 1b. AMD Radeon RX 9070 XT Dashboard preview (FSR 4.1.2 + AMD DLSS 5 coexistence)
+    let mut hw_amd = hw.clone();
+    hw_amd.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+        name: "AMD Radeon RX 9070 XT".into(),
+        vendor_id: 0x1002,
+        device_id: 0x7550,
+        vram_mb: 16_384,
+    });
+    let mut st_amd = LauncherState::new(
+        hw_amd,
+        Some(sample_dir.clone()),
+        hk,
+        ops::PresetChoice::SmartBalanced,
+    );
+    st_amd.path_valid = true;
+    st_amd.already_installed = true;
+    st_amd.fsr_latest_ready = false;
+    st_amd.update_state = UpdateState::UpToDate {
+        latest_tag: format!("v{APP_VERSION}"),
+    };
+    renderer.render(&mut st_amd, true);
+    ui_render::write_canvas_png(
+        &out_dir.join("setup_01b_dashboard_amd.png"),
+        &renderer.pixels,
+        renderer.w,
+        renderer.h,
+    )
+    .map_err(|e| format!("write setup_01b_dashboard_amd.png: {e}"))?;
+
     // 2. Dashboard with Dedicated Download Progress Panel active
     st.download.active = true;
     st.download.stage = "Downloading".to_owned();
@@ -334,6 +363,33 @@ fn main() {
                 );
             } else {
                 println!("[M0 DLSS5] {stage}");
+            }
+        }) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--download-fsr") {
+        let p = PathBuf::from(&args[2]);
+        match ops::download_and_install_fsr_runtime(&p, |done, total, stage| {
+            if total > 0 {
+                let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
+                println!(
+                    "[M0 FSR 4.1.2] {stage}: {pct:.0}% ({:.1} / {:.1} MB)",
+                    done as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0)
+                );
+            } else {
+                println!("[M0 FSR 4.1.2] {stage}");
             }
         }) {
             Ok(lines) => {
@@ -637,6 +693,11 @@ mod win_gui {
             st.path_valid = norm.is_some();
             st.already_installed = norm.as_deref().is_some_and(ops::is_m0_installed);
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
+            st.fsr_latest_ready = norm.as_deref().is_some_and(ops::is_fsr_latest_installed);
+            st.amd_nr_backend = norm
+                .as_deref()
+                .map(ops::detect_amd_nr_backend)
+                .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None);
 
             if let Some(ref dir) = norm
                 && st.last_loaded_dir.as_ref() != Some(dir)
@@ -1038,29 +1099,116 @@ mod win_gui {
                     None => {}
                 }
             }
-            HitId::BtnDlss5 => {
-                let (busy, larp_str) = with_app(|ctx| {
+            HitId::BtnOpenAmdlss5 => {
+                let _ = updater::open_url_in_browser(m0_mod_menu::amd_support::AMDLSS5_RELEASES_URL);
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Opened AMDLSS5 (RX 9000/7000 Vulkan NR + 6x Neural Apex): {}",
+                            m0_mod_menu::amd_support::AMDLSS5_RELEASES_URL
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnOpenNeuralHub => {
+                let _ = updater::open_url_in_browser(m0_mod_menu::amd_support::NEURALHUB_RELEASES_URL);
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Opened NeuralHub / DLSS-NR-on-AMD (RX 9000/7000/6000): {}",
+                            m0_mod_menu::amd_support::NEURALHUB_RELEASES_URL
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnDlss5 | HitId::BtnInstallFsr => {
+                let (busy, larp_str, is_nvidia) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    (st.download.active, st.larp_path_text.clone())
+                    (st.download.active, st.larp_path_text.clone(), st.hw.is_nvidia)
                 })
-                .unwrap_or((true, String::new()));
+                .unwrap_or((true, String::new(), true));
                 if busy {
                     return;
                 }
+                let want_fsr = hit == HitId::BtnInstallFsr || !is_nvidia;
                 let larp_path = PathBuf::from(larp_str.trim());
                 if ops::normalize_larp_dir(&larp_path).is_none() {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            "Please select a valid Larp folder (containing bin\\larp.exe) before downloading DLSS 5.",
+                            if want_fsr {
+                                "Please select a valid Larp folder (containing bin\\larp.exe) before installing AMD FSR 4.1.2."
+                            } else {
+                                "Please select a valid Larp folder (containing bin\\larp.exe) before downloading DLSS 5."
+                            },
                         );
                     });
                     request_repaint(hwnd);
                     return;
                 }
 
-                // Shift+Click allows importing from an already-extracted local NeuralScreen folder
+                if want_fsr {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.active_tab = NavTab::Dashboard;
+                        st.download.reset();
+                        st.download.active = true;
+                        st.download.kind = crate::ui_state::DownloadKind::AmdFsr240;
+                        st.download.stage = "Connecting".to_owned();
+                        st.download.total_bytes =
+                            m0_mod_menu::amd_support::FSR_SDK_240_TOTAL_BYTES;
+                        st.download.started_at = Some(Instant::now());
+                        st.dl_progress_t = 0.0;
+                        st.push_log(
+                            LogSeverity::Info,
+                            "Downloading official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FSR 3.1.6 + FG 4.0.2, ~83.3 MB, SHA-256 verified)...",
+                        );
+                    });
+                    request_repaint(hwnd);
+
+                    let hwnd_raw = hwnd.0 as usize;
+                    let _ = std::thread::Builder::new()
+                        .name("m0-fsr240-dl".into())
+                        .spawn(move || {
+                            let res = ops::download_and_install_fsr_runtime(
+                                &larp_path,
+                                |done, total, stage| {
+                                    if let Ok(mut g) = dlss5_progress_lock().lock() {
+                                        g.done = done;
+                                        g.total = total;
+                                        g.stage = stage.to_owned();
+                                    }
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(HWND(hwnd_raw as *mut c_void)),
+                                            WM_APP_DLSS5_PROGRESS,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                },
+                            );
+                            if let Ok(mut g) = dlss5_result_lock().lock() {
+                                *g = Some(res);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_APP_DLSS5_DONE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    return;
+                }
+
+                // NVIDIA DLSS 5 path: Shift+Click allows importing from an already-extracted local NeuralScreen folder
                 let shift_down = unsafe { GetKeyState(0x10) < 0 };
                 if shift_down {
                     if let Some(src_dir) = pick_folder_dialog(
@@ -1096,6 +1244,7 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.download.reset();
                     st.download.active = true;
+                    st.download.kind = crate::ui_state::DownloadKind::NvidiaDlss5;
                     st.download.stage = "Connecting".to_owned();
                     st.download.started_at = Some(Instant::now());
                     st.dl_progress_t = 0.0;
@@ -1597,6 +1746,7 @@ mod win_gui {
                 let res = dlss5_result_lock().lock().ok().and_then(|mut g| g.take());
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
+                    let dl_kind = st.download.kind;
                     st.download.reset();
                     st.dl_progress_t = 0.0;
                     match res {
@@ -1606,14 +1756,25 @@ mod win_gui {
                             }
                         }
                         Some(Err(err)) => {
-                            st.push_log(
-                                LogSeverity::Error,
-                                format!("DLSS 5 Download Error: {err}"),
-                            );
-                            st.push_log(
-                                LogSeverity::Info,
-                                "Tip: Hold Shift and click 'Download DLSS 5' to import an already-extracted local folder.",
-                            );
+                            if dl_kind == crate::ui_state::DownloadKind::AmdFsr240 {
+                                st.push_log(
+                                    LogSeverity::Error,
+                                    format!("AMD FSR 4.1.2 Download Error: {err}"),
+                                );
+                                st.push_log(
+                                    LogSeverity::Info,
+                                    "Tip: Check internet access to raw.githubusercontent.com (GPUOpen FidelityFX-SDK v2.4.0) and retry.",
+                                );
+                            } else {
+                                st.push_log(
+                                    LogSeverity::Error,
+                                    format!("DLSS 5 Download Error: {err}"),
+                                );
+                                st.push_log(
+                                    LogSeverity::Info,
+                                    "Tip: Hold Shift and click 'Download DLSS 5' to import an already-extracted local folder.",
+                                );
+                            }
                         }
                         None => {}
                     }

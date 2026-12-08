@@ -391,28 +391,38 @@ impl DescriptorStripesMode {
     }
 }
 
-/// LarpCity v1.2.4-amd FSR Frame Generation version pin (`LARP_FSR_FG_VERSION` / `fsr_fg_version`).
+/// LarpCity FSR Frame Generation version pin (`LARP_FSR_FG_VERSION` / `fsr_fg_version`).
+/// Supports AMD FidelityFX SDK v2.4.0 (`4.0.2`, `3.1.6`) as well as older SDKs (`4.0.1`, `4.0`, `3.1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FsrFgVersionMode {
     Auto = 0,
-    V31 = 1,
-    V40 = 2,
+    V402 = 1,
+    V401 = 2,
+    V40 = 3,
+    V316 = 4,
+    V31 = 5,
 }
 
 impl FsrFgVersionMode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "Auto (Newest)",
-            Self::V31 => "3.1 (RX 9000 Fix)",
+            Self::V402 => "4.0.2 (SDK 2.4)",
+            Self::V401 => "4.0.1",
             Self::V40 => "4.0",
+            Self::V316 => "3.1.6 (Compat)",
+            Self::V31 => "3.1 (RX 9000 Fix)",
         }
     }
 
     pub fn env_val(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
-            Self::V31 => Some("3.1"),
+            Self::V402 => Some("4.0.2"),
+            Self::V401 => Some("4.0.1"),
             Self::V40 => Some("4.0"),
+            Self::V316 => Some("3.1.6"),
+            Self::V31 => Some("3.1"),
         }
     }
 
@@ -422,18 +432,136 @@ impl FsrFgVersionMode {
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
-            "3.1" | "3" | "v31" | "1" => Self::V31,
+            "4.0.2" | "v402" => Self::V402,
+            "4.0.1" | "v401" => Self::V401,
             "4.0" | "4" | "v40" | "2" => Self::V40,
+            "3.1.6" | "v316" => Self::V316,
+            "3.1" | "3" | "v31" | "1" => Self::V31,
             _ => Self::Auto,
         }
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(3) {
-            1 => Self::V31,
-            2 => Self::V40,
+        match (self as i32 + delta).rem_euclid(6) {
+            1 => Self::V402,
+            2 => Self::V401,
+            3 => Self::V40,
+            4 => Self::V316,
+            5 => Self::V31,
             _ => Self::Auto,
         }
+    }
+}
+
+/// LarpCity upscaler backend selection (`LARP_UPSCALER`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpscalerChoiceMode {
+    Auto = 0,
+    Fsr = 1,
+    DittoSr = 2,
+    Dlss = 3,
+    Off = 4,
+}
+
+impl UpscalerChoiceMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU)",
+            Self::Fsr => "AMD FSR (4.1 / 3.1)",
+            Self::DittoSr => "DittoSR",
+            Self::Dlss => "NVIDIA DLSS",
+            Self::Off => "Off (Title TAA2)",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Fsr => Some("fsr"),
+            Self::DittoSr => Some("dittosr"),
+            Self::Dlss => Some("dlss"),
+            Self::Off => Some("off"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("auto")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fsr" | "2" => Self::Fsr,
+            "dittosr" | "ditto" | "3" => Self::DittoSr,
+            "dlss" | "1" => Self::Dlss,
+            "off" | "0" | "taa" | "taa2" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next_for_vendor(self, delta: i32, is_nvidia: bool) -> Self {
+        let opts: &[Self] = if is_nvidia {
+            &[Self::Auto, Self::Dlss, Self::Fsr, Self::DittoSr, Self::Off]
+        } else {
+            &[Self::Auto, Self::Fsr, Self::DittoSr, Self::Off]
+        };
+        let pos = opts.iter().position(|&x| x == self).unwrap_or(0) as i32;
+        opts[(pos + delta).rem_euclid(opts.len() as i32) as usize]
+    }
+}
+
+/// LarpCity Frame Generator backend selection (`LARP_FRAME_GENERATOR`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameGeneratorChoiceMode {
+    Auto = 0,
+    Fsr = 1,
+    Mvfg = 2,
+    Ditto = 3,
+    Dlss = 4,
+}
+
+impl FrameGeneratorChoiceMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (GPU)",
+            Self::Fsr => "AMD FSR FG",
+            Self::Mvfg => "Larp MVFG (Any GPU)",
+            Self::Ditto => "DittoSR FG",
+            Self::Dlss => "NVIDIA DLSS-G",
+        }
+    }
+
+    pub fn env_val(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Fsr => Some("fsr"),
+            Self::Mvfg => Some("mvfg"),
+            Self::Ditto => Some("ditto"),
+            Self::Dlss => Some("dlss"),
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        self.env_val().unwrap_or("auto")
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fsr" | "2" => Self::Fsr,
+            "mvfg" | "3" => Self::Mvfg,
+            "ditto" | "dittosr" | "4" => Self::Ditto,
+            "dlss" | "dlssg" | "1" => Self::Dlss,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next_for_vendor(self, delta: i32, supports_dlss_fg: bool) -> Self {
+        let opts: &[Self] = if supports_dlss_fg {
+            &[Self::Auto, Self::Dlss, Self::Fsr, Self::Mvfg, Self::Ditto]
+        } else {
+            &[Self::Auto, Self::Fsr, Self::Mvfg, Self::Ditto]
+        };
+        let pos = opts.iter().position(|&x| x == self).unwrap_or(0) as i32;
+        opts[(pos + delta).rem_euclid(opts.len() as i32) as usize]
     }
 }
 
@@ -1571,11 +1699,40 @@ fn classify_gpu(name: &str, vendor_id: u32) -> (GpuVendor, GpuArch) {
             }
         }
         GpuVendor::Amd => {
-            if low.contains("rx 90") || low.contains("rx 9") || low.contains("rdna 4") {
+            if low.contains("rx 90")
+                || low.contains("rx 9")
+                || low.contains("9070")
+                || low.contains("9060")
+                || low.contains("rdna 4")
+                || low.contains("rdna4")
+            {
                 GpuArch::AmdRdna4
-            } else if low.contains("rx 7") || low.contains("7900") || low.contains("7800") || low.contains("7700") || low.contains("7600") {
+            } else if low.contains("rx 7")
+                || low.contains("7900")
+                || low.contains("7800")
+                || low.contains("7700")
+                || low.contains("7600")
+                || low.contains("890m")
+                || low.contains("880m")
+                || low.contains("8060s")
+                || low.contains("8050s")
+                || low.contains("rdna 3")
+                || low.contains("rdna3")
+            {
                 GpuArch::AmdRdna3
-            } else if low.contains("rx 6") || low.contains("6900") || low.contains("6800") || low.contains("6700") || low.contains("6600") {
+            } else if low.contains("rx 6")
+                || low.contains("6950")
+                || low.contains("6900")
+                || low.contains("6800")
+                || low.contains("6750")
+                || low.contains("6700")
+                || low.contains("6650")
+                || low.contains("6600")
+                || low.contains("6500")
+                || low.contains("6400")
+                || low.contains("rdna 2")
+                || low.contains("rdna2")
+            {
                 GpuArch::AmdRdna2
             } else {
                 GpuArch::Generic
@@ -1830,6 +1987,16 @@ impl HardwareProfile {
 
     pub fn supports_dlss_mfg(&self) -> bool {
         self.is_nvidia && self.gpu_arch == GpuArch::NvidiaBlackwell
+    }
+
+    /// True on AMD Radeon RX 9000 (RDNA 4), RX 7000 / Ryzen AI (RDNA 3/3.5), and RX 6000 (RDNA 2),
+    /// all of which support official AMD FSR 4.1.2 ML upscaling with FidelityFX SDK v2.4.0!
+    pub fn supports_fsr4_ml(&self) -> bool {
+        self.is_amd
+            && matches!(
+                self.gpu_arch,
+                GpuArch::AmdRdna4 | GpuArch::AmdRdna3 | GpuArch::AmdRdna2
+            )
     }
 
     pub fn recommended_upscaler(&self) -> &'static str {
@@ -2324,7 +2491,11 @@ pub struct BoostConfig {
     pub mfg_unlocker: bool, // Larp v1.2.4 built-in Ada MFG Unlocker (LARP_MFG_UNLOCKER=1 -> 2x-6x on RTX 40)
     pub even_pacing: bool,  // v1.2.4-amd opt-in LARP_EVEN_PACING=1 (anti-catch-up pacing)
     pub amd_antilag2: bool, // v1.2.4-amd AMD-only LARP_ANTILAG2=1
-    pub fsr_fg_version: FsrFgVersionMode, // v1.2.4-amd AMD-only LARP_FSR_FG_VERSION / fsr_fg_version
+    pub fsr_fg_version: FsrFgVersionMode, // v1.2.4-amd LARP_FSR_FG_VERSION / fsr_fg_version (4.0.2 / 3.1.6 / 3.1)
+    pub upscaler_choice: UpscalerChoiceMode, // LARP_UPSCALER (Auto / FSR / DittoSR / DLSS / Off)
+    pub frame_generator_choice: FrameGeneratorChoiceMode, // LARP_FRAME_GENERATOR (Auto / FSR / MVFG / Ditto / DLSS)
+    pub fsr_auto_exposure: bool, // true = default (unset); false = LARP_FSR_AUTO_EXPOSURE=0
+    pub amd_inline_small_copies: bool, // false = default; true = LARP_INLINE_SMALL_COPIES=1 (UMA / Ryzen AI APUs)
     pub ds_triggers: bool,
     pub trainer_compat: bool,
     pub auto_launch_zrox: bool,
@@ -2437,8 +2608,12 @@ impl BoostConfig {
             fg_pace_made: true,
             mfg_unlocker: hw.supports_ada_builtin_mfg_unlock(),
             even_pacing: false,
-            amd_antilag2: false,
+            amd_antilag2: hw.is_amd,
             fsr_fg_version: FsrFgVersionMode::Auto,
+            upscaler_choice: UpscalerChoiceMode::Auto,
+            frame_generator_choice: FrameGeneratorChoiceMode::Auto,
+            fsr_auto_exposure: true,
+            amd_inline_small_copies: false,
             ds_triggers: true,
             trainer_compat: true,
             auto_launch_zrox: false,
@@ -2514,6 +2689,10 @@ impl BoostConfig {
         let keep_even_pacing = self.even_pacing;
         let keep_amd_antilag2 = self.amd_antilag2;
         let keep_fsr_fg_ver = self.fsr_fg_version;
+        let keep_upscaler_choice = self.upscaler_choice;
+        let keep_fg_choice = self.frame_generator_choice;
+        let keep_fsr_auto_exp = self.fsr_auto_exposure;
+        let keep_amd_inline_cp = self.amd_inline_small_copies;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -2539,8 +2718,12 @@ impl BoostConfig {
         self.descriptor_stripes = keep_desc_stripes;
         self.no_tearing = keep_no_tearing;
         self.even_pacing = keep_even_pacing;
-        self.amd_antilag2 = keep_amd_antilag2;
+        self.amd_antilag2 = keep_amd_antilag2 || hw.is_amd;
         self.fsr_fg_version = keep_fsr_fg_ver;
+        self.upscaler_choice = keep_upscaler_choice;
+        self.frame_generator_choice = keep_fg_choice;
+        self.fsr_auto_exposure = keep_fsr_auto_exp;
+        self.amd_inline_small_copies = keep_amd_inline_cp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
         self.sanitize_guardrails();
     }
@@ -2575,6 +2758,10 @@ impl BoostConfig {
         let keep_even_pacing = self.even_pacing;
         let keep_amd_antilag2 = self.amd_antilag2;
         let keep_fsr_fg_ver = self.fsr_fg_version;
+        let keep_upscaler_choice = self.upscaler_choice;
+        let keep_fg_choice = self.frame_generator_choice;
+        let keep_fsr_auto_exp = self.fsr_auto_exposure;
+        let keep_amd_inline_cp = self.amd_inline_small_copies;
         let keep_shadow_fix = self.nvidia_shadow_replace;
         let keep_drawn_pso = self.keep_drawn_pipelines;
         let keep_world_load = self.keep_world_load;
@@ -2627,6 +2814,10 @@ impl BoostConfig {
         self.even_pacing = keep_even_pacing;
         self.amd_antilag2 = keep_amd_antilag2;
         self.fsr_fg_version = keep_fsr_fg_ver;
+        self.upscaler_choice = keep_upscaler_choice;
+        self.frame_generator_choice = keep_fg_choice;
+        self.fsr_auto_exposure = keep_fsr_auto_exp;
+        self.amd_inline_small_copies = keep_amd_inline_cp;
         self.nvidia_shadow_replace = keep_shadow_fix;
         self.keep_drawn_pipelines = keep_drawn_pso;
         self.keep_world_load = keep_world_load;
@@ -2797,6 +2988,10 @@ impl BoostConfig {
                 self.even_pacing = false;
                 self.amd_antilag2 = false;
                 self.fsr_fg_version = FsrFgVersionMode::Auto;
+                self.upscaler_choice = UpscalerChoiceMode::Auto;
+                self.frame_generator_choice = FrameGeneratorChoiceMode::Auto;
+                self.fsr_auto_exposure = true;
+                self.amd_inline_small_copies = false;
                 self.trainer_compat = false;
                 self.auto_launch_zrox = false;
                 self.larp_perf_overlay_boot = false;
@@ -3052,6 +3247,15 @@ impl BoostConfig {
         if let Some(v) = map.get("fsr_fg_version") {
             cfg.fsr_fg_version = FsrFgVersionMode::from_str(v);
         }
+        if let Some(v) = map.get("upscaler_choice") {
+            cfg.upscaler_choice = UpscalerChoiceMode::from_str(v);
+        }
+        if let Some(v) = map.get("frame_generator_choice") {
+            cfg.frame_generator_choice = FrameGeneratorChoiceMode::from_str(v);
+        }
+        cfg.fsr_auto_exposure = get_bool("fsr_auto_exposure", cfg.fsr_auto_exposure);
+        cfg.amd_inline_small_copies =
+            get_bool("amd_inline_small_copies", cfg.amd_inline_small_copies);
         cfg.ds_triggers = get_bool("ds_triggers", cfg.ds_triggers);
         cfg.trainer_compat = get_bool("trainer_compat", cfg.trainer_compat);
         cfg.auto_launch_zrox = get_bool("auto_launch_zrox", cfg.auto_launch_zrox);
@@ -3180,6 +3384,10 @@ impl BoostConfig {
              even_pacing={}\r\n\
              amd_antilag2={}\r\n\
              fsr_fg_version={}\r\n\
+             upscaler_choice={}\r\n\
+             frame_generator_choice={}\r\n\
+             fsr_auto_exposure={}\r\n\
+             amd_inline_small_copies={}\r\n\
              ds_triggers={}\r\n\
              trainer_compat={}\r\n\
              auto_launch_zrox={}\r\n\
@@ -3275,6 +3483,10 @@ impl BoostConfig {
             b_u8(self.even_pacing),
             b_u8(self.amd_antilag2),
             self.fsr_fg_version.ini_val(),
+            self.upscaler_choice.ini_val(),
+            self.frame_generator_choice.ini_val(),
+            b_u8(self.fsr_auto_exposure),
+            b_u8(self.amd_inline_small_copies),
             b_u8(self.ds_triggers),
             b_u8(self.trainer_compat),
             b_u8(self.auto_launch_zrox),
