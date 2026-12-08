@@ -1424,14 +1424,7 @@ impl BoostRenderer {
         let content_alpha = alpha_mul * self.anim.inspector_fade.cur.clamp(0.25, 1.0);
 
         let tr_impact = i18n::tr(lang, item.impact);
-        let impact_upper = tr_impact.to_ascii_uppercase();
-        let is_advisory = impact_upper.contains("F10 FG")
-            || impact_upper.contains("CONFLICT")
-            || impact_upper.contains("RESTART")
-            || impact_upper.contains("ADD-ON")
-            || impact_upper.contains("REQUIRES")
-            || impact_upper.contains("CAUTION")
-            || impact_upper.contains("AVOID");
+        let is_advisory = is_advisory_impact(item.impact);
         let impact_lines = if tr_impact.is_empty() {
             Vec::new()
         } else {
@@ -1952,19 +1945,31 @@ impl BoostRenderer {
                 &upsc,
                 scale_alpha(vg.accent, alpha_mul),
             );
-            let perf_line = if t.fps > 0.5 {
-                format!(
+            let ns_live = crate::neural_engine::snapshot();
+            let f10_fg = injector::active_framegen_multiplier();
+            let disp = resolve_hud_fps(
+                t.fps,
+                t.frame_ms,
+                f10_fg,
+                state.cfg.dlss5_fg_mult,
+                &ns_live,
+            );
+            let perf_line = match disp.fg_source {
+                HudFgSource::ExternalDlss5(m) if disp.headline_fps > 0.5 => format!(
+                    "LIVE {:.1} FPS ({}x NS)  •  ~{:.1}b  •  {:.1} ms",
+                    disp.headline_fps, m, disp.base_fps, disp.headline_ms
+                ),
+                _ if t.fps > 0.5 => format!(
                     "LIVE {:.1} FPS  •  {:.1} ms  •  1% {:.0}",
                     t.fps, t.frame_ms, t.one_pct_low_fps
-                )
-            } else {
-                format!(
+                ),
+                _ => format!(
                     "{}  •  {}x{} @ {}Hz",
                     state.hw.tuning_tier_label(),
                     state.hw.display_w,
                     state.hw.display_h,
                     state.hw.display_hz
-                )
+                ),
             };
             self.draw_text_clipped(
                 x + 22,
@@ -1974,7 +1979,7 @@ impl BoostRenderer {
                 11,
                 &perf_line,
                 scale_alpha(
-                    if t.fps > 0.5 {
+                    if disp.headline_fps > 0.5 {
                         theme::SEMANTIC_SUCCESS
                     } else {
                         theme::TEXT_MUTED
@@ -2026,10 +2031,14 @@ impl BoostRenderer {
             c.stroke_rounded_rect(x, y, w, h, theme::RADIUS_PANEL, theme::BORDER_MEDIUM);
         }
 
-        let base_fps = match fg_mult {
-            Some(m) if m >= 2 => t.fps / (m as f32),
-            _ => t.fps,
-        };
+        let disp = resolve_hud_fps(
+            t.fps,
+            t.frame_ms,
+            fg_mult,
+            state.cfg.dlss5_fg_mult,
+            &ns,
+        );
+        let base_fps = disp.base_fps;
         let fps_col = if base_fps < 1.0 {
             theme::TEXT_MUTED
         } else if base_fps < 15.0 {
@@ -2039,8 +2048,8 @@ impl BoostRenderer {
         } else {
             theme::SEMANTIC_SUCCESS
         };
-        let fps_txt = if t.fps > 0.5 {
-            format!("{:5.1} FPS", t.fps)
+        let fps_txt = if disp.headline_fps > 0.5 {
+            format!("{:5.1} FPS", disp.headline_fps)
         } else {
             "  --.- FPS".into()
         };
@@ -2055,18 +2064,19 @@ impl BoostRenderer {
             false,
         );
 
-        let ft_txt = if let Some(mult) = fg_mult
-            && t.fps > 0.5
-        {
-            format!(
+        let ft_txt = match disp.fg_source {
+            HudFgSource::ExternalDlss5(mult) if disp.headline_fps > 0.5 => format!(
+                "NS {}xFG ~{:.1}b | {:.1}ms | 1% {:.0}",
+                mult, base_fps, disp.headline_ms, t.one_pct_low_fps
+            ),
+            HudFgSource::LarpF10(mult) if disp.headline_fps > 0.5 => format!(
                 "{}xFG ~{:.1}b | {:.1}ms | 1% {:.0}",
-                mult, base_fps, t.frame_ms, t.one_pct_low_fps
-            )
-        } else {
-            format!(
+                mult, base_fps, disp.headline_ms, t.one_pct_low_fps
+            ),
+            _ => format!(
                 "{:.1}ms  (med {:.1} | 1% {:.0})",
                 t.frame_ms, t.median_ms, t.one_pct_low_fps
-            )
+            ),
         };
         self.draw_text_clipped(
             x + 156,
@@ -2558,6 +2568,96 @@ fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
     lines
 }
 
+/// Classifies whether an item's canonical English `impact` line should render as an amber
+/// warning/advisory callout rather than a calm cyan tip pill.
+///
+/// Matches genuine action-required advisories (`turn F10 FG OFF`, `Conflict`, `Requires`,
+/// `Caution`, `add-on`, or restart requirements), while intentionally NOT tripping on positive
+/// explanations like `"avoids double post-processing"`, `"without restarting"`, or `"Larp Frame Gen is OFF"`.
+pub(crate) fn is_advisory_impact(raw_impact: &str) -> bool {
+    if raw_impact.is_empty() {
+        return false;
+    }
+    let up = raw_impact.to_ascii_uppercase();
+    let restart_req = up.contains("RESTART")
+        && !up.contains("WITHOUT RESTART")
+        && !up.contains("NO RESTART");
+    up.contains("TURN F10 FG OFF")
+        || up.contains("TURN LARP F10 FRAME GEN OFF")
+        || up.contains("CONFLICT")
+        || restart_req
+        || up.contains("ADD-ON")
+        || up.contains("REQUIRES")
+        || up.contains("CAUTION")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HudFgSource {
+    None,
+    LarpF10(u32),
+    ExternalDlss5(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ResolvedHudFps {
+    pub headline_fps: f32,
+    pub headline_ms: f32,
+    pub base_fps: f32,
+    pub fg_source: HudFgSource,
+}
+
+/// Resolves the headline displayed FPS & base game FPS for M0's Telemetry HUD and Inspector.
+///
+/// When external DLSS 5 Post-NR Frame Generation is actively generating frames (`phase == Active`,
+/// user has `dlss5_fg_mult >= 2`, and the worker has reported a real measured `fg_fps > 0.5` with
+/// `fg_live_mult >= 2`), displays the true worker-measured `real + generated` FPS alongside the
+/// base Larp swapchain FPS. Never synthesizes/inflates FPS on GPUs where DLSS-G is inactive
+/// (e.g., RTX 30 Ampere).
+pub(crate) fn resolve_hud_fps(
+    swapchain_fps: f32,
+    swapchain_ms: f32,
+    f10_fg_mult: Option<u32>,
+    cfg_dlss5_fg_mult: u32,
+    ns: &crate::neural_engine::NeuralEngineSnapshot,
+) -> ResolvedHudFps {
+    if cfg_dlss5_fg_mult >= 2
+        && ns.phase == crate::neural_engine::EnginePhase::Active
+        && ns.fg_live_mult >= 2
+        && ns.fg_fps > 0.5
+    {
+        let base_fps = if swapchain_fps > 0.5 {
+            swapchain_fps
+        } else if ns.nr_fps > 0.5 {
+            ns.nr_fps
+        } else {
+            ns.fg_fps / (ns.fg_live_mult as f32)
+        };
+        return ResolvedHudFps {
+            headline_fps: ns.fg_fps,
+            headline_ms: 1000.0 / ns.fg_fps.max(1.0),
+            base_fps,
+            fg_source: HudFgSource::ExternalDlss5(ns.fg_live_mult),
+        };
+    }
+    if let Some(m) = f10_fg_mult
+        && m >= 2
+        && swapchain_fps > 0.5
+    {
+        return ResolvedHudFps {
+            headline_fps: swapchain_fps,
+            headline_ms: swapchain_ms,
+            base_fps: swapchain_fps / (m as f32),
+            fg_source: HudFgSource::LarpF10(m),
+        };
+    }
+    ResolvedHudFps {
+        headline_fps: swapchain_fps,
+        headline_ms: swapchain_ms,
+        base_fps: swapchain_fps,
+        fg_source: HudFgSource::None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2613,5 +2713,56 @@ mod tests {
             r.pixels.iter().all(|&p| p == 0),
             "found un-erased ghost pixels after closing Turkish UI!"
         );
+    }
+
+    #[test]
+    fn hud_fps_surfaces_real_external_dlss5_fg_and_never_fakes_on_rtx30() {
+        use crate::neural_engine::{EnginePhase, NeuralEngineSnapshot};
+
+        let make_snap = |phase: EnginePhase, nr_fps: f32, fg_fps: f32, fg_live_mult: u32| {
+            NeuralEngineSnapshot {
+                phase,
+                runtime_found: true,
+                runtime_dir: None,
+                nr_fps,
+                fg_fps,
+                fg_live_mult,
+                nvofa_active: true,
+                hdr_active: false,
+                full_w: 2560,
+                full_h: 1440,
+                work_w: 1664,
+                work_h: 936,
+                frames_processed: 120,
+                last_status: String::new(),
+            }
+        };
+
+        let ns = make_snap(EnginePhase::Active, 16.5, 99.0, 6);
+
+        // 1. Active external DLSS 5 6x FG -> headline shows real 99.0 FPS, base stays 16.5 FPS.
+        let r = resolve_hud_fps(16.5, 60.6, None, 6, &ns);
+        assert_eq!(r.fg_source, HudFgSource::ExternalDlss5(6));
+        assert!((r.headline_fps - 99.0).abs() < 0.01);
+        assert!((r.base_fps - 16.5).abs() < 0.01);
+        assert!((r.headline_ms - (1000.0 / 99.0)).abs() < 0.05);
+
+        // 2. Instant off-switch: turning dlss5_fg_mult to 0 reverts to base FPS immediately.
+        let off = resolve_hud_fps(16.5, 60.6, None, 0, &ns);
+        assert_eq!(off.fg_source, HudFgSource::None);
+        assert!((off.headline_fps - 16.5).abs() < 0.01);
+
+        // 3. RTX 30 case: user asked for 2x DLSS-G, but worker never confirmed FG (fg_live_mult=0, fg_fps=0).
+        //    MUST report honest 12.5 FPS and NEVER inflate/fake 25 FPS!
+        let ns30 = make_snap(EnginePhase::Active, 12.5, 0.0, 0);
+        let r30 = resolve_hud_fps(12.5, 80.0, None, 2, &ns30);
+        assert_eq!(r30.fg_source, HudFgSource::None);
+        assert!((r30.headline_fps - 12.5).abs() < 0.01);
+
+        // 4. Larp F10 4x FG with external NS FG off -> LarpF10(4) and base = swapchain / 4.
+        let rf10 = resolve_hud_fps(120.0, 8.3, Some(4), 0, &ns30);
+        assert_eq!(rf10.fg_source, HudFgSource::LarpF10(4));
+        assert!((rf10.headline_fps - 120.0).abs() < 0.01);
+        assert!((rf10.base_fps - 30.0).abs() < 0.01);
     }
 }

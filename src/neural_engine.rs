@@ -1427,6 +1427,14 @@ mod win_impl {
                         }
                         continue;
                     }
+                    if line.contains("[fg] disabled")
+                        || line.contains("[fg] off")
+                        || line.contains("[fg] unavailable")
+                        || line.contains("[fg] failed")
+                    {
+                        FG_FPS_X10.store(0, Ordering::Relaxed);
+                        FG_LIVE_MULT.store(0, Ordering::Relaxed);
+                    }
                     if line.contains("[nvofa] unavailable:") {
                         NVOFA_ACTIVE.store(false, Ordering::Relaxed);
                     } else if line.contains("[nvofa]") && !line.contains("unavailable") {

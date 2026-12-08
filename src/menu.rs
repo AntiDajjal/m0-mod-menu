@@ -1410,7 +1410,12 @@ impl BoostMenuState {
                 self.cfg.dlss5_work_scale_pct = 65;
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
-                self.cfg.dlss5_fg_mult = 3;
+                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                    && matches!(
+                        self.hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
@@ -1418,7 +1423,12 @@ impl BoostMenuState {
                 wake_dlss5 = true;
                 save_auto = true;
                 let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
-                if f10_fg >= 2 {
+                if is_legacy_nv_no_dlssg {
+                    self.push_toast(
+                        "Classic Smooth NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
+                        true,
+                    );
+                } else if f10_fg >= 2 {
                     self.push_toast(
                         format!("Classic Smooth 3x FG ON — Tip: set F10 Frame Gen OFF (now {f10_fg}x) for best pacing!"),
                         false,
@@ -1431,6 +1441,11 @@ impl BoostMenuState {
                 if delta != 0 {
                     return DeferredIo::None;
                 }
+                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                    && matches!(
+                        self.hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
@@ -1438,7 +1453,7 @@ impl BoostMenuState {
                 self.cfg.dlss5_work_scale_pct = 65;
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
-                self.cfg.dlss5_fg_mult = 3;
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
@@ -1446,7 +1461,12 @@ impl BoostMenuState {
                 wake_dlss5 = true;
                 save_auto = true;
                 let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
-                if f10_fg >= 2 {
+                if is_legacy_nv_no_dlssg {
+                    self.push_toast(
+                        "DLSS 5 Natural NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
+                        true,
+                    );
+                } else if f10_fg >= 2 {
                     self.push_toast(
                         format!("Natural + 3x FG ON — Tip: turn F10 Frame Gen OFF (now {f10_fg}x) to avoid double-FG!"),
                         false,
@@ -1481,6 +1501,11 @@ impl BoostMenuState {
                 if delta != 0 {
                     return DeferredIo::None;
                 }
+                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                    && matches!(
+                        self.hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
@@ -1488,14 +1513,21 @@ impl BoostMenuState {
                 self.cfg.dlss5_work_scale_pct = 75;
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
-                self.cfg.dlss5_fg_mult = 3;
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
                 wake_dlss5 = true;
                 save_auto = true;
-                self.push_toast("DLSS 5 Cinema HDR + 3x FG active (DDA 10-bit + 75% Boost!)", true);
+                if is_legacy_nv_no_dlssg {
+                    self.push_toast(
+                        "DLSS 5 Cinema HDR NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
+                        true,
+                    );
+                } else {
+                    self.push_toast("DLSS 5 Cinema HDR + 3x FG active (DDA 10-bit + 75% Boost!)", true);
+                }
             }
             ItemAction::CycleDlss5CaptureMode => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -1616,7 +1648,17 @@ impl BoostMenuState {
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
                 wake_dlss5 = true;
                 save_auto = true;
-                if self.cfg.dlss5_fg_mult >= 2
+                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                    && matches!(
+                        self.hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
+                if self.cfg.dlss5_fg_mult >= 2 && is_legacy_nv_no_dlssg {
+                    self.push_toast(
+                        "RTX 30/20 note: DLSS-G requires RTX 40/50 OFA — keep Off & use F10 FSR FG!",
+                        false,
+                    );
+                } else if self.cfg.dlss5_fg_mult >= 2
                     && let Some(f10) = injector::active_framegen_multiplier()
                     && f10 >= 2
                 {
@@ -2767,6 +2809,12 @@ impl BoostMenuState {
                 let ns = neural_engine::snapshot();
                 let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
                 let fg_conflict = c.dlss5_fg_mult >= 2 && f10_fg >= 2;
+                let is_legacy_nv_no_dlssg = hw.is_nvidia
+                    && matches!(
+                        hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
+                let legacy_fg_warn = is_legacy_nv_no_dlssg && c.dlss5_fg_mult >= 2;
                 let status_val = if !ns.runtime_found {
                     "ADD-ON REQUIRED".to_owned()
                 } else {
@@ -2801,6 +2849,12 @@ impl BoostMenuState {
                 );
                 let f10_status_txt = if fg_conflict {
                     format!("CONFLICT: F10 {}x + NS {}x!", f10_fg, c.dlss5_fg_mult)
+                } else if legacy_fg_warn {
+                    "RTX 30/20: Set NS FG Off".into()
+                } else if is_legacy_nv_no_dlssg && f10_fg >= 2 {
+                    format!("F10 {}x ON (NR Ready)", f10_fg)
+                } else if is_legacy_nv_no_dlssg {
+                    "NR Ready (Use F10 FSR FG)".into()
                 } else if f10_fg >= 2 {
                     format!("F10 {}x ON (NS FG Off)", f10_fg)
                 } else {
@@ -2963,13 +3017,21 @@ impl BoostMenuState {
                         MenuItem::status(
                             "Frame Gen Sync",
                             f10_status_txt,
-                            !fg_conflict,
+                            !fg_conflict && !legacy_fg_warn,
                             if fg_conflict {
                                 "Conflict: turn Larp F10 Frame Gen OFF"
+                            } else if legacy_fg_warn {
+                                "Requires RTX 40/50 hardware — keep NS FG Off on RTX 30/20"
+                            } else if is_legacy_nv_no_dlssg && f10_fg >= 2 {
+                                "Clean — DLSS 5 NR paired with Larp F10 Frame Gen"
                             } else {
                                 "Clean — no double Frame Gen stacking"
                             },
-                            "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only).",
+                            if is_legacy_nv_no_dlssg {
+                                "RTX 30/20 supports DLSS 5 Neural Rendering (set Work Scale 55-65% Boost) — keep NS DLSS-G Off and use Larp F10 FSR FG if needed."
+                            } else {
+                                "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only)."
+                            },
                         ),
                         MenuItem::segmented(
                             "Capture Backend",
@@ -3018,8 +3080,22 @@ impl BoostMenuState {
                             6,
                             ItemAction::CycleDlss5FgMult,
                             ApplyMode::LiveInstant,
-                            "Post-NR DLSS-G 2x-6x (turn F10 FG OFF)",
-                            "Generates frames after DLSS 5 NR on a dedicated present queue.",
+                            if fg_conflict {
+                                "Conflict: turn Larp F10 Frame Gen OFF"
+                            } else if legacy_fg_warn {
+                                "Requires RTX 40/50 hardware — set Off on RTX 30/20 (use F10 FSR FG)"
+                            } else if is_legacy_nv_no_dlssg {
+                                "RTX 40/50 only — clean OFF on RTX 30/20 (pair NR with F10 FSR FG)"
+                            } else if f10_fg >= 2 {
+                                "Post-NR DLSS-G 2x-6x (turn F10 FG OFF before enabling)"
+                            } else {
+                                "Post-NR DLSS-G 2x-6x ready — Larp Frame Gen is OFF"
+                            },
+                            if is_legacy_nv_no_dlssg {
+                                "DLSS-G requires RTX 40/50 Optical Flow hardware. Keep Off on RTX 30/20 (DLSS 5 NR still works with 55-65% Work Scale!)."
+                            } else {
+                                "Generates frames after DLSS 5 NR on a dedicated present queue."
+                            },
                         ),
                         MenuItem::toggle(
                             "FG Lite (Preset C)",
@@ -3095,15 +3171,31 @@ impl BoostMenuState {
                             "Classic Smooth (3x FG)",
                             ItemAction::ApplyDlss5PostNrFg,
                             ApplyMode::LiveInstant,
-                            "DDA 10-bit + 60 Cap + Faithful + Full 3x FG (turn F10 FG OFF)",
-                            "Matches smooth NeuralScreen tuning. Turn Larp F10 Frame Gen OFF.",
+                            if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
+                                "DDA 10-bit + 60 Cap + Faithful + Full 3x FG (turn F10 FG OFF)"
+                            } else {
+                                "DDA 10-bit + 60 Cap + Faithful + Full 3x FG"
+                            },
+                            if is_legacy_nv_no_dlssg {
+                                "Applies DDA 10-bit + 60 Cap + Faithful NR (auto-keeps DLSS-G Off on RTX 30/20)."
+                            } else {
+                                "Matches smooth NeuralScreen tuning. Keep Larp F10 Frame Gen OFF."
+                            },
                         ),
                         MenuItem::action_btn(
                             "Natural + 3x FG",
                             ItemAction::ApplyDlss5Balanced,
                             ApplyMode::LiveInstant,
-                            "Stronger Natural look + DDA 10-bit + Full 3x FG (turn F10 FG OFF)",
-                            "Full 100% Natural relighting with 65% Boost. Turn F10 Frame Gen OFF.",
+                            if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
+                                "Stronger Natural look + DDA 10-bit + Full 3x FG (turn F10 FG OFF)"
+                            } else {
+                                "Stronger Natural look + DDA 10-bit + Full 3x FG"
+                            },
+                            if is_legacy_nv_no_dlssg {
+                                "Full 100% Natural relighting with 65% Boost (auto-keeps DLSS-G Off on RTX 30/20)."
+                            } else {
+                                "Full 100% Natural relighting with 65% Boost. Keep Larp F10 Frame Gen OFF."
+                            },
                         ),
                         MenuItem::action_btn(
                             "NR Only (Keep F10 FG)",
@@ -3116,8 +3208,16 @@ impl BoostMenuState {
                             "Cinema HDR (75% + 3x)",
                             ItemAction::ApplyDlss5CinemaHdr,
                             ApplyMode::LiveInstant,
-                            "Richer lighting + 75% Boost + Auto HDR10 (turn F10 FG OFF)",
-                            "Cinematic relighting with Full Quality 3x DLSS-G.",
+                            if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
+                                "Richer lighting + 75% Boost + Auto HDR10 (turn F10 FG OFF)"
+                            } else {
+                                "Richer lighting + 75% Boost + Auto HDR10"
+                            },
+                            if is_legacy_nv_no_dlssg {
+                                "Cinematic relighting with 75% Boost + Auto HDR10 (auto-keeps DLSS-G Off on RTX 30/20)."
+                            } else {
+                                "Cinematic relighting with Full Quality 3x DLSS-G."
+                            },
                         ),
                         MenuItem::divider("SYSTEM RESET"),
                         MenuItem::action_btn(
@@ -4194,5 +4294,103 @@ mod tests {
             .position(|it| it.action == ItemAction::CycleDlss5FgMult)
             .expect("DLSS 5 Frame Gen row");
         assert!(matches!(menu.items[fg_idx].right, ItemRight::Segmented { .. }));
+    }
+
+    #[test]
+    fn dlss5_fg_warning_clears_when_f10_off_and_rtx30_shows_accurate_hardware_guidance() {
+        use crate::config::DxgiGpuInfo;
+        use crate::render::is_advisory_impact;
+
+        // 1. Advisory classifier: positive tips & F10-OFF states MUST NOT trigger amber warning!
+        assert!(!is_advisory_impact("Post-NR DLSS-G 2x-6x ready — Larp Frame Gen is OFF"));
+        assert!(!is_advisory_impact("RTX 40/50 only — clean OFF on RTX 30/20 (pair NR with F10 FSR FG)"));
+        assert!(!is_advisory_impact("Recommended ON — avoids double post-processing"));
+        assert!(!is_advisory_impact("Writes options.ini without restarting now"));
+        assert!(!is_advisory_impact("DDA 10-bit + 60 Cap + Faithful + Full 3x FG"));
+
+        // Real conflicts / hardware requirements / action-needed advisories MUST trigger amber warning.
+        assert!(is_advisory_impact("Conflict: turn Larp F10 Frame Gen OFF"));
+        assert!(is_advisory_impact("Post-NR DLSS-G 2x-6x (turn F10 FG OFF before enabling)"));
+        assert!(is_advisory_impact("Requires RTX 40/50 hardware — set Off on RTX 30/20 (use F10 FSR FG)"));
+        assert!(is_advisory_impact("Win11 ACM active — Restart Larp (or disable ACM in Color Mgmt)"));
+
+        // 2. RTX 3060 Ti (Ampere) with F10 FG OFF:
+        //    - When DLSS 5 Frame Gen is Off -> ZERO amber advisory on DLSS 5 Frame Gen or Frame Gen Sync!
+        //    - When DLSS 5 Frame Gen is 2x -> warns accurately about RTX 40/50 hardware, NEVER blames F10 FG!
+        let mut hw30 = HardwareProfile::default();
+        hw30.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 3060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2489,
+            vram_mb: 8192,
+        });
+        let mut cfg30 = BoostConfig::for_hardware(&hw30);
+        cfg30.dlss5_fg_mult = 0;
+        let mut menu30 = BoostMenuState::new(cfg30, hw30);
+        menu30.submenu = SubmenuId::Dlss5Engine;
+        menu30.set_dlss5_tab(1);
+        let fg_row_off = menu30
+            .items
+            .iter()
+            .find(|i| i.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 Frame Gen row");
+        assert!(
+            !is_advisory_impact(fg_row_off.impact),
+            "RTX 30 with DLSS 5 FG Off must not show warning: {}",
+            fg_row_off.impact
+        );
+        let sync_row_off = menu30
+            .items
+            .iter()
+            .find(|i| i.label == "Frame Gen Sync")
+            .expect("Frame Gen Sync row");
+        assert!(!is_advisory_impact(sync_row_off.impact));
+
+        // Flipping DLSS 5 FG to 2x on RTX 30 warns about RTX 40/50 hardware (not "turn F10 FG OFF").
+        menu30.cfg.dlss5_fg_mult = 2;
+        menu30.rebuild_items();
+        let fg_row_2x = menu30
+            .items
+            .iter()
+            .find(|i| i.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 Frame Gen row");
+        assert!(is_advisory_impact(fg_row_2x.impact));
+        assert!(fg_row_2x.impact.contains("Requires RTX 40/50"));
+        assert!(!fg_row_2x.impact.contains("turn F10 FG OFF"));
+
+        // Presets on RTX 30 auto-keep dlss5_fg_mult = 0 instead of forcing 3x DLSS-G.
+        menu30.set_dlss5_tab(3);
+        let preset_idx = menu30
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::ApplyDlss5PostNrFg)
+            .expect("Classic Smooth preset row");
+        menu30.cursor = preset_idx;
+        let _ = menu30.activate(0);
+        assert_eq!(menu30.cfg.dlss5_fg_mult, 0);
+
+        // 3. RTX 4090 (Ada) with F10 FG OFF and DLSS 5 FG 2x: NO false "turn F10 FG OFF" warning!
+        let mut hw40 = HardwareProfile::default();
+        hw40.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24576,
+        });
+        let mut cfg40 = BoostConfig::for_hardware(&hw40);
+        cfg40.dlss5_fg_mult = 2;
+        let mut menu40 = BoostMenuState::new(cfg40, hw40);
+        menu40.submenu = SubmenuId::Dlss5Engine;
+        menu40.set_dlss5_tab(1);
+        let fg_row_40 = menu40
+            .items
+            .iter()
+            .find(|i| i.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 Frame Gen row");
+        assert!(
+            !is_advisory_impact(fg_row_40.impact),
+            "RTX 40 with F10 FG Off must show calm ready pill, got: {}",
+            fg_row_40.impact
+        );
     }
 }
