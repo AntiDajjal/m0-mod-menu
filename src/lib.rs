@@ -57,6 +57,8 @@ static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
 static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
 static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
 static FPS_CAP_MIRROR: AtomicU32 = AtomicU32::new(0);
+static OVERLAY_MAP_W_X100: AtomicU32 = AtomicU32::new(192_000);
+static OVERLAY_MAP_H_X100: AtomicU32 = AtomicU32::new(108_000);
 static PENDING_WHEEL: AtomicI32 = AtomicI32::new(0);
 static ACTIVE_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -496,6 +498,15 @@ pub fn fps_cap() -> u32 {
     FPS_CAP_MIRROR.load(Ordering::Relaxed)
 }
 
+/// Live virtual canvas map size `(map_w, map_h)` corresponding to the full client window rect
+/// for exact inverse mouse hit-testing at any resolution (4K, 1440p, 1080p, ultrawide) & UI scale.
+#[inline]
+pub fn overlay_canvas_map_size() -> (f32, f32) {
+    let w = (OVERLAY_MAP_W_X100.load(Ordering::Relaxed) as f32 / 100.0).max(640.0);
+    let h = (OVERLAY_MAP_H_X100.load(Ordering::Relaxed) as f32 / 100.0).max(360.0);
+    (w, h)
+}
+
 pub fn push_mouse_wheel(delta: i32) {
     PENDING_WHEEL.fetch_add(delta, Ordering::Relaxed);
 }
@@ -689,7 +700,20 @@ pub fn record_present_overlay(
         None
     };
 
-    upload.record_upload_and_draw(device, list, back, &rt.renderer.pixels, dirty, slot)
+    let ui_scale = rt.menu.cfg.ui_scale;
+    let (drew, map_w, map_h) = upload.record_upload_and_draw(
+        device,
+        list,
+        back,
+        &rt.renderer.pixels,
+        dirty,
+        rt.renderer.active_regions(),
+        ui_scale,
+        slot,
+    );
+    OVERLAY_MAP_W_X100.store((map_w * 100.0).round().clamp(64_000.0, 1_000_000.0) as u32, Ordering::Relaxed);
+    OVERLAY_MAP_H_X100.store((map_h * 100.0).round().clamp(36_000.0, 1_000_000.0) as u32, Ordering::Relaxed);
+    drew
 }
 
 pub fn shutdown() {

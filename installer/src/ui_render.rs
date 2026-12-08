@@ -1395,14 +1395,26 @@ impl LauncherRenderer {
                 state.hover_id == HitId::BtnDlss5,
                 state.pressed_id == HitId::BtnDlss5,
             );
+            let (caption_txt, caption_col) = if let Some((ref msg, ok, _)) = state.status_banner {
+                (
+                    msg.as_str(),
+                    if ok {
+                        theme::SEMANTIC_SUCCESS
+                    } else {
+                        theme::SEMANTIC_DANGER
+                    },
+                )
+            } else {
+                (foot_hint, theme::TEXT_MUTED)
+            };
             self.draw_text(
                 cx + 2,
                 dock_y + 58,
                 cx + cw - 2,
                 FontRole::UiReg,
                 11,
-                foot_hint,
-                theme::TEXT_MUTED,
+                caption_txt,
+                caption_col,
             );
         }
     }

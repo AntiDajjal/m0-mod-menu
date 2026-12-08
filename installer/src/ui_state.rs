@@ -194,6 +194,8 @@ pub struct LauncherState {
     pub confirm_uninstall_open: bool,
     pub dropzone_hover: bool,
     pub copied_log_until: Option<Instant>,
+    /// Temporary launch/action banner shown cleanly in the dashboard footer caption.
+    pub status_banner: Option<(String, bool, Instant)>,
 
     // Smooth exponential-damped animation channels (60Hz / 144Hz / 300Hz invariant)
     pub nav_pill_y: f32,
@@ -259,6 +261,7 @@ impl LauncherState {
             confirm_uninstall_open: false,
             dropzone_hover: false,
             copied_log_until: None,
+            status_banner: None,
             nav_pill_y: 0.0,
             drawer_t: 0.0,
             modal_t: 0.0,
@@ -413,6 +416,12 @@ impl LauncherState {
             self.copied_log_until = None;
             moved = true;
         }
+        if let Some((_, _, until)) = self.status_banner
+            && Instant::now() >= until
+        {
+            self.status_banner = None;
+            moved = true;
+        }
         moved
     }
 
@@ -425,6 +434,7 @@ impl LauncherState {
             || self.capturing_slot != 0
             || self.download.active
             || self.copied_log_until.is_some()
+            || self.status_banner.is_some()
     }
 }
 

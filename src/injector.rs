@@ -2404,14 +2404,21 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
         .f10_picture_target
         .target_console()
         .unwrap_or_else(current_console_tier);
-    let launcher_name = if target_console == "series-s" {
-        "series-s.cmd"
+    let launcher_candidates: &[&str] = if target_console == "series-s" {
+        &["series-s.cmd", "series-s.bat", "Series S.cmd", "Series S.bat"]
     } else {
-        "series-x.cmd"
+        &["series-x.cmd", "series-x.bat", "Series X.cmd", "Series X.bat"]
     };
-    let launcher = root.join(launcher_name);
-    if !launcher.is_file() {
-        return Err(format!("Launcher not found: {}", launcher.display()));
+    let launcher = launcher_candidates
+        .iter()
+        .map(|name| root.join(name))
+        .find(|p| p.is_file());
+    let ps1_fallback = root.join("bin").join("launch.ps1");
+    if launcher.is_none() && !ps1_fallback.is_file() {
+        return Err(format!(
+            "Launcher not found in {} (expected series-x.cmd / series-s.cmd or bin\\launch.ps1)",
+            root.display()
+        ));
     }
 
     #[cfg(windows)]
@@ -2426,7 +2433,15 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
             "Wait-Process -Id $oldPid -Timeout 10 -ErrorAction SilentlyContinue; ",
             "Start-Sleep -Milliseconds 500; ",
             "Set-Location -LiteralPath $env:M0_ROOT; ",
-            "Start-Process -FilePath $env:M0_LAUNCHER -WorkingDirectory $env:M0_ROOT"
+            "if ($env:M0_LAUNCHER) { ",
+            "  $cmdExe = Join-Path $env:SystemRoot 'System32\\cmd.exe'; ",
+            "  Start-Process -FilePath $cmdExe -ArgumentList @('/D', '/C', \"`\"`\"$($env:M0_LAUNCHER)`\"`\"\") -WorkingDirectory $env:M0_ROOT ",
+            "} else { ",
+            "  $psExe = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'; ",
+            "  $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $env:M0_LAUNCH_PS1); ",
+            "  if ($env:M0_SERIES_S -eq '1') { $a += '-SeriesS' }; ",
+            "  Start-Process -FilePath $psExe -ArgumentList $a -WorkingDirectory $env:M0_ROOT ",
+            "}"
         );
 
         let mut cmd = std::process::Command::new("powershell.exe");
@@ -2452,7 +2467,14 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
         }
         cmd.env("M0_OLD_PID", std::process::id().to_string())
             .env("M0_ROOT", &root)
-            .env("M0_LAUNCHER", &launcher);
+            .env("M0_SERIES_S", if target_console == "series-s" { "1" } else { "0" });
+        if let Some(ref batch) = launcher {
+            cmd.env("M0_LAUNCHER", batch);
+            cmd.env_remove("M0_LAUNCH_PS1");
+        } else {
+            cmd.env_remove("M0_LAUNCHER");
+            cmd.env("M0_LAUNCH_PS1", &ps1_fallback);
+        }
 
         crate::hdr_ctl::mark_restarting_keep_hdr();
 

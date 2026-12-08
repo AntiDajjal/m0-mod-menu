@@ -16,10 +16,95 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 #[cfg(windows)]
 use windows::core::{Interface, PCSTR, s};
 
+use crate::config::UiScaleMode;
+use crate::render::{CANVAS_H, CANVAS_W, OverlayAnchor, OverlayRegion};
+
+/// Uniform, aspect-ratio-preserving overlay layout computed for any output resolution (`1080p`,
+/// `1440p`, `4K 3840x2160`, `21:9 / 32:9` ultrawide) and user `UiScaleMode`.
+#[derive(Clone, Copy, Debug)]
+pub struct OverlayScaleLayout {
+    pub back_w: f32,
+    pub back_h: f32,
+    pub px_scale: f32,
+    /// Effective virtual canvas width/height corresponding to `0..client_w` / `0..client_h` for
+    /// exact inverse mouse hit-testing (`canvas_x = mx * canvas_map_w / client_w`).
+    pub canvas_map_w: f32,
+    pub canvas_map_h: f32,
+    /// True when the `1920x1080` canvas maps 1:1 to the entire backbuffer (single fullscreen draw).
+    pub is_identity_fullscreen: bool,
+}
+
+pub fn compute_overlay_layout(
+    back_w: u32,
+    back_h: u32,
+    scale_mode: UiScaleMode,
+) -> OverlayScaleLayout {
+    let bw = back_w.max(1) as f32;
+    let bh = back_h.max(1) as f32;
+    let cw = CANVAS_W as f32;
+    let ch = CANVAS_H as f32;
+    let base_scale = (bw / cw).min(bh / ch).max(0.25);
+    let factor = scale_mode.effective_factor(back_w, back_h);
+    // Never allow `px_scale` to push the 1020x740 main menu+inspector off-screen even at 115%.
+    let max_fit_scale = (bw / 1060.0).min(bh / 760.0).max(0.25);
+    let px_scale = (base_scale * factor).min(max_fit_scale).max(0.25);
+    let canvas_map_w = (bw / px_scale).max(1.0);
+    let canvas_map_h = (bh / px_scale).max(1.0);
+    let is_identity_fullscreen =
+        (bw - cw * px_scale).abs() < 1.5 && (bh - ch * px_scale).abs() < 1.5;
+    OverlayScaleLayout {
+        back_w: bw,
+        back_h: bh,
+        px_scale,
+        canvas_map_w,
+        canvas_map_h,
+        is_identity_fullscreen,
+    }
+}
+
+impl OverlayScaleLayout {
+    /// Maps a `1920x1080` canvas region (`src`) + screen-corner `anchor` into:
+    /// - `uv_rect`: `[u0, v0, du, dv]` normalized texture coordinates on the `1920x1080` overlay
+    /// - `vp_rect`: `[x, y, w, h]` target pixels on the `back_w x back_h` swapchain backbuffer
+    pub fn map_region(&self, region: OverlayRegion) -> Option<([f32; 4], [f32; 4])> {
+        let r = region.rect;
+        if r.is_empty() {
+            return None;
+        }
+        let cw = CANVAS_W as f32;
+        let ch = CANVAS_H as f32;
+        let x0 = r.x0 as f32;
+        let y0 = r.y0 as f32;
+        let rw = (r.x1 - r.x0) as f32;
+        let rh = (r.y1 - r.y0) as f32;
+        let dst_w = rw * self.px_scale;
+        let dst_h = rh * self.px_scale;
+
+        let dst_x = match region.anchor {
+            OverlayAnchor::TopLeft | OverlayAnchor::BottomLeft => x0 * self.px_scale,
+            OverlayAnchor::TopRight | OverlayAnchor::BottomRight => {
+                self.back_w - (cw - x0) * self.px_scale
+            }
+        };
+        let dst_y = match region.anchor {
+            OverlayAnchor::TopLeft | OverlayAnchor::TopRight => y0 * self.px_scale,
+            OverlayAnchor::BottomLeft | OverlayAnchor::BottomRight => {
+                self.back_h - (ch - y0) * self.px_scale
+            }
+        };
+        let uv = [x0 / cw, y0 / ch, rw / cw, rh / ch];
+        let vp = [dst_x, dst_y, dst_w, dst_h];
+        Some((uv, vp))
+    }
+}
+
 #[cfg(windows)]
 const OVERLAY_HLSL: &str = r#"
 Texture2D<float4> gOverlay : register(t0);
 SamplerState gSamp : register(s0);
+cbuffer QuadUv : register(b0) {
+    float4 gUvRect;
+};
 
 struct VSOut {
     float4 pos : SV_Position;
@@ -30,7 +115,8 @@ VSOut VSMain(uint id : SV_VertexID) {
     VSOut o;
     float2 p = float2((id == 1) ? 3.0 : -1.0, (id == 2) ? -3.0 : 1.0);
     o.pos = float4(p, 0.0, 1.0);
-    o.uv  = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    float2 raw_uv = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    o.uv = gUvRect.xy + raw_uv * gUvRect.zw;
     return o;
 }
 
@@ -135,16 +221,29 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
     };
-    let param = D3D12_ROOT_PARAMETER {
-        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-        Anonymous: D3D12_ROOT_PARAMETER_0 {
-            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: &range,
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
             },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
         },
-        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
-    };
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        },
+    ];
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -155,8 +254,8 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
         ..Default::default()
     };
     let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: 1,
-        pParameters: &param,
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
         NumStaticSamplers: 1,
         pStaticSamplers: &sampler,
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -679,18 +778,21 @@ pub fn record_neural_clarity(
 }
 
 #[cfg(windows)]
-pub fn record_fullscreen_quad(
+pub fn record_overlay_quads(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
     texture: &ID3D12Resource,
     tex_format: DXGI_FORMAT,
-) -> bool {
+    regions: &[OverlayRegion],
+    scale_mode: UiScaleMode,
+) -> (bool, f32, f32) {
     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
-        return false;
+        return (false, CANVAS_W as f32, CANVAS_H as f32);
     }
     let dev_ptr = device.as_raw() as usize;
     let back_desc = unsafe { back.GetDesc() };
+    let layout = compute_overlay_layout(back_desc.Width as u32, back_desc.Height, scale_mode);
     let rtv_fmt = normalize_rtv_format(back_desc.Format);
 
     let mut guard = PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
@@ -701,7 +803,7 @@ pub fn record_fullscreen_quad(
         i
     } else {
         let Some(p) = create_pipeline(device, rtv_fmt) else {
-            return false;
+            return (false, layout.canvas_map_w, layout.canvas_map_h);
         };
         guard.push(p);
         guard.len() - 1
@@ -748,33 +850,70 @@ pub fn record_fullscreen_quad(
         device.CreateShaderResourceView(texture, Some(&srv_desc), srv_cpu);
         device.CreateRenderTargetView(back, Some(&rtv_desc), rtv_cpu);
 
-        let vp = D3D12_VIEWPORT {
-            TopLeftX: 0.0,
-            TopLeftY: 0.0,
-            Width: back_desc.Width as f32,
-            Height: back_desc.Height as f32,
-            MinDepth: 0.0,
-            MaxDepth: 1.0,
-        };
-        let sc = windows::Win32::Foundation::RECT {
-            left: 0,
-            top: 0,
-            right: back_desc.Width as i32,
-            bottom: back_desc.Height as i32,
-        };
-
         list.OMSetRenderTargets(1, Some(&rtv_cpu), false, None);
-        list.RSSetViewports(&[vp]);
-        list.RSSetScissorRects(&[sc]);
         list.SetGraphicsRootSignature(&pipe.root_sig);
         list.SetPipelineState(&pipe.pso);
         let heaps = [Some(pipe.srv_heap.clone())];
         list.SetDescriptorHeaps(&heaps);
         list.SetGraphicsRootDescriptorTable(0, srv_gpu);
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list.DrawInstanced(3, 1, 0, 0);
+
+        let bw_i = back_desc.Width as i32;
+        let bh_i = back_desc.Height as i32;
+
+        if layout.is_identity_fullscreen || regions.is_empty() {
+            let full_uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: (CANVAS_W as f32 * layout.px_scale).min(layout.back_w),
+                Height: (CANVAS_H as f32 * layout.px_scale).min(layout.back_h),
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: bw_i,
+                bottom: bh_i,
+            };
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[sc]);
+            list.SetGraphicsRoot32BitConstants(1, 4, full_uv.as_ptr().cast(), 0);
+            list.DrawInstanced(3, 1, 0, 0);
+        } else {
+            for &region in regions {
+                let Some((uv, vp_arr)) = layout.map_region(region) else {
+                    continue;
+                };
+                if vp_arr[2] < 1.0 || vp_arr[3] < 1.0 {
+                    continue;
+                }
+                let vp = D3D12_VIEWPORT {
+                    TopLeftX: vp_arr[0],
+                    TopLeftY: vp_arr[1],
+                    Width: vp_arr[2],
+                    Height: vp_arr[3],
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                };
+                let sc = windows::Win32::Foundation::RECT {
+                    left: (vp_arr[0].floor() as i32).clamp(0, bw_i),
+                    top: (vp_arr[1].floor() as i32).clamp(0, bh_i),
+                    right: ((vp_arr[0] + vp_arr[2]).ceil() as i32).clamp(0, bw_i),
+                    bottom: ((vp_arr[1] + vp_arr[3]).ceil() as i32).clamp(0, bh_i),
+                };
+                if sc.right <= sc.left || sc.bottom <= sc.top {
+                    continue;
+                }
+                list.RSSetViewports(&[vp]);
+                list.RSSetScissorRects(&[sc]);
+                list.SetGraphicsRoot32BitConstants(1, 4, uv.as_ptr().cast(), 0);
+                list.DrawInstanced(3, 1, 0, 0);
+            }
+        }
     }
-    true
+    (true, layout.canvas_map_w, layout.canvas_map_h)
 }
 
 #[cfg(all(test, windows))]
@@ -791,5 +930,85 @@ mod tests {
         assert!(compile_hlsl_src(CLARITY_HLSL, s!("PSMainClaritySdr"), s!("ps_5_0")).is_some());
         assert!(compile_hlsl_src(CLARITY_HLSL, s!("PSMainClarityHdr10"), s!("ps_5_0")).is_some());
         assert!(compile_hlsl_src(CLARITY_HLSL, s!("PSMainClarityScRgb"), s!("ps_5_0")).is_some());
+    }
+
+    #[test]
+    fn overlay_layout_scales_4k_ultrawide_corners_and_inverse_mouse_exact() {
+        use crate::render::DirtyRect;
+
+        // 1. 1080p & 1440p at Auto stay identity fullscreen (1 draw call, 1920x1080 mouse map)
+        let l1080 = compute_overlay_layout(1920, 1080, UiScaleMode::Auto);
+        assert!(l1080.is_identity_fullscreen);
+        assert!((l1080.px_scale - 1.0).abs() < 1e-4);
+        assert!((l1080.canvas_map_w - 1920.0).abs() < 1e-2);
+
+        let l1440 = compute_overlay_layout(2560, 1440, UiScaleMode::Auto);
+        assert!(l1440.is_identity_fullscreen);
+        assert!((l1440.px_scale - (4.0 / 3.0)).abs() < 1e-3);
+
+        // 2. 4K (3840x2160) at Auto compacts to 75% (px_scale = 1.5 instead of oversized 2.0!)
+        let l4k = compute_overlay_layout(3840, 2160, UiScaleMode::Auto);
+        assert!(!l4k.is_identity_fullscreen);
+        assert!((l4k.px_scale - 1.5).abs() < 1e-4);
+        assert!((l4k.canvas_map_w - 2560.0).abs() < 1e-2);
+        assert!((l4k.canvas_map_h - 1440.0).abs() < 1e-2);
+
+        // Top-Left menu region (40,44 -> 1000,700) maps to (60,66 -> 1500,1050) on 4K
+        let menu_reg = OverlayRegion {
+            rect: DirtyRect { x0: 40, y0: 44, x1: 1000, y1: 700 },
+            anchor: OverlayAnchor::TopLeft,
+        };
+        let (uv_m, vp_m) = l4k.map_region(menu_reg).unwrap();
+        assert!((vp_m[0] - 60.0).abs() < 1e-2);
+        assert!((vp_m[1] - 66.0).abs() < 1e-2);
+        assert!((vp_m[2] - 1440.0).abs() < 1e-2);
+        assert!((uv_m[0] - (40.0 / 1920.0)).abs() < 1e-4);
+
+        // Inverse mouse hit-test of physical pixel (60, 66) on 3840x2160 returns EXACTLY canvas (40, 44)!
+        let hit_x = ((60.0 * l4k.canvas_map_w) / 3840.0).round() as i32;
+        let hit_y = ((66.0 * l4k.canvas_map_h) / 2160.0).round() as i32;
+        assert_eq!((hit_x, hit_y), (40, 44));
+
+        // Bottom-Right HUD region stays anchored 40*1.5=60px from right & 36*1.5=54px from bottom on 4K!
+        let hud_br = OverlayRegion {
+            rect: DirtyRect { x0: 1412, y0: 878, x1: 1880, y1: 1044 },
+            anchor: OverlayAnchor::BottomRight,
+        };
+        let (_, vp_br) = l4k.map_region(hud_br).unwrap();
+        let right_margin = 3840.0 - (vp_br[0] + vp_br[2]);
+        let bottom_margin = 2160.0 - (vp_br[1] + vp_br[3]);
+        assert!((right_margin - 60.0).abs() < 1e-2);
+        assert!((bottom_margin - 54.0).abs() < 1e-2);
+
+        // 3. 4K at 50% (1:1 native 1920x1080 pixels on 3840x2160!)
+        let l4k_1to1 = compute_overlay_layout(3840, 2160, UiScaleMode::Scale50);
+        assert!((l4k_1to1.px_scale - 1.0).abs() < 1e-4);
+        assert!((l4k_1to1.canvas_map_w - 3840.0).abs() < 1e-2);
+
+        // 4. 21:9 Ultrawide (3440x1440) keeps uniform aspect ratio (no horizontal stretch) & anchors TopRight!
+        let luw = compute_overlay_layout(3440, 1440, UiScaleMode::Auto);
+        assert!(!luw.is_identity_fullscreen);
+        assert!((luw.px_scale - (1440.0 / 1080.0)).abs() < 1e-3);
+        let hud_tr = OverlayRegion {
+            rect: DirtyRect { x0: 1412, y0: 44, x1: 1880, y1: 210 },
+            anchor: OverlayAnchor::TopRight,
+        };
+        let (_, vp_tr) = luw.map_region(hud_tr).unwrap();
+        let uw_right_margin = 3440.0 - (vp_tr[0] + vp_tr[2]);
+        assert!((uw_right_margin - 40.0 * luw.px_scale).abs() < 1e-2);
+
+        // 5. UiScaleMode INI persistence & preset preservation
+        let mut hw = crate::config::HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 5090".into(), 32_600);
+        let mut cfg = crate::config::BoostConfig::for_hardware(&hw);
+        cfg.ui_scale = UiScaleMode::Scale65;
+        cfg.apply_preset(crate::config::SmartPreset::MaxRtSeriesX4k, &hw);
+        assert_eq!(cfg.ui_scale, UiScaleMode::Scale65);
+        let dir = std::env::temp_dir().join(format!("m0_uiscale_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        cfg.save(&dir).unwrap();
+        let reloaded = crate::config::BoostConfig::load(&dir, &hw);
+        assert_eq!(reloaded.ui_scale, UiScaleMode::Scale65);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

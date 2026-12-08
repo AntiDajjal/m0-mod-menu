@@ -351,9 +351,24 @@ impl GdiTextEngine {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayAnchor {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayRegion {
+    pub rect: DirtyRect,
+    pub anchor: OverlayAnchor,
+}
+
 pub struct BoostRenderer {
     pub pixels: Vec<u32>,
     pub prev_dirty: DirtyRect,
+    pub active_regions: Vec<OverlayRegion>,
     pub anim: OverlayAnimator,
     #[cfg(windows)]
     gdi: Option<GdiTextEngine>,
@@ -364,10 +379,17 @@ impl BoostRenderer {
         Self {
             pixels: vec![0u32; CANVAS_W * CANVAS_H],
             prev_dirty: DirtyRect::empty(),
+            active_regions: Vec::with_capacity(4),
             anim: OverlayAnimator::new(),
             #[cfg(windows)]
             gdi: GdiTextEngine::new(),
         }
+    }
+
+    /// Disjoint active panel regions drawn on the `1920x1080` canvas with their screen-corner anchors.
+    #[inline]
+    pub fn active_regions(&self) -> &[OverlayRegion] {
+        &self.active_regions
     }
 
     /// True if any overlay animation (open/close fade, row slide, tab glide, toggle) is active.
@@ -403,31 +425,68 @@ impl BoostRenderer {
         }
 
         let mut cur_dirty = DirtyRect::empty();
+        self.active_regions.clear();
         let vg = ViceGlassTheme::for_theme(state.cfg.theme);
 
         let open_t = self.anim.open_t.cur.clamp(0.0, 1.0);
         if open_t > 0.015 {
+            let mut menu_dirty = DirtyRect::empty();
             let slide_y = ((1.0 - open_t) * 10.0).round() as i32;
-            self.draw_main_menu(state, &vg, open_t, slide_y, &mut cur_dirty);
+            self.draw_main_menu(state, &vg, open_t, slide_y, &mut menu_dirty);
             if state.cfg.show_impact_card {
-                self.draw_inspector_card(state, &vg, open_t, slide_y, &mut cur_dirty);
+                self.draw_inspector_card(state, &vg, open_t, slide_y, &mut menu_dirty);
+            }
+            if !menu_dirty.is_empty() {
+                cur_dirty = cur_dirty.union(menu_dirty);
+                self.active_regions.push(OverlayRegion {
+                    rect: menu_dirty,
+                    anchor: OverlayAnchor::TopLeft,
+                });
             }
         }
 
         let mut hud_bottom_right_top = None;
         if state.cfg.hud_enabled {
-            hud_bottom_right_top = self.draw_telemetry_hud(state, &vg, &mut cur_dirty);
+            let mut hud_dirty = DirtyRect::empty();
+            hud_bottom_right_top = self.draw_telemetry_hud(state, &vg, &mut hud_dirty);
+            if !hud_dirty.is_empty() {
+                cur_dirty = cur_dirty.union(hud_dirty);
+                let hud_anchor = match state.cfg.hud_corner {
+                    HudCorner::BottomLeft => OverlayAnchor::BottomLeft,
+                    HudCorner::TopRight => OverlayAnchor::TopRight,
+                    HudCorner::BottomRight => OverlayAnchor::BottomRight,
+                    HudCorner::TopLeft => {
+                        if state.open {
+                            OverlayAnchor::BottomLeft
+                        } else {
+                            OverlayAnchor::TopLeft
+                        }
+                    }
+                };
+                self.active_regions.push(OverlayRegion {
+                    rect: hud_dirty,
+                    anchor: hud_anchor,
+                });
+            }
         }
 
         if let Some(ref toast) = state.toast {
+            let mut toast_dirty = DirtyRect::empty();
             let toast_txt = i18n::tr(state.cfg.language, toast.text.as_str());
             self.draw_toast(
                 toast_txt.as_ref(),
                 toast.accent_ok,
                 hud_bottom_right_top,
                 &vg,
-                &mut cur_dirty,
+                &mut toast_dirty,
             );
+            if !toast_dirty.is_empty() {
+                cur_dirty = cur_dirty.union(toast_dirty);
+                self.active_regions.push(OverlayRegion {
+                    rect: toast_dirty,
+                    anchor: OverlayAnchor::BottomRight,
+                });
+            }
         }
 
         let upload = self.prev_dirty.union(cur_dirty);

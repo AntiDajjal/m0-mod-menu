@@ -1020,9 +1020,14 @@ mod win_gui {
             }
             HitId::BtnLaunchX | HitId::BtnLaunchS => {
                 let series_s = hit == HitId::BtnLaunchS;
+                let live_edit = with_app(|ctx| get_window_text(ctx.hwnd_edit_path))
+                    .unwrap_or_default();
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
+                    if !live_edit.trim().is_empty() && st.larp_path_text.trim() != live_edit.trim() {
+                        st.larp_path_text = live_edit.clone();
+                    }
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let mut pre_lines = Vec::new();
                     if st.preset_dirty
@@ -1046,6 +1051,12 @@ mod win_gui {
                     Some(Ok(lines)) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
+                            let banner = lines
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| "Launched GTA 6 (Larp)!".into());
+                            st.status_banner =
+                                Some((format!("✓ {banner}"), true, Instant::now() + Duration::from_secs(6)));
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
                             }
@@ -1053,9 +1064,13 @@ mod win_gui {
                     }
                     Some(Err(err)) => {
                         with_app(|ctx| {
-                            ctx.ui
-                                .borrow_mut()
-                                .push_log(LogSeverity::Error, format!("Launch Error: {err}"));
+                            let mut st = ctx.ui.borrow_mut();
+                            st.status_banner = Some((
+                                format!("✗ Launch Error: {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                            st.push_log(LogSeverity::Error, format!("Launch Error: {err}"));
                         });
                     }
                     None => {}
@@ -1672,8 +1687,9 @@ mod win_gui {
             }
             WM_DPICHANGED => {
                 let new_dpi = (wparam.0 & 0xFFFF) as f32;
-                let new_scale = (new_dpi / 96.0).clamp(1.0, 3.0);
+                let raw_scale = (new_dpi / 96.0).clamp(1.0, 2.0);
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                let (new_scale, phys_w, phys_h) = compute_clamped_setup_window_size(hwnd, raw_scale);
                 let old_font = with_app(|ctx| {
                     ctx.dpi_scale.set(new_scale);
                     let f = make_mono_font(new_scale);
@@ -1694,8 +1710,8 @@ mod win_gui {
                             None,
                             suggested.left,
                             suggested.top,
-                            (BASE_W as f32 * new_scale).round() as i32,
-                            (BASE_H as f32 * new_scale).round() as i32,
+                            phys_w,
+                            phys_h,
                             SWP_NOZORDER | SWP_NOACTIVATE,
                         );
                     }
@@ -1849,6 +1865,27 @@ mod win_gui {
         }
     }
 
+    fn compute_clamped_setup_window_size(hwnd: HWND, raw_scale: f32) -> (f32, i32, i32) {
+        let mut scale = raw_scale.clamp(1.0, 2.0);
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let work_w = (mi.rcWork.right - mi.rcWork.left).max(640) as f32;
+                let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(480) as f32;
+                let max_scale_w = (work_w * 0.88) / BASE_W as f32;
+                let max_scale_h = (work_h * 0.88) / BASE_H as f32;
+                scale = scale.min(max_scale_w).min(max_scale_h).max(0.85);
+            }
+        }
+        let phys_w = (BASE_W as f32 * scale).round() as i32;
+        let phys_h = (BASE_H as f32 * scale).round() as i32;
+        (scale, phys_w, phys_h)
+    }
+
     pub fn run_gui(initial_arg: Option<PathBuf>) {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1910,22 +1947,39 @@ mod win_gui {
             )
             .expect("CreateWindowExW setup");
 
-            // Compute exact Per-Monitor DPI scale and re-center window crisply
+            // Compute exact Per-Monitor DPI scale clamped safely inside the monitor work area
+            // (prevents oversized Setup windows on 4K TVs / monitors at 200–300% Windows scaling!)
             let dpi = GetDpiForWindow(hwnd);
-            let dpi_scale = if dpi >= 96 {
-                (dpi as f32 / 96.0).clamp(1.0, 3.0)
+            let raw_scale = if dpi >= 96 {
+                (dpi as f32 / 96.0).clamp(1.0, 2.0)
             } else {
                 1.0
             };
-            let phys_w = (BASE_W as f32 * dpi_scale).round() as i32;
-            let phys_h = (BASE_H as f32 * dpi_scale).round() as i32;
-            let cx = (GetSystemMetrics(SM_CXSCREEN) - phys_w) / 2;
-            let cy = (GetSystemMetrics(SM_CYSCREEN) - phys_h) / 2;
+            let (dpi_scale, phys_w, phys_h) = compute_clamped_setup_window_size(hwnd, raw_scale);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (cx, cy) = if GetMonitorInfoW(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                &mut mi,
+            )
+            .as_bool()
+            {
+                let wx = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - phys_w) / 2;
+                let wy = mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - phys_h) / 2;
+                (wx.max(mi.rcWork.left + 8), wy.max(mi.rcWork.top + 8))
+            } else {
+                (
+                    ((GetSystemMetrics(SM_CXSCREEN) - phys_w) / 2).max(20),
+                    ((GetSystemMetrics(SM_CYSCREEN) - phys_h) / 2).max(20),
+                )
+            };
             let _ = SetWindowPos(
                 hwnd,
                 None,
-                cx.max(20),
-                cy.max(20),
+                cx,
+                cy,
                 phys_w,
                 phys_h,
                 SWP_NOZORDER | SWP_NOACTIVATE,

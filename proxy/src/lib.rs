@@ -1860,9 +1860,13 @@ fn client_to_canvas(hwnd: HWND, lparam: LPARAM) -> Option<(i32, i32)> {
     if unsafe { GetClientRect(hwnd, &mut rc) } == 0 {
         return None;
     }
-    let cw = (rc.right - rc.left).max(1);
-    let ch = (rc.bottom - rc.top).max(1);
-    Some(((mx * 1920) / cw, (my * 1080) / ch))
+    let cw = (rc.right - rc.left).max(1) as f32;
+    let ch = (rc.bottom - rc.top).max(1) as f32;
+    let (map_w, map_h) = m0_mod_menu::overlay_canvas_map_size();
+    Some((
+        ((mx as f32 * map_w) / cw).round() as i32,
+        ((my as f32 * map_h) / ch).round() as i32,
+    ))
 }
 
 static CURSOR_RELEASED_BY_BOOST: AtomicBool = AtomicBool::new(false);

@@ -222,6 +222,93 @@ impl HudCorner {
     }
 }
 
+/// Resolution-aware in-game overlay UI scale (auto-compacts on 4K displays and preserves aspect
+/// ratio on 21:9 / 32:9 ultrawide monitors while keeping HUD & toasts anchored to screen corners).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiScaleMode {
+    Auto = 0,
+    Scale50 = 1,
+    Scale65 = 2,
+    Scale75 = 3,
+    Scale85 = 4,
+    Scale100 = 5,
+    Scale115 = 6,
+}
+
+impl UiScaleMode {
+    pub const ALL: [UiScaleMode; 7] = [
+        UiScaleMode::Auto,
+        UiScaleMode::Scale50,
+        UiScaleMode::Scale65,
+        UiScaleMode::Scale75,
+        UiScaleMode::Scale85,
+        UiScaleMode::Scale100,
+        UiScaleMode::Scale115,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (4K Fit)",
+            Self::Scale50 => "50% (1:1 4K)",
+            Self::Scale65 => "65% Compact",
+            Self::Scale75 => "75% Sleek",
+            Self::Scale85 => "85% Medium",
+            Self::Scale100 => "100% Default",
+            Self::Scale115 => "115% Large",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Scale50 => "50",
+            Self::Scale65 => "65",
+            Self::Scale75 => "75",
+            Self::Scale85 => "85",
+            Self::Scale100 => "100",
+            Self::Scale115 => "115",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "50" | "50%" | "1" => Self::Scale50,
+            "65" | "65%" | "2" => Self::Scale65,
+            "75" | "75%" | "3" => Self::Scale75,
+            "85" | "85%" | "4" => Self::Scale85,
+            "100" | "100%" | "5" => Self::Scale100,
+            "115" | "115%" | "6" => Self::Scale115,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        let idx = (self as i32 + delta).rem_euclid(Self::ALL.len() as i32) as usize;
+        Self::ALL[idx]
+    }
+
+    /// Relative scale multiplier applied on top of uniform `min(back_w/1920, back_h/1080)`.
+    /// On 4K+ (`back_h >= 1800`, e.g. `3840x2160` or `5120x2160`), `Auto` automatically uses `0.75`
+    /// so the menu never looks oversized, while 1440p ultrawide (`3440x1440`) stays crisp at `1.0`.
+    pub fn effective_factor(self, _back_w: u32, back_h: u32) -> f32 {
+        match self {
+            Self::Auto => {
+                if back_h >= 1800 {
+                    0.75
+                } else {
+                    1.0
+                }
+            }
+            Self::Scale50 => 0.50,
+            Self::Scale65 => 0.65,
+            Self::Scale75 => 0.75,
+            Self::Scale85 => 0.85,
+            Self::Scale100 => 1.00,
+            Self::Scale115 => 1.15,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessPrio {
     Normal = 0,
@@ -2429,6 +2516,7 @@ pub struct BoostConfig {
     pub hud_enabled: bool,
     pub hud_sparkline: bool,
     pub hud_corner: HudCorner,
+    pub ui_scale: UiScaleMode,
     pub show_impact_card: bool,
     pub auto_open_banner_toast: bool,
 
@@ -2551,6 +2639,7 @@ impl BoostConfig {
             hud_enabled: false,
             hud_sparkline: true,
             hud_corner: HudCorner::BottomLeft,
+            ui_scale: UiScaleMode::Auto,
             show_impact_card: true,
             auto_open_banner_toast: true,
 
@@ -2673,6 +2762,7 @@ impl BoostConfig {
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
         let keep_corner = self.hud_corner;
+        let keep_ui_scale = self.ui_scale;
         let keep_impact = self.show_impact_card;
         let keep_quick = self.quick_hotkeys;
         let keep_mouse = self.mouse_nav;
@@ -2704,6 +2794,7 @@ impl BoostConfig {
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
         self.hud_corner = keep_corner;
+        self.ui_scale = keep_ui_scale;
         self.show_impact_card = keep_impact;
         self.quick_hotkeys = keep_quick;
         self.mouse_nav = keep_mouse;
@@ -2742,6 +2833,7 @@ impl BoostConfig {
         let keep_hud = self.hud_enabled;
         let keep_spark = self.hud_sparkline;
         let keep_corner = self.hud_corner;
+        let keep_ui_scale = self.ui_scale;
         let keep_impact = self.show_impact_card;
         let keep_quick = self.quick_hotkeys;
         let keep_mouse = self.mouse_nav;
@@ -2798,6 +2890,7 @@ impl BoostConfig {
         self.hud_enabled = keep_hud;
         self.hud_sparkline = keep_spark;
         self.hud_corner = keep_corner;
+        self.ui_scale = keep_ui_scale;
         self.show_impact_card = keep_impact;
         self.quick_hotkeys = keep_quick;
         self.mouse_nav = keep_mouse;
@@ -3152,6 +3245,9 @@ impl BoostConfig {
         if let Some(c) = map.get("hud_corner") {
             cfg.hud_corner = HudCorner::from_name(c);
         }
+        if let Some(s) = map.get("ui_scale") {
+            cfg.ui_scale = UiScaleMode::from_str(s);
+        }
         cfg.show_impact_card = get_bool("show_impact_card", cfg.show_impact_card);
         cfg.auto_open_banner_toast =
             get_bool("auto_open_banner_toast", cfg.auto_open_banner_toast);
@@ -3321,6 +3417,7 @@ impl BoostConfig {
              hud_enabled={}\r\n\
              hud_sparkline={}\r\n\
              hud_corner={}\r\n\
+             ui_scale={}\r\n\
              show_impact_card={}\r\n\
              auto_open_banner_toast={}\r\n\
              \r\n\
@@ -3428,6 +3525,7 @@ impl BoostConfig {
             b_u8(self.hud_enabled),
             b_u8(self.hud_sparkline),
             self.hud_corner.name(),
+            self.ui_scale.ini_val(),
             b_u8(self.show_impact_card),
             b_u8(self.auto_open_banner_toast),
             b_u8(self.governor_enabled),

@@ -334,6 +334,7 @@ pub enum ItemAction {
     ToggleHud,
     ToggleHudSparkline,
     CycleHudCorner,
+    CycleUiScale,
     CycleLanguage,
     CycleTheme,
     ToggleImpactCard,
@@ -2264,6 +2265,11 @@ impl BoostMenuState {
             ItemAction::CycleHudCorner => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.hud_corner = self.cfg.hud_corner.next(d);
+                save_auto = true;
+            }
+            ItemAction::CycleUiScale => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.ui_scale = self.cfg.ui_scale.next(d);
                 save_auto = true;
             }
             ItemAction::CycleLanguage => {
@@ -4254,6 +4260,14 @@ impl BoostMenuState {
                     ApplyMode::LiveInstant,
                     "Keep clear of minimap or F9 panel",
                     "Moves HUD between all four corners live.",
+                ),
+                MenuItem::value(
+                    "Menu UI Scale",
+                    c.ui_scale.name(),
+                    ItemAction::CycleUiScale,
+                    ApplyMode::LiveInstant,
+                    "Auto compacts on 4K & preserves aspect on ultrawide",
+                    "Resize menu & HUD live (50% 1:1 4K to 115%) with exact mouse clicks and corner-pinned HUD.",
                 ),
                 MenuItem::value(
                     "Language / Dil",

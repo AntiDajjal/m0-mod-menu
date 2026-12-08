@@ -10,8 +10,9 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 
+use crate::config::UiScaleMode;
 use crate::d3d12_quad;
-use crate::render::{CANVAS_H, CANVAS_W, DirtyRect};
+use crate::render::{CANVAS_H, CANVAS_W, DirtyRect, OverlayRegion};
 
 #[cfg(windows)]
 const UPLOAD_SLOTS: usize = 4;
@@ -277,8 +278,10 @@ impl OverlayUploadState {
         back: &ID3D12Resource,
         pixels: &[u32],
         dirty: Option<DirtyRect>,
+        regions: &[OverlayRegion],
+        scale_mode: UiScaleMode,
         slot: usize,
-    ) -> bool {
+    ) -> (bool, f32, f32) {
         self.pending_first_init = false;
         let upload_box = if !self.tex_initialized {
             Some(DirtyRect {
@@ -366,7 +369,15 @@ impl OverlayUploadState {
             }
         }
 
-        d3d12_quad::record_fullscreen_quad(device, list, back, &self.tex, DXGI_FORMAT_B8G8R8A8_UNORM)
+        d3d12_quad::record_overlay_quads(
+            device,
+            list,
+            back,
+            &self.tex,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            regions,
+            scale_mode,
+        )
     }
 
     pub fn mark_submitted(&mut self) {

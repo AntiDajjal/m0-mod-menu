@@ -1068,43 +1068,236 @@ pub fn apply_preset_to_larp(
     Ok(log)
 }
 
-/// Resolves the normal Larp launcher (`series-x.cmd` / `series-s.cmd`, or `bin\launch.ps1` fallback)
-/// inside a validated `larp_dir`.
-pub fn resolve_larp_launcher(larp_dir: &Path, series_s: bool) -> Result<(PathBuf, String), String> {
-    let cmd_name = if series_s { "series-s.cmd" } else { "series-x.cmd" };
-    let cmd_path = larp_dir.join(cmd_name);
-    if cmd_path.is_file() {
-        return Ok((cmd_path, String::new()));
-    }
-    let ps1_path = larp_dir.join("bin").join("launch.ps1");
-    if ps1_path.is_file() {
-        let args = if series_s {
-            format!(
-                "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -SeriesS",
-                ps1_path.display()
-            )
-        } else {
-            format!(
-                "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-                ps1_path.display()
-            )
+/// Resolved Larp game launcher target inside a validated `larp_dir`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LarpLauncher {
+    BatchScript(PathBuf),
+    PowerShellScript { script: PathBuf, series_s: bool },
+}
+
+impl LarpLauncher {
+    pub fn display_file_name(&self) -> String {
+        let p = match self {
+            Self::BatchScript(p) => p,
+            Self::PowerShellScript { script, .. } => script,
         };
-        let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let ps_exe = PathBuf::from(sys)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        return Ok((ps_exe, args));
+        p.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
+}
+
+/// Resolves the normal Larp launcher (`series-x.cmd` / `series-s.cmd`, `.bat` / title-case variants,
+/// or `bin\launch.ps1` / `launch.ps1` fallback) inside a validated `larp_dir`.
+pub fn resolve_larp_launcher(larp_dir: &Path, series_s: bool) -> Result<LarpLauncher, String> {
+    let candidates: &[&str] = if series_s {
+        &[
+            "series-s.cmd",
+            "series-s.bat",
+            "Series S.cmd",
+            "Series S.bat",
+            "play-series-s.cmd",
+            "launch-series-s.cmd",
+        ]
+    } else {
+        &[
+            "series-x.cmd",
+            "series-x.bat",
+            "Series X.cmd",
+            "Series X.bat",
+            "play-series-x.cmd",
+            "launch-series-x.cmd",
+            "play.cmd",
+            "launch.cmd",
+        ]
+    };
+    for name in candidates {
+        let p = larp_dir.join(name);
+        if p.is_file() {
+            return Ok(LarpLauncher::BatchScript(p));
+        }
+    }
+    let ps1_bin = larp_dir.join("bin").join("launch.ps1");
+    if ps1_bin.is_file() {
+        return Ok(LarpLauncher::PowerShellScript {
+            script: ps1_bin,
+            series_s,
+        });
+    }
+    let ps1_root = larp_dir.join("launch.ps1");
+    if ps1_root.is_file() {
+        return Ok(LarpLauncher::PowerShellScript {
+            script: ps1_root,
+            series_s,
+        });
+    }
+    let expected = if series_s { "series-s.cmd" } else { "series-x.cmd" };
     Err(format!(
-        "Could not find {cmd_name} or bin\\launch.ps1 inside:\r\n{}",
+        "Could not find {expected} or bin\\launch.ps1 inside:\r\n{}",
         larp_dir.display()
     ))
 }
 
-/// Launches GTA 6 (Larp) via its normal `series-x.cmd` or `series-s.cmd` launcher (using `ShellExecuteW`
-/// with `WorkingDirectory = larp_dir` — identical to double-clicking the launcher in Explorer!).
+/// Validates `Larp\game-dir.txt` when `bin\launch.ps1` (or `launch.ps1`) requires it so users get
+/// an immediate, actionable diagnostic instead of a console window flashing closed.
+pub fn validate_larp_game_dir_if_needed(larp_dir: &Path) -> Result<(), String> {
+    let ps1 = [larp_dir.join("bin").join("launch.ps1"), larp_dir.join("launch.ps1")]
+        .into_iter()
+        .find(|p| p.is_file());
+    let Some(ps1_path) = ps1 else {
+        return Ok(());
+    };
+    let Ok(src) = std::fs::read_to_string(&ps1_path) else {
+        return Ok(());
+    };
+    if !src.to_ascii_lowercase().contains("game-dir.txt") {
+        return Ok(());
+    }
+    let game_file = larp_dir.join("game-dir.txt");
+    if !game_file.is_file() {
+        return Err(format!(
+            "Missing {}! Run configure.cmd inside your Larp folder once to point Larp at GTA VI, then launch again.",
+            game_file.display()
+        ));
+    }
+    let first_line = std::fs::read_to_string(&game_file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .trim_matches('"')
+        .to_owned();
+    if first_line.is_empty() {
+        return Err(format!(
+            "{} is empty! Run configure.cmd inside your Larp folder to set your GTA VI folder.",
+            game_file.display()
+        ));
+    }
+    let title_exe = PathBuf::from(&first_line).join("game_scarlett_master.exe");
+    if !title_exe.is_file() {
+        return Err(format!(
+            "game-dir.txt points to missing game_scarlett_master.exe ({}). Run configure.cmd inside your Larp folder to update the path.",
+            title_exe.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Builds the safe `cmd.exe /D /C` raw argument string that handles spaces, `&`, `(`, `)`, and
+/// Unicode characters in batch script paths reliably.
+pub fn format_cmd_raw_arg(script: &Path) -> String {
+    format!("/D /C \"\"{}\"{}\"", script.display(), "")
+}
+
+#[cfg(windows)]
+fn remove_zone_identifier(path: &Path) {
+    let ads = format!("{}:Zone.Identifier", path.display());
+    let _ = std::fs::remove_file(ads);
+}
+
+#[cfg(windows)]
+fn ensure_windows_system_path() -> String {
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let sys32 = format!(r"{sys}\System32");
+    let ps_dir = format!(r"{sys}\System32\WindowsPowerShell\v1.0");
+    let cur = std::env::var("PATH").unwrap_or_default();
+    let mut parts: Vec<String> = Vec::new();
+    let has_dir = |needle: &str| {
+        cur.split(';')
+            .any(|seg| seg.trim().trim_end_matches('\\').eq_ignore_ascii_case(needle))
+    };
+    if !has_dir(&sys32) {
+        parts.push(sys32);
+    }
+    if !has_dir(&ps_dir) {
+        parts.push(ps_dir);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts.join(";")
+}
+
+#[cfg(windows)]
+fn scrub_larp_env(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let up = k.to_string_lossy().to_ascii_uppercase();
+        if up.starts_with("LARP_") || up == "DARNER_HDR" {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("PATH", ensure_windows_system_path());
+}
+
+#[cfg(windows)]
+pub fn spawn_batch_script(script: &Path, work_dir: &Path, new_console: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    remove_zone_identifier(script);
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let cmd_exe = PathBuf::from(&sys).join("System32").join("cmd.exe");
+    let exe = if cmd_exe.is_file() {
+        cmd_exe
+    } else {
+        PathBuf::from("cmd.exe")
+    };
+    let flags = if new_console {
+        CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP
+    } else {
+        CREATE_NO_WINDOW
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.raw_arg(format_cmd_raw_arg(script))
+        .current_dir(work_dir)
+        .creation_flags(flags);
+    scrub_larp_env(&mut cmd);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed starting {} via cmd.exe: {e}", script.display()))
+}
+
+#[cfg(windows)]
+fn spawn_powershell_launcher(script: &Path, work_dir: &Path, series_s: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    remove_zone_identifier(script);
+    let sys = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let ps_exe = PathBuf::from(&sys)
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    let exe = if ps_exe.is_file() {
+        ps_exe
+    } else {
+        PathBuf::from("powershell.exe")
+    };
+    let ps_cmd = if series_s {
+        "try { & $env:M0_LAUNCH_PS1 -SeriesS } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }"
+    } else {
+        "try { & $env:M0_LAUNCH_PS1 } catch { Write-Host $_ -ForegroundColor Red; Read-Host 'Press Enter to close'; exit 1 }"
+    };
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd])
+        .current_dir(work_dir)
+        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+    scrub_larp_env(&mut cmd);
+    cmd.env("M0_LAUNCH_PS1", script);
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed starting {} via powershell.exe: {e}", script.display()))
+}
+
+/// Launches GTA 6 (Larp) reliably via direct `cmd.exe` / `powershell.exe` `CreateProcessW`
+/// (`CREATE_NEW_CONSOLE`), immune to broken `.cmd` file associations, SmartScreen `Zone.Identifier`
+/// ShellExecute blocks, missing `WindowsPowerShell` in `PATH`, and paths with spaces/`&`/parentheses.
 #[cfg(windows)]
 pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, String> {
     let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
@@ -1116,49 +1309,73 @@ pub fn launch_larp_game(raw_path: &Path, series_s: bool) -> Result<String, Strin
     if is_larp_running() {
         return Err("larp.exe is already running! Close the active game window before launching again.".into());
     }
+    validate_larp_game_dir_if_needed(&larp_dir)?;
     // Auto-repair options.ini against strict LarpCity v1.2.4+ launch.ps1 / options.ps1 before launching!
     let _ = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"));
-    let (target, params) = resolve_larp_launcher(&larp_dir, series_s)?;
-    let verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let file_w: Vec<u16> = target
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let params_w: Vec<u16> = params
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let dir_w: Vec<u16> = larp_dir
-        .to_string_lossy()
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    remove_zone_identifier(&larp_dir.join("bin").join("launch.ps1"));
 
-    let rc = unsafe {
-        windows_sys::Win32::UI::Shell::ShellExecuteW(
-            std::ptr::null_mut(),
-            verb.as_ptr(),
-            file_w.as_ptr(),
-            if params.is_empty() {
-                std::ptr::null()
-            } else {
-                params_w.as_ptr()
-            },
-            dir_w.as_ptr(),
-            windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-        ) as isize
+    let launcher = resolve_larp_launcher(&larp_dir, series_s)?;
+    let launched_name = launcher.display_file_name();
+    let direct_res = match &launcher {
+        LarpLauncher::BatchScript(script) => spawn_batch_script(script, &larp_dir, true),
+        LarpLauncher::PowerShellScript { script, series_s } => {
+            spawn_powershell_launcher(script, &larp_dir, *series_s)
+        }
     };
-    if rc <= 32 {
-        return Err(format!(
-            "Windows could not start {} (ShellExecute error code {rc}).",
-            target.display()
-        ));
+
+    if let Err(primary_err) = direct_res {
+        // Fallback: if batch script failed, try bin\launch.ps1 directly before ShellExecuteW.
+        let ps1_fallback = larp_dir.join("bin").join("launch.ps1");
+        if matches!(launcher, LarpLauncher::BatchScript(_)) && ps1_fallback.is_file() {
+            if spawn_powershell_launcher(&ps1_fallback, &larp_dir, series_s).is_ok() {
+                let mode = if series_s { "Series S" } else { "Series X" };
+                return Ok(format!(
+                    "Launched GTA 6 (Larp — {mode}) via bin\\launch.ps1!"
+                ));
+            }
+        }
+        // Final fallback: COM-initialized ShellExecuteW
+        let target = match &launcher {
+            LarpLauncher::BatchScript(p) => p.clone(),
+            LarpLauncher::PowerShellScript { script, .. } => script.clone(),
+        };
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let file_w: Vec<u16> = target
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dir_w: Vec<u16> = larp_dir
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+            let r = windows_sys::Win32::UI::Shell::ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file_w.as_ptr(),
+                std::ptr::null(),
+                dir_w.as_ptr(),
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+            ) as isize;
+            windows::Win32::System::Com::CoUninitialize();
+            r
+        };
+        if rc <= 32 {
+            return Err(format!(
+                "{primary_err} (ShellExecute fallback also failed: code {rc})."
+            ));
+        }
     }
+
     let mode = if series_s { "Series S" } else { "Series X" };
     Ok(format!(
-        "Launched GTA 6 (Larp — {mode}) via {}!\r\nTip: You can always launch from these buttons OR run your normal series-x.cmd / series-s.cmd files directly.",
-        target.file_name().unwrap_or_default().to_string_lossy()
+        "Launched GTA 6 (Larp — {mode}) via {launched_name}!"
     ))
 }
 
@@ -1688,10 +1905,10 @@ mod tests {
         // Verify Setup Preset Apply + Series X / Series S launcher resolution
         std::fs::write(larp.join("series-x.cmd"), b"@echo off\r\n").unwrap();
         std::fs::write(larp.join("series-s.cmd"), b"@echo off\r\n").unwrap();
-        let (lx, _) = resolve_larp_launcher(&larp, false).expect("resolve series-x.cmd");
-        let (ls, _) = resolve_larp_launcher(&larp, true).expect("resolve series-s.cmd");
-        assert!(lx.ends_with("series-x.cmd"));
-        assert!(ls.ends_with("series-s.cmd"));
+        let lx = resolve_larp_launcher(&larp, false).expect("resolve series-x.cmd");
+        let ls = resolve_larp_launcher(&larp, true).expect("resolve series-s.cmd");
+        assert_eq!(lx, LarpLauncher::BatchScript(larp.join("series-x.cmd")));
+        assert_eq!(ls, LarpLauncher::BatchScript(larp.join("series-s.cmd")));
 
         let plog = apply_preset_to_larp(&larp, &hw, updated_hk, PresetChoice::MaxRtSeriesX4k)
             .expect("apply MaxRtSeriesX4k preset");
@@ -1809,6 +2026,69 @@ mod tests {
         );
         assert!(!tmp.join("evil.dll").exists());
         assert!(!out_dir.join("evil.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn direct_larp_launcher_handles_variants_validates_game_dir_and_executes_special_char_cmd() {
+        let tmp = std::env::temp_dir().join(format!(
+            "m0_launch_test (4K & spaces)_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        let game = tmp.join("GTA VI");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+
+        // 1. launch.ps1 fallback when no .cmd exists + game-dir.txt preflight validation
+        std::fs::write(
+            larp.join("bin").join("launch.ps1"),
+            "$gameFile = Join-Path $here 'game-dir.txt'\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_larp_launcher(&larp, true).unwrap(),
+            LarpLauncher::PowerShellScript {
+                script: larp.join("bin").join("launch.ps1"),
+                series_s: true,
+            }
+        );
+        // Missing game-dir.txt must produce actionable configure.cmd diagnostic
+        assert!(validate_larp_game_dir_if_needed(&larp).is_err());
+        // Invalid path in game-dir.txt must also fail cleanly
+        std::fs::write(larp.join("game-dir.txt"), game.to_string_lossy().as_bytes()).unwrap();
+        assert!(validate_larp_game_dir_if_needed(&larp).is_err());
+        // Valid game_scarlett_master.exe passes validation
+        std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        assert!(validate_larp_game_dir_if_needed(&larp).is_ok());
+
+        // 2. Alternate .bat launcher variant resolves cleanly
+        std::fs::write(larp.join("series-s.bat"), b"@echo off\r\n").unwrap();
+        assert_eq!(
+            resolve_larp_launcher(&larp, true).unwrap(),
+            LarpLauncher::BatchScript(larp.join("series-s.bat"))
+        );
+
+        // 3. Real cmd.exe spawn executes a .cmd inside a path containing spaces, '&', and '()'
+        #[cfg(windows)]
+        {
+            let marker = larp.join("launched_ok.txt");
+            let script = larp.join("series-x.cmd");
+            std::fs::write(&script, b"@echo off\r\necho OK>\"%~dp0launched_ok.txt\"\r\n").unwrap();
+            spawn_batch_script(&script, &larp, false).expect("spawn_batch_script must succeed");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !marker.is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            assert!(
+                marker.is_file(),
+                "cmd.exe did not execute batch script at {}",
+                script.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
