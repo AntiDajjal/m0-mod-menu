@@ -15,6 +15,7 @@ pub mod plugins;
 pub mod protag_swap;
 pub mod scripts;
 pub mod trainer;
+pub mod wardrobe;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};

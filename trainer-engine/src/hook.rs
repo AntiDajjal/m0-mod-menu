@@ -830,6 +830,22 @@ pub enum MainThreadCmd {
     SetChaosNewsChyron(bool),
     SetAutoSoberGuard(bool),
     SoberUpAndResetGoofy,
+    // M0 v1.6.2 Wardrobe Smart-Fit Engine & Live 3D On-Ped Hover Preview
+    SetWardrobeFitSettings {
+        smart_fit: bool,
+        jacket_layer_over_top: bool,
+        allow_cross_gender: bool,
+    },
+    RebindWardrobeFit {
+        nearest_npc: bool,
+    },
+    ClearWardrobeSlotGroup {
+        group: u8,
+        nearest_npc: bool,
+    },
+    SetWardrobePreviewTarget(crate::wardrobe::WardrobePreviewTarget),
+    ConfirmWardrobePreview,
+    RevertWardrobePreview,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -2468,8 +2484,47 @@ static DIAG_W8_INV_LAST_ITEM_HASH: AtomicU32 = AtomicU32::new(0);
 static DIAG_W8_INV_LAST_TX: AtomicU32 = AtomicU32::new(0);
 
 static ACTIVE_PLAYER_METAPED_TYPE: AtomicU8 = AtomicU8::new(0xFF);
+static NEAREST_NPC_METAPED_TYPE: AtomicU8 = AtomicU8::new(0xFF);
+static LAST_METAPED_TYPE_PED: AtomicU64 = AtomicU64::new(0);
+static LAST_METAPED_TYPE_MODEL: AtomicU64 = AtomicU64::new(0);
 static METAPED_STACK_MODE: AtomicBool = AtomicBool::new(true);
+static METAPED_SMART_FIT: AtomicBool = AtomicBool::new(true);
+static METAPED_JACKET_LAYER_OVER_TOP: AtomicBool = AtomicBool::new(true);
+static METAPED_ALLOW_CROSS_GENDER: AtomicBool = AtomicBool::new(false);
 static DIAG_W8_METAPED_LAST_REPLACE_FLAG: AtomicU8 = AtomicU8::new(0xFF);
+
+/// Pending 2-pass post-equip MetaPed expression/body fit rebind (`+6` & `+16` ticks after apply).
+#[derive(Clone, Copy, Debug, Default)]
+struct PendingFitRebind {
+    ped: u64,
+    pass1_tick: u64,
+    pass2_tick: u64,
+}
+static POST_EQUIP_REBIND: Mutex<Option<PendingFitRebind>> = Mutex::new(None);
+static HAS_POST_EQUIP_REBIND: AtomicBool = AtomicBool::new(false);
+
+/// Live 3D On-Ped Hover Preview state + pre-preview baseline snapshot for clean Back/Close revert.
+#[derive(Clone, Debug, Default)]
+struct WardrobePreviewSnapshot {
+    ped: u64,
+    nearest_npc: bool,
+    base_outfit_hash: u32,
+    parts: Vec<trainer::SavedMetaPedPart>,
+    touched_cats: Vec<u32>,
+    previewed_outfit: bool,
+}
+static WARDROBE_PREVIEW_CTRL: Mutex<crate::wardrobe::WardrobePreviewCtrl> =
+    Mutex::new(crate::wardrobe::WardrobePreviewCtrl {
+        wanted: crate::wardrobe::WardrobePreviewTarget::None,
+        applied: crate::wardrobe::WardrobePreviewTarget::None,
+        wanted_since_ms: 0,
+        has_unconfirmed_snapshot: false,
+        pending_revert: false,
+    });
+static WARDROBE_PREVIEW_SNAPSHOT: Mutex<Option<WardrobePreviewSnapshot>> = Mutex::new(None);
+static HAS_WARDROBE_PREVIEW_WORK: AtomicBool = AtomicBool::new(false);
+static WARDROBE_PREVIEW_ACTIVE_HASH: AtomicU32 = AtomicU32::new(0);
+static WARDROBE_PREVIEW_IS_OUTFIT: AtomicBool = AtomicBool::new(false);
 
 /// W8G: Minimum hover dwell time before spawning a 3D ghost preview vehicle (`350 ms`).
 pub(crate) const GHOST_PREVIEW_DEBOUNCE_MS: u64 = 350;
@@ -2587,6 +2642,11 @@ pub fn active_player_metaped_type() -> u8 {
     ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed)
 }
 
+/// Returns the cached nearest-NPC `metaped_type` (`0 = Male`, `1 = Female`, `0xFF = Unknown`).
+pub fn nearest_npc_metaped_type() -> u8 {
+    NEAREST_NPC_METAPED_TYPE.load(Ordering::Relaxed)
+}
+
 /// Returns whether MetaPed individual item/accessory stacking (`mode = 1`) is enabled.
 pub fn metaped_stack_mode() -> bool {
     METAPED_STACK_MODE.load(Ordering::Relaxed)
@@ -2595,6 +2655,34 @@ pub fn metaped_stack_mode() -> bool {
 /// Sets whether MetaPed individual item/accessory stacking (`mode = 1`) is enabled.
 pub fn set_metaped_stack_mode(on: bool) {
     METAPED_STACK_MODE.store(on, Ordering::Relaxed);
+}
+
+/// Returns `(smart_fit, jacket_layer_over_top, allow_cross_gender)` wearable fit settings.
+pub fn wardrobe_fit_settings() -> (bool, bool, bool) {
+    (
+        METAPED_SMART_FIT.load(Ordering::Relaxed),
+        METAPED_JACKET_LAYER_OVER_TOP.load(Ordering::Relaxed),
+        METAPED_ALLOW_CROSS_GENDER.load(Ordering::Relaxed),
+    )
+}
+
+/// Updates `(smart_fit, jacket_layer_over_top, allow_cross_gender)` wearable fit settings immediately.
+pub fn set_wardrobe_fit_settings(
+    smart_fit: bool,
+    jacket_layer_over_top: bool,
+    allow_cross_gender: bool,
+) {
+    METAPED_SMART_FIT.store(smart_fit, Ordering::Relaxed);
+    METAPED_JACKET_LAYER_OVER_TOP.store(jacket_layer_over_top, Ordering::Relaxed);
+    METAPED_ALLOW_CROSS_GENDER.store(allow_cross_gender, Ordering::Relaxed);
+}
+
+/// Returns `(active_preview_hash32, is_full_outfit)` currently displayed via Live 3D On-Ped Preview.
+pub fn active_wardrobe_preview() -> (u32, bool) {
+    (
+        WARDROBE_PREVIEW_ACTIVE_HASH.load(Ordering::Relaxed),
+        WARDROBE_PREVIEW_IS_OUTFIT.load(Ordering::Relaxed),
+    )
 }
 
 /// Returns a snapshot of currently applied custom granular body morph `(expr_hash, value)` overrides.
@@ -6755,6 +6843,23 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut g) = GHOST_PREVIEW_CTRL.lock() {
         g.clear();
     }
+    ACTIVE_PLAYER_METAPED_TYPE.store(0xFF, Ordering::Relaxed);
+    NEAREST_NPC_METAPED_TYPE.store(0xFF, Ordering::Relaxed);
+    LAST_METAPED_TYPE_PED.store(0, Ordering::Relaxed);
+    LAST_METAPED_TYPE_MODEL.store(0, Ordering::Relaxed);
+    HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = POST_EQUIP_REBIND.lock() {
+        *g = None;
+    }
+    HAS_WARDROBE_PREVIEW_WORK.store(false, Ordering::Relaxed);
+    WARDROBE_PREVIEW_ACTIVE_HASH.store(0, Ordering::Relaxed);
+    WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = WARDROBE_PREVIEW_CTRL.lock() {
+        g.reset_clean();
+    }
+    if let Ok(mut g) = WARDROBE_PREVIEW_SNAPSHOT.lock() {
+        *g = None;
+    }
     CAM_ROLL_DEG_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     FREECAM_LOOK_SEEDED.store(false, Ordering::Release);
@@ -7295,6 +7400,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed)
         || HAS_GHOST_PREVIEW_WORK.load(Ordering::Relaxed)
         || GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) != 0
+        || HAS_WARDROBE_PREVIEW_WORK.load(Ordering::Relaxed)
+        || HAS_POST_EQUIP_REBIND.load(Ordering::Relaxed)
+        || (ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed) == 0xFF && tick % 20 == 0)
+        || (tick % 60 == 19)
         || DOLLY_PLAYING.load(Ordering::Relaxed)
         || WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed)
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
@@ -8824,6 +8933,9 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
     step_ghost_vehicle_preview(base, rvas, menu_open);
+    step_auto_sync_active_metaped_type(base, rvas, tick);
+    step_post_equip_fit_rebind(base, rvas, tick);
+    step_wardrobe_live_preview(base, rvas, menu_open);
     step_dolly_camera();
     step_goofy_systems(base, rvas, tick, loops_ex);
     if WAVE_SURVIVAL_ACTIVE.load(Ordering::Relaxed) && tick % 25 == 0 {
@@ -11110,6 +11222,28 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::SoberUpAndResetGoofy => {
             apply_sober_up_and_reset_goofy_ex(base, rvas, true);
+        }
+        MainThreadCmd::SetWardrobeFitSettings {
+            smart_fit,
+            jacket_layer_over_top,
+            allow_cross_gender,
+        } => {
+            set_wardrobe_fit_settings(smart_fit, jacket_layer_over_top, allow_cross_gender);
+        }
+        MainThreadCmd::RebindWardrobeFit { nearest_npc } => {
+            apply_rebind_wardrobe_fit(base, rvas, nearest_npc);
+        }
+        MainThreadCmd::ClearWardrobeSlotGroup { group, nearest_npc } => {
+            apply_clear_wardrobe_slot_group(base, rvas, group, nearest_npc);
+        }
+        MainThreadCmd::SetWardrobePreviewTarget(target) => {
+            set_wardrobe_preview_target(target);
+        }
+        MainThreadCmd::ConfirmWardrobePreview => {
+            confirm_wardrobe_preview();
+        }
+        MainThreadCmd::RevertWardrobePreview => {
+            request_wardrobe_preview_revert();
         }
     }
 }
@@ -22529,6 +22663,7 @@ fn apply_ped_outfit_handle_now(base: u64, rvas: &RvaTable, outfit_hash: u32, now
     // `EquipMetaPedItemStacked` layers from `LoadSavedOutfit` apply on top!
     METAPED_APPLY_COOLDOWN_UNTIL.store(now_tick.saturating_add(16), Ordering::Relaxed);
     let (mp_comp, active_oh) = apply_metaped_outfit_for_ped(base, rvas, ped, outfit_hash);
+    schedule_post_equip_fit_rebind(ped, now_tick);
     if mp_comp > 0x10000 {
         DIAG_PED_METAPED_ENTRY.store(mp_comp, Ordering::Relaxed);
     }
@@ -22915,9 +23050,7 @@ fn apply_player_emote_action(base: u64, rvas: &RvaTable, kind: u8) {
             // dict so the player visibly raises both hands (bypassing AI-cop target check in
             // `CTaskHandsUp`!).
             let mp_type = read_ped_metaped_type(base, rvas, ped);
-    if read_local_ped(base, rvas) == Some(ped) {
-        ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
-    }
+            ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
             let dict = if mp_type == 1 && rvas.hands_up_anim_dict_female != 0 {
                 rvas.hands_up_anim_dict_female
             } else {
@@ -26689,6 +26822,7 @@ struct ActiveMetaPedStream {
     handle12b: [u8; 12],
     ticks_left: u16,
     force_stack: bool,
+    use_replace: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -27626,6 +27760,8 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
     let mp_type = read_ped_metaped_type(base, rvas, ped);
     if read_local_ped(base, rvas) == Some(ped) {
         ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
+    } else if nearest_npc {
+        NEAREST_NPC_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
     }
     let mut parts = Vec::<trainer::SavedMetaPedPart>::with_capacity(count as usize);
     for i in 0..count {
@@ -27887,7 +28023,7 @@ fn enqueue_metaped_item_on_main_ex(
 }
 
 /// Applies a built & streamed 12-byte MetaPed item handle onto a live `CPed*` via verified 6-arg
-/// `apply_metaped_outfit_direct(ped, &handle12b, force=1, extra=NULL, &ZERO_32, &ZERO_32) -> u8`
+/// `apply_metaped_outfit_direct(ped, &handle12b, force=1|2, extra=NULL, &ZERO_32, &ZERO_32) -> u8`
 /// (enqueues directly into `g_MetaPedQueueA`; NEVER passes NULL for delegate pointers!).
 fn invoke_apply_metaped_item_ped(
     base: u64,
@@ -27895,6 +28031,7 @@ fn invoke_apply_metaped_item_ped(
     ped: u64,
     handle12b: &[u8; 12],
     force_stack: bool,
+    use_replace_override: Option<bool>,
 ) -> bool {
     let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
         rvas.fn_apply_metaped_item_direct
@@ -27907,14 +28044,16 @@ fn invoke_apply_metaped_item_ped(
     #[repr(C, align(32))]
     struct Zero32([u8; 32]);
     let zero32 = Zero32([0u8; 32]);
-    let replace_flag = metaped_apply_replace_flag(
-        handle12b,
-        force_stack || METAPED_STACK_MODE.load(Ordering::Relaxed),
-    );
+    let stack_flag = match use_replace_override {
+        Some(true) => false,  // explicit REPLACE (mode_flag = 2) for garments & hats
+        Some(false) => true,  // explicit MERGE (mode_flag = 1) for accessories / tattoos / layered jackets
+        None => force_stack || METAPED_STACK_MODE.load(Ordering::Relaxed),
+    };
+    let replace_flag = metaped_apply_replace_flag(handle12b, stack_flag);
     DIAG_W8_METAPED_LAST_REPLACE_FLAG.store(replace_flag, Ordering::Relaxed);
     // SAFETY: verified 6-arg `CPed` MetaPed direct apply `(ped, &h12, mode_flag, null, &zero32, &zero32) -> u8`.
-    // Passing `mode_flag = 1` (`MERGE / ADDITIVE STACK`) leaves the remove mask empty so accessories &
-    // clothing stack cleanly onto existing worn attire without ever stripping the ped's body!
+    // `mode_flag = 2` (`REPLACE`) executes RAGE's native slot exclusion & hat/collar fitting rules for garments;
+    // `mode_flag = 1` (`MERGE`) stacks accessories, hair dye & tattoos cleanly without stripping clothes!
     let apply_direct: extern "system" fn(
         u64,
         *const [u8; 12],
@@ -27984,9 +28123,17 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
         if ped_alive && is_loaded(&act.handle12b) != 0 {
-            if invoke_apply_metaped_item_ped(base, rvas, act.ped, &act.handle12b, act.force_stack) {
+            if invoke_apply_metaped_item_ped(
+                base,
+                rvas,
+                act.ped,
+                &act.handle12b,
+                act.force_stack,
+                act.use_replace,
+            ) {
                 METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
                 METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+                schedule_post_equip_fit_rebind(act.ped, tick);
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
                     DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -28060,7 +28207,36 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let mp_type = read_ped_metaped_type(base, rvas, ped);
     if is_local_player {
         ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
+    } else if item.nearest_npc {
+        NEAREST_NPC_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
     }
+    // M0 v1.6.2 Smart Fit & Rig/Gender Safety Guard:
+    // Reject cross-gender garments (e.g. Male hats/vests onto Lucia) unless explicitly opted in,
+    // and compute anti-clip conflict removal + REPLACE vs MERGE mode!
+    let wardrobe_entry = crate::names::lookup_wardrobe_item(item.item_hash);
+    let is_tattoo = crate::names::lookup_tattoo(item.item_hash).is_some();
+    let (smart_fit, jacket_layer, allow_cross_gender) = wardrobe_fit_settings();
+    if let Some(ref wi) = wardrobe_entry
+        && !crate::wardrobe::is_gender_compatible(mp_type, &wi.gender, allow_cross_gender)
+    {
+        METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let use_replace_override = if let Some(ref wi) = wardrobe_entry {
+        Some(crate::wardrobe::should_use_replace_mode(
+            &wi.slot,
+            wi.cat_hash,
+            item.force_stack,
+            smart_fit,
+            jacket_layer,
+            false,
+        ))
+    } else if is_tattoo {
+        Some(false)
+    } else {
+        None
+    };
+
     // Skeleton & gender catalog safety validation (Male<->Male / Female<->Female)!
     if rvas.fn_metaped_lookup_item != 0 {
         let lookup: extern "system" fn(u8, u32) -> u64 =
@@ -28071,7 +28247,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
     // Resolve valid variation with FULL fallback cascade (never reject copied NPC items just because
-    // a saved/default `var_hash` didn't match â€” always fall back to native variations, default, or `0`!).
+    // a saved/default `var_hash` didn't match — always fall back to native variations, default, or `0`!).
     let mut var_hash = item.var_hash;
     if rvas.fn_metaped_validate_item_var != 0 {
         let validate: extern "system" fn(u8, u32, u32) -> u8 =
@@ -28140,15 +28316,53 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     if !lod_set {
         handle12b[0x0a] = 0x03;
     }
+    // Guarantee HD LOD0 bit (`0x01`) is always included for the local player so garments never
+    // fall back to coarse distant geometry with poor shoulder/skull fit!
+    if is_local_player {
+        handle12b[0x0a] |= 0x01;
+    }
+
+    // M0 v1.6.2 Anti-Clip Pre-Pass: atomically clear conflicting under-layers (e.g. old bra/tanktop
+    // under shirts, boots vs sneakers, pants vs dresses) right before equipping when Smart Fit is ON!
+    if smart_fit
+        && !item.force_stack
+        && let Some(ref wi) = wardrobe_entry
+    {
+        let bag_cats = [
+            rvas.metaped_cat_bags_3d,
+            rvas.metaped_cat_backpack,
+            rvas.metaped_cat_duffel_bag,
+            rvas.metaped_cat_fannypack,
+            rvas.metaped_cat_back_gear,
+        ];
+        let conflicts = crate::wardrobe::conflict_categories_for_item(
+            &wi.slot,
+            wi.cat_hash,
+            jacket_layer,
+            false,
+            bag_cats,
+        );
+        if !conflicts.is_empty() {
+            remove_metaped_categories_on_ped(base, rvas, ped, &conflicts);
+        }
+    }
 
     let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
     if is_loaded(&handle12b) != 0 {
-        if invoke_apply_metaped_item_ped(base, rvas, ped, &handle12b, item.force_stack) {
+        if invoke_apply_metaped_item_ped(
+            base,
+            rvas,
+            ped,
+            &handle12b,
+            item.force_stack,
+            use_replace_override,
+        ) {
             METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
             METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+            schedule_post_equip_fit_rebind(ped, tick);
             record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
-            if crate::names::lookup_tattoo(item.item_hash).is_some() {
+            if is_tattoo {
                 DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
             }
         } else {
@@ -28176,6 +28390,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             handle12b,
             ticks_left: 90,
             force_stack: item.force_stack,
+            use_replace: use_replace_override,
         });
     }
 }
@@ -33755,21 +33970,392 @@ fn apply_give_inventory_item(base: u64, rvas: &RvaTable, item_hash32: u32, quant
     granted
 }
 
-/// W8F: Refreshes `ACTIVE_PLAYER_METAPED_TYPE` (`0 = Male`, `1 = Female`, `2 = Other`) from the live player ped.
+/// W8F / M0 v1.6.2: Refreshes `ACTIVE_PLAYER_METAPED_TYPE` (`0 = Male`, `1 = Female`, `2 = Other`)
+/// from the live player ped. Uses native `fn_is_ped_protag_female` / `fn_is_ped_protag_male` first,
+/// then `fn_get_metaped_type(h64)`, then verified protagonist model hashes
+/// (`protag_model_hash_0 = Lucia = 1`, `protag_model_hash_1 = Jason = 0`).
 fn refresh_active_ped_metaped_type(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    let h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    LAST_METAPED_TYPE_PED.store(ped, Ordering::Relaxed);
+    LAST_METAPED_TYPE_MODEL.store(h64, Ordering::Relaxed);
+
+    if rvas.fn_is_ped_protag_female != 0 {
+        let is_f: extern "system" fn(u64) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_female) as usize) };
+        if is_f(ped) != 0 {
+            ACTIVE_PLAYER_METAPED_TYPE.store(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    if rvas.fn_is_ped_protag_male != 0 {
+        let is_m: extern "system" fn(u64) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_ped_protag_male) as usize) };
+        if is_m(ped) != 0 {
+            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
+            return;
+        }
+    }
     if rvas.fn_get_metaped_type != 0 {
         let mp = read_ped_metaped_type(base, rvas, ped);
         ACTIVE_PLAYER_METAPED_TYPE.store(mp, Ordering::Relaxed);
         return;
     }
-    if let Some(h64) = read_ped_model_hash64(ped) {
+    if h64 != 0 {
         if rvas.protag_model_hash_0 != 0 && h64 == rvas.protag_model_hash_0 {
-            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
-        } else if rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1 {
+            // `player_story000_00` = Lucia (Female = 1)
             ACTIVE_PLAYER_METAPED_TYPE.store(1, Ordering::Relaxed);
+        } else if rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1 {
+            // `player_story000_01` = Jason (Male = 0)
+            ACTIVE_PLAYER_METAPED_TYPE.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Keeps `ACTIVE_PLAYER_METAPED_TYPE` continuously synced whenever the player spawns, respawns, or
+/// switches protagonists/models so Wardrobe "Strict Active Rig" never falls back to `0xFF / all`.
+fn step_auto_sync_active_metaped_type(base: u64, rvas: &RvaTable, tick: u64) {
+    let unknown = ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed) == 0xFF;
+    if !unknown && tick % 60 != 19 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    if unknown
+        || LAST_METAPED_TYPE_PED.load(Ordering::Relaxed) != ped
+        || (h64 != 0 && LAST_METAPED_TYPE_MODEL.load(Ordering::Relaxed) != h64)
+    {
+        refresh_active_ped_metaped_type(base, rvas);
+    }
+}
+
+/// Schedules a 2-pass post-equip MetaPed expression + body morph fit rebind (`+6` & `+16` ticks)
+/// so newly streamed garments bind their corrective skull/shoulder/torso deformers cleanly!
+fn schedule_post_equip_fit_rebind(ped: u64, now_tick: u64) {
+    if ped <= 0x10000 {
+        return;
+    }
+    if let Ok(mut g) = POST_EQUIP_REBIND.try_lock() {
+        *g = Some(PendingFitRebind {
+            ped,
+            pass1_tick: now_tick.saturating_add(6),
+            pass2_tick: now_tick.saturating_add(16),
+        });
+        HAS_POST_EQUIP_REBIND.store(true, Ordering::Release);
+    }
+}
+
+fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped <= 0x10000
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let is_local = read_local_ped(base, rvas) == Some(ped);
+    if is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        return;
+    }
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    if is_local {
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+        let eff_mus = effective_muscle_expr_value(muscle, mus_def);
+        if fat.abs() > 0.01 || eff_mus.abs() > 0.01 || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
+            reapply_locked_granular_body_morphs(base, rvas);
+            sync_player_body_skeleton(base, rvas, fat, muscle);
+        }
+    }
+}
+
+fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, tick: u64) {
+    if !HAS_POST_EQUIP_REBIND.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut run_ped = 0u64;
+    if let Ok(mut g) = POST_EQUIP_REBIND.try_lock() {
+        if let Some(ref mut job) = *g {
+            if job.pass1_tick != 0 && tick >= job.pass1_tick {
+                job.pass1_tick = 0;
+                run_ped = job.ped;
+            } else if job.pass2_tick != 0 && tick >= job.pass2_tick {
+                job.pass2_tick = 0;
+                run_ped = job.ped;
+                *g = None;
+                HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
+            }
+        } else {
+            HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
+        }
+    }
+    if run_ped > 0x10000 {
+        execute_ped_fit_rebind_now(base, rvas, run_ped);
+    }
+}
+
+fn apply_rebind_wardrobe_fit(base: u64, rvas: &RvaTable, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    execute_ped_fit_rebind_now(base, rvas, ped);
+    schedule_post_equip_fit_rebind(ped, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+}
+
+fn apply_clear_wardrobe_slot_group(base: u64, rvas: &RvaTable, group: u8, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if (!nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) || !ped_has_metaped(base, rvas, ped) {
+        return;
+    }
+    let bag_cats = [
+        rvas.metaped_cat_bags_3d,
+        rvas.metaped_cat_backpack,
+        rvas.metaped_cat_duffel_bag,
+        rvas.metaped_cat_fannypack,
+        rvas.metaped_cat_back_gear,
+    ];
+    let cats = crate::wardrobe::clear_group_categories(group, bag_cats);
+    if !cats.is_empty() {
+        remove_metaped_categories_on_ped(base, rvas, ped, &cats);
+        schedule_post_equip_fit_rebind(ped, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+    }
+}
+
+fn set_wardrobe_preview_target(target: crate::wardrobe::WardrobePreviewTarget) {
+    let now = mono_now_ms();
+    if let Ok(mut ctrl) = WARDROBE_PREVIEW_CTRL.try_lock() {
+        ctrl.set_target(target, now);
+        HAS_WARDROBE_PREVIEW_WORK.store(ctrl.has_work(), Ordering::Release);
+    }
+}
+
+fn confirm_wardrobe_preview() {
+    if let Ok(mut ctrl) = WARDROBE_PREVIEW_CTRL.try_lock() {
+        ctrl.confirm();
+        HAS_WARDROBE_PREVIEW_WORK.store(ctrl.has_work(), Ordering::Release);
+    }
+    if let Ok(mut snap) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() {
+        *snap = None;
+    }
+}
+
+fn request_wardrobe_preview_revert() {
+    if let Ok(mut ctrl) = WARDROBE_PREVIEW_CTRL.try_lock() {
+        ctrl.request_revert();
+        HAS_WARDROBE_PREVIEW_WORK.store(ctrl.has_work(), Ordering::Release);
+    }
+}
+
+fn capture_wardrobe_preview_snapshot(base: u64, rvas: &RvaTable, nearest_npc: bool) {
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    apply_inspect_equipped_metaped_parts(base, rvas, nearest_npc);
+    let (_, parts) = inspected_metaped_parts();
+    let base_outfit_hash = if !nearest_npc {
+        trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+            .map(|ent_id| read_active_ped_outfit_state(base, rvas, ent_id).1)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if let Ok(mut snap) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() {
+        *snap = Some(WardrobePreviewSnapshot {
+            ped,
+            nearest_npc,
+            base_outfit_hash,
+            parts,
+            touched_cats: Vec::new(),
+            previewed_outfit: false,
+        });
+    }
+}
+
+fn record_preview_touched_cats(rvas: &RvaTable, target: crate::wardrobe::WardrobePreviewTarget) {
+    let Ok(mut g) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() else {
+        return;
+    };
+    let Some(ref mut snap) = *g else {
+        return;
+    };
+    match target {
+        crate::wardrobe::WardrobePreviewTarget::Outfit { .. } => {
+            snap.previewed_outfit = true;
+        }
+        crate::wardrobe::WardrobePreviewTarget::Item {
+            item_hash,
+            is_tattoo,
+            ..
+        } => {
+            if is_tattoo {
+                if let Some(t) = crate::names::lookup_tattoo(item_hash)
+                    && t.cat_hash != 0
+                    && !snap.touched_cats.contains(&t.cat_hash)
+                {
+                    snap.touched_cats.push(t.cat_hash);
+                }
+            } else if let Some(wi) = crate::names::lookup_wardrobe_item(item_hash) {
+                if wi.cat_hash != 0 && !snap.touched_cats.contains(&wi.cat_hash) {
+                    snap.touched_cats.push(wi.cat_hash);
+                }
+                let (_, jacket_layer, _) = wardrobe_fit_settings();
+                let bag_cats = [
+                    rvas.metaped_cat_bags_3d,
+                    rvas.metaped_cat_backpack,
+                    rvas.metaped_cat_duffel_bag,
+                    rvas.metaped_cat_fannypack,
+                    rvas.metaped_cat_back_gear,
+                ];
+                for c in crate::wardrobe::conflict_categories_for_item(
+                    &wi.slot,
+                    wi.cat_hash,
+                    jacket_layer,
+                    false,
+                    bag_cats,
+                ) {
+                    if c != 0 && !snap.touched_cats.contains(&c) {
+                        snap.touched_cats.push(c);
+                    }
+                }
+            }
+        }
+        crate::wardrobe::WardrobePreviewTarget::None => {}
+    }
+}
+
+fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
+    WARDROBE_PREVIEW_ACTIVE_HASH.store(0, Ordering::Relaxed);
+    WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
+    let snap_opt = WARDROBE_PREVIEW_SNAPSHOT
+        .try_lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(snap) = snap_opt else {
+        return;
+    };
+    // Clear any in-flight preview queue items first so stale hover items cannot land after revert.
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+        q.clear();
+        METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+    }
+    if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock() {
+        *act = None;
+    }
+
+    let ped = if snap.ped > 0x10000
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, snap.ped)
+    {
+        snap.ped
+    } else if let Some(p) = resolve_player_or_nearest_npc(base, rvas, snap.nearest_npc) {
+        p
+    } else {
+        return;
+    };
+    if (!snap.nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed))
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+
+    let now_tick = MAIN_TICKS_SEQ.load(Ordering::Relaxed);
+    if snap.previewed_outfit && !snap.nearest_npc && snap.base_outfit_hash != 0 {
+        apply_ped_outfit_handle_now(base, rvas, snap.base_outfit_hash, now_tick);
+        for p in &snap.parts {
+            if p.item_hash != 0 {
+                enqueue_metaped_item_on_main_ex(base, rvas, p.item_hash, p.var_hash, false, true);
+            }
+        }
+        return;
+    }
+
+    if !snap.touched_cats.is_empty() {
+        // Remove all categories touched by hover previews in chunks of 16.
+        for chunk in snap.touched_cats.chunks(16) {
+            remove_metaped_categories_on_ped(base, rvas, ped, chunk);
+        }
+        // Re-equip any baseline parts that belonged to those touched categories.
+        for p in &snap.parts {
+            if p.item_hash != 0
+                && (p.category_hash == 0 || snap.touched_cats.contains(&p.category_hash))
+            {
+                enqueue_metaped_item_on_main_ex(
+                    base,
+                    rvas,
+                    p.item_hash,
+                    p.var_hash,
+                    snap.nearest_npc,
+                    true,
+                );
+            }
+        }
+        schedule_post_equip_fit_rebind(ped, now_tick);
+    }
+}
+
+fn step_wardrobe_live_preview(base: u64, rvas: &RvaTable, menu_open: bool) {
+    if !HAS_WARDROBE_PREVIEW_WORK.load(Ordering::Relaxed) {
+        return;
+    }
+    let now_ms = mono_now_ms();
+    let (action, has_more) = match WARDROBE_PREVIEW_CTRL.try_lock() {
+        Ok(mut ctrl) => {
+            let act = ctrl.poll_action(menu_open, now_ms);
+            (act, ctrl.has_work())
+        }
+        Err(_) => return,
+    };
+    HAS_WARDROBE_PREVIEW_WORK.store(has_more, Ordering::Relaxed);
+
+    match action {
+        crate::wardrobe::WardrobePreviewAction::Idle => {}
+        crate::wardrobe::WardrobePreviewAction::Revert => {
+            apply_wardrobe_preview_revert(base, rvas);
+        }
+        crate::wardrobe::WardrobePreviewAction::CaptureAndApply(target)
+        | crate::wardrobe::WardrobePreviewAction::Apply(target) => {
+            if matches!(
+                action,
+                crate::wardrobe::WardrobePreviewAction::CaptureAndApply(_)
+            ) {
+                capture_wardrobe_preview_snapshot(base, rvas, target.nearest_npc());
+            }
+            record_preview_touched_cats(rvas, target);
+            match target {
+                crate::wardrobe::WardrobePreviewTarget::Item {
+                    item_hash,
+                    var_hash,
+                    is_tattoo,
+                    nearest_npc,
+                } => {
+                    // Replace stale preview items in queue so rapid scrolling stays instantaneous!
+                    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+                        q.clear();
+                        METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+                    }
+                    WARDROBE_PREVIEW_ACTIVE_HASH.store(item_hash, Ordering::Relaxed);
+                    WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
+                    enqueue_metaped_item_on_main_ex(
+                        base,
+                        rvas,
+                        item_hash,
+                        var_hash,
+                        nearest_npc,
+                        is_tattoo,
+                    );
+                }
+                crate::wardrobe::WardrobePreviewTarget::Outfit { outfit_hash } => {
+                    WARDROBE_PREVIEW_ACTIVE_HASH.store(outfit_hash, Ordering::Relaxed);
+                    WARDROBE_PREVIEW_IS_OUTFIT.store(true, Ordering::Relaxed);
+                    apply_ped_outfit_handle_cmd(base, rvas, outfit_hash);
+                }
+                crate::wardrobe::WardrobePreviewTarget::None => {}
+            }
         }
     }
 }
@@ -35092,7 +35678,6 @@ fn apply_cycle_equipped_outfit_variations(
     if parts.is_empty() {
         return;
     }
-    METAPED_STACK_MODE.store(true, Ordering::Relaxed);
     let mut seed = METEOR_SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
     for p in parts {
         if p.item_hash == 0 {
@@ -35110,7 +35695,7 @@ fn apply_cycle_equipped_outfit_variations(
             step_or_random,
             seed >> 16,
         ) {
-            enqueue_metaped_item_on_main(base, rvas, p.item_hash, next_vh, nearest_npc);
+            enqueue_metaped_item_on_main_ex(base, rvas, p.item_hash, next_vh, nearest_npc, true);
         }
     }
 }
@@ -38872,7 +39457,7 @@ fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: 
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return;
     }
-    let mut buf = [0u32; 8];
+    let mut buf = [0u32; 16];
     let mut n = 0usize;
     for &c in cats {
         if c != 0 && n < buf.len() && !buf[..n].contains(&c) {

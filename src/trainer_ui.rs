@@ -98,13 +98,80 @@ pub const LOOT_BAG_TYPES: &[&str] = &[
 pub const FL_MAN_MODES: &[&str] = &["Spawn Ahead", "Play As (Morph)"];
 pub const WARDROBE_PAGE_SIZE: usize = 20;
 pub const WARDROBE_GENDERS: &[(&str, &str)] = &[
-    ("Auto (Active Ped)", "auto"),
-    ("Male + Unisex", "m+u"),
-    ("Female + Unisex", "f+u"),
-    ("Male Only", "m"),
+    ("Strict Active Rig (Auto)", "auto"),
+    ("Female + Unisex (Lucia)", "f+u"),
+    ("Male + Unisex (Jason)", "m+u"),
     ("Female Only", "f"),
-    ("Unisex Only", "u"),
-    ("All Genders", "all"),
+    ("Male Only", "m"),
+    ("Unisex / Shared Only", "u"),
+    ("All Rigs (May Clip)", "all"),
+];
+/// `(Label, slot_key, optional_cat_hash)` for segregated Clothing Department browsers.
+pub const TOPS_SLOTS: &[(&str, &str, u32)] = &[
+    ("All Tops & Outerwear", "", 0),
+    ("T-Shirts", "tshirts", 0),
+    ("Shirts & Blouses", "shirts", 0),
+    ("Tank Tops", "tanktops", 0),
+    ("Jackets & Coats", "jackets", eng::wardrobe::CAT_JACKETS),
+    ("Hoodies", "jackets", eng::wardrobe::CAT_HOODIES),
+    ("Vests", "jackets", eng::wardrobe::CAT_VESTS),
+    ("Sweatshirts", "sweatshirts", 0),
+    ("Dresses", "dress", 0),
+];
+pub const BOTTOMS_SLOTS: &[(&str, &str, u32)] = &[
+    ("All Bottoms & Underwear", "", 0),
+    ("Pants & Jeans", "pants", 0),
+    ("Shorts", "shorts", 0),
+    ("Skirts", "skirts", 0),
+    ("Bras & Bikini Tops", "underwear", eng::wardrobe::CAT_UNDERWEAR_BRA),
+    ("Bottoms & Swimwear", "underwear", eng::wardrobe::CAT_UNDERWEAR_BOTTOM),
+];
+pub const HEADWEAR_SLOTS: &[(&str, &str, u32)] = &[
+    ("All Headwear & Face", "", 0),
+    ("Hats & Headwear", "hats", 0),
+    ("Shades & Glasses", "shades", 0),
+    ("Masks", "masks", 0),
+];
+pub const FOOTWEAR_SLOTS: &[(&str, &str, u32)] = &[
+    ("All Footwear & Gear", "", 0),
+    ("Sneakers & Shoes", "shoes", eng::wardrobe::CAT_SHOES),
+    ("Boots", "shoes", eng::wardrobe::CAT_BOOTS),
+    ("Backpacks", "bags", eng::wardrobe::CAT_BACKPACK),
+    ("Duffel Bags", "bags", eng::wardrobe::CAT_DUFFEL),
+    ("Watches", "watches", 0),
+    ("Gloves", "gloves", 0),
+];
+pub const OUTFIT_COLLECTIONS: &[(&str, &str)] = &[
+    ("Active Rig Match", "auto"),
+    ("Lucia / Female Outfits", "f"),
+    ("Jason / Male Outfits", "m"),
+    ("Unisex / Shared Outfits", "u"),
+    ("All Outfits", "all"),
+];
+pub const TATTOO_MAJOR_AREAS: &[&str] = &[
+    "All Body Areas",
+    "Arms & Hands",
+    "Chest, Torso & Back",
+    "Legs, Hips & Ankles",
+    "Head, Face & Neck",
+    "Misc",
+];
+pub const QUICK_CLEAR_SLOTS: &[(&str, u8)] = &[
+    ("Hat / Headwear", eng::wardrobe::CLEAR_GROUP_HAT),
+    ("Shades / Eyewear", eng::wardrobe::CLEAR_GROUP_SHADES),
+    ("Mask", eng::wardrobe::CLEAR_GROUP_MASK),
+    ("Jacket / Hoodie / Vest", eng::wardrobe::CLEAR_GROUP_JACKET),
+    ("Top / Shirt / Tank", eng::wardrobe::CLEAR_GROUP_TOP),
+    ("Bra / Bikini Top", eng::wardrobe::CLEAR_GROUP_BRA),
+    ("Bottoms (Pants/Shorts/Skirt)", eng::wardrobe::CLEAR_GROUP_BOTTOMS),
+    ("Dress", eng::wardrobe::CLEAR_GROUP_DRESS),
+    ("Footwear (Shoes & Boots)", eng::wardrobe::CLEAR_GROUP_FOOTWEAR),
+    ("Bags & Backpacks", eng::wardrobe::CLEAR_GROUP_BAGS),
+    ("Watch", eng::wardrobe::CLEAR_GROUP_WATCH),
+    ("Gloves", eng::wardrobe::CLEAR_GROUP_GLOVES),
+    ("Lower Underwear / Swim", eng::wardrobe::CLEAR_GROUP_UNDERWEAR_BOTTOM),
+    ("Hairstyle", eng::wardrobe::CLEAR_GROUP_HAIR),
+    ("Facial Hair (Beard/Mustache)", eng::wardrobe::CLEAR_GROUP_FACIAL_HAIR),
 ];
 pub const CLOTHING_SLOTS: &[(&str, &str)] = &[
     ("All Clothing", ""),
@@ -203,16 +270,36 @@ pub struct TrainerUiState {
     pub nightvision_on: bool,
     pub thermal_on: bool,
     pub wave_survival_on: bool,
-    // Wardrobe & Body Modification Studio (v1.6.1)
+    // Wardrobe & Body Modification Studio (v1.6.1 / v1.6.2 Segregated + Live Preview)
     pub wardrobe_nearest_npc: bool,
     pub wardrobe_gender_idx: usize,
+    pub wardrobe_live_preview: bool,
+    pub wardrobe_smart_fit: bool,
+    pub wardrobe_jacket_layer: bool,
+    pub tops_slot_idx: usize,
+    pub tops_style_idx: usize,
+    pub tops_page: usize,
+    pub bottoms_slot_idx: usize,
+    pub bottoms_style_idx: usize,
+    pub bottoms_page: usize,
+    pub headwear_slot_idx: usize,
+    pub headwear_style_idx: usize,
+    pub headwear_page: usize,
+    pub footwear_slot_idx: usize,
+    pub footwear_style_idx: usize,
+    pub footwear_page: usize,
     pub clothing_slot_idx: usize,
+    pub clothing_style_idx: usize,
     pub clothing_page: usize,
     pub grooming_slot_idx: usize,
+    pub grooming_style_idx: usize,
     pub grooming_page: usize,
+    pub outfit_collection_idx: usize,
     pub outfit_page: usize,
+    pub tattoo_area_idx: usize,
     pub tattoo_zone_idx: usize,
     pub tattoo_page: usize,
+    pub quick_clear_slot_idx: usize,
     pub body_shape_idx: usize,
     pub body_fat: f32,
     pub body_muscle: f32,
@@ -278,13 +365,33 @@ impl Default for TrainerUiState {
             wave_survival_on: false,
             wardrobe_nearest_npc: false,
             wardrobe_gender_idx: 0,
+            wardrobe_live_preview: true,
+            wardrobe_smart_fit: true,
+            wardrobe_jacket_layer: true,
+            tops_slot_idx: 0,
+            tops_style_idx: 0,
+            tops_page: 0,
+            bottoms_slot_idx: 0,
+            bottoms_style_idx: 0,
+            bottoms_page: 0,
+            headwear_slot_idx: 0,
+            headwear_style_idx: 0,
+            headwear_page: 0,
+            footwear_slot_idx: 0,
+            footwear_style_idx: 0,
+            footwear_page: 0,
             clothing_slot_idx: 0,
+            clothing_style_idx: 0,
             clothing_page: 0,
             grooming_slot_idx: 0,
+            grooming_style_idx: 0,
             grooming_page: 0,
+            outfit_collection_idx: 0,
             outfit_page: 0,
+            tattoo_area_idx: 0,
             tattoo_zone_idx: 0,
             tattoo_page: 0,
+            quick_clear_slot_idx: 0,
             body_shape_idx: 2, // 02: Regular (Default)
             body_fat: 0.0,
             body_muscle: 0.0,
@@ -550,19 +657,30 @@ pub enum TrainerAction {
     ToggleJumpAround,
     ToggleSixStarLock,
 
-    // Wardrobe & Body Modification Studio (v1.6.1)
+    // Wardrobe & Body Modification Studio (v1.6.1 / v1.6.2 Segregated + Live Preview)
     ToggleWardrobeTargetNpc,
     CycleWardrobeGender,
+    ToggleWardrobeLivePreview,
+    ToggleWardrobeSmartFit,
+    ToggleWardrobeJacketLayer,
+    RebindWardrobeFitNow,
+    RevertWardrobePreviewNow,
+    CycleQuickClearSlot,
+    ClearSlotGroupNow(u8),
     ToggleMetaPedStackMode,
     RandomizeWardrobeNow,
     CycleOutfitVariationsNow,
     InspectEquippedPartsNow,
+    CycleDeptSlot(u8),
+    CycleDeptStyle(u8),
+    CycleDeptPage(u8),
     CycleClothingSlot,
     CycleClothingPage,
     EquipWardrobePart(u32, bool),
     CycleLastEquippedVariant,
     CycleGroomingSlot,
     CycleGroomingPage,
+    CycleOutfitCollection,
     CycleOutfitPage,
     ApplyNamedOutfit(u32),
     SaveCurrentLookNow,
@@ -578,6 +696,7 @@ pub enum TrainerAction {
     CycleBodyMorphRegion,
     AdjustBodyMorph(u32),
     ResetAllBodyModsNow,
+    CycleTattooArea,
     CycleTattooZone,
     CycleTattooPage,
     RemoveActiveTattooZone,
@@ -990,30 +1109,565 @@ fn wardrobe_summary_badge() -> (String, bool) {
     ("STUDIO".into(), true)
 }
 
-fn effective_wardrobe_gender_code(idx: usize) -> &'static str {
-    let raw = WARDROBE_GENDERS.get(idx).map(|g| g.1).unwrap_or("auto");
+/// Visual emblem category for the Vice Glass right-hand Wardrobe Studio Preview Card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WardrobeEmblem {
+    Top,
+    Jacket,
+    Dress,
+    Bottom,
+    Footwear,
+    Hat,
+    Shades,
+    Mask,
+    Bag,
+    Watch,
+    Gloves,
+    Underwear,
+    Hair,
+    Beard,
+    Outfit,
+    Tattoo,
+}
+
+/// Complete visual & metadata preview descriptor rendered in the right-hand Inspector Card
+/// for EVERY wardrobe wearable, outfit, grooming style, tattoo, and equipped part!
+#[derive(Clone, Debug)]
+pub struct WardrobeCardInfo {
+    pub emblem: WardrobeEmblem,
+    pub dept_label: String,
+    pub style_label: String,
+    pub rig_badge: String,
+    pub rig_fit_ok: bool,
+    pub swatch_primary: [u8; 3],
+    pub swatch_secondary: [u8; 3],
+    pub pattern_tag: &'static str,
+    /// `0 = OFF`, `1 = HOVER READY`, `2 = LIVE ON PED`.
+    pub live_preview_state: u8,
+    pub controls_hint: &'static str,
+}
+
+pub fn active_target_metaped_type(tr: &TrainerUiState) -> u8 {
+    if tr.wardrobe_nearest_npc {
+        let npc_mp = hook::nearest_npc_metaped_type();
+        if npc_mp != 0xFF {
+            return npc_mp;
+        }
+    }
+    hook::active_player_metaped_type()
+}
+
+pub fn effective_wardrobe_gender_code_for_state(tr: &TrainerUiState) -> &'static str {
+    let raw = WARDROBE_GENDERS
+        .get(tr.wardrobe_gender_idx)
+        .map(|g| g.1)
+        .unwrap_or("auto");
     if raw != "auto" {
         return raw;
     }
-    match hook::active_player_metaped_type() {
+    match active_target_metaped_type(tr) {
         1 => "f+u",
         0 | 2 => "m+u",
         _ => "all",
     }
 }
 
-fn active_metaped_gender_label() -> &'static str {
-    match hook::active_player_metaped_type() {
+fn active_metaped_gender_label(tr: &TrainerUiState) -> &'static str {
+    match active_target_metaped_type(tr) {
         1 => "Female (Lucia)",
         0 | 2 => "Male (Jason)",
-        _ => "Auto",
+        _ => "Detecting Rig...",
     }
 }
 
-fn collect_tattoo_zones() -> Vec<String> {
+/// Strips leading color/pattern prefixes and trailing `#NN` numbering to extract the clean
+/// garment sub-style (e.g. `"Black Pullover Hoodie #04"` -> `"Pullover Hoodie"`).
+pub fn extract_wardrobe_style(name: &str) -> String {
+    let base = name.split('#').next().unwrap_or(name).trim();
+    const COLOR_PREFIXES: &[&str] = &[
+        "black", "white", "blue", "red", "green", "yellow", "orange", "pink", "purple", "brown",
+        "grey", "gray", "beige", "tan", "gold", "silver", "navy", "cream", "teal", "cyan",
+        "maroon", "olive", "khaki", "camo", "plaid", "striped", "floral", "dark", "light",
+        "bright", "neon", "burgundy", "turquoise", "magenta", "coral", "mint", "lavender",
+        "charcoal", "crimson", "emerald", "violet", "indigo", "cobalt", "ivory", "copper",
+        "bronze", "platinum", "ash", "auburn", "chestnut", "ginger", "jet",
+    ];
+    let mut toks: Vec<&str> = base.split_whitespace().collect();
+    while toks.len() > 1 {
+        let low = toks[0].to_ascii_lowercase();
+        if COLOR_PREFIXES.contains(&low.as_str()) {
+            toks.remove(0);
+        } else {
+            break;
+        }
+    }
+    if toks.is_empty() {
+        base.to_owned()
+    } else {
+        toks.join(" ")
+    }
+}
+
+/// Maps item names & categories into rich studio color swatches + material/pattern tags for the
+/// right-hand Vice Glass Wardrobe Preview Card.
+fn parse_wardrobe_swatch(name: &str, hash: u32, is_tattoo: bool, is_outfit: bool) -> ([u8; 3], [u8; 3], &'static str) {
+    let lo = name.to_ascii_lowercase();
+    let pattern = if is_tattoo {
+        "INK"
+    } else if is_outfit {
+        "OUTFIT"
+    } else if lo.contains("camo") {
+        "CAMO"
+    } else if lo.contains("plaid") {
+        "PLAID"
+    } else if lo.contains("striped") {
+        "STRIPED"
+    } else if lo.contains("floral") {
+        "FLORAL"
+    } else if lo.contains("denim") {
+        "DENIM"
+    } else if lo.contains("leather") || lo.contains("biker") {
+        "LEATHER"
+    } else if lo.contains("satin") || lo.contains("silk") {
+        "SATIN"
+    } else if lo.contains("lace") {
+        "LACE"
+    } else if lo.contains("neon") {
+        "NEON"
+    } else if lo.contains("graphic") || lo.contains("branded") {
+        "GRAPHIC"
+    } else if lo.contains("patterned") {
+        "PATTERN"
+    } else {
+        "SOLID"
+    };
+
+    if is_tattoo {
+        return ([28, 32, 42], [116, 224, 255], pattern);
+    }
+    let primary: Option<[u8; 3]> = if lo.contains("black") || lo.contains("charcoal") || lo.contains("jet") {
+        Some([30, 34, 42])
+    } else if lo.contains("white") || lo.contains("ivory") || lo.contains("bleached") {
+        Some([232, 238, 246])
+    } else if lo.contains("red") || lo.contains("crimson") || lo.contains("redhead") || lo.contains("ginger") {
+        Some([208, 46, 56])
+    } else if lo.contains("burgundy") || lo.contains("maroon") {
+        Some([134, 28, 46])
+    } else if lo.contains("navy") {
+        Some([30, 52, 98])
+    } else if lo.contains("blue") || lo.contains("denim") || lo.contains("cobalt") {
+        Some([54, 118, 212])
+    } else if lo.contains("teal") || lo.contains("cyan") || lo.contains("turquoise") {
+        Some([34, 178, 186])
+    } else if lo.contains("olive") || lo.contains("camo") {
+        Some([94, 112, 68])
+    } else if lo.contains("green") || lo.contains("emerald") || lo.contains("mint") {
+        Some([46, 168, 96])
+    } else if lo.contains("pink") || lo.contains("magenta") || lo.contains("coral") {
+        Some([232, 82, 152])
+    } else if lo.contains("purple") || lo.contains("violet") || lo.contains("lavender") {
+        Some([144, 78, 216])
+    } else if lo.contains("orange") {
+        Some([232, 122, 42])
+    } else if lo.contains("yellow") || lo.contains("gold") || lo.contains("blonde") {
+        Some([232, 190, 62])
+    } else if lo.contains("brown") || lo.contains("brunette") || lo.contains("chestnut") {
+        Some([124, 78, 48])
+    } else if lo.contains("beige") || lo.contains("khaki") || lo.contains("tan") || lo.contains("cream") || lo.contains("fair") {
+        Some([202, 182, 146])
+    } else if lo.contains("grey") || lo.contains("gray") || lo.contains("silver") || lo.contains("ash") {
+        Some([136, 146, 162])
+    } else {
+        None
+    };
+
+    let p = primary.unwrap_or_else(|| {
+        // Deterministic rich studio swatch derived from hash for uncolored/full-outfit names.
+        let palette: &[[u8; 3]] = &[
+            [218, 68, 138],
+            [46, 184, 216],
+            [138, 86, 224],
+            [56, 174, 128],
+            [226, 142, 64],
+            [78, 126, 214],
+        ];
+        palette[(hash as usize) % palette.len()]
+    });
+    let secondary = match pattern {
+        "CAMO" => [56, 70, 44],
+        "DENIM" => [94, 152, 232],
+        "LEATHER" => [72, 78, 92],
+        "NEON" => [48, 246, 232],
+        "PLAID" | "STRIPED" | "FLORAL" | "GRAPHIC" => [
+            p[0].saturating_add(48),
+            p[1].saturating_add(42),
+            p[2].saturating_add(54),
+        ],
+        _ => [
+            ((u16::from(p[0]) * 7) / 10) as u8,
+            ((u16::from(p[1]) * 7) / 10) as u8,
+            ((u16::from(p[2]) * 7) / 10) as u8,
+        ],
+    };
+    (p, secondary, pattern)
+}
+
+fn slot_to_emblem_and_dept(slot: &str, cat_hash: u32) -> (WardrobeEmblem, &'static str) {
+    match slot.trim().to_ascii_lowercase().as_str() {
+        "tshirts" | "shirts" | "tanktops" | "sweatshirts" => (WardrobeEmblem::Top, "TOPS"),
+        "jackets" => {
+            if cat_hash == eng::wardrobe::CAT_HOODIES {
+                (WardrobeEmblem::Jacket, "HOODIES")
+            } else if cat_hash == eng::wardrobe::CAT_VESTS {
+                (WardrobeEmblem::Jacket, "VESTS")
+            } else {
+                (WardrobeEmblem::Jacket, "OUTERWEAR")
+            }
+        }
+        "dress" => (WardrobeEmblem::Dress, "DRESSES"),
+        "pants" | "shorts" | "skirts" => (WardrobeEmblem::Bottom, "BOTTOMS"),
+        "underwear" => {
+            if cat_hash == eng::wardrobe::CAT_UNDERWEAR_BRA {
+                (WardrobeEmblem::Underwear, "BRAS & TOPS")
+            } else {
+                (WardrobeEmblem::Underwear, "UNDERWEAR")
+            }
+        }
+        "shoes" => {
+            if cat_hash == eng::wardrobe::CAT_BOOTS {
+                (WardrobeEmblem::Footwear, "BOOTS")
+            } else {
+                (WardrobeEmblem::Footwear, "FOOTWEAR")
+            }
+        }
+        "hats" => (WardrobeEmblem::Hat, "HEADWEAR"),
+        "shades" => (WardrobeEmblem::Shades, "EYEWEAR"),
+        "masks" => (WardrobeEmblem::Mask, "MASKS"),
+        "bags" => (WardrobeEmblem::Bag, "BAGS"),
+        "watches" => (WardrobeEmblem::Watch, "WATCHES"),
+        "gloves" => (WardrobeEmblem::Gloves, "GLOVES"),
+        "hair" | "haircolor" => (WardrobeEmblem::Hair, "GROOMING"),
+        "beard" | "mustache" | "stubble" => (WardrobeEmblem::Beard, "FACIAL HAIR"),
+        _ => (WardrobeEmblem::Top, "WARDROBE"),
+    }
+}
+
+fn rig_fit_badge(item_gender: &str, active_mp: u8) -> (String, bool) {
+    let g = eng::names::normalize_gender_code(item_gender);
+    let ok = eng::wardrobe::is_gender_compatible(active_mp, g, false);
+    let label = match (g, ok) {
+        ("F", true) => "LUCIA [F]  •  FIT OK".to_owned(),
+        ("M", true) => "JASON [M]  •  FIT OK".to_owned(),
+        ("U", _) => "UNISEX [U]  •  FIT OK".to_owned(),
+        ("M", false) => "MALE [M]  •  CROSS-RIG".to_owned(),
+        ("F", false) => "FEMALE [F]  •  CROSS-RIG".to_owned(),
+        _ => "UNIVERSAL  •  FIT OK".to_owned(),
+    };
+    (label, ok)
+}
+
+/// Builds the visual & metadata preview card for ANY highlighted wardrobe item, full outfit,
+/// grooming style, tattoo, or equipped part in the right-hand Vice Glass Inspector.
+pub fn build_wardrobe_card_info(
+    action: TrainerAction,
+    tr: &TrainerUiState,
+) -> Option<WardrobeCardInfo> {
+    let active_mp = active_target_metaped_type(tr);
+    let (live_hash, live_is_outfit) = hook::active_wardrobe_preview();
+    let preview_state_for = |h: u32, is_out: bool| -> u8 {
+        if !tr.wardrobe_live_preview {
+            0
+        } else if live_hash == h && live_is_outfit == is_out && h != 0 {
+            2
+        } else {
+            1
+        }
+    };
+
+    match action {
+        TrainerAction::EquipWardrobePart(item_hash, is_tattoo) => {
+            if is_tattoo {
+                let tat = eng::names::lookup_tattoo(item_hash)?;
+                let (p, s, pat) = parse_wardrobe_swatch(&tat.name, item_hash, true, false);
+                let (rig_badge, rig_fit_ok) = rig_fit_badge(&tat.gender, active_mp);
+                return Some(WardrobeCardInfo {
+                    emblem: WardrobeEmblem::Tattoo,
+                    dept_label: format!("TATTOO  •  {}", tat.zone.to_ascii_uppercase()),
+                    style_label: tat.slot.clone(),
+                    rig_badge,
+                    rig_fit_ok,
+                    swatch_primary: p,
+                    swatch_secondary: s,
+                    pattern_tag: pat,
+                    live_preview_state: preview_state_for(item_hash, false),
+                    controls_hint: "HOVER = 3D TRY-ON  •  ENTER = APPLY INK",
+                });
+            }
+            let wi = eng::names::lookup_wardrobe_item(item_hash)?;
+            let (emblem, dept) = slot_to_emblem_and_dept(&wi.slot, wi.cat_hash);
+            let style = extract_wardrobe_style(&wi.name);
+            let (p, s, pat) = parse_wardrobe_swatch(&wi.name, item_hash, false, false);
+            let (rig_badge, rig_fit_ok) = rig_fit_badge(&wi.gender, active_mp);
+            Some(WardrobeCardInfo {
+                emblem,
+                dept_label: format!("{dept}  •  {}", style.to_ascii_uppercase()),
+                style_label: style,
+                rig_badge,
+                rig_fit_ok,
+                swatch_primary: p,
+                swatch_secondary: s,
+                pattern_tag: pat,
+                live_preview_state: preview_state_for(item_hash, false),
+                controls_hint: "HOVER = 3D TRY-ON  •  ENTER = KEEP  •  ←/→ = VARIANT",
+            })
+        }
+        TrainerAction::ApplyNamedOutfit(outfit_hash) => {
+            let entry = eng::names::lookup_outfit_entry(outfit_hash);
+            let (name, gender) = entry
+                .map(|e| (e.name, e.gender))
+                .unwrap_or_else(|| (format!("Outfit 0x{outfit_hash:08X}"), "U".to_owned()));
+            let (p, s, pat) = parse_wardrobe_swatch(&name, outfit_hash, false, true);
+            let (rig_badge, rig_fit_ok) = rig_fit_badge(&gender, active_mp);
+            Some(WardrobeCardInfo {
+                emblem: WardrobeEmblem::Outfit,
+                dept_label: "FULL OUTFIT  •  COMPLETE LOOK".to_owned(),
+                style_label: "Story / NPC Preset".to_owned(),
+                rig_badge,
+                rig_fit_ok,
+                swatch_primary: p,
+                swatch_secondary: s,
+                pattern_tag: pat,
+                live_preview_state: preview_state_for(outfit_hash, true),
+                controls_hint: "HOVER = 3D TRY-ON  •  ENTER = APPLY OUTFIT",
+            })
+        }
+        TrainerAction::EquippedPartAction(item_hash, cat_hash) => {
+            if let Some(wi) = eng::names::lookup_wardrobe_item(item_hash) {
+                let (emblem, dept) = slot_to_emblem_and_dept(&wi.slot, wi.cat_hash);
+                let style = extract_wardrobe_style(&wi.name);
+                let (p, s, pat) = parse_wardrobe_swatch(&wi.name, item_hash, false, false);
+                let (rig_badge, rig_fit_ok) = rig_fit_badge(&wi.gender, active_mp);
+                Some(WardrobeCardInfo {
+                    emblem,
+                    dept_label: format!("WORN {dept}  •  {}", style.to_ascii_uppercase()),
+                    style_label: style,
+                    rig_badge,
+                    rig_fit_ok,
+                    swatch_primary: p,
+                    swatch_secondary: s,
+                    pattern_tag: pat,
+                    live_preview_state: 2,
+                    controls_hint: "ENTER/→ = NEXT VARIANT  •  ← = REMOVE SLOT",
+                })
+            } else if let Some(tat) = eng::names::lookup_tattoo(item_hash) {
+                let (p, s, pat) = parse_wardrobe_swatch(&tat.name, item_hash, true, false);
+                Some(WardrobeCardInfo {
+                    emblem: WardrobeEmblem::Tattoo,
+                    dept_label: format!("WORN TATTOO  •  {}", tat.zone.to_ascii_uppercase()),
+                    style_label: tat.slot,
+                    rig_badge: "EQUIPPED ON PED".to_owned(),
+                    rig_fit_ok: true,
+                    swatch_primary: p,
+                    swatch_secondary: s,
+                    pattern_tag: pat,
+                    live_preview_state: 2,
+                    controls_hint: "← = REMOVE TATTOO SLOT",
+                })
+            } else {
+                let (p, s, pat) = parse_wardrobe_swatch("", item_hash ^ cat_hash, false, false);
+                Some(WardrobeCardInfo {
+                    emblem: WardrobeEmblem::Top,
+                    dept_label: format!("WORN PART  •  CAT 0x{cat_hash:08X}"),
+                    style_label: "Live MetaPed Item".to_owned(),
+                    rig_badge: "EQUIPPED ON PED".to_owned(),
+                    rig_fit_ok: true,
+                    swatch_primary: p,
+                    swatch_secondary: s,
+                    pattern_tag: pat,
+                    live_preview_state: 2,
+                    controls_hint: "ENTER/→ = NEXT VARIANT  •  ← = REMOVE SLOT",
+                })
+            }
+        }
+        _ => None,
+    }
+}
+
+fn dept_slots_table(dept: u8) -> &'static [(&'static str, &'static str, u32)] {
+    match dept {
+        0 => TOPS_SLOTS,
+        1 => BOTTOMS_SLOTS,
+        2 => HEADWEAR_SLOTS,
+        3 => FOOTWEAR_SLOTS,
+        _ => TOPS_SLOTS,
+    }
+}
+
+fn dept_allowed_slots(dept: u8) -> &'static [&'static str] {
+    match dept {
+        0 => &["tshirts", "shirts", "tanktops", "jackets", "sweatshirts", "dress"],
+        1 => &["pants", "shorts", "skirts", "underwear"],
+        2 => &["hats", "shades", "masks"],
+        3 => &["shoes", "bags", "watches", "gloves"],
+        _ => &[],
+    }
+}
+
+fn collect_styles_for(items: &[eng::names::WardrobeItemEntry]) -> Vec<String> {
+    let mut counts = std::collections::HashMap::<String, usize>::new();
+    for it in items {
+        let st = extract_wardrobe_style(&it.name);
+        if !st.is_empty() {
+            *counts.entry(st).or_insert(0) += 1;
+        }
+    }
+    let mut list: Vec<(String, usize)> = counts.into_iter().collect();
+    list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    list.into_iter().take(24).map(|(s, _)| s).collect()
+}
+
+fn filtered_dept_items(
+    tr: &TrainerUiState,
+    dept: u8,
+) -> (Vec<String>, Vec<eng::names::WardrobeItemEntry>) {
+    let gcode = effective_wardrobe_gender_code_for_state(tr);
+    let table = dept_slots_table(dept);
+    let allowed = dept_allowed_slots(dept);
+    let (slot_idx, style_idx) = match dept {
+        0 => (tr.tops_slot_idx, tr.tops_style_idx),
+        1 => (tr.bottoms_slot_idx, tr.bottoms_style_idx),
+        2 => (tr.headwear_slot_idx, tr.headwear_style_idx),
+        _ => (tr.footwear_slot_idx, tr.footwear_style_idx),
+    };
+    let (_, slot_key, req_cat) = table.get(slot_idx).copied().unwrap_or(("", "", 0));
+    let mut base: Vec<eng::names::WardrobeItemEntry> =
+        eng::names::wardrobe_items_filtered(gcode, false)
+            .into_iter()
+            .filter(|it| {
+                if it.grooming {
+                    return false;
+                }
+                if slot_key.is_empty() {
+                    allowed.iter().any(|s| it.slot.eq_ignore_ascii_case(s))
+                } else {
+                    it.slot.eq_ignore_ascii_case(slot_key)
+                        && (req_cat == 0 || it.cat_hash == req_cat)
+                }
+            })
+            .collect();
+    let styles = collect_styles_for(&base);
+    if let Some(target_style) = style_idx.checked_sub(1).and_then(|i| styles.get(i)) {
+        base.retain(|it| extract_wardrobe_style(&it.name).eq_ignore_ascii_case(target_style));
+    }
+    base.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    (styles, base)
+}
+
+fn filtered_clothing_items_with_styles(
+    tr: &TrainerUiState,
+) -> (Vec<String>, Vec<eng::names::WardrobeItemEntry>) {
+    let gcode = effective_wardrobe_gender_code_for_state(tr);
+    let slot_key = CLOTHING_SLOTS
+        .get(tr.clothing_slot_idx)
+        .map(|s| s.1)
+        .unwrap_or("");
+    let mut base: Vec<eng::names::WardrobeItemEntry> =
+        eng::names::wardrobe_items_filtered(gcode, false)
+            .into_iter()
+            .filter(|it| {
+                !it.grooming && (slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
+            })
+            .collect();
+    let styles = collect_styles_for(&base);
+    if let Some(target_style) = tr
+        .clothing_style_idx
+        .checked_sub(1)
+        .and_then(|i| styles.get(i))
+    {
+        base.retain(|it| extract_wardrobe_style(&it.name).eq_ignore_ascii_case(target_style));
+    }
+    base.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    (styles, base)
+}
+
+fn filtered_grooming_items_with_styles(
+    tr: &TrainerUiState,
+) -> (Vec<String>, Vec<eng::names::WardrobeItemEntry>) {
+    let gcode = effective_wardrobe_gender_code_for_state(tr);
+    let slot_key = GROOMING_SLOTS
+        .get(tr.grooming_slot_idx)
+        .map(|s| s.1)
+        .unwrap_or("");
+    let mut base: Vec<eng::names::WardrobeItemEntry> =
+        eng::names::wardrobe_items_filtered(gcode, true)
+            .into_iter()
+            .filter(|it| slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
+            .collect();
+    let styles = collect_styles_for(&base);
+    if let Some(target_style) = tr
+        .grooming_style_idx
+        .checked_sub(1)
+        .and_then(|i| styles.get(i))
+    {
+        base.retain(|it| extract_wardrobe_style(&it.name).eq_ignore_ascii_case(target_style));
+    }
+    base.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    (styles, base)
+}
+
+fn filtered_outfits(tr: &TrainerUiState) -> Vec<(u32, String, String)> {
+    let col = OUTFIT_COLLECTIONS
+        .get(tr.outfit_collection_idx)
+        .map(|c| c.1)
+        .unwrap_or("auto");
+    let gcode = if col == "auto" {
+        effective_wardrobe_gender_code_for_state(tr)
+    } else {
+        col
+    };
+    eng::live_or_catalog_outfits()
+        .into_iter()
+        .filter(|(_, _, g)| eng::names::gender_matches(g, gcode))
+        .collect()
+}
+
+pub fn tattoo_zone_major_area(zone: &str) -> usize {
+    let lo = zone.to_ascii_lowercase();
+    if lo.contains("arm") || lo.contains("hand") || lo.contains("wrist") {
+        1 // Arms & Hands
+    } else if lo.contains("chest") || lo.contains("collar") || lo.contains("torso") || lo.contains("rib") || lo.contains("back") {
+        2 // Chest, Torso & Back
+    } else if lo.contains("leg") || lo.contains("ankle") || lo.contains("hip") || lo.contains("butt") {
+        3 // Legs, Hips & Ankles
+    } else if lo.contains("head") || lo.contains("face") || lo.contains("neck") {
+        4 // Head, Face & Neck
+    } else {
+        5 // Misc
+    }
+}
+
+fn collect_tattoo_zones_for_area(area_idx: usize) -> Vec<String> {
     let mut zones: Vec<String> = Vec::new();
     for t in eng::names::tattoos() {
-        if !t.zone.is_empty() && !zones.iter().any(|z| z == &t.zone) {
+        if !t.zone.is_empty()
+            && (area_idx == 0 || tattoo_zone_major_area(&t.zone) == area_idx)
+            && !zones.iter().any(|z| z == &t.zone)
+        {
             zones.push(t.zone);
         }
     }
@@ -1021,57 +1675,13 @@ fn collect_tattoo_zones() -> Vec<String> {
     zones
 }
 
-fn filtered_clothing_items(tr: &TrainerUiState) -> Vec<eng::names::WardrobeItemEntry> {
-    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
-    let slot_key = CLOTHING_SLOTS
-        .get(tr.clothing_slot_idx)
-        .map(|s| s.1)
-        .unwrap_or("");
-    let mut list: Vec<eng::names::WardrobeItemEntry> = eng::names::wardrobe_items_filtered(gcode, false)
-        .into_iter()
-        .filter(|it| {
-            !it.grooming && (slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
-        })
-        .collect();
-    list.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.item_hash.cmp(&b.item_hash))
-    });
-    list
-}
-
-fn filtered_grooming_items(tr: &TrainerUiState) -> Vec<eng::names::WardrobeItemEntry> {
-    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
-    let slot_key = GROOMING_SLOTS
-        .get(tr.grooming_slot_idx)
-        .map(|s| s.1)
-        .unwrap_or("");
-    let mut list: Vec<eng::names::WardrobeItemEntry> = eng::names::wardrobe_items_filtered(gcode, true)
-        .into_iter()
-        .filter(|it| slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
-        .collect();
-    list.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-            .then_with(|| a.item_hash.cmp(&b.item_hash))
-    });
-    list
-}
-
-fn filtered_outfits(tr: &TrainerUiState) -> Vec<(u32, String, String)> {
-    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
-    eng::live_or_catalog_outfits()
-        .into_iter()
-        .filter(|(_, _, g)| eng::names::gender_matches(g, gcode))
-        .collect()
+fn collect_all_tattoo_zones() -> Vec<String> {
+    collect_tattoo_zones_for_area(0)
 }
 
 fn filtered_tattoos(tr: &TrainerUiState) -> (Vec<String>, Vec<eng::names::TattooEntry>) {
-    let zones = collect_tattoo_zones();
-    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
+    let zones = collect_tattoo_zones_for_area(tr.tattoo_area_idx);
+    let gcode = effective_wardrobe_gender_code_for_state(tr);
     let active_zone = tr
         .tattoo_zone_idx
         .checked_sub(1)
@@ -1081,6 +1691,7 @@ fn filtered_tattoos(tr: &TrainerUiState) -> (Vec<String>, Vec<eng::names::Tattoo
         .into_iter()
         .filter(|t| {
             eng::names::gender_matches(&t.gender, gcode)
+                && (tr.tattoo_area_idx == 0 || tattoo_zone_major_area(&t.zone) == tr.tattoo_area_idx)
                 && active_zone.map(|z| t.zone == z).unwrap_or(true)
         })
         .collect();
@@ -1091,6 +1702,190 @@ fn filtered_tattoos(tr: &TrainerUiState) -> (Vec<String>, Vec<eng::names::Tattoo
             .then_with(|| a.item_hash.cmp(&b.item_hash))
     });
     (zones, list)
+}
+
+fn count_dept_items(tr: &TrainerUiState, dept: u8) -> usize {
+    let gcode = effective_wardrobe_gender_code_for_state(tr);
+    let allowed = dept_allowed_slots(dept);
+    eng::names::wardrobe_items_filtered(gcode, false)
+        .into_iter()
+        .filter(|it| !it.grooming && allowed.iter().any(|s| it.slot.eq_ignore_ascii_case(s)))
+        .count()
+}
+
+fn build_wardrobe_dept_rows(tr: &TrainerUiState, dept: u8) -> Vec<MenuItem> {
+    let (styles, items) = filtered_dept_items(tr, dept);
+    let total = items.len();
+    let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
+    let (slot_idx, style_idx, raw_page) = match dept {
+        0 => (tr.tops_slot_idx, tr.tops_style_idx, tr.tops_page),
+        1 => (tr.bottoms_slot_idx, tr.bottoms_style_idx, tr.bottoms_page),
+        2 => (tr.headwear_slot_idx, tr.headwear_style_idx, tr.headwear_page),
+        _ => (tr.footwear_slot_idx, tr.footwear_style_idx, tr.footwear_page),
+    };
+    let page = raw_page.min(total_pages - 1);
+    let start = page * WARDROBE_PAGE_SIZE;
+    let end = (start + WARDROBE_PAGE_SIZE).min(total);
+    let table = dept_slots_table(dept);
+    let slot_lbl = table.get(slot_idx).map(|s| s.0).unwrap_or("All");
+    let style_lbl = if style_idx == 0 {
+        format!("All Styles ({})", styles.len())
+    } else {
+        styles
+            .get(style_idx - 1)
+            .cloned()
+            .unwrap_or_else(|| "All Styles".to_owned())
+    };
+    let g_lbl = WARDROBE_GENDERS
+        .get(tr.wardrobe_gender_idx)
+        .map(|g| g.0)
+        .unwrap_or("Strict Active Rig");
+
+    let mut rows = vec![
+        MenuItem::value(
+            "Category / Slot",
+            slot_lbl,
+            act(TrainerAction::CycleDeptSlot(dept)),
+            ApplyMode::LiveInstant,
+            "Segregated clothing slot filter (Left/Right or Enter to switch)",
+            format!("{total} rig-matched items in '{slot_lbl}'."),
+        ),
+        MenuItem::value(
+            "Style Sub-Filter",
+            style_lbl,
+            act(TrainerAction::CycleDeptStyle(dept)),
+            ApplyMode::LiveInstant,
+            "Narrow by exact garment cut/style (e.g. Beanie, Hoodie, Cargo, Sneakers, Bikini...)",
+            "Dynamically built from matching items in this slot.",
+        ),
+        MenuItem::value(
+            "Rig / Gender Segregation",
+            g_lbl,
+            act(TrainerAction::CycleWardrobeGender),
+            ApplyMode::LiveInstant,
+            "Strict Active Rig prevents male clothes from floating or clipping on Lucia!",
+            format!("Active Rig: {}", active_metaped_gender_label(tr)),
+        ),
+        MenuItem::toggle(
+            "Live 3D Hover Try-On Preview",
+            tr.wardrobe_live_preview,
+            act(TrainerAction::ToggleWardrobeLivePreview),
+            ApplyMode::LiveInstant,
+            "Scroll onto any item to preview it live on your character • Enter = Keep • Back = Revert",
+            "Debounced 220 ms so rapid scrolling stays smooth and crash-free.",
+        ),
+        MenuItem::value(
+            "Catalog Page",
+            format!("Page {} / {} ({total})", page + 1, total_pages),
+            act(TrainerAction::CycleDeptPage(dept)),
+            ApplyMode::LiveInstant,
+            "Left/Right or Enter to flip pages (20 items per page)",
+            "Fast pagination with instant live preview.",
+        ),
+    ];
+
+    // Department-specific quick clear & fit buttons right at the top!
+    match dept {
+        0 => {
+            rows.push(MenuItem::action_btn(
+                "Remove Top / Shirt",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_TOP)),
+                ApplyMode::Action,
+                "Clears equipped T-Shirt, Shirt, Tank Top or Sweatshirt cleanly",
+                "Zero clipping under jackets or bras.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Remove Jacket / Hoodie",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_JACKET)),
+                ApplyMode::Action,
+                "Clears outer Jacket, Hoodie or Vest while keeping inner shirt intact",
+                "Instant outer layer strip.",
+            ));
+        }
+        1 => {
+            rows.push(MenuItem::action_btn(
+                "Remove Bottoms (Pants/Shorts/Skirt)",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_BOTTOMS)),
+                ApplyMode::Action,
+                "Clears equipped Pants, Shorts or Skirt cleanly",
+                "Reveals swimwear/underwear cleanly.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Remove Bra / Upper Underwear",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_BRA)),
+                ApplyMode::Action,
+                "Clears inner Bra / Bikini Top if an outer shirt clips over it",
+                "Fixes chest clipping instantly.",
+            ));
+        }
+        2 => {
+            rows.push(MenuItem::action_btn(
+                "Remove Hat / Headwear",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_HAT)),
+                ApplyMode::Action,
+                "Takes off any equipped Hat, Beanie, Cap or Helmet & rebinds hair fit",
+                "Clean 1-click hat removal.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Remove Shades / Mask",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_SHADES)),
+                ApplyMode::Action,
+                "Clears Shades / Eyewear cleanly (use Fit & Worn Parts to clear Mask)",
+                "Quick face-accessory clear.",
+            ));
+        }
+        _ => {
+            rows.push(MenuItem::action_btn(
+                "Remove Footwear (Shoes & Boots)",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_FOOTWEAR)),
+                ApplyMode::Action,
+                "Clears both Boots and Sneakers categories cleanly",
+                "Barefoot mode.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Remove Bags & Backpacks",
+                act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_BAGS)),
+                ApplyMode::Action,
+                "Clears all 5 MetaPed bag & backpack slots cleanly",
+                "Removes duffels & straps.",
+            ));
+        }
+    }
+
+    rows.push(MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"));
+    for it in &items[start..end] {
+        let g = eng::names::normalize_gender_code(&it.gender);
+        let style = extract_wardrobe_style(&it.name);
+        let short_style = if style.len() > 14 {
+            &style[..14]
+        } else {
+            style.as_str()
+        };
+        rows.push(MenuItem::value(
+            &it.name,
+            format!("{g} • {short_style}"),
+            act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
+            ApplyMode::LiveInstant,
+            "Hover for live 3D try-on • Enter keeps item • Left/Right cycles color/texture variant",
+            format!(
+                "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
+                it.slot,
+                style,
+                eng::names::gender_label(&it.gender),
+                it.item_hash
+            ),
+        ));
+    }
+    if total == 0 {
+        rows.push(MenuItem::status(
+            "No items match this filter",
+            "0",
+            false,
+            "Reset Style Sub-Filter to All Styles or pick another Category",
+            "Strict rig filter prevents mismatched gender items from clipping.",
+        ));
+    }
+    rows
 }
 
 fn live_body_morph_value(tr: &TrainerUiState, expr_hash: u32) -> f32 {
@@ -3606,19 +4401,30 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let g_lbl = WARDROBE_GENDERS
                 .get(tr.wardrobe_gender_idx)
                 .map(|g| g.0)
-                .unwrap_or("Auto");
+                .unwrap_or("Strict Active Rig");
+            let tops_cnt = count_dept_items(tr, 0);
+            let bottoms_cnt = count_dept_items(tr, 1);
+            let headwear_cnt = count_dept_items(tr, 2);
+            let footwear_cnt = count_dept_items(tr, 3);
+            let fit_tag = if tr.wardrobe_smart_fit { "FIT ON" } else { "MANUAL" };
+            let prev_tag = if tr.wardrobe_live_preview { "3D PREVIEW" } else { "NO PREVIEW" };
+
             vec![
                 MenuItem::status(
-                    "Active Character & Studio",
+                    "Active Rig & Fitting Room",
                     format!(
-                        "{} • {} morphs • {} saved",
-                        active_metaped_gender_label(),
-                        w6.active_body_morph_overrides,
+                        "{} • {} • {} • {} saved",
+                        active_metaped_gender_label(tr),
+                        fit_tag,
+                        prev_tag,
                         saved_cnt
                     ),
                     total_wardrobe > 0,
-                    "All clothing, hair, tattoos, outfits & body morphs in one unified studio",
-                    "Changes apply live via native GTA VI MetaPed & expression pipelines.",
+                    "Segregated clothing departments, auto-fit anti-clip engine & live 3D hover try-on",
+                    format!(
+                        "Active body morph overrides: {} • Auto-detects Lucia/Jason rig cleanly.",
+                        w6.active_body_morph_overrides
+                    ),
                 ),
                 MenuItem::value(
                     "Styling Target",
@@ -3629,90 +4435,150 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Works for clothes, hair, tattoos, variations & 27-axis body sculpting!",
                 ),
                 MenuItem::value(
-                    "Gender Catalog Filter",
+                    "Rig / Gender Segregation",
                     g_lbl,
                     act(TrainerAction::CycleWardrobeGender),
                     ApplyMode::LiveInstant,
-                    "Auto-matches active character gender or lets you mix cross-gender parts",
-                    "Auto uses F+U for Lucia and M+U for Jason.",
+                    "Strict Active Rig shows ONLY Female+Unisex for Lucia and Male+Unisex for Jason",
+                    "Prevents floating male hats & oversized male shoulders on Lucia!",
                 ),
                 MenuItem::toggle(
-                    "Multi-Accessory Stack Mode",
-                    hook::metaped_stack_mode(),
-                    act(TrainerAction::ToggleMetaPedStackMode),
+                    "Live 3D Hover Try-On Preview",
+                    tr.wardrobe_live_preview,
+                    act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Layer hats, shades, masks, watches, bags & tattoos without kicking slots off",
-                    "Recommended ON for custom outfits.",
+                    "Scroll onto ANY shirt, hat, outfit, hairstyle or tattoo to preview it live on your character!",
+                    "Enter = Keep & Confirm • Left/Right = Color Variant • Back/Esc = Revert Preview.",
                 ),
-                MenuItem::divider("6 STUDIO CATEGORIES"),
+                MenuItem::toggle(
+                    "Smart Auto-Fit & Anti-Clip Engine",
+                    tr.wardrobe_smart_fit,
+                    act(TrainerAction::ToggleWardrobeSmartFit),
+                    ApplyMode::LiveInstant,
+                    "Clears conflicting under-layers (bra/old shirts/boots vs sneakers) + runs 2-pass expression fit rebind",
+                    "Recommended ON — fixes chest clipping, floating hats & loose shoulders!",
+                ),
+                MenuItem::toggle(
+                    "Layer Open Jackets Over Shirts",
+                    tr.wardrobe_jacket_layer,
+                    act(TrainerAction::ToggleWardrobeJacketLayer),
+                    ApplyMode::LiveInstant,
+                    "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
+                    "Pullover hoodies always clear bulky inner layers automatically.",
+                ),
+                MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
                 MenuItem::submenu_badge(
-                    "1. Clothing & Accessories",
+                    "1. Tops & Outerwear",
+                    SubmenuId::TrainerClothingTops,
+                    format!("{tops_cnt}"),
+                    tops_cnt > 0,
+                    ApplyMode::Action,
+                    "T-Shirts, Shirts & Blouses, Tank Tops, Jackets, Hoodies, Vests, Sweatshirts & Dresses",
+                    "Segregated by garment type + dynamic style sub-filter + live 3D hover preview.",
+                ),
+                MenuItem::submenu_badge(
+                    "2. Bottoms & Underwear",
+                    SubmenuId::TrainerClothingBottoms,
+                    format!("{bottoms_cnt}"),
+                    bottoms_cnt > 0,
+                    ApplyMode::Action,
+                    "Pants & Jeans, Shorts, Skirts, Bras & Bikini Tops, and Bottoms & Swimwear",
+                    "Cleanly separates Bras from Swim/Bottom underwear with 1-click anti-clip clear.",
+                ),
+                MenuItem::submenu_badge(
+                    "3. Headwear, Eyewear & Masks",
+                    SubmenuId::TrainerClothingHeadwear,
+                    format!("{headwear_cnt}"),
+                    headwear_cnt > 0,
+                    ApplyMode::Action,
+                    "Hats (Beanies, Caps, Bucket, Visors, Fedoras, Cowboy), Shades & Tactical Masks",
+                    "Uses native REPLACE + skull/hair fit rebind so hats sit cleanly on your head!",
+                ),
+                MenuItem::submenu_badge(
+                    "4. Footwear & Accessories",
+                    SubmenuId::TrainerClothingFootwear,
+                    format!("{footwear_cnt}"),
+                    footwear_cnt > 0,
+                    ApplyMode::Action,
+                    "Sneakers & Shoes, Boots, Backpacks, Duffel Bags, Watches & Gloves",
+                    "Boots & Sneakers cleanly exclude each other; Bags/Watches/Gloves stack cleanly!",
+                ),
+                MenuItem::submenu_badge(
+                    "5. All Clothing Catalog (Unified)",
                     SubmenuId::TrainerClothingBrowser,
                     format!("{total_wardrobe}"),
                     total_wardrobe > 0,
                     ApplyMode::Action,
-                    "Browse 17 clothing & accessory slots (Tops, Pants, Shoes, Hats, Shades, Bags...)",
-                    "Paginated 20/page browser with live color/texture variant cycling.",
+                    "Unified browser across all 17 clothing slots with Style Sub-Filter & Live 3D Preview",
+                    "Full catalog view with instant pagination & colorway cycling.",
                 ),
+                MenuItem::divider("OUTFITS, SALON, BODY & FIT STUDIO"),
                 MenuItem::submenu_badge(
-                    "2. Full Outfits & Saved Looks",
+                    "6. Full Outfits & Saved Looks",
                     SubmenuId::TrainerOutfitsManager,
                     format!("{saved_cnt} SAVED"),
                     saved_cnt > 0 || outfit_cnt > 0,
                     ApplyMode::Action,
-                    "Save/Load complete Outfit + Body JSON presets & browse 353+ Story Outfits",
-                    "Saves clothing items, base outfit, fat/muscle/height/scale & all 27 morphs!",
+                    "Save/Load Outfit+Body JSON presets & browse segregated Lucia / Jason / Unisex Outfits",
+                    "Live 3D hover preview works across all 353+ full outfits!",
                 ),
                 MenuItem::submenu_badge(
-                    "3. Hair, Beard & Grooming",
+                    "7. Hair, Beard & Grooming",
                     SubmenuId::TrainerGroomingStudio,
                     "SALON",
                     total_wardrobe > 0,
                     ApplyMode::Action,
-                    "593 Hairstyles, 322 Hair Colors, 128 Beards, Mustaches & Stubble",
-                    "Instant salon preview directly on your live character.",
+                    "593 Hairstyles, 322 Hair Colors, 128 Beards, Mustaches & Stubble with Style Sub-Filter",
+                    "Live 3D salon try-on • Auto-hides male facial hair on Lucia under Strict Rig.",
                 ),
                 MenuItem::submenu_badge(
-                    "4. Body Modification & Sculptor",
+                    "8. Tattoo Studio (By Area & Zone)",
+                    SubmenuId::TrainerTattooStudio,
+                    format!("{tat_cnt}"),
+                    tat_cnt > 0,
+                    ApplyMode::Action,
+                    "1,458 GTA VI Tattoos grouped into 5 Major Body Areas + 13 Exact Sub-Zones",
+                    "Live 3D hover preview + 1-click zone or full laser removal.",
+                ),
+                MenuItem::submenu_badge(
+                    "9. Body Modification & Sculptor",
                     SubmenuId::TrainerBodyStudio,
                     format!("{morph_cnt} AXES"),
                     morph_cnt > 0,
                     ApplyMode::LiveInstant,
                     "16 Official Body Shapes, Fat/Muscle/Height/Scale sliders & 27 Granular Morphs",
-                    "Drag sliders with mouse or use Left/Right — Lock Physique across cutscenes!",
+                    "Drag sliders with mouse or use Left/Right — Lock Physique across outfits!",
                 ),
                 MenuItem::submenu_badge(
-                    "5. Tattoo Studio",
-                    SubmenuId::TrainerTattooStudio,
-                    format!("{tat_cnt}"),
-                    tat_cnt > 0,
-                    ApplyMode::Action,
-                    "1,458 GTA VI Tattoos filtered by 13 Body Zones + 1-Click Zone/All Removal",
-                    "Stacks tattoos cleanly across arms, chest, back, neck, face & legs.",
-                ),
-                MenuItem::submenu_badge(
-                    "6. Equipped Parts & Variations",
+                    "10. Fit Adjustments & Worn Parts",
                     SubmenuId::TrainerEquippedParts,
                     format!("{}", equipped.len()),
-                    !equipped.is_empty(),
+                    !equipped.is_empty() || total_wardrobe > 0,
                     ApplyMode::Action,
-                    "Inspect live worn pieces, cycle color/texture variants, or remove any slot",
-                    "See exactly what your character is wearing right now.",
+                    "Rebind Clothing Fit Now, Quick-Clear Any Slot (15 groups) & inspect live worn items",
+                    "Auto-scans worn parts on open — Left removes any slot, Enter/Right cycles colors!",
                 ),
                 MenuItem::divider("QUICK WARDROBE ACTIONS"),
                 MenuItem::action_btn(
-                    "Randomize Full Wardrobe",
-                    act(TrainerAction::RandomizeWardrobeNow),
+                    "Rebind Clothing Fit & Morphs Now",
+                    act(TrainerAction::RebindWardrobeFitNow),
                     ApplyMode::Action,
-                    "Instantly rolls a fresh outfit seed for your character",
-                    "Fast inspiration button.",
+                    "Forces immediate 2-pass MetaPed expression & body-fit rebind on your active character",
+                    "Fixes any stiff shoulders, floating hats, or body-morph clipping instantly!",
                 ),
                 MenuItem::action_btn(
                     "Cycle Outfit Color / Texture Variants",
                     act(TrainerAction::CycleOutfitVariationsNow),
                     ApplyMode::Action,
                     "Steps colorways & textures across your currently equipped clothing",
-                    "Uses native CycleEquippedOutfitVariations.",
+                    "Preserves Smart Auto-Fit mode.",
+                ),
+                MenuItem::action_btn(
+                    "Randomize Full Wardrobe",
+                    act(TrainerAction::RandomizeWardrobeNow),
+                    ApplyMode::Action,
+                    "Instantly rolls a fresh outfit seed for your character",
+                    "Fast inspiration button.",
                 ),
                 MenuItem::action_btn(
                     "Steal Nearest NPC's Outfit",
@@ -3738,8 +4604,13 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ]
         }
 
+        SubmenuId::TrainerClothingTops => build_wardrobe_dept_rows(tr, 0),
+        SubmenuId::TrainerClothingBottoms => build_wardrobe_dept_rows(tr, 1),
+        SubmenuId::TrainerClothingHeadwear => build_wardrobe_dept_rows(tr, 2),
+        SubmenuId::TrainerClothingFootwear => build_wardrobe_dept_rows(tr, 3),
+
         SubmenuId::TrainerClothingBrowser => {
-            let items = filtered_clothing_items(tr);
+            let (styles, items) = filtered_clothing_items_with_styles(tr);
             let total = items.len();
             let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
             let page = tr.clothing_page.min(total_pages - 1);
@@ -3749,11 +4620,18 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 .get(tr.clothing_slot_idx)
                 .map(|s| s.0)
                 .unwrap_or("All Clothing");
+            let style_lbl = if tr.clothing_style_idx == 0 {
+                format!("All Styles ({})", styles.len())
+            } else {
+                styles
+                    .get(tr.clothing_style_idx - 1)
+                    .cloned()
+                    .unwrap_or_else(|| "All Styles".to_owned())
+            };
             let g_lbl = WARDROBE_GENDERS
                 .get(tr.wardrobe_gender_idx)
                 .map(|g| g.0)
-                .unwrap_or("Auto");
-            let stack_on = hook::metaped_stack_mode();
+                .unwrap_or("Strict Active Rig");
 
             let mut rows = vec![
                 MenuItem::value(
@@ -3762,23 +4640,31 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     act(TrainerAction::CycleClothingSlot),
                     ApplyMode::LiveInstant,
                     "Filter across 17 clothing & accessory slots (T-Shirts, Jackets, Pants, Shoes...)",
-                    format!("{total} matching items in current slot & gender filter."),
+                    format!("{total} rig-matched items in current slot."),
                 ),
                 MenuItem::value(
-                    "Gender Filter",
+                    "Style Sub-Filter",
+                    style_lbl,
+                    act(TrainerAction::CycleDeptStyle(4)),
+                    ApplyMode::LiveInstant,
+                    "Filter by exact garment style (Beanie, Hoodie, Cargo, Sneakers, Bikini...)",
+                    "Dynamically grouped from active slot.",
+                ),
+                MenuItem::value(
+                    "Rig / Gender Segregation",
                     g_lbl,
                     act(TrainerAction::CycleWardrobeGender),
                     ApplyMode::LiveInstant,
-                    "Auto (Active Ped) | M+U | F+U | Male | Female | Unisex | All",
-                    "Resets to page 1 when changed.",
+                    "Strict Active Rig prevents cross-gender clipping on Lucia & Jason",
+                    format!("Active Rig: {}", active_metaped_gender_label(tr)),
                 ),
                 MenuItem::toggle(
-                    "Stack With Existing Clothes",
-                    stack_on,
-                    act(TrainerAction::ToggleMetaPedStackMode),
+                    "Live 3D Hover Try-On Preview",
+                    tr.wardrobe_live_preview,
+                    act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "ON = Layer accessories/items cleanly | OFF = Standard slot replacement",
-                    "Great for layering glasses, hats, bags, masks & jewelry.",
+                    "Scroll onto any item to preview live on your character • Enter = Keep • Back = Revert",
+                    "Debounced 220 ms for smooth browsing.",
                 ),
                 MenuItem::value(
                     "Catalog Page",
@@ -3789,29 +4675,27 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Instant pagination across all 9,987 GTA VI wardrobe items.",
                 ),
             ];
-            if tr.last_equipped_item != 0 {
-                let last_name = eng::names::lookup_wardrobe_item(tr.last_equipped_item)
-                    .map(|e| e.name)
-                    .unwrap_or_else(|| format!("0x{:08X}", tr.last_equipped_item));
-                rows.push(MenuItem::action_btn(
-                    "Cycle Color / Texture of Last Equipped Item",
-                    act(TrainerAction::CycleLastEquippedVariant),
-                    ApplyMode::Action,
-                    "Steps through texture/color variations for the item you just put on",
-                    format!("Active item: {last_name} (Variant #{})", tr.last_equipped_var_idx + 1),
-                ));
-            }
-            rows.push(MenuItem::divider("CLICK / ENTER TO EQUIP"));
+            rows.push(MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"));
             for it in &items[start..end] {
-                let badge_g = eng::names::gender_label(&it.gender);
-                rows.push(MenuItem::action_btn(
+                let g = eng::names::normalize_gender_code(&it.gender);
+                let style = extract_wardrobe_style(&it.name);
+                let short_style = if style.len() > 14 {
+                    &style[..14]
+                } else {
+                    style.as_str()
+                };
+                rows.push(MenuItem::value(
                     &it.name,
-                    act(TrainerAction::EquipWardrobePart(it.item_hash, stack_on)),
-                    ApplyMode::Action,
-                    "Equips clothing item live onto your target ped",
+                    format!("{g} • {short_style}"),
+                    act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
+                    ApplyMode::LiveInstant,
+                    "Hover for live 3D try-on • Enter keeps item • Left/Right cycles colorway",
                     format!(
-                        "Slot: {} • {} • Hash: 0x{:08X}",
-                        it.slot, badge_g, it.item_hash
+                        "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
+                        it.slot,
+                        style,
+                        eng::names::gender_label(&it.gender),
+                        it.item_hash
                     ),
                 ));
             }
@@ -3820,7 +4704,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "No items match this filter",
                     "0",
                     false,
-                    "Try switching Gender Filter to All Genders or picking another Slot",
+                    "Try resetting Style Sub-Filter to All Styles or picking another Slot",
                     "names.json catalog filter returned 0 items.",
                 ));
             }
@@ -3835,10 +4719,10 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let page = tr.outfit_page.min(total_pages - 1);
             let start = page * WARDROBE_PAGE_SIZE;
             let end = (start + WARDROBE_PAGE_SIZE).min(total);
-            let g_lbl = WARDROBE_GENDERS
-                .get(tr.wardrobe_gender_idx)
-                .map(|g| g.0)
-                .unwrap_or("Auto");
+            let col_lbl = OUTFIT_COLLECTIONS
+                .get(tr.outfit_collection_idx)
+                .map(|c| c.0)
+                .unwrap_or("Active Rig Match");
 
             let mut rows = vec![
                 MenuItem::divider("SAVED OUTFIT & BODY PRESETS"),
@@ -3856,7 +4740,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "None Yet",
                     false,
                     "Click 'Save Current Outfit & Body Preset' above to create Look_01",
-                    "Tip: Visit 'Equipped Parts' -> Inspect once before saving to capture every layered piece.",
+                    "Tip: Visit 'Fit Adjustments & Worn Parts' once before saving to capture every piece.",
                 ));
             } else {
                 for (idx, name) in saved.iter().enumerate() {
@@ -3870,14 +4754,25 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ));
                 }
             }
-            rows.push(MenuItem::divider("FULL GTA VI OUTFITS (STORY & NPC)"));
+            rows.push(MenuItem::divider("SEGREGATED FULL GTA VI OUTFITS"));
             rows.push(MenuItem::value(
-                "Gender Filter",
-                g_lbl,
-                act(TrainerAction::CycleWardrobeGender),
+                "Outfit Collection",
+                col_lbl,
+                act(TrainerAction::CycleOutfitCollection),
                 ApplyMode::LiveInstant,
-                "Filter full MetaPed outfits by gender",
-                format!("{total} full outfits available."),
+                "Active Rig Match | Lucia (Female) | Jason (Male) | Unisex Shared | All Outfits",
+                format!(
+                    "{total} outfits in '{col_lbl}' • Active Rig: {}.",
+                    active_metaped_gender_label(tr)
+                ),
+            ));
+            rows.push(MenuItem::toggle(
+                "Live 3D Hover Try-On Preview",
+                tr.wardrobe_live_preview,
+                act(TrainerAction::ToggleWardrobeLivePreview),
+                ApplyMode::LiveInstant,
+                "Scroll onto any full outfit to preview it live on your character • Enter = Keep",
+                "Press Back/Esc to cleanly revert unconfirmed outfit previews!",
             ));
             rows.push(MenuItem::value(
                 "Outfits Page",
@@ -3885,16 +4780,23 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 act(TrainerAction::CycleOutfitPage),
                 ApplyMode::LiveInstant,
                 "Left/Right or Enter to flip pages",
-                "Browse all 353+ named GTA VI outfits.",
+                "Browse all 353+ segregated GTA VI outfits.",
             ));
             for (h, name, gender) in &outfits[start..end] {
-                rows.push(MenuItem::action_btn(
+                let g = eng::names::normalize_gender_code(gender);
+                let g_badge = match g {
+                    "F" => "Lucia [F]",
+                    "M" => "Jason [M]",
+                    _ => "Unisex [U]",
+                };
+                rows.push(MenuItem::value(
                     name,
+                    g_badge,
                     act(TrainerAction::ApplyNamedOutfit(*h)),
-                    ApplyMode::Action,
-                    "Applies this full MetaPed outfit directly onto your character",
+                    ApplyMode::LiveInstant,
+                    "Hover for live 3D outfit try-on • Enter confirms & keeps full outfit",
                     format!(
-                        "Gender: {} • Handle: 0x{:08X}",
+                        "Collection: {} • Handle: 0x{:08X}",
                         eng::names::gender_label(gender),
                         h
                     ),
@@ -3904,7 +4806,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
         }
 
         SubmenuId::TrainerGroomingStudio => {
-            let items = filtered_grooming_items(tr);
+            let (styles, items) = filtered_grooming_items_with_styles(tr);
             let total = items.len();
             let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
             let page = tr.grooming_page.min(total_pages - 1);
@@ -3914,26 +4816,57 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 .get(tr.grooming_slot_idx)
                 .map(|s| s.0)
                 .unwrap_or("All Grooming");
+            let style_lbl = if tr.grooming_style_idx == 0 {
+                format!("All Styles ({})", styles.len())
+            } else {
+                styles
+                    .get(tr.grooming_style_idx - 1)
+                    .cloned()
+                    .unwrap_or_else(|| "All Styles".to_owned())
+            };
             let g_lbl = WARDROBE_GENDERS
                 .get(tr.wardrobe_gender_idx)
                 .map(|g| g.0)
-                .unwrap_or("Auto");
+                .unwrap_or("Strict Active Rig");
             let mut rows = vec![
                 MenuItem::value(
                     "Grooming Category",
                     slot_lbl,
                     act(TrainerAction::CycleGroomingSlot),
                     ApplyMode::LiveInstant,
-                    "All Grooming | Hairstyles | Hair Colors | Beards | Mustaches | Stubble",
-                    format!("{total} salon items matching filter."),
+                    "All Grooming | Hairstyles | Hair Colors (322) | Beards | Mustaches | Stubble",
+                    format!("{total} rig-matched salon items."),
                 ),
                 MenuItem::value(
-                    "Gender Filter",
+                    "Style Sub-Filter",
+                    style_lbl,
+                    act(TrainerAction::CycleDeptStyle(5)),
+                    ApplyMode::LiveInstant,
+                    "Filter by cut or dye family (Ponytail, Long, Bun, Bob, Blonde, Dyed, Goatee...)",
+                    "Dynamically grouped for fast salon browsing.",
+                ),
+                MenuItem::value(
+                    "Rig / Gender Segregation",
                     g_lbl,
                     act(TrainerAction::CycleWardrobeGender),
                     ApplyMode::LiveInstant,
-                    "Auto-matches Lucia/Jason or lets you test any style",
-                    "Switch to All Genders to browse every hairstyle & beard.",
+                    "Strict Active Rig keeps Lucia hairstyles & Jason beards cleanly separated",
+                    format!("Active Rig: {}", active_metaped_gender_label(tr)),
+                ),
+                MenuItem::toggle(
+                    "Live 3D Salon Hover Preview",
+                    tr.wardrobe_live_preview,
+                    act(TrainerAction::ToggleWardrobeLivePreview),
+                    ApplyMode::LiveInstant,
+                    "Hover any hairstyle, dye or beard to preview it live on your character!",
+                    "Enter = Keep • Left/Right = Shade/Variant • Back = Revert.",
+                ),
+                MenuItem::action_btn(
+                    "Remove Facial Hair (Clean Shave)",
+                    act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_FACIAL_HAIR)),
+                    ApplyMode::Action,
+                    "Clears Beard, Mustache & Stubble categories atomically",
+                    "Instant clean-shaven look.",
                 ),
                 MenuItem::value(
                     "Salon Page",
@@ -3943,17 +4876,26 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Left/Right or Enter to flip pages (20 per page)",
                     "Instant salon browsing.",
                 ),
-                MenuItem::divider("CLICK / ENTER TO APPLY STYLE"),
+                MenuItem::divider("HOVER = LIVE 3D SALON PREVIEW • ENTER = KEEP"),
             ];
             for it in &items[start..end] {
-                rows.push(MenuItem::action_btn(
+                let g = eng::names::normalize_gender_code(&it.gender);
+                let style = extract_wardrobe_style(&it.name);
+                let short_style = if style.len() > 14 {
+                    &style[..14]
+                } else {
+                    style.as_str()
+                };
+                rows.push(MenuItem::value(
                     &it.name,
+                    format!("{g} • {short_style}"),
                     act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
-                    ApplyMode::Action,
-                    "Applies hairstyle, hair color, or facial hair live",
+                    ApplyMode::LiveInstant,
+                    "Hover for live 3D salon preview • Enter keeps style • Left/Right cycles shade",
                     format!(
-                        "Slot: {} • {} • Hash: 0x{:08X}",
+                        "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
                         it.slot,
+                        style,
                         eng::names::gender_label(&it.gender),
                         it.item_hash
                     ),
@@ -4111,35 +5053,43 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let page = tr.tattoo_page.min(total_pages - 1);
             let start = page * WARDROBE_PAGE_SIZE;
             let end = (start + WARDROBE_PAGE_SIZE).min(total);
+            let area_lbl = TATTOO_MAJOR_AREAS
+                .get(tr.tattoo_area_idx)
+                .copied()
+                .unwrap_or("All Body Areas");
             let zone_lbl = if tr.tattoo_zone_idx == 0 {
-                "All Zones".to_owned()
+                format!("All Zones ({})", zones.len())
             } else {
                 zones
                     .get(tr.tattoo_zone_idx - 1)
                     .cloned()
                     .unwrap_or_else(|| "All Zones".to_owned())
             };
-            let g_lbl = WARDROBE_GENDERS
-                .get(tr.wardrobe_gender_idx)
-                .map(|g| g.0)
-                .unwrap_or("Auto");
 
             let mut rows = vec![
                 MenuItem::value(
-                    "Tattoo Body Zone",
+                    "Major Body Area",
+                    area_lbl,
+                    act(TrainerAction::CycleTattooArea),
+                    ApplyMode::LiveInstant,
+                    "Arms & Hands | Chest, Torso & Back | Legs, Hips & Ankles | Head, Face & Neck | Misc",
+                    format!("{total} tattoos in '{area_lbl}'."),
+                ),
+                MenuItem::value(
+                    "Exact Tattoo Sub-Zone",
                     zone_lbl.clone(),
                     act(TrainerAction::CycleTattooZone),
                     ApplyMode::LiveInstant,
-                    "Filter 1,458 tattoos across 13 GTA VI body zones",
-                    format!("{total} tattoos in '{zone_lbl}'."),
+                    "Drill down to exact Left/Right arm, chest, back, neck, face or leg sub-zones",
+                    "Filtered cleanly to the active Major Body Area.",
                 ),
-                MenuItem::value(
-                    "Gender Filter",
-                    g_lbl,
-                    act(TrainerAction::CycleWardrobeGender),
+                MenuItem::toggle(
+                    "Live 3D Ink Hover Preview",
+                    tr.wardrobe_live_preview,
+                    act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Auto-matches active character gender or browses all tattoos",
-                    "Resets to page 1 when changed.",
+                    "Scroll onto any tattoo to preview the ink live on your character • Enter = Keep",
+                    "Press Back/Esc to undo unconfirmed ink preview.",
                 ),
                 MenuItem::value(
                     "Tattoo Page",
@@ -4153,8 +5103,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Remove Tattoos in Selected Zone",
                     act(TrainerAction::RemoveActiveTattooZone),
                     ApplyMode::Action,
-                    "Clears ink only from the selected body zone (or all zones if 'All Zones')",
-                    "Safe category-targeted removal.",
+                    "Clears ink only from the selected sub-zone / body area",
+                    "Safe category-targeted laser removal.",
                 ),
                 MenuItem::action_btn(
                     "Remove All Tattoos",
@@ -4163,19 +5113,23 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "1-click laser removal of every tattoo on your target character",
                     "Clean slate.",
                 ),
-                MenuItem::divider("CLICK / ENTER TO APPLY TATTOO"),
+                MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = APPLY TATTOO"),
             ];
             for t in &list[start..end] {
-                rows.push(MenuItem::action_btn(
+                rows.push(MenuItem::value(
                     &t.name,
+                    &t.zone,
                     act(TrainerAction::EquipWardrobePart(t.item_hash, true)),
-                    ApplyMode::Action,
-                    "Stacks this tattoo cleanly onto your target character",
+                    ApplyMode::LiveInstant,
+                    "Hover for live 3D ink preview • Enter applies & stacks tattoo cleanly",
                     format!(
-                        "Zone: {} ({}) • {} • Hash: 0x{:08X}",
+                        "Area: {} • Sub-Zone: {} ({}) • Hash: 0x{:08X}",
+                        TATTOO_MAJOR_AREAS
+                            .get(tattoo_zone_major_area(&t.zone))
+                            .copied()
+                            .unwrap_or("Misc"),
                         t.zone,
                         t.slot,
-                        eng::names::gender_label(&t.gender),
                         t.item_hash
                     ),
                 ));
@@ -4190,21 +5144,68 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             } else {
                 "Player"
             };
+            let clear_lbl = QUICK_CLEAR_SLOTS
+                .get(tr.quick_clear_slot_idx)
+                .map(|s| s.0)
+                .unwrap_or("Hat / Headwear");
+            let clear_group = QUICK_CLEAR_SLOTS
+                .get(tr.quick_clear_slot_idx)
+                .map(|s| s.1)
+                .unwrap_or(0);
             let mut rows = vec![
+                MenuItem::divider("WEARABLE FIT & ADJUSTMENT CONTROLS"),
                 MenuItem::value(
-                    "Inspect Target",
+                    "Inspect / Adjust Target",
                     target_lbl,
                     act(TrainerAction::ToggleWardrobeTargetNpc),
                     ApplyMode::LiveInstant,
-                    "Inspect equipped clothing slots on Player or Nearest NPC",
-                    "Click 'Scan Equipped Parts Now' below to refresh.",
+                    "Inspect & adjust clothing fit on Player or Nearest NPC",
+                    "Auto-scans worn parts when switching targets or opening this page.",
                 ),
                 MenuItem::action_btn(
-                    "Scan Equipped Parts Now",
+                    "Rebind Clothing Fit & Morphs Now",
+                    act(TrainerAction::RebindWardrobeFitNow),
+                    ApplyMode::Action,
+                    "Forces immediate 2-pass MetaPed expression + body skeleton rebind on target ped",
+                    "Instantly snaps loose collars, floating hats & morphed bodies into clean alignment!",
+                ),
+                MenuItem::toggle(
+                    "Smart Auto-Fit & Anti-Clip Engine",
+                    tr.wardrobe_smart_fit,
+                    act(TrainerAction::ToggleWardrobeSmartFit),
+                    ApplyMode::LiveInstant,
+                    "Auto-clears conflicting under-layers (bra/old tops/boots vs sneakers) + REPLACE mode",
+                    "Keep ON for zero chest/shoulder clipping.",
+                ),
+                MenuItem::toggle(
+                    "Layer Open Jackets Over Shirts",
+                    tr.wardrobe_jacket_layer,
+                    act(TrainerAction::ToggleWardrobeJacketLayer),
+                    ApplyMode::LiveInstant,
+                    "ON = Keep inner T-shirt/tank under open jackets | OFF = Clean single-layer replace",
+                    "Closed hoodies always clean inner tops automatically.",
+                ),
+                MenuItem::value(
+                    "Quick-Clear Slot Selector",
+                    clear_lbl,
+                    act(TrainerAction::CycleQuickClearSlot),
+                    ApplyMode::LiveInstant,
+                    "Left/Right selects any of 15 wearable groups; click button below to remove it cleanly",
+                    "Hat, Shades, Mask, Jacket, Top, Bra, Bottoms, Dress, Footwear, Bags, Watch, Gloves...",
+                ),
+                MenuItem::action_btn(
+                    &format!("Remove Selected Slot ({clear_lbl})"),
+                    act(TrainerAction::ClearSlotGroupNow(clear_group)),
+                    ApplyMode::Action,
+                    "Atomically removes the selected slot group & rebinds clothing fit",
+                    "Instant targeted anti-clip fix without stripping your whole outfit.",
+                ),
+                MenuItem::action_btn(
+                    "Rescan Live Worn Parts",
                     act(TrainerAction::InspectEquippedPartsNow),
                     ApplyMode::Action,
                     "Reads live MetaPed component table directly from the active ped",
-                    "Populates every worn clothing, hair, accessory & tattoo slot below.",
+                    "Refreshes every worn clothing, hair, accessory & tattoo item below.",
                 ),
                 MenuItem::action_btn(
                     "Cycle All Outfit Variations",
@@ -4213,15 +5214,15 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Steps textures/colors across all currently worn outfit pieces",
                     "Quick colorway refresh.",
                 ),
-                MenuItem::divider("WORN PARTS (ENTER=VARIANT • LEFT=REMOVE)"),
+                MenuItem::divider("WORN PARTS (ENTER/→=COLOR • ←=REMOVE)"),
             ];
             if parts.is_empty() {
                 rows.push(MenuItem::status(
                     "No scanned parts cached yet",
                     "SCAN",
                     false,
-                    "Press Enter on 'Scan Equipped Parts Now' above while in-world",
-                    "Once scanned, you can remove individual slots or cycle item variants!",
+                    "Click 'Rescan Live Worn Parts' above while in-world",
+                    "Once scanned, you can remove individual slots or cycle item colorways!",
                 ));
             } else {
                 for p in parts.iter().take(48) {
@@ -4234,7 +5235,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     };
                     rows.push(MenuItem::value(
                         &name,
-                        "Enter=Var | Left=Rem",
+                        "→Var | ←Rem",
                         act(TrainerAction::EquippedPartAction(p.item_hash, p.category_hash)),
                         ApplyMode::Action,
                         "Enter/Right cycles item variation; Left removes this clothing category",
@@ -6351,7 +7352,7 @@ pub fn execute_trainer_action(
             return Some((if on { "6-Star Chaos Lock ON!".into() } else { "6-Star Lock OFF".into() }, true));
         }
 
-        // --- Wardrobe & Body Modification Studio (v1.6.1) ---
+        // --- Wardrobe & Body Modification Studio (v1.6.1 / v1.6.2 Segregated + Live Preview) ---
         ToggleWardrobeTargetNpc => {
             tr.wardrobe_nearest_npc = !tr.wardrobe_nearest_npc;
             if eng::status().attached {
@@ -6370,14 +7371,130 @@ pub fn execute_trainer_action(
         }
         CycleWardrobeGender => {
             tr.wardrobe_gender_idx = step_idx(tr.wardrobe_gender_idx, WARDROBE_GENDERS.len(), delta);
+            tr.tops_page = 0;
+            tr.tops_style_idx = 0;
+            tr.bottoms_page = 0;
+            tr.bottoms_style_idx = 0;
+            tr.headwear_page = 0;
+            tr.headwear_style_idx = 0;
+            tr.footwear_page = 0;
+            tr.footwear_style_idx = 0;
             tr.clothing_page = 0;
+            tr.clothing_style_idx = 0;
             tr.grooming_page = 0;
+            tr.grooming_style_idx = 0;
             tr.outfit_page = 0;
             tr.tattoo_page = 0;
+            let raw = WARDROBE_GENDERS[tr.wardrobe_gender_idx].1;
+            let allow_cross = raw == "all" || raw == "m" || raw == "f";
+            hook::set_wardrobe_fit_settings(tr.wardrobe_smart_fit, tr.wardrobe_jacket_layer, allow_cross);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
+                    smart_fit: tr.wardrobe_smart_fit,
+                    jacket_layer_over_top: tr.wardrobe_jacket_layer,
+                    allow_cross_gender: allow_cross,
+                });
+            }
             return Some((
-                format!("Gender Filter: {}", WARDROBE_GENDERS[tr.wardrobe_gender_idx].0),
+                format!("Rig Segregation: {}", WARDROBE_GENDERS[tr.wardrobe_gender_idx].0),
                 true,
             ));
+        }
+        ToggleWardrobeLivePreview => {
+            tr.wardrobe_live_preview = !tr.wardrobe_live_preview;
+            if !tr.wardrobe_live_preview && eng::status().attached {
+                eng::enqueue(MainThreadCmd::RevertWardrobePreview);
+            }
+            return Some((
+                if tr.wardrobe_live_preview {
+                    "Live 3D Hover Try-On Preview ON!".into()
+                } else {
+                    "Live 3D Hover Try-On Preview OFF".into()
+                },
+                true,
+            ));
+        }
+        ToggleWardrobeSmartFit => {
+            tr.wardrobe_smart_fit = !tr.wardrobe_smart_fit;
+            let (_, _, allow_cross) = hook::wardrobe_fit_settings();
+            hook::set_wardrobe_fit_settings(tr.wardrobe_smart_fit, tr.wardrobe_jacket_layer, allow_cross);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
+                    smart_fit: tr.wardrobe_smart_fit,
+                    jacket_layer_over_top: tr.wardrobe_jacket_layer,
+                    allow_cross_gender: allow_cross,
+                });
+            }
+            return Some((
+                if tr.wardrobe_smart_fit {
+                    "Smart Auto-Fit & Anti-Clip ON!".into()
+                } else {
+                    "Smart Auto-Fit OFF (Manual Layering)".into()
+                },
+                true,
+            ));
+        }
+        ToggleWardrobeJacketLayer => {
+            tr.wardrobe_jacket_layer = !tr.wardrobe_jacket_layer;
+            let (_, _, allow_cross) = hook::wardrobe_fit_settings();
+            hook::set_wardrobe_fit_settings(tr.wardrobe_smart_fit, tr.wardrobe_jacket_layer, allow_cross);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
+                    smart_fit: tr.wardrobe_smart_fit,
+                    jacket_layer_over_top: tr.wardrobe_jacket_layer,
+                    allow_cross_gender: allow_cross,
+                });
+            }
+            return Some((
+                if tr.wardrobe_jacket_layer {
+                    "Jackets: Layer Over Inner Shirt".into()
+                } else {
+                    "Jackets: Replace Inner Top Cleanly".into()
+                },
+                true,
+            ));
+        }
+        RebindWardrobeFitNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RebindWardrobeFit {
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some(("Rebound clothing fit expressions & body morphs!".into(), true));
+        }
+        RevertWardrobePreviewNow => {
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::RevertWardrobePreview);
+            }
+            return Some(("Reverted unconfirmed hover preview".into(), true));
+        }
+        CycleQuickClearSlot => {
+            tr.quick_clear_slot_idx =
+                step_idx(tr.quick_clear_slot_idx, QUICK_CLEAR_SLOTS.len(), delta);
+            return Some((
+                format!("Quick-Clear Target: {}", QUICK_CLEAR_SLOTS[tr.quick_clear_slot_idx].0),
+                true,
+            ));
+        }
+        ClearSlotGroupNow(group) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
+            eng::enqueue(MainThreadCmd::ClearWardrobeSlotGroup {
+                group,
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            let lbl = QUICK_CLEAR_SLOTS
+                .iter()
+                .find(|s| s.1 == group)
+                .map(|s| s.0)
+                .unwrap_or("Slot");
+            return Some((format!("Removed {lbl} & rebound fit!"), true));
         }
         ToggleMetaPedStackMode => {
             let next = !hook::metaped_stack_mode();
@@ -6398,6 +7515,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             eng::enqueue(MainThreadCmd::RandomizePlayerWardrobe);
             return Some(("Randomized full wardrobe!".into(), true));
         }
@@ -6420,8 +7538,99 @@ pub fn execute_trainer_action(
             });
             return Some(("Scanning live equipped MetaPed parts...".into(), true));
         }
+        CycleDeptSlot(dept) => {
+            let table = dept_slots_table(dept);
+            let idx = match dept {
+                0 => {
+                    tr.tops_slot_idx = step_idx(tr.tops_slot_idx, table.len(), delta);
+                    tr.tops_style_idx = 0;
+                    tr.tops_page = 0;
+                    tr.tops_slot_idx
+                }
+                1 => {
+                    tr.bottoms_slot_idx = step_idx(tr.bottoms_slot_idx, table.len(), delta);
+                    tr.bottoms_style_idx = 0;
+                    tr.bottoms_page = 0;
+                    tr.bottoms_slot_idx
+                }
+                2 => {
+                    tr.headwear_slot_idx = step_idx(tr.headwear_slot_idx, table.len(), delta);
+                    tr.headwear_style_idx = 0;
+                    tr.headwear_page = 0;
+                    tr.headwear_slot_idx
+                }
+                _ => {
+                    tr.footwear_slot_idx = step_idx(tr.footwear_slot_idx, table.len(), delta);
+                    tr.footwear_style_idx = 0;
+                    tr.footwear_page = 0;
+                    tr.footwear_slot_idx
+                }
+            };
+            return Some((format!("Category: {}", table[idx].0), true));
+        }
+        CycleDeptStyle(dept) => {
+            let styles = match dept {
+                0..=3 => filtered_dept_items(tr, dept).0,
+                4 => filtered_clothing_items_with_styles(tr).0,
+                _ => filtered_grooming_items_with_styles(tr).0,
+            };
+            let n = styles.len() + 1;
+            let idx = match dept {
+                0 => {
+                    tr.tops_style_idx = step_idx(tr.tops_style_idx, n, delta);
+                    tr.tops_page = 0;
+                    tr.tops_style_idx
+                }
+                1 => {
+                    tr.bottoms_style_idx = step_idx(tr.bottoms_style_idx, n, delta);
+                    tr.bottoms_page = 0;
+                    tr.bottoms_style_idx
+                }
+                2 => {
+                    tr.headwear_style_idx = step_idx(tr.headwear_style_idx, n, delta);
+                    tr.headwear_page = 0;
+                    tr.headwear_style_idx
+                }
+                3 => {
+                    tr.footwear_style_idx = step_idx(tr.footwear_style_idx, n, delta);
+                    tr.footwear_page = 0;
+                    tr.footwear_style_idx
+                }
+                4 => {
+                    tr.clothing_style_idx = step_idx(tr.clothing_style_idx, n, delta);
+                    tr.clothing_page = 0;
+                    tr.clothing_style_idx
+                }
+                _ => {
+                    tr.grooming_style_idx = step_idx(tr.grooming_style_idx, n, delta);
+                    tr.grooming_page = 0;
+                    tr.grooming_style_idx
+                }
+            };
+            let lbl = if idx == 0 {
+                "All Styles"
+            } else {
+                styles.get(idx - 1).map(|s| s.as_str()).unwrap_or("All Styles")
+            };
+            return Some((format!("Style Filter: {lbl}"), true));
+        }
+        CycleDeptPage(dept) => {
+            let total_pages = filtered_dept_items(tr, dept)
+                .1
+                .len()
+                .div_ceil(WARDROBE_PAGE_SIZE)
+                .max(1);
+            match dept {
+                0 => tr.tops_page = step_idx(tr.tops_page, total_pages, delta),
+                1 => tr.bottoms_page = step_idx(tr.bottoms_page, total_pages, delta),
+                2 => tr.headwear_page = step_idx(tr.headwear_page, total_pages, delta),
+                _ => tr.footwear_page = step_idx(tr.footwear_page, total_pages, delta),
+            }
+            return None;
+        }
         CycleClothingSlot => {
             tr.clothing_slot_idx = step_idx(tr.clothing_slot_idx, CLOTHING_SLOTS.len(), delta);
+            tr.clothing_style_idx = 0;
             tr.clothing_page = 0;
             return Some((
                 format!("Clothing Slot: {}", CLOTHING_SLOTS[tr.clothing_slot_idx].0),
@@ -6429,20 +7638,49 @@ pub fn execute_trainer_action(
             ));
         }
         CycleClothingPage => {
-            let total_pages = filtered_clothing_items(tr)
+            let total_pages = filtered_clothing_items_with_styles(tr)
+                .1
                 .len()
                 .div_ceil(WARDROBE_PAGE_SIZE)
                 .max(1);
             tr.clothing_page = step_idx(tr.clothing_page, total_pages, delta);
             return None;
         }
-        EquipWardrobePart(item_hash, stacked) => {
+        EquipWardrobePart(item_hash, is_tattoo) => {
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            let name = eng::names::lookup_wardrobe_item(item_hash)
+                .map(|e| e.name)
+                .or_else(|| eng::names::lookup_tattoo(item_hash).map(|t| t.name))
+                .unwrap_or_else(|| format!("0x{item_hash:08X}"));
+
+            // Confirm live hover preview so leaving the browser keeps this confirmed piece!
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
+
+            // Pressing Left/Right directly on any wearable row cycles its live Color/Texture Variant!
+            if delta != 0 && !is_tattoo {
+                if tr.last_equipped_item != item_hash {
+                    tr.last_equipped_item = item_hash;
+                    tr.last_equipped_var_idx = 1;
+                } else {
+                    tr.last_equipped_var_idx =
+                        ((tr.last_equipped_var_idx as i32 + delta).rem_euclid(16)) as u32;
+                }
+                eng::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
+                    item_hash,
+                    var_idx: tr.last_equipped_var_idx,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+                return Some((
+                    format!("{name} • Colorway #{}", tr.last_equipped_var_idx + 1),
+                    true,
+                ));
+            }
+
             tr.last_equipped_item = item_hash;
             tr.last_equipped_var_idx = 0;
-            let cmd = if stacked {
+            let cmd = if is_tattoo {
                 MainThreadCmd::EquipMetaPedItemStacked {
                     item_hash,
                     var_hash: 0,
@@ -6457,11 +7695,7 @@ pub fn execute_trainer_action(
             };
             eng::enqueue(cmd);
             eng::enqueue(MainThreadCmd::InspectMetaPedItemVariations { item_hash });
-            let name = eng::names::lookup_wardrobe_item(item_hash)
-                .map(|e| e.name)
-                .or_else(|| eng::names::lookup_tattoo(item_hash).map(|t| t.name))
-                .unwrap_or_else(|| format!("0x{item_hash:08X}"));
-            return Some((format!("Equipped {name}"), true));
+            return Some((format!("Equipped & confirmed: {name}"), true));
         }
         CycleLastEquippedVariant => {
             if let Some(w) = require_attached_or_warn() {
@@ -6483,6 +7717,7 @@ pub fn execute_trainer_action(
         }
         CycleGroomingSlot => {
             tr.grooming_slot_idx = step_idx(tr.grooming_slot_idx, GROOMING_SLOTS.len(), delta);
+            tr.grooming_style_idx = 0;
             tr.grooming_page = 0;
             return Some((
                 format!("Grooming: {}", GROOMING_SLOTS[tr.grooming_slot_idx].0),
@@ -6490,12 +7725,22 @@ pub fn execute_trainer_action(
             ));
         }
         CycleGroomingPage => {
-            let total_pages = filtered_grooming_items(tr)
+            let total_pages = filtered_grooming_items_with_styles(tr)
+                .1
                 .len()
                 .div_ceil(WARDROBE_PAGE_SIZE)
                 .max(1);
             tr.grooming_page = step_idx(tr.grooming_page, total_pages, delta);
             return None;
+        }
+        CycleOutfitCollection => {
+            tr.outfit_collection_idx =
+                step_idx(tr.outfit_collection_idx, OUTFIT_COLLECTIONS.len(), delta);
+            tr.outfit_page = 0;
+            return Some((
+                format!("Outfit Collection: {}", OUTFIT_COLLECTIONS[tr.outfit_collection_idx].0),
+                true,
+            ));
         }
         CycleOutfitPage => {
             let total_pages = filtered_outfits(tr)
@@ -6509,10 +7754,11 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             eng::enqueue(MainThreadCmd::ApplyPedOutfitHandle(handle));
             let name = eng::names::lookup_outfit(handle)
                 .unwrap_or_else(|| format!("Outfit 0x{handle:08X}"));
-            return Some((format!("Applied outfit: {name}"), true));
+            return Some((format!("Applied & confirmed outfit: {name}"), true));
         }
         SaveCurrentLookNow => {
             if eng::status().attached {
@@ -6721,8 +7967,17 @@ pub fn execute_trainer_action(
             }
             return Some(("Reset all body morphs, physique & height to vanilla!".into(), true));
         }
+        CycleTattooArea => {
+            tr.tattoo_area_idx = step_idx(tr.tattoo_area_idx, TATTOO_MAJOR_AREAS.len(), delta);
+            tr.tattoo_zone_idx = 0;
+            tr.tattoo_page = 0;
+            return Some((
+                format!("Tattoo Area: {}", TATTOO_MAJOR_AREAS[tr.tattoo_area_idx]),
+                true,
+            ));
+        }
         CycleTattooZone => {
-            let zones = collect_tattoo_zones();
+            let zones = collect_tattoo_zones_for_area(tr.tattoo_area_idx);
             tr.tattoo_zone_idx = step_idx(tr.tattoo_zone_idx, zones.len() + 1, delta);
             tr.tattoo_page = 0;
             let lbl = if tr.tattoo_zone_idx == 0 {
@@ -6733,7 +7988,7 @@ pub fn execute_trainer_action(
                     .map(|s| s.as_str())
                     .unwrap_or("All Zones")
             };
-            return Some((format!("Tattoo Zone: {lbl}"), true));
+            return Some((format!("Tattoo Sub-Zone: {lbl}"), true));
         }
         CycleTattooPage => {
             let (_, list) = filtered_tattoos(tr);
@@ -6745,18 +8000,37 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            if tr.tattoo_zone_idx == 0 {
+            let all_zones = collect_all_tattoo_zones();
+            let area_zones = collect_tattoo_zones_for_area(tr.tattoo_area_idx);
+            if tr.tattoo_zone_idx > 0 {
+                if let Some(target_zone) = area_zones.get(tr.tattoo_zone_idx - 1)
+                    && let Some(global_idx) = all_zones.iter().position(|z| z == target_zone)
+                {
+                    eng::enqueue(MainThreadCmd::RemoveTattooZone {
+                        zone_idx: global_idx as u16,
+                        nearest_npc: tr.wardrobe_nearest_npc,
+                    });
+                    return Some((format!("Removed tattoos in '{target_zone}'"), true));
+                }
+            }
+            if tr.tattoo_area_idx == 0 {
                 eng::enqueue(MainThreadCmd::RemoveAllTattoos {
                     nearest_npc: tr.wardrobe_nearest_npc,
                 });
                 return Some(("Removed all tattoos across all zones".into(), true));
             }
-            let zone_idx = (tr.tattoo_zone_idx - 1) as u16;
-            eng::enqueue(MainThreadCmd::RemoveTattooZone {
-                zone_idx,
-                nearest_npc: tr.wardrobe_nearest_npc,
-            });
-            return Some(("Removed tattoos in selected zone".into(), true));
+            for z in &area_zones {
+                if let Some(global_idx) = all_zones.iter().position(|az| az == z) {
+                    eng::enqueue(MainThreadCmd::RemoveTattooZone {
+                        zone_idx: global_idx as u16,
+                        nearest_npc: tr.wardrobe_nearest_npc,
+                    });
+                }
+            }
+            return Some((
+                format!("Removed tattoos in {}", TATTOO_MAJOR_AREAS[tr.tattoo_area_idx]),
+                true,
+            ));
         }
         RemoveAllTattoosNow => {
             if let Some(w) = require_attached_or_warn() {

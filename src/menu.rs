@@ -103,6 +103,10 @@ pub enum SubmenuId {
     TrainerFlashmobArsenal,
     TrainerDisasters,
     TrainerWardrobeHub,
+    TrainerClothingTops,
+    TrainerClothingBottoms,
+    TrainerClothingHeadwear,
+    TrainerClothingFootwear,
     TrainerClothingBrowser,
     TrainerOutfitsManager,
     TrainerGroomingStudio,
@@ -137,6 +141,10 @@ impl SubmenuId {
                 | Self::TrainerFlashmobArsenal
                 | Self::TrainerDisasters
                 | Self::TrainerWardrobeHub
+                | Self::TrainerClothingTops
+                | Self::TrainerClothingBottoms
+                | Self::TrainerClothingHeadwear
+                | Self::TrainerClothingFootwear
                 | Self::TrainerClothingBrowser
                 | Self::TrainerOutfitsManager
                 | Self::TrainerGroomingStudio
@@ -144,6 +152,21 @@ impl SubmenuId {
                 | Self::TrainerTattooStudio
                 | Self::TrainerEquippedParts
                 | Self::TrainerStatus
+        )
+    }
+
+    #[inline]
+    pub fn is_wardrobe_preview_submenu(self) -> bool {
+        matches!(
+            self,
+            Self::TrainerClothingTops
+                | Self::TrainerClothingBottoms
+                | Self::TrainerClothingHeadwear
+                | Self::TrainerClothingFootwear
+                | Self::TrainerClothingBrowser
+                | Self::TrainerOutfitsManager
+                | Self::TrainerGroomingStudio
+                | Self::TrainerTattooStudio
         )
     }
 
@@ -183,12 +206,16 @@ impl SubmenuId {
             Self::TrainerFlashmobArsenal => "FLASHMOBS & FUN",
             Self::TrainerDisasters => "DISASTERS",
             Self::TrainerWardrobeHub => "WARDROBE & BODY",
-            Self::TrainerClothingBrowser => "CLOTHING STUDIO",
+            Self::TrainerClothingTops => "TOPS & OUTERWEAR",
+            Self::TrainerClothingBottoms => "BOTTOMS & UNDERWEAR",
+            Self::TrainerClothingHeadwear => "HEADWEAR & FACE",
+            Self::TrainerClothingFootwear => "FOOTWEAR & GEAR",
+            Self::TrainerClothingBrowser => "ALL CLOTHING",
             Self::TrainerOutfitsManager => "OUTFITS & SAVES",
             Self::TrainerGroomingStudio => "HAIR & GROOMING",
             Self::TrainerBodyStudio => "BODY MOD STUDIO",
             Self::TrainerTattooStudio => "TATTOO STUDIO",
-            Self::TrainerEquippedParts => "EQUIPPED PARTS",
+            Self::TrainerEquippedParts => "FIT & WORN PARTS",
             Self::TrainerStatus => "TRAINER ENGINE",
         }
     }
@@ -223,13 +250,17 @@ impl SubmenuId {
             Self::TrainerBlackMarket => "SHADY BLACK MARKET & TRIPS",
             Self::TrainerFlashmobArsenal => "DANCE FLASHMOBS & JOKE ARSENAL",
             Self::TrainerDisasters => "RAINBOMIZER & STREET DISASTERS",
-            Self::TrainerWardrobeHub => "CLOTHING, GROOMING, TATTOOS & BODY",
-            Self::TrainerClothingBrowser => "9,987 CLOTHING & ACCESSORY ITEMS",
-            Self::TrainerOutfitsManager => "FULL OUTFITS & SAVED LOOKS",
-            Self::TrainerGroomingStudio => "HAIRSTYLES, COLORS & BEARDS",
+            Self::TrainerWardrobeHub => "SEGREGATED CLOTHING, PREVIEW & BODY",
+            Self::TrainerClothingTops => "SHIRTS, TEES, JACKETS, HOODIES & DRESSES",
+            Self::TrainerClothingBottoms => "PANTS, SHORTS, SKIRTS, BRAS & SWIMWEAR",
+            Self::TrainerClothingHeadwear => "HATS, BEANIES, SHADES & MASKS",
+            Self::TrainerClothingFootwear => "SNEAKERS, BOOTS, BAGS, WATCHES & GLOVES",
+            Self::TrainerClothingBrowser => "ALL 9,987 WARDROBE ITEMS (UNIFIED)",
+            Self::TrainerOutfitsManager => "SEGREGATED FULL OUTFITS & SAVED LOOKS",
+            Self::TrainerGroomingStudio => "HAIRSTYLES, COLORS & FACIAL HAIR",
             Self::TrainerBodyStudio => "PRESETS, PHYSIQUE & 27-AXIS SCULPTOR",
-            Self::TrainerTattooStudio => "1,458 TATTOOS BY BODY ZONE",
-            Self::TrainerEquippedParts => "INSPECT, VARIANTS & REMOVE SLOTS",
+            Self::TrainerTattooStudio => "1,458 TATTOOS BY AREA & SUB-ZONE",
+            Self::TrainerEquippedParts => "FIT ADJUSTMENTS, QUICK CLEAR & WORN PARTS",
             Self::TrainerStatus => "HOOK & ENGINE STATUS",
         }
     }
@@ -628,6 +659,7 @@ pub struct BoostMenuState {
     pub pending_first_boot_tune: bool,
     pub trainer: crate::trainer_ui::TrainerUiState,
     pub ghost_preview_hash: u64,
+    pub wardrobe_preview_target: m0_trainer_engine::wardrobe::WardrobePreviewTarget,
     /// Active categorized sub-tab inside `SubmenuId::Dlss5Engine` (`0..=3`).
     pub dlss5_tab: u8,
     /// Active row index while dragging a hybrid slider track with the left mouse button.
@@ -685,6 +717,7 @@ impl BoostMenuState {
             pending_first_boot_tune,
             trainer: crate::trainer_ui::TrainerUiState::default(),
             ghost_preview_hash: 0,
+            wardrobe_preview_target: m0_trainer_engine::wardrobe::WardrobePreviewTarget::None,
             dlss5_tab: 0,
             dragging_slider_idx: None,
             last_mouse_cx: -1,
@@ -948,6 +981,43 @@ impl BoostMenuState {
         }
     }
 
+    pub fn selected_wardrobe_preview_target(
+        &self,
+    ) -> m0_trainer_engine::wardrobe::WardrobePreviewTarget {
+        use m0_trainer_engine::wardrobe::WardrobePreviewTarget;
+        if !self.open || !self.submenu.is_wardrobe_preview_submenu() {
+            return WardrobePreviewTarget::None;
+        }
+        let Some(item) = self.selected_item() else {
+            return WardrobePreviewTarget::None;
+        };
+        match item.action {
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::EquipWardrobePart(
+                item_hash,
+                is_tattoo,
+            )) if item_hash != 0 => WardrobePreviewTarget::Item {
+                item_hash,
+                var_hash: 0,
+                is_tattoo,
+                nearest_npc: self.trainer.wardrobe_nearest_npc,
+            },
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::ApplyNamedOutfit(outfit_hash))
+                if outfit_hash != 0 =>
+            {
+                WardrobePreviewTarget::Outfit { outfit_hash }
+            }
+            _ => WardrobePreviewTarget::None,
+        }
+    }
+
+    pub fn selected_wardrobe_card(&self) -> Option<crate::trainer_ui::WardrobeCardInfo> {
+        let item = self.selected_item()?;
+        let ItemAction::Trainer(ta) = item.action else {
+            return None;
+        };
+        crate::trainer_ui::build_wardrobe_card_info(ta, &self.trainer)
+    }
+
     pub fn sync_vehicle_preview(&mut self) {
         let wanted_veh = if self.open {
             self.selected_vehicle_hash().unwrap_or(0)
@@ -990,6 +1060,29 @@ impl BoostMenuState {
             } else {
                 let _ = m0_trainer_engine::enqueue(
                     m0_trainer_engine::MainThreadCmd::ClearGhostVehiclePreview,
+                );
+            }
+        }
+
+        // M0 v1.6.2 Live 3D On-Ped Hover Try-On Preview for ALL wearables, outfits, grooming & tattoos!
+        let want_wardrobe = if self.open && self.trainer.wardrobe_live_preview {
+            self.selected_wardrobe_preview_target()
+        } else {
+            m0_trainer_engine::wardrobe::WardrobePreviewTarget::None
+        };
+        if want_wardrobe != self.wardrobe_preview_target {
+            self.wardrobe_preview_target = want_wardrobe;
+            if !want_wardrobe.is_none() {
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::SetWardrobePreviewTarget(want_wardrobe),
+                );
+            } else if !self.open || !self.submenu.is_wardrobe_preview_submenu() {
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::RevertWardrobePreview,
+                );
+            } else {
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::SetWardrobePreviewTarget(want_wardrobe),
                 );
             }
         }
@@ -1335,9 +1428,17 @@ impl BoostMenuState {
     }
 
     pub fn go_back(&mut self) {
+        let was_wardrobe_preview = self.submenu.is_wardrobe_preview_submenu();
         if let Some((prev_sub, prev_cur)) = self.stack.pop() {
             self.submenu = prev_sub;
             self.cursor = prev_cur;
+            if was_wardrobe_preview && !prev_sub.is_wardrobe_preview_submenu() {
+                self.wardrobe_preview_target =
+                    m0_trainer_engine::wardrobe::WardrobePreviewTarget::None;
+                let _ = m0_trainer_engine::enqueue(
+                    m0_trainer_engine::MainThreadCmd::RevertWardrobePreview,
+                );
+            }
             self.rebuild_items();
             self.sync_vehicle_preview();
             self.dirty_ui = true;
@@ -1393,6 +1494,21 @@ impl BoostMenuState {
                 self.stack.push((self.submenu, self.cursor));
                 self.submenu = target;
                 self.cursor = 0;
+                if target == SubmenuId::TrainerWardrobeHub || target.is_wardrobe_preview_submenu() {
+                    if m0_trainer_engine::status().attached {
+                        let _ = m0_trainer_engine::enqueue(
+                            m0_trainer_engine::MainThreadCmd::RefreshActivePedMetaType,
+                        );
+                    }
+                } else if target == SubmenuId::TrainerEquippedParts
+                    && m0_trainer_engine::status().attached
+                {
+                    let _ = m0_trainer_engine::enqueue(
+                        m0_trainer_engine::MainThreadCmd::InspectEquippedMetaPedParts {
+                            nearest_npc: self.trainer.wardrobe_nearest_npc,
+                        },
+                    );
+                }
                 self.refresh_slot_flags();
                 self.rebuild_items();
                 self.dirty_ui = true;
@@ -2591,6 +2707,13 @@ impl BoostMenuState {
                         | SubmenuId::TrainerGoofyHub
                         | SubmenuId::TrainerChaosRoulette
                         | SubmenuId::TrainerWardrobeHub
+                        | SubmenuId::TrainerClothingTops
+                        | SubmenuId::TrainerClothingBottoms
+                        | SubmenuId::TrainerClothingHeadwear
+                        | SubmenuId::TrainerClothingFootwear
+                        | SubmenuId::TrainerClothingBrowser
+                        | SubmenuId::TrainerGroomingStudio
+                        | SubmenuId::TrainerTattooStudio
                         | SubmenuId::TrainerEquippedParts
                         | SubmenuId::TrainerBodyStudio
                         | SubmenuId::TrainerOutfitsManager
@@ -5174,13 +5297,17 @@ mod tests {
         assert_eq!(menu.submenu, SubmenuId::TrainerWardrobeHub);
         assert!(menu.submenu.is_trainer());
 
-        // 2. Visit all 6 studio submenus and verify rich catalogs + pagination + Turkish i18n.
+        // 2. Visit all 10 segregated studio submenus and verify catalogs + previews + Turkish i18n.
         let studios = [
+            SubmenuId::TrainerClothingTops,
+            SubmenuId::TrainerClothingBottoms,
+            SubmenuId::TrainerClothingHeadwear,
+            SubmenuId::TrainerClothingFootwear,
             SubmenuId::TrainerClothingBrowser,
             SubmenuId::TrainerOutfitsManager,
             SubmenuId::TrainerGroomingStudio,
-            SubmenuId::TrainerBodyStudio,
             SubmenuId::TrainerTattooStudio,
+            SubmenuId::TrainerBodyStudio,
             SubmenuId::TrainerEquippedParts,
         ];
         for studio in studios {
@@ -5199,6 +5326,75 @@ mod tests {
                 !crate::i18n::submenu_breadcrumb(studio, crate::config::Language::Turkish)
                     .is_empty()
             );
+
+            // Verify Studio Preview Card + Live 3D Hover Preview Target work on every preview browser!
+            if studio.is_wardrobe_preview_submenu() {
+                if let Some(first_item_idx) = menu.items.iter().position(|it| {
+                    matches!(
+                        it.action,
+                        ItemAction::Trainer(
+                            crate::trainer_ui::TrainerAction::EquipWardrobePart(_, _)
+                                | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
+                        )
+                    )
+                }) {
+                    menu.cursor = first_item_idx;
+                    let target = menu.selected_wardrobe_preview_target();
+                    assert!(!target.is_none(), "{studio:?} must emit live 3D preview target");
+                    let card = menu
+                        .selected_wardrobe_card()
+                        .unwrap_or_else(|| panic!("{studio:?} must emit Studio Preview Card"));
+                    assert!(!card.dept_label.is_empty());
+                    assert!(!card.rig_badge.is_empty());
+                }
+            }
+
+            // Verify Headwear department separates Beanies/Caps/Shades cleanly & filters styles!
+            if studio == SubmenuId::TrainerClothingHeadwear {
+                let slot_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(
+                                crate::trainer_ui::TrainerAction::CycleDeptSlot(2),
+                            )
+                    })
+                    .expect("Headwear slot cycler missing");
+                menu.cursor = slot_idx;
+                let _ = menu.activate(1); // Hats & Headwear
+                assert_eq!(menu.trainer.headwear_slot_idx, 1);
+                let style_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(
+                                crate::trainer_ui::TrainerAction::CycleDeptStyle(2),
+                            )
+                    })
+                    .expect("Headwear style sub-filter missing");
+                menu.cursor = style_idx;
+                let _ = menu.activate(1);
+                assert_eq!(menu.trainer.headwear_style_idx, 1);
+            }
+
+            // Verify Tattoo Studio major body area segregation!
+            if studio == SubmenuId::TrainerTattooStudio {
+                let area_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(
+                                crate::trainer_ui::TrainerAction::CycleTattooArea,
+                            )
+                    })
+                    .expect("Tattoo Major Body Area cycler missing");
+                menu.cursor = area_idx;
+                let _ = menu.activate(1); // Arms & Hands
+                assert_eq!(menu.trainer.tattoo_area_idx, 1);
+            }
 
             // Verify Body Studio has all 27 granular morph sliders and mouse-drag slider updates!
             if studio == SubmenuId::TrainerBodyStudio {
@@ -5267,5 +5463,47 @@ mod tests {
 
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+    }
+
+    #[test]
+    fn wardrobe_strict_rig_segregation_and_style_extractor() {
+        let _ = m0_trainer_engine::names::reload(std::path::Path::new("assets/trainer"));
+        assert_eq!(
+            crate::trainer_ui::extract_wardrobe_style("Black Beanie Hat #01"),
+            "Beanie Hat"
+        );
+        assert_eq!(
+            crate::trainer_ui::extract_wardrobe_style("Dark Blue Pullover Hoodie #04"),
+            "Pullover Hoodie"
+        );
+        assert_eq!(
+            crate::trainer_ui::extract_wardrobe_style("Bikini Bra #03"),
+            "Bikini Bra"
+        );
+
+        // Female+Unisex filter (Lucia Strict Active Rig) must NEVER contain Male-only items!
+        let f_items = m0_trainer_engine::names::wardrobe_items_filtered("f+u", false);
+        assert!(!f_items.is_empty());
+        assert!(
+            f_items.iter().all(|it| it.gender != "M"),
+            "Female+Unisex catalog must never leak Male items onto Lucia"
+        );
+
+        // Male+Unisex filter (Jason Strict Active Rig) must NEVER contain Female-only items!
+        let m_items = m0_trainer_engine::names::wardrobe_items_filtered("m+u", false);
+        assert!(!m_items.is_empty());
+        assert!(
+            m_items.iter().all(|it| it.gender != "F"),
+            "Male+Unisex catalog must never leak Female items onto Jason"
+        );
+
+        // Tattoo major area mapping covers all 5 anatomical groups cleanly.
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Left Arm & Hand"), 1);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Chest & Collar"), 2);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Back"), 2);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Right Leg & Ankle"), 3);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Head & Face"), 4);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Neck"), 4);
+        assert_eq!(crate::trainer_ui::tattoo_zone_major_area("Misc"), 5);
     }
 }

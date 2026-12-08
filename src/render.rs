@@ -1555,13 +1555,24 @@ impl BoostRenderer {
         } else {
             (None, PreviewKind::Vehicle)
         };
+        let wardrobe_card = if catalog_preview.is_none() {
+            state.selected_wardrobe_card()
+        } else {
+            None
+        };
         let (preview_box_h, preview_gap) = match &catalog_preview {
             Some(crate::veh_preview::PreviewLookup::Ready(t)) => (t.h as i32, 12),
             Some(crate::veh_preview::PreviewLookup::Loading) => {
                 (crate::veh_preview::THUMB_H as i32, 12)
             }
             Some(crate::veh_preview::PreviewLookup::Unavailable) => (38, 10),
-            None => (0, 0),
+            None => {
+                if wardrobe_card.is_some() {
+                    (116, 12)
+                } else {
+                    (0, 0)
+                }
+            }
         };
         let tr_detail = i18n::tr(lang, &item.detail);
         let detail_lines = wrap_text(tr_detail.as_ref(), 48);
@@ -1824,6 +1835,278 @@ impl BoostRenderer {
                     cy += ph + preview_gap;
                 }
             }
+        } else if let Some(ref wc) = wardrobe_card {
+            // M0 v1.6.2 Vice Glass Wardrobe Studio Preview Card (Fabric/Color Swatch + Vector Garment
+            // Emblem + Character Rig Fit Pill + Live 3D On-Ped Hover Try-On Status!)
+            let pw = w - 32;
+            let ph = 116;
+            let sx = x + 16;
+            let sy = cy;
+            let sw = 92;
+            let sh = 92;
+            let sw_x = sx + 10;
+            let sw_y = sy + 12;
+            let p_col = Rgba::new(wc.swatch_primary[0], wc.swatch_primary[1], wc.swatch_primary[2], 255);
+            let s_col = Rgba::new(
+                wc.swatch_secondary[0],
+                wc.swatch_secondary[1],
+                wc.swatch_secondary[2],
+                255,
+            );
+            let rig_col = if wc.rig_fit_ok {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::SEMANTIC_WARNING
+            };
+            let live_col = match wc.live_preview_state {
+                2 => theme::SEMANTIC_SUCCESS,
+                1 => vg.accent,
+                _ => theme::TEXT_MUTED,
+            };
+            let live_pulse = if wc.live_preview_state == 2 {
+                self.anim.live_pulse()
+            } else {
+                1.0
+            };
+
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                // Card container
+                c.fill_rounded_rect(
+                    sx,
+                    sy,
+                    pw,
+                    ph,
+                    theme::RADIUS_CARD,
+                    scale_alpha(theme::SURFACE_CARD, content_alpha),
+                );
+                c.stroke_rounded_rect(
+                    sx,
+                    sy,
+                    pw,
+                    ph,
+                    theme::RADIUS_CARD,
+                    scale_alpha(with_alpha(rig_col, 128), content_alpha),
+                );
+                // Left Fabric / Color Swatch Tile
+                c.fill_rounded_rect(
+                    sw_x,
+                    sw_y,
+                    sw,
+                    sh,
+                    10,
+                    scale_alpha(p_col, content_alpha),
+                );
+                // Lower half shade / secondary pattern band
+                c.fill_rect(
+                    sw_x + 2,
+                    sw_y + sh / 2,
+                    sw - 4,
+                    sh / 2 - 2,
+                    scale_alpha(with_alpha(s_col, 145), content_alpha),
+                );
+                if matches!(wc.pattern_tag, "STRIPED" | "PLAID" | "CAMO" | "NEON") {
+                    for k in 0..4 {
+                        c.fill_rect(
+                            sw_x + 8 + k * 20,
+                            sw_y + 6,
+                            6,
+                            sh - 12,
+                            scale_alpha(with_alpha(s_col, 110), content_alpha),
+                        );
+                    }
+                }
+                // Subtle glossy top rim + dark contrast scrim behind garment silhouette
+                c.fill_rect(
+                    sw_x + 4,
+                    sw_y + 3,
+                    sw - 8,
+                    2,
+                    scale_alpha(Rgba::new(255, 255, 255, 110), content_alpha),
+                );
+                c.fill_rounded_rect(
+                    sw_x + 14,
+                    sw_y + 14,
+                    sw - 28,
+                    sh - 34,
+                    8,
+                    scale_alpha(Rgba::new(8, 10, 16, 152), content_alpha),
+                );
+                // Crisp vector garment silhouette centered inside swatch tile
+                let ex = sw_x + sw / 2;
+                let ey = sw_y + 40;
+                let ic = scale_alpha(Rgba::new(244, 248, 255, 238), content_alpha);
+                match wc.emblem {
+                    crate::trainer_ui::WardrobeEmblem::Hat => {
+                        c.fill_rounded_rect(ex - 16, ey - 10, 32, 16, 7, ic);
+                        c.fill_rounded_rect(ex - 24, ey + 4, 48, 6, 3, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Shades => {
+                        c.fill_rounded_rect(ex - 22, ey - 6, 18, 13, 4, ic);
+                        c.fill_rounded_rect(ex + 4, ey - 6, 18, 13, 4, ic);
+                        c.fill_rect(ex - 4, ey - 2, 8, 3, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Mask => {
+                        c.fill_rounded_rect(ex - 16, ey - 12, 32, 24, 9, ic);
+                        let eye = scale_alpha(Rgba::new(10, 12, 18, 230), content_alpha);
+                        c.fill_rounded_rect(ex - 10, ey - 5, 7, 4, 2, eye);
+                        c.fill_rounded_rect(ex + 3, ey - 5, 7, 4, 2, eye);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Top
+                    | crate::trainer_ui::WardrobeEmblem::Jacket
+                    | crate::trainer_ui::WardrobeEmblem::Outfit => {
+                        c.fill_rounded_rect(ex - 22, ey - 12, 44, 10, 3, ic);
+                        c.fill_rounded_rect(ex - 13, ey - 12, 26, 28, 4, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Dress => {
+                        c.fill_rounded_rect(ex - 10, ey - 13, 20, 12, 3, ic);
+                        c.fill_rounded_rect(ex - 17, ey - 2, 34, 18, 5, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Bottom => {
+                        c.fill_rounded_rect(ex - 14, ey - 12, 28, 9, 2, ic);
+                        c.fill_rounded_rect(ex - 14, ey - 4, 12, 20, 3, ic);
+                        c.fill_rounded_rect(ex + 2, ey - 4, 12, 20, 3, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Footwear => {
+                        c.fill_rounded_rect(ex - 14, ey - 10, 13, 18, 3, ic);
+                        c.fill_rounded_rect(ex - 14, ey + 3, 30, 10, 4, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Bag => {
+                        c.fill_rounded_rect(ex - 15, ey - 7, 30, 22, 5, ic);
+                        c.stroke_rounded_rect(ex - 8, ey - 14, 16, 9, 4, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Watch => {
+                        c.fill_rounded_rect(ex - 5, ey - 16, 10, 32, 3, ic);
+                        c.fill_circle_aa(ex as f32, ey as f32, 9.5, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Gloves => {
+                        c.fill_rounded_rect(ex - 11, ey - 6, 22, 18, 5, ic);
+                        c.fill_rounded_rect(ex - 10, ey - 14, 5, 10, 2, ic);
+                        c.fill_rounded_rect(ex - 2, ey - 15, 5, 11, 2, ic);
+                        c.fill_rounded_rect(ex + 5, ey - 13, 5, 10, 2, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Underwear => {
+                        c.fill_circle_aa((ex - 9) as f32, ey as f32, 7.5, ic);
+                        c.fill_circle_aa((ex + 9) as f32, ey as f32, 7.5, ic);
+                        c.fill_rect(ex - 14, ey + 3, 28, 3, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Hair
+                    | crate::trainer_ui::WardrobeEmblem::Beard => {
+                        c.fill_circle_aa(ex as f32, (ey - 3) as f32, 12.0, ic);
+                        c.fill_rounded_rect(ex - 12, ey, 24, 12, 5, ic);
+                    }
+                    crate::trainer_ui::WardrobeEmblem::Tattoo => {
+                        c.fill_circle_aa(ex as f32, ey as f32, 12.0, scale_alpha(s_col, content_alpha));
+                        c.fill_circle_aa(ex as f32, ey as f32, 6.0, scale_alpha(Rgba::new(10, 14, 22, 235), content_alpha));
+                        c.fill_circle_aa(ex as f32, ey as f32, 2.5, ic);
+                    }
+                }
+                // Pattern micro-tag bar along bottom of swatch tile
+                c.fill_rect(
+                    sw_x + 1,
+                    sw_y + sh - 18,
+                    sw - 2,
+                    17,
+                    scale_alpha(Rgba::new(7, 9, 14, 195), content_alpha),
+                );
+                c.stroke_rounded_rect(
+                    sw_x,
+                    sw_y,
+                    sw,
+                    sh,
+                    10,
+                    scale_alpha(with_alpha(vg.accent, 145), content_alpha),
+                );
+                // Live 3D Try-On status dot on right info pane
+                let info_x = sw_x + sw + 12;
+                c.fill_rounded_rect(
+                    info_x,
+                    sy + 36,
+                    pw - (info_x - sx) - 10,
+                    22,
+                    6,
+                    scale_alpha(with_alpha(rig_col, 26), content_alpha),
+                );
+                c.stroke_rounded_rect(
+                    info_x,
+                    sy + 36,
+                    pw - (info_x - sx) - 10,
+                    22,
+                    6,
+                    scale_alpha(with_alpha(rig_col, 118), content_alpha),
+                );
+                c.fill_circle_aa(
+                    (info_x + 8) as f32,
+                    (sy + 73) as f32,
+                    3.5,
+                    scale_alpha(live_col, content_alpha * live_pulse),
+                );
+            }
+
+            // Pattern micro-tag centered on swatch bottom
+            let pat_w = self.measure_width(FontKind::MonoBold, 10, wc.pattern_tag);
+            self.draw_text_clipped(
+                sw_x + ((sw - pat_w) / 2).max(4),
+                sw_y + sh - 15,
+                sw_x + sw - 4,
+                FontKind::MonoBold,
+                10,
+                wc.pattern_tag,
+                scale_alpha(theme::TEXT_PRIMARY, content_alpha),
+                false,
+            );
+
+            // Right-side metadata column inside preview card
+            let info_x = sw_x + sw + 12;
+            let info_max_x = sx + pw - 10;
+            self.draw_text_clipped(
+                info_x,
+                sy + 14,
+                info_max_x,
+                FontKind::MonoBold,
+                11,
+                &wc.dept_label,
+                scale_alpha(vg.accent, content_alpha),
+                false,
+            );
+            self.draw_text_clipped(
+                info_x + 8,
+                sy + 41,
+                info_max_x - 4,
+                FontKind::MonoBold,
+                11,
+                &wc.rig_badge,
+                scale_alpha(rig_col, content_alpha),
+                false,
+            );
+            let live_txt = match wc.live_preview_state {
+                2 => i18n::tr(lang, "LIVE 3D PREVIEW ACTIVE ON PED"),
+                1 => i18n::tr(lang, "LIVE 3D TRY-ON READY (HOVER)"),
+                _ => i18n::tr(lang, "LIVE 3D TRY-ON OFF (ENTER TO EQUIP)"),
+            };
+            self.draw_text_clipped(
+                info_x + 17,
+                sy + 66,
+                info_max_x,
+                FontKind::MonoBold,
+                11,
+                live_txt.as_ref(),
+                scale_alpha(live_col, content_alpha),
+                false,
+            );
+            let ctrl_txt = i18n::tr(lang, wc.controls_hint);
+            self.draw_text_clipped(
+                info_x,
+                sy + 91,
+                info_max_x,
+                FontKind::MonoBold,
+                10,
+                ctrl_txt.as_ref(),
+                scale_alpha(theme::TEXT_SECONDARY, content_alpha),
+                false,
+            );
+
+            cy += ph + preview_gap;
         }
 
         // Smart Callout Pill (Amber Warning Pill for advisory hints; subtle Cyan pill for impact tips)
