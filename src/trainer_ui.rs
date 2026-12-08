@@ -2429,10 +2429,23 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 .health
                 .map(|(cur, max)| format!("{cur:.0} / {max:.0}"))
                 .unwrap_or_else(|| "--".into());
+            let hook_pill = if st.attached {
+                match eng::hook::attach_mode_label() {
+                    "chained" => "ATTACHED (CHAIN)",
+                    "fallback tick" => "ATTACHED (ALT)",
+                    _ => "ATTACHED",
+                }
+            } else if st.status_note.starts_with("Build mismatch") {
+                "BUILD MISMATCH"
+            } else if st.title_base != 0 {
+                "HOOK PENDING"
+            } else {
+                "STANDBY"
+            };
             vec![
                 MenuItem::status(
                     "Engine Hook",
-                    if st.attached { "ATTACHED" } else { "STANDBY" },
+                    hook_pill,
                     st.attached,
                     "5-byte CALL rel32 main-thread tick dispatcher",
                     st.status_note.clone(),
@@ -2451,7 +2464,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::status(
                     "Title Base / Ticks",
                     if st.title_base != 0 {
-                        format!("0x{:X} ({})", st.title_base, st.ticks)
+                        if st.attached {
+                            format!("0x{:X} ({})", st.title_base, st.ticks)
+                        } else {
+                            format!("0x{:X} (hook standby)", st.title_base)
+                        }
                     } else {
                         "Pending launch".into()
                     },

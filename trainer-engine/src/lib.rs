@@ -175,6 +175,25 @@ struct EngineState {
 static STATE: OnceLock<Mutex<EngineState>> = OnceLock::new();
 static WATCHER_STARTED: AtomicBool = AtomicBool::new(false);
 static STOP_WATCHER: AtomicBool = AtomicBool::new(false);
+static LOG_CALLBACK: OnceLock<fn(&str)> = OnceLock::new();
+static LAST_LOGGED_NOTE: Mutex<String> = Mutex::new(String::new());
+
+/// Registers an optional log sink (e.g., `M0_mod_menu.log`) for deduplicated trainer lifecycle logs.
+pub fn set_log_callback(cb: fn(&str)) {
+    let _ = LOG_CALLBACK.set(cb);
+}
+
+fn log_trainer_once(msg: &str) {
+    if let Ok(mut last) = LAST_LOGGED_NOTE.lock() {
+        if *last == msg {
+            return;
+        }
+        *last = msg.to_owned();
+    }
+    if let Some(&cb) = LOG_CALLBACK.get() {
+        cb(&format!("[M0 Mod Menu] [Trainer] {msg}"));
+    }
+}
 
 fn state_lock() -> &'static Mutex<EngineState> {
     STATE.get_or_init(|| {
@@ -234,6 +253,63 @@ pub fn init(trainer_dir: PathBuf) {
     }
 }
 
+fn try_attach_once() -> bool {
+    if hook::is_installed() {
+        return true;
+    }
+    let rvas_opt = {
+        let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        st.rvas.loaded.then(|| st.rvas.clone())
+    };
+    let Some(rvas) = rvas_opt else {
+        return false;
+    };
+
+    if let Some(base) = auto_detect_title_image_base(&rvas) {
+        {
+            let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.title_base = base as u64;
+        }
+        match hook::install(base as u64, &rvas) {
+            Ok(()) => {
+                let mode = hook::attach_mode_label();
+                let note = if mode == "direct" {
+                    format!("Attached @ 0x{base:X}")
+                } else {
+                    format!("Attached @ 0x{base:X} ({mode})")
+                };
+                {
+                    let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    st.title_base = base as u64;
+                    st.attached = true;
+                    st.status_note = note.clone();
+                }
+                log_trainer_once(&note);
+                return true;
+            }
+            Err(e) => {
+                let note = format!("Hook pending @ 0x{base:X}: {e}");
+                {
+                    let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+                    st.title_base = base as u64;
+                    st.status_note = note.clone();
+                }
+                log_trainer_once(&note);
+                if !protag_swap::is_installed() {
+                    let _ = protag_swap::try_install(base);
+                }
+            }
+        }
+    } else if let Some(diag) = diagnose_title_scan(&rvas) {
+        {
+            let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.status_note = diag.clone();
+        }
+        log_trainer_once(&diag);
+    }
+    false
+}
+
 fn attach_watcher_loop() {
     while !STOP_WATCHER.load(Ordering::Acquire) {
         let already = hook::is_installed();
@@ -260,32 +336,18 @@ fn attach_watcher_loop() {
             continue;
         }
 
-        let rvas_opt = {
-            let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-            st.rvas.loaded.then(|| st.rvas.clone())
-        };
-        if let Some(rvas) = rvas_opt
-            && let Some(base) = auto_detect_title_image_base(&rvas)
-        {
-            match hook::install(base as u64, &rvas) {
-                Ok(()) => {
-                    {
-                        let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-                        st.title_base = base as u64;
-                        st.attached = true;
-                        st.status_note = format!("Attached @ 0x{base:X}");
-                    }
-                    // Give the game 1.5s to finish initializing pools, then install built-in
-                    // Protagonist Swap hooks and scan live catalogs.
-                    std::thread::sleep(Duration::from_millis(1500));
-                    let _ = protag_swap::try_install(base);
-                    refresh_catalogs_internal();
-                }
-                Err(e) => {
-                    let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-                    st.status_note = format!("Hook pending: {e}");
-                }
+        if try_attach_once() {
+            let base = state_lock()
+                .lock()
+                .map(|st| st.title_base as usize)
+                .unwrap_or(0);
+            // Give the game 1.5s to finish initializing pools, then install built-in
+            // Protagonist Swap hooks and scan live catalogs.
+            std::thread::sleep(Duration::from_millis(1500));
+            if base != 0 {
+                let _ = protag_swap::try_install(base);
             }
+            refresh_catalogs_internal();
         }
         std::thread::sleep(Duration::from_millis(1200));
     }
@@ -362,10 +424,32 @@ pub fn reload() -> String {
             "rvas.json missing".into()
         };
     }
+    if let Ok(mut last) = LAST_LOGGED_NOTE.lock() {
+        last.clear();
+    }
+    if loaded && !hook::is_installed() && try_attach_once() {
+        let base = state_lock()
+            .lock()
+            .map(|st| st.title_base as usize)
+            .unwrap_or(0);
+        if base != 0 && !protag_swap::is_installed() {
+            let _ = protag_swap::try_install(base);
+        }
+    }
     if hook::is_installed() {
         refresh_catalogs_internal();
     }
-    format!("Reloaded {rva_cnt} RVAs & {name_cnt} names")
+    let note = state_lock()
+        .lock()
+        .map(|st| st.status_note.clone())
+        .unwrap_or_default();
+    if hook::is_installed() {
+        format!("Reloaded {rva_cnt} RVAs & {name_cnt} names — {note}")
+    } else if !note.is_empty() {
+        format!("Reloaded {rva_cnt} RVAs — {note}")
+    } else {
+        format!("Reloaded {rva_cnt} RVAs & {name_cnt} names")
+    }
 }
 
 pub fn shutdown() {
@@ -379,8 +463,7 @@ pub fn shutdown() {
 pub fn poll_telemetry_if_due() {
     let (base, rvas) = {
         let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        if !st.attached || st.title_base == 0 || st.last_poll.elapsed() < Duration::from_millis(250)
-        {
+        if st.title_base == 0 || st.last_poll.elapsed() < Duration::from_millis(250) {
             return;
         }
         st.last_poll = Instant::now();
@@ -545,28 +628,177 @@ pub fn reset_all_to_vanilla() {
     let _ = hook::enqueue(MainThreadCmd::ResetAllToVanilla);
 }
 
+#[cfg(windows)]
+fn read_bytes_fallback(addr: usize, dst: &mut [u8]) -> bool {
+    if addr < 0x10000 || dst.is_empty() {
+        return false;
+    }
+    if trainer::safe_read_bytes(addr, dst) {
+        return true;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            &mut got,
+        ) != 0
+    };
+    ok && got == dst.len()
+}
+
+#[cfg(windows)]
+fn callsite_rva_matches(base: usize, site_rva: u64, target_rva: u64) -> bool {
+    if base < 0x10000 || site_rva == 0 || target_rva == 0 {
+        return false;
+    }
+    let callsite = base.wrapping_add(site_rva as usize);
+    let expected = base.wrapping_add(target_rva as usize);
+    let mut bytes = [0u8; 5];
+    if !read_bytes_fallback(callsite, &mut bytes) || bytes[0] != 0xE8 {
+        return false;
+    }
+    let rel32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let actual = ((callsite + 5) as isize).wrapping_add(rel32 as isize) as usize;
+    actual == expected
+}
+
+/// Counts how many of the 5 independent secondary `CALL rel32` signatures in `rvas` match at `base`.
+#[cfg(windows)]
+fn count_secondary_rva_matches(base: usize, rvas: &RvaTable) -> usize {
+    let pairs = [
+        (rvas.pause_safe_tick_callsite, rvas.pause_safe_tick_orig_target),
+        (rvas.cam_update_callsite, rvas.cam_update_orig_target),
+        (rvas.ped_factory_callsite_1, rvas.ped_factory_orig_target),
+        (rvas.dress_ped_callsite_1, rvas.dress_ped_orig_target),
+        (rvas.skin_mtx_callsite, rvas.skin_mtx_orig_target),
+    ];
+    pairs
+        .into_iter()
+        .filter(|&(site, target)| callsite_rva_matches(base, site, target))
+        .count()
+}
+
+/// Verifies that `base` is the mapped GTA VI 1.0.2.1 title image matching `rvas`.
+///
+/// Fast path: exact untouched `main_tick_callsite -> main_tick_orig_target`.
+/// Coexistence path: if another mod/trainer already patched `main_tick_callsite`, requires at
+/// least 2 of the 5 independent secondary `CALL rel32` RVA signatures to match (`< 2^-80` false
+/// positive probability).
+#[cfg(windows)]
+pub fn verify_title_image_base(base: usize, rvas: &RvaTable) -> bool {
+    if !rvas.loaded || base < 0x10000 {
+        return false;
+    }
+    if callsite_rva_matches(base, rvas.main_tick_callsite, rvas.main_tick_orig_target) {
+        return true;
+    }
+    count_secondary_rva_matches(base, rvas) >= 2
+}
+
+#[cfg(not(windows))]
+pub fn verify_title_image_base(_base: usize, _rvas: &RvaTable) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn is_title_module_name(lower_name: &str) -> bool {
+    lower_name.starts_with("larp-image-")
+        || lower_name.starts_with("clancy-image-")
+        || lower_name.starts_with("victory-image-")
+        || lower_name.starts_with("darner-image-")
+        || lower_name.contains("game_scarlett")
+}
+
+#[cfg(windows)]
+fn enum_process_modules_all() -> Vec<*mut std::ffi::c_void> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcessModules, K32EnumProcessModulesEx, LIST_MODULES_ALL,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let proc = unsafe { GetCurrentProcess() };
+    let ptr_sz = std::mem::size_of::<*mut std::ffi::c_void>();
+    let mut cap = 2048usize;
+    for _ in 0..3 {
+        let mut mods: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); cap];
+        let mut needed = 0u32;
+        let ok = unsafe {
+            K32EnumProcessModulesEx(
+                proc,
+                mods.as_mut_ptr(),
+                (mods.len() * ptr_sz) as u32,
+                &mut needed,
+                LIST_MODULES_ALL,
+            ) != 0
+                || K32EnumProcessModules(
+                    proc,
+                    mods.as_mut_ptr(),
+                    (mods.len() * ptr_sz) as u32,
+                    &mut needed,
+                ) != 0
+        };
+        if !ok {
+            return Vec::new();
+        }
+        let count = needed as usize / ptr_sz;
+        if count <= mods.len() {
+            mods.truncate(count);
+            return mods;
+        }
+        cap = count.min(32_768);
+    }
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn module_basename_lower(hmod: *mut std::ffi::c_void) -> Option<String> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+    if hmod.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32) as usize };
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len]);
+    let base = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    Some(base.to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+fn module_image_size(hmod: *mut std::ffi::c_void) -> usize {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEINFO};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if hmod.is_null() {
+        return 0;
+    }
+    let mut mi = MODULEINFO::default();
+    let ok = unsafe {
+        K32GetModuleInformation(
+            GetCurrentProcess(),
+            hmod,
+            &mut mi,
+            std::mem::size_of::<MODULEINFO>() as u32,
+        ) != 0
+    };
+    if ok { mi.SizeOfImage as usize } else { 0 }
+}
+
 /// Scans the current process to locate the mapped `game_scarlett_master.exe` image base matching
-/// `rvas.main_tick_callsite -> rvas.main_tick_orig_target`.
+/// `rvas` (either untouched `main_tick_callsite` OR >= 2 independent secondary RVA signatures
+/// when another mod/trainer already hooked `main_tick_callsite`).
 #[cfg(windows)]
 pub fn auto_detect_title_image_base(rvas: &RvaTable) -> Option<usize> {
     if !rvas.loaded || rvas.main_tick_callsite == 0 || rvas.main_tick_orig_target == 0 {
         return None;
     }
-    let matches_base = |base: usize| -> bool {
-        if base < 0x10000 {
-            return false;
-        }
-        let callsite = base.wrapping_add(rvas.main_tick_callsite as usize);
-        let expected = base.wrapping_add(rvas.main_tick_orig_target as usize);
-        if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
-            return false;
-        }
-        let Some(rel32) = trainer::safe_read::<i32>(callsite + 1) else {
-            return false;
-        };
-        let actual = ((callsite + 5) as isize).wrapping_add(rel32 as isize) as usize;
-        actual == expected
-    };
+    let matches_base = |base: usize| -> bool { verify_title_image_base(base, rvas) };
 
     let main_mod = unsafe {
         windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize
@@ -575,76 +807,55 @@ pub fn auto_detect_title_image_base(rvas: &RvaTable) -> Option<usize> {
         return Some(main_mod);
     }
 
-    {
-        use windows_sys::Win32::System::ProcessStatus::K32EnumProcessModules;
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        let mut mods: Vec<*mut std::ffi::c_void> = vec![std::ptr::null_mut(); 2048];
-        let mut needed = 0u32;
-        let ok = unsafe {
-            K32EnumProcessModules(
-                GetCurrentProcess(),
-                mods.as_mut_ptr(),
-                (mods.len() * std::mem::size_of::<*mut std::ffi::c_void>()) as u32,
-                &mut needed,
-            ) != 0
-        };
-        if ok {
-            let count = (needed as usize / std::mem::size_of::<*mut std::ffi::c_void>())
-                .min(mods.len());
-            for &h in &mods[..count] {
-                let b = h as usize;
-                if b >= 0x10000 && b != main_mod && matches_base(b) {
-                    return Some(b);
-                }
+    // 1. Enumerate all loaded modules; check known title image names first for instant O(1) hit.
+    let mods = enum_process_modules_all();
+    let mut deferred: Vec<usize> = Vec::with_capacity(mods.len());
+    for &h in &mods {
+        let b = h as usize;
+        if b < 0x10000 || b == main_mod {
+            continue;
+        }
+        if module_basename_lower(h).is_some_and(|n| is_title_module_name(&n)) {
+            if matches_base(b) {
+                return Some(b);
             }
+        } else {
+            deferred.push(b);
+        }
+    }
+    for b in deferred {
+        if matches_base(b) {
+            return Some(b);
         }
     }
 
+    // 2. Preferred Xbox Series / PE base fast check.
     const PREFERRED_TITLE_BASE: usize = 0x1_4000_0000;
     if PREFERRED_TITLE_BASE != main_mod && matches_base(PREFERRED_TITLE_BASE) {
         return Some(PREFERRED_TITLE_BASE);
     }
 
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    // 3. Full VirtualQuery address-space fallback (covers manually mapped or header-stripped images).
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+        MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let proc = unsafe { GetCurrentProcess() };
     let check_pe = |cand: usize| -> bool {
         if cand < 0x10000 || cand == main_mod || (cand & 0xFFFF) != 0 {
             return false;
         }
         let mut dos = [0u8; 64];
-        let mut got = 0usize;
-        let ok = unsafe {
-            ReadProcessMemory(
-                proc,
-                cand as *const _,
-                dos.as_mut_ptr().cast(),
-                dos.len(),
-                &mut got,
-            ) != 0
-        };
-        if !ok || got < 64 || dos[0] != b'M' || dos[1] != b'Z' {
+        if !read_bytes_fallback(cand, &mut dos) || dos[0] != b'M' || dos[1] != b'Z' {
             return false;
         }
         let e_lfanew = u32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
         if !(0x40..0x4000).contains(&e_lfanew) {
             return false;
         }
-        let mut sig = 0u32;
-        let mut sig_got = 0usize;
-        let sig_ok = unsafe {
-            ReadProcessMemory(
-                proc,
-                cand.wrapping_add(e_lfanew as usize) as *const _,
-                (&mut sig as *mut u32).cast(),
-                4,
-                &mut sig_got,
-            ) != 0
-        };
-        sig_ok && sig_got == 4 && sig == 0x0000_4550 && matches_base(cand)
+        let mut sig = [0u8; 4];
+        if !read_bytes_fallback(cand.wrapping_add(e_lfanew as usize), &mut sig) {
+            return false;
+        }
+        u32::from_le_bytes(sig) == 0x0000_4550 && matches_base(cand)
     };
 
     let mut cur: usize = 0x10000;
@@ -673,9 +884,13 @@ pub fn auto_detect_title_image_base(rvas: &RvaTable) -> Option<usize> {
             if (region_base & 0xFFFF) == 0 && check_pe(region_base) {
                 return Some(region_base);
             }
-            if alloc_base != region_base && alloc_base != last_alloc {
+            if alloc_base != 0 && alloc_base != last_alloc {
                 last_alloc = alloc_base;
-                if (alloc_base & 0xFFFF) == 0 && check_pe(alloc_base) {
+                if (alloc_base & 0xFFFF) == 0
+                    && (check_pe(alloc_base)
+                        || ((mbi.Type == MEM_IMAGE || mbi.RegionSize >= 16 * 1024 * 1024)
+                            && matches_base(alloc_base)))
+                {
                     return Some(alloc_base);
                 }
             }
@@ -686,6 +901,49 @@ pub fn auto_detect_title_image_base(rvas: &RvaTable) -> Option<usize> {
         }
         cur = next;
     }
+    None
+}
+
+/// Produces a concise, actionable diagnostic message if a large `larp-image-*` / `game_scarlett*`
+/// module is loaded in the process but failed RVA signature validation (e.g. different game build).
+#[cfg(windows)]
+fn diagnose_title_scan(rvas: &RvaTable) -> Option<String> {
+    if !rvas.loaded || rvas.main_tick_callsite == 0 {
+        return None;
+    }
+    for h in enum_process_modules_all() {
+        let Some(name) = module_basename_lower(h) else {
+            continue;
+        };
+        if !is_title_module_name(&name) {
+            continue;
+        }
+        let img_sz = module_image_size(h);
+        if img_sz > 0 && img_sz < 32 * 1024 * 1024 {
+            continue;
+        }
+        let base = h as usize;
+        let sec = count_secondary_rva_matches(base, rvas);
+        let callsite = base.wrapping_add(rvas.main_tick_callsite as usize);
+        let mut bytes = [0u8; 5];
+        let bytes_desc = if read_bytes_fallback(callsite, &mut bytes) {
+            format!(
+                "{:02X} {:02X} {:02X} {:02X} {:02X}",
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4]
+            )
+        } else {
+            "unreadable".into()
+        };
+        return Some(format!(
+            "Build mismatch: {name} @ 0x{base:X} ({sec}/5 sigs, +0x{:X}=[{bytes_desc}]) — needs GTA VI 1.0.2.1",
+            rvas.main_tick_callsite
+        ));
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn diagnose_title_scan(_rvas: &RvaTable) -> Option<String> {
     None
 }
 

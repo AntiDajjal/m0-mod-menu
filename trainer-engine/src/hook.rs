@@ -22,11 +22,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId, SetCursorPos,
 };
-use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory};
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
-    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -1226,6 +1226,9 @@ struct TextResolveRequest {
 }
 
 static HOOK_STATE: Mutex<Option<ActiveHook>> = Mutex::new(None);
+/// 0 = direct `main_tick_callsite`, 1 = chained over an existing `0xE8` hook at `main_tick_callsite`,
+/// 2 = attached via `pause_safe_tick_callsite` fallback.
+static HOOK_ATTACH_MODE: AtomicU8 = AtomicU8::new(0);
 static PAUSE_SAFE_HOOK_STATE: Mutex<Option<ActiveCamHook>> = Mutex::new(None);
 static PAUSE_SAFE_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static PAUSE_SAFE_TICKS: AtomicU64 = AtomicU64::new(0);
@@ -5098,44 +5101,206 @@ fn process_pending_text_resolve(base: u64, rvas: &RvaTable) {
     let _ = req.reply.send(out);
 }
 
-/// Allocates a 4 KiB RWX page within signed 32-bit RIP-relative reach of `anchor`.
-fn alloc_near(anchor: usize) -> Option<*mut u8> {
-    const STEP: usize = 0x10_0000; // 1 MiB strides
-    const MAX_DIST: usize = 0x7000_0000; // 1.75 GiB (safely within Â±2 GiB)
-    let aligned = anchor & !0xFFFF;
-    let mut dist = STEP;
-    while dist <= MAX_DIST {
-        for cand in [aligned.saturating_sub(dist), aligned.saturating_add(dist)] {
-            if cand < 0x10000 {
+/// Human-readable description of how the active main-thread hook attached.
+pub fn attach_mode_label() -> &'static str {
+    match HOOK_ATTACH_MODE.load(Ordering::Acquire) {
+        1 => "chained",
+        2 => "fallback tick",
+        _ => "direct",
+    }
+}
+
+/// Returns `true` if `addr` lies in a committed, non-guarded executable page.
+fn is_executable_addr(addr: usize) -> bool {
+    if addr < 0x10000 {
+        return false;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    let n = unsafe {
+        VirtualQuery(
+            addr as *const _,
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    };
+    if n == 0 || mbi.State != MEM_COMMIT || mbi.RegionSize == 0 {
+        return false;
+    }
+    let prot = mbi.Protect;
+    if prot & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
+        return false;
+    }
+    (prot & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        != 0
+}
+
+/// Reads 5 code bytes at `addr` safely (`safe_read_bytes`, falling back to `ReadProcessMemory`
+/// so execute-only `.text` protections never cause a false rejection).
+fn read_code_bytes_5(addr: usize) -> Option<[u8; 5]> {
+    if addr < 0x10000 {
+        return None;
+    }
+    let mut buf = [0u8; 5];
+    if trainer::safe_read_bytes(addr, &mut buf) {
+        return Some(buf);
+    }
+    let mut got = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            addr as *const _,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut got,
+        ) != 0
+    };
+    (ok && got == buf.len()).then_some(buf)
+}
+
+/// Walks `VirtualQuery` `MEM_FREE` regions at 64 KiB granularity outward in both directions within
+/// `±1.93 GiB` of `anchor` and commits one 4 KiB page with `prot`.
+fn alloc_near_with_prot(anchor: usize, prot: u32) -> Option<*mut u8> {
+    const GRANULE: usize = 0x1_0000; // 64 KiB Windows allocation granularity
+    const REACH: usize = 0x7C00_0000; // ~1.93 GiB (safely within signed ±2 GiB rel32 reach)
+    const MIN_USER: usize = 0x1_0000;
+    const MAX_USER: usize = 0x0000_7FFF_FFFF_0000;
+
+    let low = anchor.saturating_sub(REACH).max(MIN_USER);
+    let high = anchor.saturating_add(REACH).min(MAX_USER.saturating_sub(GRANULE));
+    if low > high {
+        return None;
+    }
+
+    for upward in [false, true] {
+        let mut at = if upward {
+            (anchor & !(GRANULE - 1)).max(low)
+        } else {
+            let start = (anchor & !(GRANULE - 1)).saturating_sub(GRANULE);
+            if start < low {
                 continue;
             }
-            // SAFETY: requesting a new uncommitted executable page at hint `cand`.
-            let ptr = unsafe {
-                VirtualAlloc(
-                    cand as *const _,
-                    4096,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE,
+            start.min(high)
+        };
+        let mut steps = 0usize;
+        while steps < 65_536 {
+            steps += 1;
+            if (!upward && at < low) || (upward && at > high) {
+                break;
+            }
+            let mut mbi = MEMORY_BASIC_INFORMATION::default();
+            let n = unsafe {
+                VirtualQuery(
+                    at as *const _,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
                 )
             };
-            if !ptr.is_null() {
-                let p = ptr as usize;
-                let rel = (p as isize) - ((anchor + 5) as isize);
-                if i32::try_from(rel).is_ok() {
-                    return Some(ptr.cast::<u8>());
-                }
-                // Too far after OS rounding; release and keep probing.
-                unsafe {
-                    let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+            if n == 0 || mbi.RegionSize == 0 {
+                break;
+            }
+            let reg_base = mbi.BaseAddress as usize;
+            let reg_end = reg_base.saturating_add(mbi.RegionSize);
+            if mbi.State == MEM_FREE {
+                let free_lo = ((reg_base.max(low)) + GRANULE - 1) & !(GRANULE - 1);
+                let free_hi = reg_end.min(high.saturating_add(GRANULE));
+                if free_lo.saturating_add(GRANULE) <= free_hi {
+                    let try_at = if upward {
+                        free_lo
+                    } else {
+                        (free_hi - GRANULE) & !(GRANULE - 1)
+                    };
+                    if try_at >= free_lo && try_at.saturating_add(GRANULE) <= free_hi {
+                        let ptr = unsafe {
+                            VirtualAlloc(
+                                try_at as *const _,
+                                4096,
+                                MEM_COMMIT | MEM_RESERVE,
+                                prot,
+                            )
+                        };
+                        if !ptr.is_null() {
+                            let p = ptr as usize;
+                            let rel = (p as isize) - ((anchor + 5) as isize);
+                            if i32::try_from(rel).is_ok() {
+                                return Some(ptr.cast::<u8>());
+                            }
+                            unsafe {
+                                let _ = VirtualFree(ptr, 0, MEM_RELEASE);
+                            }
+                        }
+                    }
                 }
             }
+            if upward {
+                if reg_end <= at || reg_end > high {
+                    break;
+                }
+                at = reg_end;
+            } else {
+                let bound = if mbi.State == MEM_FREE || mbi.AllocationBase.is_null() {
+                    reg_base
+                } else {
+                    (mbi.AllocationBase as usize).min(reg_base)
+                };
+                if bound < low.saturating_add(GRANULE) {
+                    break;
+                }
+                at = (bound - GRANULE) & !(GRANULE - 1);
+            }
         }
-        dist += STEP;
     }
     None
 }
 
-/// Writes the 33-byte Win64-aligned stub:
+/// Allocates a 4 KiB RWX page within signed 32-bit RIP-relative reach of `anchor`.
+fn alloc_near(anchor: usize) -> Option<*mut u8> {
+    alloc_near_with_prot(anchor, PAGE_EXECUTE_READWRITE)
+}
+
+/// W^X-first near-stub allocator: allocates `PAGE_READWRITE`, copies `code`, transitions to
+/// `PAGE_EXECUTE_READ`, and flushes the instruction cache. Falls back to `PAGE_EXECUTE_READWRITE`
+/// only if the RX transition is rejected.
+fn alloc_near_stub(anchor: usize, code: &[u8]) -> Option<*mut u8> {
+    if let Some(ptr) = alloc_near_with_prot(anchor, PAGE_READWRITE) {
+        unsafe {
+            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+            let mut old_prot = 0u32;
+            if VirtualProtect(ptr.cast(), 4096, PAGE_EXECUTE_READ, &mut old_prot) != 0 {
+                let _ = FlushInstructionCache(GetCurrentProcess(), ptr.cast(), code.len());
+                return Some(ptr);
+            }
+            let _ = VirtualFree(ptr.cast(), 0, MEM_RELEASE);
+        }
+    }
+    let ptr = alloc_near_with_prot(anchor, PAGE_EXECUTE_READWRITE)?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+        let _ = FlushInstructionCache(GetCurrentProcess(), ptr.cast(), code.len());
+    }
+    Some(ptr)
+}
+
+/// Atomically patches the 4-byte `rel32` displacement of a 5-byte `CALL rel32` instruction,
+/// falling back to `PAGE_EXECUTE_WRITECOPY` when `SEC_IMAGE` rejects `PAGE_EXECUTE_READWRITE`.
+fn patch_rel32_callsite(callsite: usize, new_rel32: i32) -> bool {
+    let mut old_prot = 0u32;
+    unsafe {
+        let unlocked =
+            VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0
+                || VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_WRITECOPY, &mut old_prot)
+                    != 0;
+        if !unlocked {
+            return false;
+        }
+        std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
+        let mut tmp = 0u32;
+        let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
+        let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
+        true
+    }
+}
+
+/// Builds the 33-byte Win64-aligned stub:
 /// ```asm
 /// sub rsp, 0x28
 /// mov rax, orig_target
@@ -5145,7 +5310,7 @@ fn alloc_near(anchor: usize) -> Option<*mut u8> {
 /// add rsp, 0x28
 /// ret
 /// ```
-fn write_stub(dst: *mut u8, orig_target: usize, callback: usize) {
+fn build_stub_bytes(orig_target: usize, callback: usize) -> [u8; 33] {
     let mut code = [0u8; 33];
     // sub rsp, 0x28
     code[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
@@ -5163,15 +5328,18 @@ fn write_stub(dst: *mut u8, orig_target: usize, callback: usize) {
     code[28..32].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
     // ret
     code[32] = 0xC3;
-
-    // SAFETY: `dst` points to a fresh 4 KiB RWX page from `VirtualAlloc`.
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), dst, code.len());
-        let _ = FlushInstructionCache(GetCurrentProcess(), dst.cast(), code.len());
-    }
+    code
 }
 
 /// Installs the self-validating 5-byte `CALL rel32` main-thread hook using RVAs from `rvas.json`.
+///
+/// Coexistence-safe across modded Larp setups:
+/// 1. Direct attach when `main_tick_callsite` is untouched (`E8 -> main_tick_orig_target`).
+/// 2. Clean callsite chaining when another mod already patched `main_tick_callsite` with a
+///    `CALL rel32` to its own executable trampoline (only after >= 2 independent RVA signatures
+///    confirm the mapped image is the verified GTA VI 1.0.2.1 build).
+/// 3. Automatic fallback to `pause_safe_tick_callsite` when `main_tick_callsite` was replaced
+///    by a non-`0xE8` detour on a verified image.
 pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     if base == 0 {
         return Err("Offline preview mode (launch title to install hook)");
@@ -5187,30 +5355,68 @@ pub fn install(base: u64, rvas: &RvaTable) -> Result<(), &'static str> {
     let callsite = (base + rvas.main_tick_callsite) as usize;
     let expected_target = (base + rvas.main_tick_orig_target) as usize;
 
-    // 1. Validate exact 5-byte `E8 rel32` instruction before touching anything!
-    let opcode = trainer::safe_read::<u8>(callsite).ok_or("Callsite page unreadable")?;
-    if opcode != 0xE8 {
-        return Err("Callsite byte is not CALL rel32 (0xE8) â€” build mismatch");
-    }
-    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1).ok_or("Callsite rel32 unreadable")?;
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return Err("Callsite target does not match rvas.json â€” aborted for safety");
+    // 1. Inspect the 5-byte callsite safely (`safe_read_bytes` + `ReadProcessMemory` fallback).
+    let bytes = read_code_bytes_5(callsite).ok_or("Callsite page unreadable")?;
+    let mut chosen: Option<(usize, i32, usize, u8)> = None;
+
+    if bytes[0] == 0xE8 {
+        let orig_rel32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let actual_target = ((callsite + 5) as isize).wrapping_add(orig_rel32 as isize) as usize;
+        if actual_target == expected_target {
+            chosen = Some((callsite, orig_rel32, expected_target, 0));
+        } else if crate::verify_title_image_base(base as usize, rvas)
+            && is_executable_addr(actual_target)
+        {
+            // Another mod/trainer already hooked `main_tick_callsite` with `CALL rel32` — chain cleanly!
+            chosen = Some((callsite, orig_rel32, actual_target, 1));
+        }
     }
 
+    // 2. Fallback to `pause_safe_tick_callsite` if `main_tick_callsite` was inline-detoured
+    //    (e.g., `0xE9`) on a verified title image.
+    if chosen.is_none()
+        && crate::verify_title_image_base(base as usize, rvas)
+        && rvas.pause_safe_tick_callsite != 0
+        && rvas.pause_safe_tick_orig_target != 0
+    {
+        let p_site = (base + rvas.pause_safe_tick_callsite) as usize;
+        let p_expected = (base + rvas.pause_safe_tick_orig_target) as usize;
+        if let Some(pb) = read_code_bytes_5(p_site)
+            && pb[0] == 0xE8
+        {
+            let p_rel = i32::from_le_bytes([pb[1], pb[2], pb[3], pb[4]]);
+            let p_actual = ((p_site + 5) as isize).wrapping_add(p_rel as isize) as usize;
+            if p_actual == p_expected || is_executable_addr(p_actual) {
+                chosen = Some((p_site, p_rel, p_actual, 2));
+            }
+        }
+    }
+
+    let Some((hook_site, hook_orig_rel32, hook_target, attach_mode)) = chosen else {
+        return Err(if bytes[0] != 0xE8 {
+            "Callsite byte is not CALL rel32 (0xE8) — build mismatch"
+        } else {
+            "Callsite target does not match rvas.json — aborted for safety"
+        });
+    };
+
     install_raw_callsite(
-        callsite,
-        orig_rel32,
-        expected_target,
+        hook_site,
+        hook_orig_rel32,
+        hook_target,
         base,
         rvas.clone(),
         menyoo_main_tick_trampoline as *const () as usize,
         &mut guard,
     )?;
+    HOOK_ATTACH_MODE.store(attach_mode, Ordering::Release);
 
-    // Install optional pause-safe main-thread hook (`pause_safe_tick_callsite`) so UIApp
-    // mission replay & Pause Map FOW toggles keep ticking even when the engine is paused!
-    if rvas.pause_safe_tick_callsite != 0 && rvas.pause_safe_tick_orig_target != 0 {
+    // Install optional pause-safe main-thread hook (`pause_safe_tick_callsite`) unless we already
+    // used `pause_safe_tick_callsite` as our primary tick host above (never double-hook it!).
+    if attach_mode != 2
+        && rvas.pause_safe_tick_callsite != 0
+        && rvas.pause_safe_tick_orig_target != 0
+    {
         install_pause_safe_hook(base, rvas);
     }
 
@@ -5613,27 +5819,28 @@ fn install_pause_safe_hook(base: u64, rvas: &RvaTable) {
     }
     let callsite = (base + rvas.pause_safe_tick_callsite) as usize;
     let expected_target = (base + rvas.pause_safe_tick_orig_target) as usize;
-    let Some(opcode) = trainer::safe_read::<u8>(callsite) else {
+    let Some(bytes) = read_code_bytes_5(callsite) else {
         return;
     };
-    if opcode != 0xE8 {
+    if bytes[0] != 0xE8 {
         return;
     }
-    let Some(orig_rel32) = trainer::safe_read::<i32>(callsite + 1) else {
+    let orig_rel32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let actual_target = ((callsite + 5) as isize).wrapping_add(orig_rel32 as isize) as usize;
+    let chain_target = if actual_target == expected_target {
+        expected_target
+    } else if is_executable_addr(actual_target) {
+        actual_target
+    } else {
         return;
     };
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
-    if actual_target != expected_target {
-        return;
-    }
-    let Some(stub_mem) = alloc_near(callsite) else {
-        return;
-    };
-    write_stub(
-        stub_mem,
-        expected_target,
+    let code = build_stub_bytes(
+        chain_target,
         menyoo_pause_safe_tick_trampoline as *const () as usize,
     );
+    let Some(stub_mem) = alloc_near_stub(callsite, &code) else {
+        return;
+    };
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
         unsafe {
@@ -5641,19 +5848,7 @@ fn install_pause_safe_hook(base: u64, rvas: &RvaTable) {
         }
         return;
     };
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
+    if !patch_rel32_callsite(callsite, new_rel32) {
         unsafe {
             let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
         }
@@ -5674,27 +5869,24 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     }
     let callsite = (base + rvas.cam_update_callsite) as usize;
     let expected_target = (base + rvas.cam_update_orig_target) as usize;
-    let Some(opcode) = trainer::safe_read::<u8>(callsite) else {
+    let Some(bytes) = read_code_bytes_5(callsite) else {
         return;
     };
-    if opcode != 0xE8 {
+    if bytes[0] != 0xE8 {
         return;
     }
-    let Some(orig_rel32) = trainer::safe_read::<i32>(callsite + 1) else {
-        return;
-    };
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
+    let orig_rel32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let actual_target = ((callsite + 5) as isize).wrapping_add(orig_rel32 as isize) as usize;
     if actual_target != expected_target {
         return;
     }
-    let Some(stub_mem) = alloc_near(callsite) else {
-        return;
-    };
-    write_stub(
-        stub_mem,
+    let code = build_stub_bytes(
         expected_target,
         menyoo_cam_fov_post_update as *const () as usize,
     );
+    let Some(stub_mem) = alloc_near_stub(callsite, &code) else {
+        return;
+    };
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
         unsafe {
@@ -5716,18 +5908,7 @@ fn install_cam_fov_hook(base: u64, rvas: &RvaTable) {
     CAM_ENT_FWD_OFF.store(rvas.ped_forward_vec, Ordering::Release);
     CAM_ENT_UP_OFF.store(rvas.ped_up_vec, Ordering::Release);
     CAM_ENT_POS_OFF.store(rvas.ped_pos_packed, Ordering::Release);
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
+    let patched = patch_rel32_callsite(callsite, new_rel32);
     if !patched {
         CAM_FOV_ADDR.store(0, Ordering::Release);
         unsafe {
@@ -6310,25 +6491,22 @@ fn patch_tail_jump_callsite(
     expected_target: usize,
     wrapper_addr: usize,
 ) -> Option<ActiveCamHook> {
-    if trainer::safe_read::<u8>(callsite) != Some(0xE8) {
+    let bytes = read_code_bytes_5(callsite)?;
+    if bytes[0] != 0xE8 {
         return None;
     }
-    let orig_rel32 = trainer::safe_read::<i32>(callsite + 1)?;
-    let actual_target = ((callsite + 5) as isize + orig_rel32 as isize) as usize;
+    let orig_rel32 = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+    let actual_target = ((callsite + 5) as isize).wrapping_add(orig_rel32 as isize) as usize;
     if actual_target != expected_target {
         return None;
     }
-    let stub_mem = alloc_near(callsite)?;
     let mut code = [0x90u8; 16];
     code[0] = 0x48;
     code[1] = 0xB8;
     code[2..10].copy_from_slice(&(wrapper_addr as u64).to_le_bytes());
     code[10] = 0xFF;
     code[11] = 0xE0;
-    unsafe {
-        std::ptr::copy_nonoverlapping(code.as_ptr(), stub_mem, code.len());
-        let _ = FlushInstructionCache(GetCurrentProcess(), stub_mem.cast(), code.len());
-    }
+    let stub_mem = alloc_near_stub(callsite, &code)?;
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
         unsafe {
@@ -6336,19 +6514,7 @@ fn patch_tail_jump_callsite(
         }
         return None;
     };
-    let mut old_prot = 0u32;
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
+    if !patch_rel32_callsite(callsite, new_rel32) {
         unsafe {
             let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
         }
@@ -6449,8 +6615,9 @@ fn install_raw_callsite(
     callback: usize,
     guard: &mut Option<ActiveHook>,
 ) -> Result<(), &'static str> {
-    let stub_mem = alloc_near(callsite).ok_or("Failed to allocate near Â±2 GB executable stub")?;
-    write_stub(stub_mem, orig_target, callback);
+    let code = build_stub_bytes(orig_target, callback);
+    let stub_mem =
+        alloc_near_stub(callsite, &code).ok_or("Failed to allocate near ±2 GB executable stub")?;
 
     let new_rel = (stub_mem as isize) - ((callsite + 5) as isize);
     let Ok(new_rel32) = i32::try_from(new_rel) else {
@@ -6460,20 +6627,7 @@ fn install_raw_callsite(
         return Err("Stub out of rel32 range");
     };
 
-    let mut old_prot = 0u32;
-    // SAFETY: temporarily making the 5-byte callsite page RWX to atomically patch `rel32`.
-    let patched = unsafe {
-        if VirtualProtect(callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-            false
-        } else {
-            std::ptr::write_unaligned((callsite + 1) as *mut i32, new_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), callsite as *const _, 5);
-            true
-        }
-    };
-    if !patched {
+    if !patch_rel32_callsite(callsite, new_rel32) {
         unsafe {
             let _ = VirtualFree(stub_mem.cast(), 0, MEM_RELEASE);
         }
@@ -6813,15 +6967,8 @@ pub fn uninstall() -> Result<(), &'static str> {
         BODY_SKEL_TARGET_PTR.store(0, Ordering::Release);
         BODY_SKEL_EXTRA_COUNT.store(0, Ordering::Release);
         for sh in skin_guard.drain(..) {
-            unsafe {
-                if VirtualProtect(sh.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                    std::ptr::write_unaligned((sh.callsite + 1) as *mut i32, sh.orig_rel32);
-                    let mut tmp = 0u32;
-                    let _ = VirtualProtect(sh.callsite as *const _, 5, old_prot, &mut tmp);
-                    let _ = FlushInstructionCache(GetCurrentProcess(), sh.callsite as *const _, 5);
-                }
-                let _ = sh.stub_mem;
-            }
+            let _ = patch_rel32_callsite(sh.callsite, sh.orig_rel32);
+            let _ = sh.stub_mem;
         }
     }
     // Restore optional pause-safe main-thread callsite hook cleanly.
@@ -6829,41 +6976,21 @@ pub fn uninstall() -> Result<(), &'static str> {
         && let Some(ph) = pguard.take()
     {
         PAUSE_SAFE_HOOK_INSTALLED.store(false, Ordering::Release);
-        unsafe {
-            if VirtualProtect(ph.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((ph.callsite + 1) as *mut i32, ph.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(ph.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), ph.callsite as *const _, 5);
-            }
-            let _ = ph.stub_mem;
-        }
+        let _ = patch_rel32_callsite(ph.callsite, ph.orig_rel32);
+        let _ = ph.stub_mem;
     }
     // Restore optional camera-FOV callsite hook cleanly before restoring the main tick hook.
     if let Ok(mut cam_guard) = CAM_HOOK_STATE.lock()
         && let Some(ch) = cam_guard.take()
     {
         CAM_FOV_ADDR.store(0, Ordering::Release);
-        unsafe {
-            if VirtualProtect(ch.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-                std::ptr::write_unaligned((ch.callsite + 1) as *mut i32, ch.orig_rel32);
-                let mut tmp = 0u32;
-                let _ = VirtualProtect(ch.callsite as *const _, 5, old_prot, &mut tmp);
-                let _ = FlushInstructionCache(GetCurrentProcess(), ch.callsite as *const _, 5);
-            }
-            let _ = ch.stub_mem;
-        }
+        let _ = patch_rel32_callsite(ch.callsite, ch.orig_rel32);
+        let _ = ch.stub_mem;
     }
-    // SAFETY: restoring the exact original 4-byte displacement saved at install time.
-    unsafe {
-        if VirtualProtect(h.callsite as *const _, 5, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0 {
-            std::ptr::write_unaligned((h.callsite + 1) as *mut i32, h.orig_rel32);
-            let mut tmp = 0u32;
-            let _ = VirtualProtect(h.callsite as *const _, 5, old_prot, &mut tmp);
-            let _ = FlushInstructionCache(GetCurrentProcess(), h.callsite as *const _, 5);
-        }
-        let _ = h.stub_mem;
-    }
+    // Restore the exact original 4-byte displacement saved at install time.
+    let _ = patch_rel32_callsite(h.callsite, h.orig_rel32);
+    let _ = h.stub_mem;
+    HOOK_ATTACH_MODE.store(0, Ordering::Release);
     Ok(())
 }
 
@@ -43212,5 +43339,131 @@ mod tests {
         let r3 = tick_deferred_destroy_queue(&mut q, 0x2222_0000, Some(0x9999_0000));
         assert_eq!(r3, vec![0x3333_0000]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn v143_wx_stub_alloc_coexistence_chaining_and_pause_safe_fallback() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = uninstall();
+
+        static ORIG_MAIN_CALLS: AtomicU32 = AtomicU32::new(0);
+        static OTHER_MOD_CALLS: AtomicU32 = AtomicU32::new(0);
+        static ORIG_PAUSE_CALLS: AtomicU32 = AtomicU32::new(0);
+        ORIG_MAIN_CALLS.store(0, Ordering::SeqCst);
+        OTHER_MOD_CALLS.store(0, Ordering::SeqCst);
+        ORIG_PAUSE_CALLS.store(0, Ordering::SeqCst);
+
+        extern "system" fn mock_orig_main() {
+            ORIG_MAIN_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn mock_other_mod_tick() {
+            OTHER_MOD_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn mock_orig_pause() {
+            ORIG_PAUSE_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // Allocate a synthetic 64 KiB RWX fake title image near our module.
+        let fake_page = alloc_near(mock_orig_main as *const () as usize).expect("fake image page");
+        let base = fake_page as usize;
+
+        // Place tiny valid target stubs inside the fake image:
+        //   +0x200 -> tail-jump to mock_orig_main
+        //   +0x240 -> tail-jump to mock_orig_pause
+        //   +0x280 -> `ret` (dummy secondary target)
+        //   +0x300 -> "Other Mod" stub: calls +0x200 then calls mock_other_mod_tick
+        unsafe {
+            write_tail_jump_stub_12(fake_page.add(0x200), mock_orig_main as *const () as usize);
+            write_tail_jump_stub_12(fake_page.add(0x240), mock_orig_pause as *const () as usize);
+            *fake_page.add(0x280) = 0xC3;
+            let other_stub = build_stub_bytes(base + 0x200, mock_other_mod_tick as *const () as usize);
+            std::ptr::copy_nonoverlapping(other_stub.as_ptr(), fake_page.add(0x300), other_stub.len());
+        }
+
+        // Helper to emit `sub rsp, 0x28; call rel32; add rsp, 0x28; ret` at `base + off`
+        // (callsite itself is at `base + off + 4`).
+        let emit_caller = |off: usize, target_addr: usize| {
+            let callsite = base + off + 4;
+            let rel = ((target_addr as isize) - ((callsite + 5) as isize)) as i32;
+            let mut fn_bytes = [0u8; 14];
+            fn_bytes[0..4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+            fn_bytes[4] = 0xE8;
+            fn_bytes[5..9].copy_from_slice(&rel.to_le_bytes());
+            fn_bytes[9..13].copy_from_slice(&[0x48, 0x83, 0xC4, 0x28]);
+            fn_bytes[13] = 0xC3;
+            unsafe {
+                std::ptr::copy_nonoverlapping(fn_bytes.as_ptr(), fake_page.add(off), fn_bytes.len());
+                let _ = FlushInstructionCache(GetCurrentProcess(), fake_page.add(off).cast(), fn_bytes.len());
+            }
+        };
+
+        // Callers:
+        //   +0x040 (callsite +0x044): main_tick -> initially points to "Other Mod" (+0x300) instead of +0x200!
+        //   +0x080 (callsite +0x084): pause_safe_tick -> +0x240
+        //   +0x0C0 (callsite +0x0C4): ped_factory -> +0x280
+        emit_caller(0x040, base + 0x300);
+        emit_caller(0x080, base + 0x240);
+        emit_caller(0x0C0, base + 0x280);
+
+        let mut rvas = RvaTable::default();
+        rvas.loaded = true;
+        rvas.main_tick_callsite = 0x044;
+        rvas.main_tick_orig_target = 0x200;
+        rvas.pause_safe_tick_callsite = 0x084;
+        rvas.pause_safe_tick_orig_target = 0x240;
+        rvas.ped_factory_callsite_1 = 0x0C4;
+        rvas.ped_factory_orig_target = 0x280;
+
+        // 1. Multi-signature verification MUST accept the image even though another mod
+        //    already hooked `main_tick_callsite`, because >= 2 secondary RVAs match!
+        assert!(crate::verify_title_image_base(base, &rvas));
+
+        // Reject when < 2 secondary signatures match and main_tick is modified!
+        let mut weak_rvas = rvas.clone();
+        weak_rvas.ped_factory_callsite_1 = 0;
+        assert!(!crate::verify_title_image_base(base, &weak_rvas));
+
+        // 2. Coexistence chaining: `install()` MUST chain cleanly onto the other mod's stub!
+        install(base as u64, &rvas).expect("chained install must succeed");
+        assert_eq!(attach_mode_label(), "chained");
+
+        let ticks_before = tick_count();
+        let run_main: extern "system" fn() = unsafe { std::mem::transmute(fake_page.add(0x040)) };
+        run_main();
+        assert_eq!(ORIG_MAIN_CALLS.load(Ordering::SeqCst), 1, "original game fn must run");
+        assert_eq!(OTHER_MOD_CALLS.load(Ordering::SeqCst), 1, "chained other mod must still run");
+        assert!(tick_count() > ticks_before, "M0 main tick must also run");
+
+        // Uninstall restores the exact previous (other mod) displacement cleanly!
+        uninstall().expect("uninstall chained hook");
+        run_main();
+        assert_eq!(ORIG_MAIN_CALLS.load(Ordering::SeqCst), 2);
+        assert_eq!(OTHER_MOD_CALLS.load(Ordering::SeqCst), 2);
+
+        // 3. Pause-safe fallback: overwrite `main_tick_callsite` with a non-0xE8 byte (`0xE9`)
+        //    to simulate an inline detour by another mod. `install()` MUST attach via
+        //    `pause_safe_tick_callsite` cleanly!
+        unsafe {
+            *fake_page.add(0x044) = 0xE9;
+            let _ = FlushInstructionCache(GetCurrentProcess(), fake_page.add(0x044).cast(), 1);
+        }
+        install(base as u64, &rvas).expect("pause-safe fallback install must succeed");
+        assert_eq!(attach_mode_label(), "fallback tick");
+        let ticks_before_fb = tick_count();
+        let run_pause: extern "system" fn() = unsafe { std::mem::transmute(fake_page.add(0x080)) };
+        run_pause();
+        assert_eq!(ORIG_PAUSE_CALLS.load(Ordering::SeqCst), 1);
+        assert!(tick_count() > ticks_before_fb, "M0 fallback tick must run");
+        uninstall().expect("uninstall fallback hook");
+
+        // 4. W^X stub allocator (`alloc_near_stub`): allocates PAGE_EXECUTE_READ within ±2 GiB.
+        let stub_ret = [0xB8u8, 0x39, 0x05, 0x00, 0x00, 0xC3]; // mov eax, 1337; ret
+        let rx_stub = alloc_near_stub(base, &stub_ret).expect("W^X RX stub alloc");
+        let f: extern "system" fn() -> u32 = unsafe { std::mem::transmute(rx_stub) };
+        assert_eq!(f(), 1337);
+        unsafe {
+            let _ = VirtualFree(rx_stub.cast(), 0, MEM_RELEASE);
+            let _ = VirtualFree(fake_page.cast(), 0, MEM_RELEASE);
+        }
     }
 }

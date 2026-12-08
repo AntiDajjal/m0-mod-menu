@@ -581,6 +581,7 @@ pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
 }
 
 pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
+    m0_trainer_engine::set_log_callback(config::append_boost_log);
     m0_trainer_engine::init(resolve_trainer_data_dir());
     veh_preview::init();
     let (cfg, hw_snap, is_nv, should_save) = {
