@@ -11109,7 +11109,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::SoberUpAndResetGoofy => {
-            apply_sober_up_and_reset_goofy(base, rvas);
+            apply_sober_up_and_reset_goofy_ex(base, rvas, true);
         }
     }
 }
@@ -41197,6 +41197,10 @@ fn apply_set_chaos_news_chyron(on: bool) {
 }
 
 fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
+    apply_sober_up_and_reset_goofy_ex(base, rvas, false);
+}
+
+fn apply_sober_up_and_reset_goofy_ex(base: u64, rvas: &RvaTable, restore_character: bool) {
     // 1. Stop Chaos Roulette & revert all active slots.
     let transitions = with_chaos_scheduler(|sched| {
         let tr = sched.configure(false, sched.interval_secs, sched.max_slots);
@@ -41218,6 +41222,7 @@ fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
             | LOOP_EX_BREATHE_FIRE
             | LOOP_EX_GHOST_RIDER
             | LOOP_EX_FORCEFIELD
+            | LOOP_EX_CARRY_PED
             | LOOP_EX_PTFX_HAND_FLAME
             | LOOP_EX_PTFX_WHEEL_FIRE),
         Ordering::AcqRel,
@@ -41231,6 +41236,7 @@ fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
         Ordering::AcqRel,
     );
     GOOFY_PREV_LOOP_BITS.store(0, Ordering::Relaxed);
+    CARRIED_PED_PTR.store(0, Ordering::Relaxed);
 
     // 3. Clear all arbitrator layers & restore exact captured VanillaBaseline!
     if let Ok(mut arb) = GOOFY_ARBITRATOR.try_lock() {
@@ -41238,9 +41244,19 @@ fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
         apply_resolved_channels(base, rvas, restored);
     }
     apply_freak_body_morphs_only(base, rvas, 0);
+    BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    apply_body_fat_muscle(base, rvas, 0.0, 0.0);
+    if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
+        apply_reset_all_granular_body_morphs(base, rvas, false);
+    }
     apply_player_scale(base, rvas, 1.0);
     apply_stop_scripted_anim(base, rvas, false, true);
+    apply_set_movement_clipset_style(base, rvas, 0);
+    apply_native_vision_fx(base, rvas, 0, false);
+    apply_native_vision_fx(base, rvas, 1, false);
     apply_reset_water_and_sea_level(base, rvas);
     apply_wind_speed(base, rvas, None);
     apply_set_rainbomizer_peds(base, rvas, false, false);
@@ -41275,6 +41291,23 @@ fn apply_sober_up_and_reset_goofy(base: u64, rvas: &RvaTable) {
             }
         }
     }
+
+    // 5. Restore morphed Goofy / Florida Man / Animal characters & outfits cleanly on explicit reset!
+    if restore_character {
+        if appearance_swap_status().armed || appearance_swap_status().state != 0 {
+            revert_appearance_swap(base, rvas);
+        }
+        let morphed = IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+            || ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+            || CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+            || SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) != 0;
+        if morphed {
+            apply_clear_permanent_skin_and_restore(base, rvas);
+        } else if rvas.default_outfit_hash != 0 {
+            apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
+        }
+    }
+
     HAS_GOOFY_ACTIVE.store(false, Ordering::Release);
 }
 

@@ -102,6 +102,13 @@ pub enum SubmenuId {
     TrainerBlackMarket,
     TrainerFlashmobArsenal,
     TrainerDisasters,
+    TrainerWardrobeHub,
+    TrainerClothingBrowser,
+    TrainerOutfitsManager,
+    TrainerGroomingStudio,
+    TrainerBodyStudio,
+    TrainerTattooStudio,
+    TrainerEquippedParts,
     TrainerStatus,
 }
 
@@ -129,6 +136,13 @@ impl SubmenuId {
                 | Self::TrainerBlackMarket
                 | Self::TrainerFlashmobArsenal
                 | Self::TrainerDisasters
+                | Self::TrainerWardrobeHub
+                | Self::TrainerClothingBrowser
+                | Self::TrainerOutfitsManager
+                | Self::TrainerGroomingStudio
+                | Self::TrainerBodyStudio
+                | Self::TrainerTattooStudio
+                | Self::TrainerEquippedParts
                 | Self::TrainerStatus
         )
     }
@@ -168,6 +182,13 @@ impl SubmenuId {
             Self::TrainerBlackMarket => "SHADY MARKET",
             Self::TrainerFlashmobArsenal => "FLASHMOBS & FUN",
             Self::TrainerDisasters => "DISASTERS",
+            Self::TrainerWardrobeHub => "WARDROBE & BODY",
+            Self::TrainerClothingBrowser => "CLOTHING STUDIO",
+            Self::TrainerOutfitsManager => "OUTFITS & SAVES",
+            Self::TrainerGroomingStudio => "HAIR & GROOMING",
+            Self::TrainerBodyStudio => "BODY MOD STUDIO",
+            Self::TrainerTattooStudio => "TATTOO STUDIO",
+            Self::TrainerEquippedParts => "EQUIPPED PARTS",
             Self::TrainerStatus => "TRAINER ENGINE",
         }
     }
@@ -195,13 +216,20 @@ impl SubmenuId {
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
             Self::TrainerWorld => "TIME, WEATHER & PHYSICS",
             Self::TrainerPeds => "BODYGUARDS, NPCS & CHAOS",
-            Self::TrainerGoofyHub => "LEONIDA CHAOS & GOOFY SANDBOX",
-            Self::TrainerChaosRoulette => "TIMED CHAOS ROULETTE & META",
+            Self::TrainerGoofyHub => "M0 CHAOS & GOOFY SANDBOX",
+            Self::TrainerChaosRoulette => "M0 CHAOS ROULETTE & META",
             Self::TrainerFloridaMan => "FLORIDA MAN & BODY FREAK-SHOW",
             Self::TrainerCursedRides => "CURSED RIDES & CAR MAYHEM",
             Self::TrainerBlackMarket => "SHADY BLACK MARKET & TRIPS",
             Self::TrainerFlashmobArsenal => "DANCE FLASHMOBS & JOKE ARSENAL",
             Self::TrainerDisasters => "RAINBOMIZER & STREET DISASTERS",
+            Self::TrainerWardrobeHub => "CLOTHING, GROOMING, TATTOOS & BODY",
+            Self::TrainerClothingBrowser => "9,987 CLOTHING & ACCESSORY ITEMS",
+            Self::TrainerOutfitsManager => "FULL OUTFITS & SAVED LOOKS",
+            Self::TrainerGroomingStudio => "HAIRSTYLES, COLORS & BEARDS",
+            Self::TrainerBodyStudio => "PRESETS, PHYSIQUE & 27-AXIS SCULPTOR",
+            Self::TrainerTattooStudio => "1,458 TATTOOS BY BODY ZONE",
+            Self::TrainerEquippedParts => "INSPECT, VARIANTS & REMOVE SLOTS",
             Self::TrainerStatus => "HOOK & ENGINE STATUS",
         }
     }
@@ -1166,6 +1194,13 @@ impl BoostMenuState {
                     wake_gov = true;
                     changed = true;
                 }
+            }
+            ItemAction::Trainer(ta) => {
+                if crate::trainer_ui::set_trainer_slider_fraction(ta, f, &mut self.trainer) {
+                    self.rebuild_items();
+                    self.dirty_ui = true;
+                }
+                return DeferredIo::None;
             }
             _ => return DeferredIo::None,
         }
@@ -2555,6 +2590,10 @@ impl BoostMenuState {
                         | SubmenuId::TrainerPeds
                         | SubmenuId::TrainerGoofyHub
                         | SubmenuId::TrainerChaosRoulette
+                        | SubmenuId::TrainerWardrobeHub
+                        | SubmenuId::TrainerEquippedParts
+                        | SubmenuId::TrainerBodyStudio
+                        | SubmenuId::TrainerOutfitsManager
                 ) {
                     self.rebuild_items();
                 }
@@ -5105,6 +5144,127 @@ mod tests {
         }
 
         // 3. Back from TrainerGoofyHub returns cleanly to TrainerHome.
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+    }
+
+    #[test]
+    fn wardrobe_and_body_studio_navigation_filters_and_pagination_work() {
+        let assets_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("trainer");
+        let loaded = m0_trainer_engine::names::reload(&assets_dir);
+        assert!(loaded > 1000, "expected full names.json, got {loaded}");
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+
+        // 1. Enter Wardrobe & Body Studio from TrainerHome.
+        let hub_pos = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerWardrobeHub))
+            .expect("TrainerHome must contain Wardrobe & Body Studio");
+        menu.cursor = hub_pos;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerWardrobeHub);
+        assert!(menu.submenu.is_trainer());
+
+        // 2. Visit all 6 studio submenus and verify rich catalogs + pagination + Turkish i18n.
+        let studios = [
+            SubmenuId::TrainerClothingBrowser,
+            SubmenuId::TrainerOutfitsManager,
+            SubmenuId::TrainerGroomingStudio,
+            SubmenuId::TrainerBodyStudio,
+            SubmenuId::TrainerTattooStudio,
+            SubmenuId::TrainerEquippedParts,
+        ];
+        for studio in studios {
+            assert!(studio.is_trainer());
+            let idx = menu
+                .items
+                .iter()
+                .position(|it| it.action == ItemAction::OpenSubmenu(studio))
+                .unwrap_or_else(|| panic!("Wardrobe Hub missing {studio:?}"));
+            menu.cursor = idx;
+            let _ = menu.activate(0);
+            assert_eq!(menu.submenu, studio);
+            assert!(!menu.items.is_empty());
+            assert!(!crate::i18n::submenu_title(studio, crate::config::Language::Turkish).is_empty());
+            assert!(
+                !crate::i18n::submenu_breadcrumb(studio, crate::config::Language::Turkish)
+                    .is_empty()
+            );
+
+            // Verify Body Studio has all 27 granular morph sliders and mouse-drag slider updates!
+            if studio == SubmenuId::TrainerBodyStudio {
+                let morph_rows = menu
+                    .items
+                    .iter()
+                    .filter(|it| {
+                        matches!(
+                            it.action,
+                            ItemAction::Trainer(crate::trainer_ui::TrainerAction::AdjustBodyMorph(_))
+                        )
+                    })
+                    .count();
+                assert_eq!(morph_rows, 27, "expected all 27 granular body morph sliders");
+
+                let fat_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(crate::trainer_ui::TrainerAction::AdjustBodyFat)
+                    })
+                    .expect("Body Fat slider missing");
+                let _ = menu.set_slider_fraction(fat_idx, 0.75);
+                assert!(menu.trainer.body_fat > 1.0, "dragging Body Fat slider must update state");
+
+                let h_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(
+                                crate::trainer_ui::TrainerAction::AdjustBodyHeightCm,
+                            )
+                    })
+                    .expect("Height slider missing");
+                let _ = menu.set_slider_fraction(h_idx, 1.0);
+                assert_eq!(menu.trainer.body_height_cm, 230);
+            }
+
+            // Verify Clothing Studio paginates cleanly across 9,987 items (<= 30 rows per page).
+            if studio == SubmenuId::TrainerClothingBrowser {
+                assert!(
+                    menu.items.len() <= 30,
+                    "Clothing browser page should stay compact, got {}",
+                    menu.items.len()
+                );
+                let page_idx = menu
+                    .items
+                    .iter()
+                    .position(|it| {
+                        it.action
+                            == ItemAction::Trainer(
+                                crate::trainer_ui::TrainerAction::CycleClothingPage,
+                            )
+                    })
+                    .expect("Clothing pagination row missing");
+                menu.cursor = page_idx;
+                let _ = menu.activate(1);
+                assert_eq!(menu.trainer.clothing_page, 1);
+            }
+
+            menu.go_back();
+            assert_eq!(menu.submenu, SubmenuId::TrainerWardrobeHub);
+        }
+
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }

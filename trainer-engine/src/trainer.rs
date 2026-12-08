@@ -10842,9 +10842,9 @@ pub fn save_outfit(stuff_dir: &Path, outfit: &SavedOutfit) -> std::io::Result<()
         ));
     }
     morphs_json.push(']');
-    let safe_fat = if outfit.body_fat.is_finite() { outfit.body_fat } else { 0.0 }.clamp(0.0, 1.0);
-    let safe_muscle = if outfit.body_muscle.is_finite() { outfit.body_muscle } else { 0.0 }.clamp(0.0, 1.0);
-    let safe_scale = if outfit.player_scale.is_finite() { outfit.player_scale } else { 1.0 }.clamp(0.45, 2.00);
+    let safe_fat = if outfit.body_fat.is_finite() { outfit.body_fat } else { 0.0 }.clamp(-1.5, 2.0);
+    let safe_muscle = if outfit.body_muscle.is_finite() { outfit.body_muscle } else { 0.0 }.clamp(-1.0, 2.0);
+    let safe_scale = if outfit.player_scale.is_finite() { outfit.player_scale } else { 1.0 }.clamp(0.35, 3.00);
     let json = format!(
         "{{\n  \"name\": \"{stem}\",\n  \"seed\": {},\n  \"outfit_handle\": \"0x{:08x}\",\n  \"base_outfit_hash\": \"0x{:08x}\",\n  \"metaped_type\": {},\n  \"items\": {},\n  \"body_fat\": {:.3},\n  \"body_muscle\": {:.3},\n  \"body_height_cm\": {},\n  \"player_scale\": {:.3},\n  \"granular_morphs\": {}\n}}\n",
         outfit.seed,
@@ -10883,10 +10883,10 @@ pub fn load_outfit(stuff_dir: &Path, name: &str) -> Option<SavedOutfit> {
         outfit_handle: handle,
         metaped_type: parse_json_hex(&text, "metaped_type").unwrap_or(0xFF) as u8,
         items: parse_u32_pair_array(&text, "items", "item", "var"),
-        body_fat: parse_json_f32(&text, "body_fat").unwrap_or(0.0).clamp(0.0, 1.0),
-        body_muscle: parse_json_f32(&text, "body_muscle").unwrap_or(0.0).clamp(0.0, 1.0),
+        body_fat: parse_json_f32(&text, "body_fat").unwrap_or(0.0).clamp(-1.5, 2.0),
+        body_muscle: parse_json_f32(&text, "body_muscle").unwrap_or(0.0).clamp(-1.0, 2.0),
         body_height_cm: parse_json_hex(&text, "body_height_cm").unwrap_or(180).clamp(120, 240) as u16,
-        player_scale: parse_json_f32(&text, "player_scale").unwrap_or(1.0).clamp(0.45, 2.00),
+        player_scale: parse_json_f32(&text, "player_scale").unwrap_or(1.0).clamp(0.35, 3.00),
         granular_morphs: parse_u32_f32_pair_array(&text, "granular_morphs", "expr", "val"),
     })
 }
@@ -11396,6 +11396,42 @@ mod tests {
         assert_eq!(resolve_outfit_id_input("0xDEADBEEF", &outfits), Some((None, 0xDEAD_BEEF)));
         assert_eq!(resolve_outfit_id_input("beach_casual", &outfits), Some((None, joaat32_lower("beach_casual"))));
         assert_eq!(resolve_outfit_id_input("   ", &outfits), None);
+    }
+
+    #[test]
+    fn saved_outfit_and_body_roundtrip_preserves_negative_fat_and_morphs() {
+        let dir = std::env::temp_dir().join(format!("m0_outfit_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let look = SavedOutfit {
+            name: "Lucia_Beach_Fit".into(),
+            seed: 42,
+            outfit_handle: 0x1234_ABCD,
+            metaped_type: 1,
+            items: vec![(0xAAAA_0001, 0x0000_0002), (0xBBBB_0003, 0)],
+            body_fat: -0.55,
+            body_muscle: 1.40,
+            body_height_cm: 195,
+            player_scale: 1.25,
+            granular_morphs: vec![(0x6771_d74b, 1.25), (0xde96_eab6, -0.85)],
+        };
+        save_outfit(&dir, &look).expect("save_outfit");
+        assert!(list_saved_outfits(&dir).iter().any(|n| n == "Lucia_Beach_Fit"));
+
+        let loaded = load_outfit(&dir, "Lucia_Beach_Fit").expect("load_outfit");
+        assert_eq!(loaded.outfit_handle, 0x1234_ABCD);
+        assert_eq!(loaded.metaped_type, 1);
+        assert_eq!(loaded.items, look.items);
+        assert!((loaded.body_fat - (-0.55)).abs() < 0.01);
+        assert!((loaded.body_muscle - 1.40).abs() < 0.01);
+        assert_eq!(loaded.body_height_cm, 195);
+        assert!((loaded.player_scale - 1.25).abs() < 0.01);
+        assert_eq!(loaded.granular_morphs.len(), 2);
+        assert!((loaded.granular_morphs[0].1 - 1.25).abs() < 0.01);
+        assert!((loaded.granular_morphs[1].1 - (-0.85)).abs() < 0.01);
+
+        assert!(delete_outfit(&dir, "Lucia_Beach_Fit"));
+        assert!(load_outfit(&dir, "Lucia_Beach_Fit").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

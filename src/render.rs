@@ -2619,7 +2619,7 @@ impl BoostRenderer {
             let ch = 34i32;
             let cx = (CANVAS_W as i32 - cw) / 2;
             let cy = CANVAS_H as i32 - ch - 26;
-            let pill_w = 132i32;
+            let pill_w = 96i32;
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
                 c.draw_soft_shadow(cx, cy, cw, ch, theme::RADIUS_CARD, 96);
@@ -2647,9 +2647,9 @@ impl BoostRenderer {
                 );
             }
             let badge_txt = if lang == Language::Turkish {
-                "LEONİDA HABER"
+                "M0 HABER"
             } else {
-                "LEONIDA NEWS"
+                "M0 NEWS"
             };
             self.draw_text_clipped(
                 cx + 12,

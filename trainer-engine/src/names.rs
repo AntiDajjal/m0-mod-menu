@@ -401,6 +401,23 @@ pub fn lookup_outfit_gender(hash32: u32) -> Option<String> {
     guard.outfits.get(&hash32).map(|e| e.gender.clone())
 }
 
+/// Returns all loaded named MetaPed outfits `(hash32, OutfitNameEntry)` sorted alphabetically by name.
+pub fn outfits() -> Vec<(u32, OutfitNameEntry)> {
+    let guard = global_table().read().unwrap_or_else(|e| e.into_inner());
+    let mut out: Vec<(u32, OutfitNameEntry)> = guard
+        .outfits
+        .iter()
+        .map(|(&h, e)| (h, e.clone()))
+        .collect();
+    out.sort_by(|a, b| {
+        a.1.name
+            .to_ascii_lowercase()
+            .cmp(&b.1.name.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
+
 /// Returns loaded entry counts as `(peds, vehicles, weapons, outfits)`.
 pub fn stats() -> (usize, usize, usize, usize) {
     let guard = global_table().read().unwrap_or_else(|e| e.into_inner());

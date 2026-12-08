@@ -94,9 +94,173 @@ pub fn record_last_goofy_action(label: impl Into<String>, cmd: MainThreadCmd) {
 pub fn last_goofy_action() -> Option<LastGoofyAction> {
     goofy::last_goofy_action()
 }
+
+/// Lists all saved Wardrobe + Body preset JSON names in `M0ModMenu\trainer\Outfits\`.
+pub fn saved_outfits() -> Vec<String> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    trainer::list_saved_outfits(&dir)
+}
+
+/// Captures the player's current MetaPed outfit, stacked wardrobe items, and body modification
+/// (fat, muscle, height, scale, and all active granular body morphs) into `Outfits/<name>.json`.
+pub fn save_current_look(
+    name: Option<&str>,
+    body_fat: f32,
+    body_muscle: f32,
+    body_height_cm: u16,
+    player_scale: f32,
+) -> Result<String, String> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    let existing = trainer::list_saved_outfits(&dir);
+    let resolved_name = match name {
+        Some(n) if !n.trim().is_empty() => n.trim().to_owned(),
+        _ => {
+            let mut idx = existing.len() + 1;
+            loop {
+                let cand = format!("Look_{idx:02}");
+                if !existing.iter().any(|e| e.eq_ignore_ascii_case(&cand)) {
+                    break cand;
+                }
+                idx += 1;
+            }
+        }
+    };
+    let (_, inspected) = hook::inspected_metaped_parts();
+    let items: Vec<(u32, u32)> = inspected
+        .into_iter()
+        .filter(|p| p.item_hash != 0)
+        .map(|p| (p.item_hash, p.var_hash))
+        .collect();
+    let outfit = SavedOutfit {
+        name: resolved_name.clone(),
+        seed: 0,
+        outfit_handle: hook::active_outfit_handle(),
+        metaped_type: hook::active_player_metaped_type(),
+        items,
+        body_fat,
+        body_muscle,
+        body_height_cm: body_height_cm.clamp(120, 240),
+        player_scale: player_scale.clamp(0.35, 3.0),
+        granular_morphs: hook::active_custom_body_morphs(),
+    };
+    trainer::save_outfit(&dir, &outfit).map_err(|e| format!("Save outfit failed: {e}"))?;
+    Ok(resolved_name)
+}
+
+/// Loads a saved Wardrobe + Body preset JSON and applies all clothing, stacked accessories,
+/// and body physique/morph overrides onto the target ped (`nearest_npc == false` for Player).
+pub fn load_and_apply_saved_look(name: &str, nearest_npc: bool) -> Result<SavedOutfit, String> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    let Some(saved) = trainer::load_outfit(&dir, name) else {
+        return Err(format!("Saved look '{name}' not found"));
+    };
+    if !nearest_npc && saved.outfit_handle != 0 {
+        let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(saved.outfit_handle));
+    }
+    if !saved.items.is_empty() {
+        let parts: Vec<SavedMetaPedPart> = saved
+            .items
+            .iter()
+            .map(|&(item_hash, var_hash)| SavedMetaPedPart {
+                category_hash: 0,
+                item_hash,
+                var_hash,
+            })
+            .collect();
+        hook::enqueue_metaped_item_batch(&parts, nearest_npc);
+    }
+    if !nearest_npc {
+        let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+            fat: saved.body_fat,
+            muscle: saved.body_muscle,
+        });
+        let _ = hook::enqueue(MainThreadCmd::ApplyPedHeightCm(u32::from(
+            saved.body_height_cm.clamp(120, 240),
+        )));
+        let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(saved.player_scale));
+    }
+    let _ = hook::enqueue(MainThreadCmd::ResetAllGranularBodyMorphs { nearest_npc });
+    for &(expr_hash, value) in &saved.granular_morphs {
+        if expr_hash != 0 {
+            let _ = hook::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                expr_hash,
+                value,
+                nearest_npc,
+            });
+        }
+    }
+    Ok(saved)
+}
+
+/// Deletes a saved Wardrobe + Body preset JSON from `M0ModMenu\trainer\Outfits\`.
+pub fn delete_saved_look(name: &str) -> Result<String, String> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    if trainer::delete_outfit(&dir, name) {
+        Ok(format!("Deleted saved look '{name}'"))
+    } else {
+        Err(format!("Could not delete '{name}'"))
+    }
+}
+
+/// Returns live-scanned story MetaPed outfits when attached, merged with external `names.json` outfits.
+pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
+    let mut map = std::collections::HashMap::<u32, (String, String)>::new();
+    for (h, entry) in names::outfits() {
+        if h != 0 {
+            map.insert(h, (entry.name, entry.gender));
+        }
+    }
+    let (attached, base, rvas) = {
+        let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        (st.attached && hook::is_installed(), st.title_base, st.rvas.clone())
+    };
+    if attached && base != 0 {
+        for o in trainer::scan_live_player_outfits(base, &rvas) {
+            if o.handle != 0 {
+                map.entry(o.handle).or_insert_with(|| {
+                    let lbl = if !o.name.is_empty() {
+                        o.name
+                    } else if !o.model_name.is_empty() {
+                        o.model_name
+                    } else {
+                        format!("Outfit 0x{:08X}", o.handle)
+                    };
+                    (lbl, "U".to_owned())
+                });
+            }
+        }
+    }
+    let mut out: Vec<(u32, String, String)> = map
+        .into_iter()
+        .map(|(h, (name, gender))| (h, name, gender))
+        .collect();
+    out.sort_by(|a, b| {
+        a.1.to_ascii_lowercase()
+            .cmp(&b.1.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out
+}
 pub use trainer::{
-    CheatVehicleEntry, PedCatalogEntry, RvaTable, WEAPON_CATEGORIES, WeaponCatalogEntry,
-    WeatherCatalogEntry, WorldTelemetry,
+    CheatVehicleEntry, OFFICIAL_BODY_SHAPE_PRESETS, OutfitCatalogEntry, PedCatalogEntry, RvaTable,
+    SavedMetaPedPart, SavedOutfit, WEAPON_CATEGORIES, WeaponCatalogEntry, WeatherCatalogEntry,
+    WorldTelemetry,
 };
 
 pub const FUN_GUN_MODES: &[&str] = &[

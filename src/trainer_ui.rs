@@ -96,6 +96,62 @@ pub const LOOT_BAG_TYPES: &[&str] = &[
     "Beach Cooler",
 ];
 pub const FL_MAN_MODES: &[&str] = &["Spawn Ahead", "Play As (Morph)"];
+pub const WARDROBE_PAGE_SIZE: usize = 20;
+pub const WARDROBE_GENDERS: &[(&str, &str)] = &[
+    ("Auto (Active Ped)", "auto"),
+    ("Male + Unisex", "m+u"),
+    ("Female + Unisex", "f+u"),
+    ("Male Only", "m"),
+    ("Female Only", "f"),
+    ("Unisex Only", "u"),
+    ("All Genders", "all"),
+];
+pub const CLOTHING_SLOTS: &[(&str, &str)] = &[
+    ("All Clothing", ""),
+    ("T-Shirts", "tshirts"),
+    ("Shirts", "shirts"),
+    ("Tank Tops", "tanktops"),
+    ("Jackets", "jackets"),
+    ("Sweatshirts", "sweatshirts"),
+    ("Pants", "pants"),
+    ("Shorts", "shorts"),
+    ("Skirts", "skirts"),
+    ("Dresses", "dress"),
+    ("Shoes", "shoes"),
+    ("Hats", "hats"),
+    ("Shades / Glasses", "shades"),
+    ("Masks", "masks"),
+    ("Bags", "bags"),
+    ("Watches", "watches"),
+    ("Gloves", "gloves"),
+    ("Underwear", "underwear"),
+];
+pub const GROOMING_SLOTS: &[(&str, &str)] = &[
+    ("All Grooming", ""),
+    ("Hairstyles", "hair"),
+    ("Hair Colors", "haircolor"),
+    ("Beards", "beard"),
+    ("Mustaches", "mustache"),
+    ("Stubble", "stubble"),
+];
+pub const BODY_MORPH_REGIONS: &[&str] = &[
+    "All Regions (27)",
+    "Bust / Chest",
+    "Glutes / Buttocks",
+    "Hips & Waist",
+    "Belly & Torso",
+    "Back & Shoulders",
+    "Neck",
+    "Arms",
+    "Legs",
+];
+pub const GYM_FITNESS_PROFILES: &[(&str, i32, i32, i32, i32)] = &[
+    ("Balanced (Default)", 50, 50, 50, 50),
+    ("Peak Athlete", 15, 85, 100, 100),
+    ("Max Bodybuilder", 10, 100, 80, 90),
+    ("Heavy Powerlifter", 75, 100, 50, 75),
+    ("Couch Potato", 100, 10, 15, 20),
+];
 
 #[derive(Clone, Debug)]
 pub struct TrainerUiState {
@@ -147,6 +203,27 @@ pub struct TrainerUiState {
     pub nightvision_on: bool,
     pub thermal_on: bool,
     pub wave_survival_on: bool,
+    // Wardrobe & Body Modification Studio (v1.6.1)
+    pub wardrobe_nearest_npc: bool,
+    pub wardrobe_gender_idx: usize,
+    pub clothing_slot_idx: usize,
+    pub clothing_page: usize,
+    pub grooming_slot_idx: usize,
+    pub grooming_page: usize,
+    pub outfit_page: usize,
+    pub tattoo_zone_idx: usize,
+    pub tattoo_page: usize,
+    pub body_shape_idx: usize,
+    pub body_fat: f32,
+    pub body_muscle: f32,
+    pub body_muscle_def: f32,
+    pub body_height_cm: u16,
+    pub body_scale: f32,
+    pub body_gym_idx: usize,
+    pub body_morph_region_idx: usize,
+    pub last_equipped_item: u32,
+    pub last_equipped_var_idx: u32,
+    pub body_morph_values: std::collections::HashMap<u32, f32>,
 }
 
 impl Default for TrainerUiState {
@@ -199,6 +276,26 @@ impl Default for TrainerUiState {
             nightvision_on: false,
             thermal_on: false,
             wave_survival_on: false,
+            wardrobe_nearest_npc: false,
+            wardrobe_gender_idx: 0,
+            clothing_slot_idx: 0,
+            clothing_page: 0,
+            grooming_slot_idx: 0,
+            grooming_page: 0,
+            outfit_page: 0,
+            tattoo_zone_idx: 0,
+            tattoo_page: 0,
+            body_shape_idx: 2, // 02: Regular (Default)
+            body_fat: 0.0,
+            body_muscle: 0.0,
+            body_muscle_def: 0.0,
+            body_height_cm: 180,
+            body_scale: 1.0,
+            body_gym_idx: 0,
+            body_morph_region_idx: 0,
+            last_equipped_item: 0,
+            last_equipped_var_idx: 0,
+            body_morph_values: std::collections::HashMap::new(),
         }
     }
 }
@@ -452,6 +549,40 @@ pub enum TrainerAction {
     ToggleMayhemTraffic,
     ToggleJumpAround,
     ToggleSixStarLock,
+
+    // Wardrobe & Body Modification Studio (v1.6.1)
+    ToggleWardrobeTargetNpc,
+    CycleWardrobeGender,
+    ToggleMetaPedStackMode,
+    RandomizeWardrobeNow,
+    CycleOutfitVariationsNow,
+    InspectEquippedPartsNow,
+    CycleClothingSlot,
+    CycleClothingPage,
+    EquipWardrobePart(u32, bool),
+    CycleLastEquippedVariant,
+    CycleGroomingSlot,
+    CycleGroomingPage,
+    CycleOutfitPage,
+    ApplyNamedOutfit(u32),
+    SaveCurrentLookNow,
+    SavedLookAction(usize),
+    CycleBodyShapePreset,
+    AdjustBodyFat,
+    AdjustBodyMuscle,
+    AdjustBodyMuscleDef,
+    AdjustBodyHeightCm,
+    AdjustBodyScale,
+    ToggleLockPhysique,
+    CycleGymFitnessProfile,
+    CycleBodyMorphRegion,
+    AdjustBodyMorph(u32),
+    ResetAllBodyModsNow,
+    CycleTattooZone,
+    CycleTattooPage,
+    RemoveActiveTattooZone,
+    RemoveAllTattoosNow,
+    EquippedPartAction(u32, u32),
 }
 
 fn act(a: TrainerAction) -> ItemAction {
@@ -790,7 +921,7 @@ pub fn trainer_quick_chaos_roll() -> (String, bool) {
     }
     eng::record_last_goofy_action("Instant Chaos Roll", MainThreadCmd::RollChaosEffectNow);
     if eng::enqueue(MainThreadCmd::RollChaosEffectNow) {
-        ("CHAOS ROLL! Triggered random Leonida effect [Ctrl+F4]".to_owned(), true)
+        ("M0 CHAOS ROLL! Triggered random chaos effect [Ctrl+F4]".to_owned(), true)
     } else {
         ("Failed to queue Chaos Roll".to_owned(), false)
     }
@@ -845,6 +976,229 @@ fn goofy_active_badge() -> (String, bool) {
         return ("TRIP ON".into(), true);
     }
     ("CHAOS".into(), true)
+}
+
+fn wardrobe_summary_badge() -> (String, bool) {
+    let w6 = hook::wave6_status();
+    if w6.active_body_morph_overrides > 0 {
+        return (format!("{} MORPH", w6.active_body_morph_overrides), true);
+    }
+    let (_, items) = eng::names::extended_stats();
+    if items > 0 {
+        return (format!("{:.1}K", items as f32 / 1000.0), true);
+    }
+    ("STUDIO".into(), true)
+}
+
+fn effective_wardrobe_gender_code(idx: usize) -> &'static str {
+    let raw = WARDROBE_GENDERS.get(idx).map(|g| g.1).unwrap_or("auto");
+    if raw != "auto" {
+        return raw;
+    }
+    match hook::active_player_metaped_type() {
+        1 => "f+u",
+        0 | 2 => "m+u",
+        _ => "all",
+    }
+}
+
+fn active_metaped_gender_label() -> &'static str {
+    match hook::active_player_metaped_type() {
+        1 => "Female (Lucia)",
+        0 | 2 => "Male (Jason)",
+        _ => "Auto",
+    }
+}
+
+fn collect_tattoo_zones() -> Vec<String> {
+    let mut zones: Vec<String> = Vec::new();
+    for t in eng::names::tattoos() {
+        if !t.zone.is_empty() && !zones.iter().any(|z| z == &t.zone) {
+            zones.push(t.zone);
+        }
+    }
+    zones.sort();
+    zones
+}
+
+fn filtered_clothing_items(tr: &TrainerUiState) -> Vec<eng::names::WardrobeItemEntry> {
+    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
+    let slot_key = CLOTHING_SLOTS
+        .get(tr.clothing_slot_idx)
+        .map(|s| s.1)
+        .unwrap_or("");
+    let mut list: Vec<eng::names::WardrobeItemEntry> = eng::names::wardrobe_items_filtered(gcode, false)
+        .into_iter()
+        .filter(|it| {
+            !it.grooming && (slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    list
+}
+
+fn filtered_grooming_items(tr: &TrainerUiState) -> Vec<eng::names::WardrobeItemEntry> {
+    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
+    let slot_key = GROOMING_SLOTS
+        .get(tr.grooming_slot_idx)
+        .map(|s| s.1)
+        .unwrap_or("");
+    let mut list: Vec<eng::names::WardrobeItemEntry> = eng::names::wardrobe_items_filtered(gcode, true)
+        .into_iter()
+        .filter(|it| slot_key.is_empty() || it.slot.eq_ignore_ascii_case(slot_key))
+        .collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    list
+}
+
+fn filtered_outfits(tr: &TrainerUiState) -> Vec<(u32, String, String)> {
+    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
+    eng::live_or_catalog_outfits()
+        .into_iter()
+        .filter(|(_, _, g)| eng::names::gender_matches(g, gcode))
+        .collect()
+}
+
+fn filtered_tattoos(tr: &TrainerUiState) -> (Vec<String>, Vec<eng::names::TattooEntry>) {
+    let zones = collect_tattoo_zones();
+    let gcode = effective_wardrobe_gender_code(tr.wardrobe_gender_idx);
+    let active_zone = tr
+        .tattoo_zone_idx
+        .checked_sub(1)
+        .and_then(|i| zones.get(i))
+        .map(|s| s.as_str());
+    let mut list: Vec<eng::names::TattooEntry> = eng::names::tattoos()
+        .into_iter()
+        .filter(|t| {
+            eng::names::gender_matches(&t.gender, gcode)
+                && active_zone.map(|z| t.zone == z).unwrap_or(true)
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.item_hash.cmp(&b.item_hash))
+    });
+    (zones, list)
+}
+
+fn live_body_morph_value(tr: &TrainerUiState, expr_hash: u32) -> f32 {
+    if let Some(&v) = tr.body_morph_values.get(&expr_hash) {
+        return v;
+    }
+    hook::active_custom_body_morphs()
+        .into_iter()
+        .find(|&(h, _)| h == expr_hash)
+        .map(|(_, v)| v)
+        .unwrap_or(0.0)
+}
+
+/// Direct mouse-drag handler for all Vice Glass sliders inside `Body Modification Studio`.
+pub fn set_trainer_slider_fraction(
+    action: TrainerAction,
+    frac: f32,
+    tr: &mut TrainerUiState,
+) -> bool {
+    use TrainerAction::*;
+    let f = frac.clamp(0.0, 1.0);
+    match action {
+        AdjustBodyFat => {
+            let v = ((-1.0 + f * 3.0) * 20.0).round() / 20.0;
+            if (tr.body_fat - v).abs() < 0.005 {
+                return false;
+            }
+            tr.body_fat = v.clamp(-1.0, 2.0);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: tr.body_fat,
+                    muscle: tr.body_muscle,
+                });
+            }
+            true
+        }
+        AdjustBodyMuscle => {
+            let v = ((-0.5 + f * 2.5) * 20.0).round() / 20.0;
+            if (tr.body_muscle - v).abs() < 0.005 {
+                return false;
+            }
+            tr.body_muscle = v.clamp(-0.5, 2.0);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: tr.body_fat,
+                    muscle: tr.body_muscle,
+                });
+            }
+            true
+        }
+        AdjustBodyMuscleDef => {
+            let v = ((f * 1.5) * 20.0).round() / 20.0;
+            if (tr.body_muscle_def - v).abs() < 0.005 {
+                return false;
+            }
+            tr.body_muscle_def = v.clamp(0.0, 1.5);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetBodyMuscleDefinition(tr.body_muscle_def));
+            }
+            true
+        }
+        AdjustBodyHeightCm => {
+            let cm = (140.0 + f * 90.0).round().clamp(140.0, 230.0) as u16;
+            if tr.body_height_cm == cm {
+                return false;
+            }
+            tr.body_height_cm = cm;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyPedHeightCm(u32::from(cm)));
+            }
+            true
+        }
+        AdjustBodyScale => {
+            let sc = ((0.50 + f * 1.75) * 20.0).round() / 20.0;
+            if (tr.body_scale - sc).abs() < 0.005 {
+                return false;
+            }
+            tr.body_scale = sc.clamp(0.50, 2.25);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetPlayerScale(tr.body_scale));
+            }
+            true
+        }
+        AdjustBodyMorph(expr_hash) => {
+            let morphs = eng::names::body_morphs();
+            let (lo, hi) = morphs
+                .iter()
+                .find(|m| m.expr_hash == expr_hash)
+                .map(|m| (m.min, m.max))
+                .unwrap_or((-1.0, 1.5));
+            let val = ((lo + f * (hi - lo)) * 20.0).round() / 20.0;
+            let clamped = val.clamp(lo, hi);
+            let prev = live_body_morph_value(tr, expr_hash);
+            if (prev - clamped).abs() < 0.005 {
+                return false;
+            }
+            tr.body_morph_values.insert(expr_hash, clamped);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                    expr_hash,
+                    value: clamped,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 fn manifest_ped_btn(
@@ -1002,8 +1356,19 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 goofy_badge,
                 goofy_ok,
                 ApplyMode::LiveInstant,
-                "Chaos Roulette, Florida Man, Cursed Rides, Trips, Flashmobs & Whale Drops",
-                "6-pillar Leonida Chaos sandbox w/ EffectChannel arbitrator & Ctrl+F4/F5/F6 chords.",
+                "M0 Chaos Roulette, Florida Man, Cursed Rides, Trips, Flashmobs & Whale Drops",
+                "6-pillar M0 Chaos sandbox w/ EffectChannel arbitrator & Ctrl+F4/F5/F6 chords.",
+            ));
+
+            let (w_badge, w_ok) = wardrobe_summary_badge();
+            rows.push(MenuItem::submenu_badge(
+                "Wardrobe & Body Studio",
+                SubmenuId::TrainerWardrobeHub,
+                w_badge,
+                w_ok,
+                ApplyMode::LiveInstant,
+                "9,987 Clothes, Hair/Beards, 353 Outfits, 1,458 Tattoos, 27 Body Morphs & Saves",
+                "Full clothing manager + live body sculptor with saved JSON outfits & NPC styling.",
             ));
 
             rows.push(if cash_cap {
@@ -2867,7 +3232,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             };
             vec![
                 MenuItem::status(
-                    "Leonida Chaos Engine",
+                    "M0 Chaos Engine",
                     status_val,
                     avail > 0,
                     "Arbitrated channels + 32-entity ring buffer + indoor clearance guard",
@@ -2902,8 +3267,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Sober Up & Reset All Goofy Mods [Ctrl+F5]",
                     act(TrainerAction::SoberUpAllGoofy),
                     ApplyMode::Action,
-                    "1-click panic reset restoring exact VanillaBaseline & clearing chaos",
-                    "Stops Chaos Roulette, all Trips, Super-Hot, Morphs & managed sky-drop entities.",
+                    "1-click panic reset restoring character, outfit, body morphs & VanillaBaseline",
+                    "Stops Chaos Roulette, Trips, Super-Hot, restores morphed Goofy characters & clears spawns.",
                 ),
                 MenuItem::toggle(
                     "Auto-Sober on Wasted / Cutscene",
@@ -2920,7 +3285,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     if snap.enabled { "LIVE" } else { "24 FX" },
                     snap.enabled,
                     ApplyMode::LiveInstant,
-                    "Multi-slot timed Chaos Roulette (1-4 slots), Meta-Effects & Leonida News",
+                    "Multi-slot M0 Chaos Roulette (1-4 slots), Meta-Effects & News Banner",
                     "Compatible effects stack cleanly while Sky/Time/Gravity/Scale conflicts auto-evict.",
                 ),
                 MenuItem::submenu(
@@ -2998,18 +3363,18 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Use Left/Right or Enter to switch timer cadence and simultaneous slot cap.",
                 ),
                 MenuItem::toggle(
-                    "Leonida Breaking News Chyron",
+                    "M0 Chaos News Banner",
                     tr.chaos_news_chyron,
                     act(TrainerAction::ToggleChaosNewsChyron),
                     ApplyMode::LiveInstant,
-                    "Displays live 'Florida Man...' breaking news headlines at bottom-center",
+                    "Displays live breaking news chaos headlines at bottom-center",
                     "Zero-RVA Vice Glass overlay strip synced to every rolled chaos effect.",
                 ),
                 MenuItem::action_btn(
                     "Roll 1 Random Effect Now! [Ctrl+F4]",
                     act(TrainerAction::RollChaosEffectNow),
                     ApplyMode::Action,
-                    "Rolls 1 random effect immediately from the 24-effect Leonida pool",
+                    "Rolls 1 random effect immediately from the 24-effect M0 Chaos pool",
                     "Whale Drop, 2-Headed Gators, Twerk Flashmob, Acid Sky, Super-Hot, Tiny Ant-Man...",
                 ),
                 MenuItem::divider("META-EFFECTS"),
@@ -3079,6 +3444,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
                 MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
                 MenuItem::action_btn("Restore Default Outfit", act(TrainerAction::RestoreDefaultOutfit), ApplyMode::Action, "Instantly puts your character's clothes back on", "Clean wardrobe restore."),
+                MenuItem::action_btn("Reset Goofy Character & All Goofy Mods [Ctrl+F5]", act(TrainerAction::SoberUpAllGoofy), ApplyMode::Action, "Switches morphed NPC/animal characters back to your story protagonist + resets all goofy mods", "Also clears trips, morphs, walk style & chaos spawns."),
                 MenuItem::divider("BODY FREAK-SHOW & VOICE"),
                 MenuItem::value("Body Freak Preset", body_lbl, act(TrainerAction::CycleFreakBodyPreset), ApplyMode::LiveInstant, "Normal | Gigachad | Balloon | Slenderman | Tiny Goblin | Titan | BBL", "Arbitrated via EffectChannel — resets cleanly with Sober Up!"),
                 MenuItem::value("Walk Style", walk_lbl, act(TrainerAction::CycleWalkStyle), ApplyMode::LiveInstant, "Normal | Swagger | Drunk | Injured | Gangster", "Applies live movement clipset."),
@@ -3225,6 +3591,663 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ]
         }
 
+        SubmenuId::TrainerWardrobeHub => {
+            let (_, total_wardrobe) = eng::names::extended_stats();
+            let (morph_cnt, tat_cnt) = eng::names::wave6_stats();
+            let outfit_cnt = eng::names::outfits().len();
+            let saved_cnt = eng::saved_outfits().len();
+            let w6 = hook::wave6_status();
+            let (_, equipped) = hook::inspected_metaped_parts();
+            let target_lbl = if tr.wardrobe_nearest_npc {
+                "Nearest NPC"
+            } else {
+                "Player"
+            };
+            let g_lbl = WARDROBE_GENDERS
+                .get(tr.wardrobe_gender_idx)
+                .map(|g| g.0)
+                .unwrap_or("Auto");
+            vec![
+                MenuItem::status(
+                    "Active Character & Studio",
+                    format!(
+                        "{} • {} morphs • {} saved",
+                        active_metaped_gender_label(),
+                        w6.active_body_morph_overrides,
+                        saved_cnt
+                    ),
+                    total_wardrobe > 0,
+                    "All clothing, hair, tattoos, outfits & body morphs in one unified studio",
+                    "Changes apply live via native GTA VI MetaPed & expression pipelines.",
+                ),
+                MenuItem::value(
+                    "Styling Target",
+                    target_lbl,
+                    act(TrainerAction::ToggleWardrobeTargetNpc),
+                    ApplyMode::LiveInstant,
+                    "Switch between styling yourself (Player) or dressing/sculpting the Nearest NPC",
+                    "Works for clothes, hair, tattoos, variations & 27-axis body sculpting!",
+                ),
+                MenuItem::value(
+                    "Gender Catalog Filter",
+                    g_lbl,
+                    act(TrainerAction::CycleWardrobeGender),
+                    ApplyMode::LiveInstant,
+                    "Auto-matches active character gender or lets you mix cross-gender parts",
+                    "Auto uses F+U for Lucia and M+U for Jason.",
+                ),
+                MenuItem::toggle(
+                    "Multi-Accessory Stack Mode",
+                    hook::metaped_stack_mode(),
+                    act(TrainerAction::ToggleMetaPedStackMode),
+                    ApplyMode::LiveInstant,
+                    "Layer hats, shades, masks, watches, bags & tattoos without kicking slots off",
+                    "Recommended ON for custom outfits.",
+                ),
+                MenuItem::divider("6 STUDIO CATEGORIES"),
+                MenuItem::submenu_badge(
+                    "1. Clothing & Accessories",
+                    SubmenuId::TrainerClothingBrowser,
+                    format!("{total_wardrobe}"),
+                    total_wardrobe > 0,
+                    ApplyMode::Action,
+                    "Browse 17 clothing & accessory slots (Tops, Pants, Shoes, Hats, Shades, Bags...)",
+                    "Paginated 20/page browser with live color/texture variant cycling.",
+                ),
+                MenuItem::submenu_badge(
+                    "2. Full Outfits & Saved Looks",
+                    SubmenuId::TrainerOutfitsManager,
+                    format!("{saved_cnt} SAVED"),
+                    saved_cnt > 0 || outfit_cnt > 0,
+                    ApplyMode::Action,
+                    "Save/Load complete Outfit + Body JSON presets & browse 353+ Story Outfits",
+                    "Saves clothing items, base outfit, fat/muscle/height/scale & all 27 morphs!",
+                ),
+                MenuItem::submenu_badge(
+                    "3. Hair, Beard & Grooming",
+                    SubmenuId::TrainerGroomingStudio,
+                    "SALON",
+                    total_wardrobe > 0,
+                    ApplyMode::Action,
+                    "593 Hairstyles, 322 Hair Colors, 128 Beards, Mustaches & Stubble",
+                    "Instant salon preview directly on your live character.",
+                ),
+                MenuItem::submenu_badge(
+                    "4. Body Modification & Sculptor",
+                    SubmenuId::TrainerBodyStudio,
+                    format!("{morph_cnt} AXES"),
+                    morph_cnt > 0,
+                    ApplyMode::LiveInstant,
+                    "16 Official Body Shapes, Fat/Muscle/Height/Scale sliders & 27 Granular Morphs",
+                    "Drag sliders with mouse or use Left/Right — Lock Physique across cutscenes!",
+                ),
+                MenuItem::submenu_badge(
+                    "5. Tattoo Studio",
+                    SubmenuId::TrainerTattooStudio,
+                    format!("{tat_cnt}"),
+                    tat_cnt > 0,
+                    ApplyMode::Action,
+                    "1,458 GTA VI Tattoos filtered by 13 Body Zones + 1-Click Zone/All Removal",
+                    "Stacks tattoos cleanly across arms, chest, back, neck, face & legs.",
+                ),
+                MenuItem::submenu_badge(
+                    "6. Equipped Parts & Variations",
+                    SubmenuId::TrainerEquippedParts,
+                    format!("{}", equipped.len()),
+                    !equipped.is_empty(),
+                    ApplyMode::Action,
+                    "Inspect live worn pieces, cycle color/texture variants, or remove any slot",
+                    "See exactly what your character is wearing right now.",
+                ),
+                MenuItem::divider("QUICK WARDROBE ACTIONS"),
+                MenuItem::action_btn(
+                    "Randomize Full Wardrobe",
+                    act(TrainerAction::RandomizeWardrobeNow),
+                    ApplyMode::Action,
+                    "Instantly rolls a fresh outfit seed for your character",
+                    "Fast inspiration button.",
+                ),
+                MenuItem::action_btn(
+                    "Cycle Outfit Color / Texture Variants",
+                    act(TrainerAction::CycleOutfitVariationsNow),
+                    ApplyMode::Action,
+                    "Steps colorways & textures across your currently equipped clothing",
+                    "Uses native CycleEquippedOutfitVariations.",
+                ),
+                MenuItem::action_btn(
+                    "Steal Nearest NPC's Outfit",
+                    act(TrainerAction::StealNearestNpcOutfit),
+                    ApplyMode::Action,
+                    "Copies the closest pedestrian's exact clothes onto you",
+                    "Works on almost any street NPC.",
+                ),
+                MenuItem::action_btn(
+                    "Strip to Underwear",
+                    act(TrainerAction::StreakerStripSelf),
+                    ApplyMode::Action,
+                    "Removes outer layers to inspect body morphs & tattoos clearly",
+                    "Click Restore Default Outfit anytime.",
+                ),
+                MenuItem::action_btn(
+                    "Restore Default Outfit",
+                    act(TrainerAction::RestoreDefaultOutfit),
+                    ApplyMode::Action,
+                    "Cleanly restores your character's default wardrobe",
+                    "Instant wardrobe reset.",
+                ),
+            ]
+        }
+
+        SubmenuId::TrainerClothingBrowser => {
+            let items = filtered_clothing_items(tr);
+            let total = items.len();
+            let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
+            let page = tr.clothing_page.min(total_pages - 1);
+            let start = page * WARDROBE_PAGE_SIZE;
+            let end = (start + WARDROBE_PAGE_SIZE).min(total);
+            let slot_lbl = CLOTHING_SLOTS
+                .get(tr.clothing_slot_idx)
+                .map(|s| s.0)
+                .unwrap_or("All Clothing");
+            let g_lbl = WARDROBE_GENDERS
+                .get(tr.wardrobe_gender_idx)
+                .map(|g| g.0)
+                .unwrap_or("Auto");
+            let stack_on = hook::metaped_stack_mode();
+
+            let mut rows = vec![
+                MenuItem::value(
+                    "Clothing Slot Filter",
+                    slot_lbl,
+                    act(TrainerAction::CycleClothingSlot),
+                    ApplyMode::LiveInstant,
+                    "Filter across 17 clothing & accessory slots (T-Shirts, Jackets, Pants, Shoes...)",
+                    format!("{total} matching items in current slot & gender filter."),
+                ),
+                MenuItem::value(
+                    "Gender Filter",
+                    g_lbl,
+                    act(TrainerAction::CycleWardrobeGender),
+                    ApplyMode::LiveInstant,
+                    "Auto (Active Ped) | M+U | F+U | Male | Female | Unisex | All",
+                    "Resets to page 1 when changed.",
+                ),
+                MenuItem::toggle(
+                    "Stack With Existing Clothes",
+                    stack_on,
+                    act(TrainerAction::ToggleMetaPedStackMode),
+                    ApplyMode::LiveInstant,
+                    "ON = Layer accessories/items cleanly | OFF = Standard slot replacement",
+                    "Great for layering glasses, hats, bags, masks & jewelry.",
+                ),
+                MenuItem::value(
+                    "Catalog Page",
+                    format!("Page {} / {} ({total})", page + 1, total_pages),
+                    act(TrainerAction::CycleClothingPage),
+                    ApplyMode::LiveInstant,
+                    "Left/Right or Enter to flip pages (20 items per page)",
+                    "Instant pagination across all 9,987 GTA VI wardrobe items.",
+                ),
+            ];
+            if tr.last_equipped_item != 0 {
+                let last_name = eng::names::lookup_wardrobe_item(tr.last_equipped_item)
+                    .map(|e| e.name)
+                    .unwrap_or_else(|| format!("0x{:08X}", tr.last_equipped_item));
+                rows.push(MenuItem::action_btn(
+                    "Cycle Color / Texture of Last Equipped Item",
+                    act(TrainerAction::CycleLastEquippedVariant),
+                    ApplyMode::Action,
+                    "Steps through texture/color variations for the item you just put on",
+                    format!("Active item: {last_name} (Variant #{})", tr.last_equipped_var_idx + 1),
+                ));
+            }
+            rows.push(MenuItem::divider("CLICK / ENTER TO EQUIP"));
+            for it in &items[start..end] {
+                let badge_g = eng::names::gender_label(&it.gender);
+                rows.push(MenuItem::action_btn(
+                    &it.name,
+                    act(TrainerAction::EquipWardrobePart(it.item_hash, stack_on)),
+                    ApplyMode::Action,
+                    "Equips clothing item live onto your target ped",
+                    format!(
+                        "Slot: {} • {} • Hash: 0x{:08X}",
+                        it.slot, badge_g, it.item_hash
+                    ),
+                ));
+            }
+            if total == 0 {
+                rows.push(MenuItem::status(
+                    "No items match this filter",
+                    "0",
+                    false,
+                    "Try switching Gender Filter to All Genders or picking another Slot",
+                    "names.json catalog filter returned 0 items.",
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerOutfitsManager => {
+            let saved = eng::saved_outfits();
+            let outfits = filtered_outfits(tr);
+            let total = outfits.len();
+            let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
+            let page = tr.outfit_page.min(total_pages - 1);
+            let start = page * WARDROBE_PAGE_SIZE;
+            let end = (start + WARDROBE_PAGE_SIZE).min(total);
+            let g_lbl = WARDROBE_GENDERS
+                .get(tr.wardrobe_gender_idx)
+                .map(|g| g.0)
+                .unwrap_or("Auto");
+
+            let mut rows = vec![
+                MenuItem::divider("SAVED OUTFIT & BODY PRESETS"),
+                MenuItem::action_btn(
+                    "Save Current Outfit & Body Preset",
+                    act(TrainerAction::SaveCurrentLookNow),
+                    ApplyMode::Action,
+                    "Saves worn clothes, base outfit, fat/muscle/height/scale & all 27 body morphs",
+                    "Stored as JSON in M0ModMenu\\trainer\\Outfits\\ — survives game restarts!",
+                ),
+            ];
+            if saved.is_empty() {
+                rows.push(MenuItem::status(
+                    "Saved Looks",
+                    "None Yet",
+                    false,
+                    "Click 'Save Current Outfit & Body Preset' above to create Look_01",
+                    "Tip: Visit 'Equipped Parts' -> Inspect once before saving to capture every layered piece.",
+                ));
+            } else {
+                for (idx, name) in saved.iter().enumerate() {
+                    rows.push(MenuItem::value(
+                        name,
+                        "Enter=Load | Left=Del",
+                        act(TrainerAction::SavedLookAction(idx)),
+                        ApplyMode::Action,
+                        "Press Enter/Right to apply saved outfit + body; press Left to delete",
+                        format!("Saved JSON preset: Outfits\\{name}.json"),
+                    ));
+                }
+            }
+            rows.push(MenuItem::divider("FULL GTA VI OUTFITS (STORY & NPC)"));
+            rows.push(MenuItem::value(
+                "Gender Filter",
+                g_lbl,
+                act(TrainerAction::CycleWardrobeGender),
+                ApplyMode::LiveInstant,
+                "Filter full MetaPed outfits by gender",
+                format!("{total} full outfits available."),
+            ));
+            rows.push(MenuItem::value(
+                "Outfits Page",
+                format!("Page {} / {} ({total})", page + 1, total_pages),
+                act(TrainerAction::CycleOutfitPage),
+                ApplyMode::LiveInstant,
+                "Left/Right or Enter to flip pages",
+                "Browse all 353+ named GTA VI outfits.",
+            ));
+            for (h, name, gender) in &outfits[start..end] {
+                rows.push(MenuItem::action_btn(
+                    name,
+                    act(TrainerAction::ApplyNamedOutfit(*h)),
+                    ApplyMode::Action,
+                    "Applies this full MetaPed outfit directly onto your character",
+                    format!(
+                        "Gender: {} • Handle: 0x{:08X}",
+                        eng::names::gender_label(gender),
+                        h
+                    ),
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerGroomingStudio => {
+            let items = filtered_grooming_items(tr);
+            let total = items.len();
+            let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
+            let page = tr.grooming_page.min(total_pages - 1);
+            let start = page * WARDROBE_PAGE_SIZE;
+            let end = (start + WARDROBE_PAGE_SIZE).min(total);
+            let slot_lbl = GROOMING_SLOTS
+                .get(tr.grooming_slot_idx)
+                .map(|s| s.0)
+                .unwrap_or("All Grooming");
+            let g_lbl = WARDROBE_GENDERS
+                .get(tr.wardrobe_gender_idx)
+                .map(|g| g.0)
+                .unwrap_or("Auto");
+            let mut rows = vec![
+                MenuItem::value(
+                    "Grooming Category",
+                    slot_lbl,
+                    act(TrainerAction::CycleGroomingSlot),
+                    ApplyMode::LiveInstant,
+                    "All Grooming | Hairstyles | Hair Colors | Beards | Mustaches | Stubble",
+                    format!("{total} salon items matching filter."),
+                ),
+                MenuItem::value(
+                    "Gender Filter",
+                    g_lbl,
+                    act(TrainerAction::CycleWardrobeGender),
+                    ApplyMode::LiveInstant,
+                    "Auto-matches Lucia/Jason or lets you test any style",
+                    "Switch to All Genders to browse every hairstyle & beard.",
+                ),
+                MenuItem::value(
+                    "Salon Page",
+                    format!("Page {} / {} ({total})", page + 1, total_pages),
+                    act(TrainerAction::CycleGroomingPage),
+                    ApplyMode::LiveInstant,
+                    "Left/Right or Enter to flip pages (20 per page)",
+                    "Instant salon browsing.",
+                ),
+                MenuItem::divider("CLICK / ENTER TO APPLY STYLE"),
+            ];
+            for it in &items[start..end] {
+                rows.push(MenuItem::action_btn(
+                    &it.name,
+                    act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
+                    ApplyMode::Action,
+                    "Applies hairstyle, hair color, or facial hair live",
+                    format!(
+                        "Slot: {} • {} • Hash: 0x{:08X}",
+                        it.slot,
+                        eng::names::gender_label(&it.gender),
+                        it.item_hash
+                    ),
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerBodyStudio => {
+            let shape_lbl = eng::OFFICIAL_BODY_SHAPE_PRESETS
+                .get(tr.body_shape_idx)
+                .map(|p| p.label)
+                .unwrap_or("02: Regular (Default)");
+            let gym_lbl = GYM_FITNESS_PROFILES
+                .get(tr.body_gym_idx)
+                .map(|g| g.0)
+                .unwrap_or("Balanced (Default)");
+            let reg_lbl = BODY_MORPH_REGIONS
+                .get(tr.body_morph_region_idx)
+                .copied()
+                .unwrap_or("All Regions (27)");
+            let target_lbl = if tr.wardrobe_nearest_npc {
+                "Nearest NPC"
+            } else {
+                "Player"
+            };
+            let lock_on = eng::is_loop_ex(hook::LOOP_EX_LOCK_PHYSIQUE);
+
+            let mut rows = vec![
+                MenuItem::divider("GLOBAL PHYSIQUE & PRESETS"),
+                MenuItem::value(
+                    "Sculpt Target",
+                    target_lbl,
+                    act(TrainerAction::ToggleWardrobeTargetNpc),
+                    ApplyMode::LiveInstant,
+                    "Sculpt your own character (Player) or modify the Nearest NPC's body!",
+                    "Granular morphs support both Player and Nearest NPC.",
+                ),
+                MenuItem::toggle(
+                    "Lock Physique Across Outfits & Cutscenes",
+                    lock_on,
+                    act(TrainerAction::ToggleLockPhysique),
+                    ApplyMode::LiveInstant,
+                    "Automatically reapplies your fat, muscle & 27 morphs when clothes change",
+                    "Recommended ON so changing outfits never resets your custom body.",
+                ),
+                MenuItem::value(
+                    "Official Body Shape Preset (16)",
+                    shape_lbl,
+                    act(TrainerAction::CycleBodyShapePreset),
+                    ApplyMode::LiveInstant,
+                    "Left/Right cycles all 16 official GTA VI body shapes live!",
+                    "Thin, Regular, Heavy, Muscle, Athletic, Linebacker, Belly & more.",
+                ),
+                MenuItem::slider(
+                    "Body Fat",
+                    format!("{:+.2}", tr.body_fat),
+                    (tr.body_fat + 1.0) / 3.0,
+                    act(TrainerAction::AdjustBodyFat),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (-1.00 Lean to +2.00 Heavy; Enter = 0.00)",
+                    "Drives native skeleton + MetaPed fat sculpting live.",
+                ),
+                MenuItem::slider(
+                    "Body Muscle",
+                    format!("{:+.2}", tr.body_muscle),
+                    (tr.body_muscle + 0.5) / 2.5,
+                    act(TrainerAction::AdjustBodyMuscle),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (-0.50 Slim to +2.00 Jacked; Enter = 0.00)",
+                    "Live muscle mass sculptor.",
+                ),
+                MenuItem::slider(
+                    "Muscle Definition / Tone",
+                    format!("{:.2}", tr.body_muscle_def),
+                    tr.body_muscle_def / 1.5,
+                    act(TrainerAction::AdjustBodyMuscleDef),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (0.00 Soft to 1.50 Shredded; Enter = 0.00)",
+                    "Controls muscular definition & vascularity.",
+                ),
+                MenuItem::slider(
+                    "Character Height (cm)",
+                    format!("{} cm", tr.body_height_cm),
+                    (f32::from(tr.body_height_cm) - 140.0) / 90.0,
+                    act(TrainerAction::AdjustBodyHeightCm),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (140 cm to 230 cm; Enter = 180 cm default)",
+                    "Native Mat34V + metabolism height scaling (vehicle-safe!).",
+                ),
+                MenuItem::slider(
+                    "Character Overall Scale",
+                    format!("{:.2}x", tr.body_scale),
+                    (tr.body_scale - 0.50) / 1.75,
+                    act(TrainerAction::AdjustBodyScale),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (0.50x to 2.25x; Enter = 1.00x default)",
+                    "Scales full body proportions uniformly.",
+                ),
+                MenuItem::value(
+                    "Gym & Fitness Stats Profile",
+                    gym_lbl,
+                    act(TrainerAction::CycleGymFitnessProfile),
+                    ApplyMode::Action,
+                    "Syncs GTA VI Fat / Muscle / Cardio / Focus gym fitness levels",
+                    "Press Enter or Left/Right to apply fitness profile.",
+                ),
+                MenuItem::action_btn(
+                    "Reset All Body Morphs & Height",
+                    act(TrainerAction::ResetAllBodyModsNow),
+                    ApplyMode::Action,
+                    "Cleanly resets fat, muscle, height, scale & all 27 morph axes to stock",
+                    "Instant return to vanilla proportions.",
+                ),
+                MenuItem::divider("27-AXIS GRANULAR BODY SCULPTOR"),
+                MenuItem::value(
+                    "Body Region Filter",
+                    reg_lbl,
+                    act(TrainerAction::CycleBodyMorphRegion),
+                    ApplyMode::LiveInstant,
+                    "Filter the 27 morph sliders by body zone (Bust, Glutes, Hips, Arms, Legs...)",
+                    "Drag any slider below or use Left/Right (-0.15/+0.15) • Enter resets axis to 0.",
+                ),
+            ];
+            let all_morphs = eng::names::body_morphs();
+            for m in all_morphs {
+                if tr.body_morph_region_idx > 0
+                    && !m.region.eq_ignore_ascii_case(reg_lbl)
+                {
+                    continue;
+                }
+                let cur = live_body_morph_value(tr, m.expr_hash);
+                let span = (m.max - m.min).max(0.01);
+                let frac = ((cur - m.min) / span).clamp(0.0, 1.0);
+                rows.push(MenuItem::slider(
+                    &m.name,
+                    format!("{cur:+.2}"),
+                    frac,
+                    act(TrainerAction::AdjustBodyMorph(m.expr_hash)),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right to sculpt live • Press Enter to reset axis to 0.00",
+                    format!(
+                        "Region: {} • Range: {:+.1}..{:+.1} • Hash: 0x{:08X}",
+                        m.region, m.min, m.max, m.expr_hash
+                    ),
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerTattooStudio => {
+            let (zones, list) = filtered_tattoos(tr);
+            let total = list.len();
+            let total_pages = total.div_ceil(WARDROBE_PAGE_SIZE).max(1);
+            let page = tr.tattoo_page.min(total_pages - 1);
+            let start = page * WARDROBE_PAGE_SIZE;
+            let end = (start + WARDROBE_PAGE_SIZE).min(total);
+            let zone_lbl = if tr.tattoo_zone_idx == 0 {
+                "All Zones".to_owned()
+            } else {
+                zones
+                    .get(tr.tattoo_zone_idx - 1)
+                    .cloned()
+                    .unwrap_or_else(|| "All Zones".to_owned())
+            };
+            let g_lbl = WARDROBE_GENDERS
+                .get(tr.wardrobe_gender_idx)
+                .map(|g| g.0)
+                .unwrap_or("Auto");
+
+            let mut rows = vec![
+                MenuItem::value(
+                    "Tattoo Body Zone",
+                    zone_lbl.clone(),
+                    act(TrainerAction::CycleTattooZone),
+                    ApplyMode::LiveInstant,
+                    "Filter 1,458 tattoos across 13 GTA VI body zones",
+                    format!("{total} tattoos in '{zone_lbl}'."),
+                ),
+                MenuItem::value(
+                    "Gender Filter",
+                    g_lbl,
+                    act(TrainerAction::CycleWardrobeGender),
+                    ApplyMode::LiveInstant,
+                    "Auto-matches active character gender or browses all tattoos",
+                    "Resets to page 1 when changed.",
+                ),
+                MenuItem::value(
+                    "Tattoo Page",
+                    format!("Page {} / {} ({total})", page + 1, total_pages),
+                    act(TrainerAction::CycleTattooPage),
+                    ApplyMode::LiveInstant,
+                    "Left/Right or Enter to flip pages (20 tattoos per page)",
+                    "Instant browsing across all 1,458 tattoos.",
+                ),
+                MenuItem::action_btn(
+                    "Remove Tattoos in Selected Zone",
+                    act(TrainerAction::RemoveActiveTattooZone),
+                    ApplyMode::Action,
+                    "Clears ink only from the selected body zone (or all zones if 'All Zones')",
+                    "Safe category-targeted removal.",
+                ),
+                MenuItem::action_btn(
+                    "Remove All Tattoos",
+                    act(TrainerAction::RemoveAllTattoosNow),
+                    ApplyMode::Action,
+                    "1-click laser removal of every tattoo on your target character",
+                    "Clean slate.",
+                ),
+                MenuItem::divider("CLICK / ENTER TO APPLY TATTOO"),
+            ];
+            for t in &list[start..end] {
+                rows.push(MenuItem::action_btn(
+                    &t.name,
+                    act(TrainerAction::EquipWardrobePart(t.item_hash, true)),
+                    ApplyMode::Action,
+                    "Stacks this tattoo cleanly onto your target character",
+                    format!(
+                        "Zone: {} ({}) • {} • Hash: 0x{:08X}",
+                        t.zone,
+                        t.slot,
+                        eng::names::gender_label(&t.gender),
+                        t.item_hash
+                    ),
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerEquippedParts => {
+            let (_, parts) = hook::inspected_metaped_parts();
+            let target_lbl = if tr.wardrobe_nearest_npc {
+                "Nearest NPC"
+            } else {
+                "Player"
+            };
+            let mut rows = vec![
+                MenuItem::value(
+                    "Inspect Target",
+                    target_lbl,
+                    act(TrainerAction::ToggleWardrobeTargetNpc),
+                    ApplyMode::LiveInstant,
+                    "Inspect equipped clothing slots on Player or Nearest NPC",
+                    "Click 'Scan Equipped Parts Now' below to refresh.",
+                ),
+                MenuItem::action_btn(
+                    "Scan Equipped Parts Now",
+                    act(TrainerAction::InspectEquippedPartsNow),
+                    ApplyMode::Action,
+                    "Reads live MetaPed component table directly from the active ped",
+                    "Populates every worn clothing, hair, accessory & tattoo slot below.",
+                ),
+                MenuItem::action_btn(
+                    "Cycle All Outfit Variations",
+                    act(TrainerAction::CycleOutfitVariationsNow),
+                    ApplyMode::Action,
+                    "Steps textures/colors across all currently worn outfit pieces",
+                    "Quick colorway refresh.",
+                ),
+                MenuItem::divider("WORN PARTS (ENTER=VARIANT • LEFT=REMOVE)"),
+            ];
+            if parts.is_empty() {
+                rows.push(MenuItem::status(
+                    "No scanned parts cached yet",
+                    "SCAN",
+                    false,
+                    "Press Enter on 'Scan Equipped Parts Now' above while in-world",
+                    "Once scanned, you can remove individual slots or cycle item variants!",
+                ));
+            } else {
+                for p in parts.iter().take(48) {
+                    let (name, slot_str) = if let Some(wi) = eng::names::lookup_wardrobe_item(p.item_hash) {
+                        (wi.name, wi.slot)
+                    } else if let Some(tat) = eng::names::lookup_tattoo(p.item_hash) {
+                        (tat.name, format!("tattoo:{}", tat.zone))
+                    } else {
+                        (format!("Item 0x{:08X}", p.item_hash), "part".to_owned())
+                    };
+                    rows.push(MenuItem::value(
+                        &name,
+                        "Enter=Var | Left=Rem",
+                        act(TrainerAction::EquippedPartAction(p.item_hash, p.category_hash)),
+                        ApplyMode::Action,
+                        "Enter/Right cycles item variation; Left removes this clothing category",
+                        format!(
+                            "Slot: {slot_str} • Item: 0x{:08X} • Cat: 0x{:08X}",
+                            p.item_hash, p.category_hash
+                        ),
+                    ));
+                }
+            }
+            rows
+        }
+
         _ => Vec::new(),
     }
 }
@@ -3343,6 +4366,16 @@ pub fn execute_trainer_action(
             | StripClubStreetPartyNow
             | SpawnGangWarNow
             | SpawnEscortConvoyNow
+            | RandomizeWardrobeNow
+            | CycleOutfitVariationsNow
+            | InspectEquippedPartsNow
+            | EquipWardrobePart(_, _)
+            | CycleLastEquippedVariant
+            | ApplyNamedOutfit(_)
+            | SaveCurrentLookNow
+            | ResetAllBodyModsNow
+            | RemoveActiveTattooZone
+            | RemoveAllTattoosNow
     );
     if is_button_only && delta != 0 {
         return None;
@@ -4403,6 +5436,14 @@ pub fn execute_trainer_action(
         SoberUpAllGoofy => {
             tr.chaos_profile_idx = 0;
             tr.freak_body_idx = 0;
+            tr.walk_style_idx = 0;
+            tr.body_shape_idx = 2;
+            tr.body_fat = 0.0;
+            tr.body_muscle = 0.0;
+            tr.body_muscle_def = 0.0;
+            tr.body_height_cm = 180;
+            tr.body_scale = 1.0;
+            tr.body_morph_values.clear();
             tr.rainbo_peds_on = false;
             tr.rainbo_outfits_on = false;
             tr.rainbo_sky_on = false;
@@ -4444,9 +5485,9 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::SetChaosNewsChyron(tr.chaos_news_chyron));
             return Some((
                 if tr.chaos_news_chyron {
-                    "Leonida Breaking News Chyron ON".into()
+                    "M0 Chaos News Banner ON".into()
                 } else {
-                    "Leonida Breaking News Chyron OFF".into()
+                    "M0 Chaos News Banner OFF".into()
                 },
                 true,
             ));
@@ -5308,6 +6349,452 @@ pub fn execute_trainer_action(
             let on = !eng::is_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK);
             eng::set_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK, on);
             return Some((if on { "6-Star Chaos Lock ON!".into() } else { "6-Star Lock OFF".into() }, true));
+        }
+
+        // --- Wardrobe & Body Modification Studio (v1.6.1) ---
+        ToggleWardrobeTargetNpc => {
+            tr.wardrobe_nearest_npc = !tr.wardrobe_nearest_npc;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+            }
+            return Some((
+                if tr.wardrobe_nearest_npc {
+                    "Wardrobe & Body Target: Nearest NPC".into()
+                } else {
+                    "Wardrobe & Body Target: Player".into()
+                },
+                true,
+            ));
+        }
+        CycleWardrobeGender => {
+            tr.wardrobe_gender_idx = step_idx(tr.wardrobe_gender_idx, WARDROBE_GENDERS.len(), delta);
+            tr.clothing_page = 0;
+            tr.grooming_page = 0;
+            tr.outfit_page = 0;
+            tr.tattoo_page = 0;
+            return Some((
+                format!("Gender Filter: {}", WARDROBE_GENDERS[tr.wardrobe_gender_idx].0),
+                true,
+            ));
+        }
+        ToggleMetaPedStackMode => {
+            let next = !hook::metaped_stack_mode();
+            hook::set_metaped_stack_mode(next);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetMetaPedStackMode(next));
+            }
+            return Some((
+                if next {
+                    "Multi-Accessory Stack Mode ON".into()
+                } else {
+                    "Multi-Accessory Stack Mode OFF".into()
+                },
+                true,
+            ));
+        }
+        RandomizeWardrobeNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RandomizePlayerWardrobe);
+            return Some(("Randomized full wardrobe!".into(), true));
+        }
+        CycleOutfitVariationsNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::CycleEquippedOutfitVariations {
+                step_or_random: 1,
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some(("Cycled outfit color/texture variations!".into(), true));
+        }
+        InspectEquippedPartsNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some(("Scanning live equipped MetaPed parts...".into(), true));
+        }
+        CycleClothingSlot => {
+            tr.clothing_slot_idx = step_idx(tr.clothing_slot_idx, CLOTHING_SLOTS.len(), delta);
+            tr.clothing_page = 0;
+            return Some((
+                format!("Clothing Slot: {}", CLOTHING_SLOTS[tr.clothing_slot_idx].0),
+                true,
+            ));
+        }
+        CycleClothingPage => {
+            let total_pages = filtered_clothing_items(tr)
+                .len()
+                .div_ceil(WARDROBE_PAGE_SIZE)
+                .max(1);
+            tr.clothing_page = step_idx(tr.clothing_page, total_pages, delta);
+            return None;
+        }
+        EquipWardrobePart(item_hash, stacked) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.last_equipped_item = item_hash;
+            tr.last_equipped_var_idx = 0;
+            let cmd = if stacked {
+                MainThreadCmd::EquipMetaPedItemStacked {
+                    item_hash,
+                    var_hash: 0,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                }
+            } else {
+                MainThreadCmd::EquipMetaPedItem {
+                    item_hash,
+                    var_hash: 0,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                }
+            };
+            eng::enqueue(cmd);
+            eng::enqueue(MainThreadCmd::InspectMetaPedItemVariations { item_hash });
+            let name = eng::names::lookup_wardrobe_item(item_hash)
+                .map(|e| e.name)
+                .or_else(|| eng::names::lookup_tattoo(item_hash).map(|t| t.name))
+                .unwrap_or_else(|| format!("0x{item_hash:08X}"));
+            return Some((format!("Equipped {name}"), true));
+        }
+        CycleLastEquippedVariant => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if tr.last_equipped_item == 0 {
+                return Some(("Equip any clothing item first!".into(), false));
+            }
+            tr.last_equipped_var_idx = tr.last_equipped_var_idx.wrapping_add(1) % 16;
+            eng::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
+                item_hash: tr.last_equipped_item,
+                var_idx: tr.last_equipped_var_idx,
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some((
+                format!("Applied color/texture Variant #{}", tr.last_equipped_var_idx + 1),
+                true,
+            ));
+        }
+        CycleGroomingSlot => {
+            tr.grooming_slot_idx = step_idx(tr.grooming_slot_idx, GROOMING_SLOTS.len(), delta);
+            tr.grooming_page = 0;
+            return Some((
+                format!("Grooming: {}", GROOMING_SLOTS[tr.grooming_slot_idx].0),
+                true,
+            ));
+        }
+        CycleGroomingPage => {
+            let total_pages = filtered_grooming_items(tr)
+                .len()
+                .div_ceil(WARDROBE_PAGE_SIZE)
+                .max(1);
+            tr.grooming_page = step_idx(tr.grooming_page, total_pages, delta);
+            return None;
+        }
+        CycleOutfitPage => {
+            let total_pages = filtered_outfits(tr)
+                .len()
+                .div_ceil(WARDROBE_PAGE_SIZE)
+                .max(1);
+            tr.outfit_page = step_idx(tr.outfit_page, total_pages, delta);
+            return None;
+        }
+        ApplyNamedOutfit(handle) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ApplyPedOutfitHandle(handle));
+            let name = eng::names::lookup_outfit(handle)
+                .unwrap_or_else(|| format!("Outfit 0x{handle:08X}"));
+            return Some((format!("Applied outfit: {name}"), true));
+        }
+        SaveCurrentLookNow => {
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc: false });
+            }
+            match eng::save_current_look(
+                None,
+                tr.body_fat,
+                tr.body_muscle,
+                tr.body_height_cm,
+                tr.body_scale,
+            ) {
+                Ok(name) => return Some((format!("Saved Outfit & Body preset -> {name}.json"), true)),
+                Err(e) => return Some((e, false)),
+            }
+        }
+        SavedLookAction(idx) => {
+            let list = eng::saved_outfits();
+            let Some(name) = list.get(idx) else {
+                return Some(("Saved look not found".into(), false));
+            };
+            if delta < 0 {
+                match eng::delete_saved_look(name) {
+                    Ok(m) => return Some((m, true)),
+                    Err(e) => return Some((e, false)),
+                }
+            }
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            match eng::load_and_apply_saved_look(name, tr.wardrobe_nearest_npc) {
+                Ok(saved) => {
+                    tr.body_fat = saved.body_fat;
+                    tr.body_muscle = saved.body_muscle;
+                    tr.body_height_cm = saved.body_height_cm;
+                    tr.body_scale = saved.player_scale;
+                    tr.body_morph_values.clear();
+                    for (h, v) in saved.granular_morphs {
+                        tr.body_morph_values.insert(h, v);
+                    }
+                    return Some((format!("Loaded Outfit & Body preset: {name}"), true));
+                }
+                Err(e) => return Some((e, false)),
+            }
+        }
+        CycleBodyShapePreset => {
+            tr.body_shape_idx =
+                step_idx(tr.body_shape_idx, eng::OFFICIAL_BODY_SHAPE_PRESETS.len(), delta);
+            let spec = &eng::OFFICIAL_BODY_SHAPE_PRESETS[tr.body_shape_idx];
+            tr.body_fat = spec.fat;
+            tr.body_muscle = spec.muscle;
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ApplyOfficialBodyShapePreset(tr.body_shape_idx));
+            return Some((format!("Body Shape: {}", spec.label), true));
+        }
+        AdjustBodyFat => {
+            let next = if delta == 0 {
+                0.0
+            } else {
+                (tr.body_fat + (delta as f32) * 0.10).clamp(-1.0, 2.0)
+            };
+            tr.body_fat = (next * 20.0).round() / 20.0;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: tr.body_fat,
+                    muscle: tr.body_muscle,
+                });
+            }
+            return Some((format!("Body Fat: {:+.2}", tr.body_fat), true));
+        }
+        AdjustBodyMuscle => {
+            let next = if delta == 0 {
+                0.0
+            } else {
+                (tr.body_muscle + (delta as f32) * 0.10).clamp(-0.5, 2.0)
+            };
+            tr.body_muscle = (next * 20.0).round() / 20.0;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: tr.body_fat,
+                    muscle: tr.body_muscle,
+                });
+            }
+            return Some((format!("Body Muscle: {:+.2}", tr.body_muscle), true));
+        }
+        AdjustBodyMuscleDef => {
+            let next = if delta == 0 {
+                0.0
+            } else {
+                (tr.body_muscle_def + (delta as f32) * 0.10).clamp(0.0, 1.5)
+            };
+            tr.body_muscle_def = (next * 20.0).round() / 20.0;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetBodyMuscleDefinition(tr.body_muscle_def));
+            }
+            return Some((format!("Muscle Definition: {:.2}", tr.body_muscle_def), true));
+        }
+        AdjustBodyHeightCm => {
+            let next = if delta == 0 {
+                180i32
+            } else {
+                (i32::from(tr.body_height_cm) + delta * 5).clamp(140, 230)
+            };
+            tr.body_height_cm = next as u16;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::ApplyPedHeightCm(u32::from(tr.body_height_cm)));
+            }
+            return Some((format!("Height: {} cm", tr.body_height_cm), true));
+        }
+        AdjustBodyScale => {
+            let next = if delta == 0 {
+                1.0
+            } else {
+                (tr.body_scale + (delta as f32) * 0.05).clamp(0.50, 2.25)
+            };
+            tr.body_scale = (next * 20.0).round() / 20.0;
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetPlayerScale(tr.body_scale));
+            }
+            return Some((format!("Character Scale: {:.2}x", tr.body_scale), true));
+        }
+        ToggleLockPhysique => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_PHYSIQUE);
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_PHYSIQUE, on);
+            return Some((
+                if on {
+                    "Lock Physique ON (persists across outfit changes)".into()
+                } else {
+                    "Lock Physique OFF".into()
+                },
+                true,
+            ));
+        }
+        CycleGymFitnessProfile => {
+            tr.body_gym_idx = step_idx(tr.body_gym_idx, GYM_FITNESS_PROFILES.len(), delta);
+            let (lbl, fat, mus, cardio, focus) = GYM_FITNESS_PROFILES[tr.body_gym_idx];
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::SetGymFitnessLevels {
+                fat_lvl: fat,
+                muscle_lvl: mus,
+                cardio_lvl: cardio,
+                focus_lvl: focus,
+                sync_body: true,
+            });
+            return Some((format!("Applied Gym Fitness Profile: {lbl}"), true));
+        }
+        CycleBodyMorphRegion => {
+            tr.body_morph_region_idx =
+                step_idx(tr.body_morph_region_idx, BODY_MORPH_REGIONS.len(), delta);
+            return Some((
+                format!("Morph Region: {}", BODY_MORPH_REGIONS[tr.body_morph_region_idx]),
+                true,
+            ));
+        }
+        AdjustBodyMorph(expr_hash) => {
+            let morphs = eng::names::body_morphs();
+            let (name, lo, hi) = morphs
+                .iter()
+                .find(|m| m.expr_hash == expr_hash)
+                .map(|m| (m.name.as_str(), m.min, m.max))
+                .unwrap_or(("Body Morph", -1.0, 1.5));
+            let cur = live_body_morph_value(tr, expr_hash);
+            let next = if delta == 0 {
+                0.0
+            } else {
+                (cur + (delta as f32) * 0.15).clamp(lo, hi)
+            };
+            let rounded = (next * 20.0).round() / 20.0;
+            tr.body_morph_values.insert(expr_hash, rounded);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                    expr_hash,
+                    value: rounded,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+            }
+            return Some((format!("{name}: {rounded:+.2}"), true));
+        }
+        ResetAllBodyModsNow => {
+            tr.body_shape_idx = 2;
+            tr.body_fat = 0.0;
+            tr.body_muscle = 0.0;
+            tr.body_muscle_def = 0.0;
+            tr.body_height_cm = 180;
+            tr.body_scale = 1.0;
+            tr.body_morph_values.clear();
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ResetBodyMorphs);
+            eng::enqueue(MainThreadCmd::ResetAllGranularBodyMorphs {
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            if !tr.wardrobe_nearest_npc {
+                eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+                    fat: 0.0,
+                    muscle: 0.0,
+                });
+                eng::enqueue(MainThreadCmd::SetBodyMuscleDefinition(0.0));
+                eng::enqueue(MainThreadCmd::ApplyPedHeightCm(180));
+                eng::enqueue(MainThreadCmd::SetPlayerScale(1.0));
+            }
+            return Some(("Reset all body morphs, physique & height to vanilla!".into(), true));
+        }
+        CycleTattooZone => {
+            let zones = collect_tattoo_zones();
+            tr.tattoo_zone_idx = step_idx(tr.tattoo_zone_idx, zones.len() + 1, delta);
+            tr.tattoo_page = 0;
+            let lbl = if tr.tattoo_zone_idx == 0 {
+                "All Zones"
+            } else {
+                zones
+                    .get(tr.tattoo_zone_idx - 1)
+                    .map(|s| s.as_str())
+                    .unwrap_or("All Zones")
+            };
+            return Some((format!("Tattoo Zone: {lbl}"), true));
+        }
+        CycleTattooPage => {
+            let (_, list) = filtered_tattoos(tr);
+            let total_pages = list.len().div_ceil(WARDROBE_PAGE_SIZE).max(1);
+            tr.tattoo_page = step_idx(tr.tattoo_page, total_pages, delta);
+            return None;
+        }
+        RemoveActiveTattooZone => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if tr.tattoo_zone_idx == 0 {
+                eng::enqueue(MainThreadCmd::RemoveAllTattoos {
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+                return Some(("Removed all tattoos across all zones".into(), true));
+            }
+            let zone_idx = (tr.tattoo_zone_idx - 1) as u16;
+            eng::enqueue(MainThreadCmd::RemoveTattooZone {
+                zone_idx,
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some(("Removed tattoos in selected zone".into(), true));
+        }
+        RemoveAllTattoosNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RemoveAllTattoos {
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some(("Removed all tattoos!".into(), true));
+        }
+        EquippedPartAction(item_hash, cat_hash) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if delta < 0 {
+                if cat_hash == 0 {
+                    return Some(("Category hash unknown for this slot".into(), false));
+                }
+                eng::enqueue(MainThreadCmd::RemoveMetaPedCategory {
+                    cat_hash,
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+                eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts {
+                    nearest_npc: tr.wardrobe_nearest_npc,
+                });
+                return Some((format!("Removed clothing slot 0x{cat_hash:08X}"), true));
+            }
+            tr.last_equipped_item = item_hash;
+            tr.last_equipped_var_idx = tr.last_equipped_var_idx.wrapping_add(1) % 16;
+            eng::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
+                item_hash,
+                var_idx: tr.last_equipped_var_idx,
+                nearest_npc: tr.wardrobe_nearest_npc,
+            });
+            return Some((
+                format!("Cycled variant #{} for item 0x{item_hash:08X}", tr.last_equipped_var_idx + 1),
+                true,
+            ));
         }
     }
     None
