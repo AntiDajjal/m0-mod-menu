@@ -10622,7 +10622,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ApplyPlayerUnderwearPreset => {
             if let Some(ped) = read_local_ped(base, rvas) {
-                apply_female_chest_anticlip_tuck(base, rvas, ped, 3);
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
             }
             if rvas.strip_underwear_outfit_hash != 0 {
                 apply_ped_outfit_handle_cmd(base, rvas, rvas.strip_underwear_outfit_hash);
@@ -10630,7 +10630,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::RestoreDefaultOutfit => {
             if let Some(ped) = read_local_ped(base, rvas) {
-                apply_female_chest_anticlip_tuck(base, rvas, ped, 3);
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
             }
             if rvas.default_outfit_hash != 0 {
                 apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
@@ -12544,17 +12544,52 @@ pub fn resolve_ped_expr_map_ptr(base: u64, rvas: &RvaTable, ped: u64) -> u64 {
     0
 }
 
-fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
-    if ped > 0x10000 && rvas.fn_apply_ped_metaped_exprs != 0 {
-        // Mark ped expression graph dirty (`[ped + 0x32] |= 1`, matching native caller convention)
-        // so `apply_ped_metaped_exprs` rebinds corrective/wrinkle/flex observers cleanly!
-        if let Some(flags_32) = trainer::safe_read::<u8>((ped + 0x32) as usize) {
-            let _ = trainer::safe_write::<u8>((ped + 0x32) as usize, flags_32 | 1);
-        }
-        let apply_exprs: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize) };
-        apply_exprs(ped);
+/// Verifies every unchecked pointer dereferenced by GTA VI's `apply_ped_metaped_exprs` (`0x27ab9e0`):
+/// 1. `[ped + 0x28]` (`m_pDrawable`) -> `0x27aba03` `mov rdx, [rax]` (NULL on mid-rebuild / streaming NPCs!)
+/// 2. `[[ped + 0x28]]` (drawable vtable) & `[vtable + 0x120]` -> `0x27aba09` `call [rdx + 0x120]`
+/// 3. `get_ped_expr_slot([ped + 0x9c])` & active expr slot -> `0x27aba2d` `mov cl, [r14 + rax + 0x18]`
+#[inline]
+fn ped_drawable_vtable_valid(ped: u64) -> bool {
+    let Some(drawable) = trainer::safe_read::<u64>((ped + 0x28) as usize).filter(|&p| p > 0x10000)
+    else {
+        return false;
+    };
+    let Some(vtable) = trainer::safe_read::<u64>(drawable as usize).filter(|&p| p > 0x10000)
+    else {
+        return false;
+    };
+    trainer::safe_read::<u64>((vtable + 0x120) as usize).is_some_and(|p| p > 0x10000)
+}
+
+fn can_safely_rebind_ped_exprs(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    if ped <= 0x10000
+        || rvas.fn_apply_ped_metaped_exprs == 0
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return false;
     }
+    if !ped_drawable_vtable_valid(ped) {
+        return false;
+    }
+    if rvas.fn_get_ped_expr_slot != 0 && resolve_ped_expr_map_ptr(base, rvas, ped) <= 0x10000 {
+        return false;
+    }
+    true
+}
+
+fn rebind_ped_metaped_exprs(base: u64, rvas: &RvaTable, ped: u64) {
+    if !can_safely_rebind_ped_exprs(base, rvas, ped) {
+        return;
+    }
+    // Mark ped expression graph dirty (`[ped + 0x32] |= 1`, matching native caller convention)
+    // so `apply_ped_metaped_exprs` rebinds corrective/wrinkle/flex observers cleanly!
+    if let Some(flags_32) = trainer::safe_read::<u8>((ped + 0x32) as usize) {
+        let _ = trainer::safe_write::<u8>((ped + 0x32) as usize, flags_32 | 1);
+    }
+    let apply_exprs: extern "system" fn(u64) =
+        unsafe { std::mem::transmute((base + rvas.fn_apply_ped_metaped_exprs) as usize) };
+    apply_exprs(ped);
 }
 
 /// Combines `body_muscle` (`-0.5..=1.0`) and dedicated `muscle_def` (`0.0..=1.5`) into the native
@@ -23252,10 +23287,11 @@ fn apply_burka_to_ped(
     if items.is_empty() {
         return false;
     }
-    // M0 v1.6.8: Tuck female chest morphs cleanly right away + schedule multi-ped wall-clock fit
-    // rebind (`+260 ms` & `+620 ms`) so breasts NEVER poke through pullover hoodies or coats!
+    // M0 v1.6.9: Fast O(1) null-safe chest expression write (NO synchronous `apply_ped_metaped_exprs`
+    // inside bulk crowd loops!) + throttled 1-ped/frame wall-clock fit rebind (`+260 ms` & `+620 ms`)
+    // guarded by `[ped + 0x28]` drawable + expr-slot checks!
     if mp_type == 1 {
-        apply_female_chest_anticlip_tuck(base, rvas, ped, 2);
+        apply_female_chest_anticlip_tuck(base, rvas, ped, 2, false);
         schedule_post_equip_fit_rebind_ex(ped, 2);
     }
     let last_idx = items.len().saturating_sub(1);
@@ -23295,9 +23331,10 @@ fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usi
         &[player],
         48,
     );
+    let cap = max_npcs.min(8);
     let mut dressed = 0usize;
     for &(_, npc) in &nearby {
-        if dressed >= max_npcs {
+        if dressed >= cap {
             break;
         }
         if !is_safe_human_npc(base, rvas, npc, player) {
@@ -28572,7 +28609,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                     let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, act.mp_type);
                     let tuck = if act.mp_type == 1 { 2u8 } else { 0u8 };
                     if tuck != 0 {
-                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, tuck);
+                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, tuck, false);
                     }
                     schedule_post_equip_cleanup(
                         act.ped,
@@ -28583,7 +28620,13 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                     schedule_post_equip_fit_rebind_ex(act.ped, tuck);
                 } else {
                     if act.chest_tuck_mode != 0 && act.mp_type == 1 {
-                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, act.chest_tuck_mode);
+                        apply_female_chest_anticlip_tuck(
+                            base,
+                            rvas,
+                            act.ped,
+                            act.chest_tuck_mode,
+                            false,
+                        );
                     }
                     if act.conflict_count > 0 {
                         let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
@@ -28864,13 +28907,13 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, mp_type);
                 let tuck = if mp_type == 1 { 2u8 } else { 0u8 };
                 if tuck != 0 {
-                    apply_female_chest_anticlip_tuck(base, rvas, ped, tuck);
+                    apply_female_chest_anticlip_tuck(base, rvas, ped, tuck, false);
                 }
                 schedule_post_equip_cleanup(ped, now_ms.saturating_add(240), &cleanup, tuck);
                 schedule_post_equip_fit_rebind_ex(ped, tuck);
             } else {
                 if chest_tuck_mode != 0 {
-                    apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode);
+                    apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
                 }
                 if conflict_count > 0 {
                     schedule_post_equip_cleanup(
@@ -34540,18 +34583,27 @@ fn step_auto_sync_active_metaped_type(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
-/// Applies M0's 2-pass Female Chest Anti-Clip Tuck (`Breasts Size`, `Cleavage`, `Chest Weight`)
+/// Applies M0's Female Chest Anti-Clip Tuck (`Breasts Size`, `Cleavage`, `Chest Weight`)
 /// onto a live Female MetaPed (`mp_type == 1`) so bare `bodyuppers` breasts NEVER poke through
 /// shirts, hoodies, sweatshirts, jackets, or Full Body Clothes (even when bending or running!).
-/// - `tuck_mode == 1`: Wardrobe covered top (gentle-strong tuck; respects explicit Body Studio bust sliders)
+/// - `tuck_mode == 1`: Wardrobe covered top (respects explicit Body Studio bust sliders)
 /// - `tuck_mode == 2`: Full Body Clothes Mod / Female NPCs (full `-1.0 / -1.0 / -0.55` anti-clip tuck)
-/// - `tuck_mode == 3`: Release tuck cleanly back to `0.0` (e.g. equipping bikini/bra or restoring default)
-fn apply_female_chest_anticlip_tuck(base: u64, rvas: &RvaTable, ped: u64, tuck_mode: u8) {
+/// - `tuck_mode == 3`: Release tuck cleanly back to `0.0` (bikini/bra or Restore Default Outfit)
+/// - `do_rebind`: when `false`, performs ONLY fast O(1) null-safe `set_ped_metaped_expr` writes
+///   without calling `apply_ped_metaped_exprs` (used inside bulk crowd loops & pre-rebind passes).
+fn apply_female_chest_anticlip_tuck(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    tuck_mode: u8,
+    do_rebind: bool,
+) {
     let ns = metaped_expr_ns(rvas);
     if tuck_mode == 0
         || ped <= 0x10000
         || ns == 0
         || rvas.fn_set_ped_metaped_expr == 0
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
         || !ped_has_metaped(base, rvas, ped)
         || read_ped_metaped_type(base, rvas, ped) != 1
     {
@@ -34587,8 +34639,10 @@ fn apply_female_chest_anticlip_tuck(base: u64, rvas: &RvaTable, ped: u64, tuck_m
         set_expr(ped, ns | u64::from(crate::wardrobe::EXPR_CHEST_WEIGHT), chest_w);
     };
     apply_three();
-    rebind_ped_metaped_exprs(base, rvas, ped);
-    apply_three();
+    if do_rebind && can_safely_rebind_ped_exprs(base, rvas, ped) {
+        rebind_ped_metaped_exprs(base, rvas, ped);
+        apply_three();
+    }
 }
 
 /// Schedules a multi-ped 2-pass wall-clock MetaPed expression + female chest anti-clip fit rebind
@@ -34647,6 +34701,11 @@ fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64, chest_tuck_m
     if is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         return;
     }
+    // Single guarded rebind per pass (never double-call `apply_ped_metaped_exprs`!);
+    // write chest tuck floats before & after so RAGE9 keeps them locked cleanly.
+    if chest_tuck_mode != 0 {
+        apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
+    }
     rebind_ped_metaped_exprs(base, rvas, ped);
     if is_local {
         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
@@ -34659,7 +34718,7 @@ fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64, chest_tuck_m
         }
     }
     if chest_tuck_mode != 0 {
-        apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode);
+        apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
     }
 }
 
@@ -34668,30 +34727,26 @@ fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, _tick: u64) {
         return;
     }
     let now_ms = mono_now_ms();
-    let mut ready: [(u64, u8); 4] = [(0, 0); 4];
-    let mut ready_n = 0usize;
+    // Strictly process AT MOST 1 ped per frame so crowd dressing NEVER freezes or hitches!
+    let mut ready: Option<(u64, u8)> = None;
     if let Ok(mut q) = POST_EQUIP_REBIND.try_lock() {
-        let mut i = 0;
-        while i < q.len() && ready_n < ready.len() {
+        for i in 0..q.len() {
             if q[i].pass1_ms != 0 && now_ms >= q[i].pass1_ms {
                 q[i].pass1_ms = 0;
-                ready[ready_n] = (q[i].ped, q[i].chest_tuck_mode);
-                ready_n += 1;
-                i += 1;
+                ready = Some((q[i].ped, q[i].chest_tuck_mode));
+                break;
             } else if q[i].pass2_ms != 0 && now_ms >= q[i].pass2_ms {
                 let job = q.remove(i);
-                ready[ready_n] = (job.ped, job.chest_tuck_mode);
-                ready_n += 1;
-            } else {
-                i += 1;
+                ready = Some((job.ped, job.chest_tuck_mode));
+                break;
             }
         }
         HAS_POST_EQUIP_REBIND.store(!q.is_empty(), Ordering::Relaxed);
     }
-    for &(ped, tuck) in &ready[..ready_n] {
-        if ped > 0x10000 {
-            execute_ped_fit_rebind_now(base, rvas, ped, tuck);
-        }
+    if let Some((ped, tuck)) = ready
+        && ped > 0x10000
+    {
+        execute_ped_fit_rebind_now(base, rvas, ped, tuck);
     }
 }
 
@@ -34756,7 +34811,7 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
             let n = usize::from(job.cat_count).min(job.cats.len());
             remove_metaped_categories_on_ped(base, rvas, job.ped, &job.cats[..n]);
             if job.chest_tuck_mode != 0 {
-                apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode);
+                apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode, false);
             }
             schedule_post_equip_fit_rebind_ex(job.ped, job.chest_tuck_mode);
         }
@@ -46106,5 +46161,29 @@ mod tests {
         );
         assert_eq!(resolve_protag_metaped_type_from_hash(&rvas, 0), None);
         assert_eq!(resolve_protag_metaped_type_from_hash(&rvas, 0x1234_5678), None);
+    }
+
+    #[test]
+    fn rebind_guard_rejects_null_drawable_and_null_vtable_before_apply_ped_metaped_exprs() {
+        let mut fake_ped = [0u64; 16];
+        let mut fake_drawable = [0u64; 4];
+        let mut fake_vtable = [0u64; 40]; // covers offset 0x120 = index 36
+
+        // 1. `[ped + 0x28] == 0` (exact 0x027aba03 crash condition!) -> MUST return false!
+        assert!(!ped_drawable_vtable_valid(fake_ped.as_ptr() as u64));
+
+        // 2. Non-null drawable with NULL vtable -> MUST return false!
+        fake_ped[5] = fake_drawable.as_ptr() as u64; // 5 * 8 = 0x28
+        assert!(!ped_drawable_vtable_valid(fake_ped.as_ptr() as u64));
+
+        // 3. Valid vtable with NULL `[vtable + 0x120]` -> MUST return false!
+        fake_drawable[0] = fake_vtable.as_ptr() as u64;
+        assert!(!ped_drawable_vtable_valid(fake_ped.as_ptr() as u64));
+
+        // 4. Complete valid drawable + vtable + `[vtable + 0x120]` -> MUST return true!
+        fake_vtable[0x120 / 8] = 0x0000_7FF7_1234_5678;
+        assert!(ped_drawable_vtable_valid(fake_ped.as_ptr() as u64));
+        assert_ne!(fake_drawable[0], 0);
+        assert_ne!(fake_vtable[0x120 / 8], 0);
     }
 }
