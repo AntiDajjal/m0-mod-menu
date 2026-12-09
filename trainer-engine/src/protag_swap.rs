@@ -215,7 +215,34 @@ static LAST_UI_EDIT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_LIVE_APPLY_MS: AtomicU64 = AtomicU64::new(0);
 static PENDING_DEBOUNCE: AtomicBool = AtomicBool::new(false);
 const UI_DEBOUNCE_MS: u64 = 500;
-const LIVE_APPLY_COOLDOWN_MS: u64 = 800;
+const LIVE_APPLY_COOLDOWN_MS: u64 = 1200;
+/// M0 v1.6.7: Window (ms) during which intentional M0 Wardrobe / Burka / Outfit commits bypass
+/// `protag_swap` intercepts so custom clothing never fights Protagonist Swap or stale revert guards.
+static M0_WARDROBE_BYPASS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Per-session cold save-load bodiless-outfit guard (re-armed on `CREATE_PLAYER`; disarmed once
+/// `take_off()` cleanly dresses default or the user intentionally edits clothes in M0 Wardrobe).
+static SAVE_LOAD_BODILESS_GUARD: [AtomicBool; LEADS] =
+    [AtomicBool::new(true), AtomicBool::new(true)];
+/// Deferred `StreamReq24` retirement delay (ms): keeps outgoing character assets pinned while
+/// RAGE9's async `g_MetaPedQueueA` finishes building the incoming ped drawable, then releases
+/// refcounts cleanly via `stream_req_dtor` so streaming pool usage stays strictly O(1).
+const STREAM_REQ_RETIRE_DELAY_MS: u64 = 2500;
+const MAX_RETIRING_STREAM_REQS: usize = 4;
+
+/// Notifies Protagonist Swap that M0 Wardrobe / Outfits / Burka Mode is intentionally styling the
+/// local player ped, opening a 4-second bypass window and disarming the cold save-load revert guard.
+pub fn note_m0_wardrobe_activity() {
+    let until = now_ms().saturating_add(4000);
+    M0_WARDROBE_BYPASS_UNTIL_MS.store(until, Release);
+    SAVE_LOAD_BODILESS_GUARD[0].store(false, Release);
+    SAVE_LOAD_BODILESS_GUARD[1].store(false, Release);
+}
+
+#[inline]
+pub(crate) fn is_m0_wardrobe_bypass_active() -> bool {
+    let until = M0_WARDROBE_BYPASS_UNTIL_MS.load(Acquire);
+    until != 0 && now_ms() < until
+}
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static EXTERNAL_DLL_SEEN: AtomicBool = AtomicBool::new(false);
@@ -1344,11 +1371,20 @@ mod win_impl {
         is_revert: bool,
         ticks_elapsed: u32,
         ticks_left: u32,
+        /// Stable `LOOK_RING` slot allocated AT MOST ONCE when `is_stream_req_loaded` succeeds
+        /// (prevents `deferred` retries from hammering `alloc_immutable_look_slot` every frame!).
+        resolved_slot: usize,
+        resolved_is_skin: bool,
+        /// Frame countdown between `DRESS` retries after a `deferred` (`0`) response (~4 Hz max).
+        dress_retry_wait: u32,
     }
 
     struct LeadStreamState {
         active_req: Option<Box<StreamReq24>>,
         pending: Option<PendingSwapStream>,
+        /// Outgoing `StreamReq24` handles waiting `STREAM_REQ_RETIRE_DELAY_MS` before calling
+        /// `stream_req_dtor` so RAGE9 never evicts textures/meshes mid-drawable rebuild!
+        retiring: Vec<(Box<StreamReq24>, u64)>,
         need_session_release: bool,
     }
 
@@ -1357,6 +1393,7 @@ mod win_impl {
             Self {
                 active_req: None,
                 pending: None,
+                retiring: Vec::new(),
                 need_session_release: false,
             }
         }
@@ -1653,6 +1690,38 @@ mod win_impl {
             && BASE.load(Relaxed) != 0
         {
             unsafe { stream_req_dtor_fn()(boxed.as_mut() as *mut StreamReq24) };
+        }
+    }
+
+    /// Schedules an outgoing `StreamReq24` for deferred `stream_req_dtor` release after
+    /// `STREAM_REQ_RETIRE_DELAY_MS` so RAGE9 finishes transitioning off the outgoing drawable first.
+    fn retire_stream_req_later(st: &mut LeadStreamState, req_opt: &mut Option<Box<StreamReq24>>) {
+        if let Some(boxed) = req_opt.take() {
+            let retire_at = now_ms().saturating_add(STREAM_REQ_RETIRE_DELAY_MS);
+            st.retiring.push((boxed, retire_at));
+            while st.retiring.len() > MAX_RETIRING_STREAM_REQS {
+                let (oldest, _) = st.retiring.remove(0);
+                let mut opt = Some(oldest);
+                release_stream_req(&mut opt);
+            }
+        }
+    }
+
+    /// Drains any retired `StreamReq24` entries whose grace period has elapsed (main thread only).
+    fn drain_retired_stream_reqs(st: &mut LeadStreamState, force_all: bool) {
+        if !is_main_thread() || st.retiring.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let mut i = 0;
+        while i < st.retiring.len() {
+            if force_all || now >= st.retiring[i].1 {
+                let (req, _) = st.retiring.remove(i);
+                let mut opt = Some(req);
+                release_stream_req(&mut opt);
+            } else {
+                i += 1;
+            }
         }
     }
 
@@ -2032,13 +2101,13 @@ mod win_impl {
             let mut raw12 = [0u8; 12];
             raw12.copy_from_slice(&raw16[..12]);
 
-            // Cancel any superseded pending stream cleanly before enqueuing the new request.
-            if let Ok(mut st) = self.stream.lock()
-                && let Some(mut old_pend) = st.pending.take()
-            {
-                let mut opt = Some(old_pend.req);
-                release_stream_req(&mut opt);
-                old_pend.ticks_left = 0;
+            // Retire any superseded pending stream cleanly (deferred 2.5 s so mid-rebuild refs never rip).
+            if let Ok(mut st) = self.stream.lock() {
+                if let Some(mut old_pend) = st.pending.take() {
+                    let mut opt = Some(old_pend.req);
+                    retire_stream_req_later(&mut st, &mut opt);
+                    old_pend.ticks_left = 0;
+                }
             }
 
             let req = enqueue_stream_req(other.number, raw12);
@@ -2055,15 +2124,18 @@ mod win_impl {
                     is_revert: false,
                     ticks_elapsed: 0,
                     ticks_left: 240,
+                    resolved_slot: 0,
+                    resolved_is_skin: false,
+                    dress_retry_wait: 0,
                 });
             }
             true
         }
 
-        /// Polls any in-flight `PendingSwapStream` on the main thread. The exact frame RAGE9
-        /// reports `is_stream_req_loaded != 0`, resolves the look, publishes an immutable look
-        /// slot, dresses live lead ped(s), and cleanly releases the PREVIOUS `active_req` via
-        /// `stream_req_dtor` (`0x05da07d0`)!
+        /// Polls any in-flight `PendingSwapStream` on the main thread and drains deferred retired
+        /// `StreamReq24` entries. Allocates `LOOK_RING` AT MOST ONCE per swap, throttles `deferred`
+        /// `DRESS` retries to ~4 Hz (`dress_retry_wait = 15`), and retires outgoing `active_req`
+        /// after `STREAM_REQ_RETIRE_DELAY_MS` (2.5 s) so RAGE9 never tears down an active drawable!
         fn step_stream(&self) -> bool {
             if !is_main_thread() {
                 return false;
@@ -2079,6 +2151,9 @@ mod win_impl {
                         release_stream_req(&mut opt);
                     }
                     release_stream_req(&mut st.active_req);
+                    drain_retired_stream_reqs(&mut st, true);
+                } else {
+                    drain_retired_stream_reqs(&mut st, false);
                 }
                 let Some(p) = st.pending.take() else {
                     return false;
@@ -2087,67 +2162,105 @@ mod win_impl {
             };
 
             pend.ticks_elapsed = pend.ticks_elapsed.saturating_add(1);
-            let loaded = unsafe { is_stream_req_loaded_fn()(pend.req.as_ref() as *const StreamReq24) != 0 };
+            let loaded = pend.resolved_slot != 0
+                || unsafe { is_stream_req_loaded_fn()(pend.req.as_ref() as *const StreamReq24) != 0 };
             if loaded {
-                let mut resolved12 = [0u8; 12];
-                unsafe {
-                    resolve_stream_req_look_fn()(
-                        pend.req.as_ref() as *const StreamReq24,
-                        &mut resolved12 as *mut [u8; 12],
-                    );
+                if pend.dress_retry_wait > 0 {
+                    pend.dress_retry_wait -= 1;
+                    pend.ticks_left = pend.ticks_left.saturating_sub(1);
+                    if pend.ticks_left > 0 {
+                        if let Ok(mut st) = self.stream.lock()
+                            && st.pending.is_none()
+                        {
+                            st.pending = Some(pend);
+                            return false;
+                        }
+                    }
+                    let mut opt = Some(pend.req);
+                    if let Ok(mut st) = self.stream.lock() {
+                        retire_stream_req_later(&mut st, &mut opt);
+                    } else {
+                        release_stream_req(&mut opt);
+                    }
+                    return false;
                 }
-                if resolved12[0..4] == [0u8; 4] {
-                    resolved12 = pend.req.look;
-                }
+
                 if pend.is_revert {
                     let own = self.own_look.load(Acquire);
                     reset_repeat_guard();
                     let taken = own >= 0x1_0000 && self.dress_player(own, "default", true);
                     if taken || pend.ticks_left <= 1 {
-                        let mut opt = Some(pend.req);
-                        release_stream_req(&mut opt);
+                        if taken {
+                            SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
+                            LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
+                        }
                         if let Ok(mut st) = self.stream.lock() {
-                            release_stream_req(&mut st.active_req);
+                            let mut opt = Some(pend.req);
+                            retire_stream_req_later(&mut st, &mut opt);
+                            let mut prev = st.active_req.take();
+                            retire_stream_req_later(&mut st, &mut prev);
+                        } else {
+                            let mut opt = Some(pend.req);
+                            release_stream_req(&mut opt);
                         }
                         return true;
                     }
+                    pend.dress_retry_wait = 15;
                 } else {
-                    let mut final12 = resolved12;
-                    let mut is_skin = false;
-                    if pend.want_base_skin
-                        && let Some(made) = self.base_skin(
-                            pend.other_number,
-                            pend.looks_count,
-                            pend.filed,
-                            Some(resolved12),
-                        )
-                    {
-                        final12.copy_from_slice(&made[..12]);
-                        is_skin = true;
+                    // Resolve look & allocate immutable `LOOK_RING` slot AT MOST ONCE per swap!
+                    if pend.resolved_slot == 0 {
+                        let mut resolved12 = [0u8; 12];
+                        unsafe {
+                            resolve_stream_req_look_fn()(
+                                pend.req.as_ref() as *const StreamReq24,
+                                &mut resolved12 as *mut [u8; 12],
+                            );
+                        }
+                        if resolved12[0..4] == [0u8; 4] {
+                            resolved12 = pend.req.look;
+                        }
+                        let mut final12 = resolved12;
+                        let mut is_skin = false;
+                        if pend.want_base_skin
+                            && let Some(made) = self.base_skin(
+                                pend.other_number,
+                                pend.looks_count,
+                                pend.filed,
+                                Some(resolved12),
+                            )
+                        {
+                            final12.copy_from_slice(&made[..12]);
+                            is_skin = true;
+                        }
+                        let new_slot = alloc_immutable_look_slot(&final12);
+                        if !is_skin {
+                            self.note_pieces(new_slot);
+                        }
+                        pend.resolved_slot = new_slot;
+                        pend.resolved_is_skin = is_skin;
+
+                        // Publish complete metadata + immutable look pointer atomically (`Release`)
+                        // BEFORE calling `dress_player` so `worn()` recognizes `new_slot` as ours!
+                        self.skin_worn.store(is_skin, Release);
+                        self.filed.store(pend.filed as usize, Release);
+                        self.looks.store(pend.looks_count, Release);
+                        self.other_number.store(pend.other_number as usize, Release);
+                        self.other_record.store(pend.other_record, Release);
+                        self.stand_in_asked.store(false, Relaxed);
+                        self.loaded.store(true, Relaxed);
+                        self.look.store(new_slot, Release);
+                        self.status.store(READY, Release);
+                        self.other.store(pend.key, Release);
                     }
-                    let new_slot = alloc_immutable_look_slot(&final12);
-                    if !is_skin {
-                        self.note_pieces(new_slot);
-                    }
-                    // Publish complete metadata + immutable look pointer atomically (`Release`)
-                    // BEFORE calling `dress_player` so `worn()` recognizes `new_slot` as ours!
-                    self.skin_worn.store(is_skin, Release);
-                    self.filed.store(pend.filed as usize, Release);
-                    self.looks.store(pend.looks_count, Release);
-                    self.other_number.store(pend.other_number as usize, Release);
-                    self.other_record.store(pend.other_record, Release);
-                    self.stand_in_asked.store(false, Relaxed);
-                    self.loaded.store(true, Relaxed);
-                    self.look.store(new_slot, Release);
-                    self.status.store(READY, Release);
-                    self.other.store(pend.key, Release);
 
                     reset_repeat_guard();
                     let who = character(self.index).name;
+                    let is_skin = pend.resolved_is_skin;
                     let what = if is_skin { "base skin" } else { who };
-                    let taken = self.dress_player(new_slot, what, true);
+                    let taken = self.dress_player(pend.resolved_slot, what, true);
                     if taken || is_skin || pend.ticks_left <= 1 {
                         self.skin_retry.store(if is_skin && !taken { 60 } else { 0 }, Relaxed);
+                        LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
                         log_line(&format!(
                             "{} wears: {who} (model {}, look {}/{}{}, streamed in {}f)",
                             self.name,
@@ -2157,10 +2270,11 @@ mod win_impl {
                             if is_skin { " base skin" } else { "" },
                             pend.ticks_elapsed
                         ));
-                        // Swap `active_req` cleanly, releasing the PREVIOUS character's streaming
-                        // refcount via `stream_req_dtor` so pool usage stays strictly O(1)!
+                        // Move PREVIOUS `active_req` into the 2.5 s deferred retirement queue so
+                        // RAGE9 finishes transitioning off the outgoing drawable before freeing it!
                         if let Ok(mut st) = self.stream.lock() {
-                            release_stream_req(&mut st.active_req);
+                            let mut prev = st.active_req.take();
+                            retire_stream_req_later(&mut st, &mut prev);
                             st.active_req = Some(pend.req);
                         } else {
                             let mut opt = Some(pend.req);
@@ -2168,6 +2282,7 @@ mod win_impl {
                         }
                         return true;
                     }
+                    pend.dress_retry_wait = 15;
                 }
             }
 
@@ -2182,7 +2297,11 @@ mod win_impl {
                     self.name, pend.other_number, pend.ticks_elapsed
                 ));
                 let mut opt = Some(pend.req);
-                release_stream_req(&mut opt);
+                if let Ok(mut st) = self.stream.lock() {
+                    retire_stream_req_later(&mut st, &mut opt);
+                } else {
+                    release_stream_req(&mut opt);
+                }
                 return false;
             }
             pend.ticks_left -= 1;
@@ -2191,7 +2310,7 @@ mod win_impl {
                     st.pending = Some(pend);
                 } else {
                     let mut opt = Some(pend.req);
-                    release_stream_req(&mut opt);
+                    retire_stream_req_later(&mut st, &mut opt);
                 }
             } else {
                 let mut opt = Some(pend.req);
@@ -2263,6 +2382,8 @@ mod win_impl {
                 };
                 if done == 0 {
                     all_taken = false;
+                } else if ped == player {
+                    crate::hook::schedule_external_fit_rebind(ped);
                 }
             }
             let scope = if world_hits > 0 { " (incl. world ped)" } else { "" };
@@ -2277,12 +2398,12 @@ mod win_impl {
         fn take_off(&self) {
             self.skin_retry.store(0, Relaxed);
             reset_repeat_guard();
-            // Cancel any in-flight swap stream cleanly before reverting.
+            // Retire any in-flight swap stream cleanly before reverting.
             if let Ok(mut st) = self.stream.lock()
                 && let Some(old_pend) = st.pending.take()
             {
                 let mut opt = Some(old_pend.req);
-                release_stream_req(&mut opt);
+                retire_stream_req_later(&mut st, &mut opt);
             }
             let own = self.own_look.load(Acquire);
             if !self.known() || own == 0 {
@@ -2290,13 +2411,16 @@ mod win_impl {
             }
             let taken = self.dress_player(own, "default", true);
             if taken {
+                SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
+                LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
                 if let Ok(mut st) = self.stream.lock() {
-                    release_stream_req(&mut st.active_req);
+                    let mut prev = st.active_req.take();
+                    retire_stream_req_later(&mut st, &mut prev);
                 }
                 return;
             }
             // Own default look was evicted from cache: stream it asynchronously via `StreamReq24`
-            // and release `active_req` cleanly as soon as it lands (zero invisible gap!).
+            // and retire `active_req` cleanly after it lands (zero invisible gap!).
             let mut own12 = [0u8; 12];
             if mem_bytes(own, &mut own12) {
                 let protag_num = self.number.load(Acquire) as u32;
@@ -2314,6 +2438,9 @@ mod win_impl {
                         is_revert: true,
                         ticks_elapsed: 0,
                         ticks_left: 240,
+                        resolved_slot: 0,
+                        resolved_is_skin: false,
+                        dress_retry_wait: 0,
                     });
                 }
             }
@@ -2344,6 +2471,14 @@ mod win_impl {
             let filed = mem_u32(appearance as usize + 4)?;
             let composed = mem_u8(appearance as usize + 8).is_some_and(|k| k & 0xf == 3);
             if !self.is_ready_to_wear() {
+                // M0 v1.6.7: Never hijack live M0 Wardrobe / Outfits / Burka edits back to `own`
+                // once `take_off()` has already restored default or while M0 Wardrobe is active!
+                // Cold save-loads re-arm `SAVE_LOAD_BODILESS_GUARD` in `create_entered`.
+                if is_m0_wardrobe_bypass_active()
+                    || !SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire)
+                {
+                    return None;
+                }
                 let own = self.own_look.load(Acquire) as u64;
                 if !composed || own == 0 || !swapped(self.index) {
                     return None;
@@ -2386,6 +2521,10 @@ mod win_impl {
                 return None;
             }
             if composed {
+                // M0 v1.6.7: Always let intentional M0 Wardrobe / Burka / Tattoo composes pass cleanly!
+                if is_m0_wardrobe_bypass_active() {
+                    return None;
+                }
                 let mode = wardrobe(self.index);
                 if mode != Wardrobe::Off {
                     let pieces = look_pieces(appearance);
@@ -2741,6 +2880,7 @@ mod win_impl {
             said.clear();
         }
         for lead in &LEAD_STATE {
+            SAVE_LOAD_BODILESS_GUARD[lead.index].store(true, Release);
             lead.skin_retry.store(0, Relaxed);
             lead.loaded.store(false, Relaxed);
             // Defer releasing prior session's `StreamReq24` safely to main-thread `tick()`.
@@ -3200,5 +3340,23 @@ mod tests {
 
         // Lucia's own body on `Wardrobe::Auto` -> BLOCKED (replaced by swapped character).
         assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, true, 0, 35));
+    }
+
+    #[test]
+    fn m0_wardrobe_bypass_disarms_stale_save_load_guard() {
+        SAVE_LOAD_BODILESS_GUARD[0].store(true, Release);
+        SAVE_LOAD_BODILESS_GUARD[1].store(true, Release);
+        M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
+        assert!(!is_m0_wardrobe_bypass_active());
+
+        note_m0_wardrobe_activity();
+        assert!(is_m0_wardrobe_bypass_active());
+        assert!(!SAVE_LOAD_BODILESS_GUARD[0].load(Acquire));
+        assert!(!SAVE_LOAD_BODILESS_GUARD[1].load(Acquire));
+
+        // Clean up static test state.
+        M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
+        SAVE_LOAD_BODILESS_GUARD[0].store(true, Release);
+        SAVE_LOAD_BODILESS_GUARD[1].store(true, Release);
     }
 }

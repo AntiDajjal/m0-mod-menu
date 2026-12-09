@@ -1189,6 +1189,16 @@ impl BoostMenuState {
                     let right_edge = MENU_X + MENU_W - 16;
                     let left_zone_start = right_edge - 188;
                     let split_mid = right_edge - 94;
+                    if matches!(
+                        item.action,
+                        ItemAction::Trainer(
+                            crate::trainer_ui::TrainerAction::EquipWardrobePart(_, _)
+                                | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
+                        )
+                    ) && cx < left_zone_start
+                    {
+                        return 0;
+                    }
                     if cx >= left_zone_start && cx < split_mid {
                         return -1;
                     }
@@ -5707,5 +5717,58 @@ mod tests {
         eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
         hook::set_burka_mode_style(wardrobe::BURKA_STYLE_FULL_BURKA);
         hook::set_burka_mode_scope(wardrobe::BURKA_SCOPE_EVERYONE);
+    }
+
+    #[test]
+    fn wardrobe_hover_does_not_auto_select_until_enter_or_click() {
+        let _ = m0_trainer_engine::names::reload(std::path::Path::new("assets/trainer"));
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        // Default MUST be hover auto-equip OFF so moving cursor never equips items automatically!
+        assert!(
+            !menu.trainer.wardrobe_live_preview,
+            "wardrobe_live_preview must default to false (equip only on Enter/Click)"
+        );
+
+        menu.submenu = SubmenuId::TrainerClothingTops;
+        menu.rebuild_items();
+        let item_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it.action,
+                    ItemAction::Trainer(crate::trainer_ui::TrainerAction::EquipWardrobePart(_, false))
+                )
+            })
+            .expect("Tops department must list wearable items");
+
+        // Moving cursor / hovering onto an item MUST NOT set wardrobe_preview_target,
+        // while still rendering the right-hand 2D Studio swatch card!
+        menu.cursor = item_idx;
+        menu.sync_vehicle_preview();
+        assert!(
+            menu.wardrobe_preview_target.is_none(),
+            "hovering a wardrobe item with default settings must never auto-equip / preview onto ped"
+        );
+        let card = menu
+            .selected_wardrobe_card()
+            .expect("2D Studio swatch card must still render on hover");
+        assert_eq!(card.live_preview_state, 0);
+
+        // Clicking the garment name (left side) must return delta=0 (equip default colorway),
+        // while clicking the right-hand arrows returns -1 / +1!
+        assert_eq!(menu.hit_test_value_click_delta(MENU_X + 60, item_idx), 0);
+        let right_edge = MENU_X + MENU_W - 16;
+        assert_eq!(menu.hit_test_value_click_delta(right_edge - 150, item_idx), -1);
+        assert_eq!(menu.hit_test_value_click_delta(right_edge - 20, item_idx), 1);
+
+        // Opting in explicitly to Hover Auto-Try-On enables preview targets cleanly.
+        menu.trainer.wardrobe_live_preview = true;
+        menu.sync_vehicle_preview();
+        assert!(!menu.wardrobe_preview_target.is_none());
     }
 }

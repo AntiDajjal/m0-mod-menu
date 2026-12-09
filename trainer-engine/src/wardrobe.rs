@@ -202,33 +202,46 @@ pub fn conflict_categories_for_item(
     }
 }
 
-/// Decides whether `apply_metaped_item_direct` should use native `REPLACE` (`mode_flag = 2`,
-/// returns `true`) vs `MERGE` (`mode_flag = 1`, returns `false`).
-///
-/// Main garments & hats MUST use `REPLACE` (`2`) so RAGE's MetaPed engine executes native
-/// slot exclusion + hair-under-hat / collar / shoulder fit rules; stackable accessories,
-/// hair dye, open-layered jackets, and tattoos use `MERGE` (`1`) so they never strip clothes.
-pub fn should_use_replace_mode(
+/// Returns only the *other* conflicting categories to trim AFTER a garment in `(slot, cat_hash)`
+/// has already applied onto the ped — strictly excluding `cat_hash` itself so post-equip anti-clip
+/// cleanup NEVER strips the newly equipped garment or flashes the character nude first!
+pub fn post_equip_conflict_cats(
     slot: &str,
     cat_hash: u32,
-    force_stack: bool,
-    smart_fit: bool,
     jacket_layer_over_top: bool,
     is_tattoo: bool,
+    extra_bag_cats: [u32; 5],
+) -> Vec<u32> {
+    let mut cats = conflict_categories_for_item(
+        slot,
+        cat_hash,
+        jacket_layer_over_top,
+        is_tattoo,
+        extra_bag_cats,
+    );
+    if cat_hash != 0 {
+        cats.retain(|&c| c != cat_hash);
+    }
+    cats
+}
+
+/// Decides whether `apply_metaped_item_direct` should use `REPLACE` (`mode_flag = 2`, returns
+/// `true`) vs `MERGE` (`mode_flag = 1`, returns `false`).
+///
+/// M0 v1.6.7 ZERO-NUDITY FIX:
+/// Single-item handles (`kind == 1`) MUST ALWAYS use `MERGE` (`mode_flag = 1`, returning `false`)
+/// because passing `mode_flag = 2` to `0x019e4e60` (`DRESS`) strips unrelated worn layers nude
+/// before replacing! Overlapping other-slot under-layers are trimmed cleanly +240 ms AFTER the new
+/// garment is already on the ped via `post_equip_conflict_cats` (zero nude frames ever!).
+pub fn should_use_replace_mode(
+    _slot: &str,
+    _cat_hash: u32,
+    _force_stack: bool,
+    _smart_fit: bool,
+    _jacket_layer_over_top: bool,
+    _is_tattoo: bool,
 ) -> bool {
-    if is_tattoo || force_stack || !smart_fit {
-        return false;
-    }
-    let s = slot.trim().to_ascii_lowercase();
-    match s.as_str() {
-        "shirts" | "tshirts" | "tanktops" | "sweatshirts" | "dress" | "pants" | "shorts"
-        | "skirts" | "shoes" | "hats" | "underwear" | "hair" | "beard" | "mustache" | "stubble" => {
-            true
-        }
-        "jackets" => cat_hash == CAT_HOODIES || !jacket_layer_over_top,
-        "shades" | "masks" | "watches" | "gloves" | "bags" | "haircolor" => false,
-        _ => false,
-    }
+    false
 }
 
 /// Maps a quick-clear slot group ID (`CLEAR_GROUP_*`) to the exact MetaPed category hashes to remove.
@@ -548,6 +561,61 @@ pub fn burka_garments_for_ped(style: u8, mp_type: u8) -> &'static [u32] {
     }
 }
 
+/// Returns the exact non-burka categories to trim AFTER a Burka / Niqab / Hijab / Dupatta ensemble
+/// has already applied onto the ped — strictly excluding every category worn by `(style, mp_type)`
+/// so hair, shades, bikinis, shorts & skirts are cleaned up AFTER full coverage is already on screen
+/// (ZERO nude frame before equipping!).
+pub fn burka_post_cleanup_cats(style: u8, mp_type: u8) -> Vec<u32> {
+    let is_female = mp_type == 1;
+    let worn_cats: &[u32] = match (style % BURKA_STYLE_COUNT, is_female) {
+        (BURKA_STYLE_FULL_BURKA, true) => &[
+            CAT_HOODIES,
+            CAT_PANTS,
+            CAT_BOOTS,
+            CAT_GLOVES,
+            CAT_HATS,
+            CAT_MASKS,
+        ],
+        (BURKA_STYLE_FULL_BURKA, false) => &[
+            CAT_HOODIES,
+            CAT_PANTS,
+            CAT_BOOTS,
+            CAT_GLOVES,
+            CAT_HATS,
+            CAT_MASKS,
+        ],
+        (BURKA_STYLE_NIQAB, true) => &[
+            CAT_SHIRTS,
+            CAT_JACKETS,
+            CAT_PANTS,
+            CAT_SHOES,
+            CAT_GLOVES,
+            CAT_HATS,
+            CAT_MASKS,
+        ],
+        (BURKA_STYLE_NIQAB, false) => &[
+            CAT_HOODIES,
+            CAT_PANTS,
+            CAT_BOOTS,
+            CAT_GLOVES,
+            CAT_HATS,
+            CAT_MASKS,
+        ],
+        (BURKA_STYLE_HIJAB, true) => &[CAT_SWEATSHIRTS, CAT_PANTS, CAT_SHOES, CAT_HATS],
+        (BURKA_STYLE_HIJAB, false) => &[CAT_SWEATSHIRTS, CAT_PANTS, CAT_BOOTS, CAT_HATS],
+        (BURKA_STYLE_DUPATTA, true) => {
+            &[CAT_SWEATSHIRTS, CAT_JACKETS, CAT_PANTS, CAT_SHOES, CAT_HATS]
+        }
+        (BURKA_STYLE_DUPATTA, false) => &[CAT_SWEATSHIRTS, CAT_PANTS, CAT_BOOTS, CAT_HATS],
+        _ => &[],
+    };
+    BURKA_CLEAR_CATS
+        .iter()
+        .copied()
+        .filter(|c| !worn_cats.contains(c))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,7 +643,9 @@ mod tests {
         assert!(conflicts.contains(&CAT_TANKTOPS));
         assert!(conflicts.contains(&CAT_SWEATSHIRTS));
         assert!(conflicts.contains(&CAT_DRESS));
-        assert!(should_use_replace_mode("shirts", CAT_SHIRTS, false, true, true, false));
+        // Zero-nudity: single-item equips ALWAYS use MERGE (mode_flag = 1, returns false)
+        // and trim overlapping other-slot under-layers +240 ms AFTER the new garment commits!
+        assert!(!should_use_replace_mode("shirts", CAT_SHIRTS, false, true, true, false));
     }
 
     #[test]
@@ -590,7 +660,7 @@ mod tests {
         let hoodie = conflict_categories_for_item("jackets", CAT_HOODIES, true, false, [0; 5]);
         assert!(hoodie.contains(&CAT_SHIRTS));
         assert!(hoodie.contains(&CAT_UNDERWEAR_BRA));
-        assert!(should_use_replace_mode("jackets", CAT_HOODIES, false, true, true, false));
+        assert!(!should_use_replace_mode("jackets", CAT_HOODIES, false, true, true, false));
     }
 
     #[test]
@@ -598,11 +668,11 @@ mod tests {
         let shoes = conflict_categories_for_item("shoes", CAT_SHOES, true, false, [0; 5]);
         assert!(shoes.contains(&CAT_BOOTS));
         assert!(shoes.contains(&CAT_SHOES));
-        assert!(should_use_replace_mode("shoes", CAT_SHOES, false, true, true, false));
+        assert!(!should_use_replace_mode("shoes", CAT_SHOES, false, true, true, false));
 
         let hats = conflict_categories_for_item("hats", CAT_HATS, true, false, [0; 5]);
         assert_eq!(hats, vec![CAT_HATS]);
-        assert!(should_use_replace_mode("hats", CAT_HATS, false, true, true, false));
+        assert!(!should_use_replace_mode("hats", CAT_HATS, false, true, true, false));
 
         let shades = conflict_categories_for_item("shades", CAT_SHADES, true, false, [0; 5]);
         assert_eq!(shades, vec![CAT_SHADES]);
@@ -719,7 +789,29 @@ mod tests {
                     );
                     seen_cats.push(entry.cat_hash);
                 }
+                // Post-equip cleanup list MUST NEVER remove any category actually worn by this
+                // Burka/Niqab/Hijab/Dupatta ensemble!
+                let cleanup = burka_post_cleanup_cats(style, mp_type);
+                assert!(
+                    cleanup.contains(&CAT_HAIR),
+                    "burka post-cleanup must trim protruding hair after coverage lands"
+                );
+                for &wc in &seen_cats {
+                    assert!(
+                        !cleanup.contains(&wc),
+                        "burka post-cleanup for style {style} mp {mp_type} must not remove worn cat {wc:#010x}"
+                    );
+                }
             }
         }
+
+        // Wardrobe post-equip conflict cleanup MUST exclude the newly equipped item's own category
+        // so equipping a shirt/pants/hoodie never flashes nude!
+        let shirt_post = post_equip_conflict_cats("shirts", CAT_SHIRTS, true, false, [0; 5]);
+        assert!(!shirt_post.contains(&CAT_SHIRTS));
+        assert!(shirt_post.contains(&CAT_UNDERWEAR_BRA));
+        let pants_post = post_equip_conflict_cats("pants", CAT_PANTS, true, false, [0; 5]);
+        assert!(!pants_post.contains(&CAT_PANTS));
+        assert!(pants_post.contains(&CAT_SHORTS));
     }
 }

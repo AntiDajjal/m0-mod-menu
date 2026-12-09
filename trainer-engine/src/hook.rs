@@ -2348,7 +2348,14 @@ static HAS_QUEUED_CMDS: AtomicBool = AtomicBool::new(false);
 static PENDING_OUTFIT_APPLY_HASH: AtomicU32 = AtomicU32::new(0);
 static HAS_PENDING_OUTFIT_APPLY: AtomicBool = AtomicBool::new(false);
 static LAST_OUTFIT_APPLY_TICK: AtomicU64 = AtomicU64::new(0);
+static LAST_OUTFIT_APPLY_MS: AtomicU64 = AtomicU64::new(0);
 static METAPED_APPLY_COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+static METAPED_APPLY_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Minimum wall-clock spacing (ms) between consecutive full-outfit submits & individual player
+/// MetaPed garment commits so high-FPS / DLSS 5 MFG never floods `g_MetaPedQueueA` into invisibility!
+const OUTFIT_APPLY_COOLDOWN_MS: u64 = 450;
+const PLAYER_METAPED_ITEM_COOLDOWN_MS: u64 = 180;
+const NPC_METAPED_ITEM_COOLDOWN_MS: u64 = 60;
 static NO_WITNESSES_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NO_OPEN_CARRY_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static DIAG_NEVER_WANTED_CLEARS: AtomicU32 = AtomicU32::new(0);
@@ -2515,6 +2522,18 @@ struct PendingFitRebind {
 }
 static POST_EQUIP_REBIND: Mutex<Option<PendingFitRebind>> = Mutex::new(None);
 static HAS_POST_EQUIP_REBIND: AtomicBool = AtomicBool::new(false);
+
+/// Pending post-equip anti-clip cleanup (`+240 ms` AFTER a garment or full Burka ensemble has
+/// already applied onto the ped — guarantees ZERO nude frames before clothing appears!).
+#[derive(Clone, Copy, Debug)]
+struct PendingPostCleanup {
+    ped: u64,
+    run_after_ms: u64,
+    cats: [u32; 24],
+    cat_count: u8,
+}
+static POST_EQUIP_CLEANUP: Mutex<Vec<PendingPostCleanup>> = Mutex::new(Vec::new());
+static HAS_POST_EQUIP_CLEANUP: AtomicBool = AtomicBool::new(false);
 
 /// Live 3D On-Ped Hover Preview state + pre-preview baseline snapshot for clean Back/Close revert.
 #[derive(Clone, Debug, Default)]
@@ -6845,7 +6864,13 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Relaxed);
     PENDING_OUTFIT_APPLY_HASH.store(0, Ordering::Relaxed);
     LAST_OUTFIT_APPLY_TICK.store(0, Ordering::Relaxed);
+    LAST_OUTFIT_APPLY_MS.store(0, Ordering::Relaxed);
     METAPED_APPLY_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
+    METAPED_APPLY_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+    if let Ok(mut pc) = POST_EQUIP_CLEANUP.try_lock() {
+        pc.clear();
+    }
+    HAS_POST_EQUIP_CLEANUP.store(false, Ordering::Relaxed);
     NO_WITNESSES_WAS_ACTIVE.store(false, Ordering::Relaxed);
     NO_OPEN_CARRY_WAS_ACTIVE.store(false, Ordering::Relaxed);
     HAS_QUEUED_CMDS.store(false, Ordering::Relaxed);
@@ -8972,6 +8997,7 @@ fn step_extra_powers_and_photo_freeze(
     step_ghost_vehicle_preview(base, rvas, menu_open);
     step_auto_sync_active_metaped_type(base, rvas, tick);
     step_post_equip_fit_rebind(base, rvas, tick);
+    step_post_equip_cleanup(base, rvas, tick);
     step_wardrobe_live_preview(base, rvas, menu_open);
     step_dolly_camera();
     step_goofy_systems(base, rvas, tick, loops_ex);
@@ -22639,11 +22665,28 @@ fn apply_metaped_outfit_for_ped(
         };
     }
 
-    // Feature #8 Fix (a): Force HD LOD0..LOD3 (`oh[0x0a] = 0x0f`) and high-detail `arg5 = 2` for
-    // the local player so outfits never stream low-detail muddy/dark LOD1 (`0x03`) diffuse maps!
+    // M0 v1.6.7 Fix: Ensure HD LOD0 (`0x01`) WITHOUT blindly fabricating nonexistent LOD2/LOD3
+    // (`0x0f`) bits — querying `fn_lookup_outfit_record` prevents `StreamAndApplyMetaPedOutfit`
+    // from stalling mid-teardown on outfits that only carry LOD0 (`rec_lod == 0x01`)!
     let is_local_player = read_local_ped(base, rvas) == Some(ped);
     if is_local_player {
-        oh.flags = (oh.flags & !0x00FF_0000) | 0x000F_0000;
+        crate::protag_swap::note_m0_wardrobe_activity();
+        let want_lod = (((oh.flags >> 16) & 0xFF) as u8) | 0x01;
+        let mut safe_lod = want_lod;
+        if rvas.fn_lookup_outfit_record != 0 && rvas.outfit_record_lod_off != 0 {
+            let lookup_rec: extern "system" fn(*const MetaPedOutfitHandle) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_lookup_outfit_record) as usize) };
+            let rec = lookup_rec(&oh);
+            if rec > 0x10000
+                && let Some(rec_lod) = trainer::safe_read::<u8>(
+                    rec.wrapping_add(rvas.outfit_record_lod_off) as usize,
+                )
+                && let Some(valid_lod) = adjust_appearance_lod_mask(want_lod, rec_lod)
+            {
+                safe_lod = valid_lod;
+            }
+        }
+        oh.flags = (oh.flags & !0x00FF_0000) | (u32::from(safe_lod) << 16);
     }
 
     if rvas.fn_stream_and_apply_metaped_outfit != 0 {
@@ -22684,12 +22727,16 @@ fn apply_metaped_outfit_for_ped(
 }
 
 /// Applies a verified Story Mode `MetaPed` outfit preset by `outfit_hash` (`0` = random valid outfit)
-/// to the local player ped with non-blocking debounce (`>= 10` ticks between rapid submissions)
-/// so holding Left/Right on outfit steppers never floods `g_MetaPedQueueA` or freezes the menu.
+/// to the local player ped with framerate-independent wall-clock debounce (`>= 450 ms`) + latest-wins
+/// coalescing so rapid clicking at 60–240 FPS never floods `g_MetaPedQueueA` or leaves the ped invisible.
 fn apply_ped_outfit_handle_cmd(base: u64, rvas: &RvaTable, outfit_hash: u32) {
     let now_tick = MAIN_TICKS_SEQ.load(Ordering::Relaxed);
+    let now_ms = mono_now_ms();
     let last_tick = LAST_OUTFIT_APPLY_TICK.load(Ordering::Relaxed);
-    if last_tick != 0 && now_tick.saturating_sub(last_tick) < 10 {
+    let last_ms = LAST_OUTFIT_APPLY_MS.load(Ordering::Relaxed);
+    if (last_tick != 0 && now_tick.saturating_sub(last_tick) < 10)
+        || (last_ms != 0 && now_ms.saturating_sub(last_ms) < OUTFIT_APPLY_COOLDOWN_MS)
+    {
         PENDING_OUTFIT_APPLY_HASH.store(outfit_hash, Ordering::Relaxed);
         HAS_PENDING_OUTFIT_APPLY.store(true, Ordering::Release);
         return;
@@ -22708,10 +22755,26 @@ fn apply_ped_outfit_handle_now(base: u64, rvas: &RvaTable, outfit_hash: u32, now
     {
         return;
     }
+    let now_ms = mono_now_ms();
     LAST_OUTFIT_APPLY_TICK.store(now_tick.max(1), Ordering::Relaxed);
-    // Give `g_MetaPedQueueA` 16 ticks to finish committing the base outfit before any stacked
+    LAST_OUTFIT_APPLY_MS.store(now_ms.max(1), Ordering::Relaxed);
+    // Cancel stale queued/streaming player single-item parts so they cannot collide with the full outfit!
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+        q.retain(|it| it.nearest_npc);
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+    }
+    if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock()
+        && act.is_some_and(|a| a.ped == ped)
+    {
+        *act = None;
+    }
+    // Give `g_MetaPedQueueA` 450 ms + 16 ticks to finish committing the base outfit before any stacked
     // `EquipMetaPedItemStacked` layers from `LoadSavedOutfit` apply on top!
     METAPED_APPLY_COOLDOWN_UNTIL.store(now_tick.saturating_add(16), Ordering::Relaxed);
+    METAPED_APPLY_COOLDOWN_UNTIL_MS.store(
+        now_ms.saturating_add(OUTFIT_APPLY_COOLDOWN_MS),
+        Ordering::Relaxed,
+    );
     let (mp_comp, active_oh) = apply_metaped_outfit_for_ped(base, rvas, ped, outfit_hash);
     schedule_post_equip_fit_rebind(ped, now_tick);
     if mp_comp > 0x10000 {
@@ -22723,8 +22786,12 @@ fn apply_ped_outfit_handle_now(base: u64, rvas: &RvaTable, outfit_hash: u32, now
 }
 
 fn step_pending_outfit_apply(base: u64, rvas: &RvaTable, tick: u64) {
+    let now_ms = mono_now_ms();
     let last_tick = LAST_OUTFIT_APPLY_TICK.load(Ordering::Relaxed);
-    if last_tick != 0 && tick.saturating_sub(last_tick) < 10 {
+    let last_ms = LAST_OUTFIT_APPLY_MS.load(Ordering::Relaxed);
+    if (last_tick != 0 && tick.saturating_sub(last_tick) < 10)
+        || (last_ms != 0 && now_ms.saturating_sub(last_ms) < OUTFIT_APPLY_COOLDOWN_MS)
+    {
         return;
     }
     if HAS_PENDING_OUTFIT_APPLY.swap(false, Ordering::AcqRel) {
@@ -23120,6 +23187,7 @@ fn enqueue_metaped_item_for_ped(
     target_ped: u64,
     is_npc: bool,
     force_stack: bool,
+    burka_post_clean_style: Option<u8>,
 ) {
     if item_hash == 0 || (is_npc && target_ped <= 0x10000) {
         return;
@@ -23132,6 +23200,7 @@ fn enqueue_metaped_item_for_ped(
                 && prev.var_hash == var_hash
                 && prev.nearest_npc == is_npc
                 && prev.target_ped == target_ped
+                && prev.burka_post_clean_style == burka_post_clean_style
         }) {
             return;
         }
@@ -23141,6 +23210,7 @@ fn enqueue_metaped_item_for_ped(
             nearest_npc: is_npc,
             target_ped: if is_npc { target_ped } else { 0 },
             force_stack,
+            burka_post_clean_style,
         });
         METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
         HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -23149,8 +23219,12 @@ fn enqueue_metaped_item_for_ped(
 
 /// Dresses any live MetaPed (`ped`: player, stripper, dancer, story NPC, President, or pedestrian)
 /// in full-body modest coverage (`Full Burka`, `Niqab`, `Hijab`, or `Dupatta`).
-/// Strips all revealing/conflicting categories & hair first (never touching `bodyuppers`/`bodylowers`),
-/// then queues verified rig-matched dark full-coverage garments cleanly via `METAPED_ITEM_QUEUE`.
+///
+/// M0 v1.6.7 ZERO-NUDITY PIPELINE:
+/// NEVER strips the ped nude beforehand! Applies the full-body modest garments (Torso -> Pants ->
+/// Footwear -> Gloves -> Head Wrap -> Veil) DIRECTLY over existing clothes first, and ONLY trims
+/// protruding non-burka slots (`burka_post_cleanup_cats`: hair, shades, bikinis, shorts, skirts)
+/// +240 ms AFTER the final Burka layer has already committed on the ped!
 fn apply_burka_to_ped(
     base: u64,
     rvas: &RvaTable,
@@ -23166,11 +23240,10 @@ fn apply_burka_to_ped(
     if items.is_empty() {
         return false;
     }
-    // Clear bikinis, tank tops, shorts, skirts, dresses, shades, hats & hair in one atomic call
-    // (preserves `bodyuppers` / `bodylowers` so zero floating heads or invisible limbs!).
-    remove_metaped_categories_on_ped(base, rvas, ped, &crate::wardrobe::BURKA_CLEAR_CATS);
-    for &item_hash in items {
-        enqueue_metaped_item_for_ped(item_hash, 0, ped, !is_player, true);
+    let last_idx = items.len().saturating_sub(1);
+    for (idx, &item_hash) in items.iter().enumerate() {
+        let post_clean = if idx == last_idx { Some(style) } else { None };
+        enqueue_metaped_item_for_ped(item_hash, 0, ped, !is_player, true, post_clean);
     }
     BURKA_DRESSED_COUNT.fetch_add(1, Ordering::Relaxed);
     true
@@ -27076,16 +27149,24 @@ struct QueuedMetaPedItem {
     nearest_npc: bool,
     target_ped: u64,
     force_stack: bool,
+    burka_post_clean_style: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveMetaPedStream {
     ped: u64,
     item_hash: u32,
+    cat_hash: u32,
+    mp_type: u8,
     handle12b: [u8; 12],
     ticks_left: u16,
     force_stack: bool,
     use_replace: Option<bool>,
+    /// Conflicting *other* under-layer categories trimmed +240 ms AFTER the new garment has
+    /// already appeared on the ped (NEVER strips clothes before equipping — zero nude frames!).
+    conflict_cats: [u32; 8],
+    conflict_count: u8,
+    burka_post_clean_style: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28265,6 +28346,35 @@ fn enqueue_metaped_item_on_main_ex(
     }
     if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
         if q.len() < 128 {
+            // M0 v1.6.7 Latest-Wins Coalescing for rapid player clicks:
+            // When the player clicks multiple shirts/pants/hats in quick succession (`!force_stack`),
+            // evict any older queued or streaming player item in the SAME category so `g_MetaPedQueueA`
+            // only builds the user's FINAL choice instead of stacking teardowns into invisibility!
+            if !nearest_npc && !force_stack {
+                let new_cat = crate::names::lookup_wardrobe_item(item_hash)
+                    .map(|wi| wi.cat_hash)
+                    .unwrap_or(0);
+                if new_cat != 0 {
+                    q.retain(|prev| {
+                        prev.nearest_npc
+                            || prev.force_stack
+                            || prev.item_hash == item_hash
+                            || crate::names::lookup_wardrobe_item(prev.item_hash)
+                                .map(|w| w.cat_hash)
+                                .unwrap_or(0)
+                                != new_cat
+                    });
+                    if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock()
+                        && let Some(a) = *act
+                        && !a.force_stack
+                        && a.cat_hash == new_cat
+                        && a.item_hash != item_hash
+                        && read_local_ped(base, rvas) == Some(a.ped)
+                    {
+                        *act = None;
+                    }
+                }
+            }
             // Pin the target NPC ped pointer ONCE across the batch so nearby pedestrians walking
             // past mid-transfer can never hijack the remaining queued clothing parts!
             let target_ped = if nearest_npc {
@@ -28300,6 +28410,7 @@ fn enqueue_metaped_item_on_main_ex(
                 nearest_npc,
                 target_ped,
                 force_stack,
+                burka_post_clean_style: None,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -28325,6 +28436,9 @@ fn invoke_apply_metaped_item_ped(
     };
     if apply_rva == 0 || ped <= 0x10000 {
         return false;
+    }
+    if read_local_ped(base, rvas) == Some(ped) {
+        crate::protag_swap::note_m0_wardrobe_activity();
     }
     #[repr(C, align(32))]
     struct Zero32([u8; 32]);
@@ -28391,8 +28505,12 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         return;
     }
 
-    // Space consecutive `apply_metaped_item_direct` commits cleanly so `g_MetaPedQueueA` never stalls.
-    if tick < METAPED_APPLY_COOLDOWN_UNTIL.load(Ordering::Relaxed) {
+    // Space consecutive `apply_metaped_item_direct` commits cleanly by BOTH ticks AND wall-clock ms
+    // so high-FPS / DLSS 5 MFG never floods `g_MetaPedQueueA` into drawable teardown invisibility!
+    let now_ms = mono_now_ms();
+    if tick < METAPED_APPLY_COOLDOWN_UNTIL.load(Ordering::Relaxed)
+        || now_ms < METAPED_APPLY_COOLDOWN_UNTIL_MS.load(Ordering::Relaxed)
+    {
         return;
     }
 
@@ -28408,6 +28526,9 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
             unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
         if ped_alive && is_loaded(&act.handle12b) != 0 {
+            // M0 v1.6.7 ZERO-NUDITY EQUIP:
+            // Apply the new garment FIRST so the ped is NEVER stripped nude before clothing appears;
+            // ONLY trim protruding other-slot under-layers +240 ms AFTER the garment has committed!
             if invoke_apply_metaped_item_ped(
                 base,
                 rvas,
@@ -28416,8 +28537,29 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 act.force_stack,
                 act.use_replace,
             ) {
+                let is_local = read_local_ped(base, rvas) == Some(act.ped);
+                let cd_ms = if is_local {
+                    PLAYER_METAPED_ITEM_COOLDOWN_MS
+                } else {
+                    NPC_METAPED_ITEM_COOLDOWN_MS
+                };
                 METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
                 METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+                METAPED_APPLY_COOLDOWN_UNTIL_MS.store(
+                    now_ms.saturating_add(cd_ms),
+                    Ordering::Relaxed,
+                );
+                if let Some(style) = act.burka_post_clean_style {
+                    let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, act.mp_type);
+                    schedule_post_equip_cleanup(act.ped, now_ms.saturating_add(240), &cleanup);
+                } else if act.conflict_count > 0 {
+                    let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
+                    schedule_post_equip_cleanup(
+                        act.ped,
+                        now_ms.saturating_add(240),
+                        &act.conflict_cats[..n],
+                    );
+                }
                 schedule_post_equip_fit_rebind(act.ped, tick);
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
                     DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
@@ -28607,8 +28749,13 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         handle12b[0x0a] |= 0x01;
     }
 
-    // M0 v1.6.2 Anti-Clip Pre-Pass: atomically clear conflicting under-layers (e.g. old bra/tanktop
-    // under shirts, boots vs sneakers, pants vs dresses) right before equipping when Smart Fit is ON!
+    // M0 v1.6.7 ZERO-NUDITY ANTI-CLIP POST-PASS:
+    // Compute only the *other* conflicting under-layers (`post_equip_conflict_cats`, excluding
+    // `item_cat_hash` itself!) and NEVER strip them before equipping — schedule them +240 ms AFTER
+    // `invoke_apply_metaped_item_ped` commits so the character NEVER flashes nude!
+    let mut conflict_cats = [0u32; 8];
+    let mut conflict_count = 0usize;
+    let item_cat_hash = wardrobe_entry.as_ref().map(|wi| wi.cat_hash).unwrap_or(0);
     if smart_fit
         && !item.force_stack
         && let Some(ref wi) = wardrobe_entry
@@ -28620,15 +28767,17 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             rvas.metaped_cat_fannypack,
             rvas.metaped_cat_back_gear,
         ];
-        let conflicts = crate::wardrobe::conflict_categories_for_item(
+        for c in crate::wardrobe::post_equip_conflict_cats(
             &wi.slot,
             wi.cat_hash,
             jacket_layer,
             false,
             bag_cats,
-        );
-        if !conflicts.is_empty() {
-            remove_metaped_categories_on_ped(base, rvas, ped, &conflicts);
+        ) {
+            if c != 0 && conflict_count < conflict_cats.len() {
+                conflict_cats[conflict_count] = c;
+                conflict_count += 1;
+            }
         }
     }
 
@@ -28643,8 +28792,27 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             item.force_stack,
             use_replace_override,
         ) {
+            let cd_ms = if is_local_player {
+                PLAYER_METAPED_ITEM_COOLDOWN_MS
+            } else {
+                NPC_METAPED_ITEM_COOLDOWN_MS
+            };
             METAPED_APPLIED_COUNT.fetch_add(1, Ordering::Relaxed);
             METAPED_APPLY_COOLDOWN_UNTIL.store(tick.saturating_add(4), Ordering::Relaxed);
+            METAPED_APPLY_COOLDOWN_UNTIL_MS.store(
+                now_ms.saturating_add(cd_ms),
+                Ordering::Relaxed,
+            );
+            if let Some(style) = item.burka_post_clean_style {
+                let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, mp_type);
+                schedule_post_equip_cleanup(ped, now_ms.saturating_add(240), &cleanup);
+            } else if conflict_count > 0 {
+                schedule_post_equip_cleanup(
+                    ped,
+                    now_ms.saturating_add(240),
+                    &conflict_cats[..conflict_count],
+                );
+            }
             schedule_post_equip_fit_rebind(ped, tick);
             record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
             if is_tattoo {
@@ -28672,10 +28840,15 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         *g = Some(ActiveMetaPedStream {
             ped,
             item_hash: item.item_hash,
+            cat_hash: item_cat_hash,
+            mp_type,
             handle12b,
             ticks_left: 90,
             force_stack: item.force_stack,
             use_replace: use_replace_override,
+            conflict_cats,
+            conflict_count: conflict_count as u8,
+            burka_post_clean_style: item.burka_post_clean_style,
         });
     }
 }
@@ -34369,6 +34542,65 @@ fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
+/// Schedules non-exposing under-layer cleanup (`cats`) AFTER a garment or Burka ensemble has
+/// already committed on `ped` (`run_after_ms`), eliminating nude flashes completely!
+fn schedule_post_equip_cleanup(ped: u64, run_after_ms: u64, cats: &[u32]) {
+    if ped <= 0x10000 || cats.is_empty() {
+        return;
+    }
+    let mut buf = [0u32; 24];
+    let mut n = 0usize;
+    for &c in cats {
+        if c != 0 && n < buf.len() && !buf[..n].contains(&c) {
+            buf[n] = c;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return;
+    }
+    if let Ok(mut q) = POST_EQUIP_CLEANUP.try_lock() {
+        // Coalesce repeated cleanups for the same ped cleanly (latest wins).
+        q.retain(|j| j.ped != ped);
+        if q.len() >= 32 {
+            q.remove(0);
+        }
+        q.push(PendingPostCleanup {
+            ped,
+            run_after_ms,
+            cats: buf,
+            cat_count: n as u8,
+        });
+        HAS_POST_EQUIP_CLEANUP.store(true, Ordering::Release);
+    }
+}
+
+fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, tick: u64) {
+    if !HAS_POST_EQUIP_CLEANUP.load(Ordering::Relaxed) {
+        return;
+    }
+    let now_ms = mono_now_ms();
+    let mut ready_job: Option<PendingPostCleanup> = None;
+    if let Ok(mut q) = POST_EQUIP_CLEANUP.try_lock() {
+        if let Some(pos) = q.iter().position(|j| now_ms >= j.run_after_ms) {
+            ready_job = Some(q.remove(pos));
+        }
+        HAS_POST_EQUIP_CLEANUP.store(!q.is_empty(), Ordering::Relaxed);
+    }
+    if let Some(job) = ready_job
+        && job.ped > 0x10000
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, job.ped)
+        && ped_has_metaped(base, rvas, job.ped)
+    {
+        let is_local = read_local_ped(base, rvas) == Some(job.ped);
+        if !(is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) {
+            let n = usize::from(job.cat_count).min(job.cats.len());
+            remove_metaped_categories_on_ped(base, rvas, job.ped, &job.cats[..n]);
+            schedule_post_equip_fit_rebind(job.ped, tick);
+        }
+    }
+}
+
 fn apply_rebind_wardrobe_fit(base: u64, rvas: &RvaTable, nearest_npc: bool) {
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
@@ -39728,6 +39960,9 @@ fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: 
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return;
     }
+    if read_local_ped(base, rvas) == Some(ped) {
+        crate::protag_swap::note_m0_wardrobe_activity();
+    }
     let mut buf = [0u32; 32];
     let mut n = 0usize;
     for &c in cats {
@@ -40473,6 +40708,9 @@ struct AppearanceSwapHookState {
     sites: Vec<RainboPatchedSite>,
     active_req: Option<Box<StreamReq24>>,
     pending: Option<PendingAppearanceStream>,
+    /// Deferred 2.5 s retirement queue so outgoing donor streaming refcounts stay pinned while
+    /// RAGE9's async `g_MetaPedQueueA` finishes building the incoming ped drawable!
+    retiring: Vec<(Box<StreamReq24>, u64)>,
 }
 
 impl AppearanceSwapHookState {
@@ -40482,6 +40720,7 @@ impl AppearanceSwapHookState {
             sites: Vec::new(),
             active_req: None,
             pending: None,
+            retiring: Vec::new(),
         }
     }
 }
@@ -40681,6 +40920,43 @@ fn release_stream_req_24(base: u64, rvas: &RvaTable, req_opt: &mut Option<Box<St
     }
 }
 
+fn retire_appearance_req_later(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut AppearanceSwapHookState,
+    req_opt: &mut Option<Box<StreamReq24>>,
+) {
+    if let Some(boxed) = req_opt.take() {
+        let retire_at = mono_now_ms().saturating_add(2500);
+        st.retiring.push((boxed, retire_at));
+        while st.retiring.len() > 4 {
+            let (oldest, _) = st.retiring.remove(0);
+            let mut opt = Some(oldest);
+            release_stream_req_24(base, rvas, &mut opt);
+        }
+        HAS_PENDING_APPEARANCE.store(true, Ordering::Release);
+    }
+}
+
+fn drain_retired_appearance_reqs(
+    base: u64,
+    rvas: &RvaTable,
+    st: &mut AppearanceSwapHookState,
+    force_all: bool,
+) {
+    let now = mono_now_ms();
+    let mut i = 0;
+    while i < st.retiring.len() {
+        if force_all || now >= st.retiring[i].1 {
+            let (req, _) = st.retiring.remove(i);
+            let mut opt = Some(req);
+            release_stream_req_24(base, rvas, &mut opt);
+        } else {
+            i += 1;
+        }
+    }
+}
+
 fn ensure_appearance_hooks_installed_locked(
     base: u64,
     rvas: &RvaTable,
@@ -40795,6 +41071,7 @@ fn uninstall_appearance_swap_hooks(base: u64, rvas: &RvaTable) {
             pend.ticks_left = 0;
         }
         release_stream_req_24(base, rvas, &mut st.active_req);
+        drain_retired_appearance_reqs(base, rvas, &mut st, true);
     }
     APPEARANCE_DONOR_HASH64.store(0, Ordering::Relaxed);
     APPEARANCE_DONOR_LOOK_W0.store(0, Ordering::Relaxed);
@@ -40944,16 +41221,19 @@ fn start_appearance_swap(base: u64, rvas: &RvaTable, donor_hash64: u64, variant_
             if let Ok(mut st) = APPEARANCE_STATE.lock() {
                 if let Some(pend) = st.pending.take() {
                     let mut opt = Some(pend.req);
-                    release_stream_req_24(base, rvas, &mut opt);
+                    retire_appearance_req_later(base, rvas, &mut st, &mut opt);
                 }
-                release_stream_req_24(base, rvas, &mut st.active_req);
+                let mut prev_active = st.active_req.take();
+                retire_appearance_req_later(base, rvas, &mut st, &mut prev_active);
                 ensure_appearance_hooks_installed_locked(base, rvas, &mut st);
+                HAS_PENDING_APPEARANCE.store(!st.retiring.is_empty(), Ordering::Release);
+            } else {
+                HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
             }
             APPEARANCE_PROTAG_MODEL_ID.store(protag_mid, Ordering::Relaxed);
             APPEARANCE_DONOR_HASH64.store(donor_hash64, Ordering::Relaxed);
             store_armed_donor_look(try_look);
             APPEARANCE_SWAP_ARMED.store(true, Ordering::Release);
-            HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
             DIAG_APPEARANCE_STATE.store(2, Ordering::Relaxed);
             DIAG_APPEARANCE_APPLY_OK.fetch_add(1, Ordering::Relaxed);
             return;
@@ -41121,14 +41401,15 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
     let Ok(mut st) = APPEARANCE_STATE.try_lock() else {
         return;
     };
+    drain_retired_appearance_reqs(base, rvas, &mut st, false);
     let Some(mut pend) = st.pending.take() else {
-        HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
+        HAS_PENDING_APPEARANCE.store(!st.retiring.is_empty(), Ordering::Release);
         return;
     };
     if rvas.fn_is_stream_req_loaded == 0 {
         let mut opt = Some(pend.req);
-        release_stream_req_24(base, rvas, &mut opt);
-        HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
+        retire_appearance_req_later(base, rvas, &mut st, &mut opt);
+        HAS_PENDING_APPEARANCE.store(!st.retiring.is_empty(), Ordering::Release);
         DIAG_APPEARANCE_STATE.store(4, Ordering::Relaxed);
         return;
     }
@@ -41156,10 +41437,11 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
         {
             if pend.is_revert {
                 let mut opt = Some(pend.req);
-                release_stream_req_24(base, rvas, &mut opt);
+                retire_appearance_req_later(base, rvas, &mut st, &mut opt);
                 DIAG_APPEARANCE_STATE.store(0, Ordering::Relaxed);
             } else {
-                release_stream_req_24(base, rvas, &mut st.active_req);
+                let mut prev_active = st.active_req.take();
+                retire_appearance_req_later(base, rvas, &mut st, &mut prev_active);
                 st.active_req = Some(pend.req);
                 ensure_appearance_hooks_installed_locked(base, rvas, &mut st);
                 APPEARANCE_PROTAG_MODEL_ID.store(pend.protag_model_id, Ordering::Relaxed);
@@ -41169,15 +41451,15 @@ fn step_appearance_swap(base: u64, rvas: &RvaTable) {
                 DIAG_APPEARANCE_STATE.store(2, Ordering::Relaxed);
                 DIAG_APPEARANCE_APPLY_OK.fetch_add(1, Ordering::Relaxed);
             }
-            HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
+            HAS_PENDING_APPEARANCE.store(!st.retiring.is_empty(), Ordering::Release);
             let _ = pend.donor_model_id;
             return;
         }
     }
     if pend.ticks_left <= 1 {
         let mut opt = Some(pend.req);
-        release_stream_req_24(base, rvas, &mut opt);
-        HAS_PENDING_APPEARANCE.store(false, Ordering::Release);
+        retire_appearance_req_later(base, rvas, &mut st, &mut opt);
+        HAS_PENDING_APPEARANCE.store(!st.retiring.is_empty(), Ordering::Release);
         DIAG_APPEARANCE_STATE.store(if pend.is_revert { 0 } else { 4 }, Ordering::Relaxed);
     } else {
         pend.ticks_left -= 1;

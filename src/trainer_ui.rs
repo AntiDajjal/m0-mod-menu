@@ -400,7 +400,7 @@ impl Default for TrainerUiState {
             wave_survival_on: false,
             wardrobe_nearest_npc: false,
             wardrobe_gender_idx: 0,
-            wardrobe_live_preview: true,
+            wardrobe_live_preview: false,
             wardrobe_smart_fit: true,
             wardrobe_jacket_layer: true,
             tops_slot_idx: 0,
@@ -1445,7 +1445,11 @@ pub fn build_wardrobe_card_info(
                     swatch_secondary: s,
                     pattern_tag: pat,
                     live_preview_state: preview_state_for(item_hash, false),
-                    controls_hint: "HOVER = 3D TRY-ON  •  ENTER = APPLY INK",
+                    controls_hint: if tr.wardrobe_live_preview {
+                        "HOVER = 3D TRY-ON  •  ENTER = APPLY INK"
+                    } else {
+                        "ENTER / CLICK = APPLY INK"
+                    },
                 });
             }
             let wi = eng::names::lookup_wardrobe_item(item_hash)?;
@@ -1463,7 +1467,11 @@ pub fn build_wardrobe_card_info(
                 swatch_secondary: s,
                 pattern_tag: pat,
                 live_preview_state: preview_state_for(item_hash, false),
-                controls_hint: "HOVER = 3D TRY-ON  •  ENTER = KEEP  •  ←/→ = VARIANT",
+                controls_hint: if tr.wardrobe_live_preview {
+                    "HOVER = 3D TRY-ON  •  ENTER = KEEP  •  ←/→ = VARIANT"
+                } else {
+                    "ENTER / CLICK = EQUIP  •  ←/→ = VARIANT"
+                },
             })
         }
         TrainerAction::ApplyNamedOutfit(outfit_hash) => {
@@ -1483,7 +1491,11 @@ pub fn build_wardrobe_card_info(
                 swatch_secondary: s,
                 pattern_tag: pat,
                 live_preview_state: preview_state_for(outfit_hash, true),
-                controls_hint: "HOVER = 3D TRY-ON  •  ENTER = APPLY OUTFIT",
+                controls_hint: if tr.wardrobe_live_preview {
+                    "HOVER = 3D TRY-ON  •  ENTER = APPLY OUTFIT"
+                } else {
+                    "ENTER / CLICK = EQUIP OUTFIT"
+                },
             })
         }
         TrainerAction::EquippedPartAction(item_hash, cat_hash) => {
@@ -1812,12 +1824,12 @@ fn build_wardrobe_dept_rows(tr: &TrainerUiState, dept: u8) -> Vec<MenuItem> {
             format!("Active Rig: {}", active_metaped_gender_label(tr)),
         ),
         MenuItem::toggle(
-            "Live 3D Hover Try-On Preview",
+            "Auto-Equip on Hover (3D Preview)",
             tr.wardrobe_live_preview,
             act(TrainerAction::ToggleWardrobeLivePreview),
             ApplyMode::LiveInstant,
-            "Scroll onto any item to preview it live on your character • Enter = Keep • Back = Revert",
-            "Debounced 220 ms so rapid scrolling stays smooth and crash-free.",
+            "OFF (Recommended): browse safely, equip ONLY on Enter / Click • ON: auto-try-on while hovering",
+            "Hovering still shows the 2D swatch card on the right without changing your character.",
         ),
         MenuItem::value(
             "Catalog Page",
@@ -1897,7 +1909,11 @@ fn build_wardrobe_dept_rows(tr: &TrainerUiState, dept: u8) -> Vec<MenuItem> {
         }
     }
 
-    rows.push(MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"));
+    rows.push(MenuItem::divider(if tr.wardrobe_live_preview {
+        "HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"
+    } else {
+        "ENTER / CLICK = EQUIP • ←/→ = COLOR"
+    }));
     for it in &items[start..end] {
         let g = eng::names::normalize_gender_code(&it.gender);
         let style = extract_wardrobe_style(&it.name);
@@ -1911,7 +1927,11 @@ fn build_wardrobe_dept_rows(tr: &TrainerUiState, dept: u8) -> Vec<MenuItem> {
             format!("{g} • {short_style}"),
             act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
             ApplyMode::LiveInstant,
-            "Hover for live 3D try-on • Enter keeps item • Left/Right cycles color/texture variant",
+            if tr.wardrobe_live_preview {
+                "Hover for live 3D try-on • Enter keeps item • Left/Right cycles color/texture variant"
+            } else {
+                "Press Enter or Click to equip • Left/Right cycles color/texture variant"
+            },
             format!(
                 "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
                 it.slot,
@@ -4593,7 +4613,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let headwear_cnt = count_dept_items(tr, 2);
             let footwear_cnt = count_dept_items(tr, 3);
             let fit_tag = if tr.wardrobe_smart_fit { "FIT ON" } else { "MANUAL" };
-            let prev_tag = if tr.wardrobe_live_preview { "3D PREVIEW" } else { "NO PREVIEW" };
+            let prev_tag = if tr.wardrobe_live_preview { "HOVER PREVIEW" } else { "ENTER TO EQUIP" };
 
             vec![
                 MenuItem::status(
@@ -4629,12 +4649,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Prevents floating male hats & oversized male shoulders on Lucia!",
                 ),
                 MenuItem::toggle(
-                    "Live 3D Hover Try-On Preview",
+                    "Auto-Equip on Hover (3D Preview)",
                     tr.wardrobe_live_preview,
                     act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Scroll onto ANY shirt, hat, outfit, hairstyle or tattoo to preview it live on your character!",
-                    "Enter = Keep & Confirm • Left/Right = Color Variant • Back/Esc = Revert Preview.",
+                    "OFF (Recommended): nothing equips until you press Enter / Click • ON: auto-try-on on hover",
+                    "Keep OFF for clean browsing & zero unintended outfit swaps while scrolling.",
                 ),
                 MenuItem::toggle(
                     "Smart Auto-Fit & Anti-Clip Engine",
@@ -4889,12 +4909,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     format!("Active Rig: {}", active_metaped_gender_label(tr)),
                 ),
                 MenuItem::toggle(
-                    "Live 3D Hover Try-On Preview",
+                    "Auto-Equip on Hover (3D Preview)",
                     tr.wardrobe_live_preview,
                     act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Scroll onto any item to preview live on your character • Enter = Keep • Back = Revert",
-                    "Debounced 220 ms for smooth browsing.",
+                    "OFF (Recommended): equip ONLY on Enter / Click • ON: auto-try-on while hovering",
+                    "Hovering still shows the 2D swatch card without touching your ped.",
                 ),
                 MenuItem::value(
                     "Catalog Page",
@@ -4905,7 +4925,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Instant pagination across all 9,987 GTA VI wardrobe items.",
                 ),
             ];
-            rows.push(MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"));
+            rows.push(MenuItem::divider(if tr.wardrobe_live_preview {
+                "HOVER = LIVE 3D PREVIEW • ENTER = KEEP • ←/→ = COLOR"
+            } else {
+                "ENTER / CLICK = EQUIP • ←/→ = COLOR"
+            }));
             for it in &items[start..end] {
                 let g = eng::names::normalize_gender_code(&it.gender);
                 let style = extract_wardrobe_style(&it.name);
@@ -4919,7 +4943,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     format!("{g} • {short_style}"),
                     act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
                     ApplyMode::LiveInstant,
-                    "Hover for live 3D try-on • Enter keeps item • Left/Right cycles colorway",
+                    if tr.wardrobe_live_preview {
+                        "Hover for live 3D try-on • Enter keeps item • Left/Right cycles colorway"
+                    } else {
+                        "Press Enter or Click to equip • Left/Right cycles colorway"
+                    },
                     format!(
                         "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
                         it.slot,
@@ -4997,12 +5025,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 ),
             ));
             rows.push(MenuItem::toggle(
-                "Live 3D Hover Try-On Preview",
+                "Auto-Equip on Hover (3D Preview)",
                 tr.wardrobe_live_preview,
                 act(TrainerAction::ToggleWardrobeLivePreview),
                 ApplyMode::LiveInstant,
-                "Scroll onto any full outfit to preview it live on your character • Enter = Keep",
-                "Press Back/Esc to cleanly revert unconfirmed outfit previews!",
+                "OFF (Recommended): equip full outfit ONLY on Enter / Click • ON: hover try-on",
+                "Keep OFF to prevent accidental outfit swaps while scrolling.",
             ));
             rows.push(MenuItem::value(
                 "Outfits Page",
@@ -5024,7 +5052,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     g_badge,
                     act(TrainerAction::ApplyNamedOutfit(*h)),
                     ApplyMode::LiveInstant,
-                    "Hover for live 3D outfit try-on • Enter confirms & keeps full outfit",
+                    if tr.wardrobe_live_preview {
+                        "Hover for live 3D outfit try-on • Enter confirms & keeps full outfit"
+                    } else {
+                        "Press Enter or Click to equip this full outfit"
+                    },
                     format!(
                         "Collection: {} • Handle: 0x{:08X}",
                         eng::names::gender_label(gender),
@@ -5084,12 +5116,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     format!("Active Rig: {}", active_metaped_gender_label(tr)),
                 ),
                 MenuItem::toggle(
-                    "Live 3D Salon Hover Preview",
+                    "Auto-Equip on Hover (3D Preview)",
                     tr.wardrobe_live_preview,
                     act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Hover any hairstyle, dye or beard to preview it live on your character!",
-                    "Enter = Keep • Left/Right = Shade/Variant • Back = Revert.",
+                    "OFF (Recommended): equip hair/beard ONLY on Enter / Click • ON: hover try-on",
+                    "Enter / Click = Apply • Left/Right = Shade/Variant.",
                 ),
                 MenuItem::action_btn(
                     "Remove Facial Hair (Clean Shave)",
@@ -5106,7 +5138,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Left/Right or Enter to flip pages (20 per page)",
                     "Instant salon browsing.",
                 ),
-                MenuItem::divider("HOVER = LIVE 3D SALON PREVIEW • ENTER = KEEP"),
+                MenuItem::divider(if tr.wardrobe_live_preview {
+                    "HOVER = LIVE 3D SALON PREVIEW • ENTER = KEEP"
+                } else {
+                    "ENTER / CLICK = APPLY • ←/→ = SHADE"
+                }),
             ];
             for it in &items[start..end] {
                 let g = eng::names::normalize_gender_code(&it.gender);
@@ -5121,7 +5157,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     format!("{g} • {short_style}"),
                     act(TrainerAction::EquipWardrobePart(it.item_hash, false)),
                     ApplyMode::LiveInstant,
-                    "Hover for live 3D salon preview • Enter keeps style • Left/Right cycles shade",
+                    if tr.wardrobe_live_preview {
+                        "Hover for live 3D salon preview • Enter keeps style • Left/Right cycles shade"
+                    } else {
+                        "Press Enter or Click to apply • Left/Right cycles shade"
+                    },
                     format!(
                         "Slot: {} • Style: {} • Rig: {} • Hash: 0x{:08X}",
                         it.slot,
@@ -5314,12 +5354,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Filtered cleanly to the active Major Body Area.",
                 ),
                 MenuItem::toggle(
-                    "Live 3D Ink Hover Preview",
+                    "Auto-Equip on Hover (3D Preview)",
                     tr.wardrobe_live_preview,
                     act(TrainerAction::ToggleWardrobeLivePreview),
                     ApplyMode::LiveInstant,
-                    "Scroll onto any tattoo to preview the ink live on your character • Enter = Keep",
-                    "Press Back/Esc to undo unconfirmed ink preview.",
+                    "OFF (Recommended): apply tattoo ONLY on Enter / Click • ON: hover try-on",
+                    "Press Enter or Click any tattoo below to apply it cleanly.",
                 ),
                 MenuItem::value(
                     "Tattoo Page",
@@ -5343,7 +5383,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "1-click laser removal of every tattoo on your target character",
                     "Clean slate.",
                 ),
-                MenuItem::divider("HOVER = LIVE 3D PREVIEW • ENTER = APPLY TATTOO"),
+                MenuItem::divider(if tr.wardrobe_live_preview {
+                    "HOVER = LIVE 3D PREVIEW • ENTER = APPLY TATTOO"
+                } else {
+                    "ENTER / CLICK = APPLY TATTOO"
+                }),
             ];
             for t in &list[start..end] {
                 rows.push(MenuItem::value(
@@ -5351,7 +5395,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     &t.zone,
                     act(TrainerAction::EquipWardrobePart(t.item_hash, true)),
                     ApplyMode::LiveInstant,
-                    "Hover for live 3D ink preview • Enter applies & stacks tattoo cleanly",
+                    if tr.wardrobe_live_preview {
+                        "Hover for live 3D ink preview • Enter applies & stacks tattoo cleanly"
+                    } else {
+                        "Press Enter or Click to apply & stack this tattoo"
+                    },
                     format!(
                         "Area: {} • Sub-Zone: {} ({}) • Hash: 0x{:08X}",
                         TATTOO_MAJOR_AREAS
@@ -7736,9 +7784,9 @@ pub fn execute_trainer_action(
             }
             return Some((
                 if tr.wardrobe_live_preview {
-                    "Live 3D Hover Try-On Preview ON!".into()
+                    "Auto-Equip on Hover (3D Preview) ON!".into()
                 } else {
-                    "Live 3D Hover Try-On Preview OFF".into()
+                    "Auto-Equip on Hover OFF (Enter / Click to equip)".into()
                 },
                 true,
             ));
