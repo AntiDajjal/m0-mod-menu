@@ -2513,17 +2513,22 @@ static METAPED_JACKET_LAYER_OVER_TOP: AtomicBool = AtomicBool::new(true);
 static METAPED_ALLOW_CROSS_GENDER: AtomicBool = AtomicBool::new(false);
 static DIAG_W8_METAPED_LAST_REPLACE_FLAG: AtomicU8 = AtomicU8::new(0xFF);
 
-/// Pending 2-pass post-equip MetaPed expression/body fit rebind (`+6` & `+16` ticks after apply).
+/// Pending 2-pass wall-clock post-equip MetaPed expression + female chest anti-clip fit rebind
+/// (`+260 ms` & `+620 ms` after apply — multi-ped queue up to 48 peds so NPC crowd dressing never
+/// overwrites earlier peds' shrink-wrap deformers and high-FPS MFG never fires too early!).
 #[derive(Clone, Copy, Debug, Default)]
 struct PendingFitRebind {
     ped: u64,
-    pass1_tick: u64,
-    pass2_tick: u64,
+    pass1_ms: u64,
+    pass2_ms: u64,
+    /// `0` = normal fit rebind, `1` = Wardrobe female covered-top chest tuck,
+    /// `2` = Full Body Clothes strong female chest tuck, `3` = release tuck (bra/bikini/default).
+    chest_tuck_mode: u8,
 }
-static POST_EQUIP_REBIND: Mutex<Option<PendingFitRebind>> = Mutex::new(None);
+static POST_EQUIP_REBIND: Mutex<Vec<PendingFitRebind>> = Mutex::new(Vec::new());
 static HAS_POST_EQUIP_REBIND: AtomicBool = AtomicBool::new(false);
 
-/// Pending post-equip anti-clip cleanup (`+240 ms` AFTER a garment or full Burka ensemble has
+/// Pending post-equip anti-clip cleanup (`+240 ms` AFTER a garment or Full Body ensemble has
 /// already applied onto the ped — guarantees ZERO nude frames before clothing appears!).
 #[derive(Clone, Copy, Debug)]
 struct PendingPostCleanup {
@@ -2531,6 +2536,7 @@ struct PendingPostCleanup {
     run_after_ms: u64,
     cats: [u32; 24],
     cat_count: u8,
+    chest_tuck_mode: u8,
 }
 static POST_EQUIP_CLEANUP: Mutex<Vec<PendingPostCleanup>> = Mutex::new(Vec::new());
 static HAS_POST_EQUIP_CLEANUP: AtomicBool = AtomicBool::new(false);
@@ -6867,6 +6873,10 @@ pub fn uninstall() -> Result<(), &'static str> {
     LAST_OUTFIT_APPLY_MS.store(0, Ordering::Relaxed);
     METAPED_APPLY_COOLDOWN_UNTIL.store(0, Ordering::Relaxed);
     METAPED_APPLY_COOLDOWN_UNTIL_MS.store(0, Ordering::Relaxed);
+    if let Ok(mut pr) = POST_EQUIP_REBIND.try_lock() {
+        pr.clear();
+    }
+    HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
     if let Ok(mut pc) = POST_EQUIP_CLEANUP.try_lock() {
         pc.clear();
     }
@@ -6885,10 +6895,6 @@ pub fn uninstall() -> Result<(), &'static str> {
     NEAREST_NPC_METAPED_TYPE.store(0xFF, Ordering::Relaxed);
     LAST_METAPED_TYPE_PED.store(0, Ordering::Relaxed);
     LAST_METAPED_TYPE_MODEL.store(0, Ordering::Relaxed);
-    HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
-    if let Ok(mut g) = POST_EQUIP_REBIND.lock() {
-        *g = None;
-    }
     HAS_WARDROBE_PREVIEW_WORK.store(false, Ordering::Relaxed);
     WARDROBE_PREVIEW_ACTIVE_HASH.store(0, Ordering::Relaxed);
     WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
@@ -10615,11 +10621,17 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_strip_player_clothes(base, rvas);
         }
         MainThreadCmd::ApplyPlayerUnderwearPreset => {
+            if let Some(ped) = read_local_ped(base, rvas) {
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3);
+            }
             if rvas.strip_underwear_outfit_hash != 0 {
                 apply_ped_outfit_handle_cmd(base, rvas, rvas.strip_underwear_outfit_hash);
             }
         }
         MainThreadCmd::RestoreDefaultOutfit => {
+            if let Some(ped) = read_local_ped(base, rvas) {
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3);
+            }
             if rvas.default_outfit_hash != 0 {
                 apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
             }
@@ -23240,6 +23252,12 @@ fn apply_burka_to_ped(
     if items.is_empty() {
         return false;
     }
+    // M0 v1.6.8: Tuck female chest morphs cleanly right away + schedule multi-ped wall-clock fit
+    // rebind (`+260 ms` & `+620 ms`) so breasts NEVER poke through pullover hoodies or coats!
+    if mp_type == 1 {
+        apply_female_chest_anticlip_tuck(base, rvas, ped, 2);
+        schedule_post_equip_fit_rebind_ex(ped, 2);
+    }
     let last_idx = items.len().saturating_sub(1);
     for (idx, &item_hash) in items.iter().enumerate() {
         let post_clean = if idx == last_idx { Some(style) } else { None };
@@ -27167,6 +27185,7 @@ struct ActiveMetaPedStream {
     conflict_cats: [u32; 8],
     conflict_count: u8,
     burka_post_clean_style: Option<u8>,
+    chest_tuck_mode: u8,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28551,16 +28570,32 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 );
                 if let Some(style) = act.burka_post_clean_style {
                     let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, act.mp_type);
-                    schedule_post_equip_cleanup(act.ped, now_ms.saturating_add(240), &cleanup);
-                } else if act.conflict_count > 0 {
-                    let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
+                    let tuck = if act.mp_type == 1 { 2u8 } else { 0u8 };
+                    if tuck != 0 {
+                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, tuck);
+                    }
                     schedule_post_equip_cleanup(
                         act.ped,
                         now_ms.saturating_add(240),
-                        &act.conflict_cats[..n],
+                        &cleanup,
+                        tuck,
                     );
+                    schedule_post_equip_fit_rebind_ex(act.ped, tuck);
+                } else {
+                    if act.chest_tuck_mode != 0 && act.mp_type == 1 {
+                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, act.chest_tuck_mode);
+                    }
+                    if act.conflict_count > 0 {
+                        let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
+                        schedule_post_equip_cleanup(
+                            act.ped,
+                            now_ms.saturating_add(240),
+                            &act.conflict_cats[..n],
+                            act.chest_tuck_mode,
+                        );
+                    }
+                    schedule_post_equip_fit_rebind_ex(act.ped, act.chest_tuck_mode);
                 }
-                schedule_post_equip_fit_rebind(act.ped, tick);
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
                     DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -28756,6 +28791,28 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let mut conflict_cats = [0u32; 8];
     let mut conflict_count = 0usize;
     let item_cat_hash = wardrobe_entry.as_ref().map(|wi| wi.cat_hash).unwrap_or(0);
+    // Determine female chest anti-clip tuck mode for Wardrobe tops & Full Body Clothes:
+    // 2 = Full Body Clothes strong tuck (or NPC covered top), 1 = Player Wardrobe covered top,
+    // 3 = release tuck when intentionally switching to a bikini/bra!
+    let chest_tuck_mode: u8 = if mp_type != 1 {
+        0
+    } else if item.burka_post_clean_style.is_some() {
+        2
+    } else if let Some(ref wi) = wardrobe_entry {
+        if crate::wardrobe::is_covered_upper_slot(&wi.slot, wi.cat_hash) {
+            if is_local_player {
+                if smart_fit { 1 } else { 0 }
+            } else {
+                2
+            }
+        } else if crate::wardrobe::is_underwear_bra_slot(&wi.slot, wi.cat_hash) {
+            3
+        } else {
+            0
+        }
+    } else {
+        0
+    };
     if smart_fit
         && !item.force_stack
         && let Some(ref wi) = wardrobe_entry
@@ -28805,15 +28862,26 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             );
             if let Some(style) = item.burka_post_clean_style {
                 let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, mp_type);
-                schedule_post_equip_cleanup(ped, now_ms.saturating_add(240), &cleanup);
-            } else if conflict_count > 0 {
-                schedule_post_equip_cleanup(
-                    ped,
-                    now_ms.saturating_add(240),
-                    &conflict_cats[..conflict_count],
-                );
+                let tuck = if mp_type == 1 { 2u8 } else { 0u8 };
+                if tuck != 0 {
+                    apply_female_chest_anticlip_tuck(base, rvas, ped, tuck);
+                }
+                schedule_post_equip_cleanup(ped, now_ms.saturating_add(240), &cleanup, tuck);
+                schedule_post_equip_fit_rebind_ex(ped, tuck);
+            } else {
+                if chest_tuck_mode != 0 {
+                    apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode);
+                }
+                if conflict_count > 0 {
+                    schedule_post_equip_cleanup(
+                        ped,
+                        now_ms.saturating_add(240),
+                        &conflict_cats[..conflict_count],
+                        chest_tuck_mode,
+                    );
+                }
+                schedule_post_equip_fit_rebind_ex(ped, chest_tuck_mode);
             }
-            schedule_post_equip_fit_rebind(ped, tick);
             record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
             if is_tattoo {
                 DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
@@ -28849,6 +28917,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             conflict_cats,
             conflict_count: conflict_count as u8,
             burka_post_clean_style: item.burka_post_clean_style,
+            chest_tuck_mode,
         });
     }
 }
@@ -34471,29 +34540,103 @@ fn step_auto_sync_active_metaped_type(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
-/// Schedules a 2-pass post-equip MetaPed expression + body morph fit rebind (`+6` & `+16` ticks)
-/// so newly streamed garments bind their corrective skull/shoulder/torso deformers cleanly!
-fn schedule_post_equip_fit_rebind(ped: u64, now_tick: u64) {
+/// Applies M0's 2-pass Female Chest Anti-Clip Tuck (`Breasts Size`, `Cleavage`, `Chest Weight`)
+/// onto a live Female MetaPed (`mp_type == 1`) so bare `bodyuppers` breasts NEVER poke through
+/// shirts, hoodies, sweatshirts, jackets, or Full Body Clothes (even when bending or running!).
+/// - `tuck_mode == 1`: Wardrobe covered top (gentle-strong tuck; respects explicit Body Studio bust sliders)
+/// - `tuck_mode == 2`: Full Body Clothes Mod / Female NPCs (full `-1.0 / -1.0 / -0.55` anti-clip tuck)
+/// - `tuck_mode == 3`: Release tuck cleanly back to `0.0` (e.g. equipping bikini/bra or restoring default)
+fn apply_female_chest_anticlip_tuck(base: u64, rvas: &RvaTable, ped: u64, tuck_mode: u8) {
+    let ns = metaped_expr_ns(rvas);
+    if tuck_mode == 0
+        || ped <= 0x10000
+        || ns == 0
+        || rvas.fn_set_ped_metaped_expr == 0
+        || !ped_has_metaped(base, rvas, ped)
+        || read_ped_metaped_type(base, rvas, ped) != 1
+    {
+        return;
+    }
+    let is_local = read_local_ped(base, rvas) == Some(ped);
+    if is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        return;
+    }
+    if is_local && (tuck_mode == 1 || tuck_mode == 3) {
+        // Respect explicit manual Body Studio bust sliders if the player intentionally customized them.
+        if let Ok(map) = CUSTOM_BODY_MORPHS.try_lock()
+            && map.iter().any(|&(h, v)| {
+                v.abs() > 0.01
+                    && (h == crate::wardrobe::EXPR_BREASTS_SIZE
+                        || h == crate::wardrobe::EXPR_CLEAVAGE)
+            })
+        {
+            return;
+        }
+    }
+    let (breasts, cleavage, chest_w) = match tuck_mode {
+        1 => (-0.90f32, -0.90f32, -0.40f32),
+        2 => (-1.00f32, -1.00f32, -0.55f32),
+        3 => (0.0f32, 0.0f32, 0.0f32),
+        _ => return,
+    };
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    let apply_three = || {
+        set_expr(ped, ns | u64::from(crate::wardrobe::EXPR_BREASTS_SIZE), breasts);
+        set_expr(ped, ns | u64::from(crate::wardrobe::EXPR_CLEAVAGE), cleavage);
+        set_expr(ped, ns | u64::from(crate::wardrobe::EXPR_CHEST_WEIGHT), chest_w);
+    };
+    apply_three();
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    apply_three();
+}
+
+/// Schedules a multi-ped 2-pass wall-clock MetaPed expression + female chest anti-clip fit rebind
+/// (`+260 ms` & `+620 ms` after equip) so newly streamed garments bind their native shrink-wrap
+/// skull/shoulder/chest deformers cleanly at ANY framerate (60–240 FPS + DLSS 5 MFG) and across
+/// up to 48 simultaneous NPCs without overwriting earlier peds!
+fn schedule_post_equip_fit_rebind_ex(ped: u64, chest_tuck_mode: u8) {
     if ped <= 0x10000 {
         return;
     }
-    if let Ok(mut g) = POST_EQUIP_REBIND.try_lock() {
-        *g = Some(PendingFitRebind {
-            ped,
-            pass1_tick: now_tick.saturating_add(6),
-            pass2_tick: now_tick.saturating_add(16),
-        });
+    let now_ms = mono_now_ms();
+    let pass1_ms = now_ms.saturating_add(260);
+    let pass2_ms = now_ms.saturating_add(620);
+    if let Ok(mut q) = POST_EQUIP_REBIND.try_lock() {
+        if let Some(existing) = q.iter_mut().find(|j| j.ped == ped) {
+            existing.pass1_ms = pass1_ms;
+            existing.pass2_ms = pass2_ms;
+            if chest_tuck_mode == 3 {
+                existing.chest_tuck_mode = 3;
+            } else if existing.chest_tuck_mode != 3 {
+                existing.chest_tuck_mode = existing.chest_tuck_mode.max(chest_tuck_mode);
+            }
+        } else {
+            if q.len() >= 48 {
+                q.remove(0);
+            }
+            q.push(PendingFitRebind {
+                ped,
+                pass1_ms,
+                pass2_ms,
+                chest_tuck_mode,
+            });
+        }
         HAS_POST_EQUIP_REBIND.store(true, Ordering::Release);
     }
+}
+
+fn schedule_post_equip_fit_rebind(ped: u64, _now_tick: u64) {
+    schedule_post_equip_fit_rebind_ex(ped, 0);
 }
 
 /// Allows built-in `protag_swap` to schedule our 2-pass MetaPed expression fit rebind cleanly
 /// right after dressing a protagonist or swapped world companion ped.
 pub(crate) fn schedule_external_fit_rebind(ped: u64) {
-    schedule_post_equip_fit_rebind(ped, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+    schedule_post_equip_fit_rebind_ex(ped, 0);
 }
 
-fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64) {
+fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64, chest_tuck_mode: u8) {
     if ped <= 0x10000
         || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
         || !ped_has_metaped(base, rvas, ped)
@@ -34515,36 +34658,51 @@ fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64) {
             sync_player_body_skeleton(base, rvas, fat, muscle);
         }
     }
+    if chest_tuck_mode != 0 {
+        apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode);
+    }
 }
 
-fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, tick: u64) {
+fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, _tick: u64) {
     if !HAS_POST_EQUIP_REBIND.load(Ordering::Relaxed) {
         return;
     }
-    let mut run_ped = 0u64;
-    if let Ok(mut g) = POST_EQUIP_REBIND.try_lock() {
-        if let Some(ref mut job) = *g {
-            if job.pass1_tick != 0 && tick >= job.pass1_tick {
-                job.pass1_tick = 0;
-                run_ped = job.ped;
-            } else if job.pass2_tick != 0 && tick >= job.pass2_tick {
-                job.pass2_tick = 0;
-                run_ped = job.ped;
-                *g = None;
-                HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
+    let now_ms = mono_now_ms();
+    let mut ready: [(u64, u8); 4] = [(0, 0); 4];
+    let mut ready_n = 0usize;
+    if let Ok(mut q) = POST_EQUIP_REBIND.try_lock() {
+        let mut i = 0;
+        while i < q.len() && ready_n < ready.len() {
+            if q[i].pass1_ms != 0 && now_ms >= q[i].pass1_ms {
+                q[i].pass1_ms = 0;
+                ready[ready_n] = (q[i].ped, q[i].chest_tuck_mode);
+                ready_n += 1;
+                i += 1;
+            } else if q[i].pass2_ms != 0 && now_ms >= q[i].pass2_ms {
+                let job = q.remove(i);
+                ready[ready_n] = (job.ped, job.chest_tuck_mode);
+                ready_n += 1;
+            } else {
+                i += 1;
             }
-        } else {
-            HAS_POST_EQUIP_REBIND.store(false, Ordering::Relaxed);
         }
+        HAS_POST_EQUIP_REBIND.store(!q.is_empty(), Ordering::Relaxed);
     }
-    if run_ped > 0x10000 {
-        execute_ped_fit_rebind_now(base, rvas, run_ped);
+    for &(ped, tuck) in &ready[..ready_n] {
+        if ped > 0x10000 {
+            execute_ped_fit_rebind_now(base, rvas, ped, tuck);
+        }
     }
 }
 
-/// Schedules non-exposing under-layer cleanup (`cats`) AFTER a garment or Burka ensemble has
+/// Schedules non-exposing under-layer cleanup (`cats`) AFTER a garment or Full Body ensemble has
 /// already committed on `ped` (`run_after_ms`), eliminating nude flashes completely!
-fn schedule_post_equip_cleanup(ped: u64, run_after_ms: u64, cats: &[u32]) {
+fn schedule_post_equip_cleanup(
+    ped: u64,
+    run_after_ms: u64,
+    cats: &[u32],
+    chest_tuck_mode: u8,
+) {
     if ped <= 0x10000 || cats.is_empty() {
         return;
     }
@@ -34562,7 +34720,7 @@ fn schedule_post_equip_cleanup(ped: u64, run_after_ms: u64, cats: &[u32]) {
     if let Ok(mut q) = POST_EQUIP_CLEANUP.try_lock() {
         // Coalesce repeated cleanups for the same ped cleanly (latest wins).
         q.retain(|j| j.ped != ped);
-        if q.len() >= 32 {
+        if q.len() >= 48 {
             q.remove(0);
         }
         q.push(PendingPostCleanup {
@@ -34570,12 +34728,13 @@ fn schedule_post_equip_cleanup(ped: u64, run_after_ms: u64, cats: &[u32]) {
             run_after_ms,
             cats: buf,
             cat_count: n as u8,
+            chest_tuck_mode,
         });
         HAS_POST_EQUIP_CLEANUP.store(true, Ordering::Release);
     }
 }
 
-fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, tick: u64) {
+fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
     if !HAS_POST_EQUIP_CLEANUP.load(Ordering::Relaxed) {
         return;
     }
@@ -34596,7 +34755,10 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, tick: u64) {
         if !(is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) {
             let n = usize::from(job.cat_count).min(job.cats.len());
             remove_metaped_categories_on_ped(base, rvas, job.ped, &job.cats[..n]);
-            schedule_post_equip_fit_rebind(job.ped, tick);
+            if job.chest_tuck_mode != 0 {
+                apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode);
+            }
+            schedule_post_equip_fit_rebind_ex(job.ped, job.chest_tuck_mode);
         }
     }
 }
@@ -34605,8 +34767,13 @@ fn apply_rebind_wardrobe_fit(base: u64, rvas: &RvaTable, nearest_npc: bool) {
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
     };
-    execute_ped_fit_rebind_now(base, rvas, ped);
-    schedule_post_equip_fit_rebind(ped, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+    let tuck = if read_ped_metaped_type(base, rvas, ped) == 1 && METAPED_SMART_FIT.load(Ordering::Relaxed) {
+        1u8
+    } else {
+        0u8
+    };
+    execute_ped_fit_rebind_now(base, rvas, ped, tuck);
+    schedule_post_equip_fit_rebind_ex(ped, tuck);
 }
 
 fn apply_clear_wardrobe_slot_group(base: u64, rvas: &RvaTable, group: u8, nearest_npc: bool) {

@@ -4432,11 +4432,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
                 MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
                 MenuItem::toggle(
-                    "Burka / Hijab City Mode",
+                    "Full Body Clothes Mod (City)",
                     eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
                     act(TrainerAction::ToggleBurkaMode),
                     ApplyMode::LiveInstant,
-                    "Continuously covers everyone (strippers, President, NPCs & player) in full-body modest wear",
+                    "Continuously covers everyone (strippers, President, NPCs & player) in full-body clothes",
                     format!(
                         "{} • {} • Covered: {} (pick Style/Scope in Wardrobe & Outfits)",
                         m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
@@ -4672,29 +4672,29 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
                     "Pullover hoodies always clear bulky inner layers automatically.",
                 ),
-                MenuItem::divider("BURKA / HIJAB FULL-COVER MODE"),
+                MenuItem::divider("FULL BODY CLOTHES MOD"),
                 MenuItem::toggle(
-                    "Burka / Hijab Mode (World + Player)",
+                    "Full Body Clothes Mod (World + Player)",
                     eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
                     act(TrainerAction::ToggleBurkaMode),
                     ApplyMode::LiveInstant,
-                    "Full-body modest cover for everyone — strippers, President, pedestrians, Lucia & Jason!",
+                    "Full-body covered clothes for everyone — strippers, President, pedestrians, Lucia & Jason!",
                     format!(
-                        "Auto-covers newly spawned NPCs within 90 m • Covered so far: {}",
+                        "Auto-dresses newly spawned NPCs within 90 m (zero-nudity equip-first + chest anti-clip) • Dressed: {}",
                         hook::burka_dressed_count()
                     ),
                 ),
                 MenuItem::value(
-                    "Modest Coverage Style",
+                    "Full Body Outfit Style",
                     m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize
                         % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
                     act(TrainerAction::CycleBurkaStyle),
                     ApplyMode::LiveInstant,
-                    "Full Burka (Veiled) | Niqab (Face Veil + Abaya) | Hijab / Chador | Dupatta (Navy & Emerald)",
-                    "Uses 100% verified native GTA VI MetaPed layers with hair & bikini pre-clear.",
+                    "Full Cover Black (Hoodie + Mask) | Layered Black Coat & Mask | Full Cover Black (Face Open) | Modest Navy & Emerald",
+                    "Uses 100% verified native GTA VI garments with automatic chest anti-clip fit.",
                 ),
                 MenuItem::value(
-                    "Burka Target Scope",
+                    "Full Body Target Scope",
                     m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize
                         % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
                     act(TrainerAction::CycleBurkaScope),
@@ -4703,17 +4703,17 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Switch to 'All Women' for women-only mode or 'Everyone' for strippers, President & all peds.",
                 ),
                 MenuItem::action_btn(
-                    "Cover Player Now (Burka / Hijab)",
+                    "Dress Player in Full Body Clothes",
                     act(TrainerAction::ApplyBurkaPlayerNow),
                     ApplyMode::Action,
-                    "Instantly dresses your character in the selected Burka / Niqab / Hijab / Dupatta style",
-                    "Clears hair & under-layers cleanly so nothing clips through the hood or mask.",
+                    "Instantly dresses your character in the selected Full Body Clothes style",
+                    "Zero-nudity equip-first + post-equip chest anti-clip & fit rebind.",
                 ),
                 MenuItem::action_btn(
-                    "Cover All Nearby Peds Now (Burst)",
+                    "Dress All Nearby Peds Now (Burst)",
                     act(TrainerAction::ApplyBurkaNearbyNow),
                     ApplyMode::Action,
-                    "Immediately covers eligible player + nearby strippers, club dancers & NPCs within 90 m",
+                    "Immediately dresses eligible player + nearby strippers, club dancers & NPCs within 90 m",
                     "Great inside clubs, Vice Beach, or crowded streets!",
                 ),
                 MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
@@ -6978,9 +6978,9 @@ pub fn execute_trainer_action(
                 [hook::burka_mode_scope() as usize % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()];
             return Some((
                 if on {
-                    format!("Burka / Hijab Mode ON — {style_name} ({scope_name})")
+                    format!("Full Body Clothes Mod ON — {style_name} ({scope_name})")
                 } else {
-                    "Burka / Hijab Mode OFF".into()
+                    "Full Body Clothes Mod OFF".into()
                 },
                 true,
             ));
@@ -6994,7 +6994,7 @@ pub fn execute_trainer_action(
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
             let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[next as usize];
-            return Some((format!("Modest Style: {name}"), true));
+            return Some((format!("Full Body Style: {name}"), true));
         }
         CycleBurkaScope => {
             let cnt = m0_trainer_engine::wardrobe::BURKA_SCOPE_COUNT as usize;
@@ -7005,14 +7005,14 @@ pub fn execute_trainer_action(
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
             let name = m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[next as usize];
-            return Some((format!("Burka Target Scope: {name}"), true));
+            return Some((format!("Full Body Target Scope: {name}"), true));
         }
         ApplyBurkaNearbyNow => {
             hook::reset_burka_mode_cache();
             if eng::status().attached {
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
-            return Some(("Covering player & nearby NPCs in Burka / Hijab!".into(), true));
+            return Some(("Dressing player & nearby NPCs in Full Body Clothes!".into(), true));
         }
         ApplyBurkaPlayerNow => {
             if eng::status().attached {
@@ -7020,7 +7020,7 @@ pub fn execute_trainer_action(
             }
             let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES
                 [hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()];
-            return Some((format!("Player covered: {name}"), true));
+            return Some((format!("Full Body Clothes: {name}"), true));
         }
         RestoreDefaultOutfit => {
             if let Some(w) = require_attached_or_warn() {
