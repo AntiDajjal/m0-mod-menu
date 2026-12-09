@@ -84,9 +84,11 @@ pub enum SubmenuId {
 
     // Built-In GTA VI 1.0.2.1 Trainer (v4.0.0+)
     TrainerHome,
+    TrainerPresets,
     TrainerPlayer,
     TrainerProtagSwap,
     TrainerProtagRoster,
+    TrainerCustomChars,
     TrainerAnimals,
     TrainerMoney,
     TrainerVehicles,
@@ -123,9 +125,11 @@ impl SubmenuId {
         matches!(
             self,
             Self::TrainerHome
+                | Self::TrainerPresets
                 | Self::TrainerPlayer
                 | Self::TrainerProtagSwap
                 | Self::TrainerProtagRoster
+                | Self::TrainerCustomChars
                 | Self::TrainerAnimals
                 | Self::TrainerMoney
                 | Self::TrainerVehicles
@@ -189,9 +193,11 @@ impl SubmenuId {
             Self::HudThemes => "HUD & THEMES",
             Self::Diagnostics => "DIAGNOSTICS",
             Self::TrainerHome => "M0 TRAINER",
+            Self::TrainerPresets => "TRAINER PRESETS",
             Self::TrainerPlayer => "PLAYER & POWERS",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP",
             Self::TrainerProtagRoster => "STORY ROSTER (312+)",
+            Self::TrainerCustomChars => "CUSTOM CHARACTERS",
             Self::TrainerAnimals => "PLAY AS ANIMALS",
             Self::TrainerMoney => "MONEY & CASH",
             Self::TrainerVehicles => "VEHICLE SPAWNER",
@@ -235,9 +241,11 @@ impl SubmenuId {
             Self::HudThemes => "HUD & THEMES",
             Self::Diagnostics => "HARDWARE & LIVE DIAGNOSTICS",
             Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
+            Self::TrainerPresets => "SAVE, LOAD & AUTO-APPLY TRAINER TOGGLES",
             Self::TrainerPlayer => "PLAYER & SUPERPOWERS",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  ALPHA 2.0",
             Self::TrainerProtagRoster => "312+ STORY CHARACTERS  •  ALPHA 2.0",
+            Self::TrainerCustomChars => "CUSTOM CHARACTER PACKS & OUTFITS",
             Self::TrainerAnimals => "ANIMAL MORPH, PETS & RIDING",
             Self::TrainerMoney => "STORY MODE CASH",
             Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
@@ -317,6 +325,7 @@ pub enum ItemAction {
     None,
     OpenSubmenu(SubmenuId),
     AutoTuneForHardware,
+    AutoTuneWithF10Sync,
     ApplyPreset(SmartPreset),
     CycleF10PictureTarget,
     SaveSlot(u8),
@@ -1547,6 +1556,29 @@ impl BoostMenuState {
                     true,
                 );
             }
+            ItemAction::AutoTuneWithF10Sync => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                let hw_clone = self.hw.clone();
+                self.cfg.apply_hardware_auto_tune_with_f10(&hw_clone);
+                self.restart_needed = true;
+                wake_gov = true;
+                wake_dlss5 = true;
+                let f10_name = self.cfg.f10_picture_target.name();
+                let fg_mult = self.cfg.effective_max_fg_mult(&hw_clone);
+                self.push_toast(
+                    format!(
+                        "Auto-Optimized PC + F10 ({}, {} / {}x {} FG) — click Apply & Restart Larp!",
+                        f10_name,
+                        hw_clone.recommended_upscaler().to_ascii_uppercase(),
+                        fg_mult.min(3),
+                        hw_clone.recommended_frame_generator().to_ascii_uppercase(),
+                    ),
+                    true,
+                );
+                io = DeferredIo::SyncLarpFiles(self.cfg.clone(), hw_clone);
+            }
             ItemAction::ApplyPreset(preset) => {
                 if delta != 0 {
                     return DeferredIo::None;
@@ -2724,8 +2756,10 @@ impl BoostMenuState {
                 if matches!(
                     self.submenu,
                     SubmenuId::TrainerHome
+                        | SubmenuId::TrainerPresets
                         | SubmenuId::TrainerProtagSwap
                         | SubmenuId::TrainerProtagRoster
+                        | SubmenuId::TrainerCustomChars
                         | SubmenuId::TrainerAnimals
                         | SubmenuId::TrainerStatus
                         | SubmenuId::TrainerVehicles
@@ -2931,27 +2965,51 @@ impl BoostMenuState {
                 ]
             }
 
-            SubmenuId::Presets => vec![
+            SubmenuId::Presets => {
+                let larp_root = crate::config::resolve_larp_root();
+                let runtime_tag = if hw.is_nvidia {
+                    let nv = injector::detect_nvidia_dlss_runtime(&larp_root);
+                    let mfg_ready = c.effective_max_fg_mult(hw) >= 3;
+                    nv.short_badge(mfg_ready).to_owned()
+                } else if hw.is_amd {
+                    crate::amd_support::detect_fsr_runtime(&larp_root).short_badge()
+                } else {
+                    hw.recommended_upscaler().to_ascii_uppercase()
+                };
+                let rec_f10 = hw.recommended_f10_target_for_cfg(c);
+                vec![
                 MenuItem::status(
                     "Detected PC",
                     hw.tuning_tier_label(),
                     hw.vram_mb > 0,
-                    "Auto-detected via DXGI, CPUID & Display API",
+                    "Auto-detected via DXGI, CPUID, Display API & Larp Modules",
                     format!(
-                        "{} • Rec: {} ({} / {} FG).",
+                        "{} • {} • Rec: {}.",
                         hw.hardware_summary(),
-                        hw.recommended_console_hint(),
-                        hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.recommended_frame_generator().to_ascii_uppercase()
+                        runtime_tag,
+                        rec_f10.name(),
                     ),
                 ),
                 MenuItem::action_btn(
-                    "Re-Detect & Auto-Tune My PC",
+                    "Auto-Optimize PC + F10 Settings",
+                    ItemAction::AutoTuneWithF10Sync,
+                    ApplyMode::SyncSettings,
+                    "1-click Auto-Tune for BOTH options.ini AND Larp F10 settings.ini!",
+                    format!(
+                        "Sets optimal F10 ({}, {}, {}x {} FG, Reflex/Anti-Lag) + VRAM/CPU tuning & backs up settings.ini.",
+                        rec_f10.name(),
+                        runtime_tag,
+                        c.effective_max_fg_mult(hw).min(3),
+                        hw.recommended_frame_generator().to_ascii_uppercase(),
+                    ),
+                ),
+                MenuItem::action_btn(
+                    "Re-Detect & Auto-Tune (Keep F10)",
                     ItemAction::AutoTuneForHardware,
                     ApplyMode::Action,
-                    "Calibrates VRAM, CPU threads, RAM & GPU vendor automatically",
+                    "Calibrates VRAM, CPU threads & options.ini without editing F10",
                     format!(
-                        "Auto-tunes for {} ({}G VRAM, {}T, {}G RAM) while keeping your UI & controls.",
+                        "Auto-tunes for {} ({}G VRAM, {}T, {}G RAM) while keeping your current F10 settings.",
                         hw.short_gpu_name(),
                         hw.vram_gb_rounded(),
                         hw.logical_cpus,
@@ -3052,7 +3110,7 @@ impl BoostMenuState {
                     format!(
                         "3840x2160 Series S {} Quality, {}x {} FG, 4K sharpness with smoother base FPS & RT Realism.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.max_native_fg_mult().min(3),
+                        c.effective_max_fg_mult(hw).min(3),
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
@@ -3065,7 +3123,7 @@ impl BoostMenuState {
                     format!(
                         "4K {} Quality, {}x {} FG, dedicated VRAM pools & Cinematic clarity.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.max_native_fg_mult().min(3),
+                        c.effective_max_fg_mult(hw).min(3),
                         hw.recommended_frame_generator().to_ascii_uppercase()
                     ),
                 ),
@@ -3177,7 +3235,8 @@ impl BoostMenuState {
                     "Writes configs and restarts Larp cleanly",
                     "Applies all engine, VRAM, and picture changes immediately.",
                 ),
-            ],
+            ]
+            }
 
             SubmenuId::Dlss5Engine if hw.is_amd => {
                 let larp_root = crate::config::resolve_larp_root();
@@ -5770,5 +5829,52 @@ mod tests {
         menu.trainer.wardrobe_live_preview = true;
         menu.sync_vehicle_preview();
         assert!(!menu.wardrobe_preview_target.is_none());
+    }
+
+    #[test]
+    fn trainer_presets_submenu_capture_and_apply_roundtrip() {
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+
+        // TrainerHome must expose Trainer Presets & Auto-Load prominently!
+        let pr_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerPresets))
+            .expect("TrainerHome must include Trainer Presets & Auto-Load");
+        menu.cursor = pr_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerPresets);
+        assert!(menu.items.iter().any(|it| {
+            it.action
+                == ItemAction::Trainer(crate::trainer_ui::TrainerAction::QuickSaveAutoloadSlot1)
+        }));
+
+        // Apply built-in Immortal Free-Roam Pack, capture it, clear, then re-apply cleanly!
+        let preset = eng::presets::TrainerPreset::immortal_freeroam_preset();
+        let on = crate::trainer_ui::apply_trainer_preset(&mut menu.trainer, &preset);
+        assert!(on >= 16);
+        assert!(eng::is_loop(hook::LOOP_PLAYER_GOD));
+        assert!(eng::is_loop(hook::LOOP_NEVER_WANTED));
+        assert!(eng::is_loop(hook::LOOP_INF_AMMO));
+        assert!(eng::is_loop_ex(hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER));
+
+        let captured = crate::trainer_ui::capture_trainer_preset(&menu.trainer, "Captured");
+        assert_eq!(captured.loop_mask, preset.loop_mask);
+        assert_eq!(captured.loop_mask_ex, preset.loop_mask_ex);
+
+        // Clean up static loop bits so other tests see untouched defaults.
+        let empty = eng::presets::TrainerPreset::default();
+        let _ = crate::trainer_ui::apply_trainer_preset(&mut menu.trainer, &empty);
+        assert!(!eng::is_loop(hook::LOOP_PLAYER_GOD));
+        assert!(!eng::is_loop(hook::LOOP_NEVER_WANTED));
+        assert!(!eng::is_loop_ex(hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER));
     }
 }

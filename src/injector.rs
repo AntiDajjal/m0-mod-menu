@@ -2264,6 +2264,60 @@ const SHADER_HASH_SENSITIVE_UNTESTED: &[&str] = &[
     "mirror_quality",
 ];
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NvidiaDlssRuntimeStatus {
+    pub dlss_present: bool,
+    pub streamline_present: bool,
+    pub dlssg_present: bool,
+}
+
+impl NvidiaDlssRuntimeStatus {
+    pub fn has_streamline_fg(&self) -> bool {
+        self.streamline_present && self.dlssg_present
+    }
+
+    pub fn short_badge(&self, mfg_ready: bool) -> &'static str {
+        if self.dlss_present && self.has_streamline_fg() && mfg_ready {
+            "DLSS + Streamline + MFG"
+        } else if self.dlss_present && self.has_streamline_fg() {
+            "DLSS + Streamline FG"
+        } else if self.dlss_present {
+            "DLSS Upscaler"
+        } else {
+            "Stock / No DLSS DLLs"
+        }
+    }
+}
+
+/// Inspects `LARP_DLSS_PATH`, `Larp\bin\dlss\`, and `Larp\bin\` for installed NVIDIA DLSS,
+/// Streamline (`sl.interposer.dll`), and DLSS Frame Generation (`nvngx_dlssg.dll` / `sl.dlss_g.dll`).
+pub fn detect_nvidia_dlss_runtime(larp_root: &Path) -> NvidiaDlssRuntimeStatus {
+    let bin = larp_root.join("bin");
+    let mut dirs = Vec::with_capacity(3);
+    if let Ok(env_p) = std::env::var("LARP_DLSS_PATH") {
+        let t = env_p.trim();
+        if !t.is_empty() {
+            dirs.push(PathBuf::from(t));
+        }
+    }
+    dirs.push(bin.join("dlss"));
+    dirs.push(bin);
+
+    let mut st = NvidiaDlssRuntimeStatus::default();
+    for dir in &dirs {
+        if dir.join("nvngx_dlss.dll").is_file() {
+            st.dlss_present = true;
+        }
+        if dir.join("sl.interposer.dll").is_file() {
+            st.streamline_present = true;
+        }
+        if dir.join("nvngx_dlssg.dll").is_file() || dir.join("sl.dlss_g.dll").is_file() {
+            st.dlssg_present = true;
+        }
+    }
+    st
+}
+
 pub fn sync_f10_settings_ini_at(
     path: &Path,
     cfg: &BoostConfig,
@@ -2284,25 +2338,59 @@ pub fn sync_f10_settings_ini_at(
         }
     }
 
+    // Resolve Larp root from `Larp\data\7952987A\settings.ini` to detect installed DLSS/Streamline/FSR runtimes.
+    let larp_root_opt = path.ancestors().nth(3).filter(|r| r.join("bin").is_dir());
+    let nv_rt = larp_root_opt.map(detect_nvidia_dlss_runtime);
+    let fsr_rt = larp_root_opt.map(crate::amd_support::detect_fsr_runtime);
+
     let upscaler = match cfg.upscaler_choice.env_val() {
         Some("dlss") if !hw.supports_dlss() => hw.recommended_upscaler(),
         Some(v) => v,
-        None => hw.recommended_upscaler(),
+        None => {
+            if hw.supports_dlss() {
+                if let (Some(nv), Some(fsr)) = (&nv_rt, &fsr_rt) {
+                    if !nv.dlss_present && fsr.is_ready() {
+                        "fsr"
+                    } else {
+                        "dlss"
+                    }
+                } else {
+                    "dlss"
+                }
+            } else {
+                hw.recommended_upscaler()
+            }
+        }
     };
     let frame_gen_backend = match cfg.frame_generator_choice.env_val() {
         Some("dlss") if !hw.supports_dlss_fg() => hw.recommended_frame_generator(),
         Some(v) => v,
-        None => hw.recommended_frame_generator(),
+        None => {
+            if hw.supports_dlss_fg() {
+                if let (Some(nv), Some(fsr)) = (&nv_rt, &fsr_rt) {
+                    if !nv.has_streamline_fg() && fsr.fg_present {
+                        "fsr"
+                    } else {
+                        "dlss"
+                    }
+                } else {
+                    "dlss"
+                }
+            } else {
+                hw.recommended_frame_generator()
+            }
+        }
     };
     let fg_max = cfg.effective_max_fg_mult(hw);
-    let fg_2x = "2x";
+    let mfg_boost_on_high_hz =
+        hw.is_nvidia && frame_gen_backend == "dlss" && fg_max >= 3 && hw.display_hz >= 120;
+    let fg_2x = if mfg_boost_on_high_hz { "3x" } else { "2x" };
     let fg_3x = if fg_max >= 3 { "3x" } else { "2x" };
     let fg_4x = if fg_max >= 4 { "4x" } else if fg_max >= 3 { "3x" } else { "2x" };
     let is_low_vram = cfg.stream_budget_mb > 0 && cfg.stream_budget_mb <= 2500
         || (hw.vram_mb > 0 && hw.vram_mb < 10_500);
     let tex_detail = if is_low_vram { "1 level down" } else { "full" };
     let reflex = if hw.is_nvidia { "boost" } else { "off" };
-    // Resolve Larp root from `Larp\data\7952987A\settings.ini` to detect AMDLSS5 / NeuralHub!
     let amd_nr_present = hw.is_amd
         && path
             .ancestors()
@@ -3405,5 +3493,85 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(cfg.dsp_reverb_bypass);
         cfg.apply_preset(crate::config::SmartPreset::StockClean, &hw);
         assert!(!cfg.dsp_reverb_bypass);
+    }
+
+    #[test]
+    fn nvidia_dlss_streamline_mfg_auto_optimize_syncs_larp_f10_settings_ini() {
+        let dir = std::env::temp_dir().join(format!("m0_f10_nv_opt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dlss_dir = dir.join("bin").join("dlss");
+        let fsr_dir = dir.join("bin").join("fsr");
+        let set_path = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(&dlss_dir).unwrap();
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::create_dir_all(set_path.parent().unwrap()).unwrap();
+        std::fs::write(dlss_dir.join("nvngx_dlss.dll"), b"stub").unwrap();
+        std::fs::write(dlss_dir.join("sl.interposer.dll"), b"stub").unwrap();
+        std::fs::write(dlss_dir.join("nvngx_dlssg.dll"), b"stub").unwrap();
+
+        let rt = detect_nvidia_dlss_runtime(&dir);
+        assert!(rt.dlss_present && rt.streamline_present && rt.dlssg_present);
+        assert_eq!(rt.short_badge(true), "DLSS + Streamline + MFG");
+
+        // 1. RTX 4070 Ti (12 GB Ada, 1440p 144Hz) + DLSS + Streamline + MFG Unlocker
+        let mut hw_ada = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_ada.update_gpu("NVIDIA GeForce RTX 4070 Ti".into(), 12_288);
+        let mut cfg_ada = BoostConfig::for_hardware(&hw_ada);
+        cfg_ada.apply_hardware_auto_tune_with_f10(&hw_ada);
+        assert!(cfg_ada.mfg_unlocker);
+        assert_eq!(
+            cfg_ada.f10_picture_target,
+            F10PictureTarget::SeriesS1440Quality2xFg
+        );
+        sync_f10_settings_ini_at(&set_path, &cfg_ada, &hw_ada).unwrap();
+        let ini_ada = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini_ada.contains("resolution = 2560x1440"), "ini:\n{ini_ada}");
+        assert!(ini_ada.contains("upscaler = dlss"), "ini:\n{ini_ada}");
+        assert!(ini_ada.contains("frame_generator = dlss"), "ini:\n{ini_ada}");
+        assert!(ini_ada.contains("frame_generation = 3x"), "ini:\n{ini_ada}");
+        assert!(ini_ada.contains("reflex = boost"), "ini:\n{ini_ada}");
+        assert!(ini_ada.contains("motion_blur = off"), "ini:\n{ini_ada}");
+
+        // 2. RTX 5070 Ti (16 GB Blackwell, 1440p 165Hz, 16T) selects SeriesX1440Balanced3xFg
+        let mut hw_bw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
+        hw_bw.update_gpu("NVIDIA GeForce RTX 5070 Ti".into(), 16_384);
+        let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
+        cfg_bw.apply_hardware_auto_tune_with_f10(&hw_bw);
+        assert_eq!(
+            cfg_bw.f10_picture_target,
+            F10PictureTarget::SeriesX1440Balanced3xFg
+        );
+        sync_f10_settings_ini_at(&set_path, &cfg_bw, &hw_bw).unwrap();
+        let ini_bw = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini_bw.contains("upscaler_mode = balanced"), "ini:\n{ini_bw}");
+        assert!(ini_bw.contains("frame_generation = 3x"), "ini:\n{ini_bw}");
+
+        // 3. Missing Streamline DLLs on NVIDIA safely falls back to FSR FG when bin\fsr\ is present!
+        let _ = std::fs::remove_file(dlss_dir.join("sl.interposer.dll"));
+        let _ = std::fs::remove_file(dlss_dir.join("nvngx_dlssg.dll"));
+        std::fs::write(fsr_dir.join("amd_fidelityfx_loader_dx12.dll"), b"stub").unwrap();
+        std::fs::write(fsr_dir.join("amd_fidelityfx_upscaler_dx12.dll"), b"stub").unwrap();
+        std::fs::write(fsr_dir.join("amd_fidelityfx_framegeneration_dx12.dll"), b"stub").unwrap();
+        sync_f10_settings_ini_at(&set_path, &cfg_ada, &hw_ada).unwrap();
+        let ini_fb = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini_fb.contains("upscaler = dlss"), "ini:\n{ini_fb}");
+        assert!(ini_fb.contains("frame_generator = fsr"), "ini:\n{ini_fb}");
+        assert!(ini_fb.contains("frame_generation = 2x"), "ini:\n{ini_fb}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

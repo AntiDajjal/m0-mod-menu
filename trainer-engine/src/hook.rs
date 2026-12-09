@@ -852,6 +852,8 @@ pub enum MainThreadCmd {
     SetWardrobePreviewTarget(crate::wardrobe::WardrobePreviewTarget),
     ConfirmWardrobePreview,
     RevertWardrobePreview,
+    /// M0 Custom Character / Saved Look atomic multi-stage applicator (reads staged spec cleanly).
+    ApplyStagedCustomCharacter,
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -2183,6 +2185,7 @@ fn cmd_is_same_coalesce_slot(prev: &MainThreadCmd, next: &MainThreadCmd) -> bool
             | (MainThreadCmd::ApplyBodyFatMuscle { .. }, MainThreadCmd::ApplyBodyFatMuscle { .. })
             | (MainThreadCmd::SetBodyMuscleDefinition(_), MainThreadCmd::SetBodyMuscleDefinition(_))
             | (MainThreadCmd::SetVehicleCustomRgb(_), MainThreadCmd::SetVehicleCustomRgb(_))
+            | (MainThreadCmd::ApplyStagedCustomCharacter, MainThreadCmd::ApplyStagedCustomCharacter)
     )
 }
 
@@ -3629,12 +3632,83 @@ pub fn last_melee_damage_diag() -> (u32, f32, f32) {
     )
 }
 
+static MAIN_THREAD_TID: AtomicU32 = AtomicU32::new(0);
+static CACHED_PLAYER_HP_CUR_BITS: AtomicU32 = AtomicU32::new(0);
+static CACHED_PLAYER_HP_MAX_BITS: AtomicU32 = AtomicU32::new(0);
+static CACHED_PLAYER_HP_VALID: AtomicBool = AtomicBool::new(false);
+
+/// Returns the latest local player `(cur_hp, max_hp)` sampled strictly on GTA VI's main
+/// simulation thread. Lock-free and safe to call from any thread (Input Thread on `F4`, Present
+/// Thread, WndProc) with zero direct calls into RAGE9 engine code or TLS.
+pub fn cached_player_health() -> Option<(f32, f32)> {
+    if !CACHED_PLAYER_HP_VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let cur = f32::from_bits(CACHED_PLAYER_HP_CUR_BITS.load(Ordering::Relaxed));
+    let max = f32::from_bits(CACHED_PLAYER_HP_MAX_BITS.load(Ordering::Relaxed));
+    if !cur.is_finite() || !max.is_finite() || max <= 0.0 || max > 1.0e7 || cur < -1000.0 || cur > 1.0e7 {
+        return None;
+    }
+    Some((cur, max))
+}
+
+fn store_cached_player_health(hp: Option<(f32, f32)>) {
+    if let Some((cur, max)) = hp
+        && cur.is_finite()
+        && max.is_finite()
+        && max > 0.0
+        && max <= 1.0e7
+        && cur >= -1000.0
+        && cur <= 1.0e7
+    {
+        CACHED_PLAYER_HP_CUR_BITS.store(cur.to_bits(), Ordering::Relaxed);
+        CACHED_PLAYER_HP_MAX_BITS.store(max.to_bits(), Ordering::Relaxed);
+        CACHED_PLAYER_HP_VALID.store(true, Ordering::Release);
+    } else {
+        CACHED_PLAYER_HP_VALID.store(false, Ordering::Release);
+    }
+}
+
+/// Ensures direct calls into RAGE9 engine functions that touch `gs:[0x58]` TLS (such as
+/// `fn_get_ped_health_comp`) can NEVER execute from non-engine threads (Input Polling Thread on
+/// `F4`, D3D12 Present Thread, WndProc), preventing `0xC0000005` (`exit -1073741819`).
+fn is_safe_for_engine_tls_call() -> bool {
+    if IN_MAIN_TICK.with(|c| c.get()) {
+        return true;
+    }
+    let main_tid = MAIN_THREAD_TID.load(Ordering::Acquire);
+    if HOOK_INSTALLED.load(Ordering::Acquire) {
+        if main_tid == 0 {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let cur_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            return cur_tid == main_tid;
+        }
+        #[cfg(not(windows))]
+        {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    if main_tid != 0 {
+        let cur_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        return cur_tid == main_tid;
+    }
+    true
+}
+
 fn read_ped_health_inner(base: u64, rvas: &RvaTable, ped: u64, create: u8) -> Option<(f32, f32)> {
-    if ped <= 0x10000
+    if !is_safe_for_engine_tls_call()
+        || ped <= 0x10000
         || rvas.fn_get_ped_health_comp == 0
         || rvas.health_comp_cur_off == 0
         || rvas.health_comp_max_off == 0
     {
+        return None;
+    }
+    if rvas.ped_pool != 0 && !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
         return None;
     }
     let get_hc: extern "system" fn(u64, u8) -> u64 =
@@ -4530,6 +4604,7 @@ static RAINBOW_HUE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static METEOR_SEED: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
 static MAIN_TICKS_SEQ: AtomicU64 = AtomicU64::new(0);
 static MAIN_TICKS: AtomicU64 = AtomicU64::new(0);
+static LIVE_PLAYER_READY: AtomicBool = AtomicBool::new(false);
 static CMDS_EXECUTED: AtomicU64 = AtomicU64::new(0);
 static SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
 static PROP_SPAWN_SUCCESSES: AtomicU64 = AtomicU64::new(0);
@@ -4935,6 +5010,13 @@ pub fn is_installed() -> bool {
 
 pub fn tick_count() -> u64 {
     MAIN_TICKS.load(Ordering::Relaxed)
+}
+
+/// Returns `true` once the game has finished loading into the live world (`tick >= 90` and a valid
+/// local player `CPed*` exists in the ped pool), guaranteeing launch presets never fire on menus.
+#[inline]
+pub fn live_player_ready() -> bool {
+    LIVE_PLAYER_READY.load(Ordering::Acquire)
 }
 
 pub fn executed_count() -> u64 {
@@ -7052,6 +7134,11 @@ pub fn uninstall() -> Result<(), &'static str> {
     DIAG_W5_UIAPP_LAUNCH_RET.store(-1, Ordering::Relaxed);
     BASELINE_SAVED_MISSION_STAT_HASH.store(0, Ordering::Relaxed);
     BASELINE_MISSION_CAPTURED.store(false, Ordering::Relaxed);
+    LIVE_PLAYER_READY.store(false, Ordering::Release);
+    MAIN_THREAD_TID.store(0, Ordering::Release);
+    CACHED_PLAYER_HP_VALID.store(false, Ordering::Release);
+    CACHED_PLAYER_HP_CUR_BITS.store(0, Ordering::Relaxed);
+    CACHED_PLAYER_HP_MAX_BITS.store(0, Ordering::Relaxed);
     DIAG_LAST_ANIMAL_VOCAL_OK.store(false, Ordering::Relaxed);
     DIAG_LAST_ANIMAL_VOCAL_HASH.store(0, Ordering::Relaxed);
     DIAG_ANIMAL_VOCAL_STEP.store(0, Ordering::Relaxed);
@@ -7081,6 +7168,13 @@ pub fn uninstall() -> Result<(), &'static str> {
     if let Ok(mut a) = ACTIVE_METAPED_STREAM.lock() {
         *a = None;
     }
+    if let Ok(mut c) = STAGED_CUSTOM_CHAR_SPEC.lock() {
+        *c = None;
+    }
+    if let Ok(mut c) = PENDING_CUSTOM_CHAR.lock() {
+        *c = None;
+    }
+    HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
     if let Ok(mut a) = PENDING_ANIM.lock() {
         *a = None;
     }
@@ -7315,9 +7409,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let tick = MAIN_TICKS_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
     if tick == 1 || tick % 300 == 0 {
-        crate::protag_swap::note_main_thread_id(unsafe {
-            windows_sys::Win32::System::Threading::GetCurrentThreadId()
-        });
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        MAIN_THREAD_TID.store(tid, Ordering::Release);
+        crate::protag_swap::note_main_thread_id(tid);
     }
     if tick % 1800 == 0 {
         trainer::bump_safe_mem_epoch();
@@ -7457,6 +7551,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || GHOST_PREVIEW_ACTIVE_VEH.load(Ordering::Relaxed) != 0
         || HAS_WARDROBE_PREVIEW_WORK.load(Ordering::Relaxed)
         || HAS_POST_EQUIP_REBIND.load(Ordering::Relaxed)
+        || HAS_POST_EQUIP_CLEANUP.load(Ordering::Relaxed)
         || (ACTIVE_PLAYER_METAPED_TYPE.load(Ordering::Relaxed) == 0xFF && tick % 20 == 0)
         || (tick % 60 == 19)
         || DOLLY_PLAYING.load(Ordering::Relaxed)
@@ -7466,8 +7561,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
         || (CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed) && tick % 120 == 0)
         || (!CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
+        || (!LIVE_PLAYER_READY.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
         || (PRESET_VEH_ACTIVE.load(Ordering::Relaxed) && tick % 15 == 0)
         || (PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0)
+        || (BRIDGE.menu_open.load(Ordering::Relaxed) && tick % 15 == 0)
         || !BASELINE_MISSION_CAPTURED.load(Ordering::Relaxed);
     let need_ex = loops_ex != 0 || need_ex_teardown;
     let need_custom_grip = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) != 0;
@@ -7491,6 +7588,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_hands_up = pending_hands_up;
     let need_anim = pending_anim;
     let need_metaped = pending_metaped;
+    let need_custom_char = HAS_PENDING_CUSTOM_CHAR.load(Ordering::Acquire);
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
     let need_prop_retry = pending_prop && (tick % 5 == 0);
     let need_prop_locate = pending_locate && (tick % 4 == 0);
@@ -7514,6 +7612,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_hands_up
         && !need_anim
         && !need_metaped
+        && !need_custom_char
         && !pending_outfit
         && !need_wep_equip
         && !need_prop_retry
@@ -7609,6 +7708,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || need_hands_up
         || need_anim
         || need_metaped
+        || need_custom_char
         || pending_outfit
         || need_prop_retry
         || need_prop_locate
@@ -7631,6 +7731,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if need_anim {
             step_pending_anim(base, &rvas);
+        }
+        if need_custom_char {
+            step_pending_custom_char_apply(base, &rvas, tick);
         }
         if need_metaped {
             step_metaped_item_queue(base, &rvas, tick);
@@ -9144,6 +9247,22 @@ fn step_extra_powers_and_photo_freeze(
     // v3.1.5 Boot over-cap auto-unbrick (runs ONCE after spawn; rescues v3.1.4 saves with >$14K so shops work immediately!).
     if !CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0 {
         step_boot_overcap_cash_check(base, rvas);
+    }
+    if !LIVE_PLAYER_READY.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0 {
+        if let Some(ped) = read_local_ped(base, rvas)
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        {
+            LIVE_PLAYER_READY.store(true, Ordering::Release);
+        }
+    }
+    // Refresh lock-free cached player health strictly on GTA VI's main simulation thread (4 Hz while
+    // menu open, 1 Hz piggybacking on `tick % 60 == 19` while closed) with `create = 0` so F4/Present
+    // telemetry NEVER touches RAGE9 TLS or allocates a CHealthComponent!
+    if (menu_open && tick % 15 == 0) || tick % 60 == 19 {
+        let hp = read_local_ped(base, rvas)
+            .filter(|&ped| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped))
+            .and_then(|ped| read_ped_health(base, rvas, ped));
+        store_cached_player_health(hp);
     }
     if ((loops_ex & LOOP_EX_UNLOCK_CASH_CAPS) != 0 || CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed))
         && tick % 120 == 0
@@ -11333,6 +11452,15 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::RevertWardrobePreview => {
             request_wardrobe_preview_revert();
         }
+        MainThreadCmd::ApplyStagedCustomCharacter => {
+            if let Some(spec) = STAGED_CUSTOM_CHAR_SPEC
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+            {
+                start_custom_char_apply(base, rvas, spec, MAIN_TICKS_SEQ.load(Ordering::Relaxed));
+            }
+        }
     }
 }
 
@@ -11600,6 +11728,10 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         q.clear();
     }
     HAS_PED_SPAWN_QUEUE.store(false, Ordering::Relaxed);
+    if let Ok(mut c) = PENDING_CUSTOM_CHAR.try_lock() {
+        *c = None;
+    }
+    HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
     clear_ghost_vehicle_preview(base, rvas);
     apply_set_rapid_fire(base, rvas, false, 1.0);
     apply_weapon_damage_mult(base, rvas, 1.0);
@@ -34818,6 +34950,336 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomCharPhase {
+    /// Waiting for `SetPlayerSkinHash64` (e.g. Lucia -> Jason) to spawn the matching MetaPed rig.
+    WaitModelSwap {
+        deadline_ms: u64,
+        settle_until_ms: u64,
+    },
+    /// Ready to apply the base outfit handle (`base_outfit_hash`) onto the live ped.
+    ApplyBaseOutfit,
+    /// Waiting for `g_MetaPedQueueA` to finish committing the base outfit before stacking items.
+    WaitBaseOutfit { ready_at_ms: u64 },
+    /// Enqueue ordered clothing items + apply physique (reset morphs -> fat/muscle -> height -> batched morphs).
+    EnqueueItemsAndBody,
+    /// Waiting for queued clothing items to finish streaming & applying onto the ped.
+    WaitItemsDrain { deadline_ms: u64 },
+    /// Waiting +260 ms after the final item lands, then trimming non-worn conflicts + locking morphs.
+    WaitFinalCleanup { ready_at_ms: u64 },
+}
+
+struct PendingCustomChar {
+    spec: crate::custom_chars::CustomCharApplySpec,
+    phase: CustomCharPhase,
+}
+
+static STAGED_CUSTOM_CHAR_SPEC: Mutex<Option<crate::custom_chars::CustomCharApplySpec>> =
+    Mutex::new(None);
+static PENDING_CUSTOM_CHAR: Mutex<Option<PendingCustomChar>> = Mutex::new(None);
+static HAS_PENDING_CUSTOM_CHAR: AtomicBool = AtomicBool::new(false);
+
+/// Stages a `CustomCharApplySpec` (latest-wins) and wakes the main-thread applicator cleanly.
+pub fn enqueue_custom_character(spec: crate::custom_chars::CustomCharApplySpec) {
+    if let Ok(mut g) = STAGED_CUSTOM_CHAR_SPEC.lock() {
+        *g = Some(spec);
+    }
+    let _ = enqueue(MainThreadCmd::ApplyStagedCustomCharacter);
+}
+
+#[inline]
+pub fn custom_char_apply_busy() -> bool {
+    HAS_PENDING_CUSTOM_CHAR.load(Ordering::Relaxed)
+}
+
+/// Applies all granular body morphs in a single batched pass (write all -> ONE guarded rebind ->
+/// re-write all -> ONE skeleton sync), eliminating 10x redundant `apply_ped_metaped_exprs` hitches!
+fn apply_granular_body_morphs_batch(
+    base: u64,
+    rvas: &RvaTable,
+    morphs: &[(u32, f32)],
+    nearest_npc: bool,
+) {
+    let ns = metaped_expr_ns(rvas);
+    if morphs.is_empty() || ns == 0 || rvas.fn_set_ped_metaped_expr == 0 {
+        return;
+    }
+    let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
+        return;
+    };
+    if (!nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let set_expr: extern "system" fn(u64, u64, f32) =
+        unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+    for &(expr_hash, value) in morphs {
+        if expr_hash != 0 && value.is_finite() {
+            set_expr(ped, ns | u64::from(expr_hash), value.clamp(-2.0, 2.5));
+        }
+    }
+    rebind_ped_metaped_exprs(base, rvas, ped);
+    for &(expr_hash, value) in morphs {
+        if expr_hash != 0 && value.is_finite() {
+            set_expr(ped, ns | u64::from(expr_hash), value.clamp(-2.0, 2.5));
+        }
+    }
+    DIAG_W6_BODY_MORPHS_APPLIED.fetch_add(morphs.len() as u32, Ordering::Relaxed);
+
+    if !nearest_npc {
+        if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
+            for &(expr_hash, value) in morphs {
+                if expr_hash == 0 || !value.is_finite() {
+                    continue;
+                }
+                let v = value.clamp(-2.0, 2.5);
+                if v.abs() < 0.005 {
+                    map.retain(|&(h, _)| h != expr_hash);
+                } else if let Some(slot) = map.iter_mut().find(|(h, _)| *h == expr_hash) {
+                    slot.1 = v;
+                } else if map.len() < 64 {
+                    map.push((expr_hash, v));
+                }
+            }
+            HAS_CUSTOM_BODY_MORPHS.store(!map.is_empty(), Ordering::Release);
+            DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(map.len() as u32, Ordering::Relaxed);
+        }
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        sync_player_body_skeleton(base, rvas, fat, muscle);
+    }
+}
+
+fn start_custom_char_apply(
+    base: u64,
+    rvas: &RvaTable,
+    spec: crate::custom_chars::CustomCharApplySpec,
+    tick: u64,
+) {
+    let now_ms = mono_now_ms();
+    if !spec.nearest_npc {
+        crate::protag_swap::note_m0_wardrobe_activity();
+        // Cancel any stale deferred base-outfit apply so it cannot wipe our stacked items 450 ms later!
+        HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Release);
+    }
+
+    let mut initial_phase = CustomCharPhase::ApplyBaseOutfit;
+    if !spec.nearest_npc && spec.required_mp_type <= 1 {
+        let need_swap = match read_local_ped(base, rvas) {
+            Some(ped) if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) && ped_has_metaped(base, rvas, ped) => {
+                read_ped_metaped_type(base, rvas, ped) != spec.required_mp_type
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if need_swap && spec.target_model_hash64 != 0 {
+            capture_original_player_skin_once(base, rvas);
+            start_ped_spawn_full(
+                base,
+                rvas,
+                spec.target_model_hash64,
+                5,
+                0,
+                false,
+                false,
+                None,
+                None,
+            );
+            initial_phase = CustomCharPhase::WaitModelSwap {
+                deadline_ms: now_ms.saturating_add(5000),
+                settle_until_ms: 0,
+            };
+        }
+    }
+
+    if let Ok(mut slot) = PENDING_CUSTOM_CHAR.try_lock() {
+        *slot = Some(PendingCustomChar {
+            spec,
+            phase: initial_phase,
+        });
+        HAS_PENDING_CUSTOM_CHAR.store(true, Ordering::Release);
+    }
+    if matches!(initial_phase, CustomCharPhase::ApplyBaseOutfit) {
+        step_pending_custom_char_apply(base, rvas, tick);
+    }
+}
+
+fn step_pending_custom_char_apply(base: u64, rvas: &RvaTable, tick: u64) {
+    let job_opt = PENDING_CUSTOM_CHAR.try_lock().ok().and_then(|mut g| g.take());
+    let Some(mut job) = job_opt else {
+        HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
+        return;
+    };
+
+    let now_ms = mono_now_ms();
+    if !job.spec.nearest_npc {
+        crate::protag_swap::note_m0_wardrobe_activity();
+    }
+
+    let keep_job = match job.phase {
+        CustomCharPhase::WaitModelSwap {
+            deadline_ms,
+            mut settle_until_ms,
+        } => {
+            let ready = read_local_ped(base, rvas).is_some_and(|ped| {
+                !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+                    && ped_has_metaped(base, rvas, ped)
+                    && (job.spec.required_mp_type > 1
+                        || read_ped_metaped_type(base, rvas, ped) == job.spec.required_mp_type)
+            });
+            if ready {
+                if settle_until_ms == 0 {
+                    settle_until_ms = now_ms.saturating_add(320);
+                }
+                if now_ms >= settle_until_ms {
+                    job.phase = CustomCharPhase::ApplyBaseOutfit;
+                } else {
+                    job.phase = CustomCharPhase::WaitModelSwap {
+                        deadline_ms,
+                        settle_until_ms,
+                    };
+                }
+                true
+            } else if now_ms >= deadline_ms {
+                false
+            } else {
+                true
+            }
+        }
+        CustomCharPhase::ApplyBaseOutfit => {
+            if !job.spec.nearest_npc && job.spec.base_outfit_hash != 0 {
+                HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Release);
+                apply_ped_outfit_handle_now(base, rvas, job.spec.base_outfit_hash, tick);
+                job.phase = CustomCharPhase::WaitBaseOutfit {
+                    ready_at_ms: now_ms.saturating_add(520),
+                };
+            } else {
+                job.phase = CustomCharPhase::EnqueueItemsAndBody;
+            }
+            true
+        }
+        CustomCharPhase::WaitBaseOutfit { ready_at_ms } => {
+            if now_ms >= ready_at_ms {
+                job.phase = CustomCharPhase::EnqueueItemsAndBody;
+            }
+            true
+        }
+        CustomCharPhase::EnqueueItemsAndBody => {
+            let nearest = job.spec.nearest_npc;
+            if !nearest {
+                if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+                    q.retain(|it| it.nearest_npc);
+                    METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+                }
+                if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock()
+                    && act.is_some_and(|a| read_local_ped(base, rvas) == Some(a.ped))
+                {
+                    *act = None;
+                }
+            }
+            for &(item_hash, var_hash) in &job.spec.items {
+                if item_hash != 0 {
+                    enqueue_metaped_item_on_main_ex(base, rvas, item_hash, var_hash, nearest, true);
+                }
+            }
+            // Exact bug-free physique & morph order:
+            // 1) Reset stale granular morphs FIRST so they never zero out the new fat/muscle keys!
+            apply_reset_all_granular_body_morphs(base, rvas, nearest);
+            // 2) Apply fat/muscle + native height (cm) + explicit scale ONLY if not clobbering height!
+            if !nearest {
+                apply_body_fat_muscle(base, rvas, job.spec.body_fat, job.spec.body_muscle);
+                let h_cm = u32::from(job.spec.body_height_cm.clamp(120, 240));
+                apply_ped_height_cm(base, rvas, h_cm);
+                if let Some(sc) = crate::custom_chars::effective_override_scale(
+                    job.spec.body_height_cm,
+                    job.spec.player_scale,
+                ) {
+                    BODY_SCALE_BITS.store(sc.to_bits(), Ordering::Relaxed);
+                    apply_player_scale(base, rvas, sc);
+                }
+            }
+            // 3) Apply all granular morphs in ONE batched rebind pass (zero frame hitch!).
+            apply_granular_body_morphs_batch(base, rvas, &job.spec.granular_morphs, nearest);
+
+            if job.spec.items.is_empty() {
+                job.phase = CustomCharPhase::WaitFinalCleanup {
+                    ready_at_ms: now_ms.saturating_add(160),
+                };
+            } else {
+                job.phase = CustomCharPhase::WaitItemsDrain {
+                    deadline_ms: now_ms.saturating_add(7500),
+                };
+            }
+            true
+        }
+        CustomCharPhase::WaitItemsDrain { deadline_ms } => {
+            let nearest = job.spec.nearest_npc;
+            let q_pending = METAPED_ITEM_QUEUE
+                .try_lock()
+                .map(|q| q.iter().any(|it| it.nearest_npc == nearest))
+                .unwrap_or(true);
+            let local_ped = read_local_ped(base, rvas);
+            let act_pending = ACTIVE_METAPED_STREAM
+                .try_lock()
+                .map(|a| {
+                    a.is_some_and(|st| {
+                        let st_is_local = local_ped == Some(st.ped);
+                        st_is_local != nearest
+                    })
+                })
+                .unwrap_or(true);
+            if (!q_pending && !act_pending) || now_ms >= deadline_ms {
+                job.phase = CustomCharPhase::WaitFinalCleanup {
+                    ready_at_ms: now_ms.saturating_add(260),
+                };
+            }
+            true
+        }
+        CustomCharPhase::WaitFinalCleanup { ready_at_ms } => {
+            if now_ms < ready_at_ms {
+                true
+            } else {
+                if let Some(ped) = resolve_player_or_nearest_npc(base, rvas, job.spec.nearest_npc)
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+                    && ped_has_metaped(base, rvas, ped)
+                    && !( !job.spec.nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) )
+                {
+                    if !job.spec.strip_cats.is_empty() {
+                        remove_metaped_categories_on_ped(base, rvas, ped, &job.spec.strip_cats);
+                    }
+                    if !job.spec.nearest_npc {
+                        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+                        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+                        reapply_locked_granular_body_morphs(base, rvas);
+                        sync_player_body_skeleton(base, rvas, fat, muscle);
+                    }
+                    let tuck = if read_ped_metaped_type(base, rvas, ped) == 1
+                        && METAPED_SMART_FIT.load(Ordering::Relaxed)
+                    {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    schedule_post_equip_fit_rebind_ex(ped, tuck);
+                }
+                false
+            }
+        }
+    };
+
+    if keep_job {
+        if let Ok(mut g) = PENDING_CUSTOM_CHAR.try_lock() {
+            *g = Some(job);
+            HAS_PENDING_CUSTOM_CHAR.store(true, Ordering::Release);
+        } else {
+            HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
+        }
+    } else {
+        HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
+    }
+}
+
 fn apply_rebind_wardrobe_fit(base: u64, rvas: &RvaTable, nearest_npc: bool) {
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
@@ -43553,6 +44015,7 @@ mod tests {
 
     #[test]
     fn v301_gap_closure_bag_visual_selection_and_diag_defaults() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut rvas = RvaTable::default();
         rvas.metaped_bag_backpack_m = 0x2020_0001;
         rvas.metaped_bag_backpack_f = 0x2020_0002;
@@ -46185,5 +46648,69 @@ mod tests {
         assert!(ped_drawable_vtable_valid(fake_ped.as_ptr() as u64));
         assert_ne!(fake_drawable[0], 0);
         assert_ne!(fake_vtable[0x120 / 8], 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f4_off_thread_health_guard_blocks_non_main_thread_and_caches_safely() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // 1. Lock-free cached_player_health round-trip + invalid-value rejection
+        store_cached_player_health(None);
+        assert_eq!(cached_player_health(), None);
+        store_cached_player_health(Some((175.5, 200.0)));
+        assert_eq!(cached_player_health(), Some((175.5, 200.0)));
+        store_cached_player_health(Some((f32::NAN, 200.0)));
+        assert_eq!(cached_player_health(), None);
+        store_cached_player_health(Some((100.0, 0.0)));
+        assert_eq!(cached_player_health(), None);
+
+        // 2. Pin MAIN_THREAD_TID to this thread and verify a background thread (Input/Present)
+        //    is strictly blocked BEFORE touching `fn_get_ped_health_comp` (0xC0000005 TLS crash fix!)
+        static OFF_THREAD_HC_CALLS: AtomicU32 = AtomicU32::new(0);
+        static OFF_THREAD_HC_PTR: AtomicU64 = AtomicU64::new(0);
+        extern "system" fn mock_tls_sensitive_get_hc(_ped: u64, _create: u8) -> u64 {
+            OFF_THREAD_HC_CALLS.fetch_add(1, Ordering::SeqCst);
+            OFF_THREAD_HC_PTR.load(Ordering::Relaxed)
+        }
+        let mut fake_hc = [0u8; 0x30];
+        fake_hc[0x20..0x24].copy_from_slice(&200.0f32.to_le_bytes());
+        fake_hc[0x24..0x28].copy_from_slice(&175.0f32.to_le_bytes());
+        OFF_THREAD_HC_PTR.store(fake_hc.as_mut_ptr() as u64, Ordering::Relaxed);
+        OFF_THREAD_HC_CALLS.store(0, Ordering::SeqCst);
+
+        let mut hp_rvas = RvaTable::default();
+        hp_rvas.health_comp_cur_off = 0x24;
+        hp_rvas.health_comp_max_off = 0x20;
+        hp_rvas.fn_get_ped_health_comp = mock_tls_sensitive_get_hc as *const () as usize as u64;
+        let fake_ped = [0u64; 4];
+        let ped_addr = fake_ped.as_ptr() as u64;
+
+        let main_tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        MAIN_THREAD_TID.store(main_tid, Ordering::Release);
+
+        // Main thread succeeds cleanly
+        assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((175.0, 200.0)));
+        assert_eq!(OFF_THREAD_HC_CALLS.load(Ordering::SeqCst), 1);
+
+        // Spawned worker thread (simulating F4 Input Polling Thread / Present Thread) MUST NOT
+        // call `mock_tls_sensitive_get_hc` at all!
+        let rvas_clone = hp_rvas.clone();
+        let worker_res = std::thread::spawn(move || {
+            let r0 = read_ped_health(0, &rvas_clone, ped_addr);
+            let r1 = ensure_read_ped_health(0, &rvas_clone, ped_addr);
+            (r0, r1)
+        })
+        .join()
+        .expect("worker thread join");
+        assert_eq!(worker_res, (None, None));
+        assert_eq!(
+            OFF_THREAD_HC_CALLS.load(Ordering::SeqCst),
+            1,
+            "Non-main threads MUST NEVER invoke fn_get_ped_health_comp (RAGE9 TLS 0xC0000005 guard)"
+        );
+
+        MAIN_THREAD_TID.store(0, Ordering::Release);
+        store_cached_player_health(None);
     }
 }

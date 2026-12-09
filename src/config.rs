@@ -2336,6 +2336,17 @@ impl HardwareProfile {
             VramTier::Unknown => F10PictureTarget::KeepUserCurrent,
         }
     }
+
+    /// Hardware + MFG-aware F10 profile chosen by 1-click "Auto-Optimize PC + F10 Settings".
+    pub fn recommended_f10_target_for_cfg(&self, cfg: &BoostConfig) -> F10PictureTarget {
+        match self.recommended_f10_target() {
+            F10PictureTarget::SeriesX1440Quality2xFg if cfg.effective_max_fg_mult(self) >= 3 => {
+                F10PictureTarget::SeriesX1440Balanced3xFg
+            }
+            F10PictureTarget::KeepUserCurrent => F10PictureTarget::SeriesS1440Quality2xFg,
+            other => other,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2824,6 +2835,18 @@ impl BoostConfig {
         self.fsr_auto_exposure = keep_fsr_auto_exp;
         self.amd_inline_small_copies = keep_amd_inline_cp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
+        self.sanitize_guardrails();
+    }
+
+    /// Runs full hardware auto-tuning AND selects the optimal Larp F10 `settings.ini` profile
+    /// (resolution, DLSS/FSR upscaler, Streamline DLSS FG / MFG Unlocker 3x-4x, Reflex Boost,
+    /// texture detail & motion blur) for 1-click F10 compatibility sync.
+    pub fn apply_hardware_auto_tune_with_f10(&mut self, hw: &HardwareProfile) {
+        self.apply_hardware_auto_tune(hw);
+        if hw.supports_ada_builtin_mfg_unlock() {
+            self.mfg_unlocker = true;
+        }
+        self.f10_picture_target = hw.recommended_f10_target_for_cfg(self);
         self.sanitize_guardrails();
     }
 

@@ -7,11 +7,13 @@ macro_rules! tr_noop {
 
 pub mod config;
 pub mod coop;
+pub mod custom_chars;
 pub mod goofy;
 pub mod hook;
 pub mod menu;
 pub mod names;
 pub mod plugins;
+pub mod presets;
 pub mod protag_roster;
 pub mod protag_swap;
 pub mod scripts;
@@ -25,6 +27,9 @@ use std::time::{Duration, Instant};
 
 static TK_WHEEL_CAPTURE: AtomicBool = AtomicBool::new(false);
 static TK_WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
+/// Cached Auto-Load Trainer Preset slot (`0 = OFF`, `1..=5 = Slot #1..#5`, `0xFF = Unloaded`).
+static TRAINER_AUTOLOAD_SLOT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0xFF);
 
 #[cfg(test)]
 pub static TEST_INPUT_LOCK: Mutex<()> = Mutex::new(());
@@ -157,8 +162,69 @@ pub fn save_current_look(
     Ok(resolved_name)
 }
 
+/// Cached Custom Character Packs (`character.json` + sibling `outfits/*.json` + built-in packs).
+static CUSTOM_CHAR_CACHE: OnceLock<Mutex<Option<Vec<custom_chars::CustomCharPack>>>> =
+    OnceLock::new();
+
+/// Lists all discovered Custom Character Packs (cached; call `reload_custom_char_packs()` to rescan disk).
+pub fn custom_char_packs() -> Vec<custom_chars::CustomCharPack> {
+    let lock = CUSTOM_CHAR_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        if let Some(ref list) = *g {
+            return list.clone();
+        }
+        let dir = state_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stuff_dir
+            .clone();
+        let discovered = custom_chars::discover_custom_char_packs(&dir);
+        *g = Some(discovered.clone());
+        return discovered;
+    }
+    vec![custom_chars::builtin_arthur_morgan_pack()]
+}
+
+/// Rescans disk character pack directories (`M0ModMenu\characters\`, `<game_root>\characters\`, etc.)
+/// immediately without restarting the game.
+pub fn reload_custom_char_packs() -> Vec<custom_chars::CustomCharPack> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    let discovered = custom_chars::discover_custom_char_packs(&dir);
+    let lock = CUSTOM_CHAR_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(discovered.clone());
+    }
+    discovered
+}
+
+/// Applies a Custom Character Pack outfit atomically (auto-switches Lucia <-> Jason if needed,
+/// applies base look, equips layer-sorted items, locks physique/height/morphs, and trims conflicts).
+pub fn apply_custom_char_outfit(
+    pack_idx: usize,
+    outfit_idx: usize,
+    nearest_npc: bool,
+) -> Result<(String, custom_chars::CustomCharOutfit), String> {
+    let packs = custom_char_packs();
+    let Some(pack) = packs.get(pack_idx) else {
+        return Err("Custom character pack not found".into());
+    };
+    let Some(outfit) = pack.outfits.get(outfit_idx).cloned() else {
+        return Err("Custom character outfit not found".into());
+    };
+    let Some(spec) = pack.build_apply_spec(outfit_idx, nearest_npc) else {
+        return Err("Could not build custom character spec".into());
+    };
+    let label = spec.label.clone();
+    hook::enqueue_custom_character(spec);
+    Ok((label, outfit))
+}
+
 /// Loads a saved Wardrobe + Body preset JSON and applies all clothing, stacked accessories,
-/// and body physique/morph overrides onto the target ped (`nearest_npc == false` for Player).
+/// and body physique/morph overrides atomically onto the target ped (`nearest_npc == false` for Player).
 pub fn load_and_apply_saved_look(name: &str, nearest_npc: bool) -> Result<SavedOutfit, String> {
     let dir = state_lock()
         .lock()
@@ -168,41 +234,8 @@ pub fn load_and_apply_saved_look(name: &str, nearest_npc: bool) -> Result<SavedO
     let Some(saved) = trainer::load_outfit(&dir, name) else {
         return Err(format!("Saved look '{name}' not found"));
     };
-    if !nearest_npc && saved.outfit_handle != 0 {
-        let _ = hook::enqueue(MainThreadCmd::ApplyPedOutfitHandle(saved.outfit_handle));
-    }
-    if !saved.items.is_empty() {
-        let parts: Vec<SavedMetaPedPart> = saved
-            .items
-            .iter()
-            .map(|&(item_hash, var_hash)| SavedMetaPedPart {
-                category_hash: 0,
-                item_hash,
-                var_hash,
-            })
-            .collect();
-        hook::enqueue_metaped_item_batch(&parts, nearest_npc);
-    }
-    if !nearest_npc {
-        let _ = hook::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
-            fat: saved.body_fat,
-            muscle: saved.body_muscle,
-        });
-        let _ = hook::enqueue(MainThreadCmd::ApplyPedHeightCm(u32::from(
-            saved.body_height_cm.clamp(120, 240),
-        )));
-        let _ = hook::enqueue(MainThreadCmd::SetPlayerScale(saved.player_scale));
-    }
-    let _ = hook::enqueue(MainThreadCmd::ResetAllGranularBodyMorphs { nearest_npc });
-    for &(expr_hash, value) in &saved.granular_morphs {
-        if expr_hash != 0 {
-            let _ = hook::enqueue(MainThreadCmd::SetGranularBodyMorph {
-                expr_hash,
-                value,
-                nearest_npc,
-            });
-        }
-    }
+    let spec = custom_chars::spec_from_saved_outfit(&saved, nearest_npc);
+    hook::enqueue_custom_character(spec);
     Ok(saved)
 }
 
@@ -218,6 +251,91 @@ pub fn delete_saved_look(name: &str) -> Result<String, String> {
     } else {
         Err(format!("Could not delete '{name}'"))
     }
+}
+
+/// Returns `true` once the game has spawned a live player `CPed*` in the world (`tick >= 90`).
+#[inline]
+pub fn live_player_ready() -> bool {
+    hook::live_player_ready()
+}
+
+/// Returns the configured Auto-Load Trainer Preset slot (`0 = OFF`, `1..=5 = Slot #1..#5`).
+pub fn trainer_autoload_slot() -> u8 {
+    let cached = TRAINER_AUTOLOAD_SLOT.load(Ordering::Acquire);
+    if cached != 0xFF {
+        return cached;
+    }
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    let loaded = presets::load_autoload_slot(&dir);
+    TRAINER_AUTOLOAD_SLOT.store(loaded, Ordering::Release);
+    loaded
+}
+
+/// Persists the Auto-Load Trainer Preset slot (`0 = OFF`, `1..=5 = Slot #1..#5`) to `Presets\autoload.json`.
+pub fn set_trainer_autoload_slot(slot: u8) -> Result<u8, String> {
+    let clamped = if slot <= presets::TRAINER_PRESET_SLOTS as u8 {
+        slot
+    } else {
+        0
+    };
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    presets::save_autoload_slot(&dir, clamped)
+        .map_err(|e| format!("Save auto-load slot failed: {e}"))?;
+    TRAINER_AUTOLOAD_SLOT.store(clamped, Ordering::Release);
+    Ok(clamped)
+}
+
+/// Returns summaries for all 5 persistent Trainer Settings preset slots (`M0ModMenu\trainer\Presets\`).
+pub fn trainer_preset_summaries() -> [Option<presets::TrainerPresetSummary>; presets::TRAINER_PRESET_SLOTS] {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    presets::list_trainer_preset_summaries(&dir)
+}
+
+/// Saves a full Trainer Settings preset snapshot into `M0ModMenu\trainer\Presets\slot_{slot}.json`.
+pub fn save_trainer_preset_slot(slot: u8, preset: &presets::TrainerPreset) -> Result<(), String> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    presets::save_trainer_preset(&dir, slot, preset)
+        .map_err(|e| format!("Save preset slot #{slot} failed: {e}"))
+}
+
+/// Loads a saved Trainer Settings preset snapshot from `M0ModMenu\trainer\Presets\slot_{slot}.json`.
+pub fn load_trainer_preset_slot(slot: u8) -> Option<presets::TrainerPreset> {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    presets::load_trainer_preset(&dir, slot)
+}
+
+/// Deletes a saved Trainer Settings preset slot (clearing Auto-Load if it pointed to that slot).
+pub fn delete_trainer_preset_slot(slot: u8) -> bool {
+    let dir = state_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .stuff_dir
+        .clone();
+    let ok = presets::delete_trainer_preset(&dir, slot);
+    if ok && TRAINER_AUTOLOAD_SLOT.load(Ordering::Acquire) == slot {
+        TRAINER_AUTOLOAD_SLOT.store(0, Ordering::Release);
+    }
+    ok
 }
 
 /// Returns live-scanned story MetaPed outfits when attached, merged with external `names.json` outfits.
@@ -400,7 +518,9 @@ fn log_trainer_once(msg: &str) {
 fn state_lock() -> &'static Mutex<EngineState> {
     STATE.get_or_init(|| {
         let dir = config::resolve_stuff_dir();
-        let _ = names::reload(&dir);
+        if names::stats() == (0, 0, 0, 0) {
+            let _ = names::reload(&dir);
+        }
         let rvas = RvaTable::load(&dir);
         let locations = names::locations();
         let bookmarks = trainer::load_favourites(&dir);
@@ -435,6 +555,7 @@ pub fn init(trainer_dir: PathBuf) {
     let _ = std::fs::create_dir_all(&trainer_dir);
     config::set_stuff_dir(trainer_dir.clone());
     protag_swap::init(&trainer_dir);
+    TRAINER_AUTOLOAD_SLOT.store(presets::load_autoload_slot(&trainer_dir), Ordering::Release);
     {
         let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.stuff_dir = trainer_dir.clone();
@@ -672,8 +793,12 @@ pub fn poll_telemetry_if_due() {
         (st.title_base, st.rvas.clone())
     };
     let wt = trainer::poll_world_telemetry(base, &rvas);
+    // NEVER invoke GTA VI's `get_ped_health_comp` from the Input Polling Thread (`F4`) or
+    // D3D12 Present Thread: its lazy allocator (`create=1` -> `0x0052a0ba`) dereferences RAGE9 TLS
+    // `gs:[0x58]`, which is NULL on non-engine threads (instant `0xC0000005` / `exit -1073741819`).
+    // Read the lock-free snapshot refreshed strictly on GTA VI's main simulation thread instead.
     let hp = if wt.ped_ptr > 0x10000 {
-        hook::ensure_read_ped_health(base, &rvas, wt.ped_ptr)
+        hook::cached_player_health()
     } else {
         None
     };

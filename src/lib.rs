@@ -324,11 +324,12 @@ fn run_deferred_io(io: DeferredIo) {
             }
         }
         DeferredIo::SyncLarpFiles(cfg, hw) => {
+            let _ = cfg.save(&stuff_dir);
             let res = injector::sync_to_larp_files(&cfg, &hw);
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             match res {
                 Ok(what) => {
-                    rt.menu.push_toast(format!("Synced -> {what} (active on next launch!)"), true);
+                    rt.menu.push_toast(format!("Synced -> {what} (Apply & Restart Larp!)"), true);
                 }
                 Err(e) => rt.menu.push_toast(format!("Sync failed: {e}"), false),
             }
@@ -1259,9 +1260,40 @@ fn input_poll_loop() {
     let mut prev_pad_buttons: u16 = 0;
     let mut last_xinput_probe = Instant::now() - Duration::from_secs(2);
     let mut connected_slot: Option<u32> = None;
+    let mut trainer_autoload_done = false;
+    let mut last_autoload_probe = Instant::now() - Duration::from_secs(2);
 
     while !STOP_INPUT.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8));
+
+        // Auto-load saved Trainer Preset ONCE per live session as soon as the player spawns into
+        // the world (runs even when HUD is off, menu is closed, or user Alt-Tabbed during load!).
+        if last_autoload_probe.elapsed() >= Duration::from_secs(1) {
+            last_autoload_probe = Instant::now();
+            if !m0_trainer_engine::live_player_ready() {
+                trainer_autoload_done = false;
+            } else if !trainer_autoload_done {
+                let slot = m0_trainer_engine::trainer_autoload_slot();
+                if (1..=m0_trainer_engine::presets::TRAINER_PRESET_SLOTS as u8).contains(&slot) {
+                    trainer_autoload_done = true;
+                    if let Some(preset) = m0_trainer_engine::load_trainer_preset_slot(slot) {
+                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        let active = trainer_ui::apply_trainer_preset(&mut rt.menu.trainer, &preset);
+                        rt.menu.push_toast(
+                            format!(
+                                "Auto-loaded Trainer Preset #{slot} ({active} option{} ON)",
+                                if active == 1 { "" } else { "s" }
+                            ),
+                            true,
+                        );
+                        rt.menu.rebuild_items();
+                        rt.menu.dirty_ui = true;
+                        sync_mirrors(&rt.menu);
+                    }
+                }
+            }
+        }
+
         if !is_our_process_foreground() {
             prev_open_down = false;
             prev_f4_down = false;

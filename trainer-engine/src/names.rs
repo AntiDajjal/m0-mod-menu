@@ -2092,7 +2092,7 @@ fn parse_tattoos_section(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug)]
-enum JsonValue {
+pub(crate) enum JsonValue {
     Null,
     Bool(bool),
     Number(f64),
@@ -2101,7 +2101,7 @@ enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
-struct JsonParser<'a> {
+pub(crate) struct JsonParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -2111,7 +2111,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     const MAX_DEPTH: usize = 32;
 
-    fn new(src: &'a str) -> Self {
+    pub(crate) fn new(src: &'a str) -> Self {
         Self {
             src,
             bytes: src.as_bytes(),
@@ -2120,7 +2120,7 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn parse(&mut self) -> Option<JsonValue> {
+    pub(crate) fn parse(&mut self) -> Option<JsonValue> {
         self.skip_ws();
         let val = self.parse_value()?;
         self.skip_ws();

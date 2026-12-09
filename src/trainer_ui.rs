@@ -747,6 +747,14 @@ pub enum TrainerAction {
     RemoveActiveTattooZone,
     RemoveAllTattoosNow,
     EquippedPartAction(u32, u32),
+    ApplyCustomCharOutfit(usize, usize),
+    ReloadCustomCharPacks,
+    RestoreOriginalFromCustomChar,
+    CycleTrainerAutoloadSlot,
+    QuickSaveAutoloadSlot1,
+    LoadTrainerPresetSlot(u8),
+    SaveTrainerPresetSlot(u8),
+    ApplyImmortalFreeroamPreset,
 }
 
 fn act(a: TrainerAction) -> ItemAction {
@@ -2138,6 +2146,328 @@ fn manifest_cursed_veh_btn(
     }
 }
 
+/// Captures all active persistent trainer toggles, multipliers, world settings, wardrobe fit,
+/// Full Body Clothes mode & body sculpting overrides into a `TrainerPreset` snapshot.
+pub fn capture_trainer_preset(tr: &TrainerUiState, name: impl Into<String>) -> eng::presets::TrainerPreset {
+    let mut morphs: Vec<(u32, f32)> = tr
+        .body_morph_values
+        .iter()
+        .filter(|&(&h, &v)| h != 0 && v.is_finite() && v.abs() >= 0.005)
+        .map(|(&h, &v)| (h, v))
+        .collect();
+    morphs.sort_by_key(|&(h, _)| h);
+
+    eng::presets::TrainerPreset {
+        schema_version: 1,
+        name: name.into(),
+        loop_mask: hook::active_loop_mask() & eng::presets::PERSISTABLE_LOOP_MASK,
+        loop_mask_ex: hook::active_loop_mask_ex() & eng::presets::PERSISTABLE_LOOP_EX_MASK,
+        player_scale_idx: tr.player_scale_idx.min(PLAYER_SCALES.len() - 1),
+        veh_power_idx: tr.veh_power_idx.min(VEH_POWER_MULTS.len() - 1),
+        wep_dmg_idx: tr.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1),
+        fun_gun_idx: tr.fun_gun_idx.min(eng::FUN_GUN_MODES.len().saturating_sub(1)),
+        veh_warp_in: tr.veh_warp_in,
+        veh_keep_prev: tr.veh_keep_prev,
+        veh_ghost_preview: tr.veh_ghost_preview,
+        veh_ice_drift: tr.veh_ice_drift,
+        reveal_map: tr.reveal_map,
+        clock_hour: tr.clock_hour.rem_euclid(24),
+        freeze_clock: tr.freeze_clock,
+        weather_idx: tr.weather_idx,
+        weather_lock: tr.weather_lock,
+        sky_idx: tr.sky_idx.min(eng::SKY_COLOR_PRESETS.len() - 1),
+        wind_idx: tr.wind_idx.min(WIND_VALS.len() - 1),
+        timescale_idx: tr.timescale_idx.min(TIMESCALE_VALS.len() - 1),
+        gravity_idx: tr.gravity_idx.min(GRAVITY_VALS.len() - 1),
+        sea_idx: tr.sea_idx.min(SEA_FLOOD_VALS.len() - 1),
+        rainbo_traffic: tr.rainbo_traffic,
+        rainbo_peds_on: tr.rainbo_peds_on,
+        rainbo_outfits_on: tr.rainbo_outfits_on,
+        rainbo_sky_on: tr.rainbo_sky_on,
+        rainbo_colors_on: tr.rainbo_colors_on,
+        burka_style: hook::burka_mode_style(),
+        burka_scope: hook::burka_mode_scope(),
+        wardrobe_gender_idx: tr.wardrobe_gender_idx.min(WARDROBE_GENDERS.len() - 1),
+        wardrobe_live_preview: tr.wardrobe_live_preview,
+        wardrobe_smart_fit: tr.wardrobe_smart_fit,
+        wardrobe_jacket_layer: tr.wardrobe_jacket_layer,
+        body_fat: tr.body_fat,
+        body_muscle: tr.body_muscle,
+        body_muscle_def: tr.body_muscle_def,
+        body_height_cm: tr.body_height_cm.clamp(120, 240),
+        body_scale: tr.body_scale,
+        body_morphs: morphs,
+    }
+    .sanitized()
+}
+
+/// Applies a saved `TrainerPreset` atomically across BOTH `m0_trainer_engine` (loops, multipliers,
+/// and side-effect `MainThreadCmd`s) AND `TrainerUiState`, returning the number of enabled options.
+pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::TrainerPreset) -> usize {
+    let s = preset.sanitized();
+
+    // 1. Sync persistable LOOP_MASK and LOOP_MASK_EX bitflags cleanly without touching ephemeral flags.
+    let mut bit = 1u64;
+    for _ in 0..64 {
+        if (eng::presets::PERSISTABLE_LOOP_MASK & bit) != 0 {
+            eng::set_loop(bit, (s.loop_mask & bit) != 0);
+        }
+        if (eng::presets::PERSISTABLE_LOOP_EX_MASK & bit) != 0 {
+            eng::set_loop_ex(bit, (s.loop_mask_ex & bit) != 0);
+        }
+        bit = bit.wrapping_shl(1);
+    }
+
+    let has = |b: u64| (s.loop_mask & b) != 0;
+    let has_ex = |b: u64| (s.loop_mask_ex & b) != 0;
+
+    // 2. Player & QoL side-effect commands.
+    if has(hook::LOOP_NEVER_WANTED) {
+        tr.wanted_level = 0;
+        eng::enqueue(MainThreadCmd::ClearWantedIfActive);
+    }
+    eng::enqueue(MainThreadCmd::SetPedNoRagdoll(has(hook::LOOP_NO_RAGDOLL)));
+    eng::enqueue(MainThreadCmd::SetNoHitReactions(has_ex(hook::LOOP_EX_NO_HIT_REACTIONS)));
+    eng::enqueue(MainThreadCmd::SetSeatbelt(has(hook::LOOP_SEATBELT)));
+    eng::enqueue(MainThreadCmd::SetPlayerInvisible(has(hook::LOOP_INVISIBLE)));
+    eng::enqueue(MainThreadCmd::SetIgnoredByAll(has(hook::LOOP_IGNORED_BY_ALL)));
+    eng::set_telekinesis_wheel_capture(has_ex(hook::LOOP_EX_TELEKINESIS));
+    eng::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(has_ex(
+        hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER,
+    )));
+    eng::enqueue(MainThreadCmd::SetUnlockCashCaps(has_ex(
+        hook::LOOP_EX_UNLOCK_CASH_CAPS,
+    )));
+    eng::enqueue(MainThreadCmd::SetDisableCloneKey(has_ex(
+        hook::LOOP_EX_DISABLE_CLONE_KEY,
+    )));
+    eng::enqueue(MainThreadCmd::SetDisableVehicleTracker(has_ex(
+        hook::LOOP_EX_DISABLE_TRACKER,
+    )));
+
+    // 3. Player Scale, Vehicle Power, Weapon Damage & Fun Gun multipliers.
+    let prev_scale_idx = tr.player_scale_idx;
+    tr.player_scale_idx = s.player_scale_idx.min(PLAYER_SCALES.len() - 1);
+    let p_scale = PLAYER_SCALES[tr.player_scale_idx];
+    let p_scale_on = (p_scale - 1.0).abs() > 0.01;
+    eng::set_loop_ex(hook::LOOP_EX_PLAYER_SCALE, p_scale_on);
+    if p_scale_on || prev_scale_idx != tr.player_scale_idx {
+        eng::enqueue(MainThreadCmd::SetPlayerScale(p_scale));
+    }
+
+    tr.veh_warp_in = s.veh_warp_in;
+    tr.veh_keep_prev = s.veh_keep_prev;
+    tr.veh_ghost_preview = s.veh_ghost_preview;
+    if !tr.veh_ghost_preview {
+        eng::enqueue(MainThreadCmd::ClearGhostVehiclePreview);
+    }
+    let prev_ice = tr.veh_ice_drift;
+    tr.veh_ice_drift = s.veh_ice_drift;
+    if tr.veh_ice_drift || prev_ice {
+        eng::enqueue(MainThreadCmd::SetVehicleDriftMode(tr.veh_ice_drift));
+        eng::enqueue(MainThreadCmd::SetVehicleGripMult(if tr.veh_ice_drift {
+            0.25
+        } else {
+            1.0
+        }));
+    }
+
+    eng::enqueue(MainThreadCmd::SetVehicleGodMode(has(hook::LOOP_VEH_GOD)));
+    if has(hook::LOOP_VEH_RAINBOW_NEON) {
+        eng::enqueue(MainThreadCmd::SetVehicleNeonEnabled(true));
+    }
+    tr.veh_power_idx = s.veh_power_idx.min(VEH_POWER_MULTS.len() - 1);
+    let vp = VEH_POWER_MULTS[tr.veh_power_idx];
+    hook::set_veh_power_mult(vp);
+    eng::set_loop(hook::LOOP_VEH_POWER, vp > 1.05);
+
+    eng::enqueue(MainThreadCmd::SetWeaponInfAmmo(has(hook::LOOP_INF_AMMO)));
+    eng::enqueue(MainThreadCmd::SetWeaponNoReload(has(hook::LOOP_NO_RELOAD)));
+    eng::enqueue(MainThreadCmd::SetOneHitKill(has(hook::LOOP_ONE_HIT_KILL)));
+    eng::enqueue(MainThreadCmd::SetWeaponNeverDegrade(has(
+        hook::LOOP_NO_WEP_DEGRADATION,
+    )));
+    tr.wep_dmg_idx = s.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1);
+    let wd = WEP_DMG_MULTS[tr.wep_dmg_idx];
+    hook::set_weapon_damage_mult(wd);
+    eng::set_loop(hook::LOOP_DAMAGE_MULT, wd > 1.05);
+    eng::enqueue(MainThreadCmd::SetDamageMult(wd));
+
+    tr.fun_gun_idx = s.fun_gun_idx.min(eng::FUN_GUN_MODES.len().saturating_sub(1));
+    hook::set_fun_gun_mode(tr.fun_gun_idx as u32);
+    eng::set_loop(hook::LOOP_FUN_GUN, tr.fun_gun_idx != 0);
+
+    // 4. World, Clock, Weather, Sky, Wind, Physics, Density & Rainbomizer.
+    let prev_reveal = tr.reveal_map;
+    tr.reveal_map = s.reveal_map;
+    if tr.reveal_map || prev_reveal {
+        eng::enqueue(MainThreadCmd::SetRevealFullMap(tr.reveal_map));
+    }
+    let prev_freeze_clock = tr.freeze_clock;
+    tr.clock_hour = s.clock_hour.rem_euclid(24);
+    tr.freeze_clock = s.freeze_clock;
+    if tr.freeze_clock {
+        eng::enqueue(MainThreadCmd::SetClockTime {
+            hour: tr.clock_hour,
+            minute: 0,
+            second: 0,
+        });
+        eng::enqueue(MainThreadCmd::SetClockPaused(true));
+    } else if prev_freeze_clock {
+        eng::enqueue(MainThreadCmd::SetClockPaused(false));
+    }
+    let prev_wlock = tr.weather_lock;
+    tr.weather_idx = s.weather_idx;
+    tr.weather_lock = s.weather_lock;
+    if tr.weather_lock || prev_wlock {
+        let weathers = eng::weathers();
+        let id = weathers
+            .get(tr.weather_idx)
+            .map(|w| w.id)
+            .unwrap_or(tr.weather_idx as i32);
+        eng::enqueue(MainThreadCmd::ForceWeather {
+            prev: id,
+            next: id,
+            interp: 0.0,
+            lock: tr.weather_lock,
+        });
+    }
+    let prev_sky = tr.sky_idx;
+    tr.sky_idx = s.sky_idx.min(eng::SKY_COLOR_PRESETS.len() - 1);
+    if tr.sky_idx != 0 || prev_sky != 0 {
+        match eng::SKY_COLOR_PRESETS[tr.sky_idx].1 {
+            Some(c) => {
+                eng::enqueue(MainThreadCmd::SetSkyColor {
+                    enabled: true,
+                    rgb: c,
+                });
+            }
+            None => {
+                eng::enqueue(MainThreadCmd::SetSkyColor {
+                    enabled: false,
+                    rgb: [1.0, 1.0, 1.0],
+                });
+            }
+        }
+    }
+    let prev_wind = tr.wind_idx;
+    tr.wind_idx = s.wind_idx.min(WIND_VALS.len() - 1);
+    if tr.wind_idx != 0 || prev_wind != 0 {
+        eng::enqueue(MainThreadCmd::SetWindSpeed(WIND_VALS[tr.wind_idx].1));
+    }
+    let prev_ts = tr.timescale_idx;
+    tr.timescale_idx = s.timescale_idx.min(TIMESCALE_VALS.len() - 1);
+    if tr.timescale_idx != 0 || prev_ts != 0 {
+        eng::enqueue(MainThreadCmd::SetTimeScale(TIMESCALE_VALS[tr.timescale_idx].1));
+    }
+    let prev_grav = tr.gravity_idx;
+    tr.gravity_idx = s.gravity_idx.min(GRAVITY_VALS.len() - 1);
+    if tr.gravity_idx != 0 || prev_grav != 0 {
+        eng::enqueue(MainThreadCmd::SetWorldGravity(GRAVITY_VALS[tr.gravity_idx].1));
+    }
+    let prev_sea = tr.sea_idx;
+    tr.sea_idx = s.sea_idx.min(SEA_FLOOD_VALS.len() - 1);
+    if tr.sea_idx != 0 || prev_sea != 0 {
+        match SEA_FLOOD_VALS[tr.sea_idx].1 {
+            Some(off) => {
+                eng::enqueue(MainThreadCmd::SetSeaLevelOffset(off));
+            }
+            None => {
+                eng::enqueue(MainThreadCmd::ResetWaterAndSeaLevel);
+            }
+        }
+    }
+    if !has_ex(hook::LOOP_EX_DISABLE_TRAFFIC) {
+        eng::enqueue(MainThreadCmd::SetVehDensity(1.0));
+    }
+    if !has_ex(hook::LOOP_EX_DISABLE_NPCS) {
+        eng::enqueue(MainThreadCmd::SetPedDensity(1.0));
+    }
+
+    let prev_rt = tr.rainbo_traffic || tr.rainbo_colors_on;
+    tr.rainbo_traffic = s.rainbo_traffic;
+    tr.rainbo_colors_on = s.rainbo_colors_on;
+    let want_rt = tr.rainbo_traffic || tr.rainbo_colors_on;
+    if want_rt || prev_rt {
+        eng::enqueue(MainThreadCmd::SetRainbomizerTraffic {
+            enabled: want_rt,
+            include_all: true,
+        });
+        eng::enqueue(MainThreadCmd::SetRainbomizerTrafficColors(want_rt));
+    }
+    let prev_rp = tr.rainbo_peds_on;
+    tr.rainbo_peds_on = s.rainbo_peds_on;
+    if tr.rainbo_peds_on || prev_rp {
+        eng::enqueue(MainThreadCmd::SetRainbomizerPeds {
+            enabled: tr.rainbo_peds_on,
+            include_animals: true,
+        });
+    }
+    let prev_ro = tr.rainbo_outfits_on;
+    tr.rainbo_outfits_on = s.rainbo_outfits_on;
+    if tr.rainbo_outfits_on || prev_ro {
+        eng::enqueue(MainThreadCmd::SetRainbomizerNpcOutfits(tr.rainbo_outfits_on));
+    }
+    let prev_rs = tr.rainbo_sky_on;
+    tr.rainbo_sky_on = s.rainbo_sky_on;
+    if tr.rainbo_sky_on || prev_rs {
+        eng::enqueue(MainThreadCmd::SetRainbomizerSky(tr.rainbo_sky_on));
+    }
+
+    // 5. Full Body Clothes Mod & Wardrobe Smart-Fit settings.
+    hook::set_burka_mode_style(s.burka_style);
+    hook::set_burka_mode_scope(s.burka_scope);
+    if has_ex(hook::LOOP_EX_BURKA_MODE) {
+        eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
+        eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
+    }
+    tr.wardrobe_gender_idx = s.wardrobe_gender_idx.min(WARDROBE_GENDERS.len() - 1);
+    tr.wardrobe_live_preview = s.wardrobe_live_preview;
+    tr.wardrobe_smart_fit = s.wardrobe_smart_fit;
+    tr.wardrobe_jacket_layer = s.wardrobe_jacket_layer;
+    eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
+        smart_fit: tr.wardrobe_smart_fit,
+        jacket_layer_over_top: tr.wardrobe_jacket_layer,
+        allow_cross_gender: tr.wardrobe_gender_idx != 0,
+    });
+
+    // 6. Physique & granular body morphs (only touched when the preset saved custom body edits!).
+    if s.has_custom_physique() {
+        tr.body_fat = s.body_fat;
+        tr.body_muscle = s.body_muscle;
+        tr.body_muscle_def = s.body_muscle_def;
+        tr.body_height_cm = s.body_height_cm.clamp(120, 240);
+        tr.body_scale = s.body_scale;
+        tr.body_morph_values.clear();
+        for &(h, v) in &s.body_morphs {
+            tr.body_morph_values.insert(h, v);
+        }
+        eng::enqueue(MainThreadCmd::ResetAllGranularBodyMorphs { nearest_npc: false });
+        eng::enqueue(MainThreadCmd::ApplyBodyFatMuscle {
+            fat: tr.body_fat,
+            muscle: tr.body_muscle,
+        });
+        if tr.body_muscle_def > 0.005 {
+            eng::enqueue(MainThreadCmd::SetBodyMuscleDefinition(tr.body_muscle_def));
+        }
+        eng::enqueue(MainThreadCmd::ApplyPedHeightCm(u32::from(tr.body_height_cm)));
+        if let Some(sc) =
+            eng::custom_chars::effective_override_scale(tr.body_height_cm, tr.body_scale)
+        {
+            eng::enqueue(MainThreadCmd::SetPlayerScale(sc));
+        }
+        for &(expr_hash, value) in &s.body_morphs {
+            eng::enqueue(MainThreadCmd::SetGranularBodyMorph {
+                expr_hash,
+                value,
+                nearest_npc: false,
+            });
+        }
+    }
+
+    s.active_toggle_count()
+}
+
 pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem> {
     let st = eng::status();
 
@@ -2147,6 +2477,9 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let v_on = vehicle_active_count();
             let w_on = weapon_active_count();
             let cash_cap = eng::is_loop_ex(hook::LOOP_EX_UNLOCK_CASH_CAPS);
+            let auto_slot = eng::trainer_autoload_slot();
+            let preset_sums = eng::trainer_preset_summaries();
+            let saved_preset_cnt = preset_sums.iter().filter(|s| s.is_some()).count();
 
             let mut rows = Vec::new();
             rows.push(if p_on > 0 {
@@ -2207,6 +2540,23 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 ApplyMode::LiveInstant,
                 "Transform into Bengal Tiger, Panthers, Alligators, Sharks, Dogs & Eagles",
                 "Smooth camera controls, Sprint [Shift/A], Jump [Space/X], Bite [F/LMB] & live wildlife photos.",
+            ));
+
+            let (pr_badge, pr_ok) = if auto_slot > 0 {
+                (format!("AUTO #{auto_slot}"), true)
+            } else if saved_preset_cnt > 0 {
+                (format!("{saved_preset_cnt} SAVED"), true)
+            } else {
+                ("5 SLOTS".into(), false)
+            };
+            rows.push(MenuItem::submenu_badge(
+                "Trainer Presets & Auto-Load",
+                SubmenuId::TrainerPresets,
+                pr_badge,
+                pr_ok,
+                ApplyMode::Action,
+                "Save all active trainer toggles into 5 slots & Auto-Load on game launch!",
+                "Never manually re-toggle God Mode, Never Wanted, Inf Ammo, Veh God, etc. every launch.",
             ));
 
             let (goofy_badge, goofy_ok) = goofy_active_badge();
@@ -2375,6 +2725,123 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 ApplyMode::Action,
                 "Cleanly disables every active loop & restores defaults",
                 "Safe 1-click return to stock gameplay physics, weather, and flags.",
+            ));
+            rows
+        }
+
+        SubmenuId::TrainerPresets => {
+            let auto_slot = eng::trainer_autoload_slot();
+            let summaries = eng::trainer_preset_summaries();
+            let cur_snap = capture_trainer_preset(tr, "Current");
+            let cur_on = cur_snap.active_toggle_count();
+            let auto_lbl = if auto_slot == 0 {
+                "OFF".to_owned()
+            } else if let Some(ref s) = summaries[(auto_slot - 1) as usize] {
+                format!("Slot #{auto_slot} ({} ON)", s.active_count)
+            } else {
+                format!("Slot #{auto_slot} (Empty)")
+            };
+
+            let mut rows = vec![
+                MenuItem::status(
+                    "Active Trainer Toggles",
+                    format!(
+                        "{cur_on} ON  •  AUTO: {}",
+                        if auto_slot == 0 {
+                            "OFF".to_owned()
+                        } else {
+                            format!("#{auto_slot}")
+                        }
+                    ),
+                    cur_on > 0 || auto_slot > 0,
+                    "Saves Player, Vehicle, Weapon, World, Full Body Clothes & Physique settings",
+                    format!(
+                        "Currently active: {} • Stored in M0ModMenu\\trainer\\Presets\\.",
+                        cur_snap.preview_tags()
+                    ),
+                ),
+                MenuItem::value(
+                    "Auto-Load on Game Launch",
+                    auto_lbl,
+                    act(TrainerAction::CycleTrainerAutoloadSlot),
+                    ApplyMode::LiveInstant,
+                    "Automatically applies the chosen slot once you load into the world!",
+                    "Runs automatically even if HUD is off or you never open F4 — excludes unsafe traps like FreeCam.",
+                ),
+                MenuItem::action_btn(
+                    "Quick-Save & Auto-Load on Launch (Slot #1)",
+                    act(TrainerAction::QuickSaveAutoloadSlot1),
+                    ApplyMode::Action,
+                    "1-click: saves all active trainer options -> Slot #1 & enables Auto-Load!",
+                    format!("Captures all {cur_on} active option(s) into Slot #1 — toggle your favorites once, press Enter here, done forever."),
+                ),
+                MenuItem::divider("LOAD SAVED TRAINER PRESET (5 SLOTS)"),
+            ];
+
+            for i in 0..eng::presets::TRAINER_PRESET_SLOTS {
+                let slot = (i + 1) as u8;
+                let is_auto = auto_slot == slot;
+                match &summaries[i] {
+                    Some(sum) => {
+                        let badge = if is_auto {
+                            format!("{} ON • AUTO", sum.active_count)
+                        } else {
+                            format!("{} ON • Enter=Load", sum.active_count)
+                        };
+                        rows.push(MenuItem::value(
+                            &format!("Load Preset Slot #{slot}"),
+                            badge,
+                            act(TrainerAction::LoadTrainerPresetSlot(slot)),
+                            ApplyMode::Action,
+                            "Press Enter/Right to apply all saved toggles • Press Left to delete slot",
+                            format!("Saved: {} • File: Presets\\slot_{slot}.json", sum.preview),
+                        ));
+                    }
+                    None => {
+                        rows.push(MenuItem::value(
+                            &format!("Load Preset Slot #{slot}"),
+                            "EMPTY",
+                            act(TrainerAction::LoadTrainerPresetSlot(slot)),
+                            ApplyMode::Action,
+                            "No preset saved in this slot yet — save below first",
+                            format!("Use 'Save Current -> Slot #{slot}' below to store your toggles."),
+                        ));
+                    }
+                }
+            }
+
+            rows.push(MenuItem::divider("SAVE CURRENT SETTINGS TO SLOT"));
+            for i in 0..eng::presets::TRAINER_PRESET_SLOTS {
+                let slot = (i + 1) as u8;
+                let overwrite_hint = if summaries[i].is_some() {
+                    "Overwrite"
+                } else {
+                    "Empty"
+                };
+                rows.push(MenuItem::value(
+                    &format!("Save Current Settings -> Slot #{slot}"),
+                    format!("{cur_on} ON • {overwrite_hint}"),
+                    act(TrainerAction::SaveTrainerPresetSlot(slot)),
+                    ApplyMode::Action,
+                    "Snapshots all active Player, Vehicle, Weapon, World & QoL toggles to disk",
+                    format!("Writes M0ModMenu\\trainer\\Presets\\slot_{slot}.json (survives restarts & updates)."),
+                ));
+            }
+
+            rows.push(MenuItem::divider("BUILT-IN STARTER PRESETS"));
+            rows.push(MenuItem::action_btn(
+                "Immortal Free-Roam Pack (17 QoL Toggles)",
+                act(TrainerAction::ApplyImmortalFreeroamPreset),
+                ApplyMode::Action,
+                "God Mode, Never Wanted, Inf Stamina/Ammo/Fuel, No Reload/Ragdoll, Veh God & Auto-Repair",
+                "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $2B Cash Cap — save to Slot #1 after!",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Reset All Active Toggles (Vanilla)",
+                act(TrainerAction::ResetAllVanilla),
+                ApplyMode::Action,
+                "Turns off every active toggle cleanly without deleting your saved preset slots",
+                "Instant vanilla state.",
             ));
             rows
         }
@@ -3758,6 +4225,14 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
 
             let l_roster_cnt = ps::roster(0).len().saturating_sub(1);
             let j_roster_cnt = ps::roster(1).len().saturating_sub(1);
+            let custom_packs = eng::custom_char_packs();
+            let custom_badge = if let Some(first) = custom_packs.first()
+                && custom_packs.len() == 1
+            {
+                format!("{} ({})", first.name.to_ascii_uppercase(), first.outfits.len())
+            } else {
+                format!("{} PACKS", custom_packs.len())
+            };
 
             vec![
                 MenuItem::toggle(
@@ -3767,6 +4242,15 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ApplyMode::LiveInstant,
                     "Master switch — OFF restores both leads to vanilla immediately",
                     "Alpha 2.0 engine w/ self-identity guard, early streaming, fit rebind & zero F5 conflict.",
+                ),
+                MenuItem::submenu_badge(
+                    "Custom Characters",
+                    SubmenuId::TrainerCustomChars,
+                    custom_badge,
+                    !custom_packs.is_empty(),
+                    ApplyMode::Action,
+                    "Play drop-in Custom Character Packs (Arthur Morgan + your characters\\ packs!)",
+                    "Auto-switches rig if needed, equips layer-sorted clothes & locks physique/morphs.",
                 ),
                 MenuItem::divider("LUCIA"),
                 MenuItem::value(
@@ -3961,6 +4445,89 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ));
                 }
             }
+            rows
+        }
+
+        SubmenuId::TrainerCustomChars => {
+            let packs = eng::custom_char_packs();
+            let total_outfits: usize = packs.iter().map(|p| p.outfits.len()).sum();
+            let busy = hook::custom_char_apply_busy();
+            let status_badge = if busy {
+                "APPLYING...".to_owned()
+            } else {
+                format!(
+                    "{} • {} PACK{} • {} OUTFITS",
+                    active_metaped_gender_label(tr),
+                    packs.len(),
+                    if packs.len() == 1 { "" } else { "S" },
+                    total_outfits
+                )
+            };
+
+            let mut rows = vec![MenuItem::status(
+                "Custom Character Loader",
+                status_badge,
+                !packs.is_empty(),
+                "Scans M0ModMenu\\characters\\ & <GameRoot>\\characters\\ for character.json packs",
+                "Auto-switches Lucia <-> Jason rig if needed, fixes layer order, trims overlapping shoes/beards & locks height/morphs.",
+            )];
+
+            for (p_idx, pack) in packs.iter().enumerate() {
+                let rig_lbl = match pack.rig_mp_type {
+                    0 => "JASON RIG [M]",
+                    1 => "LUCIA RIG [F]",
+                    _ => "ANY RIG",
+                };
+                rows.push(MenuItem::divider(&format!(
+                    "{}  •  {}  •  TIER {}  •  {}",
+                    pack.name.to_ascii_uppercase(),
+                    rig_lbl,
+                    pack.tier,
+                    pack.source_tag
+                )));
+
+                for (o_idx, outfit) in pack.outfits.iter().enumerate() {
+                    let badge = if o_idx == 0 {
+                        format!("DEFAULT • {} ITEMS", outfit.items.len())
+                    } else {
+                        format!("{} ITEMS • {}cm", outfit.items.len(), outfit.body_height_cm)
+                    };
+                    let detail = format!(
+                        "{} v{} by {} • Height: {} cm • Fat {:+.2} / Muscle {:+.2} • {} morphs • Enter applies (auto-switches rig if needed).",
+                        pack.name,
+                        pack.version,
+                        pack.author,
+                        outfit.body_height_cm,
+                        outfit.body_fat,
+                        outfit.body_muscle,
+                        outfit.granular_morphs.len(),
+                    );
+                    rows.push(MenuItem::value(
+                        &format!("{} — {}", pack.name, outfit.name),
+                        badge,
+                        act(TrainerAction::ApplyCustomCharOutfit(p_idx, o_idx)),
+                        ApplyMode::Action,
+                        "Press Enter to equip character outfit, physique & morphs cleanly",
+                        detail,
+                    ));
+                }
+            }
+
+            rows.push(MenuItem::divider("RESTORE & PACK MANAGEMENT"));
+            rows.push(MenuItem::action_btn(
+                "Restore Original Character & Physique",
+                act(TrainerAction::RestoreOriginalFromCustomChar),
+                ApplyMode::Action,
+                "Restores original protagonist skin, default outfit & vanilla height/body morphs",
+                "Reverses any auto Lucia -> Jason rig swap and resets body sliders to 0.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Reload Custom Character Packs",
+                act(TrainerAction::ReloadCustomCharPacks),
+                ApplyMode::Action,
+                "Rescans characters\\*\\character.json + outfits\\*.json on disk live",
+                "Edit or drop new character packs on disk and click here — no restart needed!",
+            ));
             rows
         }
 
@@ -4763,6 +5330,15 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Full catalog view with instant pagination & colorway cycling.",
                 ),
                 MenuItem::divider("OUTFITS, SALON, BODY & FIT STUDIO"),
+                MenuItem::submenu_badge(
+                    "Custom Characters (Arthur Morgan & Packs)",
+                    SubmenuId::TrainerCustomChars,
+                    format!("{} PACKS", eng::custom_char_packs().len()),
+                    true,
+                    ApplyMode::Action,
+                    "Load drop-in Custom Character Packs from characters\\ (Arthur Morgan & custom packs)",
+                    "Applies full outfits, 185 cm physique & morphs with zero nudity or boot/beard clipping.",
+                ),
                 MenuItem::submenu_badge(
                     "6. Full Outfits & Saved Looks",
                     SubmenuId::TrainerOutfitsManager,
@@ -5608,6 +6184,12 @@ pub fn execute_trainer_action(
             | ResetProtagSwapDefaults
             | OpenProtagRoster(_)
             | SelectProtagRosterChar(_, _)
+            | ApplyCustomCharOutfit(_, _)
+            | ReloadCustomCharPacks
+            | RestoreOriginalFromCustomChar
+            | QuickSaveAutoloadSlot1
+            | SaveTrainerPresetSlot(_)
+            | ApplyImmortalFreeroamPreset
             | ReloadTrainerFiles
             | FixWorldPrompts
             | RollChaosEffectNow
@@ -8444,6 +9026,141 @@ pub fn execute_trainer_action(
             });
             return Some((
                 format!("Cycled variant #{} for item 0x{item_hash:08X}", tr.last_equipped_var_idx + 1),
+                true,
+            ));
+        }
+        ApplyCustomCharOutfit(pack_idx, outfit_idx) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            match eng::apply_custom_char_outfit(pack_idx, outfit_idx, false) {
+                Ok((label, outfit)) => {
+                    tr.body_fat = outfit.body_fat;
+                    tr.body_muscle = outfit.body_muscle;
+                    tr.body_height_cm = outfit.body_height_cm;
+                    tr.body_scale = eng::custom_chars::effective_override_scale(
+                        outfit.body_height_cm,
+                        outfit.player_scale,
+                    )
+                    .unwrap_or((f32::from(outfit.body_height_cm) / 180.0).clamp(0.65, 1.35));
+                    tr.body_morph_values.clear();
+                    for (h, v) in outfit.granular_morphs {
+                        tr.body_morph_values.insert(h, v);
+                    }
+                    return Some((format!("Applying {label}..."), true));
+                }
+                Err(e) => return Some((e, false)),
+            }
+        }
+        ReloadCustomCharPacks => {
+            let list = eng::reload_custom_char_packs();
+            let outfits: usize = list.iter().map(|p| p.outfits.len()).sum();
+            return Some((
+                format!(
+                    "Reloaded {} custom character pack(s) ({outfits} outfits)",
+                    list.len()
+                ),
+                true,
+            ));
+        }
+        RestoreOriginalFromCustomChar => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::ClearPermanentSkinAndRestore);
+            eng::enqueue(MainThreadCmd::RestoreDefaultOutfit);
+            eng::enqueue(MainThreadCmd::ResetBodyMorphs);
+            tr.body_fat = 0.0;
+            tr.body_muscle = 0.0;
+            tr.body_muscle_def = 0.0;
+            tr.body_height_cm = 180;
+            tr.body_scale = 1.0;
+            tr.body_morph_values.clear();
+            return Some(("Restored original character, outfit & physique".into(), true));
+        }
+        CycleTrainerAutoloadSlot => {
+            let cur = eng::trainer_autoload_slot();
+            let count = (eng::presets::TRAINER_PRESET_SLOTS + 1) as i32;
+            let step = if delta == 0 { 1 } else { delta };
+            let next = ((cur as i32 + step).rem_euclid(count)) as u8;
+            match eng::set_trainer_autoload_slot(next) {
+                Ok(0) => return Some(("Trainer Auto-Load on Launch: OFF".into(), true)),
+                Ok(slot) => {
+                    let has_file = eng::load_trainer_preset_slot(slot).is_some();
+                    if has_file {
+                        return Some((
+                            format!("Auto-Load on Game Launch -> Slot #{slot} (Active!)"),
+                            true,
+                        ));
+                    }
+                    return Some((
+                        format!("Auto-Load -> Slot #{slot} (save toggles into Slot #{slot} below!)"),
+                        true,
+                    ));
+                }
+                Err(e) => return Some((e, false)),
+            }
+        }
+        QuickSaveAutoloadSlot1 => {
+            let snap = capture_trainer_preset(tr, "Slot #1 (Launch Default)");
+            let n = snap.active_toggle_count();
+            if let Err(e) = eng::save_trainer_preset_slot(1, &snap) {
+                return Some((e, false));
+            }
+            if let Err(e) = eng::set_trainer_autoload_slot(1) {
+                return Some((e, false));
+            }
+            return Some((
+                format!(
+                    "Saved {n} option{} -> Slot #1 & enabled Auto-Load on Launch!",
+                    if n == 1 { "" } else { "s" }
+                ),
+                true,
+            ));
+        }
+        SaveTrainerPresetSlot(slot) => {
+            let snap = capture_trainer_preset(tr, format!("Slot #{slot}"));
+            let n = snap.active_toggle_count();
+            match eng::save_trainer_preset_slot(slot, &snap) {
+                Ok(()) => {
+                    return Some((
+                        format!(
+                            "Saved {n} trainer option{} -> Preset Slot #{slot}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        true,
+                    ));
+                }
+                Err(e) => return Some((e, false)),
+            }
+        }
+        LoadTrainerPresetSlot(slot) => {
+            if delta < 0 {
+                if eng::delete_trainer_preset_slot(slot) {
+                    return Some((format!("Deleted Trainer Preset Slot #{slot}"), true));
+                }
+                return Some((format!("Preset Slot #{slot} is already empty"), false));
+            }
+            let Some(preset) = eng::load_trainer_preset_slot(slot) else {
+                return Some((
+                    format!("Preset Slot #{slot} is empty — save your settings first"),
+                    false,
+                ));
+            };
+            let n = apply_trainer_preset(tr, &preset);
+            return Some((
+                format!(
+                    "Loaded Trainer Preset #{slot} ({n} option{} ON)",
+                    if n == 1 { "" } else { "s" }
+                ),
+                true,
+            ));
+        }
+        ApplyImmortalFreeroamPreset => {
+            let preset = eng::presets::TrainerPreset::immortal_freeroam_preset();
+            let n = apply_trainer_preset(tr, &preset);
+            return Some((
+                format!("Applied Immortal Free-Roam Pack ({n} options ON — save to Slot #1 to keep!)"),
                 true,
             ));
         }
