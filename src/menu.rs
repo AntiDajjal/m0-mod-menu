@@ -102,6 +102,7 @@ pub enum SubmenuId {
     TrainerHome,
     TrainerPresets,
     TrainerPlayer,
+    TrainerProfile,
     TrainerProtagSwap,
     TrainerProtagRoster,
     TrainerCustomChars,
@@ -143,6 +144,7 @@ impl SubmenuId {
             Self::TrainerHome
                 | Self::TrainerPresets
                 | Self::TrainerPlayer
+                | Self::TrainerProfile
                 | Self::TrainerProtagSwap
                 | Self::TrainerProtagRoster
                 | Self::TrainerCustomChars
@@ -211,6 +213,7 @@ impl SubmenuId {
             Self::TrainerHome => "M0 TRAINER",
             Self::TrainerPresets => "TRAINER PRESETS",
             Self::TrainerPlayer => "PLAYER & POWERS",
+            Self::TrainerProfile => "CRIMINAL PROFILE",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP",
             Self::TrainerProtagRoster => "STORY ROSTER (312+)",
             Self::TrainerCustomChars => "CUSTOM CHARACTERS",
@@ -259,6 +262,7 @@ impl SubmenuId {
             Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
             Self::TrainerPresets => "SAVE, LOAD & AUTO-APPLY TRAINER TOGGLES",
             Self::TrainerPlayer => "PLAYER & SUPERPOWERS",
+            Self::TrainerProfile => "CRIMINAL PROFILE (TEMPERAMENT) & RELATIONSHIP",
             Self::TrainerProtagSwap => "PROTAGONIST SWAP  •  ALPHA 2.0",
             Self::TrainerProtagRoster => "312+ STORY CHARACTERS  •  ALPHA 2.0",
             Self::TrainerCustomChars => "CUSTOM CHARACTER PACKS & OUTFITS",
@@ -1590,6 +1594,18 @@ impl BoostMenuState {
                         m0_trainer_engine::MainThreadCmd::InspectEquippedMetaPedParts {
                             nearest_npc: self.trainer.wardrobe_nearest_npc,
                         },
+                    );
+                } else if target == SubmenuId::TrainerMoney
+                    && m0_trainer_engine::status().attached
+                {
+                    let _ = m0_trainer_engine::enqueue(
+                        m0_trainer_engine::MainThreadCmd::RefreshCashBalances,
+                    );
+                } else if target == SubmenuId::TrainerProfile
+                    && m0_trainer_engine::status().attached
+                {
+                    let _ = m0_trainer_engine::enqueue(
+                        m0_trainer_engine::MainThreadCmd::RefreshWave6Status,
                     );
                 }
                 self.refresh_slot_flags();
@@ -2931,6 +2947,8 @@ impl BoostMenuState {
                     self.submenu,
                     SubmenuId::TrainerHome
                         | SubmenuId::TrainerPresets
+                        | SubmenuId::TrainerProfile
+                        | SubmenuId::TrainerMoney
                         | SubmenuId::TrainerProtagSwap
                         | SubmenuId::TrainerProtagRoster
                         | SubmenuId::TrainerCustomChars
@@ -5319,8 +5337,13 @@ mod tests {
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
 
-        // Entering Play As Animals (index 2 on TrainerHome) opens TrainerAnimals cleanly
-        menu.cursor = 2;
+        // Entering Play As Animals on TrainerHome opens TrainerAnimals cleanly
+        let anim_idx = menu
+            .items
+            .iter()
+            .position(|i| i.label == "Play As Animals")
+            .expect("Play As Animals row on TrainerHome");
+        menu.cursor = anim_idx;
         let _ = menu.activate(0);
         assert_eq!(menu.submenu, SubmenuId::TrainerAnimals);
         assert!(menu.items.iter().any(|i| i.label.contains("Restore Human")));
@@ -6424,5 +6447,73 @@ mod tests {
         // Pressing [F4] again closes Trainer cleanly
         menu.toggle_trainer();
         assert!(!menu.open);
+    }
+
+    #[test]
+    fn trainer_v173_profile_world_map_grooming_lock_and_money_are_exposed() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 4070 Ti".into(), 12_288);
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new_with_boot_flag(cfg, hw, true);
+        menu.toggle_trainer();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // 1. Criminal Profile & Relationship is visible from TrainerHome and opens cleanly
+        assert!(
+            menu.items
+                .iter()
+                .any(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerProfile)),
+            "TrainerHome must expose Criminal Profile & Relationship"
+        );
+        menu.submenu = SubmenuId::TrainerProfile;
+        menu.rebuild_items();
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleProfileTier)
+        }));
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleRelationshipTier)
+        }));
+        let score_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::AdjustProfileScore)
+            })
+            .expect("Exact Profile Score slider missing");
+        let _ = menu.set_slider_fraction(score_idx, 1.0);
+        assert_eq!(menu.trainer.profile_raw_score, 500.0);
+
+        // 2. World, Time & Weather directly exposes Reveal Full Map (No Fog) & Reset Fog
+        menu.submenu = SubmenuId::TrainerWorld;
+        menu.rebuild_items();
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleRevealFullMap)
+        }));
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ResetMapFogOfWarNow)
+        }));
+
+        // 3. Hair & Grooming exposes Lock Hair & Beard + Snapshot Current Barber
+        menu.submenu = SubmenuId::TrainerGroomingStudio;
+        menu.rebuild_items();
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleLockGrooming)
+        }));
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::SnapshotLockedGroomingNow)
+        }));
+
+        // 4. Money & Cash exposes live balances row & 4th account Both (Cash + BuckMe)
+        menu.submenu = SubmenuId::TrainerMoney;
+        menu.rebuild_items();
+        assert!(
+            menu.items
+                .iter()
+                .any(|it| it.label.contains("Live Story Balances")),
+            "TrainerMoney must display live Story Mode balances"
+        );
+        assert_eq!(crate::trainer_ui::CASH_ACCOUNTS.len(), 4);
+        assert!(crate::trainer_ui::CASH_ACCOUNTS[1].contains("BuckMe"));
+        assert!(crate::trainer_ui::CASH_ACCOUNTS[3].contains("Both"));
     }
 }

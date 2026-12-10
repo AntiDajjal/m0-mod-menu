@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.2</code> • <code>OptiScaler-Safe Standalone Mode</code> • <code>F4-Only Mode</code> • <code>LarpCity v1.3.1 Booster &amp; RS Anti-Blur</code> • <code>DLSS 5 / Larp FG Interlock</code> • <code>Chase &amp; Fursuits + Arthur Morgan</code> • <code>Full Body Clothes Mod</code> • <code>Protagonist Swap Alpha 2.0</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.3</code> • <code>Upstream SHA-256 DLSS 5</code> • <code>Swapped-Char Wardrobe &amp; Outfits</code> • <code>Criminal Profile &amp; Hair Lock</code> • <code>OptiScaler-Safe Standalone Mode</code> • <code>F4-Only Mode</code> • <code>LarpCity v1.3.1 Booster &amp; RS Anti-Blur</code> • <code>DLSS 5 / Larp FG Interlock</code> • <code>Chase &amp; Fursuits + Arthur Morgan</code> • <code>Full Body Clothes Mod</code> • <code>Protagonist Swap Alpha 2.0</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
 </p>
 
 ---
@@ -79,13 +79,28 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 > **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.7.2-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.7.3-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 - **OptiScaler Users (Zero Conflict):** Do **not** overwrite OptiScaler's `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → **`Larp\mods\M0ModMenu.dll`** (or run **`M0-Mod-Menu-Setup.exe`** which detects OptiScaler automatically, repairs any broken `dxgi_chain.dll`, and installs Standalone Mode for you!) or use **`M0-Mod-Menu-Setup.exe → Standalone`** tab for any GTA VI port (`Larp`, `Darner`, `Clancy`, `Victory`).
 
 ### 1-Click DLSS 5 (NVIDIA) & Latest FSR 4.1.2 / AMD DLSS 5 Support
 - **Single Universal Release (No Separate AMD Build Needed):** The same `M0-Mod-Menu-Setup.exe` & `dxgi.dll` automatically adapt to NVIDIA, AMD Radeon (RX 6000 / 7000 / 9000 & Ryzen AI), and Intel Arc via DXGI.
-- **NVIDIA — Optional DLSS 5 Neural Engine (`Download DLSS 5`):** Click **`Download DLSS 5`** in **`M0-Mod-Menu-Setup.exe`** to stream the verified ~116 MB NVIDIA DLSS 5 runtime (`nvngx.dll` + `nvngx_dlssnr.dll`) into `Larp\M0ModMenu\neural\`, with full Per-Monitor DPI scaling, Preset `M`/`K`/`J`/`F`/`E` (including Preset `F` for older RTX 20/30 cards), and RTX 40 Ada `sm_89` 3x–6x MFG support.
+- **NVIDIA — Optional DLSS 5 Neural Engine (`Download DLSS 5`):** Click **`Download DLSS 5`** in **`M0-Mod-Menu-Setup.exe`** to stream the official upstream **[`perseval-BLR/NeuralScreen` `v2.7.0`](https://github.com/perseval-BLR/NeuralScreen/releases/tag/v2.7.0)** archive (`neuralscreen-v2.7.0-full.zip`, ~219 MB) directly from upstream GitHub, verify exact pinned **SHA-256** checksums on both the archive AND every extracted binary before writing to disk, and install ONLY the 5 native DLLs (`native/nvngx*.dll` + `Spout*.dll`) into `Larp\M0ModMenu\neural\`. You can also **`Shift+Click`** **`Download DLSS 5`** to import a locally audited NeuralScreen folder anytime.
+  - **Open-Source Worker Host Attribution & Provenance:** The `nvngx.dll` worker host is **not** a closed binary authored by M0 — it is built directly from NeuralScreen's public C++ source ([`native/dlss5-feed-host64.cpp`](https://github.com/perseval-BLR/NeuralScreen/blob/v2.7.0/native/dlss5-feed-host64.cpp), PolyForm Strict 1.0.0), paired with NVIDIA's NGX DLSS 5 modules (`nvngx_dlssnr.dll`, Authenticode-signed `nvngx_dlssg.dll`) and open-source Spout2 (`Spout.dll` / `SpoutDX.dll`). M0 also logs runtime SHA-256 verification status on startup in `M0_mod_menu.log`.
+
+<details>
+<summary><b>Pinned Upstream DLSS 5 Runtime SHA-256 Checksums (<code>perseval-BLR/NeuralScreen v2.7.0</code>)</b></summary>
+
+| Artifact | Size | Pinned SHA-256 |
+| --- | ---: | --- |
+| `neuralscreen-v2.7.0-full.zip` *(archive)* | `229,280,083 B` | `84b7adc1de71fc0f16ac8dd58be033bd7df91b81b752f066a1de7f63ac7d33c7` |
+| `native/nvngx.dll` *(open-source C++ host)* | `357,888 B` | `eca29836b809edb072f9bb001c854bb9e02a13d0935d3810c330e0fc208112cd` |
+| `native/nvngx_dlssnr.dll` *(NVIDIA DLSS NR)* | `165,840,496 B` | `dcc0dc2414aedec4a8e084647070383be068554042587180c20c784d4772d36f` |
+| `native/nvngx_dlssg.dll` *(NVIDIA signed DLSS-G)* | `7,506,544 B` | `8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7` |
+| `native/Spout.dll` *(open-source Spout2)* | `284,160 B` | `4c505aa59ce56d41135e3eb67fd9c4b30a2817ff1e14edca11abcb4b9148941e` |
+| `native/SpoutDX.dll` *(open-source SpoutDX)* | `215,552 B` | `c7671954d34fbdc262486908a1263da33ff0b8ff91663112fa6e5051399abb3c` |
+
+</details>
 - **AMD Radeon (and RTX 20/30 FSR FG Users) — 1-Click Latest FSR 4.1.2 + FSR 3.1.6 + FSR-FG 4.0.2 (`Download FSR 4.1.2`):** On AMD GPUs, **`M0-Mod-Menu-Setup.exe`** automatically offers **`Download FSR 4.1.2`** on the main dock (and on any GPU under **Settings → AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons**). It downloads the official MIT-licensed, AMD Authenticode-signed **FidelityFX SDK v2.4.0** DLLs directly from AMD GPUOpen GitHub, verifies exact SHA-256 checksums, and installs them into `Larp\bin\fsr\` — bringing **FSR 4.1.2 ML upscaling to RX 9000 (RDNA 4), RX 7000 (RDNA 3), and RX 6000 (RDNA 2)** plus **FSR 3.1.6** & **FSR Frame Generation 4.0.2 / 3.1.6**.
 - **AMD DLSS 5 Coexistence — [`AMDLSS5` v2.5](https://github.com/Wehaveall/AMDLSS5) & [`DLSS-NR-on-AMD` (`NeuralHub` v0.9)](https://github.com/danielblnc/DLSS-NR-on-AMD):** Both upstream projects prohibit third-party redistribution of their binaries, so M0 never bundles them — instead, M0 provides **native live detection, zero-conflict coexistence, and 1-click official release links** in both `M0-Mod-Menu-Setup.exe` and the in-game **`[Insert] → AMD DLSS 5 & FSR 4.1 Hub`**:
   - **`AMDLSS5` (RX 9000 / RX 7000):** Uses `version.dll` (zero conflict with M0's `dxgi.dll`, and M0's `dxgi.dll` imports `VERSION.dll` so `AMDLSS5-Instalador.exe`'s dependency check passes on `larp.exe`). Open AMDLSS5's overlay with **`End`** *(note: AMDLSS5 also binds `F10` for NR toggle alongside Larp's `F10` menu)*, and click **`Apply AMD NR-Safe F10 Profile`** inside M0's AMD Hub to disable sharpening & Larp F10 FG before enabling Neural Apex 2x–6x FG.
@@ -93,7 +108,7 @@ Download **`M0-Mod-Menu-v1.7.2-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.2-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.3-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 

@@ -14,7 +14,8 @@ use crate::hook::{
     LOOP_EX_DISABLE_NPCS, LOOP_EX_DISABLE_TRACKER, LOOP_EX_DISABLE_TRAFFIC,
     LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER, LOOP_EX_EAGLE_EYE, LOOP_EX_FORCEFIELD,
     LOOP_EX_GHOST_RIDER, LOOP_EX_GRAPPLE_PULL, LOOP_EX_GRAVITY_GUN, LOOP_EX_HULK_SLAM,
-    LOOP_EX_LOCK_PHYSIQUE, LOOP_EX_MAYHEM_TRAFFIC, LOOP_EX_NO_CINEMATIC_SLOWMO,
+    LOOP_EX_LOCK_GROOMING, LOOP_EX_LOCK_PHYSIQUE, LOOP_EX_MAYHEM_TRAFFIC,
+    LOOP_EX_NO_CINEMATIC_SLOWMO,
     LOOP_EX_NO_HIT_REACTIONS, LOOP_EX_NO_OPEN_CARRY_PANIC, LOOP_EX_PLAYER_SCALE,
     LOOP_EX_SIX_STAR_LOCK, LOOP_EX_STREET_VOCAL_CHAOS, LOOP_EX_SUPER_HOT, LOOP_EX_SUPER_PUNCH,
     LOOP_EX_TELEKINESIS, LOOP_EX_TRANQ_ROUNDS, LOOP_EX_TRIGGERBOT, LOOP_EX_TRIP_ACID,
@@ -124,7 +125,8 @@ pub const PERSISTABLE_LOOP_EX_MASK: u64 = LOOP_EX_BREATHE_FIRE
     | LOOP_EX_TRIP_BATH_SALTS
     | LOOP_EX_STREET_VOCAL_CHAOS
     | LOOP_EX_AUTO_SOBER_GUARD
-    | LOOP_EX_BURKA_MODE;
+    | LOOP_EX_BURKA_MODE
+    | LOOP_EX_LOCK_GROOMING;
 
 /// Full persistent snapshot of M0 Trainer settings saved to `Presets\slot_N.json`.
 #[derive(Clone, Debug, PartialEq)]
@@ -343,8 +345,9 @@ impl TrainerPreset {
             ((s.loop_mask & LOOP_VEH_AUTO_REPAIR) != 0, "Auto-Repair"),
             ((s.loop_mask & LOOP_VEH_INF_FUEL) != 0, "Inf Fuel"),
             ((s.loop_mask_ex & LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER) != 0, "No Cam Center"),
-            ((s.loop_mask_ex & LOOP_EX_UNLOCK_CASH_CAPS) != 0, "$2B Cap"),
+            ((s.loop_mask_ex & LOOP_EX_UNLOCK_CASH_CAPS) != 0, "$500M Cap"),
             ((s.loop_mask_ex & LOOP_EX_BURKA_MODE) != 0, "Full Body Clothes"),
+            ((s.loop_mask_ex & LOOP_EX_LOCK_GROOMING) != 0, "Lock Hair"),
             (s.reveal_map, "Full Map"),
             (s.has_custom_physique(), "Body Sculpt"),
         ];

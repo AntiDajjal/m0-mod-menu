@@ -1410,10 +1410,12 @@ impl LauncherRenderer {
                 } else {
                     "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)...".to_owned()
                 }
+            } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                "Verifying SHA-256 of Official NeuralScreen v2.7.0...".to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                "Verifying CRC-32 & Extracting DLSS 5 Neural Engine...".to_owned()
+                "SHA-256 Verified • Extracting 5 Native DLLs...".to_owned()
             } else {
-                "Downloading DLSS 5 Neural Engine Runtime...".to_owned()
+                "Downloading Official NeuralScreen v2.7.0 (DLSS 5)...".to_owned()
             };
             self.draw_text(
                 cx + 34,
@@ -1442,7 +1444,7 @@ impl LauncherRenderer {
             } else if is_fsr_dl {
                 83.3
             } else {
-                116.3
+                218.7
             };
             let mb_txt = format!("{done_mb:.1} / {tot_mb:.1} MB");
             self.draw_text(
@@ -1460,8 +1462,10 @@ impl LauncherRenderer {
                 "Checking SHA256SUMS.txt  •  PE Marker Guard".to_owned()
             } else if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
                 "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\".to_owned()
+            } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0".to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                "CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
+                "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
             } else if state.download.speed_mbps > 0.05 {
                 format!(
                     "{:.1} MB/s  •  ETA {}s",
@@ -1543,7 +1547,7 @@ impl LauncherRenderer {
                 (
                     lbl,
                     col,
-                    "All Boost, Trainer & Live Previews work out of the box. Shift+Click DLSS 5 to import a local folder.",
+                    "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder.",
                 )
             } else {
                 let (lbl, col) = if state.fsr_latest_ready {

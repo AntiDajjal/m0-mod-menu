@@ -1807,7 +1807,8 @@ mod win_gui {
                     st.push_log(
                         LogSeverity::Info,
                         format!(
-                            "Downloading DLSS 5 Neural Engine Runtime (~116 MB) from {}...",
+                            "Downloading official perseval-BLR/NeuralScreen {} (~219 MB, SHA-256 verified) from {}...",
+                            m0_mod_menu::neural_engine::NEURALSCREEN_RELEASE_VERSION,
                             ops::DLSS5_RUNTIME_URL
                         ),
                     );

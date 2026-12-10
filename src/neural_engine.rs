@@ -24,6 +24,118 @@ use crate::config::{
 };
 
 // ---------------------------------------------------------------------------
+// Upstream Provenance & Pinned SHA-256 Checksums (perseval-BLR/NeuralScreen v2.7.0)
+// ---------------------------------------------------------------------------
+
+/// Official upstream repository providing the open-source `nvngx.dll` C++ worker host
+/// (`native/dlss5-feed-host64.cpp`, PolyForm Strict 1.0.0) and NVIDIA NGX DLSS 5 binaries.
+pub const NEURALSCREEN_UPSTREAM_REPO: &str = "https://github.com/perseval-BLR/NeuralScreen";
+pub const NEURALSCREEN_HOST_SOURCE_URL: &str =
+    "https://github.com/perseval-BLR/NeuralScreen/blob/v2.7.0/native/dlss5-feed-host64.cpp";
+pub const NEURALSCREEN_RELEASE_VERSION: &str = "v2.7.0";
+pub const NEURALSCREEN_ARCHIVE_NAME: &str = "neuralscreen-v2.7.0-full.zip";
+pub const NEURALSCREEN_ARCHIVE_HOST: &str = "github.com";
+pub const NEURALSCREEN_ARCHIVE_PATH: &str =
+    "/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip";
+pub const NEURALSCREEN_ARCHIVE_URL: &str =
+    "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip";
+pub const NEURALSCREEN_ARCHIVE_SIZE_BYTES: u64 = 229_280_083;
+pub const NEURALSCREEN_ARCHIVE_SHA256: &str =
+    "84b7adc1de71fc0f16ac8dd58be033bd7df91b81b752f066a1de7f63ac7d33c7";
+
+/// Exact NIST FIPS 180-4 SHA-256 checksums for all 5 native DLLs inside `native/` of
+/// `perseval-BLR/NeuralScreen v2.7.0` (`neuralscreen-v2.7.0-full.zip`).
+pub const NEURALSCREEN_PINNED_DLLS: &[(&str, &str)] = &[
+    (
+        "nvngx.dll",
+        "eca29836b809edb072f9bb001c854bb9e02a13d0935d3810c330e0fc208112cd",
+    ),
+    (
+        "nvngx_dlssnr.dll",
+        "dcc0dc2414aedec4a8e084647070383be068554042587180c20c784d4772d36f",
+    ),
+    (
+        "nvngx_dlssg.dll",
+        "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7",
+    ),
+    (
+        "Spout.dll",
+        "4c505aa59ce56d41135e3eb67fd9c4b30a2817ff1e14edca11abcb4b9148941e",
+    ),
+    (
+        "SpoutDX.dll",
+        "c7671954d34fbdc262486908a1263da33ff0b8ff91663112fa6e5051399abb3c",
+    ),
+];
+
+/// Looks up the pinned upstream `NeuralScreen v2.7.0` SHA-256 digest for an allowlisted runtime DLL.
+pub fn pinned_dll_sha256(filename: &str) -> Option<&'static str> {
+    NEURALSCREEN_PINNED_DLLS
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(filename))
+        .map(|(_, sha)| *sha)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeDllHash {
+    pub name: &'static str,
+    pub sha256: String,
+    pub expected_sha256: &'static str,
+    pub matches_pinned: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct RuntimeHashReport {
+    pub files: Vec<RuntimeDllHash>,
+    pub all_match_pinned: bool,
+}
+
+/// Computes SHA-256 hashes of all present allowlisted DLSS 5 runtime DLLs inside `dir` and
+/// compares them against the pinned `perseval-BLR/NeuralScreen v2.7.0` manifest.
+pub fn verify_runtime_dir_hashes(dir: &Path) -> Result<RuntimeHashReport, String> {
+    let mut files = Vec::new();
+    let mut has_host = false;
+    let mut has_nr = false;
+    let mut all_match = true;
+
+    for &(name, expected) in NEURALSCREEN_PINNED_DLLS {
+        let p = dir.join(name);
+        if !p.is_file() {
+            continue;
+        }
+        let actual = crate::amd_support::sha256_file(&p)
+            .map_err(|e| format!("Failed to hash {}: {e}", p.display()))?;
+        let ok = actual.eq_ignore_ascii_case(expected);
+        if !ok {
+            all_match = false;
+        }
+        if name.eq_ignore_ascii_case("nvngx.dll") {
+            has_host = true;
+        } else if name.eq_ignore_ascii_case("nvngx_dlssnr.dll") {
+            has_nr = true;
+        }
+        files.push(RuntimeDllHash {
+            name,
+            sha256: actual,
+            expected_sha256: expected,
+            matches_pinned: ok,
+        });
+    }
+
+    if !has_host || !has_nr {
+        return Err(format!(
+            "Runtime directory {} is missing required nvngx.dll / nvngx_dlssnr.dll.",
+            dir.display()
+        ));
+    }
+
+    Ok(RuntimeHashReport {
+        files,
+        all_match_pinned: all_match,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Wire Protocol Constants & Packed Structs (pinned to dlss5-feed-host64.cpp)
 // ---------------------------------------------------------------------------
 
@@ -2098,6 +2210,7 @@ mod win_impl {
         let mut seq = 1u64;
         let mut backoff_until: Option<Instant> = None;
         let mut dda_fallback_to_wgc = false;
+        let mut verified_runtime_key: Option<(PathBuf, u64, u64)> = None;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             let desired = desired_snapshot();
@@ -2200,6 +2313,55 @@ mod win_impl {
                 },
                 desired.fg_lite
             ));
+
+            // Verify runtime SHA-256 provenance once per unique runtime folder on this background thread
+            // (zero overhead on the DX12 Present thread and zero re-hashing on worker restarts).
+            let rt_key = (
+                runtime_dir.clone(),
+                std::fs::metadata(runtime_dir.join("nvngx.dll"))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                std::fs::metadata(runtime_dir.join("nvngx_dlssnr.dll"))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+            );
+            if verified_runtime_key.as_ref() != Some(&rt_key) {
+                match verify_runtime_dir_hashes(&runtime_dir) {
+                    Ok(rep) => {
+                        let summary = rep
+                            .files
+                            .iter()
+                            .map(|f| {
+                                let short = &f.sha256[..12.min(f.sha256.len())];
+                                format!(
+                                    "{}={}({})",
+                                    f.name,
+                                    short,
+                                    if f.matches_pinned { "pinned" } else { "custom" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if rep.all_match_pinned {
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] Runtime SHA-256 VERIFIED against official perseval-BLR/NeuralScreen {}: {} (host src: {})",
+                                NEURALSCREEN_RELEASE_VERSION, summary, NEURALSCREEN_HOST_SOURCE_URL
+                            ));
+                        } else {
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] Runtime SHA-256 NOTE: custom/unpinned user-imported build detected (expected NeuralScreen {}): {}",
+                                NEURALSCREEN_RELEASE_VERSION, summary
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        crate::config::append_boost_log(&format!(
+                            "[DLSS5] Runtime SHA-256 verification warning: {e}"
+                        ));
+                    }
+                }
+                verified_runtime_key = Some(rt_key);
+            }
 
             seq = seq.wrapping_add(1);
             let mut sess = match WorkerSession::spawn_headless(
@@ -2651,6 +2813,33 @@ mod tests {
         assert_eq!(effective_dlss5_fg_mult(3, None), 3);
         assert_eq!(effective_dlss5_fg_mult(6, None), 6);
         assert_eq!(effective_dlss5_fg_mult(9, None), 6);
+    }
+
+    #[test]
+    fn neuralscreen_v270_pinned_hashes_and_dir_verifier_detect_tampering() {
+        assert_eq!(NEURALSCREEN_ARCHIVE_SHA256.len(), 64);
+        assert!(NEURALSCREEN_ARCHIVE_URL.starts_with("https://github.com/perseval-BLR/NeuralScreen/"));
+        assert!(NEURALSCREEN_HOST_SOURCE_URL.ends_with("/native/dlss5-feed-host64.cpp"));
+        assert_eq!(NEURALSCREEN_PINNED_DLLS.len(), 5);
+        for &(name, sha) in NEURALSCREEN_PINNED_DLLS {
+            assert_eq!(sha.len(), 64, "SHA-256 for {name} must be 64 hex chars");
+            assert_eq!(pinned_dll_sha256(name), Some(sha));
+            assert_eq!(pinned_dll_sha256(&name.to_ascii_uppercase()), Some(sha));
+        }
+        assert_eq!(pinned_dll_sha256("unknown.dll"), None);
+
+        let tmp = std::env::temp_dir().join(format!("m0_ns_hash_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("nvngx.dll"), b"tampered-host-binary").unwrap();
+        std::fs::write(tmp.join("nvngx_dlssnr.dll"), b"tampered-nr-binary").unwrap();
+
+        let rep = verify_runtime_dir_hashes(&tmp).expect("hash report for present DLLs");
+        assert_eq!(rep.files.len(), 2);
+        assert!(!rep.all_match_pinned, "tampered bytes must NOT match pinned SHA-256");
+        assert!(rep.files.iter().all(|f| !f.matches_pinned));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(windows)]

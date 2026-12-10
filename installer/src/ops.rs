@@ -55,11 +55,34 @@ pub fn import_dlss5_runtime(larp_raw: &Path, src_raw: &Path) -> Result<Vec<Strin
     };
     let dst_neural = larp_dir.join("M0ModMenu").join("neural");
     let copied = copy_dlss5_files(&found_src, &dst_neural)?;
-    Ok(vec![
+    let mut lines = vec![
         format!("Imported DLSS 5 Neural runtime from: {}", found_src.display()),
         format!("Installed ({copied} file(s) updated) -> {}", dst_neural.display()),
-        "READY! In-game DLSS 5 Neural Engine is now unlocked.".into(),
-    ])
+    ];
+    match neural_engine::verify_runtime_dir_hashes(&dst_neural) {
+        Ok(rep) if rep.all_match_pinned => {
+            lines.push(format!(
+                "SHA-256 VERIFIED: exact match with official perseval-BLR/NeuralScreen {} ({} DLL(s))!",
+                neural_engine::NEURALSCREEN_RELEASE_VERSION,
+                rep.files.len()
+            ));
+        }
+        Ok(rep) => {
+            let summary = rep
+                .files
+                .iter()
+                .map(|f| format!("{}={}", f.name, &f.sha256[..12.min(f.sha256.len())]))
+                .collect::<Vec<_>>()
+                .join(", ");
+            lines.push(format!(
+                "SHA-256 Info: custom/different build from pinned NeuralScreen {} ({summary}).",
+                neural_engine::NEURALSCREEN_RELEASE_VERSION
+            ));
+        }
+        Err(e) => lines.push(format!("SHA-256 warning: {e}")),
+    }
+    lines.push("READY! In-game DLSS 5 Neural Engine is now unlocked.".into());
+    Ok(lines)
 }
 
 /// Returns true if `Larp\M0ModMenu\neural\` already contains a ready DLSS 5 runtime.
@@ -78,11 +101,11 @@ pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNe
     m0_mod_menu::amd_support::detect_amd_neural_backend(larp_dir)
 }
 
-pub const DLSS5_RUNTIME_HOST: &str = "github.com";
-pub const DLSS5_RUNTIME_PATH: &str =
-    "/AntiDajjal/m0-mod-menu/releases/download/dlss5-runtime/M0-DLSS5-Runtime.zip";
-pub const DLSS5_RUNTIME_URL: &str =
-    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/dlss5-runtime/M0-DLSS5-Runtime.zip";
+pub const DLSS5_RUNTIME_HOST: &str = neural_engine::NEURALSCREEN_ARCHIVE_HOST;
+pub const DLSS5_RUNTIME_PATH: &str = neural_engine::NEURALSCREEN_ARCHIVE_PATH;
+pub const DLSS5_RUNTIME_URL: &str = neural_engine::NEURALSCREEN_ARCHIVE_URL;
+pub const DLSS5_RUNTIME_SHA256: &str = neural_engine::NEURALSCREEN_ARCHIVE_SHA256;
+pub const DLSS5_RUNTIME_SIZE_BYTES: u64 = neural_engine::NEURALSCREEN_ARCHIVE_SIZE_BYTES;
 
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -96,10 +119,47 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
+fn is_unsafe_zip_entry_path(raw_name: &str) -> bool {
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') || raw_name.contains(':') {
+        return true;
+    }
+    raw_name.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn zip_entry_is_in_native_dir(raw_name: &str) -> bool {
+    let norm = raw_name.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches("./");
+    trimmed.starts_with("native/") || trimmed.contains("/native/")
+}
+
 /// Safely extracts ONLY the allowlisted DLSS 5 runtime DLLs (`nvngx.dll`, `nvngx_dlssnr.dll`,
 /// `nvngx_dlssg.dll`, `Spout.dll`, `SpoutDX.dll`) from a standard ZIP archive with CRC-32 check.
+#[cfg(test)]
 pub fn extract_dlss5_zip(zip_path: &Path, dst_dir: &Path) -> Result<Vec<String>, String> {
+    extract_dlss5_zip_verified(zip_path, dst_dir, false)
+}
+
+/// Safely extracts ONLY the 5 allowlisted native DLSS 5 DLLs from a ZIP archive (preferring
+/// `native/` entries in official `perseval-BLR/NeuralScreen` releases, ignoring all `.py`/`.exe`/`.vbs`
+/// files, and blocking zip-slip traversal). When `verify_pinned_sha256` is `true`, EVERY extracted
+/// DLL is verified against its pinned NIST FIPS 180-4 SHA-256 BEFORE staging & atomic rename.
+pub fn extract_dlss5_zip_verified(
+    zip_path: &Path,
+    dst_dir: &Path,
+    verify_pinned_sha256: bool,
+) -> Result<Vec<String>, String> {
     use std::io::{Read, Seek, SeekFrom};
+
+    #[derive(Clone, Copy)]
+    struct ZipCandidate {
+        canon_name: &'static str,
+        method: u16,
+        expected_crc: u32,
+        comp_size: usize,
+        uncomp_size: usize,
+        lfh_offset: u64,
+        in_native_dir: bool,
+    }
 
     let mut f = std::fs::File::open(zip_path)
         .map_err(|e| format!("Failed to open downloaded archive: {e}"))?;
@@ -139,10 +199,9 @@ pub fn extract_dlss5_zip(zip_path: &Path, dst_dir: &Path) -> Result<Vec<String>,
     f.read_exact(&mut cd)
         .map_err(|e| format!("Read central directory failed: {e}"))?;
 
-    std::fs::create_dir_all(dst_dir)
-        .map_err(|e| format!("Failed to create {}: {e}", dst_dir.display()))?;
-
-    let mut extracted = Vec::new();
+    // Pass 1: Scan central directory and select at most one safe entry per allowlisted DLL,
+    // strictly preferring `native/` entries (from official perseval-BLR/NeuralScreen archives).
+    let mut selected: [Option<ZipCandidate>; 5] = [None; 5];
     let mut pos = 0usize;
     for _ in 0..cd_entries {
         if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
@@ -163,74 +222,157 @@ pub fn extract_dlss5_zip(zip_path: &Path, dst_dir: &Path) -> Result<Vec<String>,
         let raw_name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]);
         pos = next_pos;
 
-        // Sanitize: basename only & strict allowlist (immune to zip-slip!)
+        if is_unsafe_zip_entry_path(&raw_name) || raw_name.ends_with(['/', '\\']) {
+            continue;
+        }
         let base = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
-        let Some(&canon_name) = DLSS5_RUNTIME_FILES
+        let Some((slot_idx, &canon_name)) = DLSS5_RUNTIME_FILES
             .iter()
-            .find(|&&allow| allow.eq_ignore_ascii_case(base))
+            .enumerate()
+            .find(|(_, allow)| allow.eq_ignore_ascii_case(base))
         else {
             continue;
         };
         if uncomp_size > 512 * 1024 * 1024 || comp_size > 512 * 1024 * 1024 {
             return Err(format!("Unexpectedly large ZIP entry: {canon_name}"));
         }
-
-        let mut lfh = [0u8; 30];
-        f.seek(SeekFrom::Start(lfh_offset))
-            .map_err(|e| format!("Seek LFH for {canon_name} failed: {e}"))?;
-        f.read_exact(&mut lfh)
-            .map_err(|e| format!("Read LFH for {canon_name} failed: {e}"))?;
-        if &lfh[0..4] != b"PK\x03\x04" {
-            return Err(format!("Invalid ZIP local header for {canon_name}"));
+        let in_native = zip_entry_is_in_native_dir(&raw_name);
+        let replace = match selected[slot_idx] {
+            None => true,
+            Some(prev) => !prev.in_native_dir && in_native,
+        };
+        if replace {
+            selected[slot_idx] = Some(ZipCandidate {
+                canon_name,
+                method,
+                expected_crc,
+                comp_size,
+                uncomp_size,
+                lfh_offset,
+                in_native_dir: in_native,
+            });
         }
-        let lfh_name_len = u16_le(&lfh, 26) as u64;
-        let lfh_extra_len = u16_le(&lfh, 28) as u64;
-        let data_off = lfh_offset + 30 + lfh_name_len + lfh_extra_len;
-        f.seek(SeekFrom::Start(data_off))
-            .map_err(|e| format!("Seek data for {canon_name} failed: {e}"))?;
+    }
 
-        let mut comp_buf = vec![0u8; comp_size];
-        f.read_exact(&mut comp_buf)
-            .map_err(|e| format!("Read compressed {canon_name} failed: {e}"))?;
+    if selected[0].is_none() || selected[1].is_none() {
+        return Err(
+            "Archive is missing required native/nvngx.dll or native/nvngx_dlssnr.dll.".into(),
+        );
+    }
 
-        let raw_out = match method {
-            0 => comp_buf,
-            8 => {
-                let mut out = vec![0u8; uncomp_size];
-                let (decoded, rc) = zlib_rs::decompress_slice(
-                    &mut out,
-                    &comp_buf,
-                    zlib_rs::InflateConfig { window_bits: -15 },
-                );
-                if rc != zlib_rs::ReturnCode::Ok || decoded.len() != uncomp_size {
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dst_dir.display()))?;
+
+    // Pass 2: Extract, verify CRC-32 + optional pinned SHA-256, and stage into `.part` files.
+    // Any error triggers full rollback of every staged file before touching live DLLs!
+    let mut staged: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    let stage_res: Result<(), String> = (|| {
+        for cand in selected.into_iter().flatten() {
+            let canon_name = cand.canon_name;
+            let mut lfh = [0u8; 30];
+            f.seek(SeekFrom::Start(cand.lfh_offset))
+                .map_err(|e| format!("Seek LFH for {canon_name} failed: {e}"))?;
+            f.read_exact(&mut lfh)
+                .map_err(|e| format!("Read LFH for {canon_name} failed: {e}"))?;
+            if &lfh[0..4] != b"PK\x03\x04" {
+                return Err(format!("Invalid ZIP local header for {canon_name}"));
+            }
+            let lfh_name_len = u16_le(&lfh, 26) as u64;
+            let lfh_extra_len = u16_le(&lfh, 28) as u64;
+            let data_off = cand.lfh_offset + 30 + lfh_name_len + lfh_extra_len;
+            f.seek(SeekFrom::Start(data_off))
+                .map_err(|e| format!("Seek data for {canon_name} failed: {e}"))?;
+
+            let mut comp_buf = vec![0u8; cand.comp_size];
+            f.read_exact(&mut comp_buf)
+                .map_err(|e| format!("Read compressed {canon_name} failed: {e}"))?;
+
+            let raw_out = match cand.method {
+                0 => comp_buf,
+                8 => {
+                    let mut out = vec![0u8; cand.uncomp_size];
+                    let (decoded, rc) = zlib_rs::decompress_slice(
+                        &mut out,
+                        &comp_buf,
+                        zlib_rs::InflateConfig { window_bits: -15 },
+                    );
+                    if rc != zlib_rs::ReturnCode::Ok || decoded.len() != cand.uncomp_size {
+                        return Err(format!(
+                            "Deflate failed for {canon_name} (rc={rc:?}, got {} / {} bytes)",
+                            decoded.len(),
+                            cand.uncomp_size
+                        ));
+                    }
+                    out
+                }
+                other => {
                     return Err(format!(
-                        "Deflate failed for {canon_name} (rc={rc:?}, got {} / {uncomp_size} bytes)",
-                        decoded.len()
+                        "Unsupported ZIP compression method {other} for {canon_name}"
                     ));
                 }
-                out
-            }
-            other => {
+            };
+
+            let actual_crc = crc32_ieee(&raw_out);
+            if actual_crc != cand.expected_crc {
                 return Err(format!(
-                    "Unsupported ZIP compression method {other} for {canon_name}"
+                    "CRC-32 mismatch for {canon_name} (expected 0x{:08X}, got 0x{actual_crc:08X}) — please retry download.",
+                    cand.expected_crc
                 ));
             }
-        };
 
-        let actual_crc = crc32_ieee(&raw_out);
-        if actual_crc != expected_crc {
-            return Err(format!(
-                "CRC-32 mismatch for {canon_name} (expected 0x{expected_crc:08X}, got 0x{actual_crc:08X}) — please retry download."
-            ));
+            let actual_sha = m0_mod_menu::amd_support::sha256_bytes(&raw_out);
+            if verify_pinned_sha256 {
+                let expected_sha = neural_engine::pinned_dll_sha256(canon_name)
+                    .ok_or_else(|| format!("No pinned SHA-256 registered for {canon_name}"))?;
+                if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                    return Err(format!(
+                        "SHA-256 mismatch for {canon_name}!\r\nExpected: {expected_sha}\r\nActual:   {actual_sha}\r\nAborted install — no files were written."
+                    ));
+                }
+            }
+
+            let part_file = dst_dir.join(format!(".{canon_name}.part"));
+            let dst_file = dst_dir.join(canon_name);
+            std::fs::write(&part_file, &raw_out)
+                .map_err(|e| format!("Failed to stage {}: {e}", part_file.display()))?;
+            let short_sha = &actual_sha[..12.min(actual_sha.len())];
+            let summary = if verify_pinned_sha256 {
+                format!(
+                    "{canon_name} ({:.2} MB, SHA-256 {short_sha}... OK)",
+                    raw_out.len() as f64 / (1024.0 * 1024.0)
+                )
+            } else {
+                format!(
+                    "{canon_name} ({:.2} MB)",
+                    raw_out.len() as f64 / (1024.0 * 1024.0)
+                )
+            };
+            staged.push((part_file, dst_file, summary));
         }
+        Ok(())
+    })();
 
-        let dst_file = dst_dir.join(canon_name);
-        std::fs::write(&dst_file, &raw_out)
-            .map_err(|e| format!("Failed to write {}: {e}", dst_file.display()))?;
-        extracted.push(format!(
-            "{canon_name} ({:.2} MB)",
-            raw_out.len() as f64 / (1024.0 * 1024.0)
-        ));
+    if let Err(err) = stage_res {
+        for (part_file, _, _) in &staged {
+            let _ = std::fs::remove_file(part_file);
+        }
+        return Err(err);
+    }
+
+    // Pass 3: Commit all verified staged DLLs cleanly into dst_dir.
+    let mut extracted = Vec::with_capacity(staged.len());
+    for (part_file, dst_file, summary) in staged {
+        if dst_file.exists() {
+            let _ = std::fs::remove_file(&dst_file);
+        }
+        std::fs::rename(&part_file, &dst_file).map_err(|e| {
+            let _ = std::fs::remove_file(&part_file);
+            format!("Failed to install {}: {e}", dst_file.display())
+        })?;
+        // Strip Mark-of-the-Web ADS if Windows attached one.
+        let zone = PathBuf::from(format!("{}:Zone.Identifier", dst_file.display()));
+        let _ = std::fs::remove_file(&zone);
+        extracted.push(summary);
     }
 
     if !neural_engine::is_valid_runtime_dir(dst_dir) {
@@ -239,8 +381,10 @@ pub fn extract_dlss5_zip(zip_path: &Path, dst_dir: &Path) -> Result<Vec<String>,
     Ok(extracted)
 }
 
-/// Downloads `M0-DLSS5-Runtime.zip` from GitHub via native `winhttp.dll` (streaming to disk with
-/// live byte progress) and extracts the verified DLLs directly into `Larp\M0ModMenu\neural\`.
+/// Downloads the official upstream `perseval-BLR/NeuralScreen v2.7.0` archive
+/// (`neuralscreen-v2.7.0-full.zip`) directly from GitHub via native `winhttp.dll` (streaming to
+/// disk with live byte progress), verifies exact archive size & NIST FIPS 180-4 SHA-256, and
+/// extracts ONLY the 5 pinned, SHA-256-verified native DLLs directly into `Larp\M0ModMenu\neural\`.
 #[cfg(windows)]
 pub fn download_and_install_dlss5_runtime<F>(
     larp_raw: &Path,
@@ -268,7 +412,7 @@ where
     let dst_neural = larp_dir.join("M0ModMenu").join("neural");
     std::fs::create_dir_all(&dst_neural)
         .map_err(|e| format!("Failed to create {}: {e}", dst_neural.display()))?;
-    let tmp_zip = dst_neural.join(".m0_dlss5_runtime.zip.part");
+    let tmp_zip = dst_neural.join(".neuralscreen_v270.zip.part");
 
     type HInternet = *mut c_void;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -497,17 +641,52 @@ where
         }
     };
 
-    on_progress(downloaded, total_bytes, "Extracting");
-    let extracted = extract_dlss5_zip(&tmp_zip, &dst_neural);
+    if downloaded != DLSS5_RUNTIME_SIZE_BYTES {
+        let _ = std::fs::remove_file(&tmp_zip);
+        return Err(format!(
+            "Downloaded {} size mismatch (expected {DLSS5_RUNTIME_SIZE_BYTES} bytes, got {downloaded} bytes) — aborted before extraction.",
+            neural_engine::NEURALSCREEN_ARCHIVE_NAME
+        ));
+    }
+
+    on_progress(downloaded, total_bytes.max(downloaded), "Verifying");
+    let actual_archive_sha = match m0_mod_menu::amd_support::sha256_file(&tmp_zip) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_zip);
+            return Err(format!("Failed computing SHA-256 of downloaded archive: {e}"));
+        }
+    };
+    if !actual_archive_sha.eq_ignore_ascii_case(DLSS5_RUNTIME_SHA256) {
+        let _ = std::fs::remove_file(&tmp_zip);
+        return Err(format!(
+            "SHA-256 verification FAILED for {}!\r\nExpected: {DLSS5_RUNTIME_SHA256}\r\nActual:   {actual_archive_sha}\r\nDeleted downloaded file — nothing was extracted.",
+            neural_engine::NEURALSCREEN_ARCHIVE_NAME
+        ));
+    }
+
+    on_progress(downloaded, total_bytes.max(downloaded), "Extracting");
+    let extracted = extract_dlss5_zip_verified(&tmp_zip, &dst_neural, true);
     let _ = std::fs::remove_file(&tmp_zip);
     let files = extracted?;
 
     let mut log = vec![
         format!(
-            "Downloaded M0-DLSS5-Runtime.zip ({:.2} MB) from GitHub!",
-            downloaded as f64 / (1024.0 * 1024.0)
+            "Downloaded official {} ({:.2} MB) directly from perseval-BLR/NeuralScreen ({})!",
+            neural_engine::NEURALSCREEN_ARCHIVE_NAME,
+            downloaded as f64 / (1024.0 * 1024.0),
+            neural_engine::NEURALSCREEN_RELEASE_VERSION
         ),
-        format!("Extracted {} DLL(s) -> {}", files.len(), dst_neural.display()),
+        format!("Archive SHA-256 VERIFIED: {actual_archive_sha}"),
+        format!(
+            "Open-source nvngx.dll host: {}",
+            neural_engine::NEURALSCREEN_HOST_SOURCE_URL
+        ),
+        format!(
+            "Extracted {} SHA-256-verified native DLL(s) -> {}",
+            files.len(),
+            dst_neural.display()
+        ),
     ];
     for f in files {
         log.push(format!("  • {f}"));
@@ -1893,7 +2072,7 @@ pub fn install_m0(
                     found_src.display()
                 ));
             } else {
-                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to auto-download & install the optional DLSS 5 Neural Engine runtime (~116 MB) directly from GitHub!".into());
+                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to stream official perseval-BLR/NeuralScreen v2.7.0 (~219 MB, SHA-256 verified) directly from upstream GitHub!".into());
             }
         } else {
             log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
@@ -3032,6 +3211,111 @@ mod tests {
         assert!(!larp.join("mods").join("M0ModMenu.dll").exists());
         assert_eq!(std::fs::read(bin.join("dxgi.dll")).unwrap(), fake_opti);
         assert!(!is_m0_installed(&larp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn build_store_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let lfh_off = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let nbytes = name.as_bytes();
+            let nlen = nbytes.len() as u16;
+            // Local file header
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // store
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nbytes);
+            out.extend_from_slice(data);
+            // Central directory header
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // store
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&nlen.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_off.to_le_bytes());
+            cd.extend_from_slice(nbytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        // EOCD
+        let count = entries.len() as u16;
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn dlss5_upstream_url_sha256_and_verified_extractor_reject_tampered_dlls() {
+        assert_eq!(
+            DLSS5_RUNTIME_URL,
+            "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip"
+        );
+        assert_eq!(DLSS5_RUNTIME_SHA256.len(), 64);
+        assert_eq!(DLSS5_RUNTIME_SIZE_BYTES, 229_280_083);
+
+        let tmp = std::env::temp_dir().join(format!("m0_dlss5_zip_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let zip_path = tmp.join("neuralscreen.zip");
+        let dst_verified = tmp.join("out_verified");
+        let dst_unverified = tmp.join("out_unverified");
+
+        let zip_bytes = build_store_zip(&[
+            ("other/nvngx.dll", b"decoy-non-native-nvngx"),
+            ("native/nvngx.dll", b"tampered-native-nvngx"),
+            ("native/nvngx_dlssnr.dll", b"tampered-native-dlssnr"),
+            ("scripts/launch.py", b"print('must be ignored')"),
+            ("../escape/Spout.dll", b"zip-slip-must-be-ignored"),
+        ]);
+        std::fs::write(&zip_path, zip_bytes).unwrap();
+
+        // 1. Strict SHA-256 verification MUST reject tampered DLLs and leave ZERO files written!
+        let err = extract_dlss5_zip_verified(&zip_path, &dst_verified, true)
+            .expect_err("tampered DLL must fail pinned SHA-256 verification");
+        assert!(err.contains("SHA-256 mismatch"), "unexpected error: {err}");
+        assert!(!dst_verified.join("nvngx.dll").exists());
+        assert!(!dst_verified.join("nvngx_dlssnr.dll").exists());
+        assert!(!dst_verified.join(".nvngx.dll.part").exists());
+
+        // 2. Unverified mode extracts ONLY safe allowlisted DLLs, preferring `native/` and ignoring scripts & zip-slip!
+        let extracted = extract_dlss5_zip(&zip_path, &dst_unverified).expect("unverified extract");
+        assert_eq!(extracted.len(), 2);
+        assert_eq!(
+            std::fs::read(dst_unverified.join("nvngx.dll")).unwrap(),
+            b"tampered-native-nvngx"
+        );
+        assert!(!dst_unverified.join("launch.py").exists());
+        assert!(!dst_unverified.join("Spout.dll").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

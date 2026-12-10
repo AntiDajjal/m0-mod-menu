@@ -82,6 +82,9 @@ pub struct CustomCharApplySpec {
     pub player_scale: f32,
     pub granular_morphs: Vec<(u32, f32)>,
     pub nearest_npc: bool,
+    /// When `true` (Saved Outfit presets) and a Protagonist Swap is active, layer ONLY clothing
+    /// garments + body morphs onto the swapped character without resetting their swapped face/head!
+    pub preserve_swapped_head: bool,
 }
 
 impl CustomCharPack {
@@ -111,6 +114,7 @@ impl CustomCharPack {
             player_scale: outfit.player_scale,
             granular_morphs: outfit.granular_morphs.clone(),
             nearest_npc,
+            preserve_swapped_head: false,
         })
     }
 }
@@ -135,6 +139,7 @@ pub fn spec_from_saved_outfit(saved: &SavedOutfit, nearest_npc: bool) -> CustomC
         player_scale: saved.player_scale,
         granular_morphs: saved.granular_morphs.clone(),
         nearest_npc,
+        preserve_swapped_head: true,
     }
 }
 

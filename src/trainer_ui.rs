@@ -9,7 +9,56 @@ use m0_trainer_engine::names::PedCatalogCategory;
 
 use crate::menu::{ApplyMode, ItemAction, MenuItem, SubmenuId};
 
-pub const CASH_ACCOUNTS: &[&str] = &["Pocket Cash", "Wallet / ATM", "Safe / Stash"];
+pub const CASH_ACCOUNTS: &[&str] = &[
+    "Pocket Cash (Bills)",
+    "BuckMe / Wallet (ATM)",
+    "Safe / Stash Bag",
+    "Both (Cash + BuckMe)",
+];
+pub const PROFILE_TARGETS: &[&str] = &["Active Protagonist", "Jason (P0)", "Lucia (P1)", "Both Leads"];
+pub const CRIMINAL_PROFILE_TIERS: &[(&str, f32)] = &[
+    ("Chaotic (0/4)", -750.0),
+    ("Reckless (1/4)", -250.0),
+    ("Balanced (2/4)", 0.0),
+    ("Pragmatic (3/4)", 200.0),
+    ("Calculated (4/4)", 450.0),
+];
+pub const RELATIONSHIP_MODES: &[(&str, i32)] = &[
+    ("Frosty (Strained)", 0),
+    ("Tier 1 / 4", 20),
+    ("Tier 2 / 4", 45),
+    ("Tier 3 / 4", 72),
+    ("Tier 4 / 4 (Max Bond)", 100),
+];
+
+fn fmt_usd(amount: i64) -> String {
+    let neg = amount < 0;
+    let abs_s = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(abs_s.len() + abs_s.len() / 3 + 2);
+    if neg {
+        out.push('-');
+    }
+    out.push('$');
+    let len = abs_s.len();
+    for (i, ch) in abs_s.chars().enumerate() {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn criminal_profile_tier_name(hud: i32) -> &'static str {
+    match hud {
+        0 => "Chaotic",
+        1 => "Reckless",
+        2 => "Balanced",
+        3 => "Pragmatic",
+        4 => "Calculated",
+        _ => "Unknown",
+    }
+}
 pub const PLAYER_SCALES: &[f32] = &[0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00];
 pub const VEH_POWER_MULTS: &[f32] = &[1.0, 1.5, 2.0, 3.0, 5.0, 10.0];
 pub const WEP_DMG_MULTS: &[f32] = &[1.0, 2.0, 3.0, 5.0, 10.0];
@@ -254,6 +303,11 @@ pub const GYM_FITNESS_PROFILES: &[(&str, i32, i32, i32, i32)] = &[
 pub struct TrainerUiState {
     pub cash_account: u8,
     pub wanted_level: i32,
+    pub profile_target: u8,
+    pub profile_tier_idx: usize,
+    pub profile_raw_score: f32,
+    pub rel_mode_idx: usize,
+    pub rel_score: i32,
     pub player_scale_idx: usize,
     pub veh_class_idx: usize,
     pub veh_warp_in: bool,
@@ -355,6 +409,11 @@ impl Default for TrainerUiState {
         Self {
             cash_account: 0,
             wanted_level: 0,
+            profile_target: 0,
+            profile_tier_idx: 2, // Balanced
+            profile_raw_score: 0.0,
+            rel_mode_idx: 4, // Tier 4/4
+            rel_score: 100,
             player_scale_idx: 2, // 1.00x
             veh_class_idx: 0,
             veh_warp_in: true,
@@ -768,6 +827,19 @@ pub enum TrainerAction {
     LoadTrainerPresetSlot(u8),
     SaveTrainerPresetSlot(u8),
     ApplyImmortalFreeroamPreset,
+
+    // Criminal Profile (Temperament) & Relationship (W6D) + Grooming Lock + Map Fog Reset
+    CycleProfileTarget,
+    CycleProfileTier,
+    AdjustProfileScore,
+    ToggleLockCriminalProfile,
+    CycleRelationshipTier,
+    AdjustRelationshipScore,
+    ToggleLockRelationship,
+    RefreshProfileStatus,
+    ToggleLockGrooming,
+    SnapshotLockedGroomingNow,
+    ResetMapFogOfWarNow,
 }
 
 fn act(a: TrainerAction) -> ItemAction {
@@ -1238,11 +1310,23 @@ pub fn effective_wardrobe_gender_code_for_state(tr: &TrainerUiState) -> &'static
     }
 }
 
-fn active_metaped_gender_label(tr: &TrainerUiState) -> &'static str {
-    match active_target_metaped_type(tr) {
-        1 => "Female (Lucia)",
-        0 | 2 => "Male (Jason)",
-        _ => "Detecting Rig...",
+fn active_metaped_gender_label(tr: &TrainerUiState) -> String {
+    let mp = active_target_metaped_type(tr);
+    let rig = match mp {
+        1 => "Female Rig",
+        0 | 2 => "Male Rig",
+        _ => return "Detecting Rig...".to_owned(),
+    };
+    if !tr.wardrobe_nearest_npc {
+        let base_mp = hook::active_player_base_metaped_type();
+        if let Some(swap_name) = eng::protag_swap::active_swap_character_name(base_mp) {
+            return format!("{swap_name} ({rig})");
+        }
+    }
+    match mp {
+        1 => "Female (Lucia)".to_owned(),
+        0 | 2 => "Male (Jason)".to_owned(),
+        _ => "Detecting Rig...".to_owned(),
     }
 }
 
@@ -2078,6 +2162,51 @@ pub fn set_trainer_slider_fraction(
             }
             true
         }
+        AdjustProfileScore => {
+            let score = ((-1000.0 + f * 1500.0) / 25.0).round() * 25.0;
+            let clamped = score.clamp(-1000.0, 500.0);
+            if (tr.profile_raw_score - clamped).abs() < 1.0 {
+                return false;
+            }
+            tr.profile_raw_score = clamped;
+            if eng::status().attached {
+                let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+                eng::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                    target: tr.profile_target,
+                    preset_hud: -1,
+                    raw_score: clamped,
+                    locked,
+                });
+            }
+            true
+        }
+        AdjustRelationshipScore => {
+            let score = (f * 100.0).round().clamp(0.0, 100.0) as i32;
+            if tr.rel_score == score {
+                return false;
+            }
+            tr.rel_score = score;
+            if eng::status().attached {
+                let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP);
+                let mode = if score <= 5 {
+                    1
+                } else if score < 35 {
+                    1
+                } else if score < 60 {
+                    2
+                } else if score < 85 {
+                    3
+                } else {
+                    4
+                };
+                eng::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                    mode,
+                    custom_score: score,
+                    locked,
+                });
+            }
+            true
+        }
         _ => false,
     }
 }
@@ -2611,6 +2740,26 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 )
             });
 
+            let w6 = hook::wave6_status();
+            let profile_locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT)
+                || eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP);
+            let profile_badge = if profile_locked {
+                "LOCKED".to_owned()
+            } else if w6.rel_mgr_valid && (0..=4).contains(&w6.temp_active_hud) {
+                criminal_profile_tier_name(w6.temp_active_hud).to_ascii_uppercase()
+            } else {
+                "LIVE".to_owned()
+            };
+            rows.push(MenuItem::submenu_badge(
+                "Criminal Profile & Relationship",
+                SubmenuId::TrainerProfile,
+                profile_badge,
+                profile_locked || w6.rel_mgr_valid,
+                ApplyMode::LiveInstant,
+                "Set Chaotic / Reckless / Balanced / Pragmatic / Calculated + Jason & Lucia Bond",
+                "Live save-persisted Criminal Profile (Temperament) & Relationship tier editor + locks.",
+            ));
+
             rows.push(if let Some(badge) = eng::protag_swap::summary_badge() {
                 MenuItem::submenu_badge(
                     "Protagonist Swap",
@@ -2694,19 +2843,19 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 MenuItem::submenu_badge(
                     "Money & Cash",
                     SubmenuId::TrainerMoney,
-                    "$2B CAP",
+                    "$500M CAP",
                     true,
                     ApplyMode::LiveInstant,
-                    "Pocket, Wallet/ATM, Safe Stash + reversible $2B cap",
-                    "Add, subtract, or zero Story Mode cash safely without breaking saves.",
+                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $500M cap",
+                    "Add, subtract, or zero Story Mode cash safely without breaking BuckMe or saves.",
                 )
             } else {
                 MenuItem::submenu(
                     "Money & Cash",
                     SubmenuId::TrainerMoney,
                     ApplyMode::LiveInstant,
-                    "Pocket, Wallet/ATM, Safe Stash + reversible $2B cap",
-                    "Add, subtract, or zero Story Mode cash safely without breaking saves.",
+                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $500M cap",
+                    "Add, subtract, or zero Story Mode cash safely without breaking BuckMe or saves.",
                 )
             });
 
@@ -2949,7 +3098,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 act(TrainerAction::ApplyImmortalFreeroamPreset),
                 ApplyMode::Action,
                 "God Mode, Never Wanted, Inf Stamina/Ammo/Fuel, No Reload/Ragdoll, Veh God & Auto-Repair",
-                "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $2B Cash Cap — save to Slot #1 after!",
+                "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $500M Cash Cap — save to Slot #1 after!",
             ));
             rows.push(MenuItem::action_btn(
                 "Reset All Active Toggles (Vanilla)",
@@ -3001,6 +3150,13 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     ApplyMode::Action,
                     "Clears active stars, witnesses & regional heat",
                     "Resets law enforcement tracking immediately.",
+                ),
+                MenuItem::submenu(
+                    "Criminal Profile & Relationship",
+                    SubmenuId::TrainerProfile,
+                    ApplyMode::LiveInstant,
+                    "Change Criminal Profile (Chaotic -> Calculated) & Jason/Lucia Relationship",
+                    "Set exact temperament tier, score, lock, and Jason & Lucia bond status.",
                 ),
                 MenuItem::divider("MOVEMENT & POWERS"),
                 MenuItem::toggle(
@@ -3149,24 +3305,149 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ]
         }
 
+        SubmenuId::TrainerProfile => {
+            let w6 = hook::wave6_status();
+            let tgt_name =
+                PROFILE_TARGETS[(tr.profile_target as usize).min(PROFILE_TARGETS.len() - 1)];
+            let tier_name = CRIMINAL_PROFILE_TIERS
+                [tr.profile_tier_idx.min(CRIMINAL_PROFILE_TIERS.len() - 1)]
+            .0;
+            let rel_name = RELATIONSHIP_MODES
+                [tr.rel_mode_idx.min(RELATIONSHIP_MODES.len() - 1)]
+            .0;
+            let live_temp = if w6.rel_mgr_valid {
+                format!(
+                    "{} ({:.0})",
+                    criminal_profile_tier_name(w6.temp_active_hud),
+                    w6.temp_active_score
+                )
+            } else {
+                "Waiting for Story Save".to_owned()
+            };
+            let live_rel = if w6.rel_mgr_valid {
+                if w6.rel_frosty {
+                    format!("Frosty ({}/100)", w6.rel_score)
+                } else {
+                    format!("Tier {}/4 ({}/100)", w6.rel_tier.clamp(1, 4), w6.rel_score)
+                }
+            } else {
+                "Pending".to_owned()
+            };
+            vec![
+                MenuItem::status(
+                    "Live Save Status",
+                    format!("{live_temp} • {live_rel}"),
+                    w6.rel_mgr_valid,
+                    "Live native Criminal Profile (Temperament) & Jason/Lucia Relationship readout",
+                    format!(
+                        "Jason: {} ({:.0}) • Lucia: {} ({:.0}) • Changes persist in your save file!",
+                        criminal_profile_tier_name(w6.temp_p0_hud),
+                        w6.temp_p0_score,
+                        criminal_profile_tier_name(w6.temp_p1_hud),
+                        w6.temp_p1_score
+                    ),
+                ),
+                MenuItem::divider("CRIMINAL PROFILE (TEMPERAMENT)"),
+                MenuItem::value(
+                    "Target Protagonist",
+                    tgt_name,
+                    act(TrainerAction::CycleProfileTarget),
+                    ApplyMode::LiveInstant,
+                    "Apply Criminal Profile to Active lead, Jason (P0), Lucia (P1), or Both",
+                    "Step Left/Right or Enter to switch target character.",
+                ),
+                MenuItem::value(
+                    "Criminal Profile Tier",
+                    tier_name,
+                    act(TrainerAction::CycleProfileTier),
+                    ApplyMode::LiveInstant,
+                    "Chaotic | Reckless | Balanced | Pragmatic | Calculated (applies live!)",
+                    "Left/Right or Enter immediately sets this Criminal Profile tier in-game.",
+                ),
+                MenuItem::slider(
+                    "Exact Profile Score",
+                    format!("{:+.0}", tr.profile_raw_score),
+                    (tr.profile_raw_score + 1000.0) / 1500.0,
+                    act(TrainerAction::AdjustProfileScore),
+                    ApplyMode::LiveInstant,
+                    "Fine-tune exact score (-1000 Chaotic to +500 Calculated; Enter = 0 Balanced)",
+                    "Drag slider or press Left/Right for exact native temperament score.",
+                ),
+                MenuItem::toggle(
+                    "Lock Criminal Profile",
+                    eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT),
+                    act(TrainerAction::ToggleLockCriminalProfile),
+                    ApplyMode::LiveInstant,
+                    "Freezes your Criminal Profile so actions/missions never drift it",
+                    "Sets native temperament lock mode on the selected target(s).",
+                ),
+                MenuItem::divider("JASON & LUCIA RELATIONSHIP"),
+                MenuItem::value(
+                    "Relationship Tier",
+                    rel_name,
+                    act(TrainerAction::CycleRelationshipTier),
+                    ApplyMode::LiveInstant,
+                    "Frosty | Tier 1/4 | Tier 2/4 | Tier 3/4 | Tier 4/4 (Max Bond)",
+                    "Left/Right or Enter immediately applies this Relationship tier live.",
+                ),
+                MenuItem::slider(
+                    "Relationship Score",
+                    format!("{} / 100", tr.rel_score),
+                    (tr.rel_score as f32) / 100.0,
+                    act(TrainerAction::AdjustRelationshipScore),
+                    ApplyMode::LiveInstant,
+                    "Drag or Left/Right (0 to 100; Enter = 100 Max Bond)",
+                    "Sets exact save-persisted Jason & Lucia relationship meter.",
+                ),
+                MenuItem::toggle(
+                    "Lock Relationship Status",
+                    eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP),
+                    act(TrainerAction::ToggleLockRelationship),
+                    ApplyMode::LiveInstant,
+                    "Prevents story/freeroam events from lowering or shifting relationship",
+                    "Sets native relationship frozen lock bit live.",
+                ),
+                MenuItem::action_btn(
+                    "Refresh Live Profile & Relationship",
+                    act(TrainerAction::RefreshProfileStatus),
+                    ApplyMode::Action,
+                    "Re-reads live Criminal Profile & Relationship directly from game memory",
+                    "Useful right after loading a save or switching between Jason & Lucia.",
+                ),
+            ]
+        }
+
         SubmenuId::TrainerMoney => {
             let acct_name = CASH_ACCOUNTS[(tr.cash_account as usize).min(CASH_ACCOUNTS.len() - 1)];
+            let diag = hook::live_diag_snapshot();
             vec![
+                MenuItem::status(
+                    "Live Story Balances",
+                    format!(
+                        "Pocket {} • BuckMe {} • Safe {}",
+                        fmt_usd(diag.cash_pocket),
+                        fmt_usd(diag.cash_wallet),
+                        fmt_usd(diag.cash_bank)
+                    ),
+                    st.attached,
+                    "Real native Story Mode currency (NOT visual) — spendable in all unlocked shops",
+                    "Note: items with a lock icon ('Not currently for sale') unlock via story progress, not cash!",
+                ),
                 MenuItem::toggle(
-                    "Unlock $2B Cash Cap",
+                    "Unlock $500M Cash Cap",
                     eng::is_loop_ex(hook::LOOP_EX_UNLOCK_CASH_CAPS),
                     act(TrainerAction::ToggleUnlockCashCaps),
                     ApplyMode::LiveInstant,
-                    "Reversible native Chapter 1 cap unlock up to $2B",
-                    "Turn OFF anytime to restore original Story Mode cash ceilings.",
+                    "Reversible BuckMe-safe cap unlock up to $500M/account ($1.5B total)",
+                    "Zero BuckMe negative goal overflow! Turn OFF anytime to restore exact vanilla limits.",
                 ),
                 MenuItem::value(
                     "Target Account",
                     acct_name,
                     act(TrainerAction::CycleCashAccount),
                     ApplyMode::LiveInstant,
-                    "Choose Pocket, Wallet/ATM, or Safe/Stash",
-                    "All Add / Remove / Zero buttons below credit this account.",
+                    "Pocket Cash (Bills) | BuckMe / Wallet (ATM) | Safe / Stash | Both (Cash + BuckMe)",
+                    "Use 'Both (Cash + BuckMe)' to top up Pocket Cash & BuckMe balance together!",
                 ),
                 MenuItem::divider("ADD STORY CASH"),
                 MenuItem::action_btn(
@@ -3194,14 +3475,14 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Add +$10,000,000",
                     act(TrainerAction::AddCash(10_000_000)),
                     ApplyMode::Action,
-                    "Credits +$10M (enable Unlock $2B Cap if capped)",
+                    "Credits +$10M (enable Unlock $500M Cap if capped)",
                     format!("Target: {acct_name}."),
                 ),
                 MenuItem::action_btn(
                     "Add +$100,000,000",
                     act(TrainerAction::AddCash(100_000_000)),
                     ApplyMode::Action,
-                    "Credits +$100M (enable Unlock $2B Cap first)",
+                    "Credits +$100M (enable Unlock $500M Cap first)",
                     format!("Target: {acct_name}."),
                 ),
                 MenuItem::divider("REMOVE / RESET"),
@@ -4069,6 +4350,23 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             let sea_name = SEA_FLOOD_VALS[tr.sea_idx.min(SEA_FLOOD_VALS.len() - 1)].0;
 
             vec![
+                MenuItem::divider("MAP & FOG OF WAR"),
+                MenuItem::toggle(
+                    "Reveal Full Map (No Fog)",
+                    tr.reveal_map,
+                    act(TrainerAction::ToggleRevealFullMap),
+                    ApplyMode::LiveInstant,
+                    "Removes all GPS Fog of War & reveals the entire Leonida map immediately",
+                    "Also available in Teleport & FreeCam. Turn OFF or click Reset Fog below to restore.",
+                ),
+                MenuItem::action_btn(
+                    "Reset Map Fog of War",
+                    act(TrainerAction::ResetMapFogOfWarNow),
+                    ApplyMode::Action,
+                    "Restores default fog-of-war discovery state on the pause map",
+                    "Turns Reveal Full Map OFF and invokes native fog reset.",
+                ),
+                MenuItem::divider("CLOCK & TIME OF DAY"),
                 MenuItem::value(
                     "Clock Hour",
                     format!("{:02}:00", tr.clock_hour),
@@ -4498,8 +4796,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     snap.lucia_wardrobe_on,
                     act(TrainerAction::ToggleProtagWardrobe(0)),
                     ApplyMode::LiveInstant,
-                    "ON = in-game wardrobe/shops apply; OFF = keep outfit above",
-                    "Save & load once after swapping character before using in-game wardrobe/armor.",
+                    "ON = in-game shops & wardrobe apply on swapped characters; OFF = keep look above",
+                    "M0 Wardrobe, Outfits, Saved Looks & Full Body Clothes also work directly on swapped chars!",
                 ),
                 MenuItem::divider("JASON"),
                 MenuItem::value(
@@ -4531,8 +4829,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     snap.jason_wardrobe_on,
                     act(TrainerAction::ToggleProtagWardrobe(1)),
                     ApplyMode::LiveInstant,
-                    "ON = in-game wardrobe/shops apply; OFF = keep outfit above",
-                    "Save & load once after swapping character before using in-game wardrobe/armor.",
+                    "ON = in-game shops & wardrobe apply on swapped characters; OFF = keep look above",
+                    "M0 Wardrobe, Outfits, Saved Looks & Full Body Clothes also work directly on swapped chars!",
                 ),
                 MenuItem::divider("SCENE & ENGINE"),
                 MenuItem::toggle(
@@ -5891,7 +6189,31 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 .get(tr.wardrobe_gender_idx)
                 .map(|g| g.0)
                 .unwrap_or("Strict Active Rig");
+            let lock_hair_on = eng::is_loop_ex(hook::LOOP_EX_LOCK_GROOMING);
+            let locked_groom_cnt = hook::locked_grooming_count();
             let mut rows = vec![
+                MenuItem::toggle(
+                    "Lock Hair & Beard (Stop Auto Haircut)",
+                    lock_hair_on,
+                    act(TrainerAction::ToggleLockGrooming),
+                    ApplyMode::LiveInstant,
+                    "Stops GTA VI auto hair/beard growth & haircut resets on outfits, hats & cutscenes",
+                    if locked_groom_cnt > 0 {
+                        format!(
+                            "Watchdog active ({locked_groom_cnt} grooming slot{} pinned) • Saved in Trainer Presets!",
+                            if locked_groom_cnt == 1 { "" } else { "s" }
+                        )
+                    } else {
+                        "Turn ON to snapshot & permanently lock your current haircut, dye & beard!".to_owned()
+                    },
+                ),
+                MenuItem::action_btn(
+                    "Snapshot Current Barber / Haircut",
+                    act(TrainerAction::SnapshotLockedGroomingNow),
+                    ApplyMode::Action,
+                    "Captures your current in-game barber haircut & beard for Lock Hair above",
+                    "Got a haircut at a barber shop? Click once to update the pinned look!",
+                ),
                 MenuItem::value(
                     "Grooming Category",
                     slot_lbl,
@@ -6415,6 +6737,9 @@ pub fn execute_trainer_action(
             | QuickSaveAutoloadSlot1
             | SaveTrainerPresetSlot(_)
             | ApplyImmortalFreeroamPreset
+            | RefreshProfileStatus
+            | SnapshotLockedGroomingNow
+            | ResetMapFogOfWarNow
             | ReloadTrainerFiles
             | FixWorldPrompts
             | RollChaosEffectNow
@@ -6678,7 +7003,7 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::SetUnlockCashCaps(on));
             return Some((
                 format!(
-                    "$2B Cash Cap Unlock {}",
+                    "$500M Cash Cap Unlock {}",
                     if on { "ON" } else { "OFF (Vanilla Caps)" }
                 ),
                 true,
@@ -9476,6 +9801,187 @@ pub fn execute_trainer_action(
                 format!("Applied Immortal Free-Roam Pack ({n} options ON — save to Slot #1 to keep!)"),
                 true,
             ));
+        }
+        CycleProfileTarget => {
+            tr.profile_target =
+                step_idx(tr.profile_target as usize, PROFILE_TARGETS.len(), delta) as u8;
+            return Some((
+                format!(
+                    "Criminal Profile Target -> {}",
+                    PROFILE_TARGETS[tr.profile_target as usize]
+                ),
+                true,
+            ));
+        }
+        CycleProfileTier => {
+            if delta != 0 {
+                tr.profile_tier_idx =
+                    step_idx(tr.profile_tier_idx, CRIMINAL_PROFILE_TIERS.len(), delta);
+            }
+            let (lbl, score) = CRIMINAL_PROFILE_TIERS[tr.profile_tier_idx];
+            tr.profile_raw_score = score;
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+            eng::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                target: tr.profile_target,
+                preset_hud: tr.profile_tier_idx as i8,
+                raw_score: score,
+                locked,
+            });
+            return Some((
+                format!(
+                    "Criminal Profile ({}) -> {lbl}",
+                    PROFILE_TARGETS[tr.profile_target as usize]
+                ),
+                true,
+            ));
+        }
+        AdjustProfileScore => {
+            tr.profile_raw_score = if delta == 0 {
+                0.0
+            } else {
+                (tr.profile_raw_score + (delta as f32) * 50.0).clamp(-1000.0, 500.0)
+            };
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+            eng::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                target: tr.profile_target,
+                preset_hud: -1,
+                raw_score: tr.profile_raw_score,
+                locked,
+            });
+            return Some((
+                format!(
+                    "Criminal Profile Score ({}) -> {:+.0}",
+                    PROFILE_TARGETS[tr.profile_target as usize], tr.profile_raw_score
+                ),
+                true,
+            ));
+        }
+        ToggleLockCriminalProfile => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT, on);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetTemperamentLock {
+                    target: tr.profile_target,
+                    locked: on,
+                });
+            }
+            return Some((
+                format!(
+                    "Lock Criminal Profile ({}) {}",
+                    PROFILE_TARGETS[tr.profile_target as usize],
+                    if on { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
+        }
+        CycleRelationshipTier => {
+            if delta != 0 {
+                tr.rel_mode_idx = step_idx(tr.rel_mode_idx, RELATIONSHIP_MODES.len(), delta);
+            }
+            let (lbl, score) = RELATIONSHIP_MODES[tr.rel_mode_idx];
+            tr.rel_score = score;
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP);
+            eng::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                mode: tr.rel_mode_idx as u8,
+                custom_score: -1,
+                locked,
+            });
+            return Some((format!("Jason & Lucia Relationship -> {lbl}"), true));
+        }
+        AdjustRelationshipScore => {
+            tr.rel_score = if delta == 0 {
+                100
+            } else {
+                (tr.rel_score + delta * 5).clamp(0, 100)
+            };
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP);
+            let mode = if tr.rel_score < 35 {
+                1
+            } else if tr.rel_score < 60 {
+                2
+            } else if tr.rel_score < 85 {
+                3
+            } else {
+                4
+            };
+            eng::enqueue(MainThreadCmd::ApplyRelationshipStatus {
+                mode,
+                custom_score: tr.rel_score,
+                locked,
+            });
+            return Some((
+                format!("Jason & Lucia Relationship Score -> {}/100", tr.rel_score),
+                true,
+            ));
+        }
+        ToggleLockRelationship => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP);
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_RELATIONSHIP, on);
+            if eng::status().attached {
+                eng::enqueue(MainThreadCmd::SetRelationshipLock(on));
+            }
+            return Some((
+                format!(
+                    "Lock Relationship Status {}",
+                    if on { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
+        }
+        RefreshProfileStatus => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RefreshWave6Status);
+            return Some(("Refreshed live Criminal Profile & Relationship".into(), true));
+        }
+        ToggleLockGrooming => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_GROOMING);
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_GROOMING, on);
+            if on && eng::status().attached {
+                eng::enqueue(MainThreadCmd::SnapshotLockedGrooming);
+            }
+            return Some((
+                if on {
+                    "Lock Hair & Beard ON — current haircut & beard pinned against auto-changes!"
+                        .into()
+                } else {
+                    "Lock Hair & Beard OFF (normal hair/beard growth resumed)".into()
+                },
+                true,
+            ));
+        }
+        SnapshotLockedGroomingNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_GROOMING, true);
+            eng::enqueue(MainThreadCmd::SnapshotLockedGrooming);
+            return Some((
+                "Snapshotted current haircut & beard (Lock Hair & Beard ON)".into(),
+                true,
+            ));
+        }
+        ResetMapFogOfWarNow => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.reveal_map = false;
+            eng::enqueue(MainThreadCmd::SetRevealFullMap(false));
+            eng::enqueue(MainThreadCmd::ResetMapFogOfWar);
+            return Some(("Map Fog of War reset to default".into(), true));
         }
     }
     None

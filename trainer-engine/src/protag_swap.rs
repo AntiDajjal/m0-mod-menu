@@ -321,6 +321,12 @@ const LIVE_APPLY_COOLDOWN_MS: u64 = 1200;
 /// M0 v1.6.7: Window (ms) during which intentional M0 Wardrobe / Burka / Outfit commits bypass
 /// `protag_swap` intercepts so custom clothing never fights Protagonist Swap or stale revert guards.
 static M0_WARDROBE_BYPASS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// M0 v1.7.3: Sticky per-lead flag set whenever M0 Wardrobe / Outfits / Full Body Clothes dresses
+/// a swapped character in-game, so custom clothes permanently survive car entry, mirrors, and
+/// RAGE9 outfit refreshes instead of reverting when the 4-second bypass expires.
+/// Automatically cleared on character switch, look cycle, Restore Default Outfit, Wardrobe OFF, or
+/// cold session load (`create_entered`).
+static CUSTOM_DRESSED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// Per-session cold save-load bodiless-outfit guard (re-armed on `CREATE_PLAYER`; disarmed once
 /// `take_off()` cleanly dresses default or the user intentionally edits clothes in M0 Wardrobe).
 static SAVE_LOAD_BODILESS_GUARD: [AtomicBool; LEADS] =
@@ -331,6 +337,12 @@ static SAVE_LOAD_BODILESS_GUARD: [AtomicBool; LEADS] =
 const STREAM_REQ_RETIRE_DELAY_MS: u64 = 2500;
 const MAX_RETIRING_STREAM_REQS: usize = 4;
 
+/// Maps an underlying protagonist ped's base MetaPed type (`1` = Lucia, `0` = Jason) to lead index.
+#[inline]
+pub fn lead_for_base_mp_type(base_mp_type: u8) -> usize {
+    if base_mp_type == 1 { 0 } else { 1 }
+}
+
 /// Notifies Protagonist Swap that M0 Wardrobe / Outfits / Burka Mode is intentionally styling the
 /// local player ped, opening a 4-second bypass window and disarming the cold save-load revert guard.
 pub fn note_m0_wardrobe_activity() {
@@ -338,6 +350,98 @@ pub fn note_m0_wardrobe_activity() {
     M0_WARDROBE_BYPASS_UNTIL_MS.store(until, Release);
     SAVE_LOAD_BODILESS_GUARD[0].store(false, Release);
     SAVE_LOAD_BODILESS_GUARD[1].store(false, Release);
+}
+
+/// Marks the active swapped lead as custom-dressed by M0 Wardrobe / Presets / Full Body Clothes
+/// so composed custom outfits stay permanently intact while preserving the swapped character's body.
+pub fn mark_active_lead_custom_dressed(base_mp_type: u8) {
+    note_m0_wardrobe_activity();
+    let l = lead_for_base_mp_type(base_mp_type);
+    if !restore() && character(l).key != 0 {
+        CUSTOM_DRESSED[l].store(true, Release);
+        reset_repeat_guard();
+    }
+}
+
+/// Returns `true` if `lead` currently has sticky custom M0 clothes layered over a swapped character.
+pub fn is_lead_custom_dressed(lead: usize) -> bool {
+    CUSTOM_DRESSED[lead.min(1)].load(Acquire)
+}
+
+/// If the local protagonist ped (with underlying `base_mp_type`: `1` = Lucia, `0` = Jason) is
+/// actively swapped to another character, returns `Some(effective_mp_type)` matching the swapped
+/// character's visual gender rig (`0` = Male, `1` = Female). Returns `None` when unswapped.
+pub fn active_swap_effective_mp_type(base_mp_type: u8) -> Option<u8> {
+    if restore() {
+        return None;
+    }
+    let l = lead_for_base_mp_type(base_mp_type);
+    let idx = character_index(l);
+    if character(l).key == 0 {
+        return None;
+    }
+    let native_mp = if l == 0 { 1u8 } else { 0u8 };
+    let eff = if other_kind(l, idx) {
+        1u8.saturating_sub(native_mp)
+    } else {
+        native_mp
+    };
+    Some(eff)
+}
+
+/// Returns the display name of the active swapped character for `base_mp_type`, or `None` if unswapped.
+pub fn active_swap_character_name(base_mp_type: u8) -> Option<&'static str> {
+    if restore() {
+        return None;
+    }
+    let l = lead_for_base_mp_type(base_mp_type);
+    let ch = character(l);
+    if ch.key == 0 {
+        None
+    } else {
+        Some(ch.name)
+    }
+}
+
+/// Clears custom M0 clothes on the currently swapped protagonist and immediately re-applies that
+/// swapped character's chosen look (returns `true` if a swap was active and re-applied).
+pub fn restore_swapped_character_look(base_mp_type: u8) -> bool {
+    if restore() {
+        return false;
+    }
+    let l = lead_for_base_mp_type(base_mp_type);
+    if character(l).key == 0 {
+        return false;
+    }
+    CUSTOM_DRESSED[l].store(false, Release);
+    M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
+    FORCE_REAPPLY[l].store(true, Relaxed);
+    LAST_UI_EDIT_MS.store(0, Relaxed);
+    LAST_LIVE_APPLY_MS.store(0, Relaxed);
+    PENDING_DEBOUNCE.store(false, Relaxed);
+    reset_repeat_guard();
+    log_line(&format!(
+        "ui: restored {}'s swapped look ({}) default outfit",
+        ["Lucia", "Jason"][l],
+        character(l).name
+    ));
+    true
+}
+
+/// Main-thread-only helper: decomposes any GTA VI `outfit_hash` into its raw MetaPed
+/// `(item_hash, var_hash)` piece pairs via RAGE9's `LookupMetaPedOutfit` + `look_pieces` so M0 can
+/// transfer ONLY the clothing/accessory garments from any of the 353+ full outfits onto a swapped
+/// character while preserving their swapped face, head, and body!
+pub fn decompose_outfit_handle_items(model_id: u32, outfit_hash: u32) -> Option<Vec<(u32, u32)>> {
+    #[cfg(windows)]
+    {
+        win_impl::decompose_outfit_handle_items(model_id, outfit_hash)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (model_id, outfit_hash);
+        None
+    }
 }
 
 #[inline]
@@ -466,13 +570,46 @@ impl RepeatGuard {
 }
 
 /// Pure fail-closed decision for whether a game-composed (`kind == 3`) outfit may pass through
-/// onto a swapped lead when `wardrobe` is `On` or `Auto`:
-/// - `Wardrobe::Off`: NEVER allowed through (always wears the selected character look).
+/// onto a swapped lead:
 /// - `pieces_available == false` (e.g. `BUILD_PED` running on a worker thread where `look_pieces`
 ///   cannot inspect uncached outfits) or `worn_total == 0`: **FAIL-CLOSED (`false`)** so a
 ///   bodiless floating-T-shirt save outfit can NEVER slip through on load!
-/// - Otherwise requires at least 2/3 of the worn character's body/clothes pieces (`held * 3 >= of * 2`),
-///   and on `Wardrobe::Auto` (Lucia) also rejects outfits containing Lucia's own body parts.
+/// - `custom_dressed == true` (sticky in-game flag set ONLY by intentional M0 Wardrobe / Outfits /
+///   Full Body Clothes styling; cleared on every cold session load): allows custom multi-slot
+///   outfits as long as at least 1 core swapped body/head piece remains (`held >= 1`) and
+///   `!is_lucias_body`!
+/// - Otherwise (`!custom_dressed` — in-game wardrobe/shops & save-loads):
+///   - `Wardrobe::Off`: NEVER allowed through (always wears the selected character look).
+///   - Requires at least 50% of the swapped character's pieces (`held * 2 >= worn_total`), which
+///     still blocks bodiless floating-shirt save-loads (`15/35 = 42.9%`) while allowing full
+///     multi-slot shirt + jacket + pants + shoes + hat changes in in-game shops/wardrobes!
+///   - On `Wardrobe::Auto` (Lucia), also rejects outfits containing Lucia's own body parts.
+fn should_allow_composed_outfit_ex(
+    mode: Wardrobe,
+    custom_dressed: bool,
+    pieces_available: bool,
+    is_lucias_body: bool,
+    held: usize,
+    worn_total: usize,
+) -> bool {
+    if !pieces_available || worn_total == 0 {
+        return false;
+    }
+    if custom_dressed {
+        return !is_lucias_body && held >= 1;
+    }
+    if mode == Wardrobe::Off {
+        return false;
+    }
+    let bodiless = !is_lucias_body && held * 2 < worn_total;
+    match mode {
+        Wardrobe::On => !bodiless,
+        Wardrobe::Auto => !is_lucias_body && !bodiless,
+        Wardrobe::Off => false,
+    }
+}
+
+#[cfg(test)]
 fn should_allow_composed_outfit(
     mode: Wardrobe,
     pieces_available: bool,
@@ -480,15 +617,7 @@ fn should_allow_composed_outfit(
     held: usize,
     worn_total: usize,
 ) -> bool {
-    if mode == Wardrobe::Off || !pieces_available || worn_total == 0 {
-        return false;
-    }
-    let bodiless = !is_lucias_body && held * 3 < worn_total * 2;
-    match mode {
-        Wardrobe::On => !bodiless,
-        Wardrobe::Auto => !is_lucias_body && !bodiless,
-        Wardrobe::Off => false,
-    }
+    should_allow_composed_outfit_ex(mode, false, pieces_available, is_lucias_body, held, worn_total)
 }
 
 static WEARS_REPEAT_GUARD: Mutex<RepeatGuard> = Mutex::new(RepeatGuard::new());
@@ -790,6 +919,7 @@ pub fn set_character(lead: usize, index: usize) -> &'static str {
     let def_look = default_look_for_id(r[clamped].id);
     CHARACTER[l].store(clamped, Relaxed);
     LOOK[l].store(def_look, Relaxed);
+    CUSTOM_DRESSED[l].store(false, Release);
     if def_look > 0 {
         // Keep pinned fursuit / costume looks locked so in-game save outfits never override them.
         WARDROBE[l].store(0, Relaxed);
@@ -828,6 +958,7 @@ pub fn cycle_character(lead: usize, delta: i32) -> &'static str {
     let def_look = default_look_for_id(r[next].id);
     CHARACTER[l].store(next, Relaxed);
     LOOK[l].store(def_look, Relaxed);
+    CUSTOM_DRESSED[l].store(false, Release);
     if def_look > 0 {
         WARDROBE[l].store(0, Relaxed);
     }
@@ -863,6 +994,7 @@ pub fn cycle_look(lead: usize, delta: i32) -> Option<(usize, usize)> {
     let step = if delta == 0 { 1 } else { delta };
     let next = (look(l) as i32 + step).rem_euclid(total as i32) as usize;
     LOOK[l].store(next, Relaxed);
+    CUSTOM_DRESSED[l].store(false, Release);
     // Keeping a picked outfit switches that lead's wardrobe OFF so the game doesn't overwrite it.
     WARDROBE[l].store(0, Relaxed);
     FORCE_REAPPLY[l].store(true, Relaxed);
@@ -885,9 +1017,19 @@ pub fn toggle_wardrobe(lead: usize) -> bool {
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let now_on = if wardrobe(l) == Wardrobe::Off {
         WARDROBE[l].store(if l == 0 { 2 } else { 1 }, Relaxed);
+        SAVE_LOAD_BODILESS_GUARD[l].store(false, Release);
         true
     } else {
         WARDROBE[l].store(0, Relaxed);
+        CUSTOM_DRESSED[l].store(false, Release);
+        M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
+        // Immediately restore the swapped character's chosen stock look when turning Wardrobe OFF.
+        if !restore() && character(l).key != 0 {
+            FORCE_REAPPLY[l].store(true, Relaxed);
+            LAST_UI_EDIT_MS.store(0, Relaxed);
+            LAST_LIVE_APPLY_MS.store(0, Relaxed);
+            PENDING_DEBOUNCE.store(false, Relaxed);
+        }
         false
     };
     save_locked();
@@ -927,6 +1069,9 @@ pub fn reset_both_to_default() {
     // Restore stock wardrobe modes (`Auto` for Lucia, `On` for Jason) cleared by pinned outfits/looks.
     WARDROBE[0].store(2, Relaxed);
     WARDROBE[1].store(1, Relaxed);
+    CUSTOM_DRESSED[0].store(false, Release);
+    CUSTOM_DRESSED[1].store(false, Release);
+    M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
     PLACES.store(false, Relaxed);
     RESTORE.store(false, Relaxed);
     FORCE_REAPPLY[0].store(true, Relaxed);
@@ -1845,6 +1990,48 @@ mod win_impl {
             let got_filed = u32::from_le_bytes([out.0[4], out.0[5], out.0[6], out.0[7]]);
             if got_id != 0 && got_id != BROKEN_SHARED_DEFAULT_LOOK_ID && got_filed != 0 {
                 return Some(out.0);
+            }
+        }
+        None
+    }
+
+    pub(super) fn decompose_outfit_handle_items(
+        model_id: u32,
+        outfit_hash: u32,
+    ) -> Option<Vec<(u32, u32)>> {
+        if outfit_hash == 0
+            || !HOOKS_INSTALLED.load(Acquire)
+            || BASE.load(Relaxed) == 0
+            || !is_main_thread()
+        {
+            return None;
+        }
+        let lookup_fn: LookupMetaPedOutfit = unsafe { std::mem::transmute(at(LOOKUP_METAPED_OUTFIT)) };
+        let mut candidate_models = Vec::<u32>::with_capacity(4);
+        if model_id != 0 {
+            candidate_models.push(model_id);
+        }
+        for lead in &LEAD_STATE {
+            let num = lead.number.load(Acquire) as u32;
+            if num != 0 && num != NO_MODEL && !candidate_models.contains(&num) {
+                candidate_models.push(num);
+            }
+            let other_num = lead.other_number.load(Acquire) as u32;
+            if other_num != 0 && other_num != NO_MODEL && !candidate_models.contains(&other_num) {
+                candidate_models.push(other_num);
+            }
+        }
+        for mid in candidate_models {
+            let mut out = Sixteen([0u8; 16]);
+            unsafe { lookup_fn(out.0.as_mut_ptr(), mid, outfit_hash) };
+            let got_id = u32::from_le_bytes([out.0[0], out.0[1], out.0[2], out.0[3]]);
+            let got_filed = u32::from_le_bytes([out.0[4], out.0[5], out.0[6], out.0[7]]);
+            if got_id != 0 && got_filed != 0 {
+                if let Some(pieces) = look_pieces(out.0.as_ptr() as u64)
+                    && !pieces.is_empty()
+                {
+                    return Some(pieces);
+                }
             }
         }
         None
@@ -2812,7 +2999,8 @@ mod win_impl {
                     return None;
                 }
                 let mode = wardrobe(self.index);
-                if mode != Wardrobe::Off {
+                let custom_dressed = CUSTOM_DRESSED[self.index].load(Acquire);
+                if mode != Wardrobe::Off || custom_dressed {
                     let pieces = look_pieces(appearance);
                     let hers = self.index == 0 && pieces.as_ref().is_some_and(|p| lucias_body(p));
                     let (mut held, mut of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
@@ -2827,7 +3015,14 @@ mod win_impl {
                             }
                         }
                     }
-                    if should_allow_composed_outfit(mode, pieces.is_some(), hers, held, of) {
+                    if should_allow_composed_outfit_ex(
+                        mode,
+                        custom_dressed,
+                        pieces.is_some(),
+                        hers,
+                        held,
+                        of,
+                    ) {
                         return None;
                     }
                 }
@@ -3167,6 +3362,7 @@ mod win_impl {
         }
         for lead in &LEAD_STATE {
             SAVE_LOAD_BODILESS_GUARD[lead.index].store(true, Release);
+            CUSTOM_DRESSED[lead.index].store(false, Release);
             lead.skin_retry.store(0, Relaxed);
             lead.loaded.store(false, Relaxed);
             // Defer releasing prior session's `StreamReq24` safely to main-thread `tick()`.
@@ -3780,6 +3976,58 @@ mod tests {
         let ini_txt = std::fs::read_to_string(ini_path()).unwrap();
         assert!(ini_txt.contains("lucia_was_swapped = no"), "ini:\n{ini_txt}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn swapped_character_custom_wardrobe_and_effective_rig_work_cleanly() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("larp_pswap_swapped_wardrobe_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        init(&dir);
+        reset_both_to_default();
+
+        // 1. Multi-slot clothing changes (shirt + pants + shoes + hat on a 16-piece NPC = 10/16 >= 50%)
+        //    are ALLOWED under Wardrobe::On and Wardrobe::Auto, while bodiless 15/35 save-loads stay BLOCKED.
+        assert!(should_allow_composed_outfit(Wardrobe::On, true, false, 10, 16));
+        assert!(should_allow_composed_outfit(Wardrobe::Auto, true, false, 10, 16));
+        assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, false, 15, 35));
+        assert!(!should_allow_composed_outfit(Wardrobe::On, true, false, 15, 35));
+
+        // 2. Sticky M0 Wardrobe custom-dressed swapped character keeps custom clothes even with Wardrobe::Off
+        //    and even when replacing most outerwear slots (as long as >=1 swapped core piece remains & !Lucia body).
+        assert!(should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 6, 35));
+        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, true, 6, 35));
+        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 0, 35));
+        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, false, false, 6, 35));
+
+        // 3. Effective MetaPed rig flips cleanly for cross-gender swaps and stays native for same-rig swaps.
+        assert_eq!(active_swap_effective_mp_type(1), None);
+        assert_eq!(active_swap_effective_mp_type(0), None);
+
+        let vicki_idx = roster(0).iter().position(|c| c.id == "vicki").unwrap();
+        set_character(0, vicki_idx);
+        assert_eq!(active_swap_effective_mp_type(1), Some(1)); // Lucia -> Vicki (Female rig)
+        assert_eq!(active_swap_character_name(1), Some("Vicki"));
+
+        let jason_idx = roster(0).iter().position(|c| c.id == "jason").unwrap();
+        set_character(0, jason_idx);
+        assert_eq!(active_swap_effective_mp_type(1), Some(0)); // Lucia -> Jason (Male rig!)
+
+        // Marking custom-dressed sets sticky flag; Restore Swapped Look & Toggle Wardrobe OFF clear it!
+        mark_active_lead_custom_dressed(1);
+        assert!(is_lead_custom_dressed(0));
+        assert!(restore_swapped_character_look(1));
+        assert!(!is_lead_custom_dressed(0));
+
+        mark_active_lead_custom_dressed(1);
+        assert!(is_lead_custom_dressed(0));
+        // Lucia wardrobe starts Auto (ON) -> toggling turns it OFF, clearing custom_dressed and triggering reapply.
+        assert!(!toggle_wardrobe(0));
+        assert!(!is_lead_custom_dressed(0));
+        assert!(FORCE_REAPPLY[0].load(Relaxed));
+
+        reset_both_to_default();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
