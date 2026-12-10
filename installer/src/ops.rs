@@ -1057,9 +1057,16 @@ pub fn apply_preset_to_larp(
             log.push(format!("Note: F10 settings.ini sync skipped ({e})"));
         } else {
             log.push(format!(
-                "Synced F10 picture profile ({}) -> data\\7952987A\\settings.ini",
+                "Synced F10 picture profile ({}) + RS Anti-Blur -> data\\7952987A\\settings.ini",
                 cfg.f10_picture_target.name()
             ));
+        }
+    }
+    let opti_ini = larp_dir.join("bin").join("OptiScaler.ini");
+    if opti_ini.is_file() {
+        match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
+            Ok(msg) => log.push(msg),
+            Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
         }
     }
     log.push(format!(
@@ -1432,6 +1439,7 @@ pub struct HotkeySettings {
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    pub mod_menu_only: bool,
 }
 
 impl Default for HotkeySettings {
@@ -1442,6 +1450,7 @@ impl Default for HotkeySettings {
             waypoint_vk: 0x75, // F6
             auto_check_updates: true,
             auto_install_updates: true,
+            mod_menu_only: false,
         }
     }
 }
@@ -1459,6 +1468,7 @@ pub fn load_hotkeys_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> HotkeySe
         waypoint_vk: cfg.waypoint_vk,
         auto_check_updates: cfg.auto_check_updates,
         auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: cfg.mod_menu_only,
     }
 }
 
@@ -1482,6 +1492,7 @@ pub fn save_hotkeys_to_larp(
     cfg.waypoint_vk = hk.waypoint_vk;
     cfg.auto_check_updates = hk.auto_check_updates;
     cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = hk.mod_menu_only;
     cfg.sanitize_guardrails();
     let saved_path = cfg
         .save(&m0_dir)
@@ -1492,10 +1503,17 @@ pub fn save_hotkeys_to_larp(
         waypoint_vk: cfg.waypoint_vk,
         auto_check_updates: cfg.auto_check_updates,
         auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: cfg.mod_menu_only,
+    };
+    let mode_tag = if sanitized.mod_menu_only {
+        "F4-Only"
+    } else {
+        "Full"
     };
     let summary = format!(
-        "Saved keybinds & updater -> {}  (Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
+        "Saved settings -> {}  (Mode={} | Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
         saved_path.display(),
+        mode_tag,
         vk_display_name(sanitized.open_vk),
         vk_display_name(sanitized.trainer_vk),
         vk_display_name(sanitized.waypoint_vk),
@@ -1558,6 +1576,51 @@ pub fn is_m0_proxy_dll(path: &Path) -> bool {
     };
     contains_bytes(&bytes, b"M0ModMenuProxyMarker")
         || contains_bytes(&bytes, b"LarpBoostProxyMarker")
+}
+
+/// Checks whether a DLL file on disk is OptiScaler (renamed to `dxgi.dll`, `dxgi_chain.dll`,
+/// `winmm.dll`, `version.dll`, `d3d12.dll`, `dbghelp.dll`, etc.).
+pub fn is_optiscaler_dll(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    const UTF16_OPTISCALER: &[u8] = b"O\0p\0t\0i\0S\0c\0a\0l\0e\0r\0.\0d\0l\0l\0";
+    contains_bytes(&bytes, b"OptiScaler.dll")
+        || contains_bytes(&bytes, b"OptiScaler.ini")
+        || contains_bytes(&bytes, UTF16_OPTISCALER)
+}
+
+/// Detects whether OptiScaler is installed inside `bin_dir` (`Larp\bin\`), returning a short label
+/// describing what was found (e.g. `"bin\\dxgi.dll"`, `"bin\\OptiScaler.ini"`).
+pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
+    for name in [
+        "dxgi.dll",
+        "dxgi_chain.dll",
+        "OptiScaler.dll",
+        "winmm.dll",
+        "version.dll",
+        "d3d12.dll",
+        "dbghelp.dll",
+        "wininet.dll",
+        "winhttp.dll",
+    ] {
+        let p = bin_dir.join(name);
+        if p.is_file() && !is_m0_proxy_dll(&p) && is_optiscaler_dll(&p) {
+            return Some(format!("bin\\{name}"));
+        }
+    }
+    if bin_dir.join("OptiScaler.ini").is_file() {
+        return Some("bin\\OptiScaler.ini".into());
+    }
+    if bin_dir.join("OptiScaler").is_dir() {
+        return Some("bin\\OptiScaler\\".into());
+    }
+    None
+}
+
+/// Detects whether OptiScaler is installed in `larp_dir\bin\`.
+pub fn detect_optiscaler_in_larp(larp_dir: &Path) -> Option<String> {
+    detect_optiscaler_in_bin(&larp_dir.join("bin"))
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1677,10 +1740,12 @@ pub fn is_larp_running() -> bool {
     false
 }
 
-/// Checks if M0 Mod Menu is already installed in `larp_dir`.
+/// Checks if M0 Mod Menu is already installed in `larp_dir` (either as `bin\dxgi.dll` proxy or
+/// as OptiScaler-safe Standalone `mods\M0ModMenu.dll`).
 pub fn is_m0_installed(larp_dir: &Path) -> bool {
     let dll = larp_dir.join("bin").join("dxgi.dll");
-    dll.is_file() && is_m0_proxy_dll(&dll)
+    let mods_dll = larp_dir.join("mods").join("M0ModMenu.dll");
+    (dll.is_file() && is_m0_proxy_dll(&dll)) || (mods_dll.is_file() && is_m0_proxy_dll(&mods_dll))
 }
 
 /// Installs or updates M0 Mod Menu cleanly into `larp_dir` and saves configured hotkeys/updater.
@@ -1713,28 +1778,81 @@ pub fn install_m0(
     let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
     let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
 
-    // Preserve any third-party dxgi.dll (ReShade / SpecialK / etc.) as dxgi_chain.dll
+    // Detect OptiScaler in Larp\bin\: OptiScaler checks its own DLL filename (`dxgi.dll` /
+    // `winmm.dll` / etc.) and Detours DXGI/D3D12 internally, so renaming OptiScaler to
+    // `dxgi_chain.dll` causes `exit -1073741571` / `exit -1073741819`!
+    // When OptiScaler is present, auto-repair any broken chain and install M0 cleanly in
+    // OptiScaler-Safe Standalone mode (`Larp\mods\M0ModMenu.dll`, F4-Only, [Insert] free)!
     let dst_dll = bin_dir.join("dxgi.dll");
     let chain_dll = bin_dir.join("dxgi_chain.dll");
-    if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
-        std::fs::rename(&dst_dll, &chain_dll).map_err(|e| {
-            format!("Failed to preserve existing third-party dxgi.dll as dxgi_chain.dll: {e}")
-        })?;
-        log.push("Preserved existing third-party dxgi.dll -> bin\\dxgi_chain.dll".into());
-    }
+    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    let optiscaler_hit = detect_optiscaler_in_bin(&bin_dir);
+    let mut hk = hk;
 
-    std::fs::write(&dst_dll, &dxgi_bytes).map_err(|e| {
-        format!(
-            "Failed to write {}: {e} (make sure larp.exe is closed and folder is writable)",
+    if let Some(ref opti_where) = optiscaler_hit {
+        log.push(format!(
+            "OptiScaler detected ({opti_where}) — switching automatically to OptiScaler-Safe Standalone mode!"
+        ));
+        // Auto-repair any previous install that renamed OptiScaler's dxgi.dll -> dxgi_chain.dll
+        if chain_dll.is_file() && is_optiscaler_dll(&chain_dll) {
+            if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+                let _ = std::fs::remove_file(&dst_dll);
+            }
+            if !dst_dll.is_file() {
+                std::fs::rename(&chain_dll, &dst_dll).map_err(|e| {
+                    format!("Failed to restore OptiScaler from dxgi_chain.dll -> dxgi.dll: {e}")
+                })?;
+                log.push("Auto-repaired OptiScaler: restored bin\\dxgi_chain.dll -> bin\\dxgi.dll".into());
+            }
+        } else if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+            std::fs::remove_file(&dst_dll).map_err(|e| {
+                format!("Failed to remove conflicting M0 bin\\dxgi.dll next to OptiScaler: {e}")
+            })?;
+            log.push("Removed conflicting M0 bin\\dxgi.dll (OptiScaler owns DXGI hook)".into());
+        }
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+
+        std::fs::create_dir_all(&mods_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
+        std::fs::write(&mods_m0_dll, &dxgi_bytes).map_err(|e| {
+            format!(
+                "Failed to write {}: {e} (make sure larp.exe is closed and folder is writable)",
+                mods_m0_dll.display()
+            )
+        })?;
+        hk.mod_menu_only = true;
+        log.push(format!(
+            "Installed OptiScaler-safe Standalone Mod Menu ({:.2} MB) -> {}",
+            dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
+            mods_m0_dll.display()
+        ));
+    } else {
+        // Standard proxy install: clean any old Standalone mods\M0ModMenu.dll so M0 never double-loads!
+        if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
+            let _ = std::fs::remove_file(&mods_m0_dll);
+            log.push("Cleaned previous standalone mods\\M0ModMenu.dll (switching to bin\\dxgi.dll)".into());
+        }
+        // Preserve any third-party dxgi.dll (ReShade / SpecialK / etc.) as dxgi_chain.dll
+        if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
+            std::fs::rename(&dst_dll, &chain_dll).map_err(|e| {
+                format!("Failed to preserve existing third-party dxgi.dll as dxgi_chain.dll: {e}")
+            })?;
+            log.push("Preserved existing third-party dxgi.dll -> bin\\dxgi_chain.dll".into());
+        }
+
+        std::fs::write(&dst_dll, &dxgi_bytes).map_err(|e| {
+            format!(
+                "Failed to write {}: {e} (make sure larp.exe is closed and folder is writable)",
+                dst_dll.display()
+            )
+        })?;
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+        log.push(format!(
+            "Installed dxgi.dll ({:.2} MB) -> {}",
+            dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
             dst_dll.display()
-        )
-    })?;
-    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
-    log.push(format!(
-        "Installed dxgi.dll ({:.2} MB) -> {}",
-        dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
-        dst_dll.display()
-    ));
+        ));
+    }
 
     std::fs::create_dir_all(&trainer_dir)
         .map_err(|e| format!("Failed to create {}: {e}", trainer_dir.display()))?;
@@ -1761,71 +1879,87 @@ pub fn install_m0(
         log.push("Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into());
     }
 
-    // Auto-discover & migrate optional DLSS 5 neural runtime (larpBoost\neural, Downloads\NeuralScreen*, etc.)
-    let dst_neural = m0_dir.join("neural");
-    if !neural_engine::is_valid_runtime_dir(&dst_neural) {
-        if let Some(found_src) = neural_engine::resolve_runtime_dir_from(&m0_dir, &larp_dir)
-            && found_src != dst_neural
-            && let Ok(copied) = copy_dlss5_files(&found_src, &dst_neural)
-            && copied > 0
-        {
-            log.push(format!(
-                "Auto-imported {copied} DLSS 5 Neural runtime file(s) from {} -> M0ModMenu\\neural\\",
-                found_src.display()
-            ));
+    if !hk.mod_menu_only {
+        // Auto-discover & migrate optional DLSS 5 neural runtime (larpBoost\neural, Downloads\NeuralScreen*, etc.)
+        let dst_neural = m0_dir.join("neural");
+        if !neural_engine::is_valid_runtime_dir(&dst_neural) {
+            if let Some(found_src) = neural_engine::resolve_runtime_dir_from(&m0_dir, &larp_dir)
+                && found_src != dst_neural
+                && let Ok(copied) = copy_dlss5_files(&found_src, &dst_neural)
+                && copied > 0
+            {
+                log.push(format!(
+                    "Auto-imported {copied} DLSS 5 Neural runtime file(s) from {} -> M0ModMenu\\neural\\",
+                    found_src.display()
+                ));
+            } else {
+                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to auto-download & install the optional DLSS 5 Neural Engine runtime (~116 MB) directly from GitHub!".into());
+            }
         } else {
-            log.push("Tip: Click 'DOWNLOAD DLSS 5' above to auto-download & install the optional DLSS 5 Neural Engine runtime (~116 MB) directly from GitHub!".into());
+            log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
         }
-    } else {
-        log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
-    }
 
-    let legacy_presets = larp_dir.join("larpBoost").join("presets");
-    if legacy_presets.is_dir() {
-        let dst_presets = m0_dir.join("presets");
-        if std::fs::create_dir_all(&dst_presets).is_ok()
-            && let Ok(entries) = std::fs::read_dir(&legacy_presets)
-        {
-            let mut copied = 0usize;
-            for entry in entries.flatten() {
-                let src = entry.path();
-                if src.is_file()
-                    && let Some(name) = src.file_name()
-                {
-                    let dst = dst_presets.join(name);
-                    if !dst.is_file() && std::fs::copy(&src, &dst).is_ok() {
-                        copied += 1;
+        let legacy_presets = larp_dir.join("larpBoost").join("presets");
+        if legacy_presets.is_dir() {
+            let dst_presets = m0_dir.join("presets");
+            if std::fs::create_dir_all(&dst_presets).is_ok()
+                && let Ok(entries) = std::fs::read_dir(&legacy_presets)
+            {
+                let mut copied = 0usize;
+                for entry in entries.flatten() {
+                    let src = entry.path();
+                    if src.is_file()
+                        && let Some(name) = src.file_name()
+                    {
+                        let dst = dst_presets.join(name);
+                        if !dst.is_file() && std::fs::copy(&src, &dst).is_ok() {
+                            copied += 1;
+                        }
                     }
                 }
-            }
-            if copied > 0 {
-                log.push(format!(
-                    "Migrated {copied} saved custom preset slot(s) -> M0ModMenu\\presets\\"
-                ));
+                if copied > 0 {
+                    log.push(format!(
+                        "Migrated {copied} saved custom preset slot(s) -> M0ModMenu\\presets\\"
+                    ));
+                }
             }
         }
+
+        // Auto-repair options.ini if this Larp build uses strict bin\options.ps1 (cleans card_budget etc.)
+        if let Ok(cleaned) = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"))
+            && cleaned > 0
+        {
+            log.push(format!(
+                "Auto-repaired options.ini: cleaned {cleaned} unsupported key(s) for this Larp version"
+            ));
+        }
+    } else {
+        log.push(
+            "F4 Mod Menu Only mode active — skipped options.ini, Boost tweaks, HUD, Governor & DLSS 5."
+                .into(),
+        );
     }
 
-    // Auto-repair options.ini if this Larp build uses strict bin\options.ps1 (cleans card_budget etc.)
-    if let Ok(cleaned) = m0_mod_menu::injector::repair_options_ini_at(&larp_dir.join("options.ini"))
-        && cleaned > 0
-    {
-        log.push(format!(
-            "Auto-repaired options.ini: cleaned {cleaned} unsupported key(s) for this Larp version"
-        ));
-    }
-
-    // Write configured hotkeys + hardware-auto-tuned M0Config.ini (preserving any existing user config!)
+    // Write configured hotkeys + mode into M0Config.ini (preserving any existing user config!)
     let (saved_hk, hk_msg) = save_hotkeys_to_larp(&larp_dir, hw, hk)?;
     log.push(hk_msg);
 
     log.push("READY! Click 'LAUNCH SERIES X' / 'LAUNCH SERIES S' below, or launch via your normal series-x.cmd / series-s.cmd anytime.".into());
-    log.push(format!(
-        "Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
-        vk_display_name(saved_hk.open_vk),
-        vk_display_name(saved_hk.trainer_vk),
-        vk_display_name(saved_hk.waypoint_vk),
-    ));
+    if saved_hk.mod_menu_only {
+        log.push(format!(
+            "Hotkeys (F4-Only): [{}] GTA VI Mod Menu  |  [{}] Waypoint  ([{}] left free for OptiScaler/ReShade)",
+            vk_display_name(saved_hk.trainer_vk),
+            vk_display_name(saved_hk.waypoint_vk),
+            vk_display_name(saved_hk.open_vk),
+        ));
+    } else {
+        log.push(format!(
+            "Hotkeys: [{}] M0 Menu  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
+            vk_display_name(saved_hk.open_vk),
+            vk_display_name(saved_hk.trainer_vk),
+            vk_display_name(saved_hk.waypoint_vk),
+        ));
+    }
     Ok(log)
 }
 
@@ -1865,6 +1999,13 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
 
     let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
 
+    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
+        std::fs::remove_file(&mods_m0_dll)
+            .map_err(|e| format!("Failed to remove mods\\M0ModMenu.dll: {e}"))?;
+        log.push("Removed OptiScaler-safe Standalone Mod Menu (mods\\M0ModMenu.dll)".into());
+    }
+
     if chain_dll.is_file() && !dst_dll.is_file() {
         std::fs::rename(&chain_dll, &dst_dll)
             .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
@@ -1887,6 +2028,623 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
     }
 
     log.push("Uninstall complete.".into());
+    Ok(log)
+}
+
+// ============================================================================
+// Universal Standalone Mod Injection Engine (All Ports: Larp, Darner, Clancy, Victory, etc.)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetProcess {
+    pub pid: u32,
+    pub exe_name: String,
+    pub port_tag: &'static str,
+    pub already_injected: bool,
+    pub is_known_port: bool,
+    pub has_dx12: bool,
+    pub access_denied: bool,
+}
+
+/// Classifies known GTA VI PC port host executables (`larp.exe`, `darner.exe`, `clancy.exe`,
+/// `victory.exe`, `game_scarlett_master.exe`, etc.) into short display badges.
+pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
+    if lower_exe == "larp.exe" || lower_exe.starts_with("larp-") || lower_exe.starts_with("larp_") {
+        return Some("LARP");
+    }
+    if lower_exe == "darner.exe"
+        || lower_exe.starts_with("darner-")
+        || lower_exe.starts_with("darner_")
+    {
+        return Some("DARNER");
+    }
+    if lower_exe == "clancy.exe"
+        || lower_exe.starts_with("clancy-")
+        || lower_exe.starts_with("clancy_")
+    {
+        return Some("CLANCY");
+    }
+    if lower_exe == "victory.exe"
+        || lower_exe.starts_with("victory-")
+        || lower_exe.starts_with("victory_")
+    {
+        return Some("VICTORY");
+    }
+    if lower_exe.contains("game_scarlett")
+        || lower_exe.contains("gta6")
+        || lower_exe.contains("gtavi")
+    {
+        return Some("GTA VI");
+    }
+    None
+}
+
+fn is_noisy_system_exe(lower_exe: &str) -> bool {
+    matches!(
+        lower_exe,
+        "system"
+            | "registry"
+            | "smss.exe"
+            | "csrss.exe"
+            | "wininit.exe"
+            | "services.exe"
+            | "lsass.exe"
+            | "svchost.exe"
+            | "fontdrvhost.exe"
+            | "winlogon.exe"
+            | "dwm.exe"
+            | "conhost.exe"
+            | "explorer.exe"
+            | "sihost.exe"
+            | "taskhostw.exe"
+            | "ctfmon.exe"
+            | "runtimebroker.exe"
+            | "searchhost.exe"
+            | "startmenuexperiencehost.exe"
+            | "shellexperiencehost.exe"
+            | "textinputhost.exe"
+            | "applicationframehost.exe"
+            | "dllhost.exe"
+            | "spoolsv.exe"
+            | "audiodg.exe"
+            | "memory compression"
+            | "msmpeng.exe"
+            | "nissrv.exe"
+            | "securityhealthservice.exe"
+            | "wmiprvse.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "windowsterminal.exe"
+            | "m0-mod-menu-setup.exe"
+    )
+}
+
+#[cfg(windows)]
+fn inspect_process_modules(pid: u32) -> (bool, bool, bool, bool) {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        let denied = unsafe { GetLastError() } == ERROR_ACCESS_DENIED;
+        return (false, false, false, denied);
+    }
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut has_title_image = false;
+    let mut has_m0_loaded = false;
+    let mut has_dx12 = false;
+
+    if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let end = entry
+                .szModule
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szModule.len());
+            let name = String::from_utf16_lossy(&entry.szModule[..end]).to_ascii_lowercase();
+            if name.starts_with("larp-image-")
+                || name.starts_with("darner-image-")
+                || name.starts_with("clancy-image-")
+                || name.starts_with("victory-image-")
+                || name.contains("game_scarlett")
+            {
+                has_title_image = true;
+            }
+            if name.starts_with("m0modmenu") || name.starts_with("m0standalone") {
+                has_m0_loaded = true;
+            }
+            if name == "dxgi.dll" {
+                let pend = entry
+                    .szExePath
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExePath.len());
+                let full_p = PathBuf::from(String::from_utf16_lossy(&entry.szExePath[..pend]));
+                if is_m0_proxy_dll(&full_p) {
+                    has_m0_loaded = true;
+                }
+            }
+            if name == "d3d12.dll" || name == "d3d12core.dll" {
+                has_dx12 = true;
+            }
+            if unsafe { Module32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    (has_title_image, has_m0_loaded, has_dx12, false)
+}
+
+#[cfg(windows)]
+fn is_module_loaded_in_pid(pid: u32, module_basename_lower: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return false;
+    }
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    let mut found = false;
+    if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let end = entry
+                .szModule
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szModule.len());
+            let name = String::from_utf16_lossy(&entry.szModule[..end]).to_ascii_lowercase();
+            if name == module_basename_lower {
+                found = true;
+                break;
+            }
+            if unsafe { Module32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    found
+}
+
+/// Scans running Windows processes for GTA VI PC ports (`larp.exe`, `darner.exe`, `clancy.exe`,
+/// `victory.exe`, `game_scarlett_master.exe`, OR any process with a loaded Scarlett title image).
+/// When `show_all` is `true`, also lists other user x64 DX12 / application processes so future
+/// or renamed ports can be targeted manually.
+#[cfg(windows)]
+pub fn scan_injectable_processes(show_all: bool) -> Vec<TargetProcess> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let my_pid = std::process::id();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Vec::new();
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut out = Vec::new();
+
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid > 4 && pid != my_pid {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+                let lower = exe_name.to_ascii_lowercase();
+
+                if let Some(tag) = classify_port_exe(&lower) {
+                    let (_, already_injected, has_dx12, access_denied) = inspect_process_modules(pid);
+                    out.push(TargetProcess {
+                        pid,
+                        exe_name,
+                        port_tag: tag,
+                        already_injected,
+                        is_known_port: true,
+                        has_dx12,
+                        access_denied,
+                    });
+                } else if !is_noisy_system_exe(&lower) && lower.ends_with(".exe") {
+                    let (has_title_img, already_injected, has_dx12, access_denied) =
+                        inspect_process_modules(pid);
+                    if has_title_img {
+                        out.push(TargetProcess {
+                            pid,
+                            exe_name,
+                            port_tag: "GTA VI PORT",
+                            already_injected,
+                            is_known_port: true,
+                            has_dx12,
+                            access_denied,
+                        });
+                    } else if show_all && has_dx12 {
+                        out.push(TargetProcess {
+                            pid,
+                            exe_name,
+                            port_tag: "DX12 APP",
+                            already_injected,
+                            is_known_port: false,
+                            has_dx12,
+                            access_denied,
+                        });
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+
+    out.sort_by(|a, b| {
+        b.is_known_port
+            .cmp(&a.is_known_port)
+            .then_with(|| a.already_injected.cmp(&b.already_injected))
+            .then_with(|| a.exe_name.to_ascii_lowercase().cmp(&b.exe_name.to_ascii_lowercase()))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    out
+}
+
+#[cfg(not(windows))]
+pub fn scan_injectable_processes(_show_all: bool) -> Vec<TargetProcess> {
+    Vec::new()
+}
+
+/// Validates that `path` is a real 64-bit (`PE32+`) Windows DLL before attempting injection.
+pub fn validate_pe64_dll(path: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Could not read DLL {}: {e}", path.display()))?;
+    if bytes.len() < 0x100 || &bytes[0..2] != b"MZ" {
+        return Err(format!("{} is not a valid Windows PE DLL (missing MZ header).", path.display()));
+    }
+    let e_lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    if e_lfanew + 26 > bytes.len() || &bytes[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return Err(format!("{} has an invalid PE signature.", path.display()));
+    }
+    let characteristics = u16::from_le_bytes([bytes[e_lfanew + 22], bytes[e_lfanew + 23]]);
+    if (characteristics & 0x2000) == 0 {
+        return Err(format!("{} is not a DLL (IMAGE_FILE_DLL flag absent).", path.display()));
+    }
+    let opt_magic = u16::from_le_bytes([bytes[e_lfanew + 24], bytes[e_lfanew + 25]]);
+    if opt_magic != 0x020B {
+        return Err(format!(
+            "{} is not a 64-bit (x64) DLL — GTA VI ports require x64 DLLs.",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the self-contained staging folder for standalone M0 injection (`%LOCALAPPDATA%\M0ModMenu\standalone`).
+pub fn standalone_stage_dir() -> PathBuf {
+    if let Ok(local) = std::env::var("LOCALAPPDATA")
+        && !local.trim().is_empty()
+    {
+        return PathBuf::from(local).join("M0ModMenu").join("standalone");
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("M0Standalone");
+    }
+    std::env::temp_dir().join("M0ModMenu").join("standalone")
+}
+
+/// Stages `M0ModMenu.dll` + `trainer\rvas.json` + `trainer\names.json` + `M0Config.ini`
+/// (`mod_menu_only=1`) inside `dst_dir` without modifying any port's `dxgi.dll` or `options.ini`.
+pub fn stage_standalone_bundle_at(
+    dst_dir: &Path,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+) -> Result<(PathBuf, Vec<String>), String> {
+    hk.mod_menu_only = true;
+    let dxgi_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
+    let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
+    let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
+
+    let trainer_dir = dst_dir.join("trainer");
+    std::fs::create_dir_all(&trainer_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", trainer_dir.display()))?;
+
+    let mut log = Vec::new();
+    let mut dll_path = dst_dir.join("M0ModMenu.dll");
+    let already_same = std::fs::read(&dll_path)
+        .ok()
+        .is_some_and(|existing| existing.len() == dxgi_bytes.len() && existing == dxgi_bytes);
+    if !already_same {
+        if let Err(first_err) = std::fs::write(&dll_path, &dxgi_bytes) {
+            // If M0ModMenu.dll is currently locked by another running game, write versioned copy.
+            let alt = dst_dir.join(format!(
+                "M0ModMenu_v{}.dll",
+                env!("CARGO_PKG_VERSION").replace('.', "_")
+            ));
+            let alt_same = std::fs::read(&alt)
+                .ok()
+                .is_some_and(|existing| existing == dxgi_bytes);
+            if !alt_same {
+                std::fs::write(&alt, &dxgi_bytes).map_err(|e2| {
+                    format!(
+                        "Failed to stage M0ModMenu.dll ({first_err}) and fallback {} ({e2})",
+                        alt.display()
+                    )
+                })?;
+            }
+            dll_path = alt;
+        }
+    }
+
+    std::fs::write(trainer_dir.join("rvas.json"), &rvas_bytes)
+        .map_err(|e| format!("Failed to write standalone rvas.json: {e}"))?;
+    std::fs::write(trainer_dir.join("names.json"), &names_bytes)
+        .map_err(|e| format!("Failed to write standalone names.json: {e}"))?;
+
+    let mut cfg = BoostConfig::load(dst_dir, hw);
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = true;
+    cfg.sanitize_guardrails();
+    cfg.save(dst_dir)
+        .map_err(|e| format!("Failed to save standalone M0Config.ini: {e}"))?;
+
+    log.push(format!(
+        "Staged standalone bundle -> {} ({:.2} MB, F4-Only)",
+        dll_path.display(),
+        dxgi_bytes.len() as f64 / (1024.0 * 1024.0)
+    ));
+    Ok((dll_path, log))
+}
+
+/// Exports a self-contained standalone `M0ModMenu.dll` + `trainer\` bundle into any user-selected
+/// folder (such as `Darner\mods\`, `Larp\mods\`, or a portable folder).
+pub fn export_standalone_to_folder(
+    dst_dir: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let (dll_path, mut log) = stage_standalone_bundle_at(dst_dir, hw, hk)?;
+    log.push(format!(
+        "Ready! Any xinput1_4 / ASI mods loader in {} will auto-load {} (zero dxgi.dll edits, [{}] Mod Menu).",
+        dst_dir.display(),
+        dll_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("M0ModMenu.dll"),
+        vk_display_name(hk.trainer_vk),
+    ));
+    Ok(log)
+}
+
+/// Injects an x64 DLL into target `pid` using standard Win32 `LoadLibraryW` via `CreateRemoteThread`,
+/// with strict PE64 validation, WOW64 bitness check, RAII cleanup, and 64-bit module verification.
+#[cfg(windows)]
+pub fn inject_dll_into_pid(pid: u32, dll_path: &Path) -> Result<String, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError, HANDLE};
+    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateRemoteThread, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
+        PROCESS_QUERY_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+        WaitForSingleObject,
+    };
+
+    validate_pe64_dll(dll_path)?;
+    let abs_path = std::fs::canonicalize(dll_path).unwrap_or_else(|_| dll_path.to_path_buf());
+    // Strip extended-length `\\?\` prefix so LoadLibraryW & downstream path parsing stay clean.
+    let path_str = abs_path.to_string_lossy();
+    let clean_path = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let dll_name = Path::new(clean_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("mod.dll");
+    let dll_name_lower = dll_name.to_ascii_lowercase();
+
+    if is_module_loaded_in_pid(pid, &dll_name_lower) {
+        return Ok(format!(
+            "{dll_name} is already loaded in PID {pid} — press [F4] in-game!"
+        ));
+    }
+
+    struct HandleGuard(HANDLE);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    let access = PROCESS_CREATE_THREAD
+        | PROCESS_QUERY_INFORMATION
+        | PROCESS_VM_OPERATION
+        | PROCESS_VM_WRITE
+        | PROCESS_VM_READ;
+    let proc_raw = unsafe { OpenProcess(access, 0, pid) };
+    if proc_raw.is_null() {
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ACCESS_DENIED {
+            return Err(format!(
+                "Access denied opening PID {pid} — game is running as Administrator. Right-click M0-Mod-Menu-Setup.exe → Run as Administrator."
+            ));
+        }
+        if err == 87 {
+            return Err(format!(
+                "Target PID {pid} exited before injection completed (check Larp\\logs\\play.log — if using OptiScaler, click Install M0 to auto-repair OptiScaler and use Standalone Larp\\mods\\M0ModMenu.dll)."
+            ));
+        }
+        return Err(format!(
+            "Failed to open target process PID {pid} (Win32 error {err}). Ensure the game is still running."
+        ));
+    }
+    let proc_guard = HandleGuard(proc_raw);
+
+    let mut is_wow64: i32 = 0;
+    if unsafe { IsWow64Process(proc_guard.0, &mut is_wow64) } != 0 && is_wow64 != 0 {
+        return Err(format!(
+            "Target PID {pid} is a 32-bit (WOW64) process — cannot inject x64 {dll_name}."
+        ));
+    }
+
+    let wide: Vec<u16> = clean_path.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+
+    let remote_mem = unsafe {
+        VirtualAllocEx(
+            proc_guard.0,
+            std::ptr::null(),
+            byte_len,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if remote_mem.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "VirtualAllocEx failed in PID {pid} (Win32 error {err})."
+        ));
+    }
+
+    struct RemoteMemGuard {
+        proc: HANDLE,
+        mem: *mut std::ffi::c_void,
+    }
+    impl Drop for RemoteMemGuard {
+        fn drop(&mut self) {
+            if !self.mem.is_null() {
+                unsafe {
+                    let _ = VirtualFreeEx(self.proc, self.mem, 0, MEM_RELEASE);
+                }
+            }
+        }
+    }
+    let _mem_guard = RemoteMemGuard {
+        proc: proc_guard.0,
+        mem: remote_mem,
+    };
+
+    let mut written = 0usize;
+    let ok_write = unsafe {
+        WriteProcessMemory(
+            proc_guard.0,
+            remote_mem,
+            wide.as_ptr().cast(),
+            byte_len,
+            &mut written,
+        )
+    };
+    if ok_write == 0 || written != byte_len {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "WriteProcessMemory failed in PID {pid} (Win32 error {err})."
+        ));
+    }
+
+    let k32 = unsafe { GetModuleHandleA(b"kernel32.dll\0".as_ptr()) };
+    let Some(load_lib_proc) = (unsafe { GetProcAddress(k32, b"LoadLibraryW\0".as_ptr()) }) else {
+        return Err("Could not resolve kernel32!LoadLibraryW.".into());
+    };
+    let start_fn: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+        unsafe { std::mem::transmute(load_lib_proc) };
+
+    let th_raw = unsafe {
+        CreateRemoteThread(
+            proc_guard.0,
+            std::ptr::null(),
+            0,
+            Some(start_fn),
+            remote_mem,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if th_raw.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(format!(
+            "CreateRemoteThread failed in PID {pid} (Win32 error {err}). Antivirus or elevation may be blocking injection."
+        ));
+    }
+    let th_guard = HandleGuard(th_raw);
+    let wait_rc = unsafe { WaitForSingleObject(th_guard.0, 8_000) };
+    if wait_rc != 0 {
+        return Err(format!(
+            "Injection thread timed out in PID {pid} (wait=0x{wait_rc:X}). Check M0_mod_menu.log."
+        ));
+    }
+
+    if !is_module_loaded_in_pid(pid, &dll_name_lower) {
+        return Err(format!(
+            "LoadLibraryW returned NULL for {dll_name} inside PID {pid} (missing dependency or blocked by AV)."
+        ));
+    }
+    Ok(format!("Injected {dll_name} into PID {pid} cleanly!"))
+}
+
+#[cfg(not(windows))]
+pub fn inject_dll_into_pid(_pid: u32, _dll_path: &Path) -> Result<String, String> {
+    Err("Live DLL injection is supported on Windows only.".into())
+}
+
+/// High-level 1-click standalone injection: stages built-in `M0ModMenu.dll` (or uses `custom_dll`)
+/// and live-injects it into `pid` without touching any port's `dxgi.dll` or `options.ini`.
+pub fn inject_standalone_m0(
+    pid: u32,
+    exe_name: &str,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+    custom_dll: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let mut log = Vec::new();
+    let target_dll = if let Some(custom) = custom_dll {
+        log.push(format!("Using custom standalone DLL: {}", custom.display()));
+        custom.to_path_buf()
+    } else {
+        let stage_dir = standalone_stage_dir();
+        let (staged, slines) = stage_standalone_bundle_at(&stage_dir, hw, hk)?;
+        log.extend(slines);
+        staged
+    };
+    let res = inject_dll_into_pid(pid, &target_dll)?;
+    log.push(format!("{res} ({exe_name})"));
+    if custom_dll.is_none() {
+        log.push(format!(
+            "UNIVERSAL STANDALONE READY! Press [{}] in {exe_name} to open GTA VI Mod Menu (zero dxgi.dll edits, [Insert] free).",
+            vk_display_name(hk.trainer_vk),
+        ));
+    }
     Ok(log)
 }
 
@@ -1925,6 +2683,7 @@ mod tests {
             waypoint_vk: 0x7B, // F12
             auto_check_updates: false,
             auto_install_updates: false,
+            mod_menu_only: false,
         };
         let ilog = install_m0(&tmp, &hw, custom_hk).expect("install M0");
         assert!(!ilog.is_empty());
@@ -1938,6 +2697,7 @@ mod tests {
             waypoint_vk: 0x00, // Off
             auto_check_updates: true,
             auto_install_updates: true,
+            mod_menu_only: false,
         };
         let (saved_hk, _) = save_hotkeys_to_larp(&larp, &hw, updated_hk).expect("save hotkeys");
         assert_eq!(saved_hk, updated_hk);
@@ -2157,6 +2917,121 @@ mod tests {
                 script.display()
             );
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn install_m0_f4_only_persists_flag_and_leaves_options_ini_untouched() {
+        let tmp = std::env::temp_dir().join(format!("m0_f4only_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+        let original_opts = "frames = 60\r\ncard_budget = 9999\r\n";
+        std::fs::write(larp.join("options.ini"), original_opts).unwrap();
+
+        let hw = HardwareProfile::default();
+        let hk = HotkeySettings {
+            mod_menu_only: true,
+            ..HotkeySettings::default()
+        };
+        let log = install_m0(&larp, &hw, hk).expect("install F4-only");
+        assert!(log.iter().any(|l| l.contains("F4 Mod Menu Only")));
+        assert!(is_m0_installed(&larp));
+        assert!(larp.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        assert!(larp.join("M0ModMenu").join("trainer").join("names.json").is_file());
+        // options.ini must be 100% untouched!
+        assert_eq!(
+            std::fs::read_to_string(larp.join("options.ini")).unwrap(),
+            original_opts
+        );
+        let loaded = load_hotkeys_from_larp(&larp, &hw);
+        assert!(loaded.mod_menu_only);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn standalone_port_classifier_and_bundle_stage_verify_pe64_f4_only() {
+        assert_eq!(classify_port_exe("larp.exe"), Some("LARP"));
+        assert_eq!(classify_port_exe("darner.exe"), Some("DARNER"));
+        assert_eq!(classify_port_exe("darner_x64.exe"), Some("DARNER"));
+        assert_eq!(classify_port_exe("clancy.exe"), Some("CLANCY"));
+        assert_eq!(classify_port_exe("victory.exe"), Some("VICTORY"));
+        assert_eq!(classify_port_exe("game_scarlett_master.exe"), Some("GTA VI"));
+        assert_eq!(classify_port_exe("notepad.exe"), None);
+
+        let tmp = std::env::temp_dir().join(format!("m0_standalone_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hw = HardwareProfile::default();
+        let hk = HotkeySettings {
+            trainer_vk: 0x73,
+            waypoint_vk: 0x75,
+            mod_menu_only: false, // standalone MUST force mod_menu_only=true!
+            ..HotkeySettings::default()
+        };
+        let (dll_path, log) = stage_standalone_bundle_at(&tmp, &hw, hk).expect("stage standalone");
+        assert!(!log.is_empty());
+        assert!(dll_path.is_file());
+        validate_pe64_dll(&dll_path).expect("staged M0ModMenu.dll must be valid x64 PE32+ DLL");
+        assert!(tmp.join("trainer").join("rvas.json").is_file());
+        assert!(tmp.join("trainer").join("names.json").is_file());
+        let cfg = BoostConfig::load_from_file(&tmp.join("M0Config.ini"), &hw);
+        assert!(cfg.mod_menu_only);
+
+        // Non-PE file must be rejected cleanly by validate_pe64_dll
+        let bad = tmp.join("fake.dll");
+        std::fs::write(&bad, b"not a dll").unwrap();
+        assert!(validate_pe64_dll(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn optiscaler_auto_switches_to_standalone_mods_and_repairs_broken_chain() {
+        let tmp = std::env::temp_dir().join(format!("m0_opti_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        let bin = larp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("larp.exe"), b"MZlarp").unwrap();
+
+        // 1. Fresh OptiScaler install as bin\dxgi.dll
+        let fake_opti = b"MZfake-optiscaler-OptiScaler.dll-OptiScaler.ini";
+        std::fs::write(bin.join("dxgi.dll"), fake_opti).unwrap();
+        std::fs::write(bin.join("OptiScaler.ini"), b"[Upscalers]\r\n").unwrap();
+        assert!(is_optiscaler_dll(&bin.join("dxgi.dll")));
+        assert!(detect_optiscaler_in_larp(&larp).is_some());
+
+        let hw = HardwareProfile::default();
+        let hk = HotkeySettings::default();
+        let ilog = install_m0(&larp, &hw, hk).expect("install M0 alongside OptiScaler");
+        assert!(ilog.iter().any(|l| l.contains("OptiScaler-Safe Standalone")));
+        // OptiScaler's dxgi.dll MUST remain completely untouched and NEVER renamed to dxgi_chain.dll!
+        assert_eq!(std::fs::read(bin.join("dxgi.dll")).unwrap(), fake_opti);
+        assert!(!bin.join("dxgi_chain.dll").exists());
+        // M0 MUST be installed as Larp\mods\M0ModMenu.dll in F4-Only mode!
+        assert!(larp.join("mods").join("M0ModMenu.dll").is_file());
+        assert!(is_m0_proxy_dll(&larp.join("mods").join("M0ModMenu.dll")));
+        assert!(is_m0_installed(&larp));
+        assert!(load_hotkeys_from_larp(&larp, &hw).mod_menu_only);
+
+        // 2. Broken legacy install: OptiScaler was previously renamed to dxgi_chain.dll + M0 owns dxgi.dll
+        let m0_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll").unwrap();
+        std::fs::write(bin.join("dxgi_chain.dll"), fake_opti).unwrap();
+        std::fs::write(bin.join("dxgi.dll"), m0_bytes).unwrap();
+        let rlog = install_m0(&larp, &hw, hk).expect("auto-repair broken OptiScaler chain");
+        assert!(rlog.iter().any(|l| l.contains("Auto-repaired OptiScaler")));
+        assert_eq!(std::fs::read(bin.join("dxgi.dll")).unwrap(), fake_opti);
+        assert!(!bin.join("dxgi_chain.dll").exists());
+        assert!(larp.join("mods").join("M0ModMenu.dll").is_file());
+
+        // 3. Uninstall removes mods\M0ModMenu.dll while keeping OptiScaler's bin\dxgi.dll untouched!
+        let _ = uninstall_m0(&larp, false).expect("uninstall M0");
+        assert!(!larp.join("mods").join("M0ModMenu.dll").exists());
+        assert_eq!(std::fs::read(bin.join("dxgi.dll")).unwrap(), fake_opti);
+        assert!(!is_m0_installed(&larp));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -20,6 +20,8 @@ pub const CAT_JACKETS: u32 = 0xb82d_0dba;
 pub const CAT_HOODIES: u32 = 0x70d4_be6a;
 pub const CAT_VESTS: u32 = 0x485e_e834;
 pub const CAT_DRESS: u32 = 0xe067_789f;
+/// Full-body animal fursuit / costume slot (`costumeanimal_mr1_*` / `costumeanimal_fr1_*` in `0x11ccb2000`).
+pub const CAT_COSTUME: u32 = 0x596d_bab8;
 pub const CAT_PANTS: u32 = 0x1d4c_528a;
 pub const CAT_SHORTS: u32 = 0x9173_11a8;
 pub const CAT_SKIRTS: u32 = 0xa0e3_ab7f;
@@ -64,12 +66,22 @@ pub fn is_covered_upper_slot(slot: &str, cat_hash: u32) -> bool {
             | CAT_HOODIES
             | CAT_VESTS
             | CAT_DRESS
+            | CAT_COSTUME
     ) {
         return true;
     }
     matches!(
         slot.trim().to_ascii_lowercase().as_str(),
-        "shirts" | "tshirts" | "tanktops" | "sweatshirts" | "jackets" | "hoodies" | "vests" | "dress"
+        "shirts"
+            | "tshirts"
+            | "tanktops"
+            | "sweatshirts"
+            | "jackets"
+            | "hoodies"
+            | "vests"
+            | "dress"
+            | "costume"
+            | "costumes"
     )
 }
 
@@ -175,7 +187,7 @@ pub fn conflict_categories_for_item(
                 ]
             }
         }
-        "dress" => vec![
+        "dress" | "costume" | "costumes" => vec![
             CAT_SHIRTS,
             CAT_TSHIRTS,
             CAT_TANKTOPS,
@@ -184,6 +196,7 @@ pub fn conflict_categories_for_item(
             CAT_HOODIES,
             CAT_VESTS,
             CAT_DRESS,
+            CAT_COSTUME,
             CAT_PANTS,
             CAT_SHORTS,
             CAT_SKIRTS,

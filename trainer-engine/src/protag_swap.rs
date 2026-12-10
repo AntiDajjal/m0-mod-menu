@@ -30,12 +30,114 @@ pub const LEADS: usize = 2;
 pub const LEAD_KEYS: [u64; LEADS] = [0x6b13_b6b4_3f95_9856, 0xfbf1_dae4_1545_b75d];
 /// Vicki's model key (`cs_vicki`), which gains an extra composed "Base Skin" look.
 pub const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
+/// Furverts event ped key (`ie_polcc_m_00`, owns Chase Fox Fursuit #2, Apex Lioness Fursuit #3,
+/// Furry Hoodie & Paws #1, Chase Alt Head #6, and Apex Unmasked #7).
+pub const FURVERTS_KEY: u64 = 0xc10b_46c5_b409_c8e8;
+/// Gorilla Fursuit ped key (`csc_eco_monk_m_00`, Look #5).
+pub const GORILLA_SUIT_KEY: u64 = 0x2155_ede2_cf66_8998;
+/// Swamp Monster Suit ped key (`ex_discohs_m_00`, Look #3).
+pub const SWAMP_MONSTER_KEY: u64 = 0xa49b_6fa4_011a_1447;
 
 const TESTED: [&[&str]; LEADS] = [
-    &["vicki", "mandy", "baelux", "roxy"],
-    &["cal", "boobie", "drequan", "raul", "brian"],
+    &["vicki", "mandy", "baelux", "roxy", "chase", "apex"],
+    &["cal", "boobie", "drequan", "raul", "brian", "chase", "apex"],
 ];
 const OWN_KIND: [u8; LEADS] = [b'f', b'm'];
+
+/// Shared GTA VI 1.0.2.1 `outfit_000` dev placeholder hash (`0x2f6863dd`, Jason's oversized white
+/// T-shirt + camo shorts). On Lucia (`player_story000_00`), this male shirt does NOT conform to
+/// her chest mesh and leaves her breasts clipping straight through the shirt — NEVER use it as
+/// Lucia's fallback `own_look` or default cross-protagonist swap outfit!
+pub const BROKEN_SHARED_DEFAULT_LOOK_ID: u32 = 0x2f68_63dd;
+
+/// Verified native female-fitted Lucia clothed outfit hashes (`names.json`, gender `F`), in
+/// preference order, used whenever Lucia reverts via `take_off()` / bodiless guard or when Jason
+/// swaps to Lucia at default look index `0`.
+pub const LUCIA_CLEAN_DEFAULT_LOOK_IDS: [u32; 4] = [
+    0x2fc0_cbac, // T-Shirt, Pants & Shoes (Lucia) #1
+    0x1f0a_3ff4, // T-Shirt, Shorts & Shoes (Lucia) #1
+    0x2ecb_a5eb, // Hoodie, Pants & Shoes (Lucia) #1
+    0x24ca_74e7, // Tank Top, Pants & Shoes (Lucia) #1
+];
+
+/// Verified native male-fitted Jason clothed outfit hashes (`names.json`, gender `M`), in
+/// preference order, used when Lucia swaps to Jason at default look index `0` so Jason's male body
+/// + clothing loads cleanly instead of shared `outfit_000` (`0x2f6863dd`) over Lucia's torso!
+pub const JASON_CLEAN_DEFAULT_LOOK_IDS: [u32; 4] = [
+    0x303d_6779, // Story Outfit (Jason) #1
+    0xb955_3f0c, // Jacket, Pants & Boots (Jason)
+    0x1538_bad7, // T-Shirt & Pants (Jason) #1
+    0x135e_8f1e, // T-Shirt, Shorts & Shoes (Jason) #1
+];
+
+/// Pure look-index selector for Lucia/Jason default looks: picks the first entry matching a
+/// verified clean gendered hash, else the first entry whose look ID is NOT broken `0x2f6863dd`
+/// (`outfit_000`), falling back to `0` only if no other look exists.
+pub fn pick_clean_lead_look_index(look_ids: &[u32], is_lucia: bool) -> usize {
+    if look_ids.is_empty() {
+        return 0;
+    }
+    let preferred = if is_lucia {
+        &LUCIA_CLEAN_DEFAULT_LOOK_IDS
+    } else {
+        &JASON_CLEAN_DEFAULT_LOOK_IDS
+    };
+    for &want in preferred {
+        if let Some(pos) = look_ids.iter().position(|&id| id == want) {
+            return pos;
+        }
+    }
+    if let Some(pos) = look_ids
+        .iter()
+        .position(|&id| id != 0 && id != BROKEN_SHARED_DEFAULT_LOOK_ID)
+    {
+        return pos;
+    }
+    0
+}
+
+/// Default outfit index to select automatically when picking a character whose signature look is
+/// not at index `0` (verified linearly against `packs.rpf@0x11cfbf000` & `0x01d6fce0`).
+pub fn default_look_for_id(id: &str) -> usize {
+    match id {
+        "chase" => 2,
+        "apex" => 3,
+        "furry_hoodie" => 1,
+        "gorilla_suit" => 5,
+        "swamp_monster" => 3,
+        _ => 0,
+    }
+}
+
+/// Verified `(v0_look_id, v1_filed_hash)` signature from `packs.rpf@0x11cfbf000` for pinned
+/// fursuit / costume characters so even if look order ever changes, the exact fursuit is matched.
+pub fn preferred_look_hashes_for_id(id: &str) -> Option<(u32, u32)> {
+    match id {
+        "chase" => Some((0xa4b6_b621, 0xb39a_ae8e)),
+        "apex" => Some((0xcd3a_e3e5, 0x5ac3_7ccd)),
+        "furry_hoodie" => Some((0x7cf5_b63f, 0xbe4f_c3f8)),
+        "gorilla_suit" => Some((0xeef1_8744, 0x0331_af1c)),
+        "swamp_monster" => Some((0xb102_e862, 0x89ea_8d9b)),
+        _ => None,
+    }
+}
+
+/// Human-readable outfit label for special fursuit / costume ped archetypes.
+pub fn look_display_name(key: u64, look_idx: usize) -> Option<&'static str> {
+    match (key, look_idx) {
+        (FURVERTS_KEY, 0) => Some("Civilian Shorts"),
+        (FURVERTS_KEY, 1) => Some("Furry Hoodie & Paws"),
+        (FURVERTS_KEY, 2) => Some("Chase (Fox Fursuit)"),
+        (FURVERTS_KEY, 3) => Some("Apex (Lioness Fursuit)"),
+        (FURVERTS_KEY, 4) => Some("Civilian Casual"),
+        (FURVERTS_KEY, 5) => Some("Civilian Cap"),
+        (FURVERTS_KEY, 6) => Some("Chase (Alt Fox Head)"),
+        (FURVERTS_KEY, 7) => Some("Apex (Unmasked)"),
+        (GORILLA_SUIT_KEY, 5) => Some("Gorilla Fursuit"),
+        (SWAMP_MONSTER_KEY, 3) => Some("Swamp Monster Suit"),
+        _ => None,
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Wardrobe {
@@ -546,6 +648,7 @@ fn save_locked() {
 }
 
 fn parse_ini_text(text: &str) {
+    let mut saw_look = [false; LEADS];
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -597,11 +700,13 @@ fn parse_ini_text(text: &str) {
             "look" | "lucia_look" => {
                 if let Some(n) = number {
                     LOOK[0].store(n, Relaxed);
+                    saw_look[0] = true;
                 }
             }
             "jason_look" => {
                 if let Some(n) = number {
                     LOOK[1].store(n, Relaxed);
+                    saw_look[1] = true;
                 }
             }
             "lucia" => {
@@ -618,8 +723,15 @@ fn parse_ini_text(text: &str) {
         }
     }
     for lead in 0..LEADS {
-        if character(lead).key != 0 {
+        let ch = character(lead);
+        if ch.key != 0 {
             SWAPPED[lead].store(true, Relaxed);
+            if !saw_look[lead] {
+                let def = default_look_for_id(ch.id);
+                if def > 0 {
+                    LOOK[lead].store(def, Relaxed);
+                }
+            }
         }
     }
 }
@@ -675,17 +787,24 @@ pub fn set_character(lead: usize, index: usize) -> &'static str {
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let r = roster(l);
     let clamped = index.min(r.len() - 1);
+    let def_look = default_look_for_id(r[clamped].id);
     CHARACTER[l].store(clamped, Relaxed);
-    LOOK[l].store(0, Relaxed);
+    LOOK[l].store(def_look, Relaxed);
+    if def_look > 0 {
+        // Keep pinned fursuit / costume looks locked so in-game save outfits never override them.
+        WARDROBE[l].store(0, Relaxed);
+    }
     if r[clamped].key != 0 {
         SWAPPED[l].store(true, Relaxed);
         record_recent(l, r[clamped].id);
+    } else {
+        SWAPPED[l].store(false, Relaxed);
     }
     FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
     log_line(&format!(
-        "ui: {} picked {} ({})",
+        "ui: {} picked {} ({}, look={def_look})",
         ["Lucia", "Jason"][l], r[clamped].name, r[clamped].id
     ));
     r[clamped].name
@@ -706,16 +825,25 @@ pub fn cycle_character(lead: usize, delta: i32) -> &'static str {
     } else {
         (cur as i32 + step).rem_euclid(q as i32) as usize
     };
+    let def_look = default_look_for_id(r[next].id);
     CHARACTER[l].store(next, Relaxed);
-    LOOK[l].store(0, Relaxed);
+    LOOK[l].store(def_look, Relaxed);
+    if def_look > 0 {
+        WARDROBE[l].store(0, Relaxed);
+    }
     if r[next].key != 0 {
         SWAPPED[l].store(true, Relaxed);
         record_recent(l, r[next].id);
+    } else {
+        SWAPPED[l].store(false, Relaxed);
     }
     FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
-    log_line(&format!("ui: {} plays as {}", ["Lucia", "Jason"][l], r[next].name));
+    log_line(&format!(
+        "ui: {} plays as {} (look={def_look})",
+        ["Lucia", "Jason"][l], r[next].name
+    ));
     r[next].name
 }
 
@@ -781,17 +909,33 @@ pub fn toggle_swap_places() -> bool {
     next
 }
 
+/// Returns `true` if either protagonist is currently swapped to another character.
+pub fn has_active_swap() -> bool {
+    !restore() && (character(0).key != 0 || character(1).key != 0)
+}
+
 pub fn reset_both_to_default() {
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     CHARACTER[0].store(0, Relaxed);
     CHARACTER[1].store(0, Relaxed);
     LOOK[0].store(0, Relaxed);
     LOOK[1].store(0, Relaxed);
+    // Clear `was_swapped` so future game openings leave the user's real GTA VI story save outfit
+    // 100% untouched instead of forcibly overwriting Lucia with a generic default look on launch!
+    SWAPPED[0].store(false, Relaxed);
+    SWAPPED[1].store(false, Relaxed);
+    // Restore stock wardrobe modes (`Auto` for Lucia, `On` for Jason) cleared by pinned outfits/looks.
+    WARDROBE[0].store(2, Relaxed);
+    WARDROBE[1].store(1, Relaxed);
     PLACES.store(false, Relaxed);
     RESTORE.store(false, Relaxed);
     FORCE_REAPPLY[0].store(true, Relaxed);
     FORCE_REAPPLY[1].store(true, Relaxed);
-    mark_ui_edited();
+    // Clear debounce/cooldown so reverting both leads runs immediately on the very next game tick!
+    LAST_UI_EDIT_MS.store(0, Relaxed);
+    LAST_LIVE_APPLY_MS.store(0, Relaxed);
+    PENDING_DEBOUNCE.store(false, Relaxed);
+    reset_repeat_guard();
     save_locked();
     log_line("ui: reset both protagonists to default");
 }
@@ -1290,6 +1434,7 @@ mod win_impl {
     const EVERY_FRAME_SITE: usize = 0x021f_1fe4;
     const EVERY_FRAME_TARGET: usize = 0x00c4_ce10;
     const DEFAULT_LOOK: usize = 0x05b5_6080;
+    const LOOKUP_METAPED_OUTFIT: usize = 0x0075_e940;
     const LOAD_LOOK: usize = 0x05ba_fa20;
     const REQUEST_MODEL_AND_LOOK_ASYNC: usize = 0x007a_0f90;
     const IS_STREAM_REQ_LOADED: usize = 0x051e_7ff0;
@@ -1362,6 +1507,7 @@ mod win_impl {
     struct PendingSwapStream {
         req: Box<StreamReq24>,
         key: u64,
+        char_name: &'static str,
         other_number: u32,
         other_record: usize,
         filed: u32,
@@ -1634,6 +1780,7 @@ mod win_impl {
     }
 
     type DefaultLook = unsafe extern "C" fn(*mut u8, u32, u32);
+    type LookupMetaPedOutfit = unsafe extern "system" fn(*mut u8, u32, u32) -> *mut u8;
     type LoadLook = unsafe extern "C" fn(*mut u8, u32, *const u8, u8);
     type RequestModelAndLookAsync = unsafe extern "system" fn(
         *mut StreamReq24,
@@ -1674,6 +1821,33 @@ mod win_impl {
         let mut look = [0u8; 16];
         unsafe { default_look()(look.as_mut_ptr(), number, index as u32) };
         (look, u32::from_le_bytes([look[4], look[5], look[6], look[7]]))
+    }
+
+    /// Resolves a verified clean gendered clothed look handle (`0x2fc0cbac` for Lucia,
+    /// `0x303d6779` for Jason) directly via RAGE9's `LookupMetaPedOutfit` (`0x0075e940`) so we
+    /// NEVER rely on broken index `0` (`0x2f6863dd` `outfit_000`) or arbitrary index `1` even when
+    /// the clean outfit sits beyond `MOST_LOOKS` (`128`).
+    fn lookup_clean_lead_look(record: usize, is_lucia: bool) -> Option<[u8; 16]> {
+        if !is_main_thread() || record < 0x1_0000 {
+            return None;
+        }
+        let model_id = mem_u32(record + 0x5c)?;
+        let lookup_fn: LookupMetaPedOutfit = unsafe { std::mem::transmute(at(LOOKUP_METAPED_OUTFIT)) };
+        let preferred = if is_lucia {
+            &LUCIA_CLEAN_DEFAULT_LOOK_IDS
+        } else {
+            &JASON_CLEAN_DEFAULT_LOOK_IDS
+        };
+        for &want in preferred {
+            let mut out = Sixteen([0u8; 16]);
+            unsafe { lookup_fn(out.0.as_mut_ptr(), model_id, want) };
+            let got_id = u32::from_le_bytes([out.0[0], out.0[1], out.0[2], out.0[3]]);
+            let got_filed = u32::from_le_bytes([out.0[4], out.0[5], out.0[6], out.0[7]]);
+            if got_id != 0 && got_id != BROKEN_SHARED_DEFAULT_LOOK_ID && got_filed != 0 {
+                return Some(out.0);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -1725,9 +1899,10 @@ mod win_impl {
         }
     }
 
-    /// Enqueues a managed, non-blocking `StreamReq24` for `(model_id, raw_look)` with `lod_mask = 1`
-    /// (verified Win64 ABI matching `hook.rs:40714-40744`). Caller owns the returned `Box<StreamReq24>`
-    /// and MUST release it via `release_stream_req()` when superseded or reverted!
+    /// Enqueues a managed, non-blocking `StreamReq24` for `(model_id, raw_look)` preserving the
+    /// outfit's real valid resident LOD bitmask (masked against `OUTFIT_RECORD_LOD_OFF`, at least
+    /// LOD0 `0x01`) so distant/vehicle LOD transitions on multi-LOD story NPCs (e.g. Raul `0x0f`)
+    /// never trip RAGE9's MetaPed variation streaming assert (`0x80000003`)!
     fn enqueue_stream_req(model_id: u32, raw_look: [u8; 12]) -> Box<StreamReq24> {
         let mut req = Box::new(StreamReq24 {
             hdr_u16: 0,
@@ -1736,7 +1911,14 @@ mod win_impl {
             look: raw_look,
             flags_14: [0, 1, 0, 0],
         });
-        req.look[10] = 1;
+        let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+        let rec = unsafe { record_of_fn(raw_look.as_ptr()) } as usize;
+        let rec_lod = (rec >= 0x1_0000)
+            .then(|| mem_u8(rec + OUTFIT_RECORD_LOD_OFF))
+            .flatten()
+            .unwrap_or(1);
+        let safe_lod = crate::hook::adjust_appearance_lod_mask(raw_look[10], rec_lod).unwrap_or(1);
+        req.look[10] = safe_lod;
         let look_arg = req.look;
         let zero_u32: u32 = 0;
         let mut out_16 = Sixteen([0u8; 16]);
@@ -1801,7 +1983,30 @@ mod win_impl {
                 return false;
             }
             if self.record.load(Acquire) == 0 {
-                let look: &'static mut [u8; 16] = Box::leak(Box::new(look_of(own.number, 0).0));
+                // Pick a verified clean, properly gendered clothed outfit for `own_look` via direct
+                // `LookupMetaPedOutfit` FIRST (guaranteed `0x2fc0cbac` for Lucia, `0x303d6779` for
+                // Jason) instead of blind index `0` (`0x2f6863dd` outfit_000, which dresses Lucia
+                // in Jason's male white T-shirt + camo shorts with breasts clipping through!).
+                let raw_own = lookup_clean_lead_look(own.record, self.index == 0).unwrap_or_else(|| {
+                    let (_, own_count) = Self::count_looks_for(own);
+                    let clean_idx = if own_count > 1 {
+                        let mut ids = Vec::with_capacity(own_count);
+                        for idx in 0..own_count {
+                            let (raw, _) = look_of(own.number, idx);
+                            ids.push(u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+                        }
+                        pick_clean_lead_look_index(&ids, self.index == 0)
+                    } else {
+                        0
+                    };
+                    look_of(own.number, clean_idx).0
+                });
+                let own_id = u32::from_le_bytes([raw_own[0], raw_own[1], raw_own[2], raw_own[3]]);
+                log_line(&format!(
+                    "{} own_look initialized cleanly: outfit={own_id:#010x} (model {})",
+                    self.name, own.number
+                ));
+                let look: &'static mut [u8; 16] = Box::leak(Box::new(raw_own));
                 self.own_look.store(look.as_ptr() as usize, Release);
                 self.number.store(own.number as usize, Release);
                 self.record.store(own.record, Release);
@@ -2011,8 +2216,47 @@ mod win_impl {
             ok
         }
 
+        /// Resolves the exact native outfit index for `char_id`, verifying pinned fursuit/costume
+        /// default looks against their binary-verified `(v0, v1)` hashes from `packs.rpf@0x11cfbf000`
+        /// AND skipping GTA VI's broken shared `outfit_000` (`0x2f6863dd`, male white T-shirt + camo
+        /// shorts that exposes Lucia's breasts!) whenever picking `lucia` or `jason` at `asked == 0`.
+        fn resolve_look_index(
+            other_number: u32,
+            count: usize,
+            asked: usize,
+            char_id: &str,
+        ) -> usize {
+            let clamped = asked.min(count - 1);
+            if asked == 0 && matches!(char_id, "lucia" | "jason") && count > 1 {
+                let mut ids = Vec::with_capacity(count);
+                for i in 0..count {
+                    let (cand, _) = look_of(other_number, i);
+                    ids.push(u32::from_le_bytes([cand[0], cand[1], cand[2], cand[3]]));
+                }
+                return pick_clean_lead_look_index(&ids, char_id == "lucia");
+            }
+            if asked == default_look_for_id(char_id)
+                && let Some((want_v0, want_v1)) = preferred_look_hashes_for_id(char_id)
+            {
+                let (cur, _) = look_of(other_number, clamped);
+                let cur_id = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]);
+                if cur_id == want_v0 || cur_id == want_v1 {
+                    return clamped;
+                }
+                for i in 0..count {
+                    let (cand, _) = look_of(other_number, i);
+                    let cid = u32::from_le_bytes([cand[0], cand[1], cand[2], cand[3]]);
+                    if cid == want_v0 || cid == want_v1 {
+                        return i;
+                    }
+                }
+            }
+            clamped
+        }
+
         fn take_boot_sync(&self, key: u64) -> bool {
-            let who = character(self.index).name;
+            let ch = character(self.index);
+            let who = ch.name;
             let Some(other) = lookup(key) else {
                 self.looks.store(0, Release);
                 self.status.store(NOT_FOUND, Release);
@@ -2037,9 +2281,17 @@ mod win_impl {
             let index = if skin.is_some() {
                 count
             } else {
-                asked.min(count - 1)
+                Self::resolve_look_index(other.number, count, asked, ch.id)
             };
-            let new = skin.unwrap_or_else(|| look_of(other.number, index).0);
+            let new = skin.unwrap_or_else(|| {
+                if asked == 0 && matches!(ch.id, "lucia" | "jason")
+                    && let Some(clean16) = lookup_clean_lead_look(other.record, ch.id == "lucia")
+                {
+                    clean16
+                } else {
+                    look_of(other.number, index).0
+                }
+            });
             let mut b12 = [0u8; 12];
             b12.copy_from_slice(&new[..12]);
             let look_ptr = alloc_immutable_look_slot(&b12);
@@ -2074,7 +2326,8 @@ mod win_impl {
             if !is_main_thread() || !self.known() {
                 return false;
             }
-            let who = character(self.index).name;
+            let ch = character(self.index);
+            let who = ch.name;
             let Some(other) = lookup(key) else {
                 self.looks.store(0, Release);
                 self.status.store(NOT_FOUND, Release);
@@ -2095,9 +2348,14 @@ mod win_impl {
             let stream_index = if want_base_skin {
                 count - 1
             } else {
-                asked.min(count - 1)
+                Self::resolve_look_index(other.number, count, asked, ch.id)
             };
-            let (raw16, _) = look_of(other.number, stream_index);
+            let raw16 = if !want_base_skin && asked == 0 && matches!(ch.id, "lucia" | "jason") {
+                lookup_clean_lead_look(other.record, ch.id == "lucia")
+                    .unwrap_or_else(|| look_of(other.number, stream_index).0)
+            } else {
+                look_of(other.number, stream_index).0
+            };
             let mut raw12 = [0u8; 12];
             raw12.copy_from_slice(&raw16[..12]);
 
@@ -2115,6 +2373,7 @@ mod win_impl {
                 st.pending = Some(PendingSwapStream {
                     req,
                     key,
+                    char_name: who,
                     other_number: other.number,
                     other_record: other.record,
                     filed,
@@ -2192,6 +2451,7 @@ mod win_impl {
                     if taken || pend.ticks_left <= 1 {
                         if taken {
                             SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
+                            SWAPPED[self.index].store(false, Relaxed);
                             LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
                         }
                         if let Ok(mut st) = self.stream.lock() {
@@ -2207,6 +2467,18 @@ mod win_impl {
                     }
                     pend.dress_retry_wait = 15;
                 } else {
+                    // Abort stale in-flight swap streams if the user already picked another
+                    // character or reset back to default while this stream was loading!
+                    let current_key = character(self.index).key;
+                    if restore() || current_key != pend.key {
+                        let mut opt = Some(pend.req);
+                        if let Ok(mut st) = self.stream.lock() {
+                            retire_stream_req_later(&mut st, &mut opt);
+                        } else {
+                            release_stream_req(&mut opt);
+                        }
+                        return false;
+                    }
                     // Resolve look & allocate immutable `LOOK_RING` slot AT MOST ONCE per swap!
                     if pend.resolved_slot == 0 {
                         let mut resolved12 = [0u8; 12];
@@ -2254,10 +2526,13 @@ mod win_impl {
                     }
 
                     reset_repeat_guard();
-                    let who = character(self.index).name;
+                    let who = pend.char_name;
                     let is_skin = pend.resolved_is_skin;
                     let what = if is_skin { "base skin" } else { who };
-                    let taken = self.dress_player(pend.resolved_slot, what, true);
+                    // Dress only `local_player()` directly during live character swaps so we never
+                    // force-dress mid-stream mission/AnimScene world peds (their looks are routed
+                    // safely through RAGE9's own `outfit_entered`/`build_entered` hooks!).
+                    let taken = self.dress_player(pend.resolved_slot, what, false);
                     if taken || is_skin || pend.ticks_left <= 1 {
                         self.skin_retry.store(if is_skin && !taken { 60 } else { 0 }, Relaxed);
                         LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
@@ -2397,6 +2672,15 @@ mod win_impl {
 
         fn take_off(&self) {
             self.skin_retry.store(0, Relaxed);
+            self.skin_worn.store(false, Release);
+            self.loaded.store(false, Relaxed);
+            self.other.store(0, Release);
+            self.other_number.store(NO_MODEL as usize, Release);
+            self.other_record.store(0, Release);
+            self.looks.store(0, Release);
+            self.filed.store(0, Release);
+            self.look.store(0, Release);
+            self.status.store(NOT_YET, Release);
             reset_repeat_guard();
             // Retire any in-flight swap stream cleanly before reverting.
             if let Ok(mut st) = self.stream.lock()
@@ -2412,6 +2696,7 @@ mod win_impl {
             let taken = self.dress_player(own, "default", true);
             if taken {
                 SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
+                SWAPPED[self.index].store(false, Relaxed);
                 LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
                 if let Ok(mut st) = self.stream.lock() {
                     let mut prev = st.active_req.take();
@@ -2429,6 +2714,7 @@ mod win_impl {
                     st.pending = Some(PendingSwapStream {
                         req,
                         key: 0,
+                        char_name: "default",
                         other_number: protag_num,
                         other_record: self.record.load(Acquire),
                         filed: 0,
@@ -3052,11 +3338,13 @@ mod win_impl {
                         }
                         applied_any = true;
                         break;
-                    } else if now_tuple.2 && swapped(i) && known {
-                        lead.take_off();
-                        applied_any = true;
-                        break;
                     }
+                    // When `now_tuple.2` is true (lead is set to themselves or mod=off) on cold
+                    // game opening, DO NOT unconditionally call `lead.take_off()` — leave the
+                    // user's real GTA VI story save outfit 100% untouched! If the save file was
+                    // genuinely corrupted/bodiless from a previous swap, `worn()` /
+                    // `PENDING_REVERT_CHECK` already inspects it and queues `FORCE_REAPPLY[i]`
+                    // automatically using the clean gendered `own_look`!
                     continue;
                 }
                 if *seen == Some(now_tuple) && !forced {
@@ -3066,16 +3354,20 @@ mod win_impl {
             };
             let Some(before) = before else { continue };
             FORCE_REAPPLY[i].store(false, Relaxed);
-            applied_any = true;
             if now_tuple.2 {
                 if !before.2 || forced {
                     lead.take_off();
+                    applied_any = true;
                 }
-            } else if !lead.start_swap_stream(key) {
+                // Reverting one lead never blocks reverting the other lead on the same tick!
+                continue;
+            }
+            applied_any = true;
+            if !lead.start_swap_stream(key) {
                 // Character cannot be worn (NO_LOOKS / NOT_FOUND): never leave previous glitch!
                 lead.take_off();
             }
-            // Apply at most ONE lead per cooldown window so simultaneous swaps never overlap.
+            // Apply at most ONE active swap per cooldown window so simultaneous streams never overlap.
             break;
         }
 
@@ -3182,6 +3474,8 @@ mod win_impl {
 mod tests {
     use super::*;
 
+    static STATEFUL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn stream_req_24_win64_abi_layout_is_exact() {
         assert_eq!(std::mem::size_of::<StreamReq24>(), 24);
@@ -3193,25 +3487,33 @@ mod tests {
 
     #[test]
     fn alpha20_roster_groups_recent_and_ini_roundtrip_work() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join("larp_pswap_a20_unit_test");
         let _ = std::fs::remove_dir_all(&dir);
         init(&dir);
 
-        // Alpha 2.0: all 312 story characters + Own + Other Lead = 314 entries per lead!
+        // Alpha 2.0 + Furverts/Animal-Suit cast: all story characters + Own + Other Lead!
         assert_eq!(roster(0).len(), crate::protag_roster::ALL.len() + 2);
         assert_eq!(roster(1).len(), crate::protag_roster::ALL.len() + 2);
-        assert_eq!(quick(0), 6); // Lucia, Vicki, Mandy, Bae-Luxe, Roxy, Jason
-        assert_eq!(quick(1), 7); // Jason, Cal, Boobie, Dre'Quan, Raul, Brian, Lucia
+        assert_eq!(quick(0), 8); // Lucia, Vicki, Mandy, Bae-Luxe, Roxy, Chase, Apex, Jason
+        assert_eq!(quick(1), 9); // Jason, Cal, Boobie, Dre'Quan, Raul, Brian, Chase, Apex, Lucia
 
         // Verify group segregation & cross-gender experimental flag.
         assert_eq!(group(0, 0), Group::Own);
         assert_eq!(group(0, 1), Group::Main); // Vicki
         assert!(!other_kind(0, 1));
-        assert_eq!(group(0, 5), Group::Main); // Lucia as Jason
-        assert_eq!(roster(0)[5].id, "jason");
+        assert_eq!(group(0, 5), Group::Main); // Chase (Fox Fursuit)
+        assert_eq!(roster(0)[5].id, "chase");
         assert!(other_kind(0, 5));
-        assert_eq!(roster(1)[6].id, "lucia");
-        assert!(other_kind(1, 6));
+        assert_eq!(group(0, 7), Group::Main); // Lucia as Jason
+        assert_eq!(roster(0)[7].id, "jason");
+        assert!(other_kind(0, 7));
+        assert_eq!(roster(1)[6].id, "chase");
+        assert!(!other_kind(1, 6));
+        assert_eq!(roster(1)[7].id, "apex");
+        assert!(!other_kind(1, 7));
+        assert_eq!(roster(1)[8].id, "lucia");
+        assert!(other_kind(1, 8));
 
         // Vicki gets 1 extra look (Base Skin).
         assert_eq!(set_character(0, 1), "Vicki");
@@ -3358,5 +3660,126 @@ mod tests {
         M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
         SAVE_LOAD_BODILESS_GUARD[0].store(true, Release);
         SAVE_LOAD_BODILESS_GUARD[1].store(true, Release);
+    }
+
+    #[test]
+    fn chase_apex_and_fursuit_characters_pin_default_looks_and_hashes() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("larp_pswap_chase_fursuit_unit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        init(&dir);
+
+        // Chase & Apex sit directly in Main Cast for both leads and pin their exact fursuit looks!
+        let chase_j = roster(1).iter().position(|c| c.id == "chase").expect("chase in Jason roster");
+        let apex_j = roster(1).iter().position(|c| c.id == "apex").expect("apex in Jason roster");
+        let hoodie_j = roster(1)
+            .iter()
+            .position(|c| c.id == "furry_hoodie")
+            .expect("furry_hoodie in Jason roster");
+        let gorilla_j = roster(1)
+            .iter()
+            .position(|c| c.id == "gorilla_suit")
+            .expect("gorilla_suit in Jason roster");
+        let monster_j = roster(1)
+            .iter()
+            .position(|c| c.id == "swamp_monster")
+            .expect("swamp_monster in Jason roster");
+
+        assert_eq!(roster(1)[chase_j].key, FURVERTS_KEY);
+        assert_eq!(roster(1)[apex_j].key, FURVERTS_KEY);
+        assert_eq!(group(1, chase_j), Group::Main);
+        assert_eq!(group(1, apex_j), Group::Main);
+
+        assert_eq!(set_character(1, chase_j), "Chase (Fox Fursuit)");
+        assert_eq!(look(1), 2);
+        assert_eq!(wardrobe(1), Wardrobe::Off);
+        assert_eq!(
+            preferred_look_hashes_for_id("chase"),
+            Some((0xa4b6_b621, 0xb39a_ae8e))
+        );
+        assert_eq!(look_display_name(FURVERTS_KEY, 2), Some("Chase (Fox Fursuit)"));
+
+        // Direct switch from Chase -> Apex (same model key, different pinned look #3) updates cleanly!
+        assert_eq!(set_character(1, apex_j), "Apex (Lioness Fursuit)");
+        assert_eq!(look(1), 3);
+        assert_eq!(wardrobe(1), Wardrobe::Off);
+        assert_eq!(
+            preferred_look_hashes_for_id("apex"),
+            Some((0xcd3a_e3e5, 0x5ac3_7ccd))
+        );
+        assert_eq!(look_display_name(FURVERTS_KEY, 3), Some("Apex (Lioness Fursuit)"));
+
+        assert_eq!(set_character(1, hoodie_j), "Furvert (Hoodie & Paws)");
+        assert_eq!(look(1), 1);
+
+        assert_eq!(set_character(1, gorilla_j), "Gorilla Fursuit");
+        assert_eq!(look(1), 5);
+        assert_eq!(roster(1)[gorilla_j].key, GORILLA_SUIT_KEY);
+
+        assert_eq!(set_character(1, monster_j), "Swamp Monster Suit");
+        assert_eq!(look(1), 3);
+        assert_eq!(roster(1)[monster_j].key, SWAMP_MONSTER_KEY);
+
+        // INI without explicit `jason_look` still restores Chase's pinned fursuit Look #2!
+        parse_ini_text("mod = on\njason = chase\n");
+        assert_eq!(character(1).id, "chase");
+        assert_eq!(look(1), 2);
+        assert!(has_active_swap());
+
+        // Resetting restores BOTH leads, stock Auto/On wardrobes, and clears debounce immediately!
+        reset_both_to_default();
+        assert!(!has_active_swap());
+        assert_eq!(character(0).id, "lucia");
+        assert_eq!(character(1).id, "jason");
+        assert_eq!(look(0), 0);
+        assert_eq!(look(1), 0);
+        assert_eq!(wardrobe(0), Wardrobe::Auto);
+        assert_eq!(wardrobe(1), Wardrobe::On);
+        assert!(!PENDING_DEBOUNCE.load(Relaxed));
+        assert!(!swapped(0));
+        assert!(!swapped(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_lead_look_skips_broken_outfit_000_and_reset_clears_was_swapped() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("larp_pswap_clean_lucia_unit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        init(&dir);
+
+        // 1. Lucia look list starting with broken shared outfit_000 (`0x2f6863dd`) MUST skip it
+        //    and choose a clean female-fitted Lucia outfit (never exposing boobs in Jason's shirt!).
+        let lucia_ids = [
+            BROKEN_SHARED_DEFAULT_LOOK_ID,
+            0x1111_2222,
+            0x2ecb_a5eb, // Hoodie, Pants & Shoes (Lucia) #1
+            0x2fc0_cbac, // T-Shirt, Pants & Shoes (Lucia) #1 (preferred #1)
+        ];
+        assert_eq!(pick_clean_lead_look_index(&lucia_ids, true), 3);
+
+        // Fallback when none of the named hashes are present still skips `0x2f6863dd`!
+        let fallback_ids = [BROKEN_SHARED_DEFAULT_LOOK_ID, 0x9999_8888];
+        assert_eq!(pick_clean_lead_look_index(&fallback_ids, true), 1);
+
+        // 2. Jason look list starting with `0x2f6863dd` also skips to clean male Story Outfit!
+        let jason_ids = [
+            BROKEN_SHARED_DEFAULT_LOOK_ID,
+            0xb955_3f0c, // Jacket, Pants & Boots (Jason)
+            0x303d_6779, // Story Outfit (Jason) #1 (preferred #1)
+        ];
+        assert_eq!(pick_clean_lead_look_index(&jason_ids, false), 2);
+
+        // 3. Reverting to Lucia (herself) or calling `reset_both_to_default()` clears `was_swapped`
+        //    in INI so future game openings leave the user's story save outfit untouched!
+        let jason_idx = roster(0).iter().position(|c| c.id == "jason").unwrap();
+        set_character(0, jason_idx);
+        assert!(swapped(0));
+        set_character(0, 0);
+        assert!(!swapped(0));
+        let ini_txt = std::fs::read_to_string(ini_path()).unwrap();
+        assert!(ini_txt.contains("lucia_was_swapped = no"), "ini:\n{ini_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

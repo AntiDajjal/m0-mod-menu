@@ -44,15 +44,21 @@ struct Runtime {
 
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
 static INPUT_STARTED: AtomicBool = AtomicBool::new(false);
+static OVERLAY_BOOTED: AtomicBool = AtomicBool::new(false);
 static STOP_INPUT: AtomicBool = AtomicBool::new(false);
 
 static MENU_OPEN_MIRROR: AtomicBool = AtomicBool::new(false);
 static ANIMATING_MIRROR: AtomicBool = AtomicBool::new(false);
 static MOUSE_NAV_MIRROR: AtomicBool = AtomicBool::new(true);
 static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(false);
+static MOD_MENU_ONLY_MIRROR: AtomicBool = AtomicBool::new(false);
 static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
 static QUICK_HOTKEYS_MIRROR: AtomicBool = AtomicBool::new(true);
-static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(1);
+static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(0);
+static RS_ANTI_BLUR_MIRROR: AtomicBool = AtomicBool::new(true);
+static RS_MOTION_SHARP_PCT_MIRROR: AtomicU32 = AtomicU32::new(45);
+static CAMERA_MOTION_X1000: AtomicU32 = AtomicU32::new(0);
+static PENDING_MOUSE_PAN_MAG: AtomicU32 = AtomicU32::new(0);
 static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
 static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
 static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
@@ -75,7 +81,12 @@ fn mono_ms() -> u64 {
 /// the GTA VI phone, weapon wheel, or pause menu!
 #[inline]
 pub fn should_block_game_vk(vk: u32) -> bool {
-    if vk == OPEN_VK_MIRROR.load(Ordering::Relaxed) || matches!(vk, 0x73 | 0x75) {
+    let mod_only = MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed);
+    let wp = WAYPOINT_VK_MIRROR.load(Ordering::Relaxed);
+    if (!mod_only && vk == OPEN_VK_MIRROR.load(Ordering::Relaxed))
+        || vk == TRAINER_VK_MIRROR.load(Ordering::Relaxed)
+        || (wp != 0 && vk == wp)
+    {
         return true;
     }
     let is_nav = matches!(
@@ -213,15 +224,26 @@ fn sync_mirrors(menu: &BoostMenuState) {
         wake_window_loop();
     }
     m0_trainer_engine::sync_menu_open(menu.open);
+    let mod_only = menu.cfg.mod_menu_only;
+    MOD_MENU_ONLY_MIRROR.store(mod_only, Ordering::Release);
     MOUSE_NAV_MIRROR.store(menu.cfg.mouse_nav, Ordering::Relaxed);
-    HUD_ENABLED_MIRROR.store(menu.cfg.hud_enabled, Ordering::Release);
+    HUD_ENABLED_MIRROR.store(menu.cfg.hud_enabled && !mod_only, Ordering::Release);
     TOAST_ACTIVE_MIRROR.store(menu.toast.is_some(), Ordering::Release);
-    QUICK_HOTKEYS_MIRROR.store(menu.cfg.quick_hotkeys, Ordering::Relaxed);
-    NEURAL_CLARITY_MIRROR.store(menu.cfg.neural_clarity as u8, Ordering::Relaxed);
+    QUICK_HOTKEYS_MIRROR.store(menu.cfg.quick_hotkeys && !mod_only, Ordering::Relaxed);
+    NEURAL_CLARITY_MIRROR.store(
+        if mod_only {
+            0
+        } else {
+            menu.cfg.neural_clarity as u8
+        },
+        Ordering::Relaxed,
+    );
+    RS_ANTI_BLUR_MIRROR.store(!mod_only && menu.cfg.rs_anti_blur, Ordering::Relaxed);
+    RS_MOTION_SHARP_PCT_MIRROR.store(menu.cfg.rs_motion_sharpness_pct.min(100), Ordering::Relaxed);
     OPEN_VK_MIRROR.store(menu.cfg.open_vk, Ordering::Relaxed);
     TRAINER_VK_MIRROR.store(menu.cfg.trainer_vk, Ordering::Relaxed);
     WAYPOINT_VK_MIRROR.store(menu.cfg.waypoint_vk, Ordering::Relaxed);
-    FPS_CAP_MIRROR.store(menu.cfg.fps_cap, Ordering::Relaxed);
+    FPS_CAP_MIRROR.store(if mod_only { 0 } else { menu.cfg.fps_cap }, Ordering::Relaxed);
 }
 
 fn resolve_trainer_data_dir() -> PathBuf {
@@ -467,18 +489,90 @@ fn run_deferred_io(io: DeferredIo) {
                 Err(e) => rt.menu.push_toast(e, false),
             }
             rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::OptimizeOptiScalerV10(cfg, hw) => {
+            let res = injector::optimize_optiscaler_v10_in_larp(&cfg, &hw);
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cfg.save(&stuff_dir);
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        DeferredIo::DisableLarpF10Fg => {
+            let res = injector::set_larp_f10_framegen_off();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            // Keep F10 profile on KeepUserCurrent so next sync won't immediately re-enable F10 FG.
+            rt.menu.cfg.f10_picture_target = config::F10PictureTarget::KeepUserCurrent;
+            let _ = rt.menu.cfg.save(&stuff_dir);
+            neural_engine::update_config(&rt.menu.cfg);
+            match res {
+                Ok(msg) => rt.menu.push_toast(msg, true),
+                Err(e) => rt.menu.push_toast(e, false),
+            }
+            rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
             sync_mirrors(&rt.menu);
         }
     }
 }
 
+/// Lock-free accumulator called from `proxy/src/lib.rs` `WndProc` (`WM_INPUT` raw mouse look)
+/// whenever the menu is closed so mouse camera pans also trigger Motion-Adaptive Luma RCAS.
+#[inline]
+pub fn report_mouse_camera_delta(dx: i32, dy: i32) {
+    if !RS_ANTI_BLUR_MIRROR.load(Ordering::Relaxed) {
+        return;
+    }
+    let mag = dx.unsigned_abs().saturating_add(dy.unsigned_abs()).min(400);
+    if mag > 0 {
+        PENDING_MOUSE_PAN_MAG.fetch_add(mag, Ordering::Relaxed);
+    }
+}
+
+/// Pure lock-free helper that computes effective `(sharpen, local_contrast, shadow_lift, vibrance)`
+/// combining static `NeuralClarityMode` + OptiScaler v10-style Motion-Adaptive Luma RCAS driven by
+/// live Right-Stick (`s_thumb_rx`/`s_thumb_ry`) & mouse camera angular velocity.
+/// Returns `None` when `NeuralClarity == Off` AND camera is still -> literal **0.00 ms** GPU cost!
+#[inline]
+pub fn compute_clarity_and_motion_params(
+    mode: config::NeuralClarityMode,
+    rs_anti_blur: bool,
+    rs_motion_sharpness_pct: u32,
+    camera_motion_x1000: u32,
+) -> Option<[f32; 4]> {
+    let base = mode.shader_params();
+    let motion_boost = if rs_anti_blur && camera_motion_x1000 >= 35 {
+        let vel = (camera_motion_x1000.min(1000) as f32) / 1000.0;
+        let strength = (rs_motion_sharpness_pct.min(100) as f32) / 100.0;
+        (vel * strength * 1.10).clamp(0.0, 0.95)
+    } else {
+        0.0
+    };
+    match base {
+        Some([s, lc, sl, vib]) => Some([(s + motion_boost * 0.65).min(1.0), lc, sl, vib]),
+        None if motion_boost >= 0.04 => Some([motion_boost, 0.0, 0.0, 0.0]),
+        None => None,
+    }
+}
+
 #[inline]
 pub fn neural_clarity_params() -> Option<[f32; 4]> {
-    if neural_engine::should_pause_clarity_shader() {
+    if MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed) || neural_engine::should_pause_clarity_shader()
+    {
         return None;
     }
-    config::NeuralClarityMode::from_u8(NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed))
-        .shader_params()
+    compute_clarity_and_motion_params(
+        config::NeuralClarityMode::from_u8(NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed)),
+        RS_ANTI_BLUR_MIRROR.load(Ordering::Relaxed),
+        RS_MOTION_SHARP_PCT_MIRROR.load(Ordering::Relaxed),
+        CAMERA_MOTION_X1000.load(Ordering::Relaxed),
+    )
 }
 
 #[inline]
@@ -488,12 +582,17 @@ pub fn has_overlay_to_draw() -> bool {
         || HUD_ENABLED_MIRROR.load(Ordering::Acquire)
         || TOAST_ACTIVE_MIRROR.load(Ordering::Acquire)
         || m0_trainer_engine::chaos_hud_active()
-        || NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed) != 0
+        || neural_clarity_params().is_some()
 }
 
 #[inline]
 pub fn is_menu_open() -> bool {
     MENU_OPEN_MIRROR.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn is_mod_menu_only() -> bool {
+    MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -620,7 +719,69 @@ pub fn on_dxgi_early_init(dll_dir: Option<PathBuf>) {
         let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         (rt.menu.cfg.clone(), rt.menu.hw.clone())
     };
+    if cfg.mod_menu_only {
+        config::append_boost_log(
+            "F4 Mod Menu Only mode active — skipped Phase A Larp INI/env performance injection",
+        );
+        return;
+    }
     injector::apply_phase_a_early(&cfg, &hw);
+}
+
+/// Initializes M0 in universal **Standalone Mod Injection Mode** (`M0ModMenu.dll` live-injected
+/// into any running GTA VI port such as Larp, Darner, Clancy, Victory, etc., or loaded via a
+/// port's `mods\` folder without replacing `dxgi.dll`). Forces pure `[F4]` Mod Menu Only mode
+/// with zero INI/env/Boost/HUD interference and boots the trainer engine immediately.
+pub fn on_standalone_init(dll_dir: Option<PathBuf>) {
+    if let Some(dir) = dll_dir {
+        config::set_base_dir(dir);
+    }
+    {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.menu.cfg.mod_menu_only = true;
+        rt.menu.pending_first_boot_tune = false;
+        rt.menu.submenu = menu::SubmenuId::TrainerHome;
+        rt.menu.stack.clear();
+        rt.menu.cursor = 0;
+        rt.menu.rebuild_items();
+        rt.menu.dirty_ui = true;
+        sync_mirrors(&rt.menu);
+    }
+    if !OVERLAY_BOOTED.swap(true, Ordering::AcqRel) {
+        m0_trainer_engine::set_log_callback(config::append_boost_log);
+        m0_trainer_engine::init(resolve_trainer_data_dir());
+        veh_preview::init();
+        updater::cleanup_stale_larp_update_files();
+        ensure_input_thread();
+    }
+    config::append_boost_log(
+        "Standalone Mod Injection mode active — universal GTA VI [F4] Trainer ready (zero dxgi.dll proxy / INI edits)",
+    );
+}
+
+/// Displays a fresh confirmation toast as soon as the live DX12 swapchain attaches in Standalone
+/// mode so the user immediately sees visual feedback inside any port (Larp, Darner, etc.).
+pub fn push_standalone_attached_toast() {
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    let tr_k = config::vk_display_name(rt.menu.cfg.trainer_vk);
+    let wp_k = config::vk_display_name(rt.menu.cfg.waypoint_vk);
+    let msg = if wp_k == "Off" {
+        format!(
+            "M0 v{} Standalone Injected  •  Press [{}] for GTA VI Mod Menu",
+            env!("CARGO_PKG_VERSION"),
+            tr_k,
+        )
+    } else {
+        format!(
+            "M0 v{} Standalone Injected  •  [{}] Mod Menu  •  [{}] Waypoint",
+            env!("CARGO_PKG_VERSION"),
+            tr_k,
+            wp_k,
+        )
+    };
+    rt.menu.push_toast(msg, true);
+    rt.menu.dirty_ui = true;
+    sync_mirrors(&rt.menu);
 }
 
 pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
@@ -631,11 +792,16 @@ pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
             && rt.menu.hw.vram_mb == 0
         {
             rt.menu.hw.update_gpu_full(info);
-            saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            if !rt.menu.cfg.mod_menu_only {
+                saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            }
             sync_mirrors(&rt.menu);
         }
         (rt.menu.cfg.clone(), rt.menu.hw.clone(), saved)
     };
+    if cfg.mod_menu_only {
+        return;
+    }
     if should_save {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
@@ -643,15 +809,20 @@ pub fn on_dxgi_pre_device_check(probed_gpu: Option<config::DxgiGpuInfo>) {
 }
 
 pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
-    m0_trainer_engine::set_log_callback(config::append_boost_log);
-    m0_trainer_engine::init(resolve_trainer_data_dir());
-    veh_preview::init();
+    let first_boot = !OVERLAY_BOOTED.swap(true, Ordering::AcqRel);
+    if first_boot {
+        m0_trainer_engine::set_log_callback(config::append_boost_log);
+        m0_trainer_engine::init(resolve_trainer_data_dir());
+        veh_preview::init();
+    }
     let (cfg, hw_snap, is_nv, should_save) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         let mut saved = false;
         if let Some(info) = gpu_info {
             rt.menu.hw.update_gpu_full(info);
-            saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            if !rt.menu.cfg.mod_menu_only {
+                saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            }
             rt.menu.rebuild_items();
             rt.menu.dirty_ui = true;
         }
@@ -661,16 +832,25 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
     if should_save {
         let _ = cfg.save(&config::resolve_stuff_dir());
     }
+    if !first_boot {
+        return;
+    }
     let auto_check_upd = cfg.auto_check_updates;
     let auto_install_upd = cfg.auto_install_updates;
     if let Some(msg) = ada_mfg::take_pending_log() {
         config::append_boost_log(&msg);
     }
     updater::cleanup_stale_larp_update_files();
-    neural_engine::report_gpu_arch(&hw_snap);
-    neural_engine::start(&cfg);
-    governor::start(cfg);
-    injector::spawn_nv_heap_probe(is_nv);
+    if cfg.mod_menu_only {
+        config::append_boost_log(
+            "F4 Mod Menu Only mode active — GTA VI Trainer [F4] ready (Boost/Governor/DLSS-5/HUD/INI injection disabled)",
+        );
+    } else {
+        neural_engine::report_gpu_arch(&hw_snap);
+        neural_engine::start(&cfg);
+        governor::start(cfg);
+        injector::spawn_nv_heap_probe(is_nv);
+    }
     updater::spawn_background_check_and_auto_update(auto_check_upd, auto_install_upd);
     ensure_input_thread();
 }
@@ -699,13 +879,13 @@ pub fn record_present_overlay(
     ANIMATING_MIRROR.store(animating || (menu_visible && !rt.menu.open), Ordering::Release);
 
     let chaos_hud = m0_trainer_engine::chaos_hud_active();
-    let want_draw =
-        menu_visible || rt.menu.cfg.hud_enabled || rt.menu.toast.is_some() || chaos_hud;
+    let hud_on = rt.menu.cfg.hud_enabled && !rt.menu.cfg.mod_menu_only;
+    let want_draw = menu_visible || hud_on || rt.menu.toast.is_some() || chaos_hud;
     if !want_draw {
         return false;
     }
 
-    let hud_tick = (rt.menu.cfg.hud_enabled || chaos_hud)
+    let hud_tick = (hud_on || chaos_hud)
         && rt.last_hud_redraw.elapsed() >= Duration::from_millis(if chaos_hud { 100 } else { 200 });
     // Gentle 20Hz live pulse refresh when the inspector LIVE badge is visible; full frame-rate when animating!
     let live_pulse_tick = rt.menu.open
@@ -1262,6 +1442,7 @@ fn input_poll_loop() {
     let mut connected_slot: Option<u32> = None;
     let mut trainer_autoload_done = false;
     let mut last_autoload_probe = Instant::now() - Duration::from_secs(2);
+    let mut cam_vel_smooth: f32 = 0.0;
 
     while !STOP_INPUT.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8));
@@ -1302,6 +1483,9 @@ fn input_poll_loop() {
             prev_nav_down = [false; 22];
             prev_pad_chord = false;
             prev_pad_buttons = 0;
+            cam_vel_smooth = 0.0;
+            PENDING_MOUSE_PAN_MAG.store(0, Ordering::Relaxed);
+            CAMERA_MOTION_X1000.store(0, Ordering::Relaxed);
             continue;
         }
 
@@ -1355,8 +1539,9 @@ fn input_poll_loop() {
         }
         prev_f6_down = f6_down;
 
+        let mod_only = MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed);
         let open_vk = open_key_vk();
-        let open_down = raw_key_down(open_vk as i32);
+        let open_down = !mod_only && raw_key_down(open_vk as i32);
         if open_down && !prev_open_down {
             let shift = shift_down;
             let ctrl = ctrl_down;
@@ -1405,6 +1590,7 @@ fn input_poll_loop() {
         }
         prev_open_down = open_down;
 
+        let mut rs_vel = 0.0f32;
         if let Some(xi) = xinput {
             let mut pad_st = XInputState::default();
             let mut pad_ok = false;
@@ -1431,6 +1617,12 @@ fn input_poll_loop() {
             if pad_ok && !is_menu_open() {
                 let lx = (f32::from(pad_st.gamepad.s_thumb_lx) / 32767.0).clamp(-1.0, 1.0);
                 let ly = (f32::from(pad_st.gamepad.s_thumb_ly) / 32767.0).clamp(-1.0, 1.0);
+                let rx = (f32::from(pad_st.gamepad.s_thumb_rx) / 32767.0).clamp(-1.0, 1.0);
+                let ry = (f32::from(pad_st.gamepad.s_thumb_ry) / 32767.0).clamp(-1.0, 1.0);
+                let r_mag = (rx * rx + ry * ry).sqrt();
+                if r_mag > 0.14 {
+                    rs_vel = ((r_mag - 0.14) / 0.86).clamp(0.0, 1.0);
+                }
                 m0_trainer_engine::sync_gamepad(
                     xinput_to_gameinput_buttons(pad_btns),
                     pad_st.gamepad.b_left_trigger,
@@ -1445,7 +1637,11 @@ fn input_poll_loop() {
             let chord = (pad_btns & 0x0108) == 0x0108;
             if chord && !prev_pad_chord {
                 let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                rt.menu.toggle_open();
+                if rt.menu.cfg.mod_menu_only {
+                    rt.menu.toggle_trainer();
+                } else {
+                    rt.menu.toggle_open();
+                }
                 sync_mirrors(&rt.menu);
             }
             prev_pad_chord = chord;
@@ -1487,6 +1683,29 @@ fn input_poll_loop() {
             }
             prev_pad_buttons = pad_btns;
         }
+
+        // Smooth camera angular velocity envelope from Right-Stick + Raw Mouse Look:
+        // fast ~16 ms attack catches the first pan frame; ~180 ms smooth decay covers
+        // DLSS/FSR temporal disocclusion settle frames; snaps to 0.00ms when still!
+        let mouse_mag = PENDING_MOUSE_PAN_MAG.swap(0, Ordering::Relaxed);
+        let mouse_vel = if !is_menu_open() && mouse_mag >= 4 {
+            ((mouse_mag as f32) / 26.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_vel = rs_vel.max(mouse_vel);
+        if target_vel > cam_vel_smooth {
+            cam_vel_smooth += (target_vel - cam_vel_smooth) * 0.55;
+        } else {
+            cam_vel_smooth *= 0.88;
+            if cam_vel_smooth < 0.035 {
+                cam_vel_smooth = 0.0;
+            }
+        }
+        CAMERA_MOTION_X1000.store(
+            (cam_vel_smooth * 1000.0).round() as u32,
+            Ordering::Relaxed,
+        );
 
         if !is_menu_open() {
             PENDING_WHEEL.store(0, Ordering::Relaxed);
@@ -1583,5 +1802,36 @@ mod lib_tests {
         assert_eq!(xinput_to_gameinput_buttons(0x0020), 0x0002); // Back  -> View
         // Combined chord LB + X (0x0100 | 0x4000) -> GameInput LB | X (0x0400 | 0x0010)
         assert_eq!(xinput_to_gameinput_buttons(0x4100), 0x0410);
+    }
+
+    #[test]
+    fn rs_motion_adaptive_rcas_is_zero_cost_when_still_and_engages_on_camera_pan() {
+        use config::NeuralClarityMode;
+        // 1. Default (Clarity Off + RS Anti-Blur ON) with still camera -> None (0.00ms GPU cost!)
+        assert_eq!(
+            compute_clarity_and_motion_params(NeuralClarityMode::Off, true, 45, 0),
+            None
+        );
+        assert_eq!(
+            compute_clarity_and_motion_params(NeuralClarityMode::Off, true, 45, 20),
+            None
+        );
+        // 2. Pushing Right-Stick full deflection -> 5-tap Luma-Only RCAS fast path ([sharpen, 0, 0, 0])!
+        let pan = compute_clarity_and_motion_params(NeuralClarityMode::Off, true, 45, 1000)
+            .expect("RCAS must engage during RS pan");
+        assert!((pan[0] - 0.495).abs() < 0.01, "expected ~0.495, got {}", pan[0]);
+        assert_eq!(pan[1], 0.0);
+        assert_eq!(pan[2], 0.0);
+        assert_eq!(pan[3], 0.0);
+        // 3. Disabling RS Anti-Blur disables motion RCAS cleanly
+        assert_eq!(
+            compute_clarity_and_motion_params(NeuralClarityMode::Off, false, 45, 1000),
+            None
+        );
+        // 4. Static Natural Clarity + RS pan boosts sharpness cleanly without breaking grading params
+        let nat_still = compute_clarity_and_motion_params(NeuralClarityMode::Natural, true, 45, 0).unwrap();
+        let nat_pan = compute_clarity_and_motion_params(NeuralClarityMode::Natural, true, 45, 1000).unwrap();
+        assert!(nat_pan[0] > nat_still[0] + 0.25);
+        assert_eq!(nat_pan[1], nat_still[1]);
     }
 }

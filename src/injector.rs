@@ -117,18 +117,31 @@ pub fn parse_larp_fg_value(raw: &str) -> Option<u32> {
     None
 }
 
+/// Live Larp native F10 Frame Generation state resolved from `LARP_FRAME_GENERATION` env var
+/// and `Larp\data\7952987A\settings.ini`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LarpFgLiveState {
+    /// Larp F10 Frame Generation is actively ON (`2..=6`).
+    Active(u32),
+    /// `settings.ini` (or `LARP_FRAME_GENERATION`) explicitly has Frame Generation OFF (`off`/`default`/`0`).
+    ExplicitlyOff,
+    /// `settings.ini` does not exist yet (e.g. fresh install before first launch or unit tests).
+    Unknown,
+}
+
 struct LiveFgCache {
     last_check: Instant,
     last_mtime: Option<SystemTime>,
+    cached_exists: bool,
     cached_mult: Option<u32>,
     cached_gen: Option<String>,
 }
 
 static LIVE_FG_CACHE: OnceLock<Mutex<LiveFgCache>> = OnceLock::new();
 
-fn read_fg_from_settings_ini(path: &Path) -> (Option<u32>, Option<String>) {
+fn read_fg_from_settings_ini(path: &Path) -> (bool, Option<u32>, Option<String>) {
     let Ok(text) = std::fs::read_to_string(path) else {
-        return (None, None);
+        return (false, None, None);
     };
     let mut found_mult: Option<String> = None;
     let mut found_gen: Option<String> = None;
@@ -149,47 +162,69 @@ fn read_fg_from_settings_ini(path: &Path) -> (Option<u32>, Option<String>) {
             }
         }
     }
-    (found_mult.as_deref().and_then(parse_larp_fg_value), found_gen)
+    (true, found_mult.as_deref().and_then(parse_larp_fg_value), found_gen)
 }
 
-fn refresh_fg_cache() -> (Option<u32>, Option<String>) {
+fn refresh_fg_cache() -> (bool, Option<u32>, Option<String>) {
     let cache = LIVE_FG_CACHE.get_or_init(|| {
         Mutex::new(LiveFgCache {
             last_check: Instant::now() - Duration::from_secs(5),
             last_mtime: None,
+            cached_exists: false,
             cached_mult: None,
             cached_gen: None,
         })
     });
     let Ok(mut c) = cache.lock() else {
-        return (None, None);
+        return (false, None, None);
     };
-    if c.last_check.elapsed() < Duration::from_secs(1) {
-        return (c.cached_mult, c.cached_gen.clone());
+    if c.last_check.elapsed() < Duration::from_millis(250) {
+        return (c.cached_exists, c.cached_mult, c.cached_gen.clone());
     }
     c.last_check = Instant::now();
     let path = resolve_larp_settings_ini_path();
     let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    if mtime != c.last_mtime {
+    if mtime != c.last_mtime || (mtime.is_none() && c.cached_exists) {
         c.last_mtime = mtime;
-        let (m, g) = read_fg_from_settings_ini(&path);
+        let (exists, m, g) = read_fg_from_settings_ini(&path);
+        c.cached_exists = exists;
         c.cached_mult = m;
         c.cached_gen = g;
     }
-    (c.cached_mult, c.cached_gen.clone())
+    (c.cached_exists, c.cached_mult, c.cached_gen.clone())
+}
+
+/// Returns the authoritative live Larp F10 Frame Generation state so toggling Frame Generation
+/// OFF in Larp's F10 menu unlocks M0's built-in DLSS 5 Frame Gen immediately (never shadowed by
+/// a stale `f10_picture_target` in `M0Config.ini`).
+pub fn live_framegen_state() -> LarpFgLiveState {
+    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATION") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return match parse_larp_fg_value(trimmed) {
+                Some(m) => LarpFgLiveState::Active(m),
+                None => LarpFgLiveState::ExplicitlyOff,
+            };
+        }
+    }
+    let (exists, mult, _) = refresh_fg_cache();
+    if let Some(m) = mult {
+        LarpFgLiveState::Active(m)
+    } else if exists {
+        LarpFgLiveState::ExplicitlyOff
+    } else {
+        LarpFgLiveState::Unknown
+    }
 }
 
 /// Returns `Some(2..=6)` when DLSS/FSR/MFG Frame Generation is currently active in Larp,
 /// checking BOTH `LARP_FRAME_GENERATION` env var AND live `data\7952987A\settings.ini`
-/// (throttled to 1 check/sec via file mtime so toggling Frame Gen live in F10 updates HUD immediately!).
+/// (throttled to 250ms via file mtime so toggling Frame Gen live in F10 updates UI immediately!).
 pub fn active_framegen_multiplier() -> Option<u32> {
-    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATION") {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return parse_larp_fg_value(trimmed);
-        }
+    match live_framegen_state() {
+        LarpFgLiveState::Active(m) => Some(m),
+        LarpFgLiveState::ExplicitlyOff | LarpFgLiveState::Unknown => None,
     }
-    refresh_fg_cache().0
 }
 
 pub fn active_frame_generator_name() -> Option<String> {
@@ -199,11 +234,54 @@ pub fn active_frame_generator_name() -> Option<String> {
             return Some(trimmed.to_ascii_uppercase());
         }
     }
-    refresh_fg_cache().1
+    refresh_fg_cache().2
 }
 
 pub fn is_framegen_active() -> bool {
     active_framegen_multiplier().is_some()
+}
+
+/// Immediately invalidates the 1-second `settings.ini` FG cache so UI/engine locks react in 0 ms
+/// after M0 writes `settings.ini` (`sync_f10_settings_ini_at`, `set_larp_f10_framegen_off_at`, etc.).
+pub fn invalidate_fg_cache() {
+    if let Some(cache) = LIVE_FG_CACHE.get()
+        && let Ok(mut c) = cache.lock()
+    {
+        c.last_check = Instant::now() - Duration::from_secs(5);
+        c.last_mtime = None;
+    }
+}
+
+/// Disables Larp native F10 Frame Generation (`frame_generation = off` in `settings.ini`)
+/// and clears `LARP_FRAME_GENERATION` if set, unlocking M0's built-in DLSS 5 Frame Gen cleanly.
+pub fn set_larp_f10_framegen_off_at(path: &Path) -> Result<String, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read settings.ini failed: {e}")),
+    };
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
+    let had_env = std::env::var("LARP_FRAME_GENERATION")
+        .ok()
+        .as_deref()
+        .and_then(parse_larp_fg_value)
+        .is_some();
+    remove_env_var("LARP_FRAME_GENERATION");
+    invalidate_fg_cache();
+    Ok(if had_env {
+        "Larp F10 Frame Gen set OFF — DLSS 5 FG unlocked (also press F10 -> Frame Generation -> Off if live!)".into()
+    } else {
+        "Larp F10 Frame Gen set OFF — DLSS 5 FG is now unlocked!".into()
+    })
+}
+
+pub fn set_larp_f10_framegen_off() -> Result<String, String> {
+    let path = resolve_larp_settings_ini_path();
+    set_larp_f10_framegen_off_at(&path)
 }
 
 /// Builds the real `LARP_*` environment switch plan for Phase B pre-device injection.
@@ -222,6 +300,22 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
     if cfg.keep_world_load {
         plan.push(("LARP_KEEP_WORLD_LOAD", "1".into()));
+    }
+    if cfg.keep_graphics_pipelines {
+        plan.push(("LARP_KEEP_GRAPHICS_PIPELINES", "1".into()));
+    }
+    if cfg.quad_prewarm {
+        plan.push(("LARP_QUAD_PREWARM", "1".into()));
+    }
+    if cfg.residency_priority {
+        plan.push(("LARP_RESIDENCY_PRIORITY", "1".into()));
+        plan.push(("LARP_RESIDENCY_ALIAS_POOL", "1".into()));
+    }
+    if cfg.wait_spin_us > 0 {
+        plan.push(("LARP_WAIT_SPIN_US", cfg.wait_spin_us.to_string()));
+    }
+    if cfg.weather_fix {
+        plan.push(("LARP_WEATHER_FIX", "1".into()));
     }
     if let Some(v) = cfg.descriptor_stripes.env_val() {
         plan.push(("LARP_DESCRIPTOR_STRIPES", v.to_owned()));
@@ -296,10 +390,20 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
 
     // Strictly vendor-safe NVIDIA switches (NEVER emitted on AMD Radeon or Intel Arc GPUs!)
-    if hw.supports_dlss() {
-        plan.push(("LARP_DLSS_PRESET", cfg.dlss_preset.env_val().to_owned()));
+    if hw.supports_dlss()
+        && let Some(preset) = cfg.dlss_preset.env_val_opt()
+    {
+        plan.push(("LARP_DLSS_PRESET", preset.to_owned()));
     }
     if hw.is_nvidia {
+        // Larp v1.3.1 opt-in native NVIDIA float forms (FMax/FMin, med3 clamp, legacy_mul)
+        if cfg.host_float_fast {
+            plan.push(("LARP_HOST_FLOAT", "1".into()));
+        }
+        // Larp v1.3.1 opt-in NVAPI CPU-Visible VRAM (ReBAR GPUs without D3D12 GPU_UPLOAD)
+        if cfg.nvapi_cvv {
+            plan.push(("LARP_CVV", "1".into()));
+        }
         if let Some(v) = cfg.nvidia_shadow_replace.env_val() {
             plan.push(("LARP_NVIDIA_SHADOW_REPLACE", v.to_owned()));
         }
@@ -554,6 +658,31 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if !cfg.keep_world_load {
         remove_env_var("LARP_KEEP_WORLD_LOAD");
+    }
+    if !cfg.keep_graphics_pipelines {
+        remove_env_var("LARP_KEEP_GRAPHICS_PIPELINES");
+    }
+    if !cfg.quad_prewarm {
+        remove_env_var("LARP_QUAD_PREWARM");
+    }
+    if !cfg.residency_priority {
+        remove_env_var("LARP_RESIDENCY_PRIORITY");
+        remove_env_var("LARP_RESIDENCY_ALIAS_POOL");
+    }
+    if cfg.wait_spin_us == 0 {
+        remove_env_var("LARP_WAIT_SPIN_US");
+    }
+    if !cfg.weather_fix {
+        remove_env_var("LARP_WEATHER_FIX");
+    }
+    if !hw.is_nvidia || !cfg.host_float_fast {
+        remove_env_var("LARP_HOST_FLOAT");
+    }
+    if !hw.is_nvidia || !cfg.nvapi_cvv {
+        remove_env_var("LARP_CVV");
+    }
+    if !hw.supports_dlss() || cfg.dlss_preset.env_val_opt().is_none() {
+        remove_env_var("LARP_DLSS_PRESET");
     }
     if cfg.descriptor_stripes.env_val().is_none() {
         remove_env_var("LARP_DESCRIPTOR_STRIPES");
@@ -954,11 +1083,35 @@ pub fn audit_live_switches_for(hw: &HardwareProfile) -> Vec<SwitchAuditRow> {
     let world_load_on = std::env::var("LARP_KEEP_WORLD_LOAD")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let host_float_on = std::env::var("LARP_HOST_FLOAT")
+        .ok()
+        .is_some_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false"));
+    let residency_on = std::env::var("LARP_RESIDENCY_PRIORITY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let gfx_pso_on = std::env::var("LARP_KEEP_GRAPHICS_PIPELINES")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let quad_warm_on = std::env::var("LARP_QUAD_PREWARM")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
     let stripes_val = std::env::var("LARP_DESCRIPTOR_STRIPES")
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| s == "1" || s == "2");
     let mut cache_parts: Vec<&str> = Vec::new();
+    if host_float_on {
+        cache_parts.push("HostFlt");
+    }
+    if residency_on {
+        cache_parts.push("ResPrio");
+    }
+    if gfx_pso_on {
+        cache_parts.push("GfxPSO");
+    }
+    if quad_warm_on {
+        cache_parts.push("QuadPre");
+    }
     if world_load_on {
         cache_parts.push("WorldPSO");
     }
@@ -972,8 +1125,8 @@ pub fn audit_live_switches_for(hw: &HardwareProfile) -> Vec<SwitchAuditRow> {
         cache_parts.push(if s == "2" { "16K-Lock" } else { "1K-Lock" });
     }
     let v124_caches_row = SwitchAuditRow {
-        key: "LARP_KEEP_WORLD_LOAD",
-        label: "v1.2.4 Engine Caches",
+        key: "LARP_HOST_FLOAT",
+        label: "v1.3.1 Engine Boosts",
         live_value: if cache_parts.is_empty() {
             "Default (Off)".into()
         } else {
@@ -1425,19 +1578,27 @@ pub fn launch_zrox_mod() -> Result<String, String> {
 // Atomic Sync -> `Larp\options.ini` + `Larp\data\7952987A\settings.ini`
 // ---------------------------------------------------------------------------
 
-fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
-    let formatted = format!("{key} = {value}");
-    if let Some(idx) = lines.iter().rposition(|l| {
+fn upsert_ini_key_styled(
+    lines: &mut Vec<String>,
+    section: Option<&str>,
+    key: &str,
+    value: &str,
+    compact_eq: bool,
+) {
+    let formatted = if compact_eq {
+        format!("{key}={value}")
+    } else {
+        format!("{key} = {value}")
+    };
+
+    let is_key_line = |l: &str| {
         let t = l.trim();
         !t.starts_with(';')
             && !t.starts_with('#')
             && !t.starts_with('[')
             && t.split_once('=')
                 .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
-    }) {
-        lines[idx] = formatted;
-        return;
-    }
+    };
 
     if let Some(sec) = section {
         let header = format!("[{sec}]");
@@ -1449,6 +1610,15 @@ fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, val
                 .iter()
                 .position(|l| l.trim().starts_with('['))
                 .map_or(lines.len(), |n| start + 1 + n);
+            let matches: Vec<usize> = (start + 1..end).filter(|&i| is_key_line(&lines[i])).collect();
+            if let Some(&first) = matches.first() {
+                lines[first] = formatted;
+                // Deduplicate any stale duplicate lines of the same key within this section.
+                for &dup in matches[1..].iter().rev() {
+                    lines.remove(dup);
+                }
+                return;
+            }
             let after = (start + 1..end)
                 .rev()
                 .find(|&i| {
@@ -1465,7 +1635,49 @@ fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, val
         lines.push(header);
         lines.push(formatted);
     } else {
-        lines.push(formatted);
+        let matches: Vec<usize> = (0..lines.len()).filter(|&i| is_key_line(&lines[i])).collect();
+        if let Some(&first) = matches.first() {
+            lines[first] = formatted;
+            for &dup in matches[1..].iter().rev() {
+                lines.remove(dup);
+            }
+        } else {
+            lines.push(formatted);
+        }
+    }
+}
+
+fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
+    upsert_ini_key_styled(lines, section, key, value, false);
+}
+
+fn remove_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str) {
+    let is_key_line = |l: &str| {
+        let t = l.trim();
+        !t.starts_with(';')
+            && !t.starts_with('#')
+            && !t.starts_with('[')
+            && t.split_once('=')
+                .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+    };
+    if let Some(sec) = section {
+        let header = format!("[{sec}]");
+        if let Some(start) = lines
+            .iter()
+            .position(|l| l.trim().eq_ignore_ascii_case(&header))
+        {
+            let end = lines[start + 1..]
+                .iter()
+                .position(|l| l.trim().starts_with('['))
+                .map_or(lines.len(), |n| start + 1 + n);
+            for i in (start + 1..end).rev() {
+                if is_key_line(&lines[i]) {
+                    lines.remove(i);
+                }
+            }
+        }
+    } else {
+        lines.retain(|l| !is_key_line(l));
     }
 }
 
@@ -2007,7 +2219,7 @@ pub fn sync_options_ini_at(
             ("borderless_flip", "default".to_owned()),
             ("stretch", "0".to_owned()),
             ("hdr", "0".to_owned()),
-            ("dlss_preset", "m".to_owned()),
+            ("dlss_preset", "default".to_owned()),
             ("pipeline_wait_ms", "default".to_owned()),
             ("preload_threads", "default".to_owned()),
             ("pipeline_hold_priority", "default".to_owned()),
@@ -2220,24 +2432,34 @@ pub fn sync_options_ini_at(
     atomic_write_text(path, &out).map_err(|e| format!("write options.ini failed: {e}"))
 }
 
-/// Shader-hash-safe `[untested]` CPU draw-call & texture knobs for City-Safe Max RT profiles.
+/// Shader-hash-safe `[untested]` CPU draw-call & texture knobs for City-Safe Max RT profiles
+/// using Larp v1.3.x's current `settings.ini` key names (`texture_level_bias`,
+/// `texture_upgrades_a_frame`, `object_detail_distance`).
 /// IMPORTANT: Never change RT/GI/Reflection/Lighting/Volumetrics/Shadow quality permutations away
-/// from `default`, because Larp's 85 HLSL replacement shaders in `bin\shader-replace\` match the
+/// from `default`, because Larp's HLSL replacement shaders in `bin\shader-replace\` match the
 /// Xbox title's exact built-in shader hashes — changing those permutations drops unreplaced RT
 /// compute dispatches (`0x80070057`) and causes milky/washed-out fog!
 const MAX_RT_CITY_SAFE_UNTESTED: &[(&str, &str)] = &[
-    // --- Shader-Hash-Safe Sharp Textures & Fast Streaming (16 GB VRAM) ---
-    ("manual_mip_bias", "-0.5"),
-    ("max_tex_upgrades_per_frame", "20"),
+    // --- Shader-Hash-Safe Sharp Textures & Fast Streaming (Larp v1.3.x names) ---
+    ("texture_level_bias", "-0.5"),
+    ("texture_upgrades_a_frame", "20"),
     // --- Shader-Hash-Safe City CPU Draw-Call Slashers ---
     ("small_cull_threshold", "2"),
-    ("lod_scale", "0.75"),
+    ("object_detail_distance", "0.75"),
     ("grass_lod", "0.5"),
     ("shadow_grass_shadows", "low"),
     ("shadow_particle_shadows", "off"),
     ("decal_quality", "medium"),
     ("hair_simulation_quality", "low"),
     ("fur_display_quality", "low"),
+];
+
+/// Obsolete pre-v1.3 `[untested]` key names renamed by Larp v1.3.0+ — scrubbed cleanly on sync so
+/// Larp never logs unknown-key warnings or carries stale duplicate entries.
+const LEGACY_RENAMED_UNTESTED_KEYS: &[&str] = &[
+    "manual_mip_bias",
+    "max_tex_upgrades_per_frame",
+    "lod_scale",
 ];
 
 /// Legacy shader-permutation keys written by v2.1.0 that MUST be restored to `default` whenever
@@ -2381,7 +2603,11 @@ pub fn sync_f10_settings_ini_at(
             }
         }
     };
-    let fg_max = cfg.effective_max_fg_mult(hw);
+    let fg_max = if frame_gen_backend == "fsr" {
+        2
+    } else {
+        cfg.effective_max_fg_mult(hw)
+    };
     let mfg_boost_on_high_hz =
         hw.is_nvidia && frame_gen_backend == "dlss" && fg_max >= 3 && hw.display_hz >= 120;
     let fg_2x = if mfg_boost_on_high_hz { "3x" } else { "2x" };
@@ -2398,8 +2624,12 @@ pub fn sync_f10_settings_ini_at(
             .is_some_and(|root| crate::amd_support::detect_amd_neural_backend(root).is_installed());
     // AMDLSS5 & NeuralHub explicitly require upscaler sharpening = OFF so the neural pass
     // does not amplify FSR sharpening noise into halos or flickering around characters.
+    // Otherwise use Larp's zero-copy native NIS / FSR RCAS (`0.3` with RS Anti-Blur, `0.2` standard —
+    // exact allowed values in Larp v1.3.1's `upscaler_sharpening` list: `0.1..1`).
     let sharp = if amd_nr_present || cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
         "off"
+    } else if cfg.rs_anti_blur {
+        "0.3"
     } else {
         "0.2"
     };
@@ -2420,6 +2650,18 @@ pub fn sync_f10_settings_ini_at(
         ],
         F10PictureTarget::SeriesS1440Quality2xFg => vec![
             ("resolution", "2560x1440"),
+            ("frame_rate", "60"),
+            ("upscaler", upscaler),
+            ("upscaler_mode", "quality"),
+            ("upscaler_sharpening", sharp),
+            ("frame_generation", fg_2x),
+            ("frame_generator", frame_gen_backend),
+            ("reflex", reflex),
+            ("texture_detail", tex_detail),
+            ("motion_blur", "off"),
+        ],
+        F10PictureTarget::SeriesX1080Quality2xFg => vec![
+            ("resolution", "1920x1080"),
             ("frame_rate", "60"),
             ("upscaler", upscaler),
             ("upscaler_mode", "quality"),
@@ -2529,6 +2771,49 @@ pub fn sync_f10_settings_ini_at(
         );
     }
 
+    // Larp v1.3.1 engine & anti-blur F10 keys:
+    // - Clear stale `desired_fps` (e.g. `40`) so title frame pacing never secretly caps below 60!
+    // - Sync `keep_graphics_pipelines`, `weather_fix`, and `nvapi_cvv`.
+    // - When RS Camera Anti-Blur is ON: disable double TAA (`taa = 0` when DLSS/FSR upscaler runs,
+    //   essential since Larp v1.3.1 removed `LARP_KEEP_GAME_TAA`), clamp residual motion blur
+    //   (`motion_blur_limit = 4`, `motion_blur_scale = 0.25`), turn off edge-blurring `vignette`
+    //   and `film_grain`, and sharpen texture mipmaps (`texture_level_bias = -0.5` on non-AMD).
+    upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "keep_graphics_pipelines",
+        if cfg.keep_graphics_pipelines { "on" } else { "default" },
+    );
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "weather_fix",
+        if cfg.weather_fix { "on" } else { "default" },
+    );
+    if hw.is_nvidia && cfg.nvapi_cvv {
+        upsert_ini_key(&mut lines, Some("picture"), "nvapi_cvv", "on");
+    }
+    if cfg.rs_anti_blur {
+        let using_temporal_upscaler = matches!(upscaler, "dlss" | "fsr" | "dittosr");
+        if using_temporal_upscaler && !cfg.keep_game_taa {
+            upsert_ini_key(&mut lines, Some("picture"), "taa", "0");
+        }
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "4");
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "0.25");
+        upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "film_grain", "off");
+        if !hw.is_amd {
+            upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+        }
+    }
+
+    // Scrub obsolete pre-v1.3 renamed keys so settings.ini never accumulates unknown-key noise.
+    for &legacy in LEGACY_RENAMED_UNTESTED_KEYS {
+        remove_ini_key(&mut lines, Some("untested"), legacy);
+    }
+
     const MAX_RT_MARKER: &str = "; [M0ModMenu:MaxRtCitySafe]";
     const LEGACY_RT_MARKER: &str = "; [LarpBoost:MaxRtCitySafe]";
     let had_max_rt_marker = lines
@@ -2546,9 +2831,9 @@ pub fn sync_f10_settings_ini_at(
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
         for &(k, v) in MAX_RT_CITY_SAFE_UNTESTED {
-            let eff_v = if hw.is_amd && k == "manual_mip_bias" {
+            let eff_v = if hw.is_amd && k == "texture_level_bias" {
                 "default"
-            } else if hw.is_amd && k == "max_tex_upgrades_per_frame" {
+            } else if hw.is_amd && k == "texture_upgrades_a_frame" {
                 "8"
             } else {
                 v
@@ -2572,13 +2857,20 @@ pub fn sync_f10_settings_ini_at(
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
         for &(k, _) in MAX_RT_CITY_SAFE_UNTESTED {
-            upsert_ini_key(&mut lines, Some("untested"), k, "default");
+            let reset_v = if k == "texture_level_bias" && cfg.rs_anti_blur && !hw.is_amd {
+                "-0.5"
+            } else {
+                "default"
+            };
+            upsert_ini_key(&mut lines, Some("untested"), k, reset_v);
         }
     }
 
     let mut out = lines.join("\n");
     out.push('\n');
-    atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))
+    atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
+    invalidate_fg_cache();
+    Ok(())
 }
 
 /// Applies AMD-optimized F10 `settings.ini` values for either:
@@ -2642,19 +2934,198 @@ pub fn apply_amd_f10_profile(disable_f10_fg: bool) -> Result<String, String> {
     apply_amd_f10_profile_at(&set_path, disable_f10_fg)
 }
 
+/// Status of an optional OptiScaler v10+ installation inside `Larp\bin\`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OptiScalerStatus {
+    pub ini_present: bool,
+    pub dll_present: bool,
+    pub xefg_present: bool,
+    pub fsr4_loader_present: bool,
+    pub ini_path: PathBuf,
+}
+
+impl OptiScalerStatus {
+    pub fn is_installed(&self) -> bool {
+        self.ini_present || self.dll_present
+    }
+
+    pub fn short_badge(&self) -> &'static str {
+        if self.dll_present && self.ini_present {
+            "OptiScaler v10 Detected"
+        } else if self.ini_present {
+            "OptiScaler.ini Found"
+        } else {
+            "Not Installed"
+        }
+    }
+}
+
+/// Detects OptiScaler v10 (`OptiScaler.ini`, `OptiScaler.dll` / `dxgi_chain.dll`, `OptiScaler\` DLLs)
+/// inside `Larp\bin\`.
+pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
+    let bin = larp_root.join("bin");
+    let ini_path = bin.join("OptiScaler.ini");
+    let sub = bin.join("OptiScaler");
+    let dll_present = bin.join("OptiScaler.dll").is_file()
+        || bin.join("dxgi_chain.dll").is_file()
+        || bin.join("version.dll").is_file()
+        || bin.join("winmm.dll").is_file()
+        || sub.is_dir();
+    let xefg_present = bin.join("libxell.dll").is_file()
+        || sub.join("libxefg.dll").is_file()
+        || sub.join("libxess_fg.dll").is_file()
+        || bin.join("libxess_fg.dll").is_file();
+    let fsr4_loader_present = bin.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        || sub.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        || bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file();
+    OptiScalerStatus {
+        ini_present: ini_path.is_file(),
+        dll_present,
+        xefg_present,
+        fsr4_loader_present,
+        ini_path,
+    }
+}
+
+/// Tunes an `OptiScaler.ini` (v10.0.0-pre1+) specifically for Larp v1.3.1 + crisp Right-Stick camera
+/// motion + maximum FPS:
+/// - `[Sharpness]`: `Shader=opti`, `OverrideSharpness=true`, `Sharpness=0.4`
+/// - `[CAS]`: `Enabled=true`, `MotionSharpnessEnabled=true`, `MotionSharpness` scaled from
+///   `cfg.rs_motion_sharpness_pct`, `MotionThreshold=1.0`, `MotionScaleLimit=10.0`, `OptiSharpenModel=2`
+///   (FP16 packed Natural D10 — fastest on DX12!)
+/// - `[FSRFG]`: Frame Pacing Tuning Set B (`FramePacingTuning=true`, `FPTSafetyMarginInMs=0.01`,
+///   `FPTVarianceFactor=0.3`, `FPTHybridSpin=false`, `FPTAllowWaitForSingleObjectOnFence=false`)
+/// - `[DLSS]`: `RenderPresetOverride=auto` (avoids Larp `FRAME-GENERATION.md` shimmer warning!)
+/// - `[Anisotropy]`: `AnisotropyOverride=16`, `[Mipmap]`: `MipmapBiasOverride=-0.5` (non-AMD / high-VRAM)
+/// - `[FrameGen]`: GPU-appropriate backend (`xefg`/`fsrfg` for RTX 20/30, `auto` for RTX 40/50, `fsrfg` for AMD)
+/// - `[Hotfix]`: `DisableOverlays=false` so M0 `[F4]` / `[Insert]` overlay is never suppressed.
+pub fn optimize_optiscaler_v10_ini_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<String, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read OptiScaler.ini failed: {e}")),
+    };
+    if path.is_file() {
+        let bak = path.with_extension("ini.pre-m0.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(path, &bak);
+        }
+    }
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let motion_sharp = format!(
+        "{:.2}",
+        ((cfg.rs_motion_sharpness_pct.clamp(15, 100) as f32) / 100.0 * 0.85).clamp(0.15, 0.85)
+    );
+    let mip_bias = if hw.is_amd && hw.vram_mb > 0 && hw.vram_mb < 14_500 {
+        "auto"
+    } else {
+        "-0.5"
+    };
+
+    // Sharpness + OptiScaler v10 Motion-Adaptive OptiSharpen (eliminates RS pan blur!)
+    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "true", true);
+    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Sharpness", "0.4", true);
+    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Shader", "opti", true);
+
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "Enabled", "true", true);
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("CAS"),
+        "MotionSharpnessEnabled",
+        if cfg.rs_anti_blur { "true" } else { "false" },
+        true,
+    );
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpness", &motion_sharp, true);
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpnessDebug", "false", true);
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionThreshold", "1.0", true);
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionScaleLimit", "10.0", true);
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "Contrast", "0.0", true);
+    // Model 2 = Natural D10 FP16 packed (fastest DX12 shader in OptiScaler v10!)
+    upsert_ini_key_styled(&mut lines, Some("CAS"), "OptiSharpenModel", "2", true);
+
+    // FSR Frame Generation — Tuning Set B (recovers lost FPS & stabilizes frame pacing)
+    upsert_ini_key_styled(&mut lines, Some("FSRFG"), "FramePacingTuning", "true", true);
+    upsert_ini_key_styled(&mut lines, Some("FSRFG"), "FPTSafetyMarginInMs", "0.01", true);
+    upsert_ini_key_styled(&mut lines, Some("FSRFG"), "FPTVarianceFactor", "0.3", true);
+    upsert_ini_key_styled(&mut lines, Some("FSRFG"), "FPTHybridSpin", "false", true);
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("FSRFG"),
+        "FPTAllowWaitForSingleObjectOnFence",
+        "false",
+        true,
+    );
+
+    // DLSS — Leave RenderPresetOverride=auto per Larp FRAME-GENERATION.md to avoid shimmer!
+    upsert_ini_key_styled(&mut lines, Some("DLSS"), "Enabled", "true", true);
+    upsert_ini_key_styled(&mut lines, Some("DLSS"), "RenderPresetOverride", "auto", true);
+
+    // Texture clarity goodies (16x AF + crisp -0.5 mip bias)
+    upsert_ini_key_styled(&mut lines, Some("Anisotropy"), "AnisotropyOverride", "16", true);
+    upsert_ini_key_styled(&mut lines, Some("Mipmap"), "MipmapBiasOverride", mip_bias, true);
+
+    // GPU-aware FrameGen routing
+    let larp_root = path.parent().and_then(|b| b.parent());
+    let has_xefg = larp_root.is_some_and(|r| detect_optiscaler_v10(r).xefg_present);
+    if hw.is_nvidia && !hw.supports_dlss_fg() {
+        // RTX 20 / 30: route Streamline DLSS-G calls to XeFG (if present) or FSRFG
+        upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGInput", "dlssg", true);
+        upsert_ini_key_styled(
+            &mut lines,
+            Some("FrameGen"),
+            "FGOutput",
+            if has_xefg { "xefg" } else { "fsrfg" },
+            true,
+        );
+    } else if hw.is_amd || hw.is_intel {
+        upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGOutput", "fsrfg", true);
+    } else {
+        // RTX 40 / 50: let Larp's native Streamline DLSS-G / MFG run untouched
+        upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGType", "auto", true);
+    }
+
+    // Never hide M0 Mod Menu overlay
+    upsert_ini_key_styled(&mut lines, Some("Hotfix"), "DisableOverlays", "false", true);
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    atomic_write_text(path, &out).map_err(|e| format!("write OptiScaler.ini failed: {e}"))?;
+    Ok(format!(
+        "Tuned OptiScaler v10 ({} — OptiSharpen FP16 + RS MotionSharp {} + FSRFG Set B + 16x AF)",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        motion_sharp
+    ))
+}
+
+pub fn optimize_optiscaler_v10_in_larp(
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<String, String> {
+    let ini = resolve_larp_root().join("bin").join("OptiScaler.ini");
+    optimize_optiscaler_v10_ini_at(&ini, cfg, hw)
+}
+
 pub fn sync_to_larp_files(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<String, String> {
     let opt_path = resolve_options_ini_path();
     sync_options_ini_at(&opt_path, cfg, hw)?;
+    let mut synced = vec!["options.ini"];
     if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
         let set_path = resolve_larp_settings_ini_path();
         sync_f10_settings_ini_at(&set_path, cfg, hw)?;
-        Ok("options.ini + F10 settings.ini".into())
-    } else {
-        Ok("options.ini".into())
+        synced.push("F10 settings.ini");
     }
+    let opti_ini = resolve_larp_root().join("bin").join("OptiScaler.ini");
+    if opti_ini.is_file() && optimize_optiscaler_v10_ini_at(&opti_ini, cfg, hw).is_ok() {
+        synced.push("OptiScaler.ini");
+    }
+    Ok(synced.join(" + "))
 }
 
 pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<(), String> {
@@ -2851,7 +3322,7 @@ mod tests {
         assert!(opt_txt.contains("; user comment"));
         assert!(opt_txt.contains("exposure = 0.25"));
         assert!(opt_txt.contains("pipeline_wait_ms = 8"));
-        assert!(opt_txt.contains("dlss_preset = m"));
+        assert!(opt_txt.contains("dlss_preset = k"));
         assert!(opt_txt.contains("alias_share = 0"));
         assert!(opt_txt.contains("d3d12_debug = 0"));
 
@@ -2860,9 +3331,15 @@ mod tests {
         assert!(set_txt.contains("water_quality = high"));
         assert!(set_txt.contains("resolution = 2560x1440"));
         assert!(set_txt.contains("frame_rate = 60"));
-        assert!(set_txt.contains("upscaler_sharpening = off"));
+        assert!(set_txt.contains("upscaler_sharpening = 0.3"));
         assert!(set_txt.contains("frame_generation = 2x"));
         assert!(set_txt.contains("reflex = boost"));
+        assert!(set_txt.contains("taa = 0"));
+        assert!(set_txt.contains("motion_blur_limit = 4"));
+        assert!(set_txt.contains("motion_blur_scale = 0.25"));
+        assert!(set_txt.contains("vignette = off"));
+        assert!(set_txt.contains("film_grain = off"));
+        assert!(set_txt.contains("desired_fps = default"));
 
         // Verify SeriesX1440Balanced3xFg target
         cfg.f10_picture_target = F10PictureTarget::SeriesX1440Balanced3xFg;
@@ -2893,8 +3370,11 @@ mod tests {
         let set_rt = std::fs::read_to_string(&set_path).unwrap();
         assert!(set_rt.contains("frame_generation = 4x"));
         assert!(set_rt.contains("small_cull_threshold = 2"));
-        assert!(set_rt.contains("lod_scale = 0.75"));
-        assert!(set_rt.contains("manual_mip_bias = -0.5"));
+        assert!(set_rt.contains("object_detail_distance = 0.75"));
+        assert!(set_rt.contains("texture_level_bias = -0.5"));
+        assert!(set_rt.contains("texture_upgrades_a_frame = 20"));
+        assert!(!set_rt.contains("manual_mip_bias"));
+        assert!(!set_rt.contains("lod_scale"));
         assert!(set_rt.contains("reflection_quality = default"));
         assert!(set_rt.contains("water_quality = default"));
         assert!(!set_rt.contains("global_illumination_quality = ultra"));
@@ -2928,7 +3408,9 @@ mod tests {
         sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
         let set_reset = std::fs::read_to_string(&set_path).unwrap();
         assert!(set_reset.contains("small_cull_threshold = default"));
-        assert!(set_reset.contains("manual_mip_bias = default"));
+        assert!(set_reset.contains("object_detail_distance = default"));
+        // RS Anti-Blur stays active on non-AMD -> keeps texture_level_bias = -0.5!
+        assert!(set_reset.contains("texture_level_bias = -0.5"));
 
         // Verify StockClean writes clean defaults
         cfg.apply_preset(SmartPreset::StockClean, &hw);
@@ -2993,8 +3475,8 @@ mod tests {
         cfg_old_7900.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900);
         sync_f10_settings_ini_at(&set_path, &cfg_old_7900, &hw_7900).unwrap();
         let set_7900 = std::fs::read_to_string(&set_path).unwrap();
-        assert!(set_7900.contains("manual_mip_bias = default"));
-        assert!(set_7900.contains("max_tex_upgrades_per_frame = 8"));
+        assert!(set_7900.contains("texture_level_bias = default"));
+        assert!(set_7900.contains("texture_upgrades_a_frame = 8"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3513,7 +3995,9 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(rt.dlss_present && rt.streamline_present && rt.dlssg_present);
         assert_eq!(rt.short_badge(true), "DLSS + Streamline + MFG");
 
-        // 1. RTX 4070 Ti (12 GB Ada, 1440p 144Hz) + DLSS + Streamline + MFG Unlocker
+        // 1. RTX 4070 Ti (12 GB Ada, 1440p 144Hz) + DLSS + Streamline + MFG Unlocker:
+        //    When running on Series X (`series-x.cmd`), MUST stay on Series X (never silently
+        //    switch to Series S, which hits LarpCity's Combat Focus green artifact bug #3729!).
         let mut hw_ada = HardwareProfile {
             logical_cpus: 16,
             total_ram_mb: 32_768,
@@ -3528,7 +4012,28 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(cfg_ada.mfg_unlocker);
         assert_eq!(
             cfg_ada.f10_picture_target,
-            F10PictureTarget::SeriesS1440Quality2xFg
+            F10PictureTarget::SeriesX1440Balanced3xFg
+        );
+        assert_eq!(cfg_ada.f10_picture_target.target_console(), Some("series-x"));
+        // Verify an 8 GB GPU running Series X stays on Series X 1080p (avoiding Focus green blocks),
+        // while an explicit `series-s` launch stays on Series S 1080p!
+        let mut hw_8g = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 16_384,
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_8g.update_gpu("NVIDIA GeForce RTX 4060".into(), 8_192);
+        let cfg_8g = BoostConfig::for_hardware(&hw_8g);
+        assert_eq!(
+            hw_8g.recommended_f10_target_for_console(&cfg_8g, "series-x"),
+            F10PictureTarget::SeriesX1080Quality2xFg
+        );
+        assert_eq!(
+            hw_8g.recommended_f10_target_for_console(&cfg_8g, "series-s"),
+            F10PictureTarget::SeriesS1080Quality2xFg
         );
         sync_f10_settings_ini_at(&set_path, &cfg_ada, &hw_ada).unwrap();
         let ini_ada = std::fs::read_to_string(&set_path).unwrap();
@@ -3571,6 +4076,136 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(ini_fb.contains("upscaler = dlss"), "ini:\n{ini_fb}");
         assert!(ini_fb.contains("frame_generator = fsr"), "ini:\n{ini_fb}");
         assert!(ini_fb.contains("frame_generation = 2x"), "ini:\n{ini_fb}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_v131_perf_switches_dedup_settings_and_optiscaler_v10_tuner() {
+        let dir = std::env::temp_dir().join(format!("m0_larp_v131_opti_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        let set_path = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(set_path.parent().unwrap()).unwrap();
+
+        // 1. RTX 5060 Ti (Blackwell) on Larp v1.3.1:
+        //    - MUST NOT force LARP_NVIDIA_SHADOW_REPLACE=od (Auto keeps fast -O3 on 621.47+!)
+        //    - MUST emit LARP_HOST_FLOAT=1, LARP_RESIDENCY_PRIORITY=1, LARP_RESIDENCY_ALIAS_POOL=1,
+        //      LARP_KEEP_GRAPHICS_PIPELINES=1, LARP_QUAD_PREWARM=1, LARP_WAIT_SPIN_US=50,
+        //      LARP_WEATHER_FIX=1, LARP_DLSS_PRESET=k!
+        let mut hw_bw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_bw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
+        let plan = build_switch_plan(&cfg_bw, &hw_bw);
+        assert!(plan.contains(&("LARP_HOST_FLOAT", "1".into())));
+        assert!(plan.contains(&("LARP_RESIDENCY_PRIORITY", "1".into())));
+        assert!(plan.contains(&("LARP_RESIDENCY_ALIAS_POOL", "1".into())));
+        assert!(plan.contains(&("LARP_KEEP_GRAPHICS_PIPELINES", "1".into())));
+        assert!(plan.contains(&("LARP_QUAD_PREWARM", "1".into())));
+        assert!(plan.contains(&("LARP_WAIT_SPIN_US", "50".into())));
+        assert!(plan.contains(&("LARP_WEATHER_FIX", "1".into())));
+        assert!(plan.contains(&("LARP_DLSS_PRESET", "k".into())));
+        assert!(
+            !plan.iter().any(|(k, _)| *k == "LARP_NVIDIA_SHADOW_REPLACE"),
+            "Blackwell default must stay Auto so Larp uses fast -O3 on 621.47+"
+        );
+
+        // Auto DLSS preset omits LARP_DLSS_PRESET (ideal for OptiScaler)
+        cfg_bw.dlss_preset = crate::config::DlssPresetMode::Auto;
+        let plan_auto = build_switch_plan(&cfg_bw, &hw_bw);
+        assert!(!plan_auto.iter().any(|(k, _)| *k == "LARP_DLSS_PRESET"));
+
+        // AMD GPU must NEVER emit NVIDIA-only LARP_HOST_FLOAT or LARP_CVV!
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 9070 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            vram_mb: 16_384,
+        });
+        let mut cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        cfg_amd.host_float_fast = true;
+        cfg_amd.nvapi_cvv = true;
+        let plan_amd = build_switch_plan(&cfg_amd, &hw_amd);
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_HOST_FLOAT"));
+        assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_CVV"));
+
+        // 2. settings.ini deduplication + legacy renamed key removal + RS Anti-Blur
+        std::fs::write(
+            &set_path,
+            "[picture]\ntaa = default\nmotion_blur = on\nmotion_blur_limit = default\nmotion_blur_scale = default\n\n\
+             [untested]\ndesired_fps = 40\ntexture_level_bias = -0.5\ntexture_level_bias = -0.5\ntexture_level_bias = default\nmanual_mip_bias = -0.5\nlod_scale = 0.75\n",
+        )
+        .unwrap();
+        cfg_bw.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_bw);
+        sync_f10_settings_ini_at(&set_path, &cfg_bw, &hw_bw).unwrap();
+        let cleaned = std::fs::read_to_string(&set_path).unwrap();
+        assert_eq!(
+            cleaned.matches("texture_level_bias =").count(),
+            1,
+            "duplicate texture_level_bias lines must be deduplicated:\n{cleaned}"
+        );
+        assert!(!cleaned.contains("manual_mip_bias"));
+        assert!(!cleaned.contains("lod_scale"));
+        assert!(cleaned.contains("desired_fps = default"));
+        assert!(cleaned.contains("taa = 0"));
+        assert!(cleaned.contains("motion_blur_limit = 4"));
+        assert!(cleaned.contains("motion_blur_scale = 0.25"));
+        assert!(cleaned.contains("vignette = off"));
+        assert!(cleaned.contains("film_grain = off"));
+        assert!(cleaned.contains("upscaler_sharpening = 0.3"));
+        assert!(cleaned.contains("keep_graphics_pipelines = on"));
+        assert!(cleaned.contains("weather_fix = on"));
+
+        // 3. OptiScaler v10.0.0-pre1 Companion Optimizer (RTX 50 Blackwell & RTX 30 Ampere)
+        let opti_ini = bin_dir.join("OptiScaler.ini");
+        std::fs::write(
+            &opti_ini,
+            "[Sharpness]\nShader=cas\nOverrideSharpness=auto\n\n[CAS]\nMotionSharpnessEnabled=auto\n",
+        )
+        .unwrap();
+        let msg = optimize_optiscaler_v10_ini_at(&opti_ini, &cfg_bw, &hw_bw).unwrap();
+        assert!(msg.contains("OptiSharpen FP16"));
+        let opti_txt = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(opti_txt.contains("Shader=opti"));
+        assert!(opti_txt.contains("OverrideSharpness=true"));
+        assert!(opti_txt.contains("MotionSharpnessEnabled=true"));
+        assert!(opti_txt.contains("OptiSharpenModel=2"));
+        assert!(opti_txt.contains("FramePacingTuning=true"));
+        assert!(opti_txt.contains("FPTSafetyMarginInMs=0.01"));
+        assert!(opti_txt.contains("FPTVarianceFactor=0.3"));
+        assert!(opti_txt.contains("RenderPresetOverride=auto"));
+        assert!(opti_txt.contains("AnisotropyOverride=16"));
+        assert!(opti_txt.contains("MipmapBiasOverride=-0.5"));
+        assert!(opti_txt.contains("DisableOverlays=false"));
+
+        // RTX 3080 (Ampere) routes DLSS-G to XeFG when libxell.dll is present!
+        std::fs::write(bin_dir.join("libxell.dll"), b"stub").unwrap();
+        let mut hw_3080 = HardwareProfile::default();
+        hw_3080.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 3080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2206,
+            vram_mb: 10_240,
+        });
+        let cfg_3080 = BoostConfig::for_hardware(&hw_3080);
+        optimize_optiscaler_v10_ini_at(&opti_ini, &cfg_3080, &hw_3080).unwrap();
+        let opti_3080 = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(opti_3080.contains("FGInput=dlssg"));
+        assert!(opti_3080.contains("FGOutput=xefg"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

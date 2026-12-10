@@ -209,6 +209,20 @@ pub fn compute_work_size(full_w: u32, full_h: u32, scale_pct: u32) -> (u32, u32)
     (w.max(64), h.max(64))
 }
 
+/// Hard runtime safety interlock: whenever Larp's native F10 Frame Generation (`2x`..`6x`) is
+/// active, built-in DLSS 5 Frame Gen MUST be forced OFF (`0`) so double frame generation can NEVER
+/// stack on top of Larp FG (prevents ~11 real-FPS starvation, heavy RS smear, and terrible pacing!).
+#[inline]
+pub fn effective_dlss5_fg_mult(requested_fg_mult: u32, larp_fg_mult: Option<u32>) -> u32 {
+    if larp_fg_mult.is_some_and(|m| m >= 2) {
+        0
+    } else if requested_fg_mult >= 2 {
+        requested_fg_mult.clamp(2, 6)
+    } else {
+        0
+    }
+}
+
 /// Builds the exact `FRM1.reserved` bitfield for live per-frame control.
 pub fn build_frame_flags(
     bypass: bool,
@@ -1951,10 +1965,16 @@ mod win_impl {
             params: &NeuralParams,
             reset: bool,
         ) -> Result<VideoResultHeader, String> {
+            // Hard live interlock: if Larp native F10 Frame Gen is ON, force DLSS 5 FG OFF (0)
+            // instantaneously while keeping DLSS 5 Neural Rendering active with zero conflict!
+            let eff_fg = effective_dlss5_fg_mult(
+                params.fg_mult,
+                crate::injector::active_framegen_multiplier(),
+            );
             let flags = build_frame_flags(
                 false,
                 params.split_pct,
-                params.fg_mult,
+                eff_fg,
                 params.fg_lite,
                 true,
             );
@@ -1989,7 +2009,7 @@ mod win_impl {
                 }
                 match self.rx.recv_timeout(rem) {
                     Ok(WorkerReply::Out(out)) => {
-                        if params.fg_mult < 2 {
+                        if eff_fg < 2 {
                             FG_FPS_X10.store(0, Ordering::Relaxed);
                             FG_LIVE_MULT.store(0, Ordering::Relaxed);
                         }
@@ -2155,8 +2175,12 @@ mod win_impl {
                 desired.capture_mode.ini_val().to_ascii_uppercase()
             ));
             let effective_hdr = resolve_effective_hdr(desired.hdr_mode);
+            let eff_startup_fg = effective_dlss5_fg_mult(
+                desired.fg_mult,
+                crate::injector::active_framegen_multiplier(),
+            );
             crate::config::append_boost_log(&format!(
-                "[DLSS5] Starting built-in headless engine from {} ({}x{} @ {},{}, cap={}, cap_fps={}, scale={}%, hdr={}, spoof={}, interval={}x, fg={}x, lite={})",
+                "[DLSS5] Starting built-in headless engine from {} ({}x{} @ {},{}, cap={}, cap_fps={}, scale={}%, hdr={}, spoof={}, interval={}x, fg={}x{}, lite={})",
                 runtime_dir.display(),
                 init_w,
                 init_h,
@@ -2168,7 +2192,12 @@ mod win_impl {
                 effective_hdr,
                 desired.arch_spoof,
                 desired.nr_interval,
-                desired.fg_mult,
+                eff_startup_fg,
+                if desired.fg_mult >= 2 && eff_startup_fg == 0 {
+                    " [LOCKED by Larp F10 FG]"
+                } else {
+                    ""
+                },
                 desired.fg_lite
             ));
 
@@ -2605,6 +2634,23 @@ mod tests {
 
         cfg_bw.dlss5_arch_spoof = Dlss5ArchSpoofMode::ForceOn;
         assert!(NeuralParams::from_config(&cfg_bw).arch_spoof);
+    }
+
+    #[test]
+    fn dlss5_fg_hard_locked_off_whenever_larp_fg_is_active() {
+        // Any active Larp native F10 Frame Gen (2x..6x) MUST hard-force built-in DLSS 5 FG to 0 (Off)!
+        for larp_m in [2u32, 3, 4, 5, 6] {
+            assert_eq!(effective_dlss5_fg_mult(6, Some(larp_m)), 0);
+            assert_eq!(effective_dlss5_fg_mult(4, Some(larp_m)), 0);
+            assert_eq!(effective_dlss5_fg_mult(3, Some(larp_m)), 0);
+            assert_eq!(effective_dlss5_fg_mult(2, Some(larp_m)), 0);
+        }
+        // When Larp native FG is OFF (`None`), built-in DLSS 5 FG works cleanly (2x..6x).
+        assert_eq!(effective_dlss5_fg_mult(0, None), 0);
+        assert_eq!(effective_dlss5_fg_mult(1, None), 0);
+        assert_eq!(effective_dlss5_fg_mult(3, None), 3);
+        assert_eq!(effective_dlss5_fg_mult(6, None), 6);
+        assert_eq!(effective_dlss5_fg_mult(9, None), 6);
     }
 
     #[cfg(windows)]

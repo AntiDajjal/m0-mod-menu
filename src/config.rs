@@ -813,54 +813,75 @@ impl AliasShareMode {
     }
 }
 
-/// NVIDIA NGX DLSS model preset (`LARP_DLSS_PRESET`).
+/// NVIDIA NGX DLSS model preset (`LARP_DLSS_PRESET`, Larp v1.3.1 accepts A..O / 0..15).
+/// `ModelK` (DLSS 4 Transformer) delivers crispest Right-Stick camera motion on Quality/Balanced/DLAA
+/// with far less temporal ghosting/blur than `ModelM` (which targets Performance/Ultra-Performance).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DlssPresetMode {
-    ModelM = 0,
-    ModelK = 1,
-    ModelJ = 2,
-    ModelF = 3,
-    ModelE = 4,
+    ModelK = 0,
+    ModelM = 1,
+    ModelL = 2,
+    ModelJ = 3,
+    ModelF = 4,
+    ModelE = 5,
+    Auto = 6,
 }
 
 impl DlssPresetMode {
     pub fn name(self) -> &'static str {
         match self {
-            Self::ModelM => "M (DLSS 4.5)",
-            Self::ModelK => "K (DLSS 4)",
+            Self::ModelK => "K (DLSS 4 Sharp)",
+            Self::ModelM => "M (DLSS 4.5 Perf)",
+            Self::ModelL => "L (DLSS 4.5 UPerf)",
             Self::ModelJ => "J (DLSS 4 Alt)",
             Self::ModelF => "F (DLSS 3.7 CNN)",
             Self::ModelE => "E (DLSS 3 CNN)",
+            Self::Auto => "Auto (NGX / Opti)",
         }
     }
 
     pub fn env_val(self) -> &'static str {
         match self {
-            Self::ModelM => "m",
             Self::ModelK => "k",
+            Self::ModelM => "m",
+            Self::ModelL => "l",
             Self::ModelJ => "j",
             Self::ModelF => "f",
             Self::ModelE => "e",
+            Self::Auto => "default",
+        }
+    }
+
+    /// Returns `None` for `Auto` so `LARP_DLSS_PRESET` stays unset (ideal for OptiScaler or stock NGX).
+    pub fn env_val_opt(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            other => Some(other.env_val()),
         }
     }
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
             "k" | "11" => Self::ModelK,
+            "m" | "13" => Self::ModelM,
+            "l" | "12" => Self::ModelL,
             "j" | "10" => Self::ModelJ,
             "f" | "6" => Self::ModelF,
             "e" | "5" => Self::ModelE,
-            _ => Self::ModelM,
+            "auto" | "default" | "0" => Self::Auto,
+            _ => Self::ModelK,
         }
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(5) {
-            1 => Self::ModelK,
-            2 => Self::ModelJ,
-            3 => Self::ModelF,
-            4 => Self::ModelE,
-            _ => Self::ModelM,
+        match (self as i32 + delta).rem_euclid(7) {
+            1 => Self::ModelM,
+            2 => Self::ModelL,
+            3 => Self::ModelJ,
+            4 => Self::ModelF,
+            5 => Self::ModelE,
+            6 => Self::Auto,
+            _ => Self::ModelK,
         }
     }
 }
@@ -1546,15 +1567,17 @@ pub enum F10PictureTarget {
     SeriesS1440MaxRtDlss5 = 7,
     SeriesX4kMaxRtDlss5 = 8,
     SeriesS4kMaxRtDlss5 = 9,
+    SeriesX1080Quality2xFg = 10,
 }
 
 impl F10PictureTarget {
-    pub const CYCLE_ORDER: [F10PictureTarget; 10] = [
+    pub const CYCLE_ORDER: [F10PictureTarget; 11] = [
         F10PictureTarget::KeepUserCurrent,
         F10PictureTarget::SeriesS1080Quality2xFg,
         F10PictureTarget::SeriesS1440Quality2xFg,
         F10PictureTarget::SeriesS1440MaxRtDlss5,
         F10PictureTarget::SeriesS4kMaxRtDlss5,
+        F10PictureTarget::SeriesX1080Quality2xFg,
         F10PictureTarget::SeriesX1440Quality2xFg,
         F10PictureTarget::SeriesX1440Balanced3xFg,
         F10PictureTarget::SeriesX1440MaxRtDlss5,
@@ -1567,6 +1590,7 @@ impl F10PictureTarget {
             Self::KeepUserCurrent => "Keep Current F10",
             Self::SeriesS1080Quality2xFg => "Series S 1080p + 2x FG",
             Self::SeriesS1440Quality2xFg => "Series S 2K + 2x FG",
+            Self::SeriesX1080Quality2xFg => "Series X 1080p + 2x FG",
             Self::SeriesX1440Quality2xFg => "Series X 2K + 2x FG",
             Self::SeriesX4kQuality3xFg => "Series X 4K + 3x FG",
             Self::SeriesX1440Balanced3xFg => "Series X 2K Bal 3x",
@@ -1584,12 +1608,48 @@ impl F10PictureTarget {
             | Self::SeriesS1440Quality2xFg
             | Self::SeriesS1440MaxRtDlss5
             | Self::SeriesS4kMaxRtDlss5 => Some("series-s"),
-            Self::SeriesX1440Quality2xFg
+            Self::SeriesX1080Quality2xFg
+            | Self::SeriesX1440Quality2xFg
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
             | Self::SeriesX4kMaxRtDlss5
             | Self::SeriesX4kQuality3xFg => Some("series-x"),
         }
+    }
+
+    /// True whenever this F10 picture profile enables Larp's native F10 Frame Generation (`2x`..`4x`).
+    pub fn enables_larp_fg(self) -> bool {
+        self != Self::KeepUserCurrent
+    }
+
+    /// Expected Larp native F10 Frame Generation multiplier (`2`, `3`, or `4`) for this target on `hw`.
+    pub fn expected_larp_fg_mult(self, cfg: &BoostConfig, hw: &HardwareProfile) -> Option<u32> {
+        if !self.enables_larp_fg() {
+            return None;
+        }
+        let fg_max = if cfg.frame_generator_choice == FrameGeneratorChoiceMode::Fsr
+            || (!hw.supports_dlss_fg() && cfg.frame_generator_choice == FrameGeneratorChoiceMode::Auto)
+        {
+            2
+        } else {
+            cfg.effective_max_fg_mult(hw)
+        };
+        let mfg_boost_on_high_hz = hw.is_nvidia && fg_max >= 3 && hw.display_hz >= 120;
+        let m2 = if mfg_boost_on_high_hz { 3 } else { 2 };
+        let m3 = if fg_max >= 3 { 3 } else { 2 };
+        let m4 = if fg_max >= 4 { 4 } else if fg_max >= 3 { 3 } else { 2 };
+        Some(match self {
+            Self::KeepUserCurrent => return None,
+            Self::SeriesS1080Quality2xFg
+            | Self::SeriesS1440Quality2xFg
+            | Self::SeriesX1080Quality2xFg
+            | Self::SeriesX1440Quality2xFg => m2,
+            Self::SeriesX1440Balanced3xFg
+            | Self::SeriesS1440MaxRtDlss5
+            | Self::SeriesS4kMaxRtDlss5
+            | Self::SeriesX4kQuality3xFg => m3,
+            Self::SeriesX1440MaxRtDlss5 | Self::SeriesX4kMaxRtDlss5 => m4,
+        })
     }
 
     pub fn from_u32(v: u32) -> Self {
@@ -1603,6 +1663,7 @@ impl F10PictureTarget {
             7 => Self::SeriesS1440MaxRtDlss5,
             8 => Self::SeriesX4kMaxRtDlss5,
             9 => Self::SeriesS4kMaxRtDlss5,
+            10 => Self::SeriesX1080Quality2xFg,
             _ => Self::KeepUserCurrent,
         }
     }
@@ -2227,14 +2288,12 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended default Neural Clarity mode (`Off` on AMD Radeon so native FSR RCAS sharpens
-    /// cleanly without extra full-res CopyResource + RT passes over FSR 3 swapchains).
+    /// Recommended default Neural Clarity mode: `Off` on ALL GPUs so we never pay a per-frame
+    /// full-res `CopyResource` + 9-tap pixel shader tax on Present(). Static sharpness is handled
+    /// at zero extra copy cost by Larp's native `upscaler_sharpening`, while `rs_anti_blur`
+    /// dynamically activates lightweight 5-tap Luma-Only RCAS ONLY during RS/mouse camera pans.
     pub fn recommended_neural_clarity(&self) -> NeuralClarityMode {
-        if self.is_amd {
-            NeuralClarityMode::Off
-        } else {
-            NeuralClarityMode::Natural
-        }
+        NeuralClarityMode::Off
     }
 
     /// Recommended `LARP_DSTORAGE_WORKERS` (`0` = Auto on 16T+, capped on 6-12T CPUs to cut hitching).
@@ -2298,14 +2357,19 @@ impl HardwareProfile {
     }
 
     /// Vendor-safe NVIDIA 616-620 shadow shader replacement mode.
+    /// Always `Auto` on NVIDIA so Larp v1.3.x keeps fast `-O3` optimized shadow shaders on
+    /// current 621.47+ Blackwell drivers and automatically selects `-Od` ONLY on buggy 616-620!
     pub fn recommended_shadow_replace(&self) -> ShadowReplaceMode {
         if !self.is_nvidia {
             ShadowReplaceMode::Off
-        } else if self.gpu_arch == GpuArch::NvidiaBlackwell {
-            ShadowReplaceMode::BlackwellOd
         } else {
             ShadowReplaceMode::Auto
         }
+    }
+
+    /// Recommended Larp v1.3.1 non-alertable single-object wait spin (`LARP_WAIT_SPIN_US`).
+    pub fn recommended_wait_spin_us(&self) -> u32 {
+        if self.logical_cpus >= 8 { 50 } else { 0 }
     }
 
     /// Recommended F10 resolution + console tier when user chooses Auto-Tune F10 Sync.
@@ -2338,14 +2402,49 @@ impl HardwareProfile {
     }
 
     /// Hardware + MFG-aware F10 profile chosen by 1-click "Auto-Optimize PC + F10 Settings".
-    pub fn recommended_f10_target_for_cfg(&self, cfg: &BoostConfig) -> F10PictureTarget {
-        match self.recommended_f10_target() {
+    /// Respects the user's active console tier (`series-x` stays `series-x`, avoiding silent
+    /// downgrades to `series-s.cmd` which hits LarpCity's upstream Series S Combat Focus green
+    /// artifact bug #3729!).
+    pub fn recommended_f10_target_for_console(
+        &self,
+        cfg: &BoostConfig,
+        active_console: &str,
+    ) -> F10PictureTarget {
+        let prefer_series_s = active_console.eq_ignore_ascii_case("series-s");
+        let base = match self.recommended_f10_target() {
             F10PictureTarget::SeriesX1440Quality2xFg if cfg.effective_max_fg_mult(self) >= 3 => {
                 F10PictureTarget::SeriesX1440Balanced3xFg
             }
-            F10PictureTarget::KeepUserCurrent => F10PictureTarget::SeriesS1440Quality2xFg,
+            F10PictureTarget::KeepUserCurrent => {
+                if prefer_series_s {
+                    F10PictureTarget::SeriesS1440Quality2xFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                }
+            }
             other => other,
+        };
+        if !prefer_series_s {
+            // Keep Series X users on Series X (1080p on <=8-10 GB or 1080p monitors, 1440p on 12 GB+)
+            // so Auto-Optimize never silently switches them to Series S and triggers Focus green blocks.
+            match base {
+                F10PictureTarget::SeriesS1080Quality2xFg => F10PictureTarget::SeriesX1080Quality2xFg,
+                F10PictureTarget::SeriesS1440Quality2xFg => {
+                    if cfg.effective_max_fg_mult(self) >= 3 {
+                        F10PictureTarget::SeriesX1440Balanced3xFg
+                    } else {
+                        F10PictureTarget::SeriesX1440Quality2xFg
+                    }
+                }
+                other => other,
+            }
+        } else {
+            base
         }
+    }
+
+    pub fn recommended_f10_target_for_cfg(&self, cfg: &BoostConfig) -> F10PictureTarget {
+        self.recommended_f10_target_for_console(cfg, crate::injector::current_console_tier())
     }
 }
 
@@ -2521,6 +2620,10 @@ pub struct BoostConfig {
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    /// When `true`, M0 injects ONLY the `[F4]` GTA VI Trainer / Mod Menu and disables all
+    /// performance tweaks (`options.ini`/env injection, live governor, DLSS 5, Neural Clarity,
+    /// telemetry HUD, FPS cap, and `[Insert]` Boost menu — keeping `[Insert]` free for OptiScaler/ReShade).
+    pub mod_menu_only: bool,
     pub quick_hotkeys: bool,
     pub mouse_nav: bool,
     pub language: Language,
@@ -2551,6 +2654,13 @@ pub struct BoostConfig {
     pub pipeline_wait_ms: u32,
     pub keep_drawn_pipelines: bool, // v1.1.11+ Hot Drawn PSO residency (drawn-pipelines.txt)
     pub keep_world_load: bool,      // v1.2.4 opt-in keep up to 256 world-load PSOs (LARP_KEEP_WORLD_LOAD)
+    pub keep_graphics_pipelines: bool, // v1.3.1 opt-in keep graphics PSOs resident (LARP_KEEP_GRAPHICS_PIPELINES)
+    pub quad_prewarm: bool,         // v1.3.1 opt-in quad mask triangle PSO prewarm (LARP_QUAD_PREWARM)
+    pub host_float_fast: bool,      // v1.3.1 NVIDIA opt-in native FMax/FMin/med3/legacy_mul (LARP_HOST_FLOAT=1)
+    pub residency_priority: bool,   // v1.3.1 WDDM tiered VRAM residency + shared alias priority (LARP_RESIDENCY_*)
+    pub wait_spin_us: u32,          // v1.3.1 opt-in non-alertable wait spin in microseconds (LARP_WAIT_SPIN_US)
+    pub nvapi_cvv: bool,            // v1.3.1 opt-in NVAPI CPU-Visible VRAM (LARP_CVV=1, Turing/Win10 ReBAR)
+    pub weather_fix: bool,          // v1.3.1 build 1.0.2.1 stuck weather hold/lock fix (LARP_WEATHER_FIX=1)
     pub texture_at_cache: bool,     // v1.2.0 opt-in per-thread 16K texture lookup cache
     pub copy_memo: bool,            // v1.2.0 opt-in per-list 64-slot weak shadow lookup memo
     pub descriptor_stripes: DescriptorStripesMode, // v1.2.4 descriptor-heap lock striping (0/1/2)
@@ -2574,6 +2684,11 @@ pub struct BoostConfig {
 
     // --- Visuals, DLSS, HDR & QoL ---
     pub neural_clarity: NeuralClarityMode,
+    /// OptiScaler v10-style Motion-Adaptive Luma RCAS + F10 anti-blur (disables double TAA,
+    /// caps residual motion blur/vignette/film grain, and sharpens ONLY during RS/mouse pans -> 0.00ms idle!).
+    pub rs_anti_blur: bool,
+    /// Peak Luma-Only RCAS strength (`0..=100`, default `45`) during fast Right-Stick / mouse turns.
+    pub rs_motion_sharpness_pct: u32,
     pub dlss_preset: DlssPresetMode,
     pub nvidia_shadow_replace: ShadowReplaceMode, // v1.1.12 Blackwell -Od / Ada -O3 shadow fix
     pub keep_game_taa: bool,                      // false = v1.1.10+ auto-bypass double TAA
@@ -2646,6 +2761,7 @@ impl BoostConfig {
             waypoint_vk: 0x75, // F6 (Instant Waypoint Teleport, 0 = Off)
             auto_check_updates: true,
             auto_install_updates: true,
+            mod_menu_only: false,
             quick_hotkeys: true,
             mouse_nav: true,
             language: Language::English,
@@ -2674,6 +2790,13 @@ impl BoostConfig {
             pipeline_wait_ms: 8,
             keep_drawn_pipelines: true,
             keep_world_load: false,
+            keep_graphics_pipelines: hw.total_ram_mb >= 20_000,
+            quad_prewarm: hw.logical_cpus >= 10,
+            host_float_fast: hw.is_nvidia,
+            residency_priority: true,
+            wait_spin_us: hw.recommended_wait_spin_us(),
+            nvapi_cvv: hw.is_nvidia && hw.gpu_arch == GpuArch::NvidiaTuring,
+            weather_fix: true,
             texture_at_cache: false,
             copy_memo: false,
             descriptor_stripes: DescriptorStripesMode::Default64,
@@ -2695,7 +2818,9 @@ impl BoostConfig {
             memory_orphans: false,
 
             neural_clarity: hw.recommended_neural_clarity(),
-            dlss_preset: DlssPresetMode::ModelM,
+            rs_anti_blur: true,
+            rs_motion_sharpness_pct: 45,
+            dlss_preset: DlssPresetMode::ModelK,
             nvidia_shadow_replace: hw.recommended_shadow_replace(),
             keep_game_taa: false,
             reflex_sleep: hw.is_nvidia || hw.vram_mb == 0,
@@ -2773,6 +2898,7 @@ impl BoostConfig {
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
+        let keep_mod_only = self.mod_menu_only;
         let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
@@ -2800,6 +2926,9 @@ impl BoostConfig {
         let keep_fg_choice = self.frame_generator_choice;
         let keep_fsr_auto_exp = self.fsr_auto_exposure;
         let keep_amd_inline_cp = self.amd_inline_small_copies;
+        let keep_weather_fix = self.weather_fix;
+        let keep_rs_anti_blur = self.rs_anti_blur;
+        let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -2807,6 +2936,7 @@ impl BoostConfig {
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
+        self.mod_menu_only = keep_mod_only;
         self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
@@ -2834,6 +2964,9 @@ impl BoostConfig {
         self.frame_generator_choice = keep_fg_choice;
         self.fsr_auto_exposure = keep_fsr_auto_exp;
         self.amd_inline_small_copies = keep_amd_inline_cp;
+        self.weather_fix = keep_weather_fix;
+        self.rs_anti_blur = keep_rs_anti_blur;
+        self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
         self.sanitize_guardrails();
     }
@@ -2847,6 +2980,10 @@ impl BoostConfig {
             self.mfg_unlocker = true;
         }
         self.f10_picture_target = hw.recommended_f10_target_for_cfg(self);
+        // Never allow built-in DLSS 5 FG to stack on top of Larp native F10 Frame Gen!
+        if self.f10_picture_target.enables_larp_fg() {
+            self.dlss5_fg_mult = 0;
+        }
         self.sanitize_guardrails();
     }
 
@@ -2860,6 +2997,7 @@ impl BoostConfig {
         let keep_wp_vk = self.waypoint_vk;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
+        let keep_mod_only = self.mod_menu_only;
         let keep_lang = self.language;
         let keep_theme = self.theme;
         let keep_hud = self.hud_enabled;
@@ -2889,6 +3027,15 @@ impl BoostConfig {
         let keep_shadow_fix = self.nvidia_shadow_replace;
         let keep_drawn_pso = self.keep_drawn_pipelines;
         let keep_world_load = self.keep_world_load;
+        let keep_gfx_pso = self.keep_graphics_pipelines;
+        let keep_quad_prewarm = self.quad_prewarm;
+        let keep_host_float = self.host_float_fast;
+        let keep_residency_prio = self.residency_priority;
+        let keep_wait_spin = self.wait_spin_us;
+        let keep_nvapi_cvv = self.nvapi_cvv;
+        let keep_weather_fix = self.weather_fix;
+        let keep_rs_anti_blur = self.rs_anti_blur;
+        let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
         let keep_tex_cache = self.texture_at_cache;
         let keep_copy_memo = self.copy_memo;
         let keep_desc_stripes = self.descriptor_stripes;
@@ -2919,6 +3066,7 @@ impl BoostConfig {
         self.waypoint_vk = keep_wp_vk;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
+        self.mod_menu_only = keep_mod_only;
         self.language = keep_lang;
         self.theme = keep_theme;
         self.hud_enabled = keep_hud;
@@ -2948,6 +3096,15 @@ impl BoostConfig {
         self.nvidia_shadow_replace = keep_shadow_fix;
         self.keep_drawn_pipelines = keep_drawn_pso;
         self.keep_world_load = keep_world_load;
+        self.keep_graphics_pipelines = keep_gfx_pso;
+        self.quad_prewarm = keep_quad_prewarm;
+        self.host_float_fast = keep_host_float;
+        self.residency_priority = keep_residency_prio;
+        self.wait_spin_us = keep_wait_spin;
+        self.nvapi_cvv = keep_nvapi_cvv;
+        self.weather_fix = keep_weather_fix;
+        self.rs_anti_blur = keep_rs_anti_blur;
+        self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.texture_at_cache = keep_tex_cache;
         self.copy_memo = keep_copy_memo;
         self.descriptor_stripes = keep_desc_stripes;
@@ -2984,16 +3141,17 @@ impl BoostConfig {
                     F10PictureTarget::SeriesS1080Quality2xFg
                 };
                 self.pipeline_wait_ms = 8;
-                self.neural_clarity = if hw.is_amd {
-                    NeuralClarityMode::Off
-                } else {
-                    NeuralClarityMode::Crisp
-                };
+                // Zero-copy native upscaler sharpening + RS Motion-Adaptive RCAS gives maximum FPS!
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.rs_anti_blur = true;
+                self.dlss_preset = DlssPresetMode::ModelK;
             }
             SmartPreset::SeriesXBalanced => {
                 self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
                 self.pipeline_wait_ms = 8;
                 self.neural_clarity = hw.recommended_neural_clarity();
+                self.rs_anti_blur = true;
+                self.dlss_preset = DlssPresetMode::ModelK;
             }
             SmartPreset::MaxRtDlss5CitySafe
             | SmartPreset::MaxRtSeriesS2k
@@ -3034,12 +3192,11 @@ impl BoostConfig {
                 } else {
                     1024
                 };
-                self.neural_clarity = if hw.is_amd {
-                    NeuralClarityMode::Off
-                } else {
-                    NeuralClarityMode::RtRealism
-                };
-                self.dlss_preset = DlssPresetMode::ModelM;
+                // Avoid per-frame full-res CopyResource tax by default; native sharpening +
+                // RS Motion-Adaptive RCAS + DLSS Preset K deliver max FPS and crisp pans!
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.rs_anti_blur = true;
+                self.dlss_preset = DlssPresetMode::ModelK;
             }
             SmartPreset::MaxVisualsRt => {
                 self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
@@ -3058,6 +3215,8 @@ impl BoostConfig {
                 } else {
                     NeuralClarityMode::Cinematic
                 };
+                self.rs_anti_blur = true;
+                self.dlss_preset = DlssPresetMode::ModelK;
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
@@ -3098,11 +3257,21 @@ impl BoostConfig {
                 self.amd_crash_shield = false;
                 self.memory_orphans = false;
                 self.neural_clarity = NeuralClarityMode::Off;
+                self.rs_anti_blur = false;
+                self.rs_motion_sharpness_pct = 45;
+                self.dlss_preset = DlssPresetMode::Auto;
                 self.nvidia_shadow_replace = ShadowReplaceMode::Auto;
                 self.keep_game_taa = false;
                 self.reflex_sleep = true;
                 self.keep_drawn_pipelines = true;
                 self.keep_world_load = false;
+                self.keep_graphics_pipelines = false;
+                self.quad_prewarm = false;
+                self.host_float_fast = false;
+                self.residency_priority = false;
+                self.wait_spin_us = 0;
+                self.nvapi_cvv = false;
+                self.weather_fix = false;
                 self.texture_at_cache = false;
                 self.copy_memo = false;
                 self.descriptor_stripes = DescriptorStripesMode::Default64;
@@ -3128,6 +3297,12 @@ impl BoostConfig {
                 self.dlss5_fg_mult = 0;
                 self.dlss5_split_pct = 0;
             }
+        }
+        // Whenever a preset enables Larp native F10 Frame Gen (e.g. Series X Max RT 4x FG,
+        // Series X Balanced 2x-3x FG, Max FPS Series S), automatically lock built-in DLSS 5 FG OFF
+        // so double frame generation can NEVER stack or degrade pacing/input latency!
+        if self.f10_picture_target.enables_larp_fg() {
+            self.dlss5_fg_mult = 0;
         }
         self.active_profile = ActiveProfile::Template(preset);
         self.sanitize_guardrails();
@@ -3164,6 +3339,8 @@ impl BoostConfig {
         self.render_thread_priority = self.render_thread_priority.clamp(-1, 2);
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
         self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
+        self.wait_spin_us = self.wait_spin_us.min(500);
+        self.rs_motion_sharpness_pct = self.rs_motion_sharpness_pct.min(100);
         self.dstorage_staging_mb = self.dstorage_staging_mb.clamp(16, 512);
         self.dstorage_workers = self.dstorage_workers.min(32);
         self.dstorage_cache_gb = self.dstorage_cache_gb.clamp(16, 256);
@@ -3269,6 +3446,7 @@ impl BoostConfig {
         cfg.waypoint_vk = get_u32("waypoint_vk", cfg.waypoint_vk);
         cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
         cfg.auto_install_updates = get_bool("auto_install_updates", cfg.auto_install_updates);
+        cfg.mod_menu_only = get_bool("mod_menu_only", cfg.mod_menu_only);
         cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
         cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
         if let Some(l) = map.get("language") {
@@ -3311,6 +3489,14 @@ impl BoostConfig {
         cfg.pipeline_wait_ms = get_u32("pipeline_wait_ms", cfg.pipeline_wait_ms);
         cfg.keep_drawn_pipelines = get_bool("keep_drawn_pipelines", cfg.keep_drawn_pipelines);
         cfg.keep_world_load = get_bool("keep_world_load", cfg.keep_world_load);
+        cfg.keep_graphics_pipelines =
+            get_bool("keep_graphics_pipelines", cfg.keep_graphics_pipelines);
+        cfg.quad_prewarm = get_bool("quad_prewarm", cfg.quad_prewarm);
+        cfg.host_float_fast = get_bool("host_float_fast", cfg.host_float_fast);
+        cfg.residency_priority = get_bool("residency_priority", cfg.residency_priority);
+        cfg.wait_spin_us = get_u32("wait_spin_us", cfg.wait_spin_us);
+        cfg.nvapi_cvv = get_bool("nvapi_cvv", cfg.nvapi_cvv);
+        cfg.weather_fix = get_bool("weather_fix", cfg.weather_fix);
         cfg.texture_at_cache = get_bool("texture_at_cache", cfg.texture_at_cache);
         cfg.copy_memo = get_bool("copy_memo", cfg.copy_memo);
         if let Some(v) = map.get("descriptor_stripes") {
@@ -3346,6 +3532,9 @@ impl BoostConfig {
         if let Some(v) = map.get("neural_clarity") {
             cfg.neural_clarity = NeuralClarityMode::from_str(v);
         }
+        cfg.rs_anti_blur = get_bool("rs_anti_blur", cfg.rs_anti_blur);
+        cfg.rs_motion_sharpness_pct =
+            get_u32("rs_motion_sharpness_pct", cfg.rs_motion_sharpness_pct);
         if let Some(v) = map.get("dlss_preset") {
             cfg.dlss_preset = DlssPresetMode::from_str(v);
         }
@@ -3449,6 +3638,7 @@ impl BoostConfig {
              waypoint_vk=0x{:02X}\r\n\
              auto_check_updates={}\r\n\
              auto_install_updates={}\r\n\
+             mod_menu_only={}\r\n\
              quick_hotkeys={}\r\n\
              mouse_nav={}\r\n\
              language={}\r\n\
@@ -3479,6 +3669,13 @@ impl BoostConfig {
              pipeline_wait_ms={}\r\n\
              keep_drawn_pipelines={}\r\n\
              keep_world_load={}\r\n\
+             keep_graphics_pipelines={}\r\n\
+             quad_prewarm={}\r\n\
+             host_float_fast={}\r\n\
+             residency_priority={}\r\n\
+             wait_spin_us={}\r\n\
+             nvapi_cvv={}\r\n\
+             weather_fix={}\r\n\
              texture_at_cache={}\r\n\
              copy_memo={}\r\n\
              descriptor_stripes={}\r\n\
@@ -3502,6 +3699,8 @@ impl BoostConfig {
              \r\n\
              [VisualsAndQoL]\r\n\
              neural_clarity={}\r\n\
+             rs_anti_blur={}\r\n\
+             rs_motion_sharpness_pct={}\r\n\
              dlss_preset={}\r\n\
              nvidia_shadow_replace={}\r\n\
              keep_game_taa={}\r\n\
@@ -3559,6 +3758,7 @@ impl BoostConfig {
             self.waypoint_vk,
             b_u8(self.auto_check_updates),
             b_u8(self.auto_install_updates),
+            b_u8(self.mod_menu_only),
             b_u8(self.quick_hotkeys),
             b_u8(self.mouse_nav),
             self.language.ini_val(),
@@ -3585,6 +3785,13 @@ impl BoostConfig {
             self.pipeline_wait_ms,
             b_u8(self.keep_drawn_pipelines),
             b_u8(self.keep_world_load),
+            b_u8(self.keep_graphics_pipelines),
+            b_u8(self.quad_prewarm),
+            b_u8(self.host_float_fast),
+            b_u8(self.residency_priority),
+            self.wait_spin_us,
+            b_u8(self.nvapi_cvv),
+            b_u8(self.weather_fix),
             b_u8(self.texture_at_cache),
             b_u8(self.copy_memo),
             self.descriptor_stripes.ini_val(),
@@ -3604,6 +3811,8 @@ impl BoostConfig {
             b_u8(self.amd_crash_shield),
             b_u8(self.memory_orphans),
             self.neural_clarity as u8,
+            b_u8(self.rs_anti_blur),
+            self.rs_motion_sharpness_pct,
             self.dlss_preset.env_val(),
             self.nvidia_shadow_replace.ini_val(),
             b_u8(self.keep_game_taa),
@@ -3891,14 +4100,14 @@ pub fn resolve_bin_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Resolves the `Larp\` root directory: if `dxgi.dll` lives in `Larp\bin\`, walks up one level
-/// to `Larp\` so configs sit right next to `options.ini`, `series-x.cmd`, `cache\`, and `data\`.
+/// Resolves the port root directory: if `dxgi.dll` lives in `Larp\bin\` (or `M0ModMenu.dll`
+/// lives in `<Port>\mods\`), walks up one level so configs sit cleanly at the port root.
 pub fn resolve_larp_root() -> PathBuf {
     let bin = resolve_bin_dir();
-    if bin
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
-        && let Some(parent) = bin.parent()
+    if bin.file_name().is_some_and(|n| {
+        let s = n.to_string_lossy();
+        s.eq_ignore_ascii_case("bin") || s.eq_ignore_ascii_case("mods")
+    }) && let Some(parent) = bin.parent()
     {
         return parent.to_path_buf();
     }
@@ -3906,6 +4115,12 @@ pub fn resolve_larp_root() -> PathBuf {
 }
 
 pub fn resolve_stuff_dir() -> PathBuf {
+    let bin = resolve_bin_dir();
+    // Self-contained standalone directory (e.g. `%LOCALAPPDATA%\M0ModMenu\standalone\` or custom
+    // drop-in folder containing `trainer\rvas.json` or `M0Config.ini` right next to the DLL).
+    if bin.join("trainer").join("rvas.json").is_file() || bin.join("M0Config.ini").is_file() {
+        return bin;
+    }
     resolve_larp_root().join("M0ModMenu")
 }
 
@@ -3963,6 +4178,7 @@ mod tests {
         cfg.waypoint_vk = 0x7B; // F12
         cfg.auto_check_updates = false;
         cfg.auto_install_updates = false;
+        cfg.mod_menu_only = true;
         cfg.sanitize_guardrails();
         assert_eq!(cfg.open_vk, 0x24);
         assert_eq!(cfg.trainer_vk, 0x7A);
@@ -3977,6 +4193,15 @@ mod tests {
         cfg.nvidia_shadow_replace = ShadowReplaceMode::BlackwellOd;
         cfg.keep_drawn_pipelines = false;
         cfg.keep_world_load = true;
+        cfg.keep_graphics_pipelines = false;
+        cfg.quad_prewarm = false;
+        cfg.host_float_fast = false;
+        cfg.residency_priority = false;
+        cfg.wait_spin_us = 150;
+        cfg.nvapi_cvv = true;
+        cfg.weather_fix = false;
+        cfg.rs_anti_blur = false;
+        cfg.rs_motion_sharpness_pct = 70;
         cfg.texture_at_cache = true;
         cfg.copy_memo = true;
         cfg.descriptor_stripes = DescriptorStripesMode::Medium1024;
@@ -4008,6 +4233,7 @@ mod tests {
         assert_eq!(slot2.waypoint_vk, 0x7B);
         assert!(!slot2.auto_check_updates);
         assert!(!slot2.auto_install_updates);
+        assert!(slot2.mod_menu_only);
         assert_eq!(slot2.fps_cap, 45);
         assert_eq!(slot2.pipeline_wait_ms, 12);
         assert_eq!(slot2.compiler_throttle, CompilerThrottle::WarmupBoost);
@@ -4015,6 +4241,15 @@ mod tests {
         assert_eq!(slot2.nvidia_shadow_replace, ShadowReplaceMode::BlackwellOd);
         assert!(!slot2.keep_drawn_pipelines);
         assert!(slot2.keep_world_load);
+        assert!(!slot2.keep_graphics_pipelines);
+        assert!(!slot2.quad_prewarm);
+        assert!(!slot2.host_float_fast);
+        assert!(!slot2.residency_priority);
+        assert_eq!(slot2.wait_spin_us, 150);
+        assert!(slot2.nvapi_cvv);
+        assert!(!slot2.weather_fix);
+        assert!(!slot2.rs_anti_blur);
+        assert_eq!(slot2.rs_motion_sharpness_pct, 70);
         assert!(slot2.texture_at_cache);
         assert!(slot2.copy_memo);
         assert_eq!(slot2.descriptor_stripes, DescriptorStripesMode::Medium1024);
@@ -4164,7 +4399,17 @@ mod tests {
         assert_eq!(cfg_5060.stream_budget_mb, 0);
         assert_eq!(cfg_5060.alias_share, AliasShareMode::Dedicated);
         assert_eq!(cfg_5060.rt_positions_mb, 1536);
-        assert_eq!(cfg_5060.nvidia_shadow_replace, ShadowReplaceMode::BlackwellOd);
+        // On Larp v1.3.x, Auto keeps fast -O3 shadows on 621.47+ and only falls back to -Od on 616-620!
+        assert_eq!(cfg_5060.nvidia_shadow_replace, ShadowReplaceMode::Auto);
+        assert_eq!(cfg_5060.neural_clarity, NeuralClarityMode::Off);
+        assert_eq!(cfg_5060.dlss_preset, DlssPresetMode::ModelK);
+        assert!(cfg_5060.host_float_fast);
+        assert!(cfg_5060.residency_priority);
+        assert!(cfg_5060.keep_graphics_pipelines);
+        assert!(cfg_5060.quad_prewarm);
+        assert_eq!(cfg_5060.wait_spin_us, 50);
+        assert!(cfg_5060.weather_fix);
+        assert!(cfg_5060.rs_anti_blur);
         assert_eq!(cfg_5060.dstorage_staging_mb, 128);
         assert_eq!(cfg_5060.dstorage_workers, 6);
         assert_eq!(cfg_5060.keep_ram_gb, 12);

@@ -126,6 +126,7 @@ fn filtered_protag_roster_indices(lead: usize, group_filter: usize) -> Vec<usize
 }
 
 pub const WARDROBE_PAGE_SIZE: usize = 20;
+pub const SPAWNER_PAGE_SIZE: usize = 50;
 pub const WARDROBE_GENDERS: &[(&str, &str)] = &[
     ("Strict Active Rig (Auto)", "auto"),
     ("Female + Unisex (Lucia)", "f+u"),
@@ -258,14 +259,17 @@ pub struct TrainerUiState {
     pub veh_warp_in: bool,
     pub veh_keep_prev: bool,
     pub veh_ghost_preview: bool,
+    pub veh_page: usize,
     pub veh_power_idx: usize,
     pub paint_primary_idx: usize,
     pub paint_secondary_idx: usize,
     pub neon_color_idx: usize,
     pub wep_cat_idx: usize,
+    pub wep_page: usize,
     pub wep_dmg_idx: usize,
     pub fun_gun_idx: usize,
     pub atlas_cat_idx: usize,
+    pub atlas_page: usize,
     pub clock_hour: i32,
     pub freeze_clock: bool,
     pub weather_idx: usize,
@@ -279,6 +283,7 @@ pub struct TrainerUiState {
     pub rainbo_traffic: bool,
     pub ped_role_idx: usize,
     pub ped_filter_idx: usize,
+    pub ped_page: usize,
     pub protag_roster_lead: usize,
     pub protag_roster_group: usize,
     pub protag_roster_page: usize,
@@ -355,14 +360,17 @@ impl Default for TrainerUiState {
             veh_warp_in: true,
             veh_keep_prev: true,
             veh_ghost_preview: false,
+            veh_page: 0,
             veh_power_idx: 0, // 1.0x
             paint_primary_idx: 0,
             paint_secondary_idx: 2,
             neon_color_idx: 1,
             wep_cat_idx: 0,
+            wep_page: 0,
             wep_dmg_idx: 0,
             fun_gun_idx: 0,
             atlas_cat_idx: 0,
+            atlas_page: 0,
             clock_hour: 12,
             freeze_clock: false,
             weather_idx: 0,
@@ -376,6 +384,7 @@ impl Default for TrainerUiState {
             rainbo_traffic: false,
             ped_role_idx: 0, // Bodyguard
             ped_filter_idx: 0,
+            ped_page: 0,
             protag_roster_lead: 0, // Lucia
             protag_roster_group: 0, // Main Cast (Tested)
             protag_roster_page: 0,
@@ -488,6 +497,7 @@ pub enum TrainerAction {
     ToggleVehKeepPrev,
     ToggleVehGhostPreview,
     CycleVehClass,
+    CycleVehPage,
     SpawnVehicle(u64),
     RefreshCatalogs,
 
@@ -535,6 +545,7 @@ pub enum TrainerAction {
     ToggleNoWepDegrade,
     CycleFunGun,
     CycleWeaponCat,
+    CycleWepPage,
     GiveWeapon(u32, u32, u32),
 
     // Teleport & FreeCam
@@ -544,6 +555,7 @@ pub enum TrainerAction {
     SaveCurrentSpot,
     TeleportBookmark(usize),
     CycleAtlasRegion,
+    CycleAtlasPage,
     TeleportLocation(usize),
 
     // World, Time & Weather
@@ -579,6 +591,7 @@ pub enum TrainerAction {
     ClearZombieHorde,
     CyclePedRole,
     CyclePedFilter,
+    CyclePedPage,
     SpawnPed(u64),
 
     // Built-In Protagonist Swap (Alpha 2.0: 312+ story characters, Vicki Base Skin & glitch shield)
@@ -2468,6 +2481,102 @@ pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::Trai
     s.active_toggle_count()
 }
 
+/// Counts every currently active trainer mod, loop, character swap, animal morph, world override,
+/// Rainbomizer switch, or body morph/height modification so `[F4] -> Reset All Mods` displays an
+/// exact live status badge.
+pub fn total_active_mods_count(tr: &TrainerUiState) -> usize {
+    let mut n = (hook::active_loop_mask().count_ones() + hook::active_loop_mask_ex().count_ones()) as usize;
+    if eng::protag_swap::has_active_swap() {
+        n += 1;
+    }
+    if hook::wave3_status().is_animal_player {
+        n += 1;
+    }
+    if tr.fun_gun_idx != 0 {
+        n += 1;
+    }
+    if tr.freeze_clock {
+        n += 1;
+    }
+    if tr.weather_lock {
+        n += 1;
+    }
+    if tr.sky_idx != 0 {
+        n += 1;
+    }
+    if tr.wind_idx != 0 {
+        n += 1;
+    }
+    if tr.timescale_idx != 0 {
+        n += 1;
+    }
+    if tr.gravity_idx != 0 {
+        n += 1;
+    }
+    if tr.sea_idx != 0 {
+        n += 1;
+    }
+    if tr.reveal_map {
+        n += 1;
+    }
+    if tr.rainbo_traffic {
+        n += 1;
+    }
+    if tr.rainbo_peds_on {
+        n += 1;
+    }
+    if tr.rainbo_outfits_on {
+        n += 1;
+    }
+    if tr.rainbo_sky_on {
+        n += 1;
+    }
+    if tr.rainbo_colors_on {
+        n += 1;
+    }
+    if tr.veh_ice_drift {
+        n += 1;
+    }
+    if tr.nightvision_on {
+        n += 1;
+    }
+    if tr.thermal_on {
+        n += 1;
+    }
+    if tr.wave_survival_on {
+        n += 1;
+    }
+    if tr.freak_body_idx != 0 {
+        n += 1;
+    }
+    if tr.walk_style_idx != 0 {
+        n += 1;
+    }
+    if tr.body_fat.abs() > 0.01
+        || tr.body_muscle.abs() > 0.01
+        || tr.body_muscle_def.abs() > 0.01
+        || tr.body_height_cm != 180
+        || (tr.body_scale - 1.0).abs() > 0.01
+        || !tr.body_morph_values.is_empty()
+    {
+        n += 1;
+    }
+    n
+}
+
+fn reset_trainer_ui_body_fields(tr: &mut TrainerUiState) {
+    tr.player_scale_idx = 2;
+    tr.freak_body_idx = 0;
+    tr.body_shape_idx = 0;
+    tr.body_fat = 0.0;
+    tr.body_muscle = 0.0;
+    tr.body_muscle_def = 0.0;
+    tr.body_height_cm = 180;
+    tr.body_scale = 1.0;
+    tr.body_gym_idx = 0;
+    tr.body_morph_values.clear();
+}
+
 pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem> {
     let st = eng::status();
 
@@ -2719,12 +2828,18 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 "Drops active police stars and wipes pursuit heat",
                 "Zero impact on world interaction prompts when stars are already 0.",
             ));
-            rows.push(MenuItem::action_btn(
-                "Reset All Cheats to Vanilla",
+            let active_total = total_active_mods_count(tr);
+            rows.push(MenuItem::value(
+                "Reset All Mods",
+                if active_total > 0 {
+                    format!("{active_total} ACTIVE")
+                } else {
+                    "VANILLA".into()
+                },
                 act(TrainerAction::ResetAllVanilla),
                 ApplyMode::Action,
-                "Cleanly disables every active loop & restores defaults",
-                "Safe 1-click return to stock gameplay physics, weather, and flags.",
+                "Resets EVERY mod: swaps, Arthur/fursuits, body morphs, loops, chaos, world & dances",
+                "1-click full restore to stock GTA VI: disables all loops, reverts Protagonist/Custom/Animal swaps, restores vanilla outfit & zeroes all 27 body morphs + height.",
             ));
             rows
         }
@@ -3178,11 +3293,27 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ];
 
             if !filtered.is_empty() {
-                rows.push(MenuItem::divider(&format!(
-                    "LIVE CATALOG ({})",
-                    filtered.len()
-                )));
-                for v in filtered.iter().take(250) {
+                let total = filtered.len();
+                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                let page = tr.veh_page.min(total_pages - 1);
+                let start = page * SPAWNER_PAGE_SIZE;
+                let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                rows.push(MenuItem::divider(&format!("LIVE CATALOG ({total})")));
+                if total_pages > 1 {
+                    rows.push(MenuItem::value(
+                        "Vehicle Page",
+                        format!("Page {} / {} ({total})", page + 1, total_pages),
+                        act(TrainerAction::CycleVehPage),
+                        ApplyMode::LiveInstant,
+                        "Use Left / Right arrows or click to browse all vehicles",
+                        format!(
+                            "Showing #{}–#{} of {total} matching live vehicles.",
+                            start + 1,
+                            end
+                        ),
+                    ));
+                }
+                for v in &filtered[start..end] {
                     let label = if !v.name.is_empty() {
                         v.name.clone()
                     } else {
@@ -3218,10 +3349,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     .collect();
                 showroom.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
 
-                rows.push(MenuItem::divider(&format!(
-                    "SHOWROOM CATALOG ({})",
-                    showroom.len()
-                )));
+                let total = showroom.len();
+                rows.push(MenuItem::divider(&format!("SHOWROOM CATALOG ({total})")));
                 if showroom.is_empty() {
                     rows.push(MenuItem::status(
                         "Catalog Standby",
@@ -3238,13 +3367,31 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                         "Populates every streamable GTA VI vehicle automatically.",
                     ));
                 } else {
-                    for (name, h64) in showroom.into_iter().take(280) {
+                    let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                    let page = tr.veh_page.min(total_pages - 1);
+                    let start = page * SPAWNER_PAGE_SIZE;
+                    let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                    if total_pages > 1 {
+                        rows.push(MenuItem::value(
+                            "Vehicle Page",
+                            format!("Page {} / {} ({total})", page + 1, total_pages),
+                            act(TrainerAction::CycleVehPage),
+                            ApplyMode::LiveInstant,
+                            "Use Left / Right arrows or click to browse all showroom vehicles",
+                            format!(
+                                "Showing #{}–#{} of {total} showroom vehicles.",
+                                start + 1,
+                                end
+                            ),
+                        ));
+                    }
+                    for (name, h64) in &showroom[start..end] {
                         rows.push(MenuItem::action_btn(
-                            &name,
-                            act(TrainerAction::SpawnVehicle(h64)),
+                            name,
+                            act(TrainerAction::SpawnVehicle(*h64)),
                             ApplyMode::Action,
                             "Showroom render loaded directly from data\\ttdb\\ui\\ttdb_ui.ttpf",
-                            format!("Asset ID: 0x{:016X}  •  Spawns in-world.", h64),
+                            format!("Asset ID: 0x{:016X}  •  Spawns in-world.", *h64),
                         ));
                     }
                 }
@@ -3622,7 +3769,22 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ];
 
             if !filtered.is_empty() {
-                for w in filtered.iter().take(200) {
+                let total = filtered.len();
+                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                let page = tr.wep_page.min(total_pages - 1);
+                let start = page * SPAWNER_PAGE_SIZE;
+                let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                if total_pages > 1 {
+                    rows.push(MenuItem::value(
+                        "Weapon Page",
+                        format!("Page {} / {} ({total})", page + 1, total_pages),
+                        act(TrainerAction::CycleWepPage),
+                        ApplyMode::LiveInstant,
+                        "Use Left / Right arrows or click to browse all weapons",
+                        format!("Showing #{}–#{} of {total} weapons.", start + 1, end),
+                    ));
+                }
+                for w in &filtered[start..end] {
                     let detail = if !w.model_name.is_empty() {
                         format!("Category: {}  •  Model: {}", w.category, w.model_name)
                     } else {
@@ -3708,7 +3870,22 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
             ];
 
             if !filtered.is_empty() {
-                for w in filtered.iter().take(220) {
+                let total = filtered.len();
+                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                let page = tr.wep_page.min(total_pages - 1);
+                let start = page * SPAWNER_PAGE_SIZE;
+                let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                if total_pages > 1 {
+                    rows.push(MenuItem::value(
+                        "Weapon Page",
+                        format!("Page {} / {} ({total})", page + 1, total_pages),
+                        act(TrainerAction::CycleWepPage),
+                        ApplyMode::LiveInstant,
+                        "Use Left / Right arrows or click to browse every armory weapon",
+                        format!("Showing #{}–#{} of {total} weapons.", start + 1, end),
+                    ));
+                }
+                for w in &filtered[start..end] {
                     let detail = if !w.model_name.is_empty() {
                         format!(
                             "{}  •  {}  •  Hash: 0x{:08X}",
@@ -3842,7 +4019,22 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 "Filter verified GTA VI landmarks by region",
                 format!("{} total verified spots loaded from names.json.", locs.len()),
             ));
-            for (orig_idx, loc) in filtered_locs.into_iter().take(200) {
+            let total_locs = filtered_locs.len();
+            let total_pages = total_locs.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+            let page = tr.atlas_page.min(total_pages - 1);
+            let start = page * SPAWNER_PAGE_SIZE;
+            let end = (start + SPAWNER_PAGE_SIZE).min(total_locs);
+            if total_pages > 1 {
+                rows.push(MenuItem::value(
+                    "Atlas Page",
+                    format!("Page {} / {} ({total_locs})", page + 1, total_pages),
+                    act(TrainerAction::CycleAtlasPage),
+                    ApplyMode::LiveInstant,
+                    "Use Left / Right arrows or click to browse all World Atlas spots",
+                    format!("Showing #{}–#{} of {total_locs} landmarks.", start + 1, end),
+                ));
+            }
+            for &(orig_idx, loc) in &filtered_locs[start..end] {
                 rows.push(MenuItem::action_btn(
                     &loc.name,
                     act(TrainerAction::TeleportLocation(orig_idx)),
@@ -4159,7 +4351,25 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Use Clone Self as Bodyguard above or Refresh Catalog in-world.",
                 ));
             } else {
-                for p in filtered.iter().take(180) {
+                let total = filtered.len();
+                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                let page = tr.ped_page.min(total_pages - 1);
+                let start = page * SPAWNER_PAGE_SIZE;
+                let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                rows.push(MenuItem::value(
+                    "Ped Page",
+                    format!("Page {} / {} ({total})", page + 1, total_pages),
+                    act(TrainerAction::CyclePedPage),
+                    ApplyMode::LiveInstant,
+                    "Use Left / Right arrows (or Enter / Click) to browse every spawnable ped",
+                    format!(
+                        "Showing #{}–#{} of {total} matching live ped models ({} total loaded).",
+                        start + 1,
+                        end,
+                        all_peds.len()
+                    ),
+                ));
+                for p in &filtered[start..end] {
                     let label = if !p.display_name.is_empty() {
                         p.display_name.clone()
                     } else if !p.name.is_empty() {
@@ -4198,6 +4408,12 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "-".into()
                 } else if ps::is_base_skin_index(lead, cur, cnt) {
                     "Base Skin".into()
+                } else if let Some(lbl) = ps::look_display_name(c.key, cur) {
+                    if cnt > 0 {
+                        format!("{cur} • {lbl} (0..{})", cnt - 1)
+                    } else {
+                        format!("{cur} • {lbl}")
+                    }
                 } else if cnt > 0 && extra > 0 {
                     format!("{}  (0..{} + Base)", cur.min(cnt - 1), cnt - 1)
                 } else if cnt > 0 {
@@ -4249,7 +4465,7 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     custom_badge,
                     !custom_packs.is_empty(),
                     ApplyMode::Action,
-                    "Play drop-in Custom Character Packs (Arthur Morgan + your characters\\ packs!)",
+                    "Play Custom Character Packs (Arthur Morgan + Furverts Fursuits + characters\\ packs!)",
                     "Auto-switches rig if needed, equips layer-sorted clothes & locks physique/morphs.",
                 ),
                 MenuItem::divider("LUCIA"),
@@ -4258,8 +4474,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     fmt_char(l_char, snap.lucia_status, snap.lucia_other_kind),
                     act(TrainerAction::CycleProtagChar(0)),
                     ApplyMode::LiveInstant,
-                    "Quick Main Cast: Lucia, Vicki, Mandy, Bae-Luxe, Roxy, or Jason",
-                    "Scroll Main Cast freely (500ms crash-guard) or open the 312+ Story Roster below.",
+                    "Quick Main Cast: Lucia, Vicki, Mandy, Bae-Luxe, Roxy, Chase, Apex, or Jason",
+                    "Scroll Main Cast freely (500ms crash-guard) or open the 317+ Story Roster below.",
                 ),
                 MenuItem::value(
                     "Browse Story Roster (Lucia)",
@@ -4291,8 +4507,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     fmt_char(j_char, snap.jason_status, snap.jason_other_kind),
                     act(TrainerAction::CycleProtagChar(1)),
                     ApplyMode::LiveInstant,
-                    "Quick Main Cast: Jason, Cal, Boobie, Dre'Quan, Raul, Brian, or Lucia",
-                    "Includes Alpha 2.0 return-to-self body guard, early streaming & fit rebind.",
+                    "Quick Main Cast: Jason, Cal, Boobie, Dre'Quan, Raul, Brian, Chase, Apex, or Lucia",
+                    "Includes Chase (Fox Fursuit) & Apex (Lioness Fursuit) + Alpha 2.0 glitch shield.",
                 ),
                 MenuItem::value(
                     "Browse Story Roster (Jason)",
@@ -4331,8 +4547,8 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Reset Both to Default",
                     act(TrainerAction::ResetProtagSwapDefaults),
                     ApplyMode::Action,
-                    "Sets Lucia & Jason back to themselves cleanly",
-                    "Saves defaults to Larp\\M0ModMenu\\trainer\\protagonist-swap.ini.",
+                    "Restores Lucia & Jason, clears Arthur/fursuits, clothes & all 27 body morphs",
+                    "Instantly reverts Protagonist Swap, Custom Characters, Animal Morphs & zeroed physique.",
                 ),
                 MenuItem::status(
                     "Built-In Swap Engine",
@@ -4487,10 +4703,19 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                 )));
 
                 for (o_idx, outfit) in pack.outfits.iter().enumerate() {
-                    let badge = if o_idx == 0 {
-                        format!("DEFAULT • {} ITEMS", outfit.items.len())
+                    let rig_tag = if pack.rig_mp_type > 1 {
+                        match outfit.metaped_type {
+                            0 => "M • ",
+                            1 => "F • ",
+                            _ => "",
+                        }
                     } else {
-                        format!("{} ITEMS • {}cm", outfit.items.len(), outfit.body_height_cm)
+                        ""
+                    };
+                    let badge = if o_idx == 0 {
+                        format!("{rig_tag}DEFAULT • {} ITEMS", outfit.items.len())
+                    } else {
+                        format!("{rig_tag}{} ITEMS • {}cm", outfit.items.len(), outfit.body_height_cm)
                     };
                     let detail = format!(
                         "{} v{} by {} • Height: {} cm • Fat {:+.2} / Muscle {:+.2} • {} morphs • Enter applies (auto-switches rig if needed).",
@@ -4765,11 +4990,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Safe 1-click prompt recovery if a mission script hangs.",
                 ),
                 MenuItem::action_btn(
-                    "Reset All Cheats to Vanilla",
+                    "Reset All Mods",
                     act(TrainerAction::ResetAllVanilla),
                     ApplyMode::Action,
-                    "Turns off every loop and restores stock physics",
-                    "Cleanly resets player, vehicle, weapon, and world overrides.",
+                    "Resets EVERY mod: swaps, body morphs, outfits, loops, chaos, world & dances",
+                    "Cleanly resets player, character swaps, body morphs, vehicles, weapons, chaos & world overrides.",
                 ),
             ]
         }
@@ -6268,7 +6493,6 @@ pub fn execute_trainer_action(
         ResetAllVanilla => {
             eng::reset_all_to_vanilla();
             tr.wanted_level = 0;
-            tr.player_scale_idx = 2;
             tr.veh_power_idx = 0;
             tr.wep_dmg_idx = 0;
             tr.fun_gun_idx = 0;
@@ -6281,7 +6505,20 @@ pub fn execute_trainer_action(
             tr.sea_idx = 0;
             tr.reveal_map = false;
             tr.rainbo_traffic = false;
-            return Some(("Reset all trainer cheats to vanilla".into(), true));
+            tr.rainbo_peds_on = false;
+            tr.rainbo_outfits_on = false;
+            tr.rainbo_sky_on = false;
+            tr.rainbo_colors_on = false;
+            tr.veh_ice_drift = false;
+            tr.nightvision_on = false;
+            tr.thermal_on = false;
+            tr.wave_survival_on = false;
+            tr.walk_style_idx = 0;
+            reset_trainer_ui_body_fields(tr);
+            return Some((
+                "Reset ALL mods, character swaps, outfits, body morphs & loops to vanilla!".into(),
+                true,
+            ));
         }
 
         // --- Player & Powers ---
@@ -6521,6 +6758,31 @@ pub fn execute_trainer_action(
         }
         CycleVehClass => {
             tr.veh_class_idx = step_idx(tr.veh_class_idx, eng::VEHICLE_CLASSES.len(), delta);
+            tr.veh_page = 0;
+        }
+        CycleVehPage => {
+            let class_name =
+                eng::VEHICLE_CLASSES[tr.veh_class_idx.min(eng::VEHICLE_CLASSES.len() - 1)];
+            let all_vehs = eng::vehicles();
+            let count = if !all_vehs.is_empty() {
+                all_vehs
+                    .iter()
+                    .filter(|v| {
+                        class_name == "All"
+                            || v.category.eq_ignore_ascii_case(class_name)
+                            || v.category
+                                .to_ascii_lowercase()
+                                .contains(&class_name.to_ascii_lowercase())
+                    })
+                    .count()
+            } else {
+                crate::veh_preview::mapped_vehicle_hashes()
+                    .into_iter()
+                    .filter(|&h| eng::names::lookup_vehicle(h).is_some())
+                    .count()
+            };
+            let pages = count.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+            tr.veh_page = step_idx(tr.veh_page, pages, delta);
         }
         SpawnVehicle(hash64) => {
             if let Some(w) = require_attached_or_warn() {
@@ -6805,6 +7067,18 @@ pub fn execute_trainer_action(
         }
         CycleWeaponCat => {
             tr.wep_cat_idx = step_idx(tr.wep_cat_idx, eng::WEAPON_CATEGORIES.len(), delta);
+            tr.wep_page = 0;
+        }
+        CycleWepPage => {
+            let cat_name =
+                eng::WEAPON_CATEGORIES[tr.wep_cat_idx.min(eng::WEAPON_CATEGORIES.len() - 1)];
+            let armory = collect_weapon_armory_entries();
+            let count = armory
+                .iter()
+                .filter(|w| cat_name == "All Weapons" || w.category.eq_ignore_ascii_case(cat_name))
+                .count();
+            let pages = count.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+            tr.wep_page = step_idx(tr.wep_page, pages, delta);
         }
         GiveWeapon(hash32, award_hash32, ammo_award_hash32) => {
             if let Some(w) = require_attached_or_warn() {
@@ -6877,6 +7151,23 @@ pub fn execute_trainer_action(
         CycleAtlasRegion => {
             let cats = atlas_categories(&eng::locations());
             tr.atlas_cat_idx = step_idx(tr.atlas_cat_idx, cats.len(), delta);
+            tr.atlas_page = 0;
+        }
+        CycleAtlasPage => {
+            let locs = eng::locations();
+            let cats = atlas_categories(&locs);
+            let active_cat = cats
+                .get(tr.atlas_cat_idx)
+                .map(String::as_str)
+                .unwrap_or("All Regions");
+            let count = locs
+                .iter()
+                .filter(|l| {
+                    active_cat == "All Regions" || l.category.eq_ignore_ascii_case(active_cat)
+                })
+                .count();
+            let pages = count.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+            tr.atlas_page = step_idx(tr.atlas_page, pages, delta);
         }
         TeleportLocation(idx) => {
             if let Some(w) = require_attached_or_warn() {
@@ -7118,6 +7409,21 @@ pub fn execute_trainer_action(
         }
         CyclePedFilter => {
             tr.ped_filter_idx = step_idx(tr.ped_filter_idx, PED_FILTERS.len(), delta);
+            tr.ped_page = 0;
+        }
+        CyclePedPage => {
+            let all_peds = eng::peds();
+            let count = all_peds
+                .iter()
+                .filter(|p| match tr.ped_filter_idx {
+                    1 => p.category == PedCatalogCategory::Npc,
+                    2 => p.category == PedCatalogCategory::Animal,
+                    3 => p.category == PedCatalogCategory::Player,
+                    _ => true,
+                })
+                .count();
+            let pages = count.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+            tr.ped_page = step_idx(tr.ped_page, pages, delta);
         }
         SpawnPed(hash64) => {
             if let Some(w) = require_attached_or_warn() {
@@ -7188,8 +7494,16 @@ pub fn execute_trainer_action(
             ));
         }
         ResetProtagSwapDefaults => {
+            let had_pswap = eng::protag_swap::has_active_swap();
             eng::protag_swap::reset_both_to_default();
-            return Some(("Reset Lucia & Jason to default protagonists".into(), true));
+            eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
+                restore_default_outfit: !had_pswap,
+            });
+            reset_trainer_ui_body_fields(tr);
+            return Some((
+                "Reset Lucia & Jason, custom outfits & all body morphs to default!".into(),
+                true,
+            ));
         }
         OpenProtagRoster(lead) => {
             tr.protag_roster_lead = lead.min(1);
@@ -9067,16 +9381,15 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            eng::enqueue(MainThreadCmd::ClearPermanentSkinAndRestore);
-            eng::enqueue(MainThreadCmd::RestoreDefaultOutfit);
-            eng::enqueue(MainThreadCmd::ResetBodyMorphs);
-            tr.body_fat = 0.0;
-            tr.body_muscle = 0.0;
-            tr.body_muscle_def = 0.0;
-            tr.body_height_cm = 180;
-            tr.body_scale = 1.0;
-            tr.body_morph_values.clear();
-            return Some(("Restored original character, outfit & physique".into(), true));
+            eng::protag_swap::reset_both_to_default();
+            eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
+                restore_default_outfit: true,
+            });
+            reset_trainer_ui_body_fields(tr);
+            return Some((
+                "Restoring original protagonist, clean outfit & zeroed body morphs...".into(),
+                true,
+            ));
         }
         CycleTrainerAutoloadSlot => {
             let cur = eng::trainer_autoload_slot();

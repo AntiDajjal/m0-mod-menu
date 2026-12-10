@@ -348,6 +348,7 @@ impl LauncherRenderer {
         // 4. Active Content View
         match state.active_tab {
             NavTab::Dashboard => self.draw_dashboard(state, draw_path_text),
+            NavTab::Standalone => self.draw_standalone(state),
             NavTab::Keybinds => self.draw_keybinds(state),
             NavTab::Settings => self.draw_settings(state),
         }
@@ -535,6 +536,7 @@ impl LauncherRenderer {
 
         let items = [
             (NavTab::Dashboard, HitId::NavDashboard, "Dashboard"),
+            (NavTab::Standalone, HitId::NavStandalone, "Standalone"),
             (NavTab::Keybinds, HitId::NavKeybinds, "Keybinds"),
             (NavTab::Settings, HitId::NavSettings, "Settings"),
         ];
@@ -579,6 +581,17 @@ impl LauncherRenderer {
             if *tab == NavTab::Keybinds && state.keys_dirty {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
                 c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, theme::SEMANTIC_WARNING);
+            } else if *tab == NavTab::Standalone
+                && (state.standalone_procs.iter().any(|p| p.is_known_port)
+                    || state.auto_inject_standalone)
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                let dot = if state.standalone_procs.iter().any(|p| p.is_known_port) {
+                    theme::SEMANTIC_SUCCESS
+                } else {
+                    theme::ACCENT_CYAN
+                };
+                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, dot);
             }
         }
 
@@ -738,6 +751,15 @@ impl LauncherRenderer {
                 c.fill_rounded_rect(x + 8, y, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x, y + 8, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x + 8, y + 8, 6, 6, 2, col);
+            }
+            NavTab::Standalone => {
+                // Target reticle + live inject bolt icon
+                c.stroke_rounded_rect(x + 1, y + 1, 12, 12, 6, with_alpha(col, 155));
+                c.fill_rect(x + 6, y - 1, 2, 4, col);
+                c.fill_rect(x + 6, y + 11, 2, 4, col);
+                c.fill_rect(x - 1, y + 6, 4, 2, col);
+                c.fill_rect(x + 11, y + 6, 4, 2, col);
+                c.fill_circle_aa((x + 7) as f32, (y + 7) as f32, 2.3, col);
             }
             NavTab::Keybinds => {
                 // Stylized keycap icon
@@ -1037,8 +1059,18 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::UiReg,
             11,
-            "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini.",
-            theme::TEXT_MUTED,
+            if state.optiscaler_detected.is_some() {
+                "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu)."
+            } else if state.mod_menu_only {
+                "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched)."
+            } else {
+                "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini."
+            },
+            if state.optiscaler_detected.is_some() {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_MUTED
+            },
         );
 
         // =========================================================================
@@ -1060,90 +1092,191 @@ impl LauncherRenderer {
                 left_w,
                 row3_h,
                 theme::RADIUS_CARD,
-                if state.preset_dirty {
+                if state.mod_menu_only {
+                    with_alpha(theme::ACCENT_CYAN, 130)
+                } else if state.preset_dirty {
                     with_alpha(theme::SEMANTIC_WARNING, 130)
                 } else {
                     theme::BORDER_SUBTLE
                 },
             );
         }
+        // Compact 1-click "F4 Only" toggle pill flush-right in the card header
+        let f4_pill_rc = UiRect::new(cx + left_w - 108, row3_y + 7, 96, 22);
+        state.hit_rects.push((f4_pill_rc, HitId::ToggleModMenuOnly));
+        {
+            let hov = state.hover_id == HitId::ToggleModMenuOnly;
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            let (bg, brd) = if state.mod_menu_only {
+                (
+                    with_alpha(theme::ACCENT_CYAN, if hov { 56 } else { 42 }),
+                    with_alpha(theme::ACCENT_CYAN, if hov { 235 } else { 190 }),
+                )
+            } else {
+                (
+                    if hov {
+                        Rgba::new(28, 36, 56, 255)
+                    } else {
+                        theme::SURFACE_WELL
+                    },
+                    if hov {
+                        with_alpha(theme::ACCENT_CYAN, 155)
+                    } else {
+                        theme::BORDER_MEDIUM
+                    },
+                )
+            };
+            c.fill_rounded_rect(f4_pill_rc.x, f4_pill_rc.y, f4_pill_rc.w, f4_pill_rc.h, 11, bg);
+            c.stroke_rounded_rect(f4_pill_rc.x, f4_pill_rc.y, f4_pill_rc.w, f4_pill_rc.h, 11, brd);
+        }
+        let f4_pill_lbl = if state.mod_menu_only {
+            "✓ F4 Only"
+        } else {
+            "F4 Only: OFF"
+        };
+        let f4_lw = self.measure(FontRole::MonoBold, 10, f4_pill_lbl);
+        self.draw_text(
+            f4_pill_rc.x + ((f4_pill_rc.w - f4_lw) / 2).max(4),
+            f4_pill_rc.y + 5,
+            f4_pill_rc.x + f4_pill_rc.w - 4,
+            FontRole::MonoBold,
+            10,
+            f4_pill_lbl,
+            if state.mod_menu_only {
+                theme::ACCENT_CYAN
+            } else {
+                theme::TEXT_SECONDARY
+            },
+        );
+
         self.draw_text(
             cx + 14,
             row3_y + 11,
-            cx + left_w - 14,
+            f4_pill_rc.x - 8,
             FontRole::MonoBold,
             11,
-            if state.preset_dirty {
+            if state.mod_menu_only {
+                "MOD MENU [F4] ONLY"
+            } else if state.preset_dirty {
                 "PERFORMANCE PRESET  •  UNSAVED"
             } else {
                 "PERFORMANCE PRESET"
             },
-            if state.preset_dirty {
+            if state.mod_menu_only {
+                theme::ACCENT_CYAN
+            } else if state.preset_dirty {
                 theme::SEMANTIC_WARNING
             } else {
                 theme::TEXT_MUTED
             },
         );
-        let prev_rc = UiRect::new(cx + 14, row3_y + 34, 28, 32);
-        let name_rc = UiRect::new(cx + 46, row3_y + 34, 198, 32);
-        let next_rc = UiRect::new(cx + 248, row3_y + 34, 28, 32);
-        let apply_rc = UiRect::new(cx + 282, row3_y + 34, 60, 32);
-        state.hit_rects.push((prev_rc, HitId::BtnPresetPrev));
-        state.hit_rects.push((name_rc, HitId::BtnPresetName));
-        state.hit_rects.push((next_rc, HitId::BtnPresetNext));
-        state.hit_rects.push((apply_rc, HitId::BtnPresetApply));
-
-        self.draw_glass_button(
-            prev_rc,
-            "‹",
-            theme::ACCENT_CYAN,
-            state.hover_id == HitId::BtnPresetPrev,
-            state.pressed_id == HitId::BtnPresetPrev,
-        );
-        self.draw_glass_button(
-            name_rc,
-            state.selected_preset.name(),
-            if state.preset_dirty {
-                theme::SEMANTIC_WARNING
-            } else {
-                theme::TEXT_SECONDARY
-            },
-            state.hover_id == HitId::BtnPresetName,
-            state.pressed_id == HitId::BtnPresetName,
-        );
-        self.draw_glass_button(
-            next_rc,
-            "›",
-            theme::ACCENT_CYAN,
-            state.hover_id == HitId::BtnPresetNext,
-            state.pressed_id == HitId::BtnPresetNext,
-        );
-        self.draw_glass_button(
-            apply_rc,
-            if state.preset_dirty { "Apply*" } else { "Apply" },
-            if state.preset_dirty {
-                theme::SEMANTIC_WARNING
-            } else {
-                theme::SEMANTIC_SUCCESS
-            },
-            state.hover_id == HitId::BtnPresetApply,
-            state.pressed_id == HitId::BtnPresetApply,
-        );
-        let summary = state.selected_preset.summary();
-        let sum_px = if self.measure(FontRole::UiReg, 11, summary) > left_w - 28 {
-            10
+        if state.mod_menu_only {
+            let banner_rc = UiRect::new(cx + 14, row3_y + 34, left_w - 28, 34);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    banner_rc.x,
+                    banner_rc.y,
+                    banner_rc.w,
+                    banner_rc.h,
+                    theme::RADIUS_CONTROL,
+                    with_alpha(theme::ACCENT_CYAN, 20),
+                );
+                c.stroke_rounded_rect(
+                    banner_rc.x,
+                    banner_rc.y,
+                    banner_rc.w,
+                    banner_rc.h,
+                    theme::RADIUS_CONTROL,
+                    with_alpha(theme::ACCENT_CYAN, 90),
+                );
+                c.fill_circle_aa(
+                    (banner_rc.x + 14) as f32,
+                    (banner_rc.y + 17) as f32,
+                    3.2,
+                    theme::ACCENT_CYAN,
+                );
+            }
+            self.draw_text(
+                banner_rc.x + 24,
+                banner_rc.y + 10,
+                banner_rc.x + banner_rc.w - 8,
+                FontRole::UiBold,
+                11,
+                "Injects ONLY [F4] Trainer — skips Boost & INI",
+                theme::TEXT_PRIMARY,
+            );
+            self.draw_text(
+                cx + 14,
+                row3_y + 75,
+                cx + left_w - 12,
+                FontRole::UiReg,
+                10,
+                "Keeps [Insert] free for OptiScaler/ReShade • Click pill to switch",
+                theme::TEXT_MUTED,
+            );
         } else {
-            11
-        };
-        self.draw_text(
-            cx + 14,
-            row3_y + 74,
-            cx + left_w - 12,
-            FontRole::UiReg,
-            sum_px,
-            summary,
-            theme::TEXT_MUTED,
-        );
+            let prev_rc = UiRect::new(cx + 14, row3_y + 34, 28, 32);
+            let name_rc = UiRect::new(cx + 46, row3_y + 34, 198, 32);
+            let next_rc = UiRect::new(cx + 248, row3_y + 34, 28, 32);
+            let apply_rc = UiRect::new(cx + 282, row3_y + 34, 60, 32);
+            state.hit_rects.push((prev_rc, HitId::BtnPresetPrev));
+            state.hit_rects.push((name_rc, HitId::BtnPresetName));
+            state.hit_rects.push((next_rc, HitId::BtnPresetNext));
+            state.hit_rects.push((apply_rc, HitId::BtnPresetApply));
+
+            self.draw_glass_button(
+                prev_rc,
+                "‹",
+                theme::ACCENT_CYAN,
+                state.hover_id == HitId::BtnPresetPrev,
+                state.pressed_id == HitId::BtnPresetPrev,
+            );
+            self.draw_glass_button(
+                name_rc,
+                state.selected_preset.name(),
+                if state.preset_dirty {
+                    theme::SEMANTIC_WARNING
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+                state.hover_id == HitId::BtnPresetName,
+                state.pressed_id == HitId::BtnPresetName,
+            );
+            self.draw_glass_button(
+                next_rc,
+                "›",
+                theme::ACCENT_CYAN,
+                state.hover_id == HitId::BtnPresetNext,
+                state.pressed_id == HitId::BtnPresetNext,
+            );
+            self.draw_glass_button(
+                apply_rc,
+                if state.preset_dirty { "Apply*" } else { "Apply" },
+                if state.preset_dirty {
+                    theme::SEMANTIC_WARNING
+                } else {
+                    theme::SEMANTIC_SUCCESS
+                },
+                state.hover_id == HitId::BtnPresetApply,
+                state.pressed_id == HitId::BtnPresetApply,
+            );
+            let summary = state.selected_preset.summary();
+            let sum_px = if self.measure(FontRole::UiReg, 11, summary) > left_w - 28 {
+                10
+            } else {
+                11
+            };
+            self.draw_text(
+                cx + 14,
+                row3_y + 74,
+                cx + left_w - 12,
+                FontRole::UiReg,
+                sum_px,
+                summary,
+                theme::TEXT_MUTED,
+            );
+        }
 
         // Right: Direct Game Launcher Card (Series X / Series S)
         {
@@ -1355,7 +1488,13 @@ impl LauncherRenderer {
 
             let pri_hov = state.hover_id == HitId::BtnInstallPrimary;
             let pri_prs = state.pressed_id == HitId::BtnInstallPrimary;
-            let pri_label = if state.already_installed {
+            let pri_label = if state.mod_menu_only {
+                if state.already_installed {
+                    "UPDATE F4 MOD MENU ONLY"
+                } else {
+                    "INSTALL F4 MOD MENU ONLY"
+                }
+            } else if state.already_installed {
                 "UPDATE M0 MOD MENU"
             } else {
                 "INSTALL M0 MOD MENU"
@@ -1435,6 +1574,11 @@ impl LauncherRenderer {
                         theme::SEMANTIC_DANGER
                     },
                 )
+            } else if state.mod_menu_only {
+                (
+                    "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini).",
+                    theme::ACCENT_CYAN,
+                )
             } else {
                 (foot_hint, theme::TEXT_MUTED)
             };
@@ -1448,6 +1592,535 @@ impl LauncherRenderer {
                 caption_col,
             );
         }
+    }
+
+    fn draw_standalone(&mut self, state: &mut LauncherState) {
+        let pad = 20;
+        let cx = CONTENT_X + pad;
+        let cw = CONTENT_W - pad * 2; // 576px
+
+        self.draw_text(
+            cx,
+            64,
+            cx + cw,
+            FontRole::Title,
+            18,
+            "Standalone Universal Injector",
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            cx,
+            89,
+            cx + cw,
+            FontRole::UiReg,
+            12,
+            "Live-inject [F4] Mod Menu into ANY port (Larp, Darner, Clancy, Victory) — zero dxgi.dll edits.",
+            theme::TEXT_MUTED,
+        );
+
+        // =========================================================================
+        // 1. LIVE TARGET PROCESS SCANNER CARD (y = 112..294, h = 182)
+        // =========================================================================
+        let proc_y = 112;
+        let proc_h = 182;
+        let has_target = !state.standalone_procs.is_empty();
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, proc_y, cw, proc_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(
+                cx,
+                proc_y,
+                cw,
+                proc_h,
+                theme::RADIUS_CARD,
+                if has_target {
+                    with_alpha(theme::ACCENT_CYAN, 115)
+                } else {
+                    theme::BORDER_SUBTLE
+                },
+            );
+            c.fill_rect(cx + 14, proc_y + 142, cw - 28, 1, theme::BORDER_SUBTLE);
+        }
+
+        self.draw_text(
+            cx + 16,
+            proc_y + 12,
+            cx + 290,
+            FontRole::MonoBold,
+            11,
+            "TARGET PROCESS  •  ALL PORTS",
+            theme::TEXT_MUTED,
+        );
+        let scan_rc = UiRect::new(cx + cw - 86, proc_y + 7, 72, 22);
+        state.hit_rects.push((scan_rc, HitId::BtnScanProcesses));
+        self.draw_glass_button(
+            scan_rc,
+            "Refresh",
+            theme::ACCENT_CYAN,
+            state.hover_id == HitId::BtnScanProcesses,
+            state.pressed_id == HitId::BtnScanProcesses,
+        );
+        let status_txt = if has_target {
+            let n = state.standalone_procs.len();
+            format!("● {n} Target{}", if n == 1 { "" } else { "s" })
+        } else {
+            "○ Waiting for game".to_owned()
+        };
+        self.draw_text_right(
+            scan_rc.x - 10,
+            proc_y + 12,
+            cx + 270,
+            FontRole::MonoBold,
+            11,
+            &status_txt,
+            if has_target {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::SEMANTIC_WARNING
+            },
+        );
+
+        let list_y = proc_y + 36;
+        if state.standalone_procs.is_empty() {
+            let empty_rc = UiRect::new(cx + 14, list_y + 6, cw - 28, 86);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    empty_rc.x,
+                    empty_rc.y,
+                    empty_rc.w,
+                    empty_rc.h,
+                    theme::RADIUS_CONTROL,
+                    theme::SURFACE_WELL,
+                );
+                c.stroke_rounded_rect(
+                    empty_rc.x,
+                    empty_rc.y,
+                    empty_rc.w,
+                    empty_rc.h,
+                    theme::RADIUS_CONTROL,
+                    theme::BORDER_SUBTLE,
+                );
+            }
+            let l1 = "Launch Larp, Darner, Clancy, Victory, or any GTA VI port...";
+            let w1 = self.measure(FontRole::UiBold, 13, l1);
+            self.draw_text(
+                empty_rc.x + ((empty_rc.w - w1) / 2).max(12),
+                empty_rc.y + 22,
+                empty_rc.x + empty_rc.w - 12,
+                FontRole::UiBold,
+                13,
+                l1,
+                theme::TEXT_SECONDARY,
+            );
+            let l2 = "Auto-detects any running port every 1.5s — or turn on Show All DX12 Apps below.";
+            let w2 = self.measure(FontRole::UiReg, 11, l2);
+            self.draw_text(
+                empty_rc.x + ((empty_rc.w - w2) / 2).max(12),
+                empty_rc.y + 48,
+                empty_rc.x + empty_rc.w - 12,
+                FontRole::UiReg,
+                11,
+                l2,
+                theme::TEXT_MUTED,
+            );
+        } else {
+            let row_hits = [HitId::ProcRow0, HitId::ProcRow1, HitId::ProcRow2];
+            let sel_pid = state
+                .selected_target()
+                .map(|t| t.pid)
+                .unwrap_or(0);
+            let visible: Vec<_> = state.standalone_procs.iter().take(3).cloned().collect();
+            for (idx, proc_info) in visible.iter().enumerate() {
+                let ry = list_y + idx as i32 * 34;
+                let row_rc = UiRect::new(cx + 14, ry, cw - 28, 30);
+                let hit = row_hits[idx];
+                state.hit_rects.push((row_rc, hit));
+                let selected = proc_info.pid == sel_pid;
+                let hovered = state.hover_id == hit;
+                let tag_col = match proc_info.port_tag {
+                    "DARNER" => theme::ACCENT_CYAN,
+                    "LARP" => theme::ACCENT_VIOLET,
+                    "GTA VI" | "GTA VI PORT" => theme::ACCENT_MAGENTA,
+                    "CLANCY" | "VICTORY" => theme::SEMANTIC_WARNING,
+                    _ => theme::TEXT_SECONDARY,
+                };
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                    c.fill_rounded_rect(
+                        row_rc.x,
+                        row_rc.y,
+                        row_rc.w,
+                        row_rc.h,
+                        theme::RADIUS_CONTROL,
+                        if selected {
+                            with_alpha(theme::ACCENT_CYAN, 24)
+                        } else if hovered {
+                            Rgba::new(26, 32, 48, 255)
+                        } else {
+                            theme::SURFACE_WELL
+                        },
+                    );
+                    c.stroke_rounded_rect(
+                        row_rc.x,
+                        row_rc.y,
+                        row_rc.w,
+                        row_rc.h,
+                        theme::RADIUS_CONTROL,
+                        if selected {
+                            with_alpha(theme::ACCENT_CYAN, 160)
+                        } else if hovered {
+                            theme::BORDER_MEDIUM
+                        } else {
+                            theme::BORDER_SUBTLE
+                        },
+                    );
+                    c.fill_circle_aa(
+                        (row_rc.x + 14) as f32,
+                        (row_rc.y + 15) as f32,
+                        3.5,
+                        if selected {
+                            theme::ACCENT_CYAN
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+                }
+                self.draw_text(
+                    row_rc.x + 26,
+                    row_rc.y + 7,
+                    row_rc.x + 245,
+                    FontRole::MonoBold,
+                    12,
+                    &proc_info.exe_name,
+                    if selected {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                );
+                let pid_txt = format!("PID {}", proc_info.pid);
+                self.draw_text(
+                    row_rc.x + 252,
+                    row_rc.y + 8,
+                    row_rc.x + 340,
+                    FontRole::MonoReg,
+                    11,
+                    &pid_txt,
+                    theme::TEXT_MUTED,
+                );
+                // Port tag pill
+                let tag_w = (self.measure(FontRole::MonoBold, 10, proc_info.port_tag) + 14).max(52);
+                let tag_x = row_rc.x + 346;
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                    c.fill_rounded_rect(
+                        tag_x,
+                        row_rc.y + 6,
+                        tag_w,
+                        18,
+                        9,
+                        with_alpha(tag_col, 28),
+                    );
+                    c.stroke_rounded_rect(
+                        tag_x,
+                        row_rc.y + 6,
+                        tag_w,
+                        18,
+                        9,
+                        with_alpha(tag_col, 110),
+                    );
+                }
+                self.draw_text(
+                    tag_x + 7,
+                    row_rc.y + 9,
+                    tag_x + tag_w - 4,
+                    FontRole::MonoBold,
+                    10,
+                    proc_info.port_tag,
+                    tag_col,
+                );
+                let (st_lbl, st_col) = if proc_info.already_injected {
+                    ("✓ INJECTED", theme::SEMANTIC_SUCCESS)
+                } else if proc_info.access_denied {
+                    ("ADMIN REQ", theme::SEMANTIC_WARNING)
+                } else if !proc_info.has_dx12 {
+                    ("STARTING...", theme::TEXT_MUTED)
+                } else {
+                    ("READY", theme::ACCENT_CYAN)
+                };
+                self.draw_text_right(
+                    row_rc.x + row_rc.w - 12,
+                    row_rc.y + 8,
+                    tag_x + tag_w + 8,
+                    FontRole::MonoBold,
+                    11,
+                    st_lbl,
+                    st_col,
+                );
+            }
+        }
+
+        // Bottom toggle strip inside Card 1 (y = 258..288)
+        let opt_y = proc_y + 149;
+        let auto_rc = UiRect::new(cx + 14, opt_y, 266, 26);
+        let allp_rc = UiRect::new(cx + 296, opt_y, 266, 26);
+        state.hit_rects.push((auto_rc, HitId::ToggleAutoInject));
+        state.hit_rects.push((allp_rc, HitId::ToggleShowAllProcs));
+        for (rc, hit, lbl, anim_t, on_col) in [
+            (
+                auto_rc,
+                HitId::ToggleAutoInject,
+                "Auto-Inject when game starts",
+                state.toggle_auto_inj_t,
+                theme::SEMANTIC_SUCCESS,
+            ),
+            (
+                allp_rc,
+                HitId::ToggleShowAllProcs,
+                "Show all running DX12 apps",
+                state.toggle_all_procs_t,
+                theme::ACCENT_CYAN,
+            ),
+        ] {
+            if state.hover_id == hit {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 6, Rgba::new(255, 255, 255, 8));
+            }
+            self.draw_text(
+                rc.x + 6,
+                rc.y + 6,
+                rc.x + rc.w - 50,
+                FontRole::UiMed,
+                12,
+                lbl,
+                theme::TEXT_SECONDARY,
+            );
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.draw_toggle_switch(rc.x + rc.w - 44, rc.y + 3, 38, 19, anim_t, on_col, 1.0);
+        }
+
+        // =========================================================================
+        // 2. STANDALONE PAYLOAD & PORT MODS EXPORT CARD (y = 304..424, h = 120)
+        // =========================================================================
+        let pay_y = 304;
+        let pay_h = 120;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+            c.stroke_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+        }
+        self.draw_text(
+            cx + 16,
+            pay_y + 11,
+            cx + 360,
+            FontRole::MonoBold,
+            11,
+            "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY",
+            theme::TEXT_MUTED,
+        );
+        self.draw_text_right(
+            cx + cw - 16,
+            pay_y + 11,
+            cx + 360,
+            FontRole::MonoBold,
+            10,
+            if state.custom_dll_path.is_some() {
+                "CUSTOM DLL"
+            } else {
+                "BUILT-IN [F4] ONLY"
+            },
+            if state.custom_dll_path.is_some() {
+                theme::ACCENT_MAGENTA
+            } else {
+                theme::ACCENT_CYAN
+            },
+        );
+
+        let well_rc = UiRect::new(cx + 14, pay_y + 34, cw - 28, 34);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                well_rc.x,
+                well_rc.y,
+                well_rc.w,
+                well_rc.h,
+                theme::RADIUS_CONTROL,
+                theme::SURFACE_WELL,
+            );
+            c.stroke_rounded_rect(
+                well_rc.x,
+                well_rc.y,
+                well_rc.w,
+                well_rc.h,
+                theme::RADIUS_CONTROL,
+                with_alpha(theme::ACCENT_CYAN, 70),
+            );
+            c.fill_circle_aa(
+                (well_rc.x + 14) as f32,
+                (well_rc.y + 17) as f32,
+                3.2,
+                if state.custom_dll_path.is_some() {
+                    theme::ACCENT_MAGENTA
+                } else {
+                    theme::ACCENT_CYAN
+                },
+            );
+        }
+        let pay_desc = if let Some(ref p) = state.custom_dll_path {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("custom.dll");
+            format!("Custom x64 Mod DLL: {name}  ({})", p.display())
+        } else {
+            "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)"
+                .to_owned()
+        };
+        let well_text_max = if state.custom_dll_path.is_some() {
+            well_rc.x + well_rc.w - 94
+        } else {
+            well_rc.x + well_rc.w - 10
+        };
+        self.draw_text(
+            well_rc.x + 24,
+            well_rc.y + 10,
+            well_text_max,
+            FontRole::UiMed,
+            12,
+            &pay_desc,
+            theme::TEXT_PRIMARY,
+        );
+        if state.custom_dll_path.is_some() {
+            let clr_rc = UiRect::new(well_rc.x + well_rc.w - 86, well_rc.y + 5, 80, 24);
+            state.hit_rects.push((clr_rc, HitId::BtnClearCustomDll));
+            self.draw_glass_button(
+                clr_rc,
+                "Use M0",
+                theme::ACCENT_CYAN,
+                state.hover_id == HitId::BtnClearCustomDll,
+                state.pressed_id == HitId::BtnClearCustomDll,
+            );
+        }
+
+        // Secondary buttons row inside Card 2 (y = 380..412)
+        let btn_y = pay_y + 78;
+        let btn_w = (cw - 28 - 10) / 2;
+        let custom_rc = UiRect::new(cx + 14, btn_y, btn_w, 32);
+        let export_rc = UiRect::new(cx + 14 + btn_w + 10, btn_y, btn_w, 32);
+        state.hit_rects.push((custom_rc, HitId::BtnBrowseCustomDll));
+        state.hit_rects.push((export_rc, HitId::BtnExportStandalone));
+        self.draw_glass_button(
+            custom_rc,
+            "Pick Custom .dll / .asi Mod",
+            theme::ACCENT_VIOLET,
+            state.hover_id == HitId::BtnBrowseCustomDll,
+            state.pressed_id == HitId::BtnBrowseCustomDll,
+        );
+        self.draw_glass_button(
+            export_rc,
+            "Export M0ModMenu.dll to Port mods\\",
+            theme::ACCENT_CYAN,
+            state.hover_id == HitId::BtnExportStandalone,
+            state.pressed_id == HitId::BtnExportStandalone,
+        );
+
+        // =========================================================================
+        // 3. PRIMARY LIVE INJECT ACTION DOCK (y = 438..516)
+        // =========================================================================
+        let dock_y = 438;
+        let inj_rc = UiRect::new(cx, dock_y, cw, 48);
+        state.hit_rects.push((inj_rc, HitId::BtnInjectNow));
+        let inj_hov = state.hover_id == HitId::BtnInjectNow;
+        let inj_prs = state.pressed_id == HitId::BtnInjectNow;
+
+        let inj_label = if let Some(target) = state.selected_target() {
+            let exe_up = target.exe_name.to_ascii_uppercase();
+            if let Some(ref custom) = state.custom_dll_path {
+                let dname = custom
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("DLL")
+                    .to_ascii_uppercase();
+                format!("INJECT {dname} INTO {exe_up}")
+            } else if target.already_injected {
+                format!("✓ ALREADY INJECTED IN {exe_up}  (CLICK TO VERIFY)")
+            } else {
+                format!("INJECT M0 [F4] INTO {exe_up}")
+            }
+        } else {
+            "WAITING FOR LARP / DARNER / GTA VI  (CLICK TO SCAN)".to_owned()
+        };
+
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            let bright = if !has_target {
+                0.42
+            } else if inj_prs {
+                0.85
+            } else if inj_hov {
+                1.0
+            } else {
+                0.92
+            };
+            c.fill_rounded_h_gradient_3(
+                inj_rc.x,
+                inj_rc.y,
+                inj_rc.w,
+                inj_rc.h,
+                theme::RADIUS_CONTROL,
+                scale_alpha(theme::ACCENT_CYAN, bright),
+                scale_alpha(theme::ACCENT_VIOLET, bright),
+                scale_alpha(theme::ACCENT_MAGENTA, bright),
+            );
+            if inj_hov {
+                c.stroke_rounded_rect(
+                    inj_rc.x,
+                    inj_rc.y,
+                    inj_rc.w,
+                    inj_rc.h,
+                    theme::RADIUS_CONTROL,
+                    Rgba::new(255, 255, 255, 130),
+                );
+            }
+        }
+        let lbl_px = if self.measure(FontRole::Title, 15, &inj_label) > inj_rc.w - 24 {
+            13
+        } else {
+            15
+        };
+        let plw = self.measure(FontRole::Title, lbl_px, &inj_label);
+        self.draw_text(
+            inj_rc.x + ((inj_rc.w - plw) / 2).max(10),
+            inj_rc.y + (48 - lbl_px) / 2 - 1,
+            inj_rc.x + inj_rc.w - 10,
+            FontRole::Title,
+            lbl_px,
+            &inj_label,
+            Rgba::new(255, 255, 255, 255),
+        );
+
+        let (caption_txt, caption_col) = if let Some((ref msg, ok, _)) = state.status_banner {
+            (
+                msg.as_str(),
+                if ok {
+                    theme::SEMANTIC_SUCCESS
+                } else {
+                    theme::SEMANTIC_DANGER
+                },
+            )
+        } else {
+            (
+                "Works with Larp, Darner, Clancy, Victory & future GTA VI ports. Keeps [Insert] & dxgi.dll untouched.",
+                theme::TEXT_MUTED,
+            )
+        };
+        self.draw_text(
+            cx + 2,
+            dock_y + 58,
+            cx + cw - 2,
+            FontRole::UiReg,
+            11,
+            caption_txt,
+            caption_col,
+        );
     }
 
     fn draw_keybinds(&mut self, state: &mut LauncherState) {
@@ -1484,8 +2157,16 @@ impl LauncherRenderer {
                 HitId::KeyCardMenu,
                 "M0 BOOST MENU",
                 vk_display_name(state.open_vk),
-                "Open / close Boost overlay",
-                theme::ACCENT_CYAN,
+                if state.mod_menu_only {
+                    "Disabled (F4-Only Mode)"
+                } else {
+                    "Open / close Boost overlay"
+                },
+                if state.mod_menu_only {
+                    theme::TEXT_MUTED
+                } else {
+                    theme::ACCENT_CYAN
+                },
             ),
             (
                 2u8,
@@ -1755,27 +2436,38 @@ impl LauncherRenderer {
             theme::TEXT_MUTED,
         );
 
-        // Preferences Card with 3 custom animated Toggle Switches
-        let pref_y = 116;
-        let pref_h = 156;
+        // Preferences Card with 4 custom animated Toggle Switches
+        let pref_y = 114;
+        let pref_h = 170;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
             c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 52, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 104, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 43, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 85, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 127, cw - 32, 1, theme::BORDER_SUBTLE);
         }
 
-        let row1_rc = UiRect::new(cx + 8, pref_y + 4, cw - 16, 44);
-        let row2_rc = UiRect::new(cx + 8, pref_y + 56, cw - 16, 44);
-        let row3_rc = UiRect::new(cx + 8, pref_y + 108, cw - 16, 44);
-        state.hit_rects.push((row1_rc, HitId::ToggleAutoUpdate));
-        state.hit_rects.push((row2_rc, HitId::ToggleAutoInstall));
-        state.hit_rects.push((row3_rc, HitId::TogglePurge));
+        let row1_rc = UiRect::new(cx + 8, pref_y + 3, cw - 16, 39);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 45, cw - 16, 39);
+        let row3_rc = UiRect::new(cx + 8, pref_y + 87, cw - 16, 39);
+        let row4_rc = UiRect::new(cx + 8, pref_y + 129, cw - 16, 39);
+        state.hit_rects.push((row1_rc, HitId::ToggleModMenuOnly));
+        state.hit_rects.push((row2_rc, HitId::ToggleAutoUpdate));
+        state.hit_rects.push((row3_rc, HitId::ToggleAutoInstall));
+        state.hit_rects.push((row4_rc, HitId::TogglePurge));
 
         for (rc, hit, title, desc, anim_t, on_col) in [
             (
                 row1_rc,
+                HitId::ToggleModMenuOnly,
+                "Only inject [F4] Mod Menu (Trainer Only)",
+                "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free.",
+                state.toggle_mod_only_t,
+                theme::ACCENT_CYAN,
+            ),
+            (
+                row2_rc,
                 HitId::ToggleAutoUpdate,
                 "Auto-check GitHub for updates on launch",
                 "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
@@ -1783,7 +2475,7 @@ impl LauncherRenderer {
                 theme::SEMANTIC_SUCCESS,
             ),
             (
-                row2_rc,
+                row3_rc,
                 HitId::ToggleAutoInstall,
                 "Auto-download & install M0 updates (SHA-256 verified)",
                 "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
@@ -1791,7 +2483,7 @@ impl LauncherRenderer {
                 theme::ACCENT_CYAN,
             ),
             (
-                row3_rc,
+                row4_rc,
                 HitId::TogglePurge,
                 "Delete saved M0ModMenu settings when uninstalling",
                 "Also removes M0Config.ini, saved slots, and Protagonist Swap settings.",
@@ -1805,16 +2497,16 @@ impl LauncherRenderer {
             }
             self.draw_text(
                 rc.x + 10,
-                rc.y + 5,
+                rc.y + 4,
                 rc.x + rc.w - 72,
                 FontRole::UiBold,
-                13,
+                12,
                 title,
                 theme::TEXT_PRIMARY,
             );
             self.draw_text(
                 rc.x + 10,
-                rc.y + 24,
+                rc.y + 21,
                 rc.x + rc.w - 72,
                 FontRole::UiReg,
                 11,
@@ -1822,12 +2514,12 @@ impl LauncherRenderer {
                 theme::TEXT_MUTED,
             );
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 11, 44, 22, anim_t, on_col, 1.0);
+            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 9, 44, 21, anim_t, on_col, 1.0);
         }
 
         // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card (available on every GPU!)
-        let info_y = 282;
-        let info_h = 88;
+        let info_y = 294;
+        let info_h = 86;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
@@ -1876,8 +2568,8 @@ impl LauncherRenderer {
             &cfg_display,
             theme::TEXT_MUTED,
         );
-        let btn_y = info_y + 48;
-        let btn_h = 32;
+        let btn_y = info_y + 46;
+        let btn_h = 31;
         let fsr_w = 216;
         let gap = 8;
         let link_w = (cw - 32 - fsr_w - gap * 2) / 2;
@@ -1918,9 +2610,9 @@ impl LauncherRenderer {
         );
 
         // Isolated Red-Tinted Danger Zone Card
-        let dz_y = 380;
-        let dz_h = 128;
-        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 72, 162, 38);
+        let dz_y = 390;
+        let dz_h = 122;
+        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 70, 162, 38);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);

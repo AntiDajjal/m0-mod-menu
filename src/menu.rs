@@ -68,6 +68,22 @@ pub enum DeferredIo {
     InstallGithubUpdateNow,
     OpenReleasePage(String),
     ApplyAmdF10Profile(bool),
+    OptimizeOptiScalerV10(BoostConfig, HardwareProfile),
+    DisableLarpF10Fg,
+}
+
+/// Returns `Some(2..=6)` whenever Larp's native F10 Frame Generation is active (either live in
+/// `settings.ini` / `LARP_FRAME_GENERATION` OR scheduled by the selected F10 picture profile such
+/// as Series X Max RT 4x FG), locking M0's built-in DLSS 5 Frame Gen OFF so double-FG can NEVER run.
+fn larp_fg_lock_multiplier(cfg: &BoostConfig, hw: &HardwareProfile) -> Option<u32> {
+    match injector::live_framegen_state() {
+        injector::LarpFgLiveState::Active(m) if m >= 2 => Some(m),
+        // Live settings.ini explicitly shows Larp F10 FG is OFF -> unlock immediately even if
+        // M0Config.ini still remembers a Series X RT preset (`f10_picture_target=6`)!
+        injector::LarpFgLiveState::ExplicitlyOff | injector::LarpFgLiveState::Active(_) => None,
+        // No settings.ini on disk yet (fresh install / tests): fall back to configured F10 target.
+        injector::LarpFgLiveState::Unknown => cfg.f10_picture_target.expected_larp_fg_mult(cfg, hw),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -350,6 +366,7 @@ pub enum ItemAction {
     ToggleDlss5Stabilizer,
     CycleDlss5FgMult,
     ToggleDlss5FgLite,
+    DisableLarpF10Fg,
     CycleDlss5SplitWipe,
     CycleDlss5HdrMode,
     CycleDlss5ArchSpoof,
@@ -374,6 +391,13 @@ pub enum ItemAction {
     CyclePipelineWaitMs,
     ToggleKeepDrawnPipelines,
     ToggleKeepWorldLoad,
+    ToggleKeepGraphicsPipelines,
+    ToggleQuadPrewarm,
+    ToggleHostFloatFast,
+    ToggleResidencyPriority,
+    CycleWaitSpinUs,
+    ToggleNvapiCvv,
+    ToggleWeatherFix,
     ToggleTextureAtCache,
     ToggleCopyMemo,
     CycleDescriptorStripes,
@@ -397,6 +421,9 @@ pub enum ItemAction {
 
     // Visuals, DLSS, HDR & QoL
     CycleNeuralClarity,
+    ToggleRsAntiBlur,
+    CycleRsMotionSharpness,
+    OptimizeOptiScalerV10,
     CycleDlssPreset,
     CycleShadowReplace,
     ToggleKeepGameTaa,
@@ -692,6 +719,7 @@ impl BoostMenuState {
         hw: HardwareProfile,
         pending_first_boot_tune: bool,
     ) -> Self {
+        let mod_only = cfg.mod_menu_only;
         let show_toast = cfg.auto_open_banner_toast;
         let open_name = vk_display_name(cfg.open_vk);
         let trainer_name = vk_display_name(cfg.trainer_vk);
@@ -708,26 +736,47 @@ impl BoostMenuState {
             open: false,
             cfg,
             hw,
-            submenu: SubmenuId::Main,
+            submenu: if mod_only {
+                SubmenuId::TrainerHome
+            } else {
+                SubmenuId::Main
+            },
             stack: Vec::new(),
             cursor: 0,
             items: Vec::new(),
             dirty_ui: true,
             toast: show_toast.then(|| Toast {
-                text: format!(
-                    "M0 Mod Menu v{}  •  [{}] Menu  •  [{}] Trainer  •  [{}] Waypoint",
-                    env!("CARGO_PKG_VERSION"),
-                    open_name,
-                    trainer_name,
-                    wp_name,
-                ),
+                text: if mod_only {
+                    if wp_name == "Off" {
+                        format!(
+                            "M0 v{} F4 Mod Menu Only  •  [{}] GTA VI Trainer",
+                            env!("CARGO_PKG_VERSION"),
+                            trainer_name,
+                        )
+                    } else {
+                        format!(
+                            "M0 v{} F4 Mod Menu Only  •  [{}] Trainer  •  [{}] Waypoint",
+                            env!("CARGO_PKG_VERSION"),
+                            trainer_name,
+                            wp_name,
+                        )
+                    }
+                } else {
+                    format!(
+                        "M0 Mod Menu v{}  •  [{}] Menu  •  [{}] Trainer  •  [{}] Waypoint",
+                        env!("CARGO_PKG_VERSION"),
+                        open_name,
+                        trainer_name,
+                        wp_name,
+                    )
+                },
                 accent_ok: true,
                 expires_at: Instant::now() + Duration::from_secs(7),
             }),
             last_diag_refresh: Instant::now(),
             slot_saved,
             restart_needed: false,
-            pending_first_boot_tune,
+            pending_first_boot_tune: pending_first_boot_tune && !mod_only,
             trainer: crate::trainer_ui::TrainerUiState::default(),
             ghost_preview_hash: 0,
             wardrobe_preview_target: m0_trainer_engine::wardrobe::WardrobePreviewTarget::None,
@@ -743,6 +792,10 @@ impl BoostMenuState {
     /// Automatically calibrates M0 Mod Menu on first launch (or when user upgrades/swaps GPU
     /// while using the Smart Auto-Tuned profile) once real DXGI GPU/VRAM info arrives.
     pub fn maybe_apply_first_boot_auto_tune(&mut self) -> bool {
+        if self.cfg.mod_menu_only {
+            self.pending_first_boot_tune = false;
+            return false;
+        }
         if self.hw.vram_mb == 0 {
             return false;
         }
@@ -806,6 +859,9 @@ impl BoostMenuState {
     }
 
     pub fn toggle_open(&mut self) {
+        if self.cfg.mod_menu_only {
+            return;
+        }
         if self.open && self.submenu.is_trainer() {
             self.switch_mode_tab(false);
             return;
@@ -817,6 +873,7 @@ impl BoostMenuState {
                 self.stack.clear();
                 self.cursor = 0;
             }
+            injector::invalidate_fg_cache();
             self.refresh_slot_flags();
             self.rebuild_items();
         } else {
@@ -842,6 +899,9 @@ impl BoostMenuState {
     }
 
     pub fn switch_mode_tab(&mut self, to_trainer: bool) {
+        if self.cfg.mod_menu_only && !to_trainer {
+            return;
+        }
         let cur_is_trainer = self.submenu.is_trainer();
         if cur_is_trainer == to_trainer {
             if !self.submenu.is_root() {
@@ -871,7 +931,7 @@ impl BoostMenuState {
     }
 
     pub fn hit_test_mode_tabs(&self, cx: i32, cy: i32) -> Option<bool> {
-        if !self.open || !self.cfg.mouse_nav {
+        if !self.open || !self.cfg.mouse_nav || self.cfg.mod_menu_only {
             return None;
         }
         if cy < TAB_SWITCH_Y - 2 || cy > TAB_SWITCH_Y + TAB_SWITCH_H + 2 {
@@ -1599,6 +1659,13 @@ impl BoostMenuState {
             ItemAction::CycleF10PictureTarget => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.f10_picture_target = self.cfg.f10_picture_target.next(d);
+                if self.cfg.f10_picture_target.enables_larp_fg() && self.cfg.dlss5_fg_mult >= 2 {
+                    self.cfg.dlss5_fg_mult = 0;
+                    self.push_toast(
+                        "Larp F10 FG target selected — DLSS 5 FG auto-locked OFF to prevent double-FG conflict.",
+                        true,
+                    );
+                }
                 self.restart_needed = true;
                 custom_tweaked = true;
                 save_auto = true;
@@ -1657,23 +1724,27 @@ impl BoostMenuState {
                         self.hw.gpu_arch,
                         crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                     );
-                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
+                let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
+                    0
+                } else {
+                    3
+                };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
                 wake_dlss5 = true;
                 save_auto = true;
-                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
                 if is_legacy_nv_no_dlssg {
                     self.push_toast(
                         "Classic Smooth NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
                         true,
                     );
-                } else if f10_fg >= 2 {
+                } else if let Some(f10_fg) = larp_fg_lock {
                     self.push_toast(
-                        format!("Classic Smooth 3x FG ON — Tip: set F10 Frame Gen OFF (now {f10_fg}x) for best pacing!"),
-                        false,
+                        format!("Classic Smooth NR active (DLSS 5 FG locked OFF while Larp {f10_fg}x FG is ON — zero conflict!)"),
+                        true,
                     );
                 } else {
                     self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + 60 Cap + Faithful + Full Quality 3x FG!)", true);
@@ -1688,6 +1759,7 @@ impl BoostMenuState {
                         self.hw.gpu_arch,
                         crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                     );
+                let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
@@ -1695,23 +1767,26 @@ impl BoostMenuState {
                 self.cfg.dlss5_work_scale_pct = 65;
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
-                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
+                    0
+                } else {
+                    3
+                };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
                 wake_dlss5 = true;
                 save_auto = true;
-                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
                 if is_legacy_nv_no_dlssg {
                     self.push_toast(
                         "DLSS 5 Natural NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
                         true,
                     );
-                } else if f10_fg >= 2 {
+                } else if let Some(f10_fg) = larp_fg_lock {
                     self.push_toast(
-                        format!("Natural + 3x FG ON — Tip: turn F10 Frame Gen OFF (now {f10_fg}x) to avoid double-FG!"),
-                        false,
+                        format!("DLSS 5 Natural NR active (DLSS 5 FG locked OFF while Larp {f10_fg}x FG is ON!)"),
+                        true,
                     );
                 } else {
                     self.push_toast("DLSS 5 Natural + Full Quality 3x FG active (DDA 10-bit + 60 Cap!)", true);
@@ -1748,6 +1823,7 @@ impl BoostMenuState {
                         self.hw.gpu_arch,
                         crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                     );
+                let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
@@ -1755,7 +1831,11 @@ impl BoostMenuState {
                 self.cfg.dlss5_work_scale_pct = 75;
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
-                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg { 0 } else { 3 };
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
+                    0
+                } else {
+                    3
+                };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
@@ -1765,6 +1845,11 @@ impl BoostMenuState {
                 if is_legacy_nv_no_dlssg {
                     self.push_toast(
                         "DLSS 5 Cinema HDR NR active (RTX 30/20: DLSS-G Off — pair with Larp F10 FSR FG!)",
+                        true,
+                    );
+                } else if let Some(f10_fg) = larp_fg_lock {
+                    self.push_toast(
+                        format!("DLSS 5 Cinema HDR NR active (DLSS 5 FG locked OFF while Larp {f10_fg}x FG is ON!)"),
                         true,
                     );
                 } else {
@@ -1880,40 +1965,59 @@ impl BoostMenuState {
                 save_auto = true;
             }
             ItemAction::CycleDlss5FgMult => {
-                let d = if delta == 0 { 1 } else { delta };
-                let vals = [0u32, 2, 3, 4, 5, 6];
-                let pos = vals
-                    .iter()
-                    .position(|&v| v == self.cfg.dlss5_fg_mult)
-                    .unwrap_or(0) as i32;
-                self.cfg.dlss5_fg_mult =
-                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
-                wake_dlss5 = true;
-                save_auto = true;
-                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
-                    && matches!(
-                        self.hw.gpu_arch,
-                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
-                    );
-                if self.cfg.dlss5_fg_mult >= 2 && is_legacy_nv_no_dlssg {
+                if let Some(larp_fg) = larp_fg_lock_multiplier(&self.cfg, &self.hw) {
+                    self.cfg.dlss5_fg_mult = 0;
+                    wake_dlss5 = true;
+                    save_auto = true;
                     self.push_toast(
-                        "RTX 30/20 note: DLSS-G requires RTX 40/50 OFA — keep Off & use F10 FSR FG!",
+                        format!(
+                            "Locked: Larp F10 {larp_fg}x Frame Gen is ON — turn Larp FG OFF first to unlock DLSS 5 FG!"
+                        ),
                         false,
                     );
-                } else if self.cfg.dlss5_fg_mult >= 2
-                    && let Some(f10) = injector::active_framegen_multiplier()
-                    && f10 >= 2
-                {
-                    self.push_toast(
-                        format!("Heads-up: Larp F10 FG is {f10}x ON — turn F10 FG OFF to prevent double-FG!"),
-                        false,
-                    );
+                } else {
+                    let d = if delta == 0 { 1 } else { delta };
+                    let vals = [0u32, 2, 3, 4, 5, 6];
+                    let pos = vals
+                        .iter()
+                        .position(|&v| v == self.cfg.dlss5_fg_mult)
+                        .unwrap_or(0) as i32;
+                    self.cfg.dlss5_fg_mult =
+                        vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                    wake_dlss5 = true;
+                    save_auto = true;
+                    let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                        && matches!(
+                            self.hw.gpu_arch,
+                            crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                        );
+                    if self.cfg.dlss5_fg_mult >= 2 && is_legacy_nv_no_dlssg {
+                        self.push_toast(
+                            "RTX 30/20 note: DLSS-G requires RTX 40/50 OFA — keep Off & use F10 FSR FG!",
+                            false,
+                        );
+                    }
                 }
             }
             ItemAction::ToggleDlss5FgLite => {
-                self.cfg.dlss5_fg_lite = !self.cfg.dlss5_fg_lite;
-                wake_dlss5 = true;
-                save_auto = true;
+                if let Some(larp_fg) = larp_fg_lock_multiplier(&self.cfg, &self.hw) {
+                    self.push_toast(
+                        format!(
+                            "Locked while Larp F10 {larp_fg}x Frame Gen is ON — turn Larp FG OFF first!"
+                        ),
+                        false,
+                    );
+                } else {
+                    self.cfg.dlss5_fg_lite = !self.cfg.dlss5_fg_lite;
+                    wake_dlss5 = true;
+                    save_auto = true;
+                }
+            }
+            ItemAction::DisableLarpF10Fg => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                io = DeferredIo::DisableLarpF10Fg;
             }
             ItemAction::CycleDlss5SplitWipe => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -2082,6 +2186,47 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::ToggleKeepGraphicsPipelines => {
+                self.cfg.keep_graphics_pipelines = !self.cfg.keep_graphics_pipelines;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleQuadPrewarm => {
+                self.cfg.quad_prewarm = !self.cfg.quad_prewarm;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleHostFloatFast => {
+                self.cfg.host_float_fast = !self.cfg.host_float_fast;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleResidencyPriority => {
+                self.cfg.residency_priority = !self.cfg.residency_priority;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::CycleWaitSpinUs => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [0u32, 50, 100, 200];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.wait_spin_us)
+                    .unwrap_or(0) as i32;
+                self.cfg.wait_spin_us = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleNvapiCvv => {
+                self.cfg.nvapi_cvv = !self.cfg.nvapi_cvv;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleWeatherFix => {
+                self.cfg.weather_fix = !self.cfg.weather_fix;
+                custom_tweaked = true;
+                save_auto = true;
+            }
             ItemAction::ToggleTextureAtCache => {
                 self.cfg.texture_at_cache = !self.cfg.texture_at_cache;
                 custom_tweaked = true;
@@ -2244,6 +2389,35 @@ impl BoostMenuState {
                 self.cfg.neural_clarity = self.cfg.neural_clarity.next(d);
                 custom_tweaked = true;
                 save_auto = true;
+            }
+            ItemAction::ToggleRsAntiBlur => {
+                self.cfg.rs_anti_blur = !self.cfg.rs_anti_blur;
+                custom_tweaked = true;
+                save_auto = true;
+                let on = self.cfg.rs_anti_blur;
+                self.push_toast(
+                    if on {
+                        "RS Camera Anti-Blur ON (Live Motion-Adaptive Luma RCAS + 0.00ms idle)"
+                    } else {
+                        "RS Camera Anti-Blur OFF"
+                    },
+                    true,
+                );
+            }
+            ItemAction::CycleRsMotionSharpness => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [25u32, 35, 45, 60, 75, 90, 100];
+                let pos = vals
+                    .iter()
+                    .position(|&v| v == self.cfg.rs_motion_sharpness_pct)
+                    .unwrap_or(2) as i32;
+                self.cfg.rs_motion_sharpness_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::OptimizeOptiScalerV10 => {
+                io = DeferredIo::OptimizeOptiScalerV10(self.cfg.clone(), self.hw.clone());
             }
             ItemAction::CycleDlssPreset => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -3465,14 +3639,16 @@ impl BoostMenuState {
 
             SubmenuId::Dlss5Engine => {
                 let ns = neural_engine::snapshot();
-                let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
-                let fg_conflict = c.dlss5_fg_mult >= 2 && f10_fg >= 2;
+                let larp_fg_lock = larp_fg_lock_multiplier(c, hw);
+                let f10_fg = larp_fg_lock.unwrap_or(1);
+                let fg_locked = larp_fg_lock.is_some();
+                let fg_conflict = c.dlss5_fg_mult >= 2 && fg_locked;
                 let is_legacy_nv_no_dlssg = hw.is_nvidia
                     && matches!(
                         hw.gpu_arch,
                         crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                     );
-                let legacy_fg_warn = is_legacy_nv_no_dlssg && c.dlss5_fg_mult >= 2;
+                let legacy_fg_warn = is_legacy_nv_no_dlssg && c.dlss5_fg_mult >= 2 && !fg_locked;
                 let status_val = if !ns.runtime_found {
                     "ADD-ON REQUIRED".to_owned()
                 } else {
@@ -3505,18 +3681,14 @@ impl BoostMenuState {
                         | neural_engine::EnginePhase::Starting
                         | neural_engine::EnginePhase::Reconfiguring
                 );
-                let f10_status_txt = if fg_conflict {
-                    format!("CONFLICT: F10 {}x + NS {}x!", f10_fg, c.dlss5_fg_mult)
+                let f10_status_txt = if fg_locked {
+                    format!("Larp {}x FG ON (NS FG Locked)", f10_fg)
                 } else if legacy_fg_warn {
                     "RTX 30/20: Set NS FG Off".into()
-                } else if is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                    format!("F10 {}x ON (NR Ready)", f10_fg)
                 } else if is_legacy_nv_no_dlssg {
                     "NR Ready (Use F10 FSR FG)".into()
-                } else if f10_fg >= 2 {
-                    format!("F10 {}x ON (NS FG Off)", f10_fg)
                 } else {
-                    "F10 Off (NS FG Ready)".into()
+                    "Larp FG Off (NS FG Unlocked)".into()
                 };
                 let open_key = crate::config::vk_display_name(c.open_vk);
                 let runtime_detail = if let Some(ref dir) = ns.runtime_dir {
@@ -3539,10 +3711,14 @@ impl BoostMenuState {
                     let pos = vals.iter().position(|&v| v == val).unwrap_or(0);
                     pos as f32 / (vals.len() - 1).max(1) as f32
                 };
-                let fg_idx = [0u32, 2, 3, 4, 5, 6]
-                    .iter()
-                    .position(|&v| v == c.dlss5_fg_mult)
-                    .unwrap_or(0);
+                let fg_idx = if fg_locked {
+                    0
+                } else {
+                    [0u32, 2, 3, 4, 5, 6]
+                        .iter()
+                        .position(|&v| v == c.dlss5_fg_mult)
+                        .unwrap_or(0)
+                };
                 let interval_idx = match c.dlss5_nr_interval {
                     2 => 1,
                     3 => 2,
@@ -3671,24 +3847,25 @@ impl BoostMenuState {
                         ),
                     ],
                     // Tab 1: Boost & Frame Gen
-                    1 => vec![
+                    1 => {
+                        let mut tab1 = vec![
                         MenuItem::status(
                             "Frame Gen Sync",
                             f10_status_txt,
                             !fg_conflict && !legacy_fg_warn,
-                            if fg_conflict {
-                                "Conflict: turn Larp F10 Frame Gen OFF"
+                            if fg_locked {
+                                "Clean — DLSS 5 FG auto-locked OFF while Larp F10 FG is active"
                             } else if legacy_fg_warn {
                                 "Requires RTX 40/50 hardware — keep NS FG Off on RTX 30/20"
-                            } else if is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                                "Clean — DLSS 5 NR paired with Larp F10 Frame Gen"
                             } else {
-                                "Clean — no double Frame Gen stacking"
+                                "Clean — Larp F10 Frame Gen is OFF (DLSS 5 FG unlocked)"
                             },
-                            if is_legacy_nv_no_dlssg {
+                            if fg_locked {
+                                "Larp's native HUD-free F10 Frame Generation is active, so built-in DLSS 5 FG is hard-locked OFF to guarantee zero double-FG conflict or blurry pacing."
+                            } else if is_legacy_nv_no_dlssg {
                                 "RTX 30/20 supports DLSS 5 Neural Rendering (set Work Scale 55-65% Boost) — keep NS DLSS-G Off and use Larp F10 FSR FG if needed."
                             } else {
-                                "Use either DLSS 5 3x FG (with F10 FG Off) or Larp F10 FG (with NR Only)."
+                                "Use either DLSS 5 2x-6x FG (with F10 FG Off) or Larp F10 FG (with NR Only)."
                             },
                         ),
                         MenuItem::segmented(
@@ -3729,7 +3906,9 @@ impl BoostMenuState {
                         ),
                         MenuItem::segmented(
                             "DLSS 5 Frame Gen",
-                            if c.dlss5_fg_mult < 2 {
+                            if fg_locked {
+                                format!("LOCKED (Larp {}x)", f10_fg)
+                            } else if c.dlss5_fg_mult < 2 {
                                 "Off".into()
                             } else {
                                 format!("{}x DLSS-G", c.dlss5_fg_mult)
@@ -3738,18 +3917,18 @@ impl BoostMenuState {
                             6,
                             ItemAction::CycleDlss5FgMult,
                             ApplyMode::LiveInstant,
-                            if fg_conflict {
-                                "Conflict: turn Larp F10 Frame Gen OFF"
+                            if fg_locked {
+                                "Locked — turn Larp F10 Frame Gen OFF to unlock DLSS 5 FG"
                             } else if legacy_fg_warn {
                                 "Requires RTX 40/50 hardware — set Off on RTX 30/20 (use F10 FSR FG)"
                             } else if is_legacy_nv_no_dlssg {
                                 "RTX 40/50 only — clean OFF on RTX 30/20 (pair NR with F10 FSR FG)"
-                            } else if f10_fg >= 2 {
-                                "Post-NR DLSS-G 2x-6x (turn F10 FG OFF before enabling)"
                             } else {
                                 "Post-NR DLSS-G 2x-6x ready — Larp Frame Gen is OFF"
                             },
-                            if is_legacy_nv_no_dlssg {
+                            if fg_locked {
+                                "Hard-locked OFF while Larp's native F10 Frame Gen is active so double frame generation can never conflict or smear motion. Turn Larp F10 Frame Gen OFF first to unlock."
+                            } else if is_legacy_nv_no_dlssg {
                                 "DLSS-G requires RTX 40/50 Optical Flow hardware. Keep Off on RTX 30/20 (DLSS 5 NR still works with 55-65% Work Scale!)."
                             } else {
                                 "Generates frames after DLSS 5 NR on a dedicated present queue."
@@ -3757,12 +3936,27 @@ impl BoostMenuState {
                         ),
                         MenuItem::toggle(
                             "FG Lite (Preset C)",
-                            c.dlss5_fg_lite,
+                            !fg_locked && c.dlss5_fg_lite,
                             ItemAction::ToggleDlss5FgLite,
                             ApplyMode::LiveInstant,
-                            "Recommended OFF for Full Quality DLSS-G",
+                            if fg_locked {
+                                "Locked while Larp F10 Frame Gen is active"
+                            } else {
+                                "Recommended OFF for Full Quality DLSS-G"
+                            },
                             "OFF gives cleaner motion; ON uses lighter Preset C blending.",
                         ),
+                        ];
+                        if fg_locked {
+                            tab1.push(MenuItem::action_btn(
+                                "Turn Off Larp F10 FG (Unlock DLSS 5 FG)",
+                                ItemAction::DisableLarpF10Fg,
+                                ApplyMode::SyncSettings,
+                                "Sets F10 frame_generation = off so you can use DLSS 5 FG instead",
+                                "Switches Larp native F10 Frame Gen OFF cleanly so built-in DLSS 5 FG unlocks with zero double-FG conflict.",
+                            ));
+                        }
+                        tab1.extend([
                         MenuItem::segmented(
                             "RTX 40/30 Arch Spoof",
                             c.dlss5_arch_spoof.name(),
@@ -3790,7 +3984,9 @@ impl BoostMenuState {
                             "Live Before / After divider on screen",
                             "Left shows raw Larp; right shows DLSS 5 Neural Rendering.",
                         ),
-                    ],
+                        ]);
+                        tab1
+                    }
                     // Tab 2: Display & HDR
                     2 => vec![
                         MenuItem::segmented(
@@ -4001,15 +4197,85 @@ impl BoostMenuState {
                 ),
             ],
 
-            SubmenuId::EngineSpeedups => vec![
-                MenuItem::toggle(
-                    "Switch Injector",
-                    c.inject_enabled,
-                    ItemAction::ToggleInjectEnabled,
-                    ApplyMode::PreDeviceAuto,
-                    "Applies safe Larp defaults automatically on start",
-                    "Keeps engine switches active even when launching outside scripts.",
-                ),
+            SubmenuId::EngineSpeedups => {
+                let mut items = vec![
+                    MenuItem::toggle(
+                        "Switch Injector",
+                        c.inject_enabled,
+                        ItemAction::ToggleInjectEnabled,
+                        ApplyMode::PreDeviceAuto,
+                        "Applies safe Larp v1.3.1 defaults automatically on start",
+                        "Keeps engine switches active even when launching outside scripts.",
+                    ),
+                    MenuItem::divider("LARP v1.3.1 SPEEDUPS"),
+                ];
+                if !hw.is_amd {
+                    items.push(MenuItem::toggle(
+                        "NVIDIA Host Float Fast",
+                        c.host_float_fast,
+                        ItemAction::ToggleHostFloatFast,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — native FMax/FMin/med3/legacy_mul shader speedup",
+                        "Sets LARP_HOST_FLOAT=1 on NVIDIA GPUs for faster translated shaders.",
+                    ));
+                }
+                items.extend([
+                    MenuItem::toggle(
+                        "WDDM Residency Priority",
+                        c.residency_priority,
+                        ItemAction::ToggleResidencyPriority,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — keeps top mips, RTs & alias heaps hot in VRAM",
+                        "Sets LARP_RESIDENCY_PRIORITY=1 + LARP_RESIDENCY_ALIAS_POOL=1 for smoother 1% lows.",
+                    ),
+                    MenuItem::toggle(
+                        "Keep Graphics PSOs",
+                        c.keep_graphics_pipelines,
+                        ItemAction::ToggleKeepGraphicsPipelines,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — keeps graphics pipelines resident (20+ GB RAM)",
+                        "Sets LARP_KEEP_GRAPHICS_PIPELINES=1 and keep_graphics_pipelines = on in F10.",
+                    ),
+                    MenuItem::toggle(
+                        "Quad Mask Prewarm",
+                        c.quad_prewarm,
+                        ItemAction::ToggleQuadPrewarm,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — prewarms triangle quad masks to cut driving hitches",
+                        "Sets LARP_QUAD_PREWARM=1 so depth-tested triangle variants compile upfront.",
+                    ),
+                    MenuItem::value(
+                        "Wait Spin Polling",
+                        if c.wait_spin_us == 0 {
+                            "Off".into()
+                        } else {
+                            format!("{} us", c.wait_spin_us)
+                        },
+                        ItemAction::CycleWaitSpinUs,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — 50 us cuts Windows thread-wake latency (8+ threads)",
+                        "Sets LARP_WAIT_SPIN_US for non-alertable single-object title waits.",
+                    ),
+                    MenuItem::toggle(
+                        "Weather Stuck Fix (1.0.2.1)",
+                        c.weather_fix,
+                        ItemAction::ToggleWeatherFix,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — clears expired weather holds & stuck weather locks",
+                        "Sets LARP_WEATHER_FIX=1 and weather_fix = on in F10 settings.ini.",
+                    ),
+                ]);
+                if !hw.is_amd {
+                    items.push(MenuItem::toggle(
+                        "NVAPI CPU-Visible VRAM",
+                        c.nvapi_cvv,
+                        ItemAction::ToggleNvapiCvv,
+                        ApplyMode::SyncSettings,
+                        "v1.3.1 — ReBAR CVV for RTX 20 Turing or Windows 10",
+                        "Sets LARP_CVV=1 (only needed when D3D12 GPU_UPLOAD is unavailable).",
+                    ));
+                }
+                items.extend([
                 MenuItem::divider("SHADERS & CPU PIPELINE"),
                 MenuItem::value(
                     "Pipeline Wait Cap",
@@ -4124,7 +4390,9 @@ impl BoostMenuState {
                     "Prevents decoded cache from filling your SSD",
                     "Caps Larp\\cache\\dstorage size (64-128 GB ideal).",
                 ),
-            ],
+                ]);
+                items
+            }
 
             SubmenuId::VramManager => {
                 let t = telemetry::latest();
@@ -4289,18 +4557,44 @@ impl BoostMenuState {
                 } else {
                     "Auto-enables Windows HDR at boot (bypasses Win+Alt+B revert!)"
                 };
+                let opti_st = crate::injector::detect_optiscaler_v10(
+                    &crate::config::resolve_larp_root(),
+                );
                 let mut items = vec![
+                    MenuItem::toggle(
+                        "RS Camera Anti-Blur (RCAS)",
+                        c.rs_anti_blur,
+                        ItemAction::ToggleRsAntiBlur,
+                        ApplyMode::LiveInstant,
+                        "OptiScaler v10 Motion-Adaptive Luma RCAS (0.00ms idle!) + F10 anti-blur",
+                        "Engages 5-tap Luma-Only RCAS ONLY during RS/mouse camera pans, disables double TAA, and clears motion-blur/vignette/film-grain in F10.",
+                    ),
                     MenuItem::value(
-                        "Neural Clarity",
+                        "RS Motion Sharpness",
+                        format!("{}%", c.rs_motion_sharpness_pct),
+                        ItemAction::CycleRsMotionSharpness,
+                        ApplyMode::LiveInstant,
+                        "45% default — raise to 60-75% if fast RS turns still look soft",
+                        "Peak Luma-Only RCAS boost applied dynamically during Right-Stick / mouse camera turns.",
+                    ),
+                    MenuItem::value(
+                        "Neural Clarity (Always-On)",
                         c.neural_clarity.name(),
                         ItemAction::CycleNeuralClarity,
                         ApplyMode::LiveInstant,
-                        if hw.is_amd {
-                            "Live DX12 clarity shader (keep Off with AMDLSS5 / NeuralHub)"
+                        "Recommended Off for max FPS (uses zero-copy native sharpening + RS Anti-Blur)",
+                        "Optional always-on DX12 contrast/clarity pass across SDR & HDR10 (auto-pauses in DLSS 5).",
+                    ),
+                    MenuItem::action_btn(
+                        if opti_st.is_installed() {
+                            "Tune OptiScaler v10 INI [Found]"
                         } else {
-                            "Live DX12 clarity + RT reflections (auto-pauses in DLSS 5)"
+                            "Create Tuned OptiScaler v10 INI"
                         },
-                        "Zero-halo sharpening and contrast across SDR and HDR10.",
+                        ItemAction::OptimizeOptiScalerV10,
+                        ApplyMode::SyncSettings,
+                        "OptiSharpen FP16 + RS MotionSharp + FSRFG Set B + 16x AF + -0.5 MipBias",
+                        "Writes Larp v1.3.1-optimized Larp\\bin\\OptiScaler.ini (keeps RenderPresetOverride=auto & M0 overlays enabled).",
                     ),
                     MenuItem::value(
                         "Upscaler Backend",
@@ -4333,16 +4627,16 @@ impl BoostMenuState {
                         c.dlss_preset.name(),
                         ItemAction::CycleDlssPreset,
                         ApplyMode::SyncSettings,
-                        "M/K = DLSS 4.5/4 Transformer • F/E = fast CNN (RTX 20/30)",
-                        "Selects the NVIDIA NGX Super Resolution preset (F is sharp & lightweight on RTX 20/30).",
+                        "K = sharpest RS motion (Quality/Bal) • M/L = Perf • Auto = OptiScaler",
+                        "Preset K eliminates Preset M's aggressive temporal blur during Right-Stick camera turns.",
                     ));
                     items.push(MenuItem::value(
                         "NVIDIA Shadow Fix",
                         c.nvidia_shadow_replace.name(),
                         ItemAction::CycleShadowReplace,
                         ApplyMode::SyncSettings,
-                        "Auto uses Blackwell -Od sidecar on 616-620 drivers",
-                        "Eliminates blocky shadows without RTX 50 ptxas OOM (v1.1.12).",
+                        "Auto = fast -O3 on 621.47+ & auto -Od ONLY on buggy 616-620 drivers!",
+                        "Never force -Od on 621.47+ — Auto gives full GPU shadow FPS on modern RTX 50 drivers.",
                     ));
                 }
                 items.push(MenuItem::toggle(
@@ -5201,6 +5495,112 @@ mod tests {
             "RTX 40 with F10 FG Off must show calm ready pill, got: {}",
             fg_row_40.impact
         );
+
+        // 4. Series X Max RT profile enables Larp native 4x FG on RTX 50 Blackwell -> MUST auto-zero
+        //    any saved DLSS 5 FG, lock CycleDlss5FgMult + DLSS 5 presets OFF, and expose 1-click unlock!
+        let mut hw50 = HardwareProfile::default();
+        hw50.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+        let mut cfg50 = BoostConfig::for_hardware(&hw50);
+        cfg50.dlss5_fg_mult = 6; // stale 6x DLSS 5 FG from old INI
+        cfg50.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw50);
+        assert_eq!(
+            cfg50.dlss5_fg_mult, 0,
+            "Series X Max RT (4x Larp FG) MUST zero out stale DLSS 5 FG!"
+        );
+        let mut menu50 = BoostMenuState::new(cfg50, hw50);
+        menu50.submenu = SubmenuId::Dlss5Engine;
+        menu50.set_dlss5_tab(1);
+        let fg_idx50 = menu50
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 Frame Gen row");
+        assert!(
+            matches!(
+                &menu50.items[fg_idx50].right,
+                ItemRight::Segmented { text, index: 0, .. } if text.contains("LOCKED (Larp 4x)")
+            ),
+            "Expected LOCKED (Larp 4x), got {:?}",
+            menu50.items[fg_idx50].right
+        );
+        assert!(
+            menu50
+                .items
+                .iter()
+                .any(|i| i.action == ItemAction::DisableLarpF10Fg),
+            "Must offer 1-click Disable Larp F10 FG unlock button while locked"
+        );
+        // Attempting to cycle DLSS 5 FG while locked MUST keep dlss5_fg_mult == 0!
+        menu50.cursor = fg_idx50;
+        let _ = menu50.activate(1);
+        assert_eq!(menu50.cfg.dlss5_fg_mult, 0);
+
+        // Clicking a 1-click DLSS 5 preset while locked MUST keep dlss5_fg_mult == 0 (NR-Only)!
+        menu50.set_dlss5_tab(3);
+        let p_idx50 = menu50
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::ApplyDlss5PostNrFg)
+            .expect("Classic Smooth preset row");
+        menu50.cursor = p_idx50;
+        let _ = menu50.activate(0);
+        assert_eq!(menu50.cfg.dlss5_fg_mult, 0);
+
+        // Switching F10 target to KeepUserCurrent unlocks DLSS 5 FG, then cycling back to an
+        // F10 FG target automatically locks DLSS 5 FG back to 0!
+        menu50.cfg.f10_picture_target = crate::config::F10PictureTarget::KeepUserCurrent;
+        menu50.cfg.dlss5_fg_mult = 4;
+        menu50.cfg.sanitize_guardrails();
+        assert_eq!(menu50.cfg.dlss5_fg_mult, 4);
+        menu50.submenu = SubmenuId::Presets;
+        menu50.rebuild_items();
+        let f10_idx = menu50
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleF10PictureTarget)
+            .expect("F10 Picture Target row");
+        menu50.cursor = f10_idx;
+        let _ = menu50.activate(1);
+        assert!(menu50.cfg.f10_picture_target.enables_larp_fg());
+        assert_eq!(menu50.cfg.dlss5_fg_mult, 0);
+
+        // Live Larp F10 toggle OFF (`LARP_FRAME_GENERATION=off` / `settings.ini frame_generation = off`)
+        // MUST immediately unlock DLSS 5 FG EVEN WHEN `f10_picture_target` is still Series X Max RT!
+        menu50.cfg.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &menu50.hw);
+        unsafe {
+            std::env::set_var("LARP_FRAME_GENERATION", "off");
+        }
+        injector::invalidate_fg_cache();
+        menu50.submenu = SubmenuId::Dlss5Engine;
+        menu50.set_dlss5_tab(1);
+        let fg_idx_unlocked = menu50
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5FgMult)
+            .expect("DLSS 5 FG row");
+        assert!(
+            matches!(
+                &menu50.items[fg_idx_unlocked].right,
+                ItemRight::Segmented { text, .. } if !text.contains("LOCKED")
+            ),
+            "Expected UNLOCKED when live Larp FG is off, got {:?}",
+            menu50.items[fg_idx_unlocked].right
+        );
+        menu50.cursor = fg_idx_unlocked;
+        let _ = menu50.activate(1);
+        assert!(
+            menu50.cfg.dlss5_fg_mult >= 2,
+            "Cycling DLSS 5 FG after turning Larp FG OFF must unlock and enable DLSS 5 FG!"
+        );
+        unsafe {
+            std::env::remove_var("LARP_FRAME_GENERATION");
+        }
+        injector::invalidate_fg_cache();
     }
 
     #[test]
@@ -5677,8 +6077,11 @@ mod tests {
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
     }
 
+    static GLOBAL_TRAINER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn burka_hijab_mode_toggles_cycles_and_mutually_excludes_nudist_city() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use m0_trainer_engine as eng;
         use m0_trainer_engine::hook;
         use m0_trainer_engine::wardrobe;
@@ -5833,6 +6236,7 @@ mod tests {
 
     #[test]
     fn trainer_presets_submenu_capture_and_apply_roundtrip() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use m0_trainer_engine as eng;
         use m0_trainer_engine::hook;
 
@@ -5876,5 +6280,149 @@ mod tests {
         assert!(!eng::is_loop(hook::LOOP_PLAYER_GOD));
         assert!(!eng::is_loop(hook::LOOP_NEVER_WANTED));
         assert!(!eng::is_loop_ex(hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER));
+    }
+
+    #[test]
+    fn spawner_catalogs_paginate_cleanly_without_180_item_truncation() {
+        use crate::trainer_ui::{SPAWNER_PAGE_SIZE, TrainerAction};
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        // 1. World Atlas pagination (names.json has 200+ locations)
+        let _ = m0_trainer_engine::names::reload(&std::path::PathBuf::from("assets/trainer"));
+        menu.submenu = SubmenuId::TrainerTeleport;
+        menu.rebuild_items();
+        let atlas_count = m0_trainer_engine::locations().len();
+        if atlas_count > SPAWNER_PAGE_SIZE {
+            let page_idx = menu
+                .items
+                .iter()
+                .position(|it| it.action == ItemAction::Trainer(TrainerAction::CycleAtlasPage))
+                .expect("World Atlas > 50 spots must show Atlas Page selector");
+            menu.cursor = page_idx;
+            let _ = menu.activate(1);
+            assert_eq!(menu.trainer.atlas_page, 1);
+            let _ = menu.activate(-1);
+            assert_eq!(menu.trainer.atlas_page, 0);
+        }
+
+        // 2. Ped Filter reset clears ped_page back to 0 cleanly
+        menu.submenu = SubmenuId::TrainerPeds;
+        menu.trainer.ped_page = 7;
+        menu.rebuild_items();
+        let filt_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::CyclePedFilter))
+            .expect("TrainerPeds must expose Ped Filter");
+        menu.cursor = filt_idx;
+        let _ = menu.activate(1);
+        assert_eq!(menu.trainer.ped_page, 0);
+    }
+
+    #[test]
+    fn f4_reset_all_mods_resets_loops_swaps_morphs_and_ui_to_vanilla() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::trainer_ui::{TrainerAction, total_active_mods_count};
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+
+        // Turn on a broad mix of mods: loops, Burka Mode, Protagonist Swap (Chase), body morphs,
+        // Rainbomizer, Vision FX, Wave Survival, Walk Style, Gravity & Map Reveal.
+        eng::set_loop(hook::LOOP_PLAYER_GOD, true);
+        eng::set_loop(hook::LOOP_SUPER_RUN, true);
+        eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, true);
+        let chase_idx = eng::protag_swap::roster(1)
+            .iter()
+            .position(|c| c.id == "chase")
+            .expect("chase in roster");
+        let _ = eng::protag_swap::set_character(1, chase_idx);
+        assert!(eng::protag_swap::has_active_swap());
+
+        menu.trainer.body_fat = 0.25;
+        menu.trainer.body_muscle = 0.55;
+        menu.trainer.body_height_cm = 185;
+        menu.trainer.body_morph_values.insert(0xacc9_e540, 0.45);
+        menu.trainer.rainbo_traffic = true;
+        menu.trainer.rainbo_peds_on = true;
+        menu.trainer.rainbo_sky_on = true;
+        menu.trainer.nightvision_on = true;
+        menu.trainer.wave_survival_on = true;
+        menu.trainer.walk_style_idx = 3;
+        menu.trainer.gravity_idx = 2;
+        menu.trainer.reveal_map = true;
+        assert!(total_active_mods_count(&menu.trainer) >= 10);
+
+        menu.rebuild_items();
+        let reset_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::ResetAllVanilla))
+            .expect("F4 TrainerHome must expose Reset All Mods");
+        assert_eq!(menu.items[reset_idx].label, "Reset All Mods");
+
+        menu.cursor = reset_idx;
+        let _ = menu.activate(0);
+
+        // Verify EVERY mod, swap, morph & UI toggle returned cleanly to stock vanilla!
+        assert_eq!(hook::active_loop_mask(), 0);
+        assert_eq!(hook::active_loop_mask_ex(), 0);
+        assert!(!eng::protag_swap::has_active_swap());
+        assert_eq!(eng::protag_swap::character(1).id, "jason");
+        assert_eq!(eng::protag_swap::wardrobe(1), eng::protag_swap::Wardrobe::On);
+        assert_eq!(menu.trainer.body_fat, 0.0);
+        assert_eq!(menu.trainer.body_muscle, 0.0);
+        assert_eq!(menu.trainer.body_height_cm, 180);
+        assert!(menu.trainer.body_morph_values.is_empty());
+        assert!(!menu.trainer.rainbo_traffic);
+        assert!(!menu.trainer.rainbo_peds_on);
+        assert!(!menu.trainer.rainbo_sky_on);
+        assert!(!menu.trainer.nightvision_on);
+        assert!(!menu.trainer.wave_survival_on);
+        assert_eq!(menu.trainer.walk_style_idx, 0);
+        assert_eq!(menu.trainer.gravity_idx, 0);
+        assert!(!menu.trainer.reveal_map);
+        assert_eq!(total_active_mods_count(&menu.trainer), 0);
+    }
+
+    #[test]
+    fn f4_mod_menu_only_blocks_boost_and_insert_while_keeping_trainer_active() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("NVIDIA GeForce RTX 4070 Ti".into(), 12_288);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.mod_menu_only = true;
+        cfg.hud_enabled = true;
+
+        let mut menu = BoostMenuState::new_with_boot_flag(cfg, hw, true);
+        assert!(!menu.open);
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+        assert!(!menu.pending_first_boot_tune);
+        assert!(!menu.maybe_apply_first_boot_auto_tune());
+
+        // [Insert] toggle_open must be completely ignored in F4-Only mode
+        menu.toggle_open();
+        assert!(!menu.open);
+
+        // [F4] toggle_trainer opens TrainerHome cleanly
+        menu.toggle_trainer();
+        assert!(menu.open);
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // Tab / mode switch to Boost & mouse clicks on header tabs must be blocked
+        menu.switch_mode_tab(false);
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+        assert_eq!(menu.hit_test_mode_tabs(TAB_SWITCH_X + 10, TAB_SWITCH_Y + 10), None);
+
+        // Pressing [F4] again closes Trainer cleanly
+        menu.toggle_trainer();
+        assert!(!menu.open);
     }
 }

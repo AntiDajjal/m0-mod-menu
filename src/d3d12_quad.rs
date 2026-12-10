@@ -379,7 +379,36 @@ float luma2020(float3 c) {
     return dot(c, float3(0.2627, 0.6780, 0.0593));
 }
 
-// SDR 8-bit backbuffer clarity pass (~0.2 ms)
+// OptiScaler v10 / AMD FidelityFX RCAS-inspired Luma-Only adaptive sharpener:
+// - Sharpens luminance ONLY -> zero chroma fringing on neon signs, hair & car edges during RS pans!
+// - Contrast-adaptive negative lobe clamped to neighborhood min/max -> zero halos & zero fireflies!
+float3 rcas_luma_01(float3 c, float3 n, float3 s, float3 e, float3 w, float3 lumaW, float sharpness) {
+    float lC = dot(c, lumaW);
+    float lN = dot(n, lumaW);
+    float lS = dot(s, lumaW);
+    float lE = dot(e, lumaW);
+    float lW = dot(w, lumaW);
+
+    float mnN = min(min(lN, lS), min(lE, lW));
+    float mxN = max(max(lN, lS), max(lE, lW));
+    float minL = min(lC, mnN);
+    float maxL = max(lC, mxN);
+
+    float ampMin = minL / max(4.0 * maxL, 1e-4);
+    float ampMax = (1.0 - maxL) / max(4.0 * (1.0 - minL), 1e-4);
+    float peak = -rcp(lerp(8.0, 5.1, saturate(sharpness)));
+    float lobe = max(-min(ampMin, ampMax), peak) * saturate(sharpness);
+
+    float lSharp = (lC + lobe * (lN + lS + lE + lW)) * rcp(1.0 + 4.0 * lobe);
+    lSharp = clamp(lSharp, minL, maxL);
+
+    // Protect near-black floor from amplifying dark noise while keeping edges razor crisp.
+    float darkProtect = smoothstep(0.012, 0.060, lC);
+    float ratio = lerp(1.0, lSharp / max(lC, 1e-4), darkProtect);
+    return saturate(c * ratio);
+}
+
+// SDR 8-bit backbuffer clarity + Motion-Adaptive Luma RCAS pass (~0.07ms 5-tap RS fast path)
 float4 PSMainClaritySdr(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -393,11 +422,14 @@ float4 PSMainClaritySdr(VSOut i) : SV_Target {
     float3 e = gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb;
     float3 w = gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb;
 
-    // 1. Range-clamped zero-overshoot detail filter (zero halos/ringing!)
-    float3 low  = min(c, min(min(n, s), min(e, w)));
-    float3 high = max(c, max(max(n, s), max(e, w)));
-    float3 detail = c - (n + s + e + w) * 0.25;
-    float3 rgb = clamp(c + gSharpen * detail, low, high);
+    // 1. OptiScaler v10-style Luma-Only RCAS (zero chroma shift, zero halos, crisp RS camera pans!)
+    float3 rgb = rcas_luma_01(c, n, s, e, w, float3(0.2126, 0.7152, 0.0722), gSharpen);
+
+    // Ultra-fast 5-tap early exit when running RS Camera Anti-Blur alone (skips 4 wide taps + grading!)
+    [branch]
+    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+        return float4(rgb, center.a);
+    }
 
     // 2. Wide 2px local-structure micro-contrast + RT specular highlight preservation
     float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
@@ -430,7 +462,7 @@ float4 PSMainClaritySdr(VSOut i) : SV_Target {
     return float4(rgb, center.a);
 }
 
-// HDR10 ST.2084 PQ Rec.2020 RT-aware clarity pass (PQ is already perceptually uniform!)
+// HDR10 ST.2084 PQ Rec.2020 RT-aware clarity + Motion-Adaptive Luma RCAS pass
 float4 PSMainClarityHdr10(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -444,10 +476,12 @@ float4 PSMainClarityHdr10(VSOut i) : SV_Target {
     float3 e = gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb;
     float3 w = gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb;
 
-    float3 low  = min(c, min(min(n, s), min(e, w)));
-    float3 high = max(c, max(max(n, s), max(e, w)));
-    float3 detail = c - (n + s + e + w) * 0.25;
-    float3 rgb = clamp(c + (gSharpen * 0.85) * detail, low, high);
+    float3 rgb = rcas_luma_01(c, n, s, e, w, float3(0.2627, 0.6780, 0.0593), gSharpen * 0.90);
+
+    [branch]
+    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+        return float4(rgb, center.a);
+    }
 
     float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
     float3 ne = gSrc.Load(int3(clamp(p + int2( 2, -2), int2(0, 0), hi), 0)).rgb;
@@ -477,7 +511,7 @@ float4 PSMainClarityHdr10(VSOut i) : SV_Target {
     return float4(rgb, center.a);
 }
 
-// scRGB linear FP16 clarity pass (compresses via perceptual sqrt -> clarity -> square back)
+// scRGB linear FP16 clarity + Motion-Adaptive Luma RCAS pass
 float4 PSMainClarityScRgb(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -491,15 +525,31 @@ float4 PSMainClarityScRgb(VSOut i) : SV_Target {
     float3 e = sqrt(max(gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb, 0.0));
     float3 w = sqrt(max(gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb, 0.0));
 
-    float3 low  = min(c, min(min(n, s), min(e, w)));
-    float3 high = max(c, max(max(n, s), max(e, w)));
-    float3 detail = c - (n + s + e + w) * 0.25;
-    float3 rgb = clamp(c + (gSharpen * 0.85) * detail, low, high);
+    float lC = luma709(c);
+    float lN = luma709(n);
+    float lS = luma709(s);
+    float lE = luma709(e);
+    float lW = luma709(w);
+    float minL = min(lC, min(min(lN, lS), min(lE, lW)));
+    float maxL = max(lC, max(max(lN, lS), max(lE, lW)));
+    float ceiling = max(maxL, 1.0);
+    float ampMin = minL / max(4.0 * maxL, 1e-4);
+    float ampMax = (ceiling - maxL) / max(4.0 * (ceiling - minL), 1e-4);
+    float peak = -rcp(lerp(8.0, 5.1, saturate(gSharpen * 0.90)));
+    float lobe = max(-min(ampMin, ampMax), peak) * saturate(gSharpen * 0.90);
+    float lSharp = clamp((lC + lobe * (lN + lS + lE + lW)) * rcp(1.0 + 4.0 * lobe), minL, maxL);
+    float ratio = lerp(1.0, lSharp / max(lC, 1e-4), smoothstep(0.02, 0.08, lC));
+    float3 rgb = max(c * ratio, 0.0);
 
-    float lC = luma709(rgb);
+    [branch]
+    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+        return float4(rgb * rgb, center.a);
+    }
+
+    float lCur = luma709(rgb);
     float lAvg = luma709((n + s + e + w) * 0.25);
-    float protect = smoothstep(0.04, 0.16, lC) * smoothstep(3.0, 1.5, lC);
-    float micro = clamp((lC - lAvg) * gLocalContrast * 1.6 * protect, -0.08, 0.09);
+    float protect = smoothstep(0.04, 0.16, lCur) * smoothstep(3.0, 1.5, lCur);
+    float micro = clamp((lCur - lAvg) * gLocalContrast * 1.6 * protect, -0.08, 0.09);
     rgb = max(rgb * (1.0 + micro), 0.0);
 
     return float4(rgb * rgb, center.a);

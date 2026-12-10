@@ -446,7 +446,7 @@ impl BoostRenderer {
         }
 
         let mut hud_bottom_right_top = None;
-        if state.cfg.hud_enabled {
+        if state.cfg.hud_enabled && !state.cfg.mod_menu_only {
             let mut hud_dirty = DirtyRect::empty();
             hud_bottom_right_top = self.draw_telemetry_hud(state, &vg, &mut hud_dirty);
             if !hud_dirty.is_empty() {
@@ -689,89 +689,127 @@ impl BoostRenderer {
             );
         }
 
-        // Animated segmented pill toggle: [ BOOST | TRAINER ]
+        // Animated segmented pill toggle: [ BOOST | TRAINER ] (or single [ F4 MOD MENU ] pill in F4-Only mode)
         let tab_y = TAB_SWITCH_Y + slide_y;
-        let tab_t = self.anim.mode_tab.cur.clamp(0.0, 1.0);
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
-            c.fill_rounded_rect(
-                TAB_SWITCH_X,
-                tab_y,
-                TAB_SWITCH_W,
-                TAB_SWITCH_H,
-                13,
-                scale_alpha(theme::SURFACE_WELL, alpha_mul),
-            );
-            c.stroke_rounded_rect(
-                TAB_SWITCH_X,
-                tab_y,
-                TAB_SWITCH_W,
-                TAB_SWITCH_H,
-                13,
-                scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
-            );
-            // Animated sliding active capsule
-            let pill_x = TAB_SWITCH_X as f32 + 2.0 + (TAB_BOOST_W as f32 - 2.0) * tab_t;
-            let pill_w =
-                (TAB_BOOST_W as f32 - 2.0) + ((TAB_TRAINER_W - TAB_BOOST_W) as f32) * tab_t;
-            c.fill_rounded_rect(
-                pill_x.round() as i32,
-                tab_y + 2,
-                pill_w.round() as i32,
-                TAB_SWITCH_H - 4,
+        if state.cfg.mod_menu_only {
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    TAB_SWITCH_X,
+                    tab_y,
+                    TAB_SWITCH_W,
+                    TAB_SWITCH_H,
+                    13,
+                    scale_alpha(with_alpha(vg.accent, 34), alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    TAB_SWITCH_X,
+                    tab_y,
+                    TAB_SWITCH_W,
+                    TAB_SWITCH_H,
+                    13,
+                    scale_alpha(with_alpha(vg.accent, 145), alpha_mul),
+                );
+            }
+            let badge_txt = if tr_st.active_cheats > 0 {
+                format!("F4 ONLY • {} ON", tr_st.active_cheats)
+            } else {
+                "F4 MOD MENU ONLY".to_owned()
+            };
+            let bw = self.measure_width(FontKind::MonoBold, 11, &badge_txt);
+            self.draw_text_clipped(
+                TAB_SWITCH_X + ((TAB_SWITCH_W - bw) / 2).max(6),
+                tab_y + 6,
+                TAB_SWITCH_X + TAB_SWITCH_W - 4,
+                FontKind::MonoBold,
                 11,
-                scale_alpha(with_alpha(vg.accent, 38), alpha_mul),
+                &badge_txt,
+                scale_alpha(vg.accent, alpha_mul),
+                false,
             );
-            c.stroke_rounded_rect(
-                pill_x.round() as i32,
-                tab_y + 2,
-                pill_w.round() as i32,
-                TAB_SWITCH_H - 4,
+        } else {
+            let tab_t = self.anim.mode_tab.cur.clamp(0.0, 1.0);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                c.fill_rounded_rect(
+                    TAB_SWITCH_X,
+                    tab_y,
+                    TAB_SWITCH_W,
+                    TAB_SWITCH_H,
+                    13,
+                    scale_alpha(theme::SURFACE_WELL, alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    TAB_SWITCH_X,
+                    tab_y,
+                    TAB_SWITCH_W,
+                    TAB_SWITCH_H,
+                    13,
+                    scale_alpha(theme::BORDER_MEDIUM, alpha_mul),
+                );
+                // Animated sliding active capsule
+                let pill_x = TAB_SWITCH_X as f32 + 2.0 + (TAB_BOOST_W as f32 - 2.0) * tab_t;
+                let pill_w =
+                    (TAB_BOOST_W as f32 - 2.0) + ((TAB_TRAINER_W - TAB_BOOST_W) as f32) * tab_t;
+                c.fill_rounded_rect(
+                    pill_x.round() as i32,
+                    tab_y + 2,
+                    pill_w.round() as i32,
+                    TAB_SWITCH_H - 4,
+                    11,
+                    scale_alpha(with_alpha(vg.accent, 38), alpha_mul),
+                );
+                c.stroke_rounded_rect(
+                    pill_x.round() as i32,
+                    tab_y + 2,
+                    pill_w.round() as i32,
+                    TAB_SWITCH_H - 4,
+                    11,
+                    scale_alpha(with_alpha(vg.accent, 145), alpha_mul),
+                );
+            }
+            let boost_tab_txt = i18n::tab_boost_label(lang);
+            let btw = self.measure_width(FontKind::MonoBold, 11, boost_tab_txt);
+            self.draw_text_clipped(
+                TAB_SWITCH_X + ((TAB_BOOST_W - btw) / 2).max(4),
+                tab_y + 6,
+                TAB_SWITCH_X + TAB_BOOST_W - 2,
+                FontKind::MonoBold,
                 11,
-                scale_alpha(with_alpha(vg.accent, 145), alpha_mul),
+                boost_tab_txt,
+                scale_alpha(
+                    if !is_trainer {
+                        vg.accent
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    alpha_mul,
+                ),
+                false,
+            );
+            let trainer_tab_txt = i18n::tab_trainer_label(tr_st.active_cheats, lang);
+            let ttw = self.measure_width(FontKind::MonoBold, 11, &trainer_tab_txt);
+            let tx = TAB_SWITCH_X + TAB_BOOST_W;
+            self.draw_text_clipped(
+                tx + ((TAB_TRAINER_W - ttw) / 2).max(4),
+                tab_y + 6,
+                tx + TAB_TRAINER_W - 2,
+                FontKind::MonoBold,
+                11,
+                &trainer_tab_txt,
+                scale_alpha(
+                    if is_trainer {
+                        vg.accent
+                    } else if tr_st.active_cheats > 0 {
+                        theme::SEMANTIC_SUCCESS
+                    } else {
+                        theme::TEXT_MUTED
+                    },
+                    alpha_mul,
+                ),
+                false,
             );
         }
-        let boost_tab_txt = i18n::tab_boost_label(lang);
-        let btw = self.measure_width(FontKind::MonoBold, 11, boost_tab_txt);
-        self.draw_text_clipped(
-            TAB_SWITCH_X + ((TAB_BOOST_W - btw) / 2).max(4),
-            tab_y + 6,
-            TAB_SWITCH_X + TAB_BOOST_W - 2,
-            FontKind::MonoBold,
-            11,
-            boost_tab_txt,
-            scale_alpha(
-                if !is_trainer {
-                    vg.accent
-                } else {
-                    theme::TEXT_MUTED
-                },
-                alpha_mul,
-            ),
-            false,
-        );
-        let trainer_tab_txt = i18n::tab_trainer_label(tr_st.active_cheats, lang);
-        let ttw = self.measure_width(FontKind::MonoBold, 11, &trainer_tab_txt);
-        let tx = TAB_SWITCH_X + TAB_BOOST_W;
-        self.draw_text_clipped(
-            tx + ((TAB_TRAINER_W - ttw) / 2).max(4),
-            tab_y + 6,
-            tx + TAB_TRAINER_W - 2,
-            FontKind::MonoBold,
-            11,
-            &trainer_tab_txt,
-            scale_alpha(
-                if is_trainer {
-                    vg.accent
-                } else if tr_st.active_cheats > 0 {
-                    theme::SEMANTIC_SUCCESS
-                } else {
-                    theme::TEXT_MUTED
-                },
-                alpha_mul,
-            ),
-            false,
-        );
 
         // Right interactive preset/status chip (`AUTO-TUNED` / `RESTART` / `LIVE`)
         let chip_y = PRESET_CHIP_Y + slide_y;
@@ -1398,7 +1436,24 @@ impl BoostRenderer {
         // 6. Minimalist Frosted Footer Bar with Miniature Keycap Badges
         let open_k = crate::config::vk_display_name(state.cfg.open_vk);
         let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
-        let hints: [(&str, &str); 4] = if lang == Language::Turkish {
+        let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
+        let hints: [(&str, &str); 4] = if state.cfg.mod_menu_only {
+            if lang == Language::Turkish {
+                [
+                    (tr_k, "Trainer"),
+                    (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "Seç" } else { "WP" }),
+                    ("↑↓", "Gez"),
+                    ("RMB", "Geri"),
+                ]
+            } else {
+                [
+                    (tr_k, "Trainer"),
+                    (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "Select" } else { "WP" }),
+                    ("↑↓", "Nav"),
+                    ("RMB", "Back"),
+                ]
+            }
+        } else if lang == Language::Turkish {
             [
                 (open_k, "Boost"),
                 (tr_k, "Trainer"),
@@ -2328,7 +2383,7 @@ impl BoostRenderer {
                 t.fps,
                 t.frame_ms,
                 f10_fg,
-                state.cfg.dlss5_fg_mult,
+                crate::neural_engine::effective_dlss5_fg_mult(state.cfg.dlss5_fg_mult, f10_fg),
                 &ns_live,
             );
             let perf_line = match disp.fg_source {
@@ -2412,7 +2467,7 @@ impl BoostRenderer {
             t.fps,
             t.frame_ms,
             fg_mult,
-            state.cfg.dlss5_fg_mult,
+            crate::neural_engine::effective_dlss5_fg_mult(state.cfg.dlss5_fg_mult, fg_mult),
             &ns,
         );
         let base_fps = disp.base_fps;

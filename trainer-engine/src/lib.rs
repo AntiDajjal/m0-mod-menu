@@ -182,7 +182,10 @@ pub fn custom_char_packs() -> Vec<custom_chars::CustomCharPack> {
         *g = Some(discovered.clone());
         return discovered;
     }
-    vec![custom_chars::builtin_arthur_morgan_pack()]
+    vec![
+        custom_chars::builtin_arthur_morgan_pack(),
+        custom_chars::builtin_furverts_pack(),
+    ]
 }
 
 /// Rescans disk character pack directories (`M0ModMenu\characters\`, `<game_root>\characters\`, etc.)
@@ -947,6 +950,9 @@ pub fn sync_gamepad(buttons: u32, lt: u8, rt: u8, lx: f32, ly: f32) {
 }
 
 pub fn reset_all_to_vanilla() {
+    let had_pswap = protag_swap::has_active_swap();
+    protag_swap::reset_both_to_default();
+    hook::set_reset_vanilla_restore_outfit(!had_pswap);
     hook::set_loop_mask(0);
     hook::set_loop_mask_ex(0);
     hook::set_fun_gun_mode(0);

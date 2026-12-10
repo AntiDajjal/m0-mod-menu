@@ -28,8 +28,9 @@ pub const PATH_EDIT_H: i32 = 26;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
     Dashboard = 0,
-    Keybinds = 1,
-    Settings = 2,
+    Standalone = 1,
+    Keybinds = 2,
+    Settings = 3,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub enum HitId {
     BtnClose,
     BtnUpdatePill,
     NavDashboard,
+    NavStandalone,
     NavKeybinds,
     NavSettings,
     BtnSupportCreator,
@@ -94,6 +96,7 @@ pub enum HitId {
     KeyCardTrainer,
     KeyCardWaypoint,
     BtnSaveKeys,
+    ToggleModMenuOnly,
     ToggleAutoUpdate,
     ToggleAutoInstall,
     TogglePurge,
@@ -103,6 +106,16 @@ pub enum HitId {
     ModalConfirmUninstall,
     DrawerCopyLog,
     DrawerClose,
+    BtnScanProcesses,
+    ToggleAutoInject,
+    ToggleShowAllProcs,
+    ProcRow0,
+    ProcRow1,
+    ProcRow2,
+    BtnBrowseCustomDll,
+    BtnClearCustomDll,
+    BtnExportStandalone,
+    BtnInjectNow,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -175,6 +188,7 @@ pub struct LauncherState {
     pub larp_path_text: String,
     pub path_valid: bool,
     pub already_installed: bool,
+    pub optiscaler_detected: Option<String>,
     pub dlss5_ready: bool,
     pub fsr_latest_ready: bool,
     pub amd_nr_backend: m0_mod_menu::amd_support::AmdNeuralBackend,
@@ -183,6 +197,7 @@ pub struct LauncherState {
     pub waypoint_vk: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
+    pub mod_menu_only: bool,
     pub purge_on_uninstall: bool,
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
@@ -204,13 +219,24 @@ pub struct LauncherState {
     /// Temporary launch/action banner shown cleanly in the dashboard footer caption.
     pub status_banner: Option<(String, bool, Instant)>,
 
+    // Universal Standalone Mod Injector state (Larp, Darner, Clancy, Victory & any GTA VI port)
+    pub standalone_procs: Vec<ops::TargetProcess>,
+    pub selected_pid: Option<u32>,
+    pub auto_inject_standalone: bool,
+    pub show_all_procs: bool,
+    pub custom_dll_path: Option<PathBuf>,
+    pub auto_injected_pids: Vec<u32>,
+
     // Smooth exponential-damped animation channels (60Hz / 144Hz / 300Hz invariant)
     pub nav_pill_y: f32,
     pub drawer_t: f32,
     pub modal_t: f32,
     pub toggle_upd_t: f32,
     pub toggle_auto_inst_t: f32,
+    pub toggle_mod_only_t: f32,
     pub toggle_purge_t: f32,
+    pub toggle_auto_inj_t: f32,
+    pub toggle_all_procs_t: f32,
     pub dl_progress_t: f32,
     pub anim_clock: f32,
     pub last_tick: Instant,
@@ -232,6 +258,9 @@ impl LauncherState {
             .unwrap_or_default();
         let path_valid = initial_dir.is_some();
         let already_installed = initial_dir.as_deref().is_some_and(ops::is_m0_installed);
+        let optiscaler_detected = initial_dir
+            .as_deref()
+            .and_then(ops::detect_optiscaler_in_larp);
         let dlss5_ready = initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
         let fsr_latest_ready = initial_dir.as_deref().is_some_and(ops::is_fsr_latest_installed);
         let amd_nr_backend = initial_dir
@@ -247,6 +276,7 @@ impl LauncherState {
             larp_path_text,
             path_valid,
             already_installed,
+            optiscaler_detected,
             dlss5_ready,
             fsr_latest_ready,
             amd_nr_backend,
@@ -255,6 +285,7 @@ impl LauncherState {
             waypoint_vk: initial_hk.waypoint_vk,
             auto_check_updates: initial_hk.auto_check_updates,
             auto_install_updates: initial_hk.auto_install_updates,
+            mod_menu_only: initial_hk.mod_menu_only,
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -273,12 +304,21 @@ impl LauncherState {
             dropzone_hover: false,
             copied_log_until: None,
             status_banner: None,
+            standalone_procs: Vec::new(),
+            selected_pid: None,
+            auto_inject_standalone: false,
+            show_all_procs: false,
+            custom_dll_path: None,
+            auto_injected_pids: Vec::new(),
             nav_pill_y: 0.0,
             drawer_t: 0.0,
             modal_t: 0.0,
             toggle_upd_t: if initial_hk.auto_check_updates { 1.0 } else { 0.0 },
             toggle_auto_inst_t: if initial_hk.auto_install_updates { 1.0 } else { 0.0 },
+            toggle_mod_only_t: if initial_hk.mod_menu_only { 1.0 } else { 0.0 },
             toggle_purge_t: 0.0,
+            toggle_auto_inj_t: 0.0,
+            toggle_all_procs_t: 0.0,
             dl_progress_t: 0.0,
             anim_clock: 0.0,
             last_tick: Instant::now(),
@@ -318,7 +358,28 @@ impl LauncherState {
             waypoint_vk: self.waypoint_vk,
             auto_check_updates: self.auto_check_updates,
             auto_install_updates: self.auto_install_updates,
+            mod_menu_only: self.mod_menu_only,
         }
+    }
+
+    pub fn refresh_standalone_procs(&mut self) {
+        self.standalone_procs = ops::scan_injectable_processes(self.show_all_procs);
+        if let Some(sel) = self.selected_pid {
+            if !self.standalone_procs.iter().any(|p| p.pid == sel) {
+                self.selected_pid = self.standalone_procs.first().map(|p| p.pid);
+            }
+        } else {
+            self.selected_pid = self.standalone_procs.first().map(|p| p.pid);
+        }
+        // Prune dead PIDs from auto-injected memory
+        self.auto_injected_pids
+            .retain(|pid| self.standalone_procs.iter().any(|p| p.pid == *pid));
+    }
+
+    pub fn selected_target(&self) -> Option<&ops::TargetProcess> {
+        self.selected_pid
+            .and_then(|pid| self.standalone_procs.iter().find(|p| p.pid == pid))
+            .or_else(|| self.standalone_procs.first())
     }
 
     pub fn push_log(&mut self, severity: LogSeverity, text: impl Into<String>) {
@@ -413,12 +474,33 @@ impl LauncherState {
         }
         self.toggle_auto_inst_t = next_ai;
 
+        let t_mo = if self.mod_menu_only { 1.0 } else { 0.0 };
+        let next_mo = damp(self.toggle_mod_only_t, t_mo, 20.0, dt);
+        if (next_mo - self.toggle_mod_only_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_mod_only_t = next_mo;
+
         let t_purge = if self.purge_on_uninstall { 1.0 } else { 0.0 };
         let next_purge = damp(self.toggle_purge_t, t_purge, 20.0, dt);
         if (next_purge - self.toggle_purge_t).abs() > 1e-4 {
             moved = true;
         }
         self.toggle_purge_t = next_purge;
+
+        let t_ainj = if self.auto_inject_standalone { 1.0 } else { 0.0 };
+        let next_ainj = damp(self.toggle_auto_inj_t, t_ainj, 20.0, dt);
+        if (next_ainj - self.toggle_auto_inj_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_auto_inj_t = next_ainj;
+
+        let t_allp = if self.show_all_procs { 1.0 } else { 0.0 };
+        let next_allp = damp(self.toggle_all_procs_t, t_allp, 20.0, dt);
+        if (next_allp - self.toggle_all_procs_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_all_procs_t = next_allp;
 
         let t_dl = self.download.fraction();
         let next_dl = damp(self.dl_progress_t, t_dl, 12.0, dt);
@@ -452,7 +534,11 @@ impl LauncherState {
             || (self.toggle_upd_t - if self.auto_check_updates { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_auto_inst_t - if self.auto_install_updates { 1.0 } else { 0.0 }).abs()
                 > 0.002
+            || (self.toggle_mod_only_t - if self.mod_menu_only { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_purge_t - if self.purge_on_uninstall { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.toggle_auto_inj_t - if self.auto_inject_standalone { 1.0 } else { 0.0 }).abs()
+                > 0.002
+            || (self.toggle_all_procs_t - if self.show_all_procs { 1.0 } else { 0.0 }).abs() > 0.002
             || self.capturing_slot != 0
             || self.download.active
             || self.copied_log_until.is_some()

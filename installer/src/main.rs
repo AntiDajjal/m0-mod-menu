@@ -10,7 +10,7 @@
 //! - Dedicated animated download progress bar with live MB/s transfer speed and ETA for DLSS 5 Neural Engine Runtime.
 //! - Visual interactive Keycap Matrix (Menu, GTA VI Trainer, Waypoint Teleport) with Conflict Guard saved to `M0Config.ini`.
 //! - Auto-detects `Larp\` folder, supports modern Windows `Browse` dialog & Drag-and-Drop dropzone.
-//! - Also supports silent CLI flags: `--install "<path>" [--preset <name>] [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]`, `--preset "<path>" <name>`, `--download-dlss5 "<path>"`, `--uninstall "<path>" [--purge]`, and `--snapshot-gui "<dir>"`.
+//! - Also supports silent CLI flags: `--install "<path>" [--f4-only] [--preset <name>] [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]`, `--inject [exe_or_pid] [--dll "<custom.dll>"]`, `--export-standalone "<dir>"`, `--preset "<path>" <name>`, `--download-dlss5 "<path>"`, `--uninstall "<path>" [--purge]`, and `--snapshot-gui "<dir>"`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -63,6 +63,9 @@ fn parse_cli_hotkeys(args: &[String]) -> ops::HotkeySettings {
         }
         if a.eq_ignore_ascii_case("--no-auto-install") {
             hk.auto_install_updates = false;
+        }
+        if a.eq_ignore_ascii_case("--f4-only") || a.eq_ignore_ascii_case("--mod-menu-only") {
+            hk.mod_menu_only = true;
         }
         i += 1;
     }
@@ -120,6 +123,20 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
     )
     .map_err(|e| format!("write setup_01_dashboard.png: {e}"))?;
 
+    // 1a. Dashboard with F4 Mod Menu Only mode active
+    st.mod_menu_only = true;
+    st.toggle_mod_only_t = 1.0;
+    renderer.render(&mut st, true);
+    ui_render::write_canvas_png(
+        &out_dir.join("setup_01a_dashboard_f4_only.png"),
+        &renderer.pixels,
+        renderer.w,
+        renderer.h,
+    )
+    .map_err(|e| format!("write setup_01a_dashboard_f4_only.png: {e}"))?;
+    st.mod_menu_only = false;
+    st.toggle_mod_only_t = 0.0;
+
     // 1b. AMD Radeon RX 9070 XT Dashboard preview (FSR 4.1.2 + AMD DLSS 5 coexistence)
     let mut hw_amd = hw.clone();
     hw_amd.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
@@ -168,9 +185,48 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
     st.download.reset();
     st.dl_progress_t = 0.0;
 
+    // 2b. Standalone Universal Injector (all ports: Darner, Larp, Clancy, Victory, etc.)
+    st.active_tab = NavTab::Standalone;
+    st.nav_pill_y = 1.0;
+    st.standalone_procs = vec![
+        ops::TargetProcess {
+            pid: 14820,
+            exe_name: "darner.exe".into(),
+            port_tag: "DARNER",
+            already_injected: false,
+            is_known_port: true,
+            has_dx12: true,
+            access_denied: false,
+        },
+        ops::TargetProcess {
+            pid: 9412,
+            exe_name: "larp.exe".into(),
+            port_tag: "LARP",
+            already_injected: true,
+            is_known_port: true,
+            has_dx12: true,
+            access_denied: false,
+        },
+    ];
+    st.selected_pid = Some(14820);
+    st.auto_inject_standalone = true;
+    st.toggle_auto_inj_t = 1.0;
+    renderer.render(&mut st, true);
+    ui_render::write_canvas_png(
+        &out_dir.join("setup_02b_standalone.png"),
+        &renderer.pixels,
+        renderer.w,
+        renderer.h,
+    )
+    .map_err(|e| format!("write setup_02b_standalone.png: {e}"))?;
+    st.standalone_procs.clear();
+    st.selected_pid = None;
+    st.auto_inject_standalone = false;
+    st.toggle_auto_inj_t = 0.0;
+
     // 3. Keybinds Matrix (interactive keycap cards + unsaved bar)
     st.active_tab = NavTab::Keybinds;
-    st.nav_pill_y = 1.0;
+    st.nav_pill_y = 2.0;
     st.keys_dirty = true;
     st.capturing_slot = 0;
     renderer.render(&mut st, true);
@@ -184,10 +240,12 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
 
     // 4. Settings + Danger Zone + Confirmation Modal
     st.active_tab = NavTab::Settings;
-    st.nav_pill_y = 2.0;
+    st.nav_pill_y = 3.0;
     st.keys_dirty = false;
     st.toggle_upd_t = 1.0;
     st.toggle_auto_inst_t = 1.0;
+    st.toggle_mod_only_t = 1.0;
+    st.mod_menu_only = true;
     st.toggle_purge_t = 0.0;
     renderer.render(&mut st, true);
     ui_render::write_canvas_png(
@@ -197,6 +255,8 @@ fn export_gui_snapshots(out_dir: &Path) -> Result<(), String> {
         renderer.h,
     )
     .map_err(|e| format!("write setup_04_settings.png: {e}"))?;
+    st.mod_menu_only = false;
+    st.toggle_mod_only_t = 0.0;
 
     st.confirm_uninstall_open = true;
     st.modal_t = 1.0;
@@ -284,6 +344,99 @@ fn main() {
         }
     }
 
+    // Optional silent CLI mode for universal standalone injection (Larp, Darner, Clancy, Victory, etc.)
+    if args.len() >= 2 && args[1].eq_ignore_ascii_case("--inject") {
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
+        let mut hk = parse_cli_hotkeys(&args);
+        hk.mod_menu_only = true;
+        let mut target_arg: Option<String> = None;
+        let mut custom_dll: Option<PathBuf> = None;
+        let mut i = 2usize;
+        while i < args.len() {
+            let a = args[i].as_str();
+            if a.eq_ignore_ascii_case("--dll")
+                && let Some(v) = args.get(i + 1)
+            {
+                custom_dll = Some(PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+            if !a.starts_with("--") && target_arg.is_none() {
+                target_arg = Some(a.to_owned());
+            }
+            i += 1;
+        }
+        let procs = ops::scan_injectable_processes(true);
+        let chosen = if let Some(ref t) = target_arg {
+            if let Ok(pid) = t.parse::<u32>() {
+                procs
+                    .into_iter()
+                    .find(|p| p.pid == pid)
+                    .or(Some(ops::TargetProcess {
+                        pid,
+                        exe_name: format!("PID {pid}"),
+                        port_tag: "PID",
+                        already_injected: false,
+                        is_known_port: false,
+                        has_dx12: true,
+                        access_denied: false,
+                    }))
+            } else {
+                let tl = t.to_ascii_lowercase();
+                procs
+                    .into_iter()
+                    .find(|p| p.exe_name.to_ascii_lowercase() == tl || p.exe_name.to_ascii_lowercase().contains(&tl))
+            }
+        } else {
+            procs.into_iter().find(|p| p.is_known_port)
+        };
+        let Some(target) = chosen else {
+            eprintln!(
+                "[M0 ERROR] No running GTA VI port found (launch Larp, Darner, Clancy, Victory, or pass --inject <exe_or_pid>)."
+            );
+            std::process::exit(1);
+        };
+        match ops::inject_standalone_m0(
+            target.pid,
+            &target.exe_name,
+            &hw,
+            hk,
+            custom_dll.as_deref(),
+        ) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--export-standalone") {
+        let dst = PathBuf::from(&args[2]);
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
+        let mut hk = parse_cli_hotkeys(&args);
+        hk.mod_menu_only = true;
+        match ops::export_standalone_to_folder(&dst, &hw, hk) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Optional silent CLI mode for mod managers / power users
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--install") {
         let p = PathBuf::from(&args[2]);
@@ -302,7 +455,8 @@ fn main() {
                 for l in lines {
                     println!("[M0] {l}");
                 }
-                if let Some(preset) = cli_preset
+                if !hk.mod_menu_only
+                    && let Some(preset) = cli_preset
                     && preset != ops::PresetChoice::KeepCurrent
                 {
                     match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
@@ -563,8 +717,10 @@ mod win_gui {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
     };
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
-        FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+        FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        SIGDN_FILESYSPATH,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::{PCWSTR, w};
@@ -591,6 +747,7 @@ mod win_gui {
     const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
+    const SCAN_TIMER_ID: usize = 2;
     const CF_UNICODETEXT_FMT: u32 = 13;
 
     #[derive(Clone, Default)]
@@ -625,6 +782,7 @@ mod win_gui {
         updating_path: Cell<bool>,
         tracking_mouse: Cell<bool>,
         timer_active: Cell<bool>,
+        scan_timer_active: Cell<bool>,
         ui: RefCell<LauncherState>,
         renderer: RefCell<LauncherRenderer>,
     }
@@ -781,9 +939,121 @@ mod win_gui {
         }
     }
 
+    fn sync_scan_timer(hwnd: HWND) {
+        let action = with_app(|ctx| {
+            let st = ctx.ui.borrow();
+            let want = st.active_tab == NavTab::Standalone || st.auto_inject_standalone;
+            let cur = ctx.scan_timer_active.get();
+            if want && !cur {
+                ctx.scan_timer_active.set(true);
+                Some(true)
+            } else if !want && cur {
+                ctx.scan_timer_active.set(false);
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .flatten();
+
+        match action {
+            Some(true) => unsafe {
+                let _ = SetTimer(Some(hwnd), SCAN_TIMER_ID, 1500, None);
+            },
+            Some(false) => unsafe {
+                let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
+            },
+            None => {}
+        }
+    }
+
+    fn run_standalone_scan_tick(hwnd: HWND) {
+        let changed = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            let prev = st.standalone_procs.clone();
+            st.refresh_standalone_procs();
+            let mut dirty = st.standalone_procs != prev;
+
+            if st.auto_inject_standalone {
+                let cand = st
+                    .standalone_procs
+                    .iter()
+                    .find(|p| {
+                        p.is_known_port
+                            && !p.already_injected
+                            && !st.auto_injected_pids.contains(&p.pid)
+                            && (p.has_dx12 || p.access_denied)
+                    })
+                    .cloned();
+                if let Some(target) = cand {
+                    st.auto_injected_pids.push(target.pid);
+                    if target.access_denied {
+                        let msg = format!(
+                            "{} (PID {}) is running as Administrator — right-click M0-Mod-Menu-Setup.exe → Run as Administrator to auto-inject!",
+                            target.exe_name, target.pid
+                        );
+                        st.push_log(LogSeverity::Warn, msg.clone());
+                        st.status_banner = Some((
+                            format!("⚠ Run Setup as Admin to inject into {}", target.exe_name),
+                            false,
+                            Instant::now() + Duration::from_secs(10),
+                        ));
+                        dirty = true;
+                    } else {
+                        let hk = st.current_hotkeys();
+                        let custom = st.custom_dll_path.clone();
+                        match ops::inject_standalone_m0(
+                            target.pid,
+                            &target.exe_name,
+                            &st.hw,
+                            hk,
+                            custom.as_deref(),
+                        ) {
+                            Ok(lines) => {
+                                for l in lines {
+                                    st.push_log(LogSeverity::Success, l);
+                                }
+                                st.status_banner = Some((
+                                    format!(
+                                        "✓ Auto-injected into {} (PID {}) — Press [{}] in-game!",
+                                        target.exe_name,
+                                        target.pid,
+                                        vk_display_name(st.trainer_vk),
+                                    ),
+                                    true,
+                                    Instant::now() + Duration::from_secs(8),
+                                ));
+                                st.refresh_standalone_procs();
+                                dirty = true;
+                            }
+                            Err(err) => {
+                                st.push_log(
+                                    LogSeverity::Error,
+                                    format!("Auto-Inject Error ({}): {err}", target.exe_name),
+                                );
+                                st.status_banner = Some((
+                                    format!("✗ Auto-Inject failed: {err}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(8),
+                                ));
+                                dirty = true;
+                            }
+                        }
+                    }
+                }
+            }
+            dirty
+        })
+        .unwrap_or(false);
+        if changed {
+            request_repaint(hwnd);
+        }
+    }
+
     fn request_repaint(hwnd: HWND) {
         sync_path_edit_visibility(hwnd);
         sync_animation_timer(hwnd);
+        sync_scan_timer(hwnd);
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -903,6 +1173,9 @@ mod win_gui {
             let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
             st.path_valid = norm.is_some();
             st.already_installed = norm.as_deref().is_some_and(ops::is_m0_installed);
+            st.optiscaler_detected = norm
+                .as_deref()
+                .and_then(ops::detect_optiscaler_in_larp);
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
             st.fsr_latest_ready = norm.as_deref().is_some_and(ops::is_fsr_latest_installed);
             st.amd_nr_backend = norm
@@ -920,8 +1193,10 @@ mod win_gui {
                 st.waypoint_vk = hk.waypoint_vk;
                 st.auto_check_updates = hk.auto_check_updates;
                 st.auto_install_updates = hk.auto_install_updates;
+                st.mod_menu_only = hk.mod_menu_only;
                 st.toggle_upd_t = if hk.auto_check_updates { 1.0 } else { 0.0 };
                 st.toggle_auto_inst_t = if hk.auto_install_updates { 1.0 } else { 0.0 };
+                st.toggle_mod_only_t = if hk.mod_menu_only { 1.0 } else { 0.0 };
                 st.keys_dirty = false;
                 let preset = ops::load_preset_from_larp(dir, &st.hw);
                 st.selected_preset = preset;
@@ -1070,6 +1345,36 @@ mod win_gui {
         }
     }
 
+    fn pick_dll_file_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
+        let title_w = to_wide(title);
+        let filter_name = to_wide("x64 Mod DLL / ASI (*.dll;*.asi)");
+        let filter_spec = to_wide("*.dll;*.asi");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let res: Option<PathBuf> = (|| {
+                let dlg: IFileOpenDialog =
+                    CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+                let opts = dlg.GetOptions().ok()?;
+                dlg.SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST)
+                    .ok()?;
+                let specs = [COMDLG_FILTERSPEC {
+                    pszName: PCWSTR(filter_name.as_ptr()),
+                    pszSpec: PCWSTR(filter_spec.as_ptr()),
+                }];
+                let _ = dlg.SetFileTypes(&specs);
+                dlg.SetTitle(PCWSTR(title_w.as_ptr())).ok()?;
+                dlg.Show(Some(owner)).ok()?;
+                let item = dlg.GetResult().ok()?;
+                let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                let s = pwstr.to_string().ok();
+                CoTaskMemFree(Some(pwstr.0.cast()));
+                s.map(PathBuf::from)
+            })();
+            CoUninitialize();
+            res
+        }
+    }
+
     fn handle_click(hwnd: HWND, hit: HitId) {
         match hit {
             HitId::None | HitId::TitleDrag => {}
@@ -1119,9 +1424,13 @@ mod win_gui {
                     }
                 }
             }
-            HitId::NavDashboard | HitId::NavKeybinds | HitId::NavSettings => {
+            HitId::NavDashboard
+            | HitId::NavStandalone
+            | HitId::NavKeybinds
+            | HitId::NavSettings => {
                 let next_tab = match hit {
                     HitId::NavDashboard => NavTab::Dashboard,
+                    HitId::NavStandalone => NavTab::Standalone,
                     HitId::NavKeybinds => NavTab::Keybinds,
                     _ => NavTab::Settings,
                 };
@@ -1130,6 +1439,9 @@ mod win_gui {
                     st.active_tab = next_tab;
                     st.capturing_slot = 0;
                     st.confirm_uninstall_open = false;
+                    if next_tab == NavTab::Standalone {
+                        st.refresh_standalone_procs();
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -1253,7 +1565,8 @@ mod win_gui {
                     }
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let mut pre_lines = Vec::new();
-                    if st.preset_dirty
+                    if !st.mod_menu_only
+                        && st.preset_dirty
                         && st.selected_preset != ops::PresetChoice::KeepCurrent
                         && st.already_installed
                     {
@@ -1308,11 +1621,16 @@ mod win_gui {
                     let hk = st.current_hotkeys();
                     let mut lines = ops::install_m0(&path, &st.hw, hk)?;
                     st.keys_dirty = false;
-                    if st.preset_dirty && st.selected_preset != ops::PresetChoice::KeepCurrent {
+                    if !st.mod_menu_only
+                        && st.preset_dirty
+                        && st.selected_preset != ops::PresetChoice::KeepCurrent
+                    {
                         let plines =
                             ops::apply_preset_to_larp(&path, &st.hw, hk, st.selected_preset)?;
                         st.preset_dirty = false;
                         lines.extend(plines);
+                    } else if st.mod_menu_only {
+                        st.preset_dirty = false;
                     }
                     Ok::<Vec<String>, String>(lines)
                 });
@@ -1567,6 +1885,7 @@ mod win_gui {
                             st.waypoint_vk = saved.waypoint_vk;
                             st.auto_check_updates = saved.auto_check_updates;
                             st.auto_install_updates = saved.auto_install_updates;
+                            st.mod_menu_only = saved.mod_menu_only;
                             st.keys_dirty = false;
                             st.push_log(LogSeverity::Success, msg);
                         });
@@ -1580,6 +1899,54 @@ mod win_gui {
                     }
                     None => {}
                 }
+                request_repaint(hwnd);
+            }
+            HitId::ToggleModMenuOnly => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    st.mod_menu_only = !st.mod_menu_only;
+                    let enabled = st.mod_menu_only;
+                    if enabled {
+                        st.preset_dirty = false;
+                    }
+                    if st.path_valid && st.already_installed {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let hk = st.current_hotkeys();
+                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                            Ok(_) => {
+                                let msg = if enabled {
+                                    "F4 Mod Menu Only ON (saved to M0Config.ini — skips Boost, HUD, Governor, DLSS 5 & options.ini; [Insert] stays free)."
+                                } else {
+                                    "Full M0 Mod Menu mode restored (saved to M0Config.ini — [Insert] Boost + [F4] Trainer enabled)."
+                                };
+                                st.push_log(LogSeverity::Success, msg);
+                                st.status_banner = Some((
+                                    if enabled {
+                                        "✓ F4 Mod Menu Only ON (saved to M0Config.ini)".to_owned()
+                                    } else {
+                                        "✓ Full Mode ON ([Insert] Boost + [F4] Trainer)".to_owned()
+                                    },
+                                    true,
+                                    Instant::now() + Duration::from_secs(6),
+                                ));
+                            }
+                            Err(e) => st.push_log(
+                                LogSeverity::Warn,
+                                format!("Could not persist F4-Only mode yet: {e}"),
+                            ),
+                        }
+                    } else {
+                        st.push_log(
+                            LogSeverity::Info,
+                            if enabled {
+                                "F4 Mod Menu Only ON — click INSTALL F4 MOD MENU ONLY to inject only the [F4] Trainer (zero Boost/options.ini edits)."
+                            } else {
+                                "Full M0 Mod Menu mode selected ([Insert] Boost + [F4] Trainer)."
+                            },
+                        );
+                    }
+                });
                 request_repaint(hwnd);
             }
             HitId::ToggleAutoUpdate => {
@@ -1705,6 +2072,230 @@ mod win_gui {
                     }
                     None => {}
                 }
+            }
+            HitId::BtnScanProcesses => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.refresh_standalone_procs();
+                    let n = st.standalone_procs.len();
+                    if n == 0 {
+                        st.push_log(
+                            LogSeverity::Info,
+                            "Scan complete: no running Larp / Darner / GTA VI port found yet.",
+                        );
+                    } else {
+                        let found_list = st
+                            .standalone_procs
+                            .iter()
+                            .take(4)
+                            .map(|p| format!("{} [{}]", p.exe_name, p.port_tag))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!("Found {n} injectable target(s): {found_list}"),
+                        );
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::ToggleAutoInject => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.auto_inject_standalone = !st.auto_inject_standalone;
+                    let on = st.auto_inject_standalone;
+                    st.push_log(
+                        if on { LogSeverity::Success } else { LogSeverity::Info },
+                        if on {
+                            "Auto-Inject ON: watching every 1.5s for Larp, Darner, Clancy, Victory or any GTA VI port."
+                        } else {
+                            "Auto-Inject OFF."
+                        },
+                    );
+                });
+                if with_app(|ctx| ctx.ui.borrow().auto_inject_standalone).unwrap_or(false) {
+                    run_standalone_scan_tick(hwnd);
+                }
+                request_repaint(hwnd);
+            }
+            HitId::ToggleShowAllProcs => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.show_all_procs = !st.show_all_procs;
+                    st.refresh_standalone_procs();
+                });
+                request_repaint(hwnd);
+            }
+            HitId::ProcRow0 | HitId::ProcRow1 | HitId::ProcRow2 => {
+                let row_idx = match hit {
+                    HitId::ProcRow0 => 0,
+                    HitId::ProcRow1 => 1,
+                    _ => 2,
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if let Some(p) = st.standalone_procs.get(row_idx) {
+                        st.selected_pid = Some(p.pid);
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBrowseCustomDll => {
+                if let Some(chosen) =
+                    pick_dll_file_dialog(hwnd, "Select x64 Mod DLL / ASI to Inject")
+                {
+                    match ops::validate_pe64_dll(&chosen) {
+                        Ok(()) => {
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                st.push_log(
+                                    LogSeverity::Success,
+                                    format!("Selected custom standalone DLL: {}", chosen.display()),
+                                );
+                                st.custom_dll_path = Some(chosen);
+                            });
+                        }
+                        Err(err) => {
+                            with_app(|ctx| {
+                                ctx.ui
+                                    .borrow_mut()
+                                    .push_log(LogSeverity::Error, format!("Invalid DLL: {err}"));
+                            });
+                        }
+                    }
+                    request_repaint(hwnd);
+                }
+            }
+            HitId::BtnClearCustomDll => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.custom_dll_path = None;
+                    st.push_log(
+                        LogSeverity::Info,
+                        "Switched payload back to built-in M0 [F4] Mod Menu (M0ModMenu.dll).",
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnExportStandalone => {
+                if let Some(dst_dir) = pick_folder_dialog(
+                    hwnd,
+                    "Select any port's mods\\ folder (e.g. Darner\\mods or Larp\\mods) to export M0ModMenu.dll",
+                ) {
+                    let res = with_app(|ctx| {
+                        let st = ctx.ui.borrow();
+                        let hk = st.current_hotkeys();
+                        ops::export_standalone_to_folder(&dst_dir, &st.hw, hk)
+                    });
+                    match res {
+                        Some(Ok(lines)) => {
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                for l in lines {
+                                    st.push_log(LogSeverity::Success, l);
+                                }
+                                st.status_banner = Some((
+                                    format!("✓ Exported M0ModMenu.dll -> {}", dst_dir.display()),
+                                    true,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            });
+                        }
+                        Some(Err(err)) => {
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                st.push_log(
+                                    LogSeverity::Error,
+                                    format!("Standalone Export Error: {err}"),
+                                );
+                                st.status_banner = Some((
+                                    format!("✗ Export failed: {err}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            });
+                        }
+                        None => {}
+                    }
+                    request_repaint(hwnd);
+                }
+            }
+            HitId::BtnInjectNow => {
+                let target_opt = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.refresh_standalone_procs();
+                    st.selected_target().cloned()
+                })
+                .flatten();
+
+                let Some(target) = target_opt else {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.push_log(
+                            LogSeverity::Warn,
+                            "No running Larp / Darner / GTA VI process detected. Launch your port first or toggle 'Show all running DX12 apps'.",
+                        );
+                        st.status_banner = Some((
+                            "○ No target running — launch Larp / Darner / GTA VI first".to_owned(),
+                            false,
+                            Instant::now() + Duration::from_secs(5),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                };
+
+                let res = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    let hk = st.current_hotkeys();
+                    let custom = st.custom_dll_path.clone();
+                    ops::inject_standalone_m0(
+                        target.pid,
+                        &target.exe_name,
+                        &st.hw,
+                        hk,
+                        custom.as_deref(),
+                    )
+                });
+                match res {
+                    Some(Ok(lines)) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, l);
+                            }
+                            let banner = if st.custom_dll_path.is_some() {
+                                format!(
+                                    "✓ Injected custom DLL into {} (PID {})!",
+                                    target.exe_name, target.pid
+                                )
+                            } else {
+                                format!(
+                                    "✓ Injected M0 [{}] into {} (PID {})!",
+                                    vk_display_name(st.trainer_vk),
+                                    target.exe_name,
+                                    target.pid
+                                )
+                            };
+                            st.status_banner =
+                                Some((banner, true, Instant::now() + Duration::from_secs(8)));
+                            st.refresh_standalone_procs();
+                        });
+                    }
+                    Some(Err(err)) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(LogSeverity::Error, format!("Injection Error: {err}"));
+                            st.status_banner = Some((
+                                format!("✗ {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        });
+                    }
+                    None => {}
+                }
+                request_repaint(hwnd);
             }
         }
     }
@@ -1940,6 +2531,8 @@ mod win_gui {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
+                } else if wparam.0 == SCAN_TIMER_ID {
+                    run_standalone_scan_tick(hwnd);
                 }
                 LRESULT(0)
             }
@@ -2153,7 +2746,38 @@ mod win_gui {
                 }
                 if n > 0 {
                     let dropped = String::from_utf16_lossy(&buf[..n as usize]);
-                    let display = ops::normalize_larp_dir(&PathBuf::from(&dropped))
+                    let dropped_path = PathBuf::from(&dropped);
+                    let is_dll_drop = dropped_path.is_file()
+                        && dropped_path.extension().and_then(|e| e.to_str()).is_some_and(
+                            |ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("asi"),
+                        );
+                    if is_dll_drop {
+                        match ops::validate_pe64_dll(&dropped_path) {
+                            Ok(()) => {
+                                with_app(|ctx| {
+                                    let mut st = ctx.ui.borrow_mut();
+                                    st.active_tab = NavTab::Standalone;
+                                    st.refresh_standalone_procs();
+                                    st.push_log(
+                                        LogSeverity::Success,
+                                        format!("Dropped standalone DLL: {}", dropped_path.display()),
+                                    );
+                                    st.custom_dll_path = Some(dropped_path);
+                                });
+                            }
+                            Err(err) => {
+                                with_app(|ctx| {
+                                    ctx.ui.borrow_mut().push_log(
+                                        LogSeverity::Error,
+                                        format!("Dropped DLL rejected: {err}"),
+                                    );
+                                });
+                            }
+                        }
+                        request_repaint(hwnd);
+                        return LRESULT(0);
+                    }
+                    let display = ops::normalize_larp_dir(&dropped_path)
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or(dropped);
                     set_path_and_refresh(hwnd, &display);
@@ -2185,6 +2809,7 @@ mod win_gui {
             WM_DESTROY => {
                 with_app(|ctx| unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                    let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
                     let _ = DeleteObject(ctx.brush_well.into());
                     let _ = DeleteObject(ctx.font_mono.get().into());
                 });
@@ -2354,6 +2979,11 @@ mod win_gui {
                 Some(LPARAM(1)),
             );
 
+            ui_state.refresh_standalone_procs();
+            if !ui_state.path_valid && ui_state.standalone_procs.iter().any(|p| p.is_known_port) {
+                ui_state.active_tab = NavTab::Standalone;
+                ui_state.nav_pill_y = 1.0;
+            }
             let init_path_text = ui_state.larp_path_text.clone();
             APP.with(|cell| {
                 let _ = cell.set(AppContext {
@@ -2364,6 +2994,7 @@ mod win_gui {
                     updating_path: Cell::new(false),
                     tracking_mouse: Cell::new(false),
                     timer_active: Cell::new(false),
+                    scan_timer_active: Cell::new(false),
                     ui: RefCell::new(ui_state),
                     renderer: RefCell::new(renderer),
                 });

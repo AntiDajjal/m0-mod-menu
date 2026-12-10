@@ -495,6 +495,13 @@ pub enum MainThreadCmd {
         cutscene_hook: bool,
     },
     ClearPermanentSkinAndRestore,
+    /// Atomic multi-phase restore back to clean vanilla protagonist: cancels in-flight custom char /
+    /// wardrobe queues, reverts Protagonist Swap / Permanent Skin / Animal Morph / Appearance Swap,
+    /// strips leftover custom costume/accessories, optionally restores default outfit, and runs
+    /// 2-pass unconditional reset of fat/muscle/height/scale + all 27 granular body morphs.
+    RestoreOriginalCharacterClean {
+        restore_default_outfit: bool,
+    },
     InspectEquippedMetaPedParts {
         nearest_npc: bool,
     },
@@ -7175,6 +7182,10 @@ pub fn uninstall() -> Result<(), &'static str> {
         *c = None;
     }
     HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
+    if let Ok(mut r) = PENDING_CHAR_RESET.lock() {
+        *r = None;
+    }
+    HAS_PENDING_CHAR_RESET.store(false, Ordering::Release);
     if let Ok(mut a) = PENDING_ANIM.lock() {
         *a = None;
     }
@@ -7589,6 +7600,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let need_anim = pending_anim;
     let need_metaped = pending_metaped;
     let need_custom_char = HAS_PENDING_CUSTOM_CHAR.load(Ordering::Acquire);
+    let need_char_reset = HAS_PENDING_CHAR_RESET.load(Ordering::Acquire);
     let need_wep_equip = pending_wep_equip && (tick % 2 == 0);
     let need_prop_retry = pending_prop && (tick % 5 == 0);
     let need_prop_locate = pending_locate && (tick % 4 == 0);
@@ -7613,6 +7625,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !need_anim
         && !need_metaped
         && !need_custom_char
+        && !need_char_reset
         && !pending_outfit
         && !need_wep_equip
         && !need_prop_retry
@@ -7709,6 +7722,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || need_anim
         || need_metaped
         || need_custom_char
+        || need_char_reset
         || pending_outfit
         || need_prop_retry
         || need_prop_locate
@@ -7734,6 +7748,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if need_custom_char {
             step_pending_custom_char_apply(base, &rvas, tick);
+        }
+        if need_char_reset {
+            step_pending_char_reset(base, &rvas, tick);
         }
         if need_metaped {
             step_metaped_item_queue(base, &rvas, tick);
@@ -9255,10 +9272,12 @@ fn step_extra_powers_and_photo_freeze(
             LIVE_PLAYER_READY.store(true, Ordering::Release);
         }
     }
-    // Refresh lock-free cached player health strictly on GTA VI's main simulation thread (4 Hz while
-    // menu open, 1 Hz piggybacking on `tick % 60 == 19` while closed) with `create = 0` so F4/Present
-    // telemetry NEVER touches RAGE9 TLS or allocates a CHealthComponent!
-    if (menu_open && tick % 15 == 0) || tick % 60 == 19 {
+    // Refresh lock-free cached player health strictly on GTA VI's main simulation thread AFTER
+    // `LIVE_PLAYER_READY` confirms the world & player ped are initialized (4 Hz while menu open,
+    // 1 Hz piggybacking on `tick % 60 == 19` while closed), with `create = 0` so F4/Present/boot
+    // NEVER touch RAGE9 TLS or read uninitialized loading-screen component slots!
+    if LIVE_PLAYER_READY.load(Ordering::Acquire) && ((menu_open && tick % 15 == 0) || tick % 60 == 19)
+    {
         let hp = read_local_ped(base, rvas)
             .filter(|&ped| trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped))
             .and_then(|ped| read_ped_health(base, rvas, ped));
@@ -10715,21 +10734,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_body_preset_idx(base, rvas, idx);
         }
         MainThreadCmd::ResetBodyMorphs => {
-            BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-            BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-            BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-            BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-            LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
-            LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
-            if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
-                map.clear();
-            }
-            HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Release);
-            DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
-            clear_player_body_skeleton();
-            reset_body_morphs(base, rvas);
-            apply_player_scale(base, rvas, 1.0);
-            LOOP_MASK_EX.fetch_and(!LOOP_EX_PLAYER_SCALE, Ordering::AcqRel);
+            apply_full_body_physique_reset(base, rvas);
         }
         MainThreadCmd::SetPedPhysiqueScale(scale) => {
             let sc = scale.clamp(0.45, 2.25);
@@ -10748,11 +10753,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::RestoreDefaultOutfit => {
-            if let Some(ped) = read_local_ped(base, rvas) {
+            let outfit_hash = if let Some(ped) = read_local_ped(base, rvas) {
                 apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
-            }
-            if rvas.default_outfit_hash != 0 {
-                apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
+                clean_default_outfit_hash_for_ped(base, rvas, ped)
+            } else {
+                rvas.default_outfit_hash
+            };
+            if outfit_hash != 0 {
+                apply_ped_outfit_handle_cmd(base, rvas, outfit_hash);
             }
         }
         MainThreadCmd::StripNearbyNpcsClothes => {
@@ -10817,6 +10825,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::ClearPermanentSkinAndRestore => {
             apply_clear_permanent_skin_and_restore(base, rvas);
+        }
+        MainThreadCmd::RestoreOriginalCharacterClean {
+            restore_default_outfit,
+        } => {
+            let tick = MAIN_TICKS_SEQ.load(Ordering::Relaxed);
+            start_clean_character_reset(base, rvas, tick, restore_default_outfit);
         }
         MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc } => {
             apply_inspect_equipped_metaped_parts(base, rvas, nearest_npc);
@@ -11679,8 +11693,21 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     VEH_SLAM_Z_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LOD_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
 
-    // 1. Stop Goofy/Chaos Engine, Rainbomizer, Telekinesis, Zombie Apocalypse, Ped Riot, Freeze World, Ghost Preview & Weapon Mods cleanly.
+    // 1. Stop Goofy/Chaos Engine, Rainbomizer, Telekinesis, Wave Survival, Bodyguards, Spooner,
+    //    Zombie Apocalypse, Ped Riot, Freeze World, Burka/Nudist, Ghost Preview & Weapon Mods cleanly.
     apply_sober_up_and_reset_goofy(base, rvas);
+    apply_stop_wave_survival(base, rvas);
+    apply_clear_bodyguards(base, rvas);
+    apply_spooner_detach_all(base, rvas);
+    apply_clear_launched_vehicles(base, rvas);
+    apply_set_reveal_full_map(base, rvas, false);
+    apply_never_wanted_step(base, rvas);
+    apply_wipe_all_crime_heat(base, rvas);
+    apply_stop_scripted_anim(base, rvas, false, true);
+    apply_set_movement_clipset_style(base, rvas, 0);
+    reset_burka_mode_cache();
+    BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+    BURKA_MODE_WAS_ACTIVE.store(false, Ordering::Relaxed);
     release_gravity_gun_target();
     release_telekinesis_target();
     apply_set_rainbomizer_traffic(base, rvas, false, false);
@@ -11772,7 +11799,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     restore_cash_caps_vanilla();
 
     // 3. Restore Player God Mode, Invisibility, Ignored, Seatbelt, No-Ragdoll, Freeze,
-    //    No Hit Reactions, Scale, Granular Body Morphs & Tasks.
+    //    No Hit Reactions, Physique/Scale/Height, All 27 Granular Body Morphs & Tasks.
     apply_player_god_mode(base, rvas, false);
     apply_player_invisible(base, rvas, false);
     apply_ignored_by_all(base, rvas, false);
@@ -11780,17 +11807,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_no_hit_reactions(base, rvas, false, 0);
     apply_ped_no_ragdoll(base, rvas, false);
     apply_entity_freeze(base, rvas, false);
-    apply_player_scale(base, rvas, 1.0);
-    BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-    LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
-    LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
-    apply_body_fat_muscle(base, rvas, 0.0, 0.0);
-    if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
-        apply_reset_all_granular_body_morphs(base, rvas, false);
-    }
+    apply_full_body_physique_reset(base, rvas);
     if appearance_swap_status().armed || appearance_swap_status().state != 0 {
         revert_appearance_swap(base, rvas);
     }
@@ -11840,13 +11857,11 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     DISABLE_CLONE_KEY_WAS_ACTIVE.store(false, Ordering::Relaxed);
     set_disable_veh_keyless_global(base, rvas, false);
 
-    // 5. Restore Original Story Character Model if currently transformed (Animal/NPC/Permanent Skin).
-    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
-        || ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
-        || CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
-    {
-        apply_clear_permanent_skin_and_restore(base, rvas);
-    }
+    // 5. Restore Original Story Protagonist, Vanilla Outfit & Zeroed Morphs cleanly across
+    //    Protagonist Swap, Custom Characters (Arthur/Furverts), Animal Morphs & Ped Skins!
+    let restore_outfit = RESET_VANILLA_RESTORE_OUTFIT.swap(true, Ordering::AcqRel);
+    let tick = MAIN_TICKS_SEQ.load(Ordering::Relaxed);
+    start_clean_character_reset(base, rvas, tick, restore_outfit);
 }
 
 const fn joaat_lower_const(s: &[u8]) -> u32 {
@@ -35280,6 +35295,316 @@ fn step_pending_custom_char_apply(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
+/// Coordinates whether `apply_reset_all_to_vanilla` should also restore `default_outfit_hash`
+/// (true unless Protagonist Swap's own `take_off()` is already restoring the saved story `own_look`).
+static RESET_VANILLA_RESTORE_OUTFIT: AtomicBool = AtomicBool::new(true);
+
+pub fn set_reset_vanilla_restore_outfit(restore: bool) {
+    RESET_VANILLA_RESTORE_OUTFIT.store(restore, Ordering::Release);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CharResetPhase {
+    WaitModelSwap {
+        deadline_ms: u64,
+        settle_until_ms: u64,
+    },
+    ApplyDefaultOutfit,
+    WaitFinalCleanup {
+        ready_at_ms: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingCharReset {
+    restore_default_outfit: bool,
+    phase: CharResetPhase,
+}
+
+static PENDING_CHAR_RESET: Mutex<Option<PendingCharReset>> = Mutex::new(None);
+static HAS_PENDING_CHAR_RESET: AtomicBool = AtomicBool::new(false);
+
+/// Returns a gender-safe clothed default outfit hash for `ped`:
+/// - On Lucia (`mp_type == 1`), NEVER uses GTA VI's broken shared `outfit_000` (`0x2f6863dd`,
+///   Jason's oversized white T-shirt + camo shorts where Lucia's breasts clip straight through!).
+///   Uses Lucia's native female-fitted `T-Shirt, Pants & Shoes (Lucia) #1` (`0x2fc0cbac`) instead!
+/// - On Jason (`mp_type == 0`), uses `rvas.default_outfit_hash` (or `0x303d6779` Story Outfit).
+fn clean_default_outfit_hash_for_ped(base: u64, rvas: &RvaTable, ped: u64) -> u32 {
+    if read_ped_metaped_type(base, rvas, ped) == 1 {
+        crate::protag_swap::LUCIA_CLEAN_DEFAULT_LOOK_IDS[0]
+    } else if rvas.default_outfit_hash != 0 {
+        rvas.default_outfit_hash
+    } else {
+        crate::protag_swap::JASON_CLEAN_DEFAULT_LOOK_IDS[0]
+    }
+}
+
+/// Unconditionally resets ALL body physique overrides on the local player ped:
+/// fat/muscle/muscle-def/belly axes, ALL 27 granular MetaPed body morph expressions,
+/// GPU skeleton sculpting hook, native `180 cm` height (`Mat34V`/`phBound`), and `1.0x` scale.
+fn apply_full_body_physique_reset(base: u64, rvas: &RvaTable) {
+    BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
+    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    PLAYER_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    LAST_BODY_EXPR_PED.store(0, Ordering::Relaxed);
+    LAST_BODY_EXPR_OUTFIT.store(0, Ordering::Relaxed);
+    LOOP_MASK_EX.fetch_and(
+        !(LOOP_EX_PLAYER_SCALE | LOOP_EX_LOCK_PHYSIQUE),
+        Ordering::AcqRel,
+    );
+    if let Ok(mut map) = CUSTOM_BODY_MORPHS.try_lock() {
+        map.clear();
+    }
+    HAS_CUSTOM_BODY_MORPHS.store(false, Ordering::Release);
+    DIAG_W6_ACTIVE_MORPH_OVERRIDES.store(0, Ordering::Relaxed);
+    clear_player_body_skeleton();
+    reset_body_morphs(base, rvas);
+    // Unconditionally zero ALL 27 granular MetaPed expressions (even if `HAS_CUSTOM_BODY_MORPHS`
+    // was already cleared earlier!) so inflated chest/shoulder/arm morphs NEVER stick onto vanilla shirts!
+    apply_reset_all_granular_body_morphs(base, rvas, false);
+    if let Some(ped) = read_local_ped(base, rvas)
+        && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        && ped_has_metaped(base, rvas, ped)
+    {
+        let ns = metaped_expr_ns(rvas);
+        if ns != 0 && rvas.fn_set_ped_metaped_expr != 0 {
+            // Fallback explicit zeroing of core upper-body custom character morph hashes even if names.json isn't loaded.
+            const CORE_MORPH_HASHES: &[u32] = &[
+                0x4fa3_7eea, // Shoulders Width
+                0xf499_2b1f, // Shoulders / Delts
+                0xacc9_e540, // Chest / Pecs Muscle
+                0x4c36_e931, // Chest Weight
+                0x9ce1_3ca4, // Back / Lats Muscle
+                0x9ced_fc34, // Neck Thickness
+                0xaf12_3d68, // Neck / Traps Muscle
+                0x7f76_781d, // Upper Arms / Biceps
+                0x10e5_dba7, // Forearms Muscle
+                0x9e38_a73e, // Abs / Core Muscle
+                crate::wardrobe::EXPR_BREASTS_SIZE,
+                crate::wardrobe::EXPR_CLEAVAGE,
+            ];
+            let set_expr: extern "system" fn(u64, u64, f32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_ped_metaped_expr) as usize) };
+            for &h in CORE_MORPH_HASHES {
+                set_expr(ped, ns | u64::from(h), 0.0);
+            }
+            rebind_ped_metaped_exprs(base, rvas, ped);
+        }
+        apply_ped_height_cm(base, rvas, 180);
+        apply_player_scale(base, rvas, 1.0);
+        schedule_post_equip_fit_rebind_ex(ped, 0);
+    } else {
+        apply_player_scale(base, rvas, 1.0);
+    }
+}
+
+/// Starts an atomic, zero-race phased restore back to the clean vanilla protagonist:
+/// cancels all in-flight custom char / wardrobe queues, reverts Protagonist Swap, Animal Morph,
+/// Permanent Skin, and Appearance Swap, restores clean vanilla outfit (without flashing nude),
+/// trims leftover stacked outerwear/costumes/accessories, and zeroes all body morphs twice
+/// (immediately + after the restored ped & default outfit settle).
+fn start_clean_character_reset(
+    base: u64,
+    rvas: &RvaTable,
+    tick: u64,
+    restore_default_outfit: bool,
+) {
+    let now_ms = mono_now_ms();
+    // 1. Cancel any in-flight Custom Character, outfit, or local wardrobe item streaming immediately.
+    if let Ok(mut s) = STAGED_CUSTOM_CHAR_SPEC.try_lock() {
+        *s = None;
+    }
+    if let Ok(mut c) = PENDING_CUSTOM_CHAR.try_lock() {
+        *c = None;
+    }
+    HAS_PENDING_CUSTOM_CHAR.store(false, Ordering::Release);
+    HAS_PENDING_OUTFIT_APPLY.store(false, Ordering::Release);
+    PENDING_OUTFIT_APPLY_HASH.store(0, Ordering::Relaxed);
+    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
+        q.retain(|it| it.nearest_npc);
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
+    }
+    if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock()
+        && act.is_some_and(|a| read_local_ped(base, rvas) == Some(a.ped))
+    {
+        *act = None;
+    }
+
+    // 2. Revert Built-In Protagonist Swap, Appearance Swap, Scripted Dances & Burka player cache.
+    let had_pswap_now = crate::protag_swap::has_active_swap();
+    if had_pswap_now {
+        crate::protag_swap::reset_both_to_default();
+    }
+    if appearance_swap_status().armed || appearance_swap_status().state != 0 {
+        revert_appearance_swap(base, rvas);
+    }
+    apply_stop_scripted_anim(base, rvas, false, true);
+    BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+
+    // 3. Revert Animal Morph / Permanent Skin / Custom-Character auto-rig swap back to original human.
+    let need_skin_restore = IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || PERM_SKIN_ACTIVE.load(Ordering::Acquire)
+        || ORIG_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+        || CURRENT_PLAYER_SKIN_HASH64.load(Ordering::Relaxed) != 0
+        || SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) > 0x10000;
+    if need_skin_restore {
+        apply_clear_permanent_skin_and_restore(base, rvas);
+        ORIG_PLAYER_SKIN_HASH64.store(0, Ordering::Relaxed);
+        CURRENT_PLAYER_SKIN_HASH64.store(0, Ordering::Relaxed);
+    }
+
+    // 4. Immediately zero body morphs/scale/height on the current ped too.
+    apply_full_body_physique_reset(base, rvas);
+
+    let want_default_outfit = restore_default_outfit && !had_pswap_now;
+    let initial_phase = if HAS_PENDING_PED.load(Ordering::Relaxed) || need_skin_restore {
+        CharResetPhase::WaitModelSwap {
+            deadline_ms: now_ms.saturating_add(4500),
+            settle_until_ms: 0,
+        }
+    } else if want_default_outfit {
+        CharResetPhase::ApplyDefaultOutfit
+    } else {
+        // Protagonist Swap `take_off()` is restoring `own_look` — wait 650 ms then do final morph zero!
+        CharResetPhase::WaitFinalCleanup {
+            ready_at_ms: now_ms.saturating_add(650),
+        }
+    };
+
+    if let Ok(mut slot) = PENDING_CHAR_RESET.try_lock() {
+        *slot = Some(PendingCharReset {
+            restore_default_outfit: want_default_outfit,
+            phase: initial_phase,
+        });
+        HAS_PENDING_CHAR_RESET.store(true, Ordering::Release);
+    }
+    if matches!(initial_phase, CharResetPhase::ApplyDefaultOutfit) {
+        step_pending_char_reset(base, rvas, tick);
+    }
+}
+
+fn step_pending_char_reset(base: u64, rvas: &RvaTable, tick: u64) {
+    let job_opt = PENDING_CHAR_RESET.try_lock().ok().and_then(|mut g| g.take());
+    let Some(mut job) = job_opt else {
+        HAS_PENDING_CHAR_RESET.store(false, Ordering::Release);
+        return;
+    };
+
+    let now_ms = mono_now_ms();
+    let keep_job = match job.phase {
+        CharResetPhase::WaitModelSwap {
+            deadline_ms,
+            mut settle_until_ms,
+        } => {
+            let ready = !HAS_PENDING_PED.load(Ordering::Relaxed)
+                && read_local_ped(base, rvas).is_some_and(|ped| {
+                    !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+                        && ped_has_metaped(base, rvas, ped)
+                });
+            if ready {
+                if settle_until_ms == 0 {
+                    settle_until_ms = now_ms.saturating_add(260);
+                }
+                if now_ms >= settle_until_ms {
+                    job.phase = if job.restore_default_outfit {
+                        CharResetPhase::ApplyDefaultOutfit
+                    } else {
+                        CharResetPhase::WaitFinalCleanup {
+                            ready_at_ms: now_ms.saturating_add(450),
+                        }
+                    };
+                } else {
+                    job.phase = CharResetPhase::WaitModelSwap {
+                        deadline_ms,
+                        settle_until_ms,
+                    };
+                }
+                true
+            } else if now_ms >= deadline_ms {
+                apply_full_body_physique_reset(base, rvas);
+                false
+            } else {
+                true
+            }
+        }
+        CharResetPhase::ApplyDefaultOutfit => {
+            let outfit_hash = if let Some(ped) = read_local_ped(base, rvas) {
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
+                clean_default_outfit_hash_for_ped(base, rvas, ped)
+            } else {
+                rvas.default_outfit_hash
+            };
+            if outfit_hash != 0 {
+                crate::protag_swap::note_m0_wardrobe_activity();
+                apply_ped_outfit_handle_now(base, rvas, outfit_hash, tick);
+            }
+            job.phase = CharResetPhase::WaitFinalCleanup {
+                ready_at_ms: now_ms.saturating_add(540),
+            };
+            true
+        }
+        CharResetPhase::WaitFinalCleanup { ready_at_ms } => {
+            if now_ms < ready_at_ms {
+                true
+            } else {
+                if job.restore_default_outfit
+                    && let Some(ped) = read_local_ped(base, rvas)
+                    && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+                    && ped_has_metaped(base, rvas, ped)
+                {
+                    // Trim leftover custom overlay/costume/jacket/hat/beard categories AFTER default
+                    // outfit commits so nothing clips through the vanilla T-shirt and zero nude flash!
+                    const CUSTOM_RESET_STRIP_CATS: &[u32] = &[
+                        crate::wardrobe::CAT_COSTUME,
+                        crate::wardrobe::CAT_MASKS,
+                        crate::wardrobe::CAT_HATS,
+                        crate::wardrobe::CAT_GLOVES,
+                        crate::wardrobe::CAT_SHADES,
+                        crate::wardrobe::CAT_JACKETS,
+                        crate::wardrobe::CAT_HOODIES,
+                        crate::wardrobe::CAT_VESTS,
+                        crate::wardrobe::CAT_SHIRTS,
+                        crate::wardrobe::CAT_BOOTS,
+                        crate::wardrobe::CAT_BEARD,
+                        crate::wardrobe::CAT_MUSTACHE,
+                        crate::wardrobe::CAT_STUBBLE,
+                        crate::wardrobe::CAT_BACKPACK,
+                        crate::wardrobe::CAT_DUFFEL,
+                    ];
+                    remove_metaped_categories_on_ped(base, rvas, ped, CUSTOM_RESET_STRIP_CATS);
+                    if read_ped_metaped_type(base, rvas, ped) == 1 {
+                        // On Lucia, also strip exposed nipple overlay & rebind chest anti-clip fit!
+                        remove_metaped_categories_on_ped(
+                            base,
+                            rvas,
+                            ped,
+                            &[crate::wardrobe::CAT_BODYNIPPLES],
+                        );
+                        apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
+                    }
+                }
+                apply_full_body_physique_reset(base, rvas);
+                false
+            }
+        }
+    };
+
+    if keep_job {
+        if let Ok(mut g) = PENDING_CHAR_RESET.try_lock() {
+            *g = Some(job);
+            HAS_PENDING_CHAR_RESET.store(true, Ordering::Release);
+        } else {
+            HAS_PENDING_CHAR_RESET.store(false, Ordering::Release);
+        }
+    } else {
+        HAS_PENDING_CHAR_RESET.store(false, Ordering::Release);
+    }
+}
+
 fn apply_rebind_wardrobe_fit(base: u64, rvas: &RvaTable, nearest_npc: bool) {
     let Some(ped) = resolve_player_or_nearest_npc(base, rvas, nearest_npc) else {
         return;
@@ -43062,15 +43387,7 @@ fn apply_sober_up_and_reset_goofy_ex(base: u64, rvas: &RvaTable, restore_charact
         apply_resolved_channels(base, rvas, restored);
     }
     apply_freak_body_morphs_only(base, rvas, 0);
-    BODY_FAT_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_MUSCLE_DEF_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
-    BODY_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
-    apply_body_fat_muscle(base, rvas, 0.0, 0.0);
-    if HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
-        apply_reset_all_granular_body_morphs(base, rvas, false);
-    }
-    apply_player_scale(base, rvas, 1.0);
+    apply_full_body_physique_reset(base, rvas);
     apply_stop_scripted_anim(base, rvas, false, true);
     apply_set_movement_clipset_style(base, rvas, 0);
     apply_native_vision_fx(base, rvas, 0, false);
@@ -43121,8 +43438,16 @@ fn apply_sober_up_and_reset_goofy_ex(base: u64, rvas: &RvaTable, restore_charact
             || SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) != 0;
         if morphed {
             apply_clear_permanent_skin_and_restore(base, rvas);
-        } else if rvas.default_outfit_hash != 0 {
-            apply_ped_outfit_handle_cmd(base, rvas, rvas.default_outfit_hash);
+        } else {
+            let outfit_hash = if let Some(ped) = read_local_ped(base, rvas) {
+                apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
+                clean_default_outfit_hash_for_ped(base, rvas, ped)
+            } else {
+                rvas.default_outfit_hash
+            };
+            if outfit_hash != 0 {
+                apply_ped_outfit_handle_cmd(base, rvas, outfit_hash);
+            }
         }
     }
 

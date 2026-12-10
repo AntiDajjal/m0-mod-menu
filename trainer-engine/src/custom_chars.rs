@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::names::{JsonParser, JsonValue};
 use crate::trainer::SavedOutfit;
 use crate::wardrobe::{
-    CAT_BEARD, CAT_BODYNIPPLES, CAT_BOOTS, CAT_DRESS, CAT_GLOVES, CAT_HATS, CAT_HAIR,
+    CAT_BEARD, CAT_BODYNIPPLES, CAT_BOOTS, CAT_COSTUME, CAT_DRESS, CAT_GLOVES, CAT_HATS, CAT_HAIR,
     CAT_HAIRCOLOR, CAT_HOODIES, CAT_JACKETS, CAT_MASKS, CAT_MUSTACHE, CAT_PANTS, CAT_SHADES,
     CAT_SHIRTS, CAT_SHOES, CAT_SHORTS, CAT_SKIRTS, CAT_STUBBLE, CAT_SWEATSHIRTS, CAT_TANKTOPS,
     CAT_TSHIRTS, CAT_UNDERWEAR_BRA, CAT_VESTS,
@@ -191,11 +191,29 @@ fn known_builtin_item_slot_cat(item_hash: u32) -> Option<(&'static str, u32)> {
         0x11aa_daad => Some(("mustache", CAT_MUSTACHE)),
         0x3e0b_897a => Some(("stubble", CAT_STUBBLE)),
         0x1e33_7955 | 0x05ce_7a16 => Some(("shirts", CAT_SHIRTS)),
+        0x0eb3_e3c1 | 0x25d5_d997 => Some(("tshirts", CAT_TSHIRTS)),
         0x058c_8f69 | 0xed80_2095 => Some(("jackets", CAT_JACKETS)),
-        0x0fe3_fed5 | 0x33e6_9689 => Some(("pants", CAT_PANTS)),
-        0x17e3_7633 | 0x257c_c9f8 => Some(("shoes", CAT_BOOTS)),
+        0x00eb_36e5 => Some(("hoodies", CAT_HOODIES)),
+        0x0fe3_fed5 | 0x33e6_9689 | 0x3160_5944 => Some(("pants", CAT_PANTS)),
+        0x17e3_7633 | 0x257c_c9f8 | 0x5fbc_5b9f => Some(("shoes", CAT_BOOTS)),
         0x42d4_e165 | 0xab91_e761 => Some(("hats", CAT_HATS)),
-        0xe330_5e00 | 0x343a_b304 => Some(("gloves", CAT_GLOVES)),
+        0xe330_5e00 | 0x343a_b304 | 0xb993_6c3b | 0xd160_cba6 => Some(("gloves", CAT_GLOVES)),
+        // Verified Furverts / Animal Fursuit Player Wardrobe items (`packs.rpf@0x11ccb2000`).
+        0x6df7_e091
+        | 0xfb1e_bace
+        | 0xf8d3_6144
+        | 0x22ec_826c
+        | 0x696f_8cd4
+        | 0xc620_dae0
+        | 0xad37_e894 => Some(("costume", CAT_COSTUME)),
+        0xc698_79c5
+        | 0xf253_ef95
+        | 0x73a6_2cb1
+        | 0xb6f2_da7a
+        | 0x45c5_6b41
+        | 0x54a6_0902
+        | 0x4b7b_1777 => Some(("masks", CAT_MASKS)),
+        0x7c92_e429 | 0x37d1_4207 => Some(("shoes", CAT_SHOES)),
         _ => None,
     }
 }
@@ -218,6 +236,7 @@ fn slot_name_to_cat_hash(slot: &str, item_hash: u32) -> u32 {
         "hoodies" => CAT_HOODIES,
         "vests" => CAT_VESTS,
         "dress" => CAT_DRESS,
+        "costume" | "costumes" => CAT_COSTUME,
         "pants" => CAT_PANTS,
         "shorts" => CAT_SHORTS,
         "skirts" => CAT_SKIRTS,
@@ -236,7 +255,9 @@ fn layer_order_rank(slot: &str, cat_hash: u32) -> u8 {
         CAT_HAIR => return 0,
         CAT_HAIRCOLOR => return 1,
         CAT_STUBBLE | CAT_BEARD | CAT_MUSTACHE => return 2,
-        CAT_SHIRTS | CAT_TSHIRTS | CAT_TANKTOPS | CAT_SWEATSHIRTS | CAT_DRESS => return 3,
+        CAT_SHIRTS | CAT_TSHIRTS | CAT_TANKTOPS | CAT_SWEATSHIRTS | CAT_DRESS | CAT_COSTUME => {
+            return 3;
+        }
         CAT_JACKETS | CAT_HOODIES | CAT_VESTS => return 4,
         CAT_PANTS | CAT_SHORTS | CAT_SKIRTS => return 5,
         CAT_BOOTS | CAT_SHOES => return 6,
@@ -248,7 +269,7 @@ fn layer_order_rank(slot: &str, cat_hash: u32) -> u8 {
         "hair" => 0,
         "haircolor" => 1,
         "stubble" | "beard" | "mustache" => 2,
-        "shirts" | "tshirts" | "tanktops" | "sweatshirts" | "dress" => 3,
+        "shirts" | "tshirts" | "tanktops" | "sweatshirts" | "dress" | "costume" | "costumes" => 3,
         "jackets" | "hoodies" | "vests" => 4,
         "pants" | "shorts" | "skirts" => 5,
         "shoes" | "boots" => 6,
@@ -319,6 +340,30 @@ pub fn compute_safe_post_strip_cats(
         push_if_safe(CAT_MUSTACHE);
     }
 
+    // Full-body animal fursuit / costume exclusion: trims leftover street clothes, hats & glasses
+    // cleanly AFTER the fursuit commits (zero nudity, zero clipping through the fursuit mesh!).
+    if worn_cats.contains(&CAT_COSTUME) {
+        for c in [
+            CAT_SHIRTS,
+            CAT_TSHIRTS,
+            CAT_TANKTOPS,
+            CAT_SWEATSHIRTS,
+            CAT_JACKETS,
+            CAT_HOODIES,
+            CAT_VESTS,
+            CAT_DRESS,
+            CAT_PANTS,
+            CAT_SHORTS,
+            CAT_SKIRTS,
+            CAT_HATS,
+            CAT_SHADES,
+            CAT_UNDERWEAR_BRA,
+            CAT_BODYNIPPLES,
+        ] {
+            push_if_safe(c);
+        }
+    }
+
     // Upper-body layer exclusion: wearing a shirt without outerwear trims leftover jackets/hoodies/vests.
     let wears_inner_top = worn_cats.contains(&CAT_SHIRTS)
         || worn_cats.contains(&CAT_TSHIRTS)
@@ -333,16 +378,33 @@ pub fn compute_safe_post_strip_cats(
         push_if_safe(CAT_TANKTOPS);
         push_if_safe(CAT_SWEATSHIRTS);
         push_if_safe(CAT_DRESS);
+        push_if_safe(CAT_COSTUME);
         if !wears_outer {
             push_if_safe(CAT_JACKETS);
             push_if_safe(CAT_HOODIES);
             push_if_safe(CAT_VESTS);
+        }
+    } else if worn_cats.contains(&CAT_HOODIES) {
+        // Pullover hoodie worn as a standalone upper suit: strip bulky under-shirts/jackets/costumes
+        // cleanly AFTER the hoodie commits so nothing clips through the hoodie (zero nudity!).
+        for c in [
+            CAT_SHIRTS,
+            CAT_TSHIRTS,
+            CAT_TANKTOPS,
+            CAT_SWEATSHIRTS,
+            CAT_JACKETS,
+            CAT_VESTS,
+            CAT_DRESS,
+            CAT_COSTUME,
+        ] {
+            push_if_safe(c);
         }
     }
     if worn_cats.contains(&CAT_PANTS) {
         push_if_safe(CAT_SHORTS);
         push_if_safe(CAT_SKIRTS);
         push_if_safe(CAT_DRESS);
+        push_if_safe(CAT_COSTUME);
     }
     // Keep face/hands clean if this preset intentionally has no gloves/shades/mask.
     if !items.is_empty() {
@@ -411,10 +473,12 @@ pub fn discover_custom_char_packs(stuff_dir: &Path) -> Vec<CustomCharPack> {
         }
     }
 
-    // Ensure built-in Arthur Morgan pack is always available out of the box even without external files.
-    let builtin = builtin_arthur_morgan_pack();
-    if !packs.iter().any(|p| p.id.eq_ignore_ascii_case(&builtin.id)) {
-        packs.push(builtin);
+    // Ensure built-in packs (Arthur Morgan + Furverts Fursuits) are always available out of the box
+    // even without external files on disk (disk packs with matching `id` take priority).
+    for builtin in [builtin_arthur_morgan_pack(), builtin_furverts_pack()] {
+        if !packs.iter().any(|p| p.id.eq_ignore_ascii_case(&builtin.id)) {
+            packs.push(builtin);
+        }
     }
     packs
 }
@@ -708,27 +772,27 @@ fn parse_outfit_json(
     })
 }
 
-/// Built-in Arthur Morgan pack (verified hashes + all 3 outfits + fixed RAGE9 layering order).
+/// Built-in Arthur Morgan pack (verified hashes + all 3 outfits + fixed RAGE9 layering order,
+/// slim crewneck inner tees under jackets to prevent chest clipping, and calibrated cowboy morphs).
 /// Automatically overridden if a user edits `characters/arthur_morgan/character.json` on disk.
 pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
+    // Calibrated athletic cowboy morphs (0.10..0.15): broadens shoulders/arms cleanly WITHOUT
+    // compounding into a 1.40x barrel chest or pushing inner shirts through closed jackets!
     let arthur_morphs: Vec<(u32, f32)> = vec![
-        (0x4fa3_7eea, 0.45), // Shoulders Width
-        (0xf499_2b1f, 0.40), // Shoulders / Delts
-        (0xacc9_e540, 0.45), // Chest / Pecs Muscle
-        (0x4c36_e931, 0.25), // Chest Weight
-        (0x9ce1_3ca4, 0.40), // Back / Lats Muscle
-        (0x9ced_fc34, 0.35), // Neck Thickness
-        (0xaf12_3d68, 0.35), // Neck / Traps Muscle
-        (0x7f76_781d, 0.40), // Upper Arms / Biceps
-        (0x10e5_dba7, 0.45), // Forearms Muscle
-        (0x9e38_a73e, 0.25), // Abs / Core Muscle
+        (0x4fa3_7eea, 0.15), // Shoulders Width
+        (0xf499_2b1f, 0.12), // Shoulders / Delts
+        (0xacc9_e540, 0.12), // Chest / Pecs Muscle
+        (0x9ce1_3ca4, 0.12), // Back / Lats Muscle
+        (0x9ced_fc34, 0.10), // Neck Thickness
+        (0x7f76_781d, 0.14), // Upper Arms / Biceps
+        (0x10e5_dba7, 0.15), // Forearms Muscle
     ];
 
     let mut gunslinger_items = vec![
         (0x0ed7_bb50, 0), // Medium Hairstyle #06
         (0x0285_1771, 0), // Brunette Hair Color #01
-        (0x0f97_3a16, 0), // Full Beard #01
-        (0x1e33_7955, 0), // Blue Casual Shirt #01
+        (0x11e6_da7c, 0), // Full Beard #02 (rugged trimmed Arthur beard)
+        (0x0eb3_e3c1, 0), // Blue Crewneck T-Shirt #02 (layers cleanly inside Brown Jacket #01)
         (0x058c_8f69, 0), // Brown Jacket #01
         (0x0fe3_fed5, 0), // Blue Denim Pants #03
         (0x17e3_7633, 0), // Cowboy Boots #03
@@ -742,7 +806,7 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
         (0x0ed7_bb50, 0), // Medium Hairstyle #06
         (0x0285_1771, 0), // Brunette Hair Color #01
         (0x3e0b_897a, 0), // Stubble #01
-        (0x1e33_7955, 0), // Blue Casual Shirt #01
+        (0x1e33_7955, 0), // Blue Casual Shirt #01 (standalone, no jacket -> zero clipping)
         (0x0fe3_fed5, 0), // Blue Denim Pants #03
         (0x17e3_7633, 0), // Cowboy Boots #03
         (0x42d4_e165, 0), // Brown Cowboy Hat
@@ -755,7 +819,7 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
         (0x02f4_5b60, 0), // Brunette Hair Color #02
         (0x11e6_da7c, 0), // Full Beard #02
         (0x11aa_daad, 0), // Chevron Mustache #01
-        (0x05ce_7a16, 0), // Brown Casual Shirt #01
+        (0x25d5_d997, 0), // Brown Crewneck T-Shirt #01 (layers cleanly inside Denim Jacket #01)
         (0xed80_2095, 0), // Brown Denim Jacket #01
         (0x33e6_9689, 0), // Black Work Pants #01
         (0x257c_c9f8, 0), // Brown Work Boots #02
@@ -769,7 +833,7 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
         id: "arthur_morgan".into(),
         name: "Arthur Morgan".into(),
         author: "M0 Custom Character Builder".into(),
-        version: "1.0.0".into(),
+        version: "1.1.0".into(),
         tier: 1,
         rig_mp_type: 0,
         model_name: "player_story000_01".into(),
@@ -782,9 +846,9 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
                 metaped_type: 0,
                 items: gunslinger_items,
                 strip_cats: gunslinger_strips,
-                body_fat: 0.15,
-                body_muscle: 0.55,
-                body_height_cm: 185,
+                body_fat: 0.05,
+                body_muscle: 0.25,
+                body_height_cm: 184,
                 player_scale: 1.0,
                 granular_morphs: arthur_morphs.clone(),
             },
@@ -794,9 +858,9 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
                 metaped_type: 0,
                 items: summer_items,
                 strip_cats: summer_strips,
-                body_fat: 0.12,
-                body_muscle: 0.55,
-                body_height_cm: 185,
+                body_fat: 0.04,
+                body_muscle: 0.25,
+                body_height_cm: 184,
                 player_scale: 1.0,
                 granular_morphs: arthur_morphs.clone(),
             },
@@ -806,12 +870,114 @@ pub fn builtin_arthur_morgan_pack() -> CustomCharPack {
                 metaped_type: 0,
                 items: rugged_items,
                 strip_cats: rugged_strips,
-                body_fat: 0.18,
-                body_muscle: 0.60,
-                body_height_cm: 185,
+                body_fat: 0.06,
+                body_muscle: 0.28,
+                body_height_cm: 184,
                 player_scale: 1.0,
                 granular_morphs: arthur_morphs,
             },
+        ],
+    }
+}
+
+/// Built-in Furverts / Animal Fursuits pack using 100%-verified GTA VI 1.0.2.1 Player Wardrobe
+/// (`packs.rpf@0x11ccb2000`) hashes — adds Chase (Fox), Apex (Lioness), Rottweiler/Dog, Black
+/// Wolf (Jason rig), and Female Cat / Animal Suit (Lucia rig) out of the box.
+pub fn builtin_furverts_pack() -> CustomCharPack {
+    let make_outfit = |name: &str, base_outfit_hash: u32, metaped_type: u8, raw_items: Vec<(u32, u32)>| {
+        let mut items = raw_items;
+        sort_items_for_safe_layering(&mut items, &[]);
+        let strip_cats = compute_safe_post_strip_cats(&items, &[], &[], metaped_type);
+        CustomCharOutfit {
+            name: name.into(),
+            base_outfit_hash,
+            metaped_type,
+            items,
+            strip_cats,
+            body_fat: 0.0,
+            body_muscle: 0.0,
+            body_height_cm: 180,
+            player_scale: 1.0,
+            granular_morphs: Vec::new(),
+        }
+    };
+
+    CustomCharPack {
+        id: "furverts_pack".into(),
+        name: "Furverts & Fursuits".into(),
+        author: "M0 Built-In (GTA VI 1.0.2.1)".into(),
+        version: "1.0.0".into(),
+        tier: 1,
+        rig_mp_type: 0xFF,
+        model_name: "player_story000_01 / _00".into(),
+        model_hash64: 0,
+        source_tag: "BUILT-IN".into(),
+        outfits: vec![
+            make_outfit(
+                "Chase (Fox Fursuit)",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0xf8d3_6144, 0), // costumeanimal_mr1_004 (White-Belly Spotted Fursuit Body)
+                    (0xc698_79c5, 0), // Chase Fox Fursuit Head (Star Eyes)
+                    (0xb993_6c3b, 0), // Fursuit Paw Gloves
+                    (0x37d1_4207, 0), // Chase Fursuit Paw Feet
+                ],
+            ),
+            make_outfit(
+                "Apex (Lioness Fursuit)",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0xfb1e_bace, 0), // costumeanimal_mr1_004 (Base Animal Fursuit)
+                    (0xf253_ef95, 0), // Apex Lioness Fursuit Head (Heart Eyes)
+                    (0xb993_6c3b, 0), // Fursuit Paw Gloves
+                    (0x7c92_e429, 0), // Fursuit Paw Feet
+                ],
+            ),
+            make_outfit(
+                "Rottweiler / Dog Fursuit",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0x6df7_e091, 0), // costumeanimal_mr1_004 (Solid Black / Charcoal Fursuit Body)
+                    (0x73a6_2cb1, 0), // Dog Fursuit Head (Tan & Brown)
+                    (0xb993_6c3b, 0), // Fursuit Paw Gloves
+                    (0x7c92_e429, 0), // Fursuit Paw Feet
+                ],
+            ),
+            make_outfit(
+                "Black Wolf Fursuit",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0x6df7_e091, 0), // costumeanimal_mr1_004 (Solid Black Fursuit Body)
+                    (0xb6f2_da7a, 0), // Black Wolf Fursuit Head (Amber Eyes)
+                    (0xb993_6c3b, 0), // Fursuit Paw Gloves
+                    (0x7c92_e429, 0), // Fursuit Paw Feet
+                ],
+            ),
+            make_outfit(
+                "Lucia Black Cat Suit",
+                0x2ecb_a5eb, // Hoodie, Pants & Shoes (Lucia) #1 — zero nude flash!
+                1,
+                vec![
+                    (0x00eb_36e5, 0), // Black Pullover Hoodie #03 (F) — verified solid black torso cover
+                    (0x3160_5944, 0), // Black Leather Pants (F) — sleek catsuit bottoms
+                    (0x5fbc_5b9f, 0), // Black Boots #02 (F)
+                    (0xd160_cba6, 0), // Black Tactical Gloves #02 (F) — solid black paws
+                    (0x4b7b_1777, 0), // Cat / Bunny Fursuit Head (Mask #26, F)
+                ],
+            ),
+            make_outfit(
+                "Lucia Tactical Cat Suit",
+                0xc7ee_b79b, // Tactical, Full-Body Suit & Shoes (Lucia) — real native full-body suit!
+                1,
+                vec![
+                    (0xd160_cba6, 0), // Black Tactical Gloves #02 (F)
+                    (0x4b7b_1777, 0), // Cat / Bunny Fursuit Head (Mask #26, F)
+                ],
+            ),
         ],
     }
 }
@@ -932,6 +1098,23 @@ mod tests {
         assert!(!summer.strip_cats.contains(&CAT_BOOTS));
         assert!(!summer.strip_cats.contains(&CAT_HATS));
         assert!(!summer.strip_cats.contains(&CAT_STUBBLE));
+
+        // Arthur Morgan v1.1.0 Gunslinger & Rugged Outlaw use slim crewneck tees (`CAT_TSHIRTS`)
+        // under fitted jackets, strip bulky `CAT_SHIRTS` to eliminate chest clipping, use the
+        // rugged short beard (`0x11e6_da7c`), and stay within calibrated non-bloated morph limits!
+        for idx in [0usize, 2usize] {
+            let o = &pack.outfits[idx];
+            assert!(
+                o.strip_cats.contains(&CAT_SHIRTS),
+                "Arthur jacket outfit '{}' must strip bulky CAT_SHIRTS",
+                o.name
+            );
+            assert!(!o.strip_cats.contains(&CAT_TSHIRTS));
+            assert!(!o.strip_cats.contains(&CAT_JACKETS));
+            assert!(o.items.iter().any(|&(h, _)| h == 0x11e6_da7c));
+            assert!(o.body_muscle <= 0.30);
+            assert!(o.granular_morphs.iter().all(|&(_, v)| v <= 0.20));
+        }
     }
 
     #[test]
@@ -986,13 +1169,70 @@ mod tests {
         .unwrap();
 
         let packs = discover_custom_char_packs(&stuff_dir);
-        assert_eq!(packs.len(), 1);
+        assert_eq!(packs.len(), 2);
+        assert_eq!(packs[0].id, "arthur_morgan");
         assert_eq!(packs[0].source_tag, "DISK");
         assert_eq!(packs[0].version, "1.0.1");
         assert_eq!(packs[0].outfits.len(), 2);
         assert_eq!(packs[0].outfits[0].name, "Gunslinger");
         assert_eq!(packs[0].outfits[1].name, "Summer Gunslinger");
+        assert_eq!(packs[1].id, "furverts_pack");
+        assert_eq!(packs[1].source_tag, "BUILT-IN");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn builtin_furverts_pack_has_verified_outfits_and_safe_costume_strips() {
+        let pack = builtin_furverts_pack();
+        assert_eq!(pack.id, "furverts_pack");
+        assert_eq!(pack.outfits.len(), 6);
+        assert_eq!(pack.outfits[0].name, "Chase (Fox Fursuit)");
+        assert_eq!(pack.outfits[1].name, "Apex (Lioness Fursuit)");
+        assert_eq!(pack.outfits[2].name, "Rottweiler / Dog Fursuit");
+        assert_eq!(pack.outfits[3].name, "Black Wolf Fursuit");
+        assert_eq!(pack.outfits[4].name, "Lucia Black Cat Suit");
+        assert_eq!(pack.outfits[5].name, "Lucia Tactical Cat Suit");
+
+        // Chase uses the white-belly spotted fursuit (`0xf8d3_6144`) and Black Wolf uses the solid
+        // black fursuit (`0x6df7_e091`) — matching their heads cleanly!
+        let chase_spec = pack.build_apply_spec(0, false).expect("chase spec");
+        assert_eq!(chase_spec.required_mp_type, 0);
+        assert_eq!(chase_spec.target_model_hash64, MODEL_HASH_JASON);
+        assert_eq!(chase_spec.items[0].0, 0xf8d3_6144); // CAT_COSTUME first
+        assert!(chase_spec.strip_cats.contains(&CAT_SHIRTS));
+        assert!(chase_spec.strip_cats.contains(&CAT_PANTS));
+        assert!(chase_spec.strip_cats.contains(&CAT_HATS));
+        assert!(!chase_spec.strip_cats.contains(&CAT_COSTUME));
+        assert!(!chase_spec.strip_cats.contains(&CAT_MASKS));
+        assert!(!chase_spec.strip_cats.contains(&CAT_GLOVES));
+        assert!(!chase_spec.strip_cats.contains(&CAT_SHOES));
+        for &prot in PROTECTED_BODY_CATS {
+            assert!(!chase_spec.strip_cats.contains(&prot));
+        }
+
+        let wolf_spec = pack.build_apply_spec(3, false).expect("wolf spec");
+        assert_eq!(wolf_spec.items[0].0, 0x6df7_e091); // Solid black fursuit body!
+
+        // Female Lucia Black Cat Suit uses 100%-verified clothed hoodie + leather pants + boots +
+        // gloves + Cat head (NEVER broken `0xad37_e894`, zero nudity!) and strips bra/nipples safely!
+        let lucia_spec = pack.build_apply_spec(4, false).expect("lucia cat suit spec");
+        assert_eq!(lucia_spec.required_mp_type, 1);
+        assert_eq!(lucia_spec.target_model_hash64, MODEL_HASH_LUCIA);
+        assert!(!lucia_spec.items.iter().any(|&(h, _)| h == 0xad37_e894));
+        assert!(lucia_spec.strip_cats.contains(&CAT_UNDERWEAR_BRA));
+        assert!(lucia_spec.strip_cats.contains(&CAT_BODYNIPPLES));
+        assert!(!lucia_spec.strip_cats.contains(&CAT_HOODIES));
+        assert!(!lucia_spec.strip_cats.contains(&CAT_PANTS));
+        assert!(!lucia_spec.strip_cats.contains(&CAT_BOOTS));
+        assert!(!lucia_spec.strip_cats.contains(&CAT_GLOVES));
+        assert!(!lucia_spec.strip_cats.contains(&CAT_MASKS));
+
+        // Lucia Tactical Cat Suit preserves her native Full-Body Tactical Suit (`0xc7ee_b79b`)!
+        let lucia_tac = pack.build_apply_spec(5, false).expect("lucia tactical cat suit spec");
+        assert_eq!(lucia_tac.required_mp_type, 1);
+        assert_eq!(lucia_tac.base_outfit_hash, 0xc7ee_b79b);
+        assert!(!lucia_tac.strip_cats.contains(&CAT_COSTUME));
+        assert!(!lucia_tac.strip_cats.contains(&CAT_MASKS));
     }
 }
