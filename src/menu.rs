@@ -4900,11 +4900,11 @@ impl BoostMenuState {
                     "Resize menu & HUD live (50% 1:1 4K to 115%) with exact mouse clicks and corner-pinned HUD.",
                 ),
                 MenuItem::value(
-                    "Language / Dil",
+                    "Language / Dil / 语言",
                     c.language.name(),
                     ItemAction::CycleLanguage,
                     ApplyMode::LiveInstant,
-                    "Switch UI language live (English / Türkçe)",
+                    "Switch UI language live (English / Türkçe / 简体中文)",
                     "Saved to M0Config.ini and preserved across presets and auto-tune.",
                 ),
                 MenuItem::value(
@@ -5261,7 +5261,9 @@ impl BoostMenuState {
                 rows
             }
 
-            sub if sub.is_trainer() => crate::trainer_ui::build_trainer_items(sub, &self.trainer),
+            sub if sub.is_trainer() => {
+                crate::trainer_ui::build_trainer_items(sub, &self.trainer, self.cfg.language)
+            }
             _ => Vec::new(),
         };
         self.snap_cursor_to_selectable(1);
@@ -5765,10 +5767,15 @@ mod tests {
                 "pillar {pillar:?} should stay scannable (8..=28 rows), got {}",
                 menu.items.len()
             );
-            // Turkish titles & breadcrumbs must never be empty!
+            // Turkish & Simplified Chinese titles & breadcrumbs must never be empty!
             assert!(!crate::i18n::submenu_title(pillar, crate::config::Language::Turkish).is_empty());
             assert!(
                 !crate::i18n::submenu_breadcrumb(pillar, crate::config::Language::Turkish)
+                    .is_empty()
+            );
+            assert!(!crate::i18n::submenu_title(pillar, crate::config::Language::Chinese).is_empty());
+            assert!(
+                !crate::i18n::submenu_breadcrumb(pillar, crate::config::Language::Chinese)
                     .is_empty()
             );
 
@@ -5834,6 +5841,11 @@ mod tests {
             assert!(!crate::i18n::submenu_title(studio, crate::config::Language::Turkish).is_empty());
             assert!(
                 !crate::i18n::submenu_breadcrumb(studio, crate::config::Language::Turkish)
+                    .is_empty()
+            );
+            assert!(!crate::i18n::submenu_title(studio, crate::config::Language::Chinese).is_empty());
+            assert!(
+                !crate::i18n::submenu_breadcrumb(studio, crate::config::Language::Chinese)
                     .is_empty()
             );
 
@@ -6515,5 +6527,23 @@ mod tests {
         assert_eq!(crate::trainer_ui::CASH_ACCOUNTS.len(), 4);
         assert!(crate::trainer_ui::CASH_ACCOUNTS[1].contains("BuckMe"));
         assert!(crate::trainer_ui::CASH_ACCOUNTS[3].contains("Both"));
+
+        // 5. Vehicle Spawner exposes selective Spawn With Alarm Disabled toggle (ON by default)
+        menu.submenu = SubmenuId::TrainerVehicles;
+        menu.rebuild_items();
+        let alarm_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action
+                    == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleVehDisableAlarm)
+            })
+            .expect("Vehicle Spawner must expose Spawn With Alarm Disabled toggle");
+        assert!(menu.trainer.veh_disable_alarm);
+        menu.cursor = alarm_idx;
+        let _ = menu.activate(0);
+        assert!(!menu.trainer.veh_disable_alarm);
+        let _ = menu.activate(0);
+        assert!(menu.trainer.veh_disable_alarm);
     }
 }

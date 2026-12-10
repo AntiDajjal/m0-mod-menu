@@ -141,6 +141,7 @@ pub struct TrainerPreset {
     pub fun_gun_idx: usize,
     pub veh_warp_in: bool,
     pub veh_keep_prev: bool,
+    pub veh_disable_alarm: bool,
     pub veh_ghost_preview: bool,
     pub veh_ice_drift: bool,
     pub reveal_map: bool,
@@ -185,6 +186,7 @@ impl Default for TrainerPreset {
             fun_gun_idx: 0,      // Off
             veh_warp_in: true,
             veh_keep_prev: true,
+            veh_disable_alarm: true,
             veh_ghost_preview: false,
             veh_ice_drift: false,
             reveal_map: false,
@@ -427,6 +429,7 @@ impl TrainerPreset {
              \x20\x20\"fun_gun_idx\": {},\n\
              \x20\x20\"veh_warp_in\": {},\n\
              \x20\x20\"veh_keep_prev\": {},\n\
+             \x20\x20\"veh_disable_alarm\": {},\n\
              \x20\x20\"veh_ghost_preview\": {},\n\
              \x20\x20\"veh_ice_drift\": {},\n\
              \x20\x20\"reveal_map\": {},\n\
@@ -465,6 +468,7 @@ impl TrainerPreset {
             s.fun_gun_idx,
             s.veh_warp_in,
             s.veh_keep_prev,
+            s.veh_disable_alarm,
             s.veh_ghost_preview,
             s.veh_ice_drift,
             s.reveal_map,
@@ -527,6 +531,7 @@ impl TrainerPreset {
             fun_gun_idx: obj_u64(&root, "fun_gun_idx").unwrap_or(0) as usize,
             veh_warp_in: obj_bool(&root, "veh_warp_in").unwrap_or(d.veh_warp_in),
             veh_keep_prev: obj_bool(&root, "veh_keep_prev").unwrap_or(d.veh_keep_prev),
+            veh_disable_alarm: obj_bool(&root, "veh_disable_alarm").unwrap_or(d.veh_disable_alarm),
             veh_ghost_preview: obj_bool(&root, "veh_ghost_preview").unwrap_or(d.veh_ghost_preview),
             veh_ice_drift: obj_bool(&root, "veh_ice_drift").unwrap_or(false),
             reveal_map: obj_bool(&root, "reveal_map").unwrap_or(false),

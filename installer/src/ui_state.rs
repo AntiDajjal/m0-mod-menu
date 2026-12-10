@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use m0_mod_menu::animator::damp;
-use m0_mod_menu::config::HardwareProfile;
+use m0_mod_menu::config::{HardwareProfile, Language};
 use m0_mod_menu::updater::UpdateState;
 
 use crate::ops;
@@ -96,6 +96,9 @@ pub enum HitId {
     KeyCardTrainer,
     KeyCardWaypoint,
     BtnSaveKeys,
+    LangEnglish,
+    LangTurkish,
+    LangChinese,
     ToggleModMenuOnly,
     ToggleAutoUpdate,
     ToggleAutoInstall,
@@ -198,6 +201,7 @@ pub struct LauncherState {
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     pub mod_menu_only: bool,
+    pub language: Language,
     pub purge_on_uninstall: bool,
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
@@ -286,6 +290,7 @@ impl LauncherState {
             auto_check_updates: initial_hk.auto_check_updates,
             auto_install_updates: initial_hk.auto_install_updates,
             mod_menu_only: initial_hk.mod_menu_only,
+            language: initial_hk.language,
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -359,6 +364,7 @@ impl LauncherState {
             auto_check_updates: self.auto_check_updates,
             auto_install_updates: self.auto_install_updates,
             mod_menu_only: self.mod_menu_only,
+            language: self.language,
         }
     }
 

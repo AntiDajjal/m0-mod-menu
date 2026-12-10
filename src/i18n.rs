@@ -1,13 +1,14 @@
 //! Internationalization (`i18n`) support for `M0 Mod Menu`.
 //!
 //! Defaults to `Language::English` with zero heap allocation (`Cow::Borrowed`).
-//! Switching to `Language::Turkish` (`Türkçe`) translates all Boost & Trainer menus,
-//! descriptions, showroom cards, status badges, telemetry HUD labels, and dynamic readouts
-//! live without restarting the game.
+//! Switching to `Language::Turkish` (`Türkçe`) or `Language::Chinese` (`简体中文`) translates
+//! all Boost & Trainer menus, descriptions, showroom cards, status badges, telemetry HUD labels,
+//! and dynamic readouts live without restarting the game.
 
 use std::borrow::Cow;
 
 use crate::config::Language;
+use crate::i18n_zh;
 use crate::menu::{ApplyMode, SubmenuId};
 
 /// Language-aware uppercase conversion (properly maps Turkish `i` -> `İ` and `ı` -> `I`).
@@ -36,8 +37,10 @@ pub fn uppercase(lang: Language, text: &str) -> String {
 }
 
 pub fn submenu_title(sub: SubmenuId, lang: Language) -> &'static str {
-    if lang == Language::English {
-        return sub.title();
+    match lang {
+        Language::English => return sub.title(),
+        Language::Chinese => return i18n_zh::submenu_title(sub),
+        Language::Turkish => {}
     }
     match sub {
         SubmenuId::Main => "M0 MOD MENÜ",
@@ -88,8 +91,10 @@ pub fn submenu_title(sub: SubmenuId, lang: Language) -> &'static str {
 }
 
 pub fn submenu_breadcrumb(sub: SubmenuId, lang: Language) -> &'static str {
-    if lang == Language::English {
-        return sub.breadcrumb();
+    match lang {
+        Language::English => return sub.breadcrumb(),
+        Language::Chinese => return i18n_zh::submenu_breadcrumb(sub),
+        Language::Turkish => {}
     }
     match sub {
         SubmenuId::Main => "M0 BOOST ANA MENÜ  •  [TAB] TRAINER",
@@ -140,8 +145,10 @@ pub fn submenu_breadcrumb(sub: SubmenuId, lang: Language) -> &'static str {
 }
 
 pub fn apply_mode_badge(mode: ApplyMode, lang: Language) -> &'static str {
-    if lang == Language::English {
-        return mode.badge();
+    match lang {
+        Language::English => return mode.badge(),
+        Language::Chinese => return i18n_zh::apply_mode_badge(mode),
+        Language::Turkish => {}
     }
     match mode {
         ApplyMode::LiveInstant => "CANLI",
@@ -168,6 +175,13 @@ pub fn toggle_label(on: bool, lang: Language) -> &'static str {
                 "KAPALI"
             }
         }
+        Language::Chinese => {
+            if on {
+                "开启"
+            } else {
+                "关闭"
+            }
+        }
     }
 }
 
@@ -175,18 +189,33 @@ pub fn back_label(lang: Language) -> &'static str {
     match lang {
         Language::English => "‹ BACK",
         Language::Turkish => "‹ GERİ",
+        Language::Chinese => "‹ 返回",
     }
 }
 
-pub fn tab_boost_label(_lang: Language) -> &'static str {
-    "BOOST"
+pub fn tab_boost_label(lang: Language) -> &'static str {
+    match lang {
+        Language::Chinese => "加速",
+        Language::English | Language::Turkish => "BOOST",
+    }
 }
 
-pub fn tab_trainer_label(active_cheats: usize, _lang: Language) -> String {
-    if active_cheats > 0 {
-        format!("TRAINER·{active_cheats}")
-    } else {
-        "TRAINER".to_owned()
+pub fn tab_trainer_label(active_cheats: usize, lang: Language) -> String {
+    match lang {
+        Language::Chinese => {
+            if active_cheats > 0 {
+                format!("修改器·{active_cheats}")
+            } else {
+                "修改器".to_owned()
+            }
+        }
+        Language::English | Language::Turkish => {
+            if active_cheats > 0 {
+                format!("TRAINER·{active_cheats}")
+            } else {
+                "TRAINER".to_owned()
+            }
+        }
     }
 }
 
@@ -229,6 +258,21 @@ pub fn footer_hint(
                 )
             }
         }
+        Language::Chinese => {
+            if is_trainer {
+                if has_waypoint {
+                    format!(
+                        "[{tr_k}] 修改器  •  [Tab] 加速  •  [{wp_k}] 传送  •  右键: 返回"
+                    )
+                } else {
+                    format!("[{tr_k}] 修改器   •   [Tab] 加速   •   右键: 返回")
+                }
+            } else {
+                format!(
+                    "[{open_k}] 加速   •   [{tr_k}] 修改器   •   [Tab] 切换   •   右键: 返回"
+                )
+            }
+        }
     }
 }
 
@@ -236,13 +280,27 @@ pub fn tr<'a>(lang: Language, text: &'a str) -> Cow<'a, str> {
     if lang == Language::English || text.is_empty() {
         return Cow::Borrowed(text);
     }
-    if let Some(exact) = tr_exact_turkish(text) {
-        return Cow::Borrowed(exact);
+    match lang {
+        Language::English => Cow::Borrowed(text),
+        Language::Turkish => {
+            if let Some(exact) = tr_exact_turkish(text) {
+                return Cow::Borrowed(exact);
+            }
+            if let Some(dynamic) = tr_dynamic_turkish(text) {
+                return Cow::Owned(dynamic);
+            }
+            Cow::Borrowed(text)
+        }
+        Language::Chinese => {
+            if let Some(exact) = i18n_zh::tr_exact(text) {
+                return Cow::Borrowed(exact);
+            }
+            if let Some(dynamic) = i18n_zh::tr_dynamic(text) {
+                return Cow::Owned(dynamic);
+            }
+            Cow::Borrowed(text)
+        }
     }
-    if let Some(dynamic) = tr_dynamic_turkish(text) {
-        return Cow::Owned(dynamic);
-    }
-    Cow::Borrowed(text)
 }
 
 fn tr_exact_turkish(s: &str) -> Option<&'static str> {
@@ -781,7 +839,10 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
 
         // ---- HUD, Themes & Language ----
         "Language / Dil" => "Dil / Language",
-        "Switch UI language live (English / Türkçe)" => "Arayüz dilini canlı değiştir (English / Türkçe)",
+        "Language / Dil / 语言" => "Dil / Language / 语言",
+        "Switch UI language live (English / Türkçe)" => "Arayüz dilini canlı değiştir (English / Türkçe / 简体中文)",
+        "Switch UI language live (English / Türkçe / 简体中文)" => "Arayüz dilini canlı değiştir (English / Türkçe / 简体中文)",
+        "Saved to M0Config.ini — also works in F4-Only & Standalone mode." => "M0Config.ini dosyasına kaydedilir — Sadece F4 ve Bağımsız modda da çalışır.",
         "Saved to M0Config.ini and preserved across presets and auto-tune." => "M0Config.ini dosyasına kaydedilir; hazır ayarlarda korunur.",
         "Telemetry HUD" => "Telemetri HUD",
         "Toggle live anytime with Ctrl+Insert" => "Ctrl+Insert ile istediğin an aç/kapat",
@@ -1036,6 +1097,9 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "Keep Previous Vehicle" => "Önceki Aracı Koru",
         "Keeps your old spawned car in the world" => "Eski oluşturduğun aracı dünyada bırakır",
         "Turn OFF to automatically replace the previous spawned car." => "Önceki aracı otomatik silip yenisiyle değiştirmek için KAPAT.",
+        "Spawn With Alarm Disabled" => "Alarmsız Oluştur (Alarm Kapalı)",
+        "Strips factory Alarm, Immobilizer & Tracker on spawned cars" => "Oluşturulan araçlardaki fabrika Alarm, İmmobilizer ve Takipçiyi kaldırır",
+        "Prevents supercars & luxury cars from triggering their car alarm on spawn or entry." => "Süper ve lüks araçların doğduğunda veya binildiğinde alarm çalmasını engeller.",
         "3D World Ghost Preview" => "3D Hayalet Önizleme",
         "Floats a live spinning 3D vehicle ahead of camera" => "Kameranın önünde dönen canlı 3D araç gösterir",
         "Optional companion to the live 2D showroom photo on the right card." => "Sağ karttaki canlı 2D vitrin fotoğrafına isteğe bağlı eşlik eder.",
@@ -1953,5 +2017,53 @@ mod tests {
             "Varlık ID: 0x1234  •  Dünyada oluşturulur."
         );
         assert_eq!(uppercase(Language::Turkish, "Hızlı İşlemler"), "HIZLI İŞLEMLER");
+    }
+
+    #[test]
+    fn chinese_translates_all_menus_toggles_badges_and_dynamic_strings() {
+        assert_eq!(submenu_title(SubmenuId::Main, Language::Chinese), "M0 模组菜单");
+        assert_eq!(submenu_title(SubmenuId::TrainerHome, Language::Chinese), "M0 修改器");
+        assert_eq!(submenu_title(SubmenuId::TrainerVehicles, Language::Chinese), "刷车生成器");
+        assert_eq!(submenu_title(SubmenuId::TrainerProfile, Language::Chinese), "犯罪档案与关系");
+        assert_eq!(toggle_label(true, Language::Chinese), "开启");
+        assert_eq!(toggle_label(false, Language::Chinese), "关闭");
+        assert_eq!(back_label(Language::Chinese), "‹ 返回");
+        assert_eq!(tab_boost_label(Language::Chinese), "加速");
+        assert_eq!(tab_trainer_label(3, Language::Chinese), "修改器·3");
+        assert_eq!(
+            apply_mode_badge(ApplyMode::LiveInstant, Language::Chinese),
+            "实时生效"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "God Mode (Invincible)"),
+            "无敌模式 (完全免伤)"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "Spawn With Alarm Disabled"),
+            "刷车时禁用防盗警报"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "Reveal Full Map (No Fog)"),
+            "解锁全图去迷雾"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "Criminal Profile & Relationship"),
+            "犯罪档案与关系羁绊"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "Asset ID: 0x1234  •  Spawns in-world."),
+            "资产 ID：0x1234  •  将在游戏世界内生成。"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "Load Preset Slot #1"),
+            "读取预设槽位 #1"
+        );
+        assert_eq!(
+            tr(Language::Chinese, "4 ACTIVE"),
+            "4 项生效"
+        );
+        assert!(
+            footer_hint(Language::Chinese, true, "Insert", "F4", "F6", true).contains("修改器")
+        );
     }
 }

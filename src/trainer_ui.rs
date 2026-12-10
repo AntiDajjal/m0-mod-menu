@@ -312,6 +312,7 @@ pub struct TrainerUiState {
     pub veh_class_idx: usize,
     pub veh_warp_in: bool,
     pub veh_keep_prev: bool,
+    pub veh_disable_alarm: bool,
     pub veh_ghost_preview: bool,
     pub veh_page: usize,
     pub veh_power_idx: usize,
@@ -418,6 +419,7 @@ impl Default for TrainerUiState {
             veh_class_idx: 0,
             veh_warp_in: true,
             veh_keep_prev: true,
+            veh_disable_alarm: true,
             veh_ghost_preview: false,
             veh_page: 0,
             veh_power_idx: 0, // 1.0x
@@ -554,6 +556,7 @@ pub enum TrainerAction {
     // Vehicle Spawner
     ToggleVehWarpIn,
     ToggleVehKeepPrev,
+    ToggleVehDisableAlarm,
     ToggleVehGhostPreview,
     CycleVehClass,
     CycleVehPage,
@@ -2310,6 +2313,7 @@ pub fn capture_trainer_preset(tr: &TrainerUiState, name: impl Into<String>) -> e
         fun_gun_idx: tr.fun_gun_idx.min(eng::FUN_GUN_MODES.len().saturating_sub(1)),
         veh_warp_in: tr.veh_warp_in,
         veh_keep_prev: tr.veh_keep_prev,
+        veh_disable_alarm: tr.veh_disable_alarm,
         veh_ghost_preview: tr.veh_ghost_preview,
         veh_ice_drift: tr.veh_ice_drift,
         reveal_map: tr.reveal_map,
@@ -2399,6 +2403,7 @@ pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::Trai
 
     tr.veh_warp_in = s.veh_warp_in;
     tr.veh_keep_prev = s.veh_keep_prev;
+    tr.veh_disable_alarm = s.veh_disable_alarm;
     tr.veh_ghost_preview = s.veh_ghost_preview;
     if !tr.veh_ghost_preview {
         eng::enqueue(MainThreadCmd::ClearGhostVehiclePreview);
@@ -2706,7 +2711,11 @@ fn reset_trainer_ui_body_fields(tr: &mut TrainerUiState) {
     tr.body_morph_values.clear();
 }
 
-pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem> {
+pub fn build_trainer_items(
+    sub: SubmenuId,
+    tr: &TrainerUiState,
+    lang: crate::config::Language,
+) -> Vec<MenuItem> {
     let st = eng::status();
 
     match sub {
@@ -3551,6 +3560,14 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Turn OFF to automatically replace the previous spawned car.",
                 ),
                 MenuItem::toggle(
+                    "Spawn With Alarm Disabled",
+                    tr.veh_disable_alarm,
+                    act(TrainerAction::ToggleVehDisableAlarm),
+                    ApplyMode::LiveInstant,
+                    "Strips factory Alarm, Immobilizer & Tracker on spawned cars",
+                    "Prevents supercars & luxury cars from triggering their car alarm on spawn or entry.",
+                ),
+                MenuItem::toggle(
                     "3D World Ghost Preview",
                     tr.veh_ghost_preview,
                     act(TrainerAction::ToggleVehGhostPreview),
@@ -3901,11 +3918,11 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Updates physical rear plate text live.",
                 ),
                 MenuItem::action_btn(
-                    "Bypass Immobilizer & Tracker",
+                    "Disarm Alarm, Immobilizer & Tracker",
                     act(TrainerAction::BypassImmobilizerTracker),
                     ApplyMode::Action,
-                    "Disables keyless clone-key lock & GPS tracker",
-                    "Steal and keep high-end security vehicles cleanly.",
+                    "Silences car alarm and disables keyless lock & GPS tracker",
+                    "Stops blaring supercar alarms and unlocks high-security vehicles cleanly.",
                 ),
             ]
         }
@@ -5273,6 +5290,14 @@ pub fn build_trainer_items(sub: SubmenuId, tr: &TrainerUiState) -> Vec<MenuItem>
                     "Insert=Boost | F4=Trainer+Swap | F6=Waypoint | F7-F10=Larp.",
                 ),
                 MenuItem::divider("MAINTENANCE"),
+                MenuItem::value(
+                    "Language / Dil / 语言",
+                    lang.name(),
+                    ItemAction::CycleLanguage,
+                    ApplyMode::LiveInstant,
+                    "Switch UI language live (English / Türkçe / 简体中文)",
+                    "Saved to M0Config.ini — also works in F4-Only & Standalone mode.",
+                ),
                 MenuItem::action_btn(
                     "Reload rvas.json & names.json",
                     act(TrainerAction::ReloadTrainerFiles),
@@ -7068,6 +7093,16 @@ pub fn execute_trainer_action(
         // --- Vehicle Spawner ---
         ToggleVehWarpIn => tr.veh_warp_in = !tr.veh_warp_in,
         ToggleVehKeepPrev => tr.veh_keep_prev = !tr.veh_keep_prev,
+        ToggleVehDisableAlarm => {
+            tr.veh_disable_alarm = !tr.veh_disable_alarm;
+            return Some((
+                format!(
+                    "Spawn With Alarm Disabled {}",
+                    if tr.veh_disable_alarm { "ON" } else { "OFF (Stock Alarm)" }
+                ),
+                true,
+            ));
+        }
         ToggleVehGhostPreview => {
             tr.veh_ghost_preview = !tr.veh_ghost_preview;
             if !tr.veh_ghost_preview {
@@ -7117,8 +7152,16 @@ pub fn execute_trainer_action(
                 hash64,
                 keep_prev: tr.veh_keep_prev,
                 warp_inside: tr.veh_warp_in,
+                disable_alarm: tr.veh_disable_alarm,
             });
-            return Some(("Spawning vehicle...".into(), true));
+            return Some((
+                if tr.veh_disable_alarm {
+                    "Spawning vehicle (alarm disabled)...".into()
+                } else {
+                    "Spawning vehicle...".into()
+                },
+                true,
+            ));
         }
         RefreshCatalogs => {
             let msg = eng::reload();
@@ -7293,9 +7336,10 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::DisarmCurrentOrNearestVehAlarm);
             eng::enqueue(MainThreadCmd::BypassCurrentOrNearestVehCloneKey);
             eng::enqueue(MainThreadCmd::DisableCurrentOrNearestVehTracker);
-            return Some(("Bypassed vehicle immobilizer & GPS tracker".into(), true));
+            return Some(("Disarmed vehicle alarm, immobilizer & GPS tracker".into(), true));
         }
 
         // --- Weapons & Fun Guns ---

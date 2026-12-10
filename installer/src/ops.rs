@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use m0_mod_menu::config::{
-    ActiveProfile, BoostConfig, HardwareProfile, SmartPreset, vk_display_name,
+    ActiveProfile, BoostConfig, HardwareProfile, Language, SmartPreset, vk_display_name,
 };
 use m0_mod_menu::injector;
 use m0_mod_menu::neural_engine;
@@ -1619,6 +1619,7 @@ pub struct HotkeySettings {
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     pub mod_menu_only: bool,
+    pub language: Language,
 }
 
 impl Default for HotkeySettings {
@@ -1630,11 +1631,12 @@ impl Default for HotkeySettings {
             auto_check_updates: true,
             auto_install_updates: true,
             mod_menu_only: false,
+            language: Language::English,
         }
     }
 }
 
-/// Loads saved hotkeys & auto-update preference from `Larp\M0ModMenu\M0Config.ini` if present.
+/// Loads saved hotkeys, language & auto-update preference from `Larp\M0ModMenu\M0Config.ini` if present.
 pub fn load_hotkeys_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> HotkeySettings {
     let ini = larp_dir.join("M0ModMenu").join("M0Config.ini");
     if !ini.is_file() {
@@ -1648,10 +1650,11 @@ pub fn load_hotkeys_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> HotkeySe
         auto_check_updates: cfg.auto_check_updates,
         auto_install_updates: cfg.auto_install_updates,
         mod_menu_only: cfg.mod_menu_only,
+        language: cfg.language,
     }
 }
 
-/// Saves hotkeys & auto-update toggle into `Larp\M0ModMenu\M0Config.ini` (preserving all existing
+/// Saves hotkeys, language & auto-update toggle into `Larp\M0ModMenu\M0Config.ini` (preserving all existing
 /// tuned settings, or creating a hardware-auto-tuned config if none exists yet).
 pub fn save_hotkeys_to_larp(
     raw_path: &Path,
@@ -1672,6 +1675,7 @@ pub fn save_hotkeys_to_larp(
     cfg.auto_check_updates = hk.auto_check_updates;
     cfg.auto_install_updates = hk.auto_install_updates;
     cfg.mod_menu_only = hk.mod_menu_only;
+    cfg.language = hk.language;
     cfg.sanitize_guardrails();
     let saved_path = cfg
         .save(&m0_dir)
@@ -1683,6 +1687,7 @@ pub fn save_hotkeys_to_larp(
         auto_check_updates: cfg.auto_check_updates,
         auto_install_updates: cfg.auto_install_updates,
         mod_menu_only: cfg.mod_menu_only,
+        language: cfg.language,
     };
     let mode_tag = if sanitized.mod_menu_only {
         "F4-Only"
@@ -1690,9 +1695,10 @@ pub fn save_hotkeys_to_larp(
         "Full"
     };
     let summary = format!(
-        "Saved settings -> {}  (Mode={} | Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
+        "Saved settings -> {}  (Mode={} | Lang={} | Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
         saved_path.display(),
         mode_tag,
+        sanitized.language.ini_val(),
         vk_display_name(sanitized.open_vk),
         vk_display_name(sanitized.trainer_vk),
         vk_display_name(sanitized.waypoint_vk),
@@ -2591,6 +2597,7 @@ pub fn stage_standalone_bundle_at(
     cfg.auto_check_updates = hk.auto_check_updates;
     cfg.auto_install_updates = hk.auto_install_updates;
     cfg.mod_menu_only = true;
+    cfg.language = hk.language;
     cfg.sanitize_guardrails();
     cfg.save(dst_dir)
         .map_err(|e| format!("Failed to save standalone M0Config.ini: {e}"))?;
@@ -2863,13 +2870,14 @@ mod tests {
             auto_check_updates: false,
             auto_install_updates: false,
             mod_menu_only: false,
+            language: Language::Chinese,
         };
         let ilog = install_m0(&tmp, &hw, custom_hk).expect("install M0");
         assert!(!ilog.is_empty());
         assert!(is_m0_installed(&larp));
         assert_eq!(load_hotkeys_from_larp(&larp, &hw), custom_hk);
 
-        // Standalone hotkey update persists cleanly without reinstalling
+        // Standalone hotkey & language update persists cleanly without reinstalling
         let updated_hk = HotkeySettings {
             open_vk: 0x2D,    // Insert
             trainer_vk: 0x72, // F3
@@ -2877,6 +2885,7 @@ mod tests {
             auto_check_updates: true,
             auto_install_updates: true,
             mod_menu_only: false,
+            language: Language::Turkish,
         };
         let (saved_hk, _) = save_hotkeys_to_larp(&larp, &hw, updated_hk).expect("save hotkeys");
         assert_eq!(saved_hk, updated_hk);

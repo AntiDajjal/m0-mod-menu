@@ -159,7 +159,7 @@ struct GdiTextEngine {
     orig_bmp: windows::Win32::Graphics::Gdi::HGDIOBJ,
     orig_font: Option<windows::Win32::Graphics::Gdi::HGDIOBJ>,
     bits: *mut u32,
-    fonts: HashMap<(FontKind, i32), windows::Win32::Graphics::Gdi::HFONT>,
+    fonts: HashMap<(FontKind, i32, bool), windows::Win32::Graphics::Gdi::HFONT>,
     cache: HashMap<(FontKind, i32, String), CachedGlyph>,
 }
 
@@ -239,22 +239,41 @@ impl GdiTextEngine {
         }
     }
 
-    fn font_for(&mut self, kind: FontKind, px_h: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    fn font_for(
+        &mut self,
+        kind: FontKind,
+        px_h: i32,
+        cjk: bool,
+    ) -> windows::Win32::Graphics::Gdi::HFONT {
         use windows::Win32::Graphics::Gdi::{
             ANTIALIASED_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
             FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
         };
         use windows::core::PCWSTR;
-        if let Some(&f) = self.fonts.get(&(kind, px_h)) {
+        if let Some(&f) = self.fonts.get(&(kind, px_h, cjk)) {
             return f;
         }
-        let (face, weight, italic) = match kind {
-            FontKind::Banner => ("Segoe UI Variable Display", FW_BOLD.0 as i32, 0u32),
-            FontKind::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 0),
-            FontKind::UiMedium => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32, 0),
-            FontKind::UiRegular => ("Segoe UI Variable Text", FW_NORMAL.0 as i32, 0),
-            FontKind::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32, 0),
-            FontKind::Italic => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 1),
+        let (face, weight, italic) = if cjk {
+            // Microsoft YaHei UI ships pre-installed on every Windows 10/11 system (all locales),
+            // rendering crisp anti-aliased Simplified Chinese + embedded Latin/numbers with zero tofu!
+            match kind {
+                FontKind::Banner => ("Microsoft YaHei UI", FW_BOLD.0 as i32, 0u32),
+                FontKind::UiBold | FontKind::MonoBold => {
+                    ("Microsoft YaHei UI", FW_BOLD.0 as i32, 0)
+                }
+                FontKind::UiMedium => ("Microsoft YaHei UI", FW_SEMIBOLD.0 as i32, 0),
+                FontKind::UiRegular => ("Microsoft YaHei UI", FW_NORMAL.0 as i32, 0),
+                FontKind::Italic => ("Microsoft YaHei UI", FW_SEMIBOLD.0 as i32, 1),
+            }
+        } else {
+            match kind {
+                FontKind::Banner => ("Segoe UI Variable Display", FW_BOLD.0 as i32, 0u32),
+                FontKind::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 0),
+                FontKind::UiMedium => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32, 0),
+                FontKind::UiRegular => ("Segoe UI Variable Text", FW_NORMAL.0 as i32, 0),
+                FontKind::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32, 0),
+                FontKind::Italic => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32, 1),
+            }
         };
         let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
         let hfont = unsafe {
@@ -267,7 +286,7 @@ impl GdiTextEngine {
                 italic,
                 0,
                 0,
-                FONT_CHARSET(1), // DEFAULT_CHARSET: full Unicode support (Turkish Ç Ğ İ Ö Ş Ü, etc.)
+                FONT_CHARSET(1), // DEFAULT_CHARSET: full Unicode support (Turkish Ç Ğ İ Ö Ş Ü, Simplified Chinese, etc.)
                 FONT_OUTPUT_PRECISION(0),
                 FONT_CLIP_PRECISION(0),
                 FONT_QUALITY(ANTIALIASED_QUALITY.0),
@@ -275,7 +294,7 @@ impl GdiTextEngine {
                 PCWSTR(wide.as_ptr()),
             )
         };
-        self.fonts.insert((kind, px_h), hfont);
+        self.fonts.insert((kind, px_h, cjk), hfont);
         hfont
     }
 
@@ -294,10 +313,11 @@ impl GdiTextEngine {
     fn rasterize_uncached(&mut self, kind: FontKind, px_h: i32, text: &str) -> CachedGlyph {
         use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
         use windows::Win32::Graphics::Gdi::{
-            DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GdiFlush,
+            DT_CALCRECT, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GdiFlush,
             GetTextExtentPoint32W, SelectObject, SetTextColor,
         };
-        let hfont = self.font_for(kind, px_h);
+        let cjk = contains_cjk(text);
+        let hfont = self.font_for(kind, px_h, cjk);
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         if wide.is_empty() {
             return CachedGlyph {
@@ -313,8 +333,17 @@ impl GdiTextEngine {
             }
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
-            let w = (sz.cx as usize + 6).min(TEXT_SCRATCH_W);
-            let h = (sz.cy as usize + 4)
+            let mut calc_rc = RECT::default();
+            let _ = DrawTextW(
+                self.hdc,
+                &mut wide,
+                &mut calc_rc,
+                DT_LEFT | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX | DT_CALCRECT,
+            );
+            let measured_w = sz.cx.max(calc_rc.right).max(0) as usize;
+            let measured_h = sz.cy.max(calc_rc.bottom).max(0) as usize;
+            let w = (measured_w + 6).min(TEXT_SCRATCH_W);
+            let h = (measured_h + 4)
                 .max(px_h.max(1) as usize)
                 .min(TEXT_SCRATCH_H);
 
@@ -1438,42 +1467,59 @@ impl BoostRenderer {
         let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
         let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
         let hints: [(&str, &str); 4] = if state.cfg.mod_menu_only {
-            if lang == Language::Turkish {
-                [
+            match lang {
+                Language::Turkish => [
                     (tr_k, "Trainer"),
                     (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "Seç" } else { "WP" }),
                     ("↑↓", "Gez"),
                     ("RMB", "Geri"),
-                ]
-            } else {
-                [
+                ],
+                Language::Chinese => [
+                    (tr_k, "修改器"),
+                    (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "选择" } else { "传送" }),
+                    ("↑↓", "导航"),
+                    ("右键", "返回"),
+                ],
+                Language::English => [
                     (tr_k, "Trainer"),
                     (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "Select" } else { "WP" }),
                     ("↑↓", "Nav"),
                     ("RMB", "Back"),
-                ]
+                ],
             }
-        } else if lang == Language::Turkish {
-            [
-                (open_k, "Boost"),
-                (tr_k, "Trainer"),
-                ("Tab", "Geçiş"),
-                ("RMB", "Geri"),
-            ]
-        } else if state.has_dlss5_subtabs() {
-            [
-                (open_k, "Boost"),
-                ("Q / E", "Tabs"),
-                ("Tab", "Switch"),
-                ("RMB", "Back"),
-            ]
         } else {
-            [
-                (open_k, "Boost"),
-                (tr_k, "Trainer"),
-                ("Tab", "Switch"),
-                ("RMB", "Back"),
-            ]
+            match lang {
+                Language::Turkish => [
+                    (open_k, "Boost"),
+                    (tr_k, "Trainer"),
+                    ("Tab", "Geçiş"),
+                    ("RMB", "Geri"),
+                ],
+                Language::Chinese if state.has_dlss5_subtabs() => [
+                    (open_k, "加速"),
+                    ("Q / E", "标签"),
+                    ("Tab", "切换"),
+                    ("右键", "返回"),
+                ],
+                Language::Chinese => [
+                    (open_k, "加速"),
+                    (tr_k, "修改器"),
+                    ("Tab", "切换"),
+                    ("右键", "返回"),
+                ],
+                Language::English if state.has_dlss5_subtabs() => [
+                    (open_k, "Boost"),
+                    ("Q / E", "Tabs"),
+                    ("Tab", "Switch"),
+                    ("RMB", "Back"),
+                ],
+                Language::English => [
+                    (open_k, "Boost"),
+                    (tr_k, "Trainer"),
+                    ("Tab", "Switch"),
+                    ("RMB", "Back"),
+                ],
+            }
         };
         let mut cursor_x = x + 16;
         for (key_txt, desc_txt) in hints {
@@ -3185,22 +3231,110 @@ fn blit_alpha_mask_clipped(
     }
 }
 
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
+    )
+}
+
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(is_cjk_char)
+}
+
+fn is_cjk_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '」' | '”' | '’'
+            | '.' | ',' | '!' | '?' | ')' | ']' | ':' | ';'
+    )
+}
+
+/// CJK-aware line wrapper: preserves Latin words unbroken while allowing clean character-level
+/// wrapping across Simplified Chinese / CJK prose (counting wide CJK glyphs as 2 columns so lines
+/// never overflow the Smart Inspector card, and keeping closing punctuation attached cleanly).
 fn wrap_text(s: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut cur_chars = 0usize;
-    for word in s.split_whitespace() {
-        let word_chars = word.chars().count();
-        if !cur.is_empty() && cur_chars + 1 + word_chars > max_chars {
-            lines.push(std::mem::take(&mut cur));
-            cur_chars = 0;
+    if !contains_cjk(s) {
+        let mut lines = Vec::new();
+        let mut cur = String::new();
+        let mut cur_chars = 0usize;
+        for word in s.split_whitespace() {
+            let word_chars = word.chars().count();
+            if !cur.is_empty() && cur_chars + 1 + word_chars > max_chars {
+                lines.push(std::mem::take(&mut cur));
+                cur_chars = 0;
+            }
+            if !cur.is_empty() {
+                cur.push(' ');
+                cur_chars += 1;
+            }
+            cur.push_str(word);
+            cur_chars += word_chars;
         }
         if !cur.is_empty() {
-            cur.push(' ');
-            cur_chars += 1;
+            lines.push(cur);
         }
-        cur.push_str(word);
-        cur_chars += word_chars;
+        return lines;
+    }
+
+    // Tokenize mixed CJK + ASCII runs while remembering explicit whitespace separation.
+    let mut tokens: Vec<(String, usize, bool)> = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+    let mut pending_space = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            pending_space = true;
+            i += 1;
+            continue;
+        }
+        if is_cjk_char(ch) {
+            let mut tok = String::new();
+            tok.push(ch);
+            let mut cols = 2usize;
+            i += 1;
+            while i < chars.len() && is_cjk_closing_punct(chars[i]) {
+                let p = chars[i];
+                tok.push(p);
+                cols += if is_cjk_char(p) { 2 } else { 1 };
+                i += 1;
+            }
+            tokens.push((tok, cols, pending_space));
+            pending_space = false;
+        } else {
+            let mut tok = String::new();
+            let mut cols = 0usize;
+            while i < chars.len() && !chars[i].is_whitespace() && !is_cjk_char(chars[i]) {
+                tok.push(chars[i]);
+                cols += 1;
+                i += 1;
+            }
+            while i < chars.len() && is_cjk_char(chars[i]) && is_cjk_closing_punct(chars[i]) {
+                tok.push(chars[i]);
+                cols += 2;
+                i += 1;
+            }
+            tokens.push((tok, cols, pending_space));
+            pending_space = false;
+        }
+    }
+
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_cols = 0usize;
+    for (tok, cols, had_space) in tokens {
+        let sep = usize::from(!cur.is_empty() && had_space);
+        if !cur.is_empty() && cur_cols + sep + cols > max_chars {
+            lines.push(std::mem::take(&mut cur));
+            cur_cols = 0;
+        }
+        if !cur.is_empty() && had_space {
+            cur.push(' ');
+            cur_cols += 1;
+        }
+        cur.push_str(&tok);
+        cur_cols += cols;
     }
     if !cur.is_empty() {
         lines.push(cur);
@@ -3404,5 +3538,63 @@ mod tests {
         assert_eq!(rf10.fg_source, HudFgSource::LarpF10(4));
         assert!((rf10.headline_fps - 120.0).abs() < 0.01);
         assert!((rf10.base_fps - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cjk_text_wrapping_and_yahei_rasterization_work() {
+        let zh = "开启无敌模式，免疫爆炸、坠落与枪击伤害，配合 [F6] 路径点传送在罪恶都市中畅行无阻。";
+        assert!(contains_cjk(zh));
+        assert!(!contains_cjk("God Mode (Invincible)"));
+        let lines = wrap_text(zh, 42);
+        assert!(lines.len() >= 2, "CJK paragraph without spaces must wrap into multiple lines: {lines:?}");
+        for ln in &lines {
+            assert!(
+                !ln.starts_with('，') && !ln.starts_with('。') && !ln.starts_with('、'),
+                "closing punctuation must not dangle at start of line: {ln:?}"
+            );
+        }
+
+        // Verify live GDI Microsoft YaHei UI rasterization renders non-empty anti-aliased Chinese pixels.
+        #[cfg(windows)]
+        if let Some(mut gdi) = GdiTextEngine::new() {
+            let g = gdi.rasterize(FontKind::UiBold, 16, "简体中文 • 无敌模式 [F4]");
+            assert!(g.w > 40 && g.h >= 16);
+            assert!(g.alpha.iter().any(|&a| a > 128), "Chinese glyphs must produce visible pixels");
+        }
+
+        // Full render pass across Boost, DLSS 5, HUD, and Trainer submenus in Simplified Chinese.
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.language = Language::Chinese;
+        cfg.hud_enabled = true;
+        cfg.auto_open_banner_toast = false;
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.toggle_open();
+        let mut r = BoostRenderer::new();
+        for sub in [
+            SubmenuId::Main,
+            SubmenuId::Dlss5Engine,
+            SubmenuId::HudThemes,
+            SubmenuId::TrainerHome,
+            SubmenuId::TrainerPlayer,
+            SubmenuId::TrainerProfile,
+            SubmenuId::TrainerVehicles,
+            SubmenuId::TrainerStatus,
+        ] {
+            menu.submenu = sub;
+            menu.cursor = 0;
+            menu.rebuild_items();
+            let d = r.render(&menu);
+            assert!(!d.is_empty(), "Chinese submenu {sub:?} must render non-empty dirty rect");
+            assert!(r.pixels.iter().any(|&p| p != 0));
+        }
+        menu.open = false;
+        menu.cfg.hud_enabled = false;
+        menu.toast = None;
+        let _ = r.render(&menu);
+        assert!(
+            r.pixels.iter().all(|&p| p == 0),
+            "found un-erased ghost pixels after closing Chinese UI!"
+        );
     }
 }

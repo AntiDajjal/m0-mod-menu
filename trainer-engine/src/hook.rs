@@ -179,6 +179,9 @@ pub(crate) const NO_HIT_REACTIONS_FLAGS: &[(u32, bool)] = &[
     (317, true),
 ];
 
+/// `eDamageProofFlags::DPF_Collisions` = 2 (fall & impact damage ONLY — leaves bullets, flames,
+/// melee, and explosions 100% normal!).
+const DPF_COLLISIONS: u32 = 2;
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 
@@ -200,7 +203,12 @@ pub enum MainThreadCmd {
     SetWantedLevel(i32),
     CycleWeather,
     ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
-    SpawnVehicleHash64 { hash64: u64, keep_prev: bool, warp_inside: bool },
+    SpawnVehicleHash64 {
+        hash64: u64,
+        keep_prev: bool,
+        warp_inside: bool,
+        disable_alarm: bool,
+    },
     SetClockTime { hour: i32, minute: i32, second: i32 },
     SetClockPaused(bool),
     SetClockMsPerMinute(u32),
@@ -414,6 +422,9 @@ pub enum MainThreadCmd {
     SetVehicleLockState(bool),
     SetVehicleEnginePower(bool),
     TriggerVehicleAlarm(bool),
+    /// Disarms car alarm (removes factory Alarm/Immobilizer/Security Level/Tracker mods & clears active alarm bit)
+    /// on the current or nearest vehicle.
+    DisarmCurrentOrNearestVehAlarm,
     SetVehicleRadioMute(bool),
     SetVehicleTintParam(f32),
     SetVehicleAlpha(u8),
@@ -1125,6 +1136,7 @@ struct PendingSpawn {
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    disable_alarm: bool,
     post: Option<VehPostSpawn>,
     retries_left: u32,
 }
@@ -1134,6 +1146,7 @@ struct PendingVehDrop {
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    disable_alarm: bool,
     post: Option<VehPostSpawn>,
     token: u32,
     ticks_left: u32,
@@ -2080,6 +2093,10 @@ impl BoundedEntCache {
 
 static WORLD_FROZEN_ENTS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(512));
 static CLONE_KEY_BYPASSED_VEHS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(96));
+static DISARMED_ALARM_VEHS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(32));
+static PENDING_ALARM_DISARMS: Mutex<Vec<(u64, u16)>> = Mutex::new(Vec::new());
+static HAS_PENDING_ALARM_DISARMS: AtomicBool = AtomicBool::new(false);
+static HAS_DISARMED_ALARM_VEHS: AtomicBool = AtomicBool::new(false);
 static STRIPPED_WORLD_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
 static BURKA_DRESSED_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(512));
 static NO_WITNESS_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
@@ -2127,6 +2144,7 @@ fn clear_all_loop_entity_caches() {
     for c in [
         &WORLD_FROZEN_ENTS,
         &CLONE_KEY_BYPASSED_VEHS,
+        &DISARMED_ALARM_VEHS,
         &STRIPPED_WORLD_NPCS,
         &NO_WITNESS_NPCS,
         &NO_OPEN_CARRY_NPCS,
@@ -2137,6 +2155,11 @@ fn clear_all_loop_entity_caches() {
             g.clear();
         }
     }
+    if let Ok(mut q) = PENDING_ALARM_DISARMS.lock() {
+        q.clear();
+    }
+    HAS_PENDING_ALARM_DISARMS.store(false, Ordering::Release);
+    HAS_DISARMED_ALARM_VEHS.store(false, Ordering::Release);
     if let Ok(mut zp) = ZOMBIE_PACK_CACHE.lock() {
         *zp = None;
     }
@@ -4637,8 +4660,27 @@ pub fn set_initial_population(ped_density: f32, veh_density: f32) {
     VEH_DENSITY_BITS.store(vd.to_bits(), Ordering::Relaxed);
 }
 static LOD_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
-static PENDING_WP_SETTLE: Mutex<Option<([f32; 3], u32)>> = Mutex::new(None);
+#[derive(Clone, Copy, Debug)]
+struct PendingWpSettle {
+    target: [f32; 3],
+    explicit_z: Option<f32>,
+    rem_ticks: u32,
+    ground_snapped: bool,
+    in_vehicle: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TpFallShieldState {
+    ped: u64,
+    rem_ticks: u32,
+    calm_ticks: u8,
+    last_z: f32,
+}
+
+static PENDING_WP_SETTLE: Mutex<Option<PendingWpSettle>> = Mutex::new(None);
 static HAS_PENDING_WP_SETTLE: AtomicBool = AtomicBool::new(false);
+static TP_FALL_SHIELD: Mutex<Option<TpFallShieldState>> = Mutex::new(None);
+static HAS_TP_FALL_SHIELD: AtomicBool = AtomicBool::new(false);
 static LAST_AUTO_WP_XY: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 static LAST_AUTO_WP_FROM_BUDGETED: AtomicBool = AtomicBool::new(false);
 static AUTO_WP_BUDGET_MISS_STREAK: AtomicU32 = AtomicU32::new(0);
@@ -7595,6 +7637,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || FREECAM_LOOK_SEEDED.load(Ordering::Relaxed)
         || WORLD_FROZEN_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed)
+        || HAS_TP_FALL_SHIELD.load(Ordering::Relaxed)
         || GRAV_GUN_HELD_PTR.load(Ordering::Relaxed) != 0
         || TELEKINESIS_HELD_PTR.load(Ordering::Relaxed) != 0
         || PENDING_RAINBO_PLAYER_OUTFIT.load(Ordering::Relaxed)
@@ -7635,6 +7678,8 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || RAPID_FIRE_ACTIVE.load(Ordering::Relaxed)
         || ONE_HIT_KILL_ACTIVE.load(Ordering::Relaxed)
         || HAS_PENDING_BAG_GUID.load(Ordering::Relaxed)
+        || HAS_PENDING_ALARM_DISARMS.load(Ordering::Relaxed)
+        || (HAS_DISARMED_ALARM_VEHS.load(Ordering::Relaxed) && tick % 30 == 11)
         || (CASH_CAPS_AUTO_UNLOCKED.load(Ordering::Relaxed) && tick % 120 == 0)
         || (!CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
         || (!LIVE_PLAYER_READY.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0)
@@ -8268,7 +8313,54 @@ fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
     (veh > 0x10000).then_some(veh)
 }
 
-/// Universal ECS `CDamageProofComponent` setter â€” works safely on `CPed*`, `CVehicle*`, AND `CObject*`.
+/// Sets a single `eDamageProofFlags` bit on an entity (used by the temporary Teleport Landing
+/// Shield to toggle ONLY `DPF_COLLISIONS = 2` so bullets, fire, melee & explosions stay 100% normal!).
+fn set_single_damage_proof_flag(
+    base: u64,
+    rvas: &RvaTable,
+    entity: u64,
+    flag_idx: u32,
+    enable: bool,
+) -> bool {
+    if entity < 0x10000 {
+        return false;
+    }
+    if rvas.fn_set_damage_proof_comp_flag != 0
+        && rvas.fn_get_damage_proof_comp != 0
+        && rvas.fn_get_or_create_damage_proof_comp != 0
+    {
+        let comp = if enable {
+            let get_or_create: extern "system" fn(u64) -> u64 = unsafe {
+                std::mem::transmute((base + rvas.fn_get_or_create_damage_proof_comp) as usize)
+            };
+            get_or_create(entity)
+        } else {
+            let Some(ent_id) = trainer::safe_read::<u32>((entity + rvas.ped_entity_id) as usize)
+            else {
+                return false;
+            };
+            let get_existing: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_damage_proof_comp) as usize) };
+            get_existing(ent_id)
+        };
+        if comp > 0x10000 {
+            let set_flag: extern "system" fn(u64, u32, u8) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_damage_proof_comp_flag) as usize) };
+            set_flag(comp, flag_idx, u8::from(enable));
+            return true;
+        }
+        return false;
+    }
+    if rvas.fn_set_entity_damage_proof != 0 {
+        let f: extern "system" fn(u64, u32, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_entity_damage_proof) as usize) };
+        f(entity, flag_idx, u8::from(enable));
+        return true;
+    }
+    false
+}
+
+/// Universal ECS `CDamageProofComponent` setter — works safely on `CPed*`, `CVehicle*`, AND `CObject*`.
 /// Lazily allocates the entity's DamageProof component when enabling, null-checks it before writing,
 /// and toggles the 6 core `eDamageProofFlags` bits (Bullets=0, Flames=1, Collisions=2, Melee=3,
 /// NotDamagedByAnything=4, IgnoresExplosions=6) at `[comp + 0x10]`.
@@ -8320,6 +8412,12 @@ fn call_damage_proof(base: u64, rvas: &RvaTable, entity: u64, enable: bool) -> u
 }
 
 fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
+    if !enable && HAS_TP_FALL_SHIELD.load(Ordering::Relaxed) {
+        if let Ok(mut g) = TP_FALL_SHIELD.lock() {
+            *g = None;
+        }
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+    }
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
@@ -9012,6 +9110,9 @@ fn step_extra_powers_and_photo_freeze(
     if HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed) {
         step_waypoint_settle(base, rvas);
     }
+    if HAS_TP_FALL_SHIELD.load(Ordering::Relaxed) {
+        step_tp_fall_shield(base, rvas);
+    }
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 12 == 0 {
         let pt0 = prof.then(Instant::now);
         step_auto_tp_waypoint(base, rvas, tick);
@@ -9328,6 +9429,11 @@ fn step_extra_powers_and_photo_freeze(
     }
     if ANIMAL_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
         step_animal_jump_arc(base, rvas);
+    }
+    if HAS_PENDING_ALARM_DISARMS.load(Ordering::Relaxed)
+        || (HAS_DISARMED_ALARM_VEHS.load(Ordering::Relaxed) && tick % 30 == 11)
+    {
+        step_pending_alarm_disarms(base, rvas, tick);
     }
     // v3.1.5 Boot over-cap auto-unbrick (runs ONCE after spawn; rescues v3.1.4 saves with >$14K so shops work immediately!).
     if !CASH_BOOT_OVERCAP_CHECKED.load(Ordering::Relaxed) && tick >= 90 && tick % 30 == 0 {
@@ -9715,6 +9821,7 @@ fn try_complete_veh_drop(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    disable_alarm: bool,
     post: Option<VehPostSpawn>,
 ) -> bool {
     if rvas.cheat_vehicle_handle == 0 {
@@ -9735,7 +9842,7 @@ fn try_complete_veh_drop(
         if veh > 0x10000 {
             if manual {
                 log_veh_spawn_breadcrumb(&format!(
-                    "resolved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
+                    "resolved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside} no_alarm={disable_alarm}"
                 ));
             }
             if !matches!(post, Some(VehPostSpawn::GhostPreview(_))) {
@@ -9743,15 +9850,20 @@ fn try_complete_veh_drop(
                     post,
                     Some(VehPostSpawn::Launch(_) | VehPostSpawn::Chaos(_))
                 );
-                if normal_spawn
-                    || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0
-                {
-                    // On tick-0 freshly spawned vehicles, skip Layer 4's dirty-notify callback
-                    // while still clearing immobilizer bits 12/13/19 & Layers 1/2/3/5 cleanly!
-                    let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, false, !normal_spawn);
-                }
-                if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_TRACKER) != 0 {
-                    let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+                if disable_alarm {
+                    let _ = disarm_vehicle_alarm_on(base, rvas, veh, !normal_spawn);
+                    schedule_post_spawn_alarm_disarm(veh);
+                } else {
+                    if normal_spawn
+                        || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_CLONE_KEY) != 0
+                    {
+                        // On tick-0 freshly spawned vehicles, skip Layer 4's dirty-notify callback
+                        // while still clearing immobilizer bits 12/13/19 & Layers 1/2/3/5 cleanly!
+                        let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, false, !normal_spawn);
+                    }
+                    if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_DISABLE_TRACKER) != 0 {
+                        let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+                    }
                 }
             }
             match post {
@@ -9771,6 +9883,9 @@ fn try_complete_veh_drop(
                     drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
                     if warp_inside {
                         let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+                        if disable_alarm {
+                            clear_vehicle_alarm_bit_on(base, rvas, veh);
+                        }
                     }
                     if let Ok(mut g) = PENDING_SAVED_VEH_POST.try_lock()
                         && let Some(preset) = g.take()
@@ -9786,9 +9901,12 @@ fn try_complete_veh_drop(
                     drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
                     if warp_inside {
                         let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+                        if disable_alarm {
+                            clear_vehicle_alarm_bit_on(base, rvas, veh);
+                        }
                     }
                     log_veh_spawn_breadcrumb(&format!(
-                        "done handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
+                        "done handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside} no_alarm={disable_alarm}"
                     ));
                 }
             }
@@ -9805,6 +9923,7 @@ fn finish_vehicle_spawn_now(
     prev_handle: u32,
     keep_prev: bool,
     warp_inside: bool,
+    disable_alarm: bool,
     post: Option<VehPostSpawn>,
     pin_token: &mut u32,
 ) -> bool {
@@ -9845,7 +9964,7 @@ fn finish_vehicle_spawn_now(
     }
     if is_manual_veh_spawn(post) {
         log_veh_spawn_breadcrumb(&format!(
-            "invoke_cheat_spawn hash64=0x{hash64:016X} prev_handle=0x{prev_handle:X} keep_prev={keep_prev}"
+            "invoke_cheat_spawn hash64=0x{hash64:016X} prev_handle=0x{prev_handle:X} keep_prev={keep_prev} no_alarm={disable_alarm}"
         ));
     }
     let f: extern "system" fn(u64) =
@@ -9856,7 +9975,7 @@ fn finish_vehicle_spawn_now(
         SPAWN_SUCCESSES.fetch_add(1, Ordering::Relaxed);
         return true;
     }
-    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, post) {
+    if try_complete_veh_drop(base, rvas, prev_handle, keep_prev, warp_inside, disable_alarm, post) {
         release_str_request(base, rvas, pin_token);
         return true;
     }
@@ -9872,6 +9991,7 @@ fn finish_vehicle_spawn_now(
             prev_handle,
             keep_prev,
             warp_inside,
+            disable_alarm,
             post,
             token: moved_token,
             ticks_left: 120,
@@ -9900,6 +10020,7 @@ fn step_pending_veh_drop(base: u64, rvas: &RvaTable) {
         job.prev_handle,
         job.keep_prev,
         job.warp_inside,
+        job.disable_alarm,
         job.post,
     ) {
         release_str_request(base, rvas, &mut job.token);
@@ -9927,7 +10048,7 @@ fn start_vehicle_spawn(
     keep_prev: bool,
     warp_inside: bool,
 ) {
-    start_vehicle_spawn_ex(base, rvas, hash64, keep_prev, warp_inside, None);
+    start_vehicle_spawn_with_opts(base, rvas, hash64, keep_prev, warp_inside, false, None);
 }
 
 fn start_vehicle_spawn_ex(
@@ -9936,6 +10057,18 @@ fn start_vehicle_spawn_ex(
     hash64: u64,
     keep_prev: bool,
     warp_inside: bool,
+    post: Option<VehPostSpawn>,
+) {
+    start_vehicle_spawn_with_opts(base, rvas, hash64, keep_prev, warp_inside, false, post);
+}
+
+fn start_vehicle_spawn_with_opts(
+    base: u64,
+    rvas: &RvaTable,
+    hash64: u64,
+    keep_prev: bool,
+    warp_inside: bool,
+    disable_alarm: bool,
     post: Option<VehPostSpawn>,
 ) {
     if rvas.fn_spawn_cheat_vehicle == 0 || hash64 == 0 {
@@ -9980,7 +10113,7 @@ fn start_vehicle_spawn_ex(
     {
         if is_manual_veh_spawn(post) {
             log_veh_spawn_breadcrumb(&format!(
-                "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} async_req={async_req} loaded_now=0"
+                "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} no_alarm={disable_alarm} async_req={async_req} loaded_now=0"
             ));
         }
         let mut no_tok = 0u32;
@@ -9991,6 +10124,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
+            disable_alarm,
             post,
             &mut no_tok,
         );
@@ -10006,7 +10140,7 @@ fn start_vehicle_spawn_ex(
     DIAG_LAST_VEH_LOADED.store(u32::from(loaded), Ordering::Relaxed);
     if is_manual_veh_spawn(post) {
         log_veh_spawn_breadcrumb(&format!(
-            "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} async_req={async_req} loaded_now={loaded}"
+            "start hash64=0x{hash64:016X} model_id=0x{model_id:X} keep_prev={keep_prev} warp={warp_inside} no_alarm={disable_alarm} async_req={async_req} loaded_now={loaded}"
         ));
     }
     if loaded != 0 {
@@ -10017,6 +10151,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
+            disable_alarm,
             post,
             &mut token,
         );
@@ -10028,6 +10163,7 @@ fn start_vehicle_spawn_ex(
             prev_handle,
             keep_prev,
             warp_inside,
+            disable_alarm,
             post,
             retries_left: 240,
         });
@@ -10067,6 +10203,7 @@ fn step_pending_vehicle_spawn(base: u64, rvas: &RvaTable) {
             job.prev_handle,
             job.keep_prev,
             job.warp_inside,
+            job.disable_alarm,
             job.post,
             &mut job.token,
         );
@@ -10172,9 +10309,18 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             hash64,
             keep_prev,
             warp_inside,
+            disable_alarm,
         } => {
             clear_ghost_vehicle_preview(base, rvas);
-            start_vehicle_spawn(base, rvas, hash64, keep_prev, warp_inside);
+            start_vehicle_spawn_with_opts(
+                base,
+                rvas,
+                hash64,
+                keep_prev,
+                warp_inside,
+                disable_alarm,
+                None,
+            );
         }
         MainThreadCmd::SetClockTime { hour, minute, second } => {
             if rvas.fn_clock_set_time != 0 {
@@ -10203,7 +10349,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 }
             }
         }
-        MainThreadCmd::Teleport(pos) => write_entity_pos(base, rvas, pos, true),
+        MainThreadCmd::Teleport(pos) => {
+            arm_tp_fall_shield(base, rvas, pos[2]);
+            write_entity_pos(base, rvas, pos, true);
+        }
         MainThreadCmd::SetPlayerInvisible(on) => apply_player_invisible(base, rvas, on),
         MainThreadCmd::SetSeatbelt(on) => {
             let loops = LOOP_MASK.load(Ordering::Relaxed);
@@ -10663,6 +10812,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::TriggerVehicleAlarm(on) => {
             apply_vehicle_alarm(base, rvas, on);
+        }
+        MainThreadCmd::DisarmCurrentOrNearestVehAlarm => {
+            if let Some(veh) = resolve_target_vehicle_for_tracker(base, rvas) {
+                let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+                schedule_post_spawn_alarm_disarm(veh);
+            }
         }
         MainThreadCmd::SetVehicleRadioMute(mute) => {
             apply_vehicle_radio_mute(base, rvas, mute);
@@ -11793,6 +11948,11 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_clear_bodyguards(base, rvas);
     apply_spooner_detach_all(base, rvas);
     apply_clear_launched_vehicles(base, rvas);
+    disarm_tp_fall_shield(base, rvas);
+    if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
+        *g = None;
+    }
+    HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
     apply_set_reveal_full_map(base, rvas, false);
     apply_never_wanted_step(base, rvas);
     apply_wipe_all_crime_heat(base, rvas);
@@ -16344,6 +16504,7 @@ fn step_fun_gun(base: u64, rvas: &RvaTable) {
                 };
                 [aim_pt[0], aim_pt[1], tp_z]
             };
+            arm_tp_fall_shield(base, rvas, target[2]);
             let _ = teleport_entity_native(base, rvas, ped, target, None, true);
         }
         2 => {
@@ -24154,6 +24315,145 @@ fn apply_vehicle_engine_power(base: u64, rvas: &RvaTable, on: bool) {
     }
 }
 
+const VEH_MOD_CAT_ALARM_FALLBACK: u32 = 0x02c7_19ad;
+const VEH_MOD_CAT_IMMOBILIZER_FALLBACK: u32 = 0x6fbc_4a1b;
+const VEH_MOD_CAT_SECURITY_LEVEL_FALLBACK: u32 = 0xb8ed_7590;
+
+/// Resolves MetaVehicle security/alarm mod category hashes (`Alarm`, `Immobilizer`, `Security Level`)
+/// from `rvas.json` with verified GTA VI v1.0.2.1 fallbacks.
+pub(crate) fn resolve_alarm_security_cat_hashes(rvas: &RvaTable) -> [u32; 3] {
+    let pick = |label: &str, fb: u32| {
+        let h = rvas.veh_mod_category_hash(label);
+        if h != 0 { h } else { fb }
+    };
+    [
+        pick("Alarm", VEH_MOD_CAT_ALARM_FALLBACK),
+        pick("Immobilizer", VEH_MOD_CAT_IMMOBILIZER_FALLBACK),
+        pick("Security Level", VEH_MOD_CAT_SECURITY_LEVEL_FALLBACK),
+    ]
+}
+
+/// Immediately clears `[veh_engine_comp + 0x224]` bit 4 (`0x10`) via native `fn_veh_set_engine_bit_224(&vh, 0)`
+/// so an armed or blaring car alarm stops immediately.
+fn clear_vehicle_alarm_bit_on(base: u64, rvas: &RvaTable, veh: u64) -> bool {
+    if veh <= 0x10000 || rvas.fn_veh_set_engine_bit_224 == 0 {
+        return false;
+    }
+    let Some(vh) = get_entity_script_handle(base, rvas, veh) else {
+        return false;
+    };
+    let set_alarm: extern "system" fn(*const trainer::ScriptHandle, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_224) as usize) };
+    set_alarm(&vh, 0);
+    true
+}
+
+/// Complete multi-layer vehicle alarm disarm for spawned supercars & luxury cars:
+/// 1) Uninstalls factory `Alarm` (`0x02c719ad`), `Immobilizer` (`0x6fbc4a1b`), and `Security Level`
+///    (`0xb8ed7590`) MetaVehicle mod items natively via `fn_get_veh_mod_by_cat` + `fn_veh_remove_mod_item_native`.
+/// 2) Disables any factory GPS `Tracker` (`0x8c570222`) mod & timer.
+/// 3) Clears the live engine/alarm bit (`[veh_engine_comp + 0x224] bit 4`) via `fn_veh_set_engine_bit_224(&vh, 0)`.
+/// 4) Runs full 5-layer door/seat/variation/keyless immobilizer bypass (`bypass_vehicle_immobilizer_ex`).
+/// Returns the number of factory security mod items removed.
+fn disarm_vehicle_alarm_on(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    allow_layer4_cb: bool,
+) -> u32 {
+    if veh <= 0x10000 {
+        return 0;
+    }
+    let mut removed_mods = 0u32;
+    if let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+        && ent_id != 0
+        && rvas.fn_get_veh_mod_by_cat != 0
+        && rvas.fn_veh_remove_mod_item_native != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let get_mod: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+        let remove_mod: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        for cat_hash in resolve_alarm_security_cat_hashes(rvas) {
+            if cat_hash == 0 {
+                continue;
+            }
+            let mut item_hash: u32 = 0;
+            let _ = get_mod(&mut item_hash, ent_id, cat_hash);
+            if item_hash != 0 {
+                remove_mod(&vh, item_hash);
+                removed_mods += 1;
+            }
+        }
+    }
+    let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+    let _ = clear_vehicle_alarm_bit_on(base, rvas, veh);
+    let _ = bypass_vehicle_immobilizer_ex(base, rvas, veh, false, allow_layer4_cb);
+    removed_mods
+}
+
+/// Schedules bounded post-spawn follow-up disarm passes (covering async supercar variation/mod-kit
+/// application) and records `veh` so entering it later never triggers its alarm.
+fn schedule_post_spawn_alarm_disarm(veh: u64) {
+    if veh <= 0x10000 {
+        return;
+    }
+    if let Ok(mut q) = PENDING_ALARM_DISARMS.try_lock() {
+        if let Some(slot) = q.iter_mut().find(|(v, _)| *v == veh) {
+            slot.1 = 90;
+        } else {
+            if q.len() >= 8 {
+                q.remove(0);
+            }
+            q.push((veh, 90));
+        }
+        HAS_PENDING_ALARM_DISARMS.store(true, Ordering::Release);
+    }
+    if let Ok(mut c) = DISARMED_ALARM_VEHS.try_lock() {
+        let _ = c.insert(veh);
+        HAS_DISARMED_ALARM_VEHS.store(true, Ordering::Release);
+    }
+}
+
+/// Runs bounded follow-up disarm ticks for freshly spawned `alarm_disabled` supercars and keeps
+/// any recorded `alarm_disabled` vehicle silent whenever the player enters it later.
+fn step_pending_alarm_disarms(base: u64, rvas: &RvaTable, tick: u64) {
+    if HAS_PENDING_ALARM_DISARMS.load(Ordering::Relaxed)
+        && let Ok(mut q) = PENDING_ALARM_DISARMS.try_lock()
+    {
+        let mut i = 0usize;
+        while i < q.len() {
+            let (veh, rem) = q[i];
+            if !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh) {
+                q.remove(i);
+                continue;
+            }
+            if matches!(rem, 85 | 70 | 45 | 15 | 1) {
+                let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+            }
+            if rem <= 1 {
+                q.remove(i);
+            } else {
+                q[i].1 = rem - 1;
+                i += 1;
+            }
+        }
+        if q.is_empty() {
+            HAS_PENDING_ALARM_DISARMS.store(false, Ordering::Release);
+        }
+    }
+    if HAS_DISARMED_ALARM_VEHS.load(Ordering::Relaxed)
+        && tick % 30 == 11
+        && let Some(cur_v) = read_current_vehicle(base, rvas)
+        && DISARMED_ALARM_VEHS
+            .try_lock()
+            .is_ok_and(|c| c.contains(cur_v))
+    {
+        let _ = clear_vehicle_alarm_bit_on(base, rvas, cur_v);
+    }
+}
+
 fn apply_vehicle_alarm(base: u64, rvas: &RvaTable, on: bool) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
@@ -24343,81 +24643,346 @@ fn apply_clear_waypoint(base: u64, rvas: &RvaTable) {
     clear_wp(2);
 }
 
-/// Safe cross-map teleport: resolves exact World HeightMap ground Z and arms a short (~0.55s)
-/// streaming collision safety settle on far warps (`> 80m`) so players & vehicles never fall
-/// through unloaded terrain.
+/// Exact vertical 3D physics raycast straight down at `(x, y)` to find the true walkable/drivable
+/// solid surface (road, sidewalk, terrain, or rooftop) without hitting palm-tree canopies, cars, or
+/// neighboring skyscrapers. Returns `Some(surface_z)` only for upward-facing solid surfaces
+/// (`hit_normal[2] >= 0.40`).
+fn probe_ground_z_raycast(
+    base: u64,
+    rvas: &RvaTable,
+    exclude_ent: u64,
+    x: f32,
+    y: f32,
+    explicit_z: Option<f32>,
+    hm_z: Option<f32>,
+) -> Option<f32> {
+    if rvas.fn_worldprobe_raycast_sync == 0 || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let (top_z, max_dist) = if let Some(ez) = explicit_z {
+        // Explicit landmark/bookmark/POI Z: start only +1.5m above the saved ped center so we stay
+        // UNDER interior ceilings and overhead bridges while still reaching all the way to street level!
+        (ez + 1.5, (ez + 30.0).clamp(25.0, 200.0))
+    } else {
+        // 2D pause-map pin: cast straight down from above the heightmap cell all the way to sea floor.
+        let top = (hm_z.unwrap_or(45.0) + 10.0).clamp(35.0, 500.0);
+        (top, (top + 35.0).clamp(65.0, 540.0))
+    };
+    // Prefer static world/map + solid objects (`0x011` = MOVER | OBJECT) so we never land on palm-tree
+    // canopies or passing cars; fall back to full `0x1FF` mask only if `0x011` misses.
+    let hit = worldprobe_raycast_ex(
+        base,
+        rvas,
+        exclude_ent,
+        [x, y, top_z],
+        [0.0, 0.0, -1.0],
+        max_dist,
+        0x011,
+    )
+    .or_else(|| {
+        worldprobe_raycast_ex(
+            base,
+            rvas,
+            exclude_ent,
+            [x, y, top_z],
+            [0.0, 0.0, -1.0],
+            max_dist,
+            0x1FF,
+        )
+    })?;
+    let (hit_pos, hit_norm) = hit;
+    if hit_pos[2].is_finite()
+        && (-30.0..=1200.0).contains(&hit_pos[2])
+        && hit_norm[2] >= 0.40
+    {
+        Some(hit_pos[2])
+    } else {
+        None
+    }
+}
+
+/// Arms a strictly temporary, teleport-only fall-damage shield (`DPF_COLLISIONS = 2` ONLY — bullets,
+/// fire, melee & explosions remain 100% normal!). Auto-clears ~0.25s after landing on solid ground
+/// (or at most 5.0s hard cap), and NEVER interferes with user-controlled God Mode (`LOOP_PLAYER_GOD`).
+fn arm_tp_fall_shield(base: u64, rvas: &RvaTable, initial_z: f32) {
+    if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) != 0 {
+        return;
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    // If an older shield was armed on a different ped pointer, unconditionally clear it first.
+    if let Ok(mut g) = TP_FALL_SHIELD.lock()
+        && let Some(prev) = g.take()
+        && prev.ped != ped
+        && rvas.ped_pool != 0
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, prev.ped)
+    {
+        let _ = set_single_damage_proof_flag(base, rvas, prev.ped, DPF_COLLISIONS, false);
+    }
+    if set_single_damage_proof_flag(base, rvas, ped, DPF_COLLISIONS, true)
+        && let Ok(mut g) = TP_FALL_SHIELD.lock()
+    {
+        *g = Some(TpFallShieldState {
+            ped,
+            rem_ticks: 300,
+            calm_ticks: 0,
+            last_z: initial_z,
+        });
+        HAS_TP_FALL_SHIELD.store(true, Ordering::Release);
+    }
+}
+
+/// Unconditionally disarms any active teleport-only fall shield (clearing ONLY `DPF_COLLISIONS`
+/// back to `false` unless `LOOP_PLAYER_GOD` is explicitly enabled).
+fn disarm_tp_fall_shield(base: u64, rvas: &RvaTable) {
+    let prev = TP_FALL_SHIELD.lock().ok().and_then(|mut g| g.take());
+    HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+    if let Some(st) = prev
+        && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0
+        && st.ped > 0x10000
+    {
+        let cur_ped = read_local_ped(base, rvas);
+        let safe_to_clear = cur_ped == Some(st.ped)
+            || (rvas.ped_pool != 0
+                && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, st.ped));
+        if safe_to_clear {
+            let _ = set_single_damage_proof_flag(base, rvas, st.ped, DPF_COLLISIONS, false);
+        }
+    }
+}
+
+/// Per-tick watchdog for the temporary teleport fall shield: guarantees `DPF_COLLISIONS` is ALWAYS
+/// restored to `false` ~0.25s after landing (15 non-falling ticks), on ped change, or on hard 5.0s cap!
+fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
+    if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) != 0 {
+        if let Ok(mut g) = TP_FALL_SHIELD.lock() {
+            *g = None;
+        }
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+        return;
+    }
+    let Some(mut st) = TP_FALL_SHIELD.lock().ok().and_then(|mut g| g.take()) else {
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+        return;
+    };
+
+    let cur_ped = read_local_ped(base, rvas);
+    let ped_changed = cur_ped != Some(st.ped);
+    let mut expired = ped_changed || st.rem_ticks <= 1;
+
+    if !expired {
+        st.rem_ticks -= 1;
+        // Wait until collision-streaming settle finishes before counting landed ticks.
+        if !HAS_PENDING_WP_SETTLE.load(Ordering::Relaxed)
+            && let Some(ent) = read_current_vehicle(base, rvas).or(cur_ped)
+            && let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas)
+        {
+            // Count landed ticks whenever the player isn't falling downward fast (works even if
+            // the player starts walking/running uphill or driving immediately after landing!).
+            if live_pos[2] - st.last_z > -0.06 {
+                st.calm_ticks = st.calm_ticks.saturating_add(1);
+                if st.calm_ticks >= 15 {
+                    expired = true;
+                }
+            } else {
+                st.calm_ticks = 0;
+            }
+            st.last_z = live_pos[2];
+        }
+    }
+
+    if expired {
+        if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0 && st.ped > 0x10000 {
+            let safe_to_clear = !ped_changed
+                || (rvas.ped_pool != 0
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, st.ped));
+            if safe_to_clear {
+                let _ = set_single_damage_proof_flag(base, rvas, st.ped, DPF_COLLISIONS, false);
+            }
+        }
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+    } else if let Ok(mut g) = TP_FALL_SHIELD.lock() {
+        *g = Some(st);
+    } else {
+        if !ped_changed {
+            let _ = set_single_damage_proof_flag(base, rvas, st.ped, DPF_COLLISIONS, false);
+        }
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+    }
+}
+
+/// Safe cross-map teleport:
+/// 1) Arms the temporary teleport-only collision/fall shield (`DPF_COLLISIONS = 2` ONLY, auto-cleared
+///    ~0.25s after landing — zero damage bug in normal gameplay!).
+/// 2) Probes exact solid ground via straight-down `worldprobe_raycast_sync` first, placing the ped
+///    pelvis at `ground_z + 1.05m` (feet ~5cm above pavement — no shin-clip, no drop!) or vehicle
+///    chassis at `ground_z + 0.85m`.
+/// 3) On far cross-map warps where destination collision hasn't streamed in yet, holds vertical velocity
+///    at `0` and snaps cleanly DOWN (or up) onto the exact solid ground the very tick collision loads!
 fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
-    let cur_pos = read_current_vehicle(base, rvas)
-        .or_else(|| read_local_ped(base, rvas))
+    let cur_veh = read_current_vehicle(base, rvas);
+    let in_vehicle = cur_veh.is_some();
+    let ent = cur_veh.or_else(|| read_local_ped(base, rvas));
+    let cur_pos = ent
         .and_then(|e| trainer::read_entity_basis_and_pos(e, rvas))
         .map(|(_, _, _, p)| p);
-    let fallback_z = cur_pos.map_or(25.0, |p| (p[2] + 2.0).clamp(15.0, 60.0));
-    let safe_z = trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z);
+    // RAGE9 `CPed` origin is pelvis (~1.0m above feet); `CVehicle` origin is chassis/axle center (~0.75m).
+    let clearance = if in_vehicle { 0.85 } else { 1.05 };
+    let explicit_z = (pos[2].is_finite()
+        && pos[2].abs() > 0.01
+        && (-10.0..=800.0).contains(&pos[2]))
+    .then_some(pos[2]);
+    let hm_z = trainer::query_world_height_at_xy(base, rvas, pos[0], pos[1]);
+    let fallback_z = cur_pos.map_or(10.0, |p| (p[2] + 0.5).clamp(2.0, 22.0));
+
+    let ray_z = probe_ground_z_raycast(
+        base,
+        rvas,
+        ent.unwrap_or(0),
+        pos[0],
+        pos[1],
+        explicit_z,
+        hm_z,
+    );
+    let (safe_z, ground_snapped) = if let Some(gz) = ray_z {
+        (gz + clearance, true)
+    } else {
+        (
+            trainer::resolve_safe_waypoint_z(base, rvas, pos, fallback_z),
+            false,
+        )
+    };
     let target = [pos[0], pos[1], safe_z];
     let far_warp = cur_pos.is_none_or(|p| {
         let dx = target[0] - p[0];
         let dy = target[1] - p[1];
         dx * dx + dy * dy > 80.0 * 80.0
     });
+
+    arm_tp_fall_shield(base, rvas, safe_z);
     write_entity_pos(base, rvas, target, true);
-    if far_warp {
+    if !ground_snapped
+        && let Some(e) = ent
+    {
+        set_entity_velocity_native(base, rvas, e, [0.0, 0.0, 0.0]);
+    }
+
+    if !ground_snapped || far_warp {
+        let ticks = if !ground_snapped { 75 } else { 12 };
         if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
-            *g = Some((target, 18));
+            *g = Some(PendingWpSettle {
+                target,
+                explicit_z,
+                rem_ticks: ticks,
+                ground_snapped,
+                in_vehicle,
+            });
             HAS_PENDING_WP_SETTLE.store(true, Ordering::Release);
         }
+    } else {
+        if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
+            *g = None;
+        }
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
     }
 }
 
 /// Teleports safely to the currently active map/GPS waypoint on the main thread.
+/// Clears any unreliable 2D map-camera Z so the raycast always lands on real pavement/ground!
 fn apply_teleport_to_waypoint_safe(base: u64, rvas: &RvaTable) -> bool {
     let Some((wp, _)) = trainer::read_active_waypoint(base, rvas) else {
         return false;
     };
-    apply_teleport_safe(base, rvas, wp);
+    apply_teleport_safe(base, rvas, [wp[0], wp[1], 0.0]);
     true
 }
 
-/// Anti-fall-through settle helper during the ~0.55s collision-streaming window after a far waypoint warp.
+/// Collision-streaming ground-snap & anti-fall-through settle helper after a teleport.
+/// While destination terrain collision is still streaming in, zeroes fall speed and raycasts straight
+/// down each tick — the instant solid pavement/terrain loads, snaps cleanly onto `hit_z + clearance`!
 fn step_waypoint_settle(base: u64, rvas: &RvaTable) {
-    let cur = if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
-        match *g {
-            Some((pos, rem)) if rem > 0 => {
-                *g = Some((pos, rem - 1));
-                Some((pos, rem))
-            }
-            _ => {
-                *g = None;
-                HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
-                None
-            }
-        }
-    } else {
-        None
-    };
-    let Some((mut target, rem)) = cur else { return };
-    let ent = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
-    let Some(ent) = ent else { return };
-    let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+    let Some(mut job) = PENDING_WP_SETTLE.lock().ok().and_then(|mut g| g.take()) else {
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
         return;
     };
-    // Refine target Z at 1/3 cadence (or immediately when sinking) to cut ground-probe pool reads 3x!
-    if rem % 3 == 0 || live_pos[2] < target[2] - 2.0 {
-        let refined_z =
-            trainer::resolve_safe_waypoint_z(base, rvas, [target[0], target[1], 0.0], target[2]);
-        if refined_z.is_finite() && refined_z > target[2] + 0.5 && refined_z < 1200.0 {
-            target[2] = refined_z;
-            if let Ok(mut g) = PENDING_WP_SETTLE.lock()
-                && let Some((ref mut p, _)) = *g
+    if job.rem_ticks == 0 {
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+        return;
+    }
+    job.rem_ticks -= 1;
+
+    let ent = read_current_vehicle(base, rvas).or_else(|| read_local_ped(base, rvas));
+    let Some(ent) = ent else {
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+        return;
+    };
+    let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas) else {
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+        return;
+    };
+    let clearance = if job.in_vehicle || read_current_vehicle(base, rvas).is_some() {
+        0.85
+    } else {
+        1.05
+    };
+
+    if !job.ground_snapped {
+        // Probe solid ground via vertical physics raycast while collision tiles stream in!
+        let hm_z = trainer::query_world_height_at_xy(base, rvas, job.target[0], job.target[1]);
+        if let Some(gz) = probe_ground_z_raycast(
+            base,
+            rvas,
+            ent,
+            job.target[0],
+            job.target[1],
+            job.explicit_z,
+            hm_z,
+        ) {
+            job.target[2] = gz + clearance;
+            job.ground_snapped = true;
+            job.rem_ticks = job.rem_ticks.min(8);
+            write_entity_pos(base, rvas, job.target, true);
+            set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+        } else {
+            // Also check newly-streamed nearby street peds/vehicles if raycast missed (e.g. ocean/low LOD)
+            if job.rem_ticks % 4 == 0
+                && let Some(lz) = trainer::probe_ground_z_near_xy_opt(
+                    base,
+                    rvas,
+                    job.target[0],
+                    job.target[1],
+                    job.target[2],
+                )
+                && lz >= -5.0
+                && (lz - job.target[2]).abs() > 1.5
             {
-                p[2] = refined_z;
+                job.target[2] = lz.max(1.0);
+                write_entity_pos(base, rvas, job.target, true);
+            }
+            // Hold safely while waiting for collision tiles so the player never drops from high altitude
+            // or falls under unloaded terrain!
+            set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+            if (live_pos[2] - job.target[2]).abs() > 1.5 {
+                write_entity_pos(base, rvas, job.target, true);
+                set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
             }
         }
-    }
-    // If the player/vehicle started sinking below the surface while collision streamed in, rescue cleanly!
-    if live_pos[2] < target[2] - 3.5 {
-        let rescue = [target[0], target[1], target[2] + 1.5];
+    } else if live_pos[2] < job.target[2] - 2.5 {
+        // Post-snap anti-sink rescue if collision flickers briefly.
+        let rescue = [job.target[0], job.target[1], job.target[2] + clearance];
         write_entity_pos(base, rvas, rescue, true);
         set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, 0.0]);
+    }
+
+    if job.rem_ticks > 0 {
+        if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+        }
+    } else {
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
     }
 }
 
@@ -24474,7 +25039,7 @@ fn step_auto_tp_waypoint(base: u64, rvas: &RvaTable, tick: u64) {
     if near_player {
         return;
     }
-    apply_teleport_safe(base, rvas, wp);
+    apply_teleport_safe(base, rvas, [wp[0], wp[1], 0.0]);
     AUTO_WP_TELEPORTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -37123,15 +37688,16 @@ struct WorldProbeRaycastResult {
 const _: () = assert!(std::mem::size_of::<WorldProbeRaySegment>() == 32);
 const _: () = assert!(std::mem::size_of::<WorldProbeRaycastResult>() == 64);
 
-/// W9C: Exact synchronous 3D physics raycast (`worldprobe_raycast_sync`, main-thread safe) from camera
-/// origin along `ray_dir` up to `max_dist` metres, excluding `exclude_ent` (typically player ped).
-fn worldprobe_raycast_camera(
+/// W9C: Exact synchronous 3D physics raycast (`worldprobe_raycast_sync`, main-thread safe) from
+/// `origin` along `dir` up to `max_dist` metres with caller-specified `WorldProbe` `flags`.
+fn worldprobe_raycast_ex(
     base: u64,
     rvas: &RvaTable,
     exclude_ent: u64,
     origin: [f32; 3],
     dir: [f32; 3],
     max_dist: f32,
+    flags: u32,
 ) -> Option<([f32; 3], [f32; 3])> {
     if rvas.fn_worldprobe_raycast_sync == 0 {
         return None;
@@ -37160,7 +37726,7 @@ fn worldprobe_raycast_camera(
         u32,
         u64,
     ) -> i32 = unsafe { std::mem::transmute((base + rvas.fn_worldprobe_raycast_sync) as usize) };
-    let hit = cast(&seg, &mut out, exclude_ent as *const u8, 0x1FF, 0);
+    let hit = cast(&seg, &mut out, exclude_ent as *const u8, flags, 0);
     if hit != 0
         && out.hit_pos[0].is_finite()
         && out.hit_pos[1].is_finite()
@@ -37174,6 +37740,19 @@ fn worldprobe_raycast_camera(
     } else {
         None
     }
+}
+
+/// W9C: Exact synchronous 3D physics raycast (`worldprobe_raycast_sync`, main-thread safe) from camera
+/// origin along `ray_dir` up to `max_dist` metres, excluding `exclude_ent` (typically player ped).
+fn worldprobe_raycast_camera(
+    base: u64,
+    rvas: &RvaTable,
+    exclude_ent: u64,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    max_dist: f32,
+) -> Option<([f32; 3], [f32; 3])> {
+    worldprobe_raycast_ex(base, rvas, exclude_ent, origin, dir, max_dist, 0x1FF)
 }
 
 /// Resolves the live entity pointer the player is free-aiming at (for Delete Gun), strictly rejecting
@@ -47021,6 +47600,7 @@ mod tests {
             0x1_FFFF,
             false,
             false,
+            false,
             None,
             &mut tok,
         ));
@@ -47450,5 +48030,151 @@ mod tests {
 
         MAIN_THREAD_TID.store(0, Ordering::Release);
         store_cached_player_health(None);
+    }
+
+    #[test]
+    fn vehicle_spawn_alarm_disarm_strips_alarm_immobilizer_and_clears_alarm_bit() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static REMOVED_MODS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static ALARM_BIT_WRITES: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+        extern "system" fn mock_get_script_handle(_veh: u64, out: *mut trainer::ScriptHandle, _mode: u32) {
+            unsafe {
+                (*out).0 = [0x1111_2222, 0x3333_4444];
+            }
+        }
+        extern "system" fn mock_get_mod(out_hash: *mut u32, _ent_id: u32, cat_hash: u32) -> *mut u32 {
+            let h = match cat_hash {
+                VEH_MOD_CAT_ALARM_FALLBACK => 0xDEAD_A1A0,
+                VEH_MOD_CAT_IMMOBILIZER_FALLBACK => 0xDEAD_1337,
+                _ => 0,
+            };
+            unsafe { *out_hash = h; }
+            out_hash
+        }
+        extern "system" fn mock_remove_mod(_h: *const trainer::ScriptHandle, item_hash: u32) {
+            REMOVED_MODS.lock().unwrap().push(item_hash);
+        }
+        extern "system" fn mock_set_alarm_bit(_h: *const trainer::ScriptHandle, on: u8) {
+            ALARM_BIT_WRITES.lock().unwrap().push(on);
+        }
+
+        REMOVED_MODS.lock().unwrap().clear();
+        ALARM_BIT_WRITES.lock().unwrap().clear();
+
+        let mut rvas = RvaTable::default();
+        rvas.ped_entity_id = 0x10;
+        rvas.fn_get_script_handle_for_entity = mock_get_script_handle as *const () as usize as u64;
+        rvas.fn_get_veh_mod_by_cat = mock_get_mod as *const () as usize as u64;
+        rvas.fn_veh_remove_mod_item_native = mock_remove_mod as *const () as usize as u64;
+        rvas.fn_veh_set_engine_bit_224 = mock_set_alarm_bit as *const () as usize as u64;
+
+        let cats = resolve_alarm_security_cat_hashes(&rvas);
+        assert_eq!(
+            cats,
+            [
+                VEH_MOD_CAT_ALARM_FALLBACK,
+                VEH_MOD_CAT_IMMOBILIZER_FALLBACK,
+                VEH_MOD_CAT_SECURITY_LEVEL_FALLBACK
+            ]
+        );
+
+        let mut fake_veh = [0u8; 0x100];
+        fake_veh[0x10..0x14].copy_from_slice(&42u32.to_le_bytes());
+        let removed = disarm_vehicle_alarm_on(0, &rvas, fake_veh.as_ptr() as u64, false);
+        assert_eq!(removed, 2, "must remove installed Alarm and Immobilizer mod items");
+        assert_eq!(*REMOVED_MODS.lock().unwrap(), vec![0xDEAD_A1A0, 0xDEAD_1337]);
+        assert_eq!(*ALARM_BIT_WRITES.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn teleport_low_height_and_zero_leak_collision_only_fall_shield() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static FLAG_LOG: Mutex<Vec<(u64, u32, u8)>> = Mutex::new(Vec::new());
+        static MOCK_HM_Z_BITS: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn mock_set_entity_dp(ent: u64, flag: u32, enable: u8) {
+            FLAG_LOG.lock().unwrap().push((ent, flag, enable));
+        }
+        extern "system" fn mock_get_hm(_x: f32, _y: f32) -> f32 {
+            f32::from_bits(MOCK_HM_Z_BITS.load(Ordering::Relaxed))
+        }
+
+        FLAG_LOG.lock().unwrap().clear();
+        LOOP_MASK.store(0, Ordering::Release);
+        HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+        HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+        if let Ok(mut g) = TP_FALL_SHIELD.lock() {
+            *g = None;
+        }
+
+        // 1. Height resolution: explicit 3D coords (including low streets under bridges and
+        //    sea-level docks like -0.11m) must NOT be overridden by a coarse 80m heightmap roof,
+        //    and 2D pin fallback stays low (never 25-90m sky drop!).
+        let fake_base: u64 = 0x1000;
+        let mut rvas = RvaTable::default();
+        rvas.loaded = true;
+        rvas.fn_get_world_height_at_xy = (mock_get_hm as *const () as usize as u64) - fake_base;
+        MOCK_HM_Z_BITS.store(80.0f32.to_bits(), Ordering::Relaxed);
+        let z_explicit =
+            trainer::resolve_safe_waypoint_z(fake_base, &rvas, [100.0, 200.0, 4.0], 10.0);
+        assert!((z_explicit - 4.25).abs() < 0.01, "expected 4.25m, got {z_explicit}");
+
+        let z_dock =
+            trainer::resolve_safe_waypoint_z(fake_base, &rvas, [100.0, 200.0, -0.11], 10.0);
+        assert!((z_dock - 0.14).abs() < 0.01, "expected 0.14m dock Z, got {z_dock}");
+
+        let z_2d_hm =
+            trainer::resolve_safe_waypoint_z(fake_base, &rvas, [100.0, 200.0, 0.0], 10.0);
+        assert!((z_2d_hm - 81.05).abs() < 0.01, "expected hm + 1.05m pelvis height, got {z_2d_hm}");
+
+        rvas.fn_get_world_height_at_xy = 0;
+        let z_fallback =
+            trainer::resolve_safe_waypoint_z(fake_base, &rvas, [100.0, 200.0, 0.0], 5.0);
+        assert!((z_fallback - 5.0).abs() < 0.01, "expected low 5.0m fallback, got {z_fallback}");
+
+        // 2. Teleport fall shield: touches ONLY DPF_COLLISIONS (flag=2) and unconditionally clears
+        //    it back to 0 when landed (or disarmed / timed out) — zero damage bug in normal gameplay!
+        let fake_ped = Box::new([0u8; 0x100]);
+        let ped_ptr = (&*fake_ped as *const [u8; 0x100]) as u64;
+        let mut local_ped_slot = ped_ptr;
+        rvas.local_player_ped = (&mut local_ped_slot as *mut u64) as u64;
+        rvas.fn_set_entity_damage_proof = mock_set_entity_dp as *const () as usize as u64;
+
+        arm_tp_fall_shield(0, &rvas, 10.0);
+        assert!(HAS_TP_FALL_SHIELD.load(Ordering::Relaxed));
+        assert_eq!(*FLAG_LOG.lock().unwrap(), vec![(ped_ptr, DPF_COLLISIONS, 1)]);
+
+        // Disarming (reset / landing / ped swap) MUST clear ONLY DPF_COLLISIONS back to 0!
+        disarm_tp_fall_shield(0, &rvas);
+        assert!(!HAS_TP_FALL_SHIELD.load(Ordering::Relaxed));
+        assert_eq!(
+            *FLAG_LOG.lock().unwrap(),
+            vec![(ped_ptr, DPF_COLLISIONS, 1), (ped_ptr, DPF_COLLISIONS, 0)]
+        );
+
+        // Hard timeout watchdog MUST unconditionally clear DPF_COLLISIONS back to 0 even if
+        // position reads are unavailable!
+        FLAG_LOG.lock().unwrap().clear();
+        arm_tp_fall_shield(0, &rvas, 10.0);
+        if let Ok(mut g) = TP_FALL_SHIELD.lock()
+            && let Some(ref mut st) = *g
+        {
+            st.rem_ticks = 1;
+        }
+        step_tp_fall_shield(0, &rvas);
+        assert!(!HAS_TP_FALL_SHIELD.load(Ordering::Relaxed));
+        assert_eq!(
+            *FLAG_LOG.lock().unwrap(),
+            vec![(ped_ptr, DPF_COLLISIONS, 1), (ped_ptr, DPF_COLLISIONS, 0)]
+        );
+
+        // 3. When user God Mode is ON, arm_tp_fall_shield MUST be a complete no-op!
+        FLAG_LOG.lock().unwrap().clear();
+        LOOP_MASK.store(LOOP_PLAYER_GOD, Ordering::Release);
+        arm_tp_fall_shield(0, &rvas, 10.0);
+        assert!(!HAS_TP_FALL_SHIELD.load(Ordering::Relaxed));
+        assert!(FLAG_LOG.lock().unwrap().is_empty());
+        LOOP_MASK.store(0, Ordering::Release);
     }
 }

@@ -14,6 +14,7 @@ pub mod governor;
 pub mod gpu;
 pub mod hdr_ctl;
 pub mod i18n;
+mod i18n_zh;
 pub mod injector;
 pub mod menu;
 pub mod neural_engine;

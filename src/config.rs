@@ -150,15 +150,17 @@ pub struct ThemePalette {
 pub enum Language {
     English = 0,
     Turkish = 1,
+    Chinese = 2,
 }
 
 impl Language {
-    pub const ALL: [Language; 2] = [Language::English, Language::Turkish];
+    pub const ALL: [Language; 3] = [Language::English, Language::Turkish, Language::Chinese];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::English => "English",
             Self::Turkish => "Türkçe",
+            Self::Chinese => "简体中文",
         }
     }
 
@@ -166,12 +168,16 @@ impl Language {
         match self {
             Self::English => "en",
             Self::Turkish => "tr",
+            Self::Chinese => "zh-cn",
         }
     }
 
     pub fn from_name(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
             "tr" | "turkish" | "türkçe" | "turkce" | "1" => Self::Turkish,
+            "zh" | "zh-cn" | "zh_cn" | "cn" | "chinese" | "简体中文" | "中文" | "2" => {
+                Self::Chinese
+            }
             _ => Self::English,
         }
     }
@@ -4539,6 +4545,22 @@ mod tests {
         cfg.save(&dir).expect("save M0Config.ini");
         let loaded = BoostConfig::load(&dir, &hw);
         assert_eq!(loaded.language, Language::Turkish);
+
+        // Simplified Chinese (简体中文) cycling, parsing & INI round-trip.
+        cfg.language = cfg.language.next(1);
+        assert_eq!(cfg.language, Language::Chinese);
+        assert_eq!(cfg.language.name(), "简体中文");
+        assert_eq!(cfg.language.ini_val(), "zh-cn");
+        assert_eq!(Language::from_name("简体中文"), Language::Chinese);
+        assert_eq!(Language::from_name("zh-CN"), Language::Chinese);
+        assert_eq!(Language::from_name("zh"), Language::Chinese);
+        assert_eq!(Language::from_name("chinese"), Language::Chinese);
+        assert_eq!(cfg.language.next(1), Language::English);
+        cfg.apply_hardware_auto_tune(&hw);
+        assert_eq!(cfg.language, Language::Chinese);
+        cfg.save(&dir).expect("save M0Config.ini (zh-cn)");
+        let loaded_zh = BoostConfig::load(&dir, &hw);
+        assert_eq!(loaded_zh.language, Language::Chinese);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -67,6 +67,13 @@ fn parse_cli_hotkeys(args: &[String]) -> ops::HotkeySettings {
         if a.eq_ignore_ascii_case("--f4-only") || a.eq_ignore_ascii_case("--mod-menu-only") {
             hk.mod_menu_only = true;
         }
+        if a.eq_ignore_ascii_case("--lang")
+            && let Some(v) = args.get(i + 1)
+        {
+            hk.language = m0_mod_menu::config::Language::from_name(v);
+            i += 2;
+            continue;
+        }
         i += 1;
     }
     hk
@@ -1194,6 +1201,7 @@ mod win_gui {
                 st.auto_check_updates = hk.auto_check_updates;
                 st.auto_install_updates = hk.auto_install_updates;
                 st.mod_menu_only = hk.mod_menu_only;
+                st.language = hk.language;
                 st.toggle_upd_t = if hk.auto_check_updates { 1.0 } else { 0.0 };
                 st.toggle_auto_inst_t = if hk.auto_install_updates { 1.0 } else { 0.0 };
                 st.toggle_mod_only_t = if hk.mod_menu_only { 1.0 } else { 0.0 };
@@ -1887,6 +1895,7 @@ mod win_gui {
                             st.auto_check_updates = saved.auto_check_updates;
                             st.auto_install_updates = saved.auto_install_updates;
                             st.mod_menu_only = saved.mod_menu_only;
+                            st.language = saved.language;
                             st.keys_dirty = false;
                             st.push_log(LogSeverity::Success, msg);
                         });
@@ -1900,6 +1909,54 @@ mod win_gui {
                     }
                     None => {}
                 }
+                request_repaint(hwnd);
+            }
+            HitId::LangEnglish | HitId::LangTurkish | HitId::LangChinese => {
+                use m0_mod_menu::config::Language;
+                let chosen = match hit {
+                    HitId::LangTurkish => Language::Turkish,
+                    HitId::LangChinese => Language::Chinese,
+                    _ => Language::English,
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    st.language = chosen;
+                    if st.path_valid {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let hk = st.current_hotkeys();
+                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                            Ok(_) => {
+                                st.push_log(
+                                    LogSeverity::Success,
+                                    format!(
+                                        "In-game UI language set to {} ({}) — saved to M0Config.ini.",
+                                        chosen.name(),
+                                        chosen.ini_val()
+                                    ),
+                                );
+                                st.status_banner = Some((
+                                    format!("✓ Language set to {} (saved to M0Config.ini)", chosen.name()),
+                                    true,
+                                    Instant::now() + Duration::from_secs(5),
+                                ));
+                            }
+                            Err(e) => st.push_log(
+                                LogSeverity::Warn,
+                                format!("Could not save language yet: {e}"),
+                            ),
+                        }
+                    } else {
+                        st.push_log(
+                            LogSeverity::Info,
+                            format!(
+                                "In-game UI language set to {} ({}) — will be saved on install / standalone export.",
+                                chosen.name(),
+                                chosen.ini_val()
+                            ),
+                        );
+                    }
+                });
                 request_repaint(hwnd);
             }
             HitId::ToggleModMenuOnly => {

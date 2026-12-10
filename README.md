@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.3</code> • <code>Upstream SHA-256 DLSS 5</code> • <code>Swapped-Char Wardrobe &amp; Outfits</code> • <code>Criminal Profile &amp; Hair Lock</code> • <code>OptiScaler-Safe Standalone Mode</code> • <code>F4-Only Mode</code> • <code>LarpCity v1.3.1 Booster &amp; RS Anti-Blur</code> • <code>DLSS 5 / Larp FG Interlock</code> • <code>Chase &amp; Fursuits + Arthur Morgan</code> • <code>Full Body Clothes Mod</code> • <code>Protagonist Swap Alpha 2.0</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code> • <code>English &amp; Türkçe UI</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.4</code> • <code>简体中文 / Türkçe / English UI</code> • <code>Low-Height Safe Teleports</code> • <code>Spawn Cars Alarm-Free</code> • <code>Upstream SHA-256 DLSS 5</code> • <code>Swapped-Char Wardrobe &amp; Outfits</code> • <code>Criminal Profile &amp; Hair Lock</code> • <code>OptiScaler-Safe Standalone Mode</code> • <code>F4-Only Mode</code> • <code>LarpCity v1.3.1 Booster &amp; RS Anti-Blur</code> • <code>Protagonist Swap Alpha 2.0</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code>
 </p>
 
 ---
@@ -37,7 +37,7 @@
 - **Full Max RT Preset Matrix (Series X & Series S — 2K & 4K)** — Built-in city-safe Max RT templates for **Series X 2K (1440p)**, **Series S 2K (1440p)**, **Series X 4K (2160p)**, and **Series S 4K (2160p)** alongside hardware auto-tune and 5 custom save slots.
 - **Built-In Glitch-Free Protagonist Swap (`Alpha 2.0`)** — Upgraded built-in Protagonist Swap `alpha 2.0` engine inside `[F4] → Protagonist Swap` featuring all **312+ GTA 6 story characters** cleanly segregated into **Main Cast (Tested)**, **Recent Picks**, **Same-Rig Safe Cast**, **Other Story NPCs**, and **Cross-Gender (Experimental)**, plus **Lucia ↔ Jason cross-swapping**, **Vicki's Base Skin** via native MetaPed composer (`0x4ddc4266` preserved), self-identity flicker guard, main-thread early look pre-streaming, 2-pass post-swap MetaPed expression fit rebind, 4-layer rapid-swap crash shield, and zero external DLL or `F5` conflicts.
 - **Live OS & Thread Governor + Telemetry HUD** — Tunes Larp's XMA audio (`+2`), frame pacer (`+1`), DirectStorage, and shader compiler threads live with Windows 11 Anti-EcoQoS, 1 ms timer resolution, optional RAM floor guard, 72-frame frametime sparkline, VRAM/RAM spillover bar, and 100% clean revert (`Stock Clean` A/B compare).
-- **Live Multi-Language UI (`English` & `Türkçe` / Turkish)** — Switch between English and full Turkish localization live in **HUD & Themes → Language / Dil** with zero restart, persisted in `M0Config.ini` (`language=en|tr`) and zero overhead when English is active.
+- **Live Multi-Language UI (`English`, `Türkçe`, & `简体中文` / Simplified Chinese)** — Switch live between English, Turkish, and full Simplified Chinese (with native `Microsoft YaHei UI` CJK rendering & CJK-aware line wrapping) in **HUD & Themes → Language / Dil / 语言** or **F4 → Engine & Hook Status → Language / Dil / 语言** (works in F4-Only & Standalone modes too!) with zero restart, persisted in `M0Config.ini` (`language=en|tr|zh-cn`).
 - **Update-Proof Proxy Architecture** — Zero binary patching of `larp.exe`; automatically chains third-party `dxgi.dll` overlays (ReShade, SpecialK, etc.) as `dxgi_chain.dll`.
 
 ---
@@ -76,10 +76,10 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 3. Click **`▶ LAUNCH SERIES X`** or **`▶ LAUNCH SERIES S`** directly inside **`M0-Mod-Menu-Setup.exe`** to open GTA 6 — **or** launch normally anytime using your existing **`series-x.cmd`** / **`series-s.cmd`** files in your `Larp` folder. On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--lang en|tr|zh-cn] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
 ### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.7.3-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.7.4-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 - **OptiScaler Users (Zero Conflict):** Do **not** overwrite OptiScaler's `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → **`Larp\mods\M0ModMenu.dll`** (or run **`M0-Mod-Menu-Setup.exe`** which detects OptiScaler automatically, repairs any broken `dxgi_chain.dll`, and installs Standalone Mode for you!) or use **`M0-Mod-Menu-Setup.exe → Standalone`** tab for any GTA VI port (`Larp`, `Darner`, `Clancy`, `Victory`).
 
@@ -108,7 +108,7 @@ Download **`M0-Mod-Menu-v1.7.3-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.3-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.4-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -178,4 +178,5 @@ Built with gratitude to the open-source GTA / Larp community:
 - [`protagonist-swap-mod`](https://github.com/Sweet-Victory/protagonist-swap-mod) (GPL-3.0-or-later) — Protagonist & outfit swap engine (`alpha 1.4`)
 - `leonida-formats` (MIT / Apache-2.0) — Cleanroom BCPack texture decompression algorithm
 - [`@eyyun`](https://github.com/eyyun) — Full Turkish (`Türkçe`) i18n localization & Unicode GDI wrapping improvements ([#1](https://github.com/AntiDajjal/m0-mod-menu/pull/1))
+- [`@wangzichaoaaron-droid`](https://github.com/wangzichaoaaron-droid) — Simplified Chinese (`简体中文`) community translation contribution & terminology ([#6](https://github.com/AntiDajjal/m0-mod-menu/issues/6))
 - [`KleberMotta/OptiScaler-DLSS5-MFG-RTX40`](https://github.com/KleberMotta/OptiScaler-DLSS5-MFG-RTX40) & RenoDX (MIT) — RTX 40 (Ada) `sm_89` temporal midpoint PTX correction algorithm for true 3x/4x/6x MFG frame timestamps

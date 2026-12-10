@@ -7163,39 +7163,29 @@ pub fn query_world_height_at_xy(base: u64, rvas: &RvaTable, x: f32, y: f32) -> O
     }
 }
 
-/// Resolves a guaranteed-safe above-ground Z elevation for any 2D/3D waypoint `(x, y, z)`.
-/// Rejects negative/sentinel Z values (e.g. `0.0` or `-200.0` from 2D pause-map pins) and
-/// combines the always-resident World HeightMap with nearby streamed ground entities.
+/// Resolves a guaranteed-safe, low-clearance above-ground Z elevation for any 2D/3D waypoint `(x, y, z)`.
+/// Rejects negative/sentinel Z values (e.g. `0.0` or `-200.0` from 2D pause-map pins), trusts explicit
+/// positive 3D coordinates and live street-level entities over coarse rooftop heightmap cells, and keeps
+/// fallback clearance low so players never drop from lethal heights.
 pub fn resolve_safe_waypoint_z(base: u64, rvas: &RvaTable, wp: [f32; 3], fallback_z: f32) -> f32 {
     let hm_z = query_world_height_at_xy(base, rvas, wp[0], wp[1]);
     let probe_ref_z = hm_z.unwrap_or(fallback_z);
     let local_z = probe_ground_z_near_xy_opt(base, rvas, wp[0], wp[1], probe_ref_z);
 
-    // If the waypoint carries an explicit positive 3D elevation (e.g. landmark or mission objective)
-    // that isn't buried under the world heightmap, honor it directly with small clearance.
-    if (2.0..=800.0).contains(&wp[2]) {
-        if let Some(hz) = hm_z {
-            if wp[2] >= hz - 2.0 {
-                return wp[2] + 1.2;
-            }
-            return hz.max(1.5) + 2.2;
-        }
-        return wp[2] + 1.2;
+    // If the waypoint carries an explicit 3D elevation (e.g. landmark, bookmark, or mission
+    // objective — including beachfront docks near 0m and streets under bridges/overpasses!),
+    // honor it directly with tight clearance (bookmarks & landmarks already store center height).
+    if wp[2].is_finite() && wp[2].abs() > 0.01 && (-10.0..=800.0).contains(&wp[2]) {
+        return wp[2] + 0.25;
     }
 
-    // 2D pause-map waypoint (Z == 0.0 or negative sentinel): prefer live ground entities if
-    // already streamed near (x, y), floored by the global World HeightMap so we NEVER clip underground!
+    // 2D pause-map waypoint (Z == 0.0 or negative sentinel):
+    // Prefer live ground entities if already streamed near (x, y) — `GetWorldHeightAtXY` returns coarse
+    // rooftop/tree ceiling bounds which can be 30-150m above street level!
     match (local_z, hm_z) {
-        (Some(lz), Some(hz)) => {
-            if lz >= hz - 3.5 {
-                lz.max(1.5)
-            } else {
-                hz.max(1.5) + 2.2
-            }
-        }
-        (None, Some(hz)) => hz.max(1.5) + 2.2,
-        (Some(lz), None) => lz.max(1.5),
-        (None, None) => fallback_z.clamp(15.0, 90.0),
+        (Some(lz), _) if lz >= -5.0 => lz.max(1.0),
+        (_, Some(hz)) => hz.max(0.5) + 1.05,
+        (_, None) => fallback_z.clamp(2.0, 22.0),
     }
 }
 
@@ -10364,7 +10354,7 @@ pub fn probe_ground_z_near_xy_opt(
                 let d2 = (p[0] - x) * (p[0] - x) + (p[1] - y) * (p[1] - y);
                 if d2 < best_d2 && p[2].is_finite() && (-50.0..=1500.0).contains(&p[2]) {
                     best_d2 = d2;
-                    best_z = Some(p[2] + 1.2);
+                    best_z = Some(p[2] + 0.25);
                 }
             }
         }

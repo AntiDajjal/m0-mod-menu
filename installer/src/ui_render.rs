@@ -81,6 +81,15 @@ struct CachedText {
 const SCRATCH_W: usize = 640;
 const SCRATCH_H: usize = 64;
 
+fn contains_cjk(s: &str) -> bool {
+    s.chars().any(|ch| {
+        matches!(
+            ch as u32,
+            0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFFEF
+        )
+    })
+}
+
 #[cfg(windows)]
 struct TextCache {
     hdc: windows::Win32::Graphics::Gdi::HDC,
@@ -88,7 +97,7 @@ struct TextCache {
     orig_bmp: windows::Win32::Graphics::Gdi::HGDIOBJ,
     orig_font: Option<windows::Win32::Graphics::Gdi::HGDIOBJ>,
     bits: *mut u32,
-    fonts: HashMap<(FontRole, i32), windows::Win32::Graphics::Gdi::HFONT>,
+    fonts: HashMap<(FontRole, i32, bool), windows::Win32::Graphics::Gdi::HFONT>,
     glyphs: HashMap<(FontRole, i32, String), CachedText>,
 }
 
@@ -165,22 +174,36 @@ impl TextCache {
         }
     }
 
-    fn font_for(&mut self, role: FontRole, px: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    fn font_for(
+        &mut self,
+        role: FontRole,
+        px: i32,
+        cjk: bool,
+    ) -> windows::Win32::Graphics::Gdi::HFONT {
         use windows::Win32::Graphics::Gdi::{
             ANTIALIASED_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
             FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
         };
         use windows::core::PCWSTR;
-        if let Some(&f) = self.fonts.get(&(role, px)) {
+        if let Some(&f) = self.fonts.get(&(role, px, cjk)) {
             return f;
         }
-        let (face, weight) = match role {
-            FontRole::Title => ("Segoe UI Variable Display", FW_BOLD.0 as i32),
-            FontRole::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32),
-            FontRole::UiMed => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32),
-            FontRole::UiReg => ("Segoe UI Variable Text", FW_NORMAL.0 as i32),
-            FontRole::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32),
-            FontRole::MonoReg => ("Cascadia Mono", FW_NORMAL.0 as i32),
+        let (face, weight) = if cjk {
+            match role {
+                FontRole::Title | FontRole::MonoBold => ("Microsoft YaHei UI", FW_BOLD.0 as i32),
+                FontRole::UiBold => ("Microsoft YaHei UI", FW_SEMIBOLD.0 as i32),
+                FontRole::UiMed => ("Microsoft YaHei UI", FW_MEDIUM.0 as i32),
+                FontRole::UiReg | FontRole::MonoReg => ("Microsoft YaHei UI", FW_NORMAL.0 as i32),
+            }
+        } else {
+            match role {
+                FontRole::Title => ("Segoe UI Variable Display", FW_BOLD.0 as i32),
+                FontRole::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32),
+                FontRole::UiMed => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32),
+                FontRole::UiReg => ("Segoe UI Variable Text", FW_NORMAL.0 as i32),
+                FontRole::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32),
+                FontRole::MonoReg => ("Cascadia Mono", FW_NORMAL.0 as i32),
+            }
         };
         let wide: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
         let hfont = unsafe {
@@ -201,7 +224,7 @@ impl TextCache {
                 PCWSTR(wide.as_ptr()),
             )
         };
-        self.fonts.insert((role, px), hfont);
+        self.fonts.insert((role, px, cjk), hfont);
         hfont
     }
 
@@ -220,10 +243,10 @@ impl TextCache {
     fn rasterize_uncached(&mut self, role: FontRole, px: i32, text: &str) -> CachedText {
         use windows::Win32::Foundation::{COLORREF, RECT, SIZE};
         use windows::Win32::Graphics::Gdi::{
-            DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GdiFlush,
+            DT_CALCRECT, DT_LEFT, DT_NOCLIP, DT_NOPREFIX, DT_SINGLELINE, DrawTextW, GdiFlush,
             GetTextExtentPoint32W, SelectObject, SetTextColor,
         };
-        let hfont = self.font_for(role, px);
+        let hfont = self.font_for(role, px, contains_cjk(text));
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         if wide.is_empty() {
             return CachedText {
@@ -239,8 +262,17 @@ impl TextCache {
             }
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
-            let w = (sz.cx as usize + 6).min(SCRATCH_W);
-            let h = (sz.cy as usize + 4).max(px.max(1) as usize).min(SCRATCH_H);
+            let mut calc_rc = RECT::default();
+            let _ = DrawTextW(
+                self.hdc,
+                &mut wide,
+                &mut calc_rc,
+                DT_LEFT | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX | DT_CALCRECT,
+            );
+            let w = (sz.cx.max(calc_rc.right).max(0) as usize + 6).min(SCRATCH_W);
+            let h = (sz.cy.max(calc_rc.bottom).max(0) as usize + 4)
+                .max(px.max(1) as usize)
+                .min(SCRATCH_H);
             let slice = std::slice::from_raw_parts_mut(self.bits, SCRATCH_W * h);
             for y in 0..h {
                 slice[y * SCRATCH_W..y * SCRATCH_W + w].fill(0);
@@ -2417,13 +2449,15 @@ impl LauncherRenderer {
     }
 
     fn draw_settings(&mut self, state: &mut LauncherState) {
+        use m0_mod_menu::config::Language;
+
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2;
 
         self.draw_text(
             cx,
-            66,
+            62,
             cx + cw,
             FontRole::Title,
             18,
@@ -2432,30 +2466,109 @@ impl LauncherRenderer {
         );
         self.draw_text(
             cx,
-            92,
+            86,
             cx + cw,
             FontRole::UiReg,
-            13,
-            "Manage GitHub auto-updates, saved configuration behavior, and clean uninstallation.",
+            12,
+            "Choose in-game language, manage GitHub auto-updates, config behavior, and clean uninstallation.",
             theme::TEXT_MUTED,
         );
 
-        // Preferences Card with 4 custom animated Toggle Switches
-        let pref_y = 114;
-        let pref_h = 170;
+        // Preferences Card: Language Selector (3 pills) + 4 custom animated Toggle Switches
+        let pref_y = 108;
+        let pref_h = 198;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
             c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 43, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 85, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 127, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 42, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 81, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 120, cw - 32, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(cx + 16, pref_y + 159, cw - 32, 1, theme::BORDER_SUBTLE);
         }
 
-        let row1_rc = UiRect::new(cx + 8, pref_y + 3, cw - 16, 39);
-        let row2_rc = UiRect::new(cx + 8, pref_y + 45, cw - 16, 39);
-        let row3_rc = UiRect::new(cx + 8, pref_y + 87, cw - 16, 39);
-        let row4_rc = UiRect::new(cx + 8, pref_y + 129, cw - 16, 39);
+        // Row 0: In-Game UI Language (English | Türkçe | 简体中文)
+        let lang_row_y = pref_y + 4;
+        self.draw_text(
+            cx + 18,
+            lang_row_y + 3,
+            cx + cw - 270,
+            FontRole::UiBold,
+            12,
+            "In-Game UI Language / Dil / 语言",
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            cx + 18,
+            lang_row_y + 19,
+            cx + cw - 270,
+            FontRole::UiReg,
+            11,
+            "Saved to M0Config.ini (also live in F4 & Insert).",
+            theme::TEXT_MUTED,
+        );
+        let pill_w = 78;
+        let pill_h = 26;
+        let pill_gap = 6;
+        let pill_start_x = cx + cw - 14 - (pill_w * 3 + pill_gap * 2);
+        let pill_y = lang_row_y + 5;
+        for (idx, (lang_val, hit_id, label)) in [
+            (Language::English, HitId::LangEnglish, "English"),
+            (Language::Turkish, HitId::LangTurkish, "Türkçe"),
+            (Language::Chinese, HitId::LangChinese, "简体中文"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prc = UiRect::new(pill_start_x + idx as i32 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
+            state.hit_rects.push((prc, hit_id));
+            let active = state.language == lang_val;
+            let hov = state.hover_id == hit_id;
+            let pressed = state.pressed_id == hit_id;
+            let (bg, brd, txt_col) = if active {
+                (
+                    Rgba::new(0, 216, 255, 42),
+                    theme::ACCENT_CYAN,
+                    theme::TEXT_PRIMARY,
+                )
+            } else if pressed {
+                (
+                    Rgba::new(255, 255, 255, 18),
+                    theme::BORDER_MEDIUM,
+                    theme::TEXT_PRIMARY,
+                )
+            } else if hov {
+                (
+                    Rgba::new(255, 255, 255, 12),
+                    theme::BORDER_MEDIUM,
+                    theme::TEXT_PRIMARY,
+                )
+            } else {
+                (
+                    Rgba::new(14, 18, 30, 175),
+                    theme::BORDER_SUBTLE,
+                    theme::TEXT_SECONDARY,
+                )
+            };
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, bg);
+                c.stroke_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, brd);
+            }
+            let lbl = if active {
+                format!("✓ {label}")
+            } else {
+                label.to_owned()
+            };
+            let tw = self.measure(FontRole::UiBold, 11, &lbl);
+            let tx = prc.x + ((prc.w - tw) / 2).max(4);
+            self.draw_text(tx, prc.y + 6, prc.x + prc.w - 3, FontRole::UiBold, 11, &lbl, txt_col);
+        }
+
+        let row1_rc = UiRect::new(cx + 8, pref_y + 44, cw - 16, 36);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 83, cw - 16, 36);
+        let row3_rc = UiRect::new(cx + 8, pref_y + 122, cw - 16, 36);
+        let row4_rc = UiRect::new(cx + 8, pref_y + 161, cw - 16, 35);
         state.hit_rects.push((row1_rc, HitId::ToggleModMenuOnly));
         state.hit_rects.push((row2_rc, HitId::ToggleAutoUpdate));
         state.hit_rects.push((row3_rc, HitId::ToggleAutoInstall));
@@ -2501,7 +2614,7 @@ impl LauncherRenderer {
             }
             self.draw_text(
                 rc.x + 10,
-                rc.y + 4,
+                rc.y + 2,
                 rc.x + rc.w - 72,
                 FontRole::UiBold,
                 12,
@@ -2510,7 +2623,7 @@ impl LauncherRenderer {
             );
             self.draw_text(
                 rc.x + 10,
-                rc.y + 21,
+                rc.y + 18,
                 rc.x + rc.w - 72,
                 FontRole::UiReg,
                 11,
@@ -2518,12 +2631,12 @@ impl LauncherRenderer {
                 theme::TEXT_MUTED,
             );
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 9, 44, 21, anim_t, on_col, 1.0);
+            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 7, 44, 21, anim_t, on_col, 1.0);
         }
 
         // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card (available on every GPU!)
-        let info_y = 294;
-        let info_h = 86;
+        let info_y = 314;
+        let info_h = 84;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
@@ -2531,7 +2644,7 @@ impl LauncherRenderer {
         }
         self.draw_text(
             cx + 16,
-            info_y + 10,
+            info_y + 9,
             cx + 300,
             FontRole::MonoBold,
             11,
@@ -2547,7 +2660,7 @@ impl LauncherRenderer {
         };
         self.draw_text_right(
             cx + cw - 16,
-            info_y + 10,
+            info_y + 9,
             cx + 290,
             FontRole::MonoBold,
             10,
@@ -2565,15 +2678,15 @@ impl LauncherRenderer {
         };
         self.draw_text(
             cx + 16,
-            info_y + 27,
+            info_y + 26,
             cx + cw - 16,
             FontRole::MonoReg,
             11,
             &cfg_display,
             theme::TEXT_MUTED,
         );
-        let btn_y = info_y + 46;
-        let btn_h = 31;
+        let btn_y = info_y + 45;
+        let btn_h = 30;
         let fsr_w = 216;
         let gap = 8;
         let link_w = (cw - 32 - fsr_w - gap * 2) / 2;
@@ -2614,9 +2727,9 @@ impl LauncherRenderer {
         );
 
         // Isolated Red-Tinted Danger Zone Card
-        let dz_y = 390;
-        let dz_h = 122;
-        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 70, 162, 38);
+        let dz_y = 406;
+        let dz_h = 112;
+        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 64, 162, 36);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -2636,11 +2749,11 @@ impl LauncherRenderer {
                 theme::RADIUS_CARD,
                 Rgba::new(239, 68, 68, 102),
             );
-            c.draw_warning_icon(cx + 24, dz_y + 24, theme::SEMANTIC_DANGER);
+            c.draw_warning_icon(cx + 24, dz_y + 22, theme::SEMANTIC_DANGER);
         }
         self.draw_text(
             cx + 42,
-            dz_y + 15,
+            dz_y + 13,
             cx + cw - 16,
             FontRole::MonoBold,
             12,
@@ -2649,7 +2762,7 @@ impl LauncherRenderer {
         );
         self.draw_text(
             cx + 16,
-            dz_y + 42,
+            dz_y + 38,
             cx + cw - 16,
             FontRole::UiReg,
             12,
@@ -2658,10 +2771,10 @@ impl LauncherRenderer {
         );
         self.draw_text(
             cx + 16,
-            dz_y + 82,
+            dz_y + 74,
             uninst_rc.x - 12,
             FontRole::UiReg,
-            12,
+            11,
             if state.purge_on_uninstall {
                 "Purge ON: saved M0ModMenu settings will also be deleted."
             } else {
