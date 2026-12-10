@@ -2316,14 +2316,20 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended safe RAM working-set floor (never starves Windows on 16 GB systems!).
+    /// Minimum installed system RAM (MiB) required by Larp v1.3.1 for `LARP_KEEP_GRAPHICS_PIPELINES=1`
+    /// (`larp.exe` docs: *"Enable only on PCs with 64 GB or more of installed system RAM and sufficient
+    /// commit headroom."*). Enabling on 32 GB PCs bloats process commit past 26 GB and amplifies
+    /// NVIDIA `nvwgf2umx.dll` `SetPipelineState` `_purecall()` (`0xC0000409`) driver races.
+    pub const KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB: u64 = 58_000;
+
+    /// Recommended safe RAM working-set floor (never starves Windows, `nvgpucomp64.dll`, or DLSS 5!).
     pub fn recommended_keep_ram_gb(&self) -> u32 {
         if self.total_ram_mb >= 56_000 {
             16
         } else if self.total_ram_mb >= 28_000 {
-            12
+            8
         } else if self.total_ram_mb >= 20_000 {
-            6
+            4
         } else {
             0
         }
@@ -2790,9 +2796,13 @@ impl BoostConfig {
             pipeline_wait_ms: 8,
             keep_drawn_pipelines: true,
             keep_world_load: false,
-            keep_graphics_pipelines: hw.total_ram_mb >= 20_000,
-            quad_prewarm: hw.logical_cpus >= 10,
-            host_float_fast: hw.is_nvidia,
+            // Strictly honor Larp v1.3.1's official 64 GB+ RAM requirement (never auto-enable on <=32 GB!).
+            keep_graphics_pipelines: hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB,
+            // Opt-in only (matches Larp default OFF): prewarming quad variants doubles live graphics PSOs
+            // and floods NVIDIA's D3D Background Thread recompilers, triggering nvwgf2umx 0xC0000409 races.
+            quad_prewarm: false,
+            // Opt-in only (matches Larp default OFF): keeps existing shader cache intact without mass recompile.
+            host_float_fast: false,
             residency_priority: true,
             wait_spin_us: hw.recommended_wait_spin_us(),
             nvapi_cvv: hw.is_nvidia && hw.gpu_arch == GpuArch::NvidiaTuring,
@@ -3096,7 +3106,9 @@ impl BoostConfig {
         self.nvidia_shadow_replace = keep_shadow_fix;
         self.keep_drawn_pipelines = keep_drawn_pso;
         self.keep_world_load = keep_world_load;
-        self.keep_graphics_pipelines = keep_gfx_pso;
+        self.keep_graphics_pipelines = keep_gfx_pso
+            && (hw.total_ram_mb == 0
+                || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
         self.quad_prewarm = keep_quad_prewarm;
         self.host_float_fast = keep_host_float;
         self.residency_priority = keep_residency_prio;
@@ -3164,21 +3176,12 @@ impl BoostConfig {
                     SmartPreset::MaxRtSeriesS4k => F10PictureTarget::SeriesS4kMaxRtDlss5,
                     _ => F10PictureTarget::SeriesX1440MaxRtDlss5,
                 };
-                self.compiler_throttle = if hw.logical_cpus >= 16 {
-                    CompilerThrottle::Off
-                } else {
-                    CompilerThrottle::Lowest
-                };
+                self.compiler_throttle = hw.recommended_compiler_throttle();
                 self.keep_ram_gb = hw.recommended_keep_ram_gb();
                 self.pipeline_wait_ms = 8;
                 self.preload_threads = PreloadThreadsMode::Auto;
-                self.dstorage_staging_mb = if hw.is_amd {
-                    hw.recommended_dstorage_staging_mb()
-                } else if hw.total_ram_mb >= 28_000 {
-                    256
-                } else {
-                    64
-                };
+                self.quad_prewarm = false;
+                self.dstorage_staging_mb = hw.recommended_dstorage_staging_mb();
                 self.dstorage_workers = hw.recommended_dstorage_workers();
                 self.dstorage_cache_gb = hw.recommended_dstorage_cache_gb().max(128);
                 self.auto_vram_tuning = false;
@@ -4403,17 +4406,29 @@ mod tests {
         assert_eq!(cfg_5060.nvidia_shadow_replace, ShadowReplaceMode::Auto);
         assert_eq!(cfg_5060.neural_clarity, NeuralClarityMode::Off);
         assert_eq!(cfg_5060.dlss_preset, DlssPresetMode::ModelK);
-        assert!(cfg_5060.host_float_fast);
+        // Opt-in PSO/shader switches stay OFF on 32 GB RAM to prevent 26+ GB commit & nvwgf2umx crashes!
+        assert!(!cfg_5060.host_float_fast);
         assert!(cfg_5060.residency_priority);
-        assert!(cfg_5060.keep_graphics_pipelines);
-        assert!(cfg_5060.quad_prewarm);
+        assert!(!cfg_5060.keep_graphics_pipelines);
+        assert!(!cfg_5060.quad_prewarm);
         assert_eq!(cfg_5060.wait_spin_us, 50);
         assert!(cfg_5060.weather_fix);
         assert!(cfg_5060.rs_anti_blur);
         assert_eq!(cfg_5060.dstorage_staging_mb, 128);
         assert_eq!(cfg_5060.dstorage_workers, 6);
-        assert_eq!(cfg_5060.keep_ram_gb, 12);
+        assert_eq!(cfg_5060.keep_ram_gb, 8);
         assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Six);
+
+        // MaxRtDlss5CitySafe on 12T / 32 GB must NOT starve shader compilers (Lowest) or bloat staging!
+        let mut cfg_5060_rt = cfg_5060.clone();
+        cfg_5060_rt.keep_graphics_pipelines = true;
+        cfg_5060_rt.quad_prewarm = true;
+        cfg_5060_rt.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_5060);
+        assert_eq!(cfg_5060_rt.compiler_throttle, CompilerThrottle::Off);
+        assert_eq!(cfg_5060_rt.dstorage_staging_mb, 128);
+        assert_eq!(cfg_5060_rt.keep_ram_gb, 8);
+        assert!(!cfg_5060_rt.keep_graphics_pipelines);
+        assert!(!cfg_5060_rt.quad_prewarm);
 
         // 4. 24 GB NVIDIA RTX 4090 + 24-thread Intel Hybrid + 64 GB RAM (Ada)
         let mut hw_4090 = HardwareProfile {
@@ -4450,6 +4465,8 @@ mod tests {
         assert_eq!(cfg_4090.dstorage_staging_mb, 256);
         assert_eq!(cfg_4090.dstorage_cache_gb, 256);
         assert_eq!(cfg_4090.keep_ram_gb, 16);
+        assert!(cfg_4090.keep_graphics_pipelines);
+        assert!(!cfg_4090.quad_prewarm);
         assert_eq!(cfg_4090.subrender_workers, SubrenderWorkersMode::Auto);
         assert_eq!(cfg_4090.cores_mode, CoresMode::Fast);
 

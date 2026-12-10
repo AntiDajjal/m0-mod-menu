@@ -301,7 +301,10 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     if cfg.keep_world_load {
         plan.push(("LARP_KEEP_WORLD_LOAD", "1".into()));
     }
-    if cfg.keep_graphics_pipelines {
+    let allow_keep_gfx_pso = cfg.keep_graphics_pipelines
+        && (hw.total_ram_mb == 0
+            || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
+    if allow_keep_gfx_pso {
         plan.push(("LARP_KEEP_GRAPHICS_PIPELINES", "1".into()));
     }
     if cfg.quad_prewarm {
@@ -659,8 +662,26 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !cfg.keep_world_load {
         remove_env_var("LARP_KEEP_WORLD_LOAD");
     }
-    if !cfg.keep_graphics_pipelines {
+    let allow_keep_gfx_pso = cfg.keep_graphics_pipelines
+        && (hw.total_ram_mb == 0
+            || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
+    if !allow_keep_gfx_pso {
         remove_env_var("LARP_KEEP_GRAPHICS_PIPELINES");
+        if cfg.keep_graphics_pipelines && hw.total_ram_mb > 0 {
+            crate::config::append_boost_log(&format!(
+                "[M0 Safety Guard] Blocked LARP_KEEP_GRAPHICS_PIPELINES=1 on {} GB RAM (Larp v1.3.1 requires 64 GB+ RAM; prevents 26+ GB commit & nvwgf2umx PSO crashes).",
+                hw.total_ram_gb_rounded()
+            ));
+        }
+    }
+    // Auto-clean any duplicate keys or misplaced [picture] keep_graphics_pipelines in settings.ini
+    // before Larp reads it (zero disk writes when already clean!).
+    if let Ok(cleaned) = sanitize_larp_settings_ini_at(&resolve_larp_settings_ini_path())
+        && cleaned > 0
+    {
+        crate::config::append_boost_log(&format!(
+            "[M0 Mod Menu] Cleaned {cleaned} duplicate/misplaced line(s) in Larp F10 settings.ini"
+        ));
     }
     if !cfg.quad_prewarm {
         remove_env_var("LARP_QUAD_PREWARM");
@@ -1649,6 +1670,76 @@ fn upsert_ini_key_styled(
 
 fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
     upsert_ini_key_styled(lines, section, key, value, false);
+}
+
+/// Removes duplicate key lines within every `[section]` of an INI file (keeping the last
+/// active value for each key so effective semantics match Larp's last-write-wins parser, placed
+/// at the first occurrence's line so section comments stay right above the key).
+fn dedup_ini_sections(lines: &mut Vec<String>) -> usize {
+    use std::collections::HashMap;
+    let mut removed = 0usize;
+    let mut sec_start = 0usize;
+    while sec_start < lines.len() {
+        let mut sec_end = sec_start + 1;
+        while sec_end < lines.len() && !lines[sec_end].trim().starts_with('[') {
+            sec_end += 1;
+        }
+        let body_start = if lines[sec_start].trim().starts_with('[') {
+            sec_start + 1
+        } else {
+            sec_start
+        };
+        let mut first_idx: HashMap<String, usize> = HashMap::new();
+        let mut to_remove: Vec<usize> = Vec::new();
+        for i in body_start..sec_end {
+            let t = lines[i].trim();
+            if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+                continue;
+            }
+            if let Some((k_raw, _)) = t.split_once('=') {
+                let k = k_raw.trim().to_ascii_lowercase();
+                if k.is_empty() {
+                    continue;
+                }
+                if let Some(&first) = first_idx.get(&k) {
+                    // Keep the newest value in the original slot (preserving comments above `first`).
+                    lines[first] = lines[i].clone();
+                    to_remove.push(i);
+                } else {
+                    first_idx.insert(k, i);
+                }
+            }
+        }
+        for &idx in to_remove.iter().rev() {
+            lines.remove(idx);
+            removed += 1;
+        }
+        sec_start = sec_end - to_remove.len();
+    }
+    removed
+}
+
+/// Non-destructively cleans duplicate keys across all sections and removes any misplaced
+/// `[picture] keep_graphics_pipelines` (which belongs under `[layer]` in Larp v1.3.1).
+/// Only rewrites the file when at least one problematic line is actually found.
+pub fn sanitize_larp_settings_ini_at(path: &Path) -> Result<usize, String> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let existing =
+        std::fs::read_to_string(path).map_err(|e| format!("read settings.ini failed: {e}"))?;
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let before = lines.len();
+    remove_ini_key(&mut lines, Some("picture"), "keep_graphics_pipelines");
+    let misplaced = before.saturating_sub(lines.len());
+    let dups = dedup_ini_sections(&mut lines);
+    let total = misplaced + dups;
+    if total > 0 {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
+    }
+    Ok(total)
 }
 
 fn remove_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str) {
@@ -2773,17 +2864,22 @@ pub fn sync_f10_settings_ini_at(
 
     // Larp v1.3.1 engine & anti-blur F10 keys:
     // - Clear stale `desired_fps` (e.g. `40`) so title frame pacing never secretly caps below 60!
-    // - Sync `keep_graphics_pipelines`, `weather_fix`, and `nvapi_cvv`.
-    // - When RS Camera Anti-Blur is ON: disable double TAA (`taa = 0` when DLSS/FSR upscaler runs,
-    //   essential since Larp v1.3.1 removed `LARP_KEEP_GAME_TAA`), clamp residual motion blur
-    //   (`motion_blur_limit = 4`, `motion_blur_scale = 0.25`), turn off edge-blurring `vignette`
-    //   and `film_grain`, and sharpen texture mipmaps (`texture_level_bias = -0.5` on non-AMD).
+    // - Sync `[layer] keep_graphics_pipelines` (64 GB+ RAM only; scrub any misplaced `[picture]` entry!),
+    //   `[picture] weather_fix`, and `[picture] nvapi_cvv`.
+    // - When RS Camera Anti-Blur is ON: leave `taa = default` under DLSS/FSR/DittoSR (Larp v1.3.1
+    //   explicitly warns that the title already bypasses TAA2 on its FidelityFX upscaler path!),
+    //   clamp residual motion blur (`motion_blur_limit = 4`, `motion_blur_scale = 0.25`), turn off
+    //   edge-blurring `vignette` & `film_grain`, and sharpen texture mipmaps (`texture_level_bias = -0.5` on non-AMD).
     upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
+    remove_ini_key(&mut lines, Some("picture"), "keep_graphics_pipelines");
+    let allow_keep_gfx_pso = cfg.keep_graphics_pipelines
+        && (hw.total_ram_mb == 0
+            || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
     upsert_ini_key(
         &mut lines,
-        Some("picture"),
+        Some("layer"),
         "keep_graphics_pipelines",
-        if cfg.keep_graphics_pipelines { "on" } else { "default" },
+        if allow_keep_gfx_pso { "on" } else { "default" },
     );
     upsert_ini_key(
         &mut lines,
@@ -2797,7 +2893,7 @@ pub fn sync_f10_settings_ini_at(
     if cfg.rs_anti_blur {
         let using_temporal_upscaler = matches!(upscaler, "dlss" | "fsr" | "dittosr");
         if using_temporal_upscaler && !cfg.keep_game_taa {
-            upsert_ini_key(&mut lines, Some("picture"), "taa", "0");
+            upsert_ini_key(&mut lines, Some("picture"), "taa", "default");
         }
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "4");
@@ -2866,6 +2962,7 @@ pub fn sync_f10_settings_ini_at(
         }
     }
 
+    let _ = dedup_ini_sections(&mut lines);
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
@@ -3334,7 +3431,7 @@ mod tests {
         assert!(set_txt.contains("upscaler_sharpening = 0.3"));
         assert!(set_txt.contains("frame_generation = 2x"));
         assert!(set_txt.contains("reflex = boost"));
-        assert!(set_txt.contains("taa = 0"));
+        assert!(set_txt.contains("taa = default"));
         assert!(set_txt.contains("motion_blur_limit = 4"));
         assert!(set_txt.contains("motion_blur_scale = 0.25"));
         assert!(set_txt.contains("vignette = off"));
@@ -4089,11 +4186,12 @@ if ($opt['hdr'] -notin 'off', 'on') {
         std::fs::create_dir_all(&bin_dir).unwrap();
         std::fs::create_dir_all(set_path.parent().unwrap()).unwrap();
 
-        // 1. RTX 5060 Ti (Blackwell) on Larp v1.3.1:
+        // 1. RTX 5060 Ti (Blackwell, 32 GB RAM) on Larp v1.3.1:
         //    - MUST NOT force LARP_NVIDIA_SHADOW_REPLACE=od (Auto keeps fast -O3 on 621.47+!)
-        //    - MUST emit LARP_HOST_FLOAT=1, LARP_RESIDENCY_PRIORITY=1, LARP_RESIDENCY_ALIAS_POOL=1,
-        //      LARP_KEEP_GRAPHICS_PIPELINES=1, LARP_QUAD_PREWARM=1, LARP_WAIT_SPIN_US=50,
-        //      LARP_WEATHER_FIX=1, LARP_DLSS_PRESET=k!
+        //    - MUST emit LARP_RESIDENCY_PRIORITY=1, LARP_RESIDENCY_ALIAS_POOL=1, LARP_WAIT_SPIN_US=50,
+        //      LARP_WEATHER_FIX=1, LARP_DLSS_PRESET=k
+        //    - MUST NOT auto-emit LARP_KEEP_GRAPHICS_PIPELINES=1 (64 GB+ RAM only!) or
+        //      LARP_QUAD_PREWARM=1 / LARP_HOST_FLOAT=1 (opt-in only to prevent nvwgf2umx PSO crashes!)
         let mut hw_bw = HardwareProfile {
             logical_cpus: 12,
             total_ram_mb: 32_768,
@@ -4110,18 +4208,38 @@ if ($opt['hdr'] -notin 'off', 'on') {
         });
         let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
         let plan = build_switch_plan(&cfg_bw, &hw_bw);
-        assert!(plan.contains(&("LARP_HOST_FLOAT", "1".into())));
         assert!(plan.contains(&("LARP_RESIDENCY_PRIORITY", "1".into())));
         assert!(plan.contains(&("LARP_RESIDENCY_ALIAS_POOL", "1".into())));
-        assert!(plan.contains(&("LARP_KEEP_GRAPHICS_PIPELINES", "1".into())));
-        assert!(plan.contains(&("LARP_QUAD_PREWARM", "1".into())));
         assert!(plan.contains(&("LARP_WAIT_SPIN_US", "50".into())));
         assert!(plan.contains(&("LARP_WEATHER_FIX", "1".into())));
         assert!(plan.contains(&("LARP_DLSS_PRESET", "k".into())));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_KEEP_GRAPHICS_PIPELINES"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_QUAD_PREWARM"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_HOST_FLOAT"));
         assert!(
             !plan.iter().any(|(k, _)| *k == "LARP_NVIDIA_SHADOW_REPLACE"),
             "Blackwell default must stay Auto so Larp uses fast -O3 on 621.47+"
         );
+
+        // Even if a stale M0Config.ini sets keep_graphics_pipelines=1 on 32 GB RAM, the hard safety
+        // guardrail MUST block LARP_KEEP_GRAPHICS_PIPELINES=1; on 64 GB RAM it IS allowed!
+        cfg_bw.keep_graphics_pipelines = true;
+        let plan_clamped_32g = build_switch_plan(&cfg_bw, &hw_bw);
+        assert!(!plan_clamped_32g.iter().any(|(k, _)| *k == "LARP_KEEP_GRAPHICS_PIPELINES"));
+        let mut hw_64g = hw_bw.clone();
+        hw_64g.total_ram_mb = 65_536;
+        let plan_64g = build_switch_plan(&cfg_bw, &hw_64g);
+        assert!(plan_64g.contains(&("LARP_KEEP_GRAPHICS_PIPELINES", "1".into())));
+
+        // Opt-in HOST_FLOAT and QUAD_PREWARM still emit when explicitly enabled by user on NVIDIA
+        cfg_bw.host_float_fast = true;
+        cfg_bw.quad_prewarm = true;
+        let plan_optin = build_switch_plan(&cfg_bw, &hw_bw);
+        assert!(plan_optin.contains(&("LARP_HOST_FLOAT", "1".into())));
+        assert!(plan_optin.contains(&("LARP_QUAD_PREWARM", "1".into())));
+        cfg_bw.host_float_fast = false;
+        cfg_bw.quad_prewarm = false;
+        cfg_bw.keep_graphics_pipelines = false;
 
         // Auto DLSS preset omits LARP_DLSS_PRESET (ideal for OptiScaler)
         cfg_bw.dlss_preset = crate::config::DlssPresetMode::Auto;
@@ -4143,13 +4261,20 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_HOST_FLOAT"));
         assert!(!plan_amd.iter().any(|(k, _)| *k == "LARP_CVV"));
 
-        // 2. settings.ini deduplication + legacy renamed key removal + RS Anti-Blur
+        // 2. settings.ini boot sanitizer + deduplication + [layer] keep_graphics_pipelines + RS Anti-Blur
         std::fs::write(
             &set_path,
-            "[picture]\ntaa = default\nmotion_blur = on\nmotion_blur_limit = default\nmotion_blur_scale = default\n\n\
+            "[picture]\ntaa = 0\nkeep_graphics_pipelines = on\nmotion_blur = on\nmotion_blur_limit = default\nmotion_blur_scale = default\n\n\
              [untested]\ndesired_fps = 40\ntexture_level_bias = -0.5\ntexture_level_bias = -0.5\ntexture_level_bias = default\nmanual_mip_bias = -0.5\nlod_scale = 0.75\n",
         )
         .unwrap();
+        let boot_cleaned = sanitize_larp_settings_ini_at(&set_path).unwrap();
+        assert_eq!(boot_cleaned, 3, "must scrub misplaced [picture] keep_graphics_pipelines + 2 dup lines");
+        let after_san = std::fs::read_to_string(&set_path).unwrap();
+        assert!(!after_san.contains("keep_graphics_pipelines"));
+        assert_eq!(after_san.matches("texture_level_bias =").count(), 1);
+        assert!(after_san.contains("texture_level_bias = default"));
+
         cfg_bw.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_bw);
         sync_f10_settings_ini_at(&set_path, &cfg_bw, &hw_bw).unwrap();
         let cleaned = std::fs::read_to_string(&set_path).unwrap();
@@ -4161,14 +4286,26 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(!cleaned.contains("manual_mip_bias"));
         assert!(!cleaned.contains("lod_scale"));
         assert!(cleaned.contains("desired_fps = default"));
-        assert!(cleaned.contains("taa = 0"));
+        // Larp v1.3.1 warns to leave taa=default under DLSS/FSR/DittoSR (FidelityFX path bypasses TAA2)
+        assert!(cleaned.contains("taa = default"));
+        assert!(!cleaned.contains("taa = 0"));
         assert!(cleaned.contains("motion_blur_limit = 4"));
         assert!(cleaned.contains("motion_blur_scale = 0.25"));
         assert!(cleaned.contains("vignette = off"));
         assert!(cleaned.contains("film_grain = off"));
         assert!(cleaned.contains("upscaler_sharpening = 0.3"));
-        assert!(cleaned.contains("keep_graphics_pipelines = on"));
+        // keep_graphics_pipelines MUST live in [layer] and stay default on 32 GB RAM!
+        let layer_idx = cleaned.find("[layer]").expect("must create [layer] section");
+        let keep_idx = cleaned.find("keep_graphics_pipelines = default").expect("32 GB must keep_graphics_pipelines = default");
+        assert!(keep_idx > layer_idx, "keep_graphics_pipelines must be under [layer], not [picture]:\n{cleaned}");
         assert!(cleaned.contains("weather_fix = on"));
+
+        // On 64 GB RAM, [layer] keep_graphics_pipelines = on IS written
+        let mut cfg_64g = BoostConfig::for_hardware(&hw_64g);
+        cfg_64g.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_64g);
+        sync_f10_settings_ini_at(&set_path, &cfg_64g, &hw_64g).unwrap();
+        let cleaned_64 = std::fs::read_to_string(&set_path).unwrap();
+        assert!(cleaned_64.contains("[layer]\nkeep_graphics_pipelines = on"));
 
         // 3. OptiScaler v10.0.0-pre1 Companion Optimizer (RTX 50 Blackwell & RTX 30 Ampere)
         let opti_ini = bin_dir.join("OptiScaler.ini");

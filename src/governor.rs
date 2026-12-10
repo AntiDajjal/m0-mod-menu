@@ -177,6 +177,7 @@ struct GovernorTracker {
     applied_ram_gb: u32,
     applied_ram_hard: bool,
     attempted_ram_gb: u32,
+    attempted_ram_hard: bool,
     ram_guard_refused: bool,
     orig_ws_bounds: Option<(usize, usize)>,
     orig_thread_prios: HashMap<u32, i32>,
@@ -311,8 +312,16 @@ fn apply_governor_pass(cfg: &BoostConfig, tr: &mut GovernorTracker) -> GovernorS
     } else {
         0
     };
-    if want_ram_gb != tr.attempted_ram_gb {
+    // Only request a HARD working-set lock on 64 GB+ configs (`>= 12 GB` floor) when DLSS 5's
+    // separate worker process is NOT competing for physical RAM & commit headroom. On <=32 GB
+    // systems or whenever DLSS 5 is active, use a soft working-set floor so Windows never starves
+    // `nvngx.dll` or NVIDIA's `nvgpucomp64.dll` shader compiler threads during commit spikes.
+    let allow_hard_ws = !cfg.dlss5_enabled && want_ram_gb >= 12;
+    if want_ram_gb != tr.attempted_ram_gb
+        || (want_ram_gb > 0 && allow_hard_ws != tr.attempted_ram_hard)
+    {
         tr.attempted_ram_gb = want_ram_gb;
+        tr.attempted_ram_hard = allow_hard_ws;
         tr.ram_guard_refused = false;
         if want_ram_gb > 0 {
             let (mut cur_min, mut cur_max, mut cur_flags) = (0usize, 0usize, 0u32);
@@ -330,14 +339,15 @@ fn apply_governor_pass(cfg: &BoostConfig, tr: &mut GovernorTracker) -> GovernorS
             // Never shrink below current OS/Larp quota so v1.1.8 LARP_AUDIO_LOCK stays intact!
             let min = ((want_ram_gb as usize) << 30).max(if got_cur { cur_min } else { 0 });
             let max = min.saturating_mul(2).max(if got_cur { cur_max } else { 0 });
-            let hard_ok = unsafe {
-                SetProcessWorkingSetSizeEx(
-                    GetCurrentProcess(),
-                    min,
-                    max,
-                    QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
-                ) != 0
-            };
+            let hard_ok = allow_hard_ws
+                && unsafe {
+                    SetProcessWorkingSetSizeEx(
+                        GetCurrentProcess(),
+                        min,
+                        max,
+                        QUOTA_LIMITS_HARDWS_MIN_ENABLE | QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+                    ) != 0
+                };
             let ok = if hard_ok {
                 true
             } else {

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "m0-dxgi-proxy"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "m0-mod-menu",
  "windows",
@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "m0-mod-menu"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "m0-trainer-engine",
  "windows",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "m0-setup"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "m0-mod-menu",
  "windows",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "m0-trainer-engine"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "windows",
  "windows-sys",
