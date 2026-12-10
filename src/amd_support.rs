@@ -1,12 +1,13 @@
 //! Universal AMD Radeon, FidelityFX SDK v2.4.0 (FSR 4.1.2 / 3.1.6 / FSR-FG 4.0.2),
-//! and AMD DLSS 5 Neural Rendering (`AMDLSS5` / `DLSS-NR-on-AMD` NeuralHub / `DLSSNR-AMD`)
+//! and AMD DLSS 5 Neural Rendering (`AMDNR 0.3.5.8.30` / `AMDLSS5` / `DLSS-NR-on-AMD` NeuralHub / `DLSSNR-AMD`)
 //! detection, PE version inspection, and cryptographic SHA-256 verification.
 //!
 //! All FidelityFX SDK v2.4.0 DLLs are official MIT-licensed, AMD Authenticode-signed
 //! binaries hosted directly by AMD GPUOpen (`GPUOpen-LibrariesAndSDKs/FidelityFX-SDK`).
-//! Third-party AMD DLSS 5 backends (`AMDLSS5`, `DLSS-NR-on-AMD` NeuralHub) are NEVER
-//! redistributed or bundled; we detect existing installs cleanly and link users directly
-//! to each project's official GitHub Releases page.
+//! Third-party AMD DLSS 5 backends (`AMDNR 0.3.5.8.30`, `AMDLSS5`, `DLSS-NR-on-AMD` NeuralHub)
+//! are NEVER bundled in M0; `AMDNR-Launcher-0.3.5.141.exe` (GPL-3.0, Authenticode-signed by
+//! `3zwr1`) is optionally downloaded on-demand directly from upstream GitHub Releases with
+//! pinned SHA-256 verification, and all backends link directly to their official GitHub Releases.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,26 @@ pub const FSR_SDK_VERSION: &str = "2.4.0";
 pub const FSR_UPSCALER_LATEST: &str = "4.1.2";
 pub const FSR_FALLBACK_VERSION: &str = "3.1.6";
 pub const FSR_FG_LATEST: &str = "4.0.2";
+
+// ---------------------------------------------------------------------------
+// Official Upstream AMDNR 0.3.5.8.30 (`3zwr1/AMD-NR---OptiScaler`, GPL-3.0)
+// ---------------------------------------------------------------------------
+
+pub const AMDNR_VERSION: &str = "0.3.5.8.30";
+pub const AMDNR_LAUNCHER_VERSION: &str = "0.3.5.141";
+pub const AMDNR_RELEASES_URL: &str =
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest";
+pub const AMDNR_RELEASE_TAG_URL: &str =
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30";
+pub const AMDNR_LAUNCHER_FILENAME: &str = "AMDNR-Launcher-0.3.5.141.exe";
+pub const AMDNR_LAUNCHER_HOST: &str = "github.com";
+pub const AMDNR_LAUNCHER_PATH: &str =
+    "/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe";
+pub const AMDNR_LAUNCHER_URL: &str =
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe";
+pub const AMDNR_LAUNCHER_SIZE: u64 = 79_340_408;
+pub const AMDNR_LAUNCHER_SHA256: &str =
+    "4fe09e9bd16a02a7c5fbb51d5567b088b2a24b7c86b56a4d0b2a9e161edb7789";
 
 pub const AMDLSS5_RELEASES_URL: &str = "https://github.com/Wehaveall/AMDLSS5/releases/latest";
 pub const NEURALHUB_RELEASES_URL: &str =
@@ -313,12 +334,15 @@ pub fn detect_fsr_runtime(larp_root: &Path) -> FsrRuntimeStatus {
 }
 
 // ---------------------------------------------------------------------------
-// AMD DLSS 5 Neural Rendering Backend Detection (AMDLSS5 / NeuralHub / Vulkan)
+// AMD DLSS 5 Neural Rendering Backend Detection (AMDNR / AMDLSS5 / NeuralHub)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AmdNeuralBackend {
     None,
+    /// `3zwr1/AMD-NR---OptiScaler` (AMDNR 0.3.5.8.30 — Mochi 0.1.1 ACO/HLSL, lmxxf 0.4.6.2,
+    /// Daniel NeuralHub, FSR 4.1.2 Fast, XeFG up to 6x MFG, Ray Regeneration & Anywhere host).
+    AmdnrOptiScaler,
     /// `Wehaveall/AMDLSS5` (v2.5+ Vulkan engine + Neural Apex 2x-6x FG via `version.dll`).
     Amdlss5,
     /// `danielblnc/DLSS-NR-on-AMD` (`NeuralHub` v0.9+ D3D12 / HIP for RX 9000 / 7000 / 6000).
@@ -330,6 +354,7 @@ pub enum AmdNeuralBackend {
 impl AmdNeuralBackend {
     pub fn short_badge(self) -> &'static str {
         match self {
+            Self::AmdnrOptiScaler => "AMDNR 0.3.5.8",
             Self::Amdlss5 => "AMDLSS5 READY",
             Self::NeuralHub => "NEURALHUB READY",
             Self::DlssnrAmdVulkan => "DLSSNR-AMD",
@@ -339,6 +364,7 @@ impl AmdNeuralBackend {
 
     pub fn display_name(self) -> &'static str {
         match self {
+            Self::AmdnrOptiScaler => "AMDNR 0.3.5.8.30 (Mochi 0.1.1 / lmxxf / XeFG 6x)",
             Self::Amdlss5 => "AMDLSS5 (Vulkan + Neural Apex 6x)",
             Self::NeuralHub => "DLSS-NR-on-AMD (NeuralHub D3D12/HIP)",
             Self::DlssnrAmdVulkan => "DLSSNR-AMD (Mochizuki Vulkan)",
@@ -352,6 +378,9 @@ impl AmdNeuralBackend {
 
     pub fn hotkey_hint(self) -> &'static str {
         match self {
+            Self::AmdnrOptiScaler => {
+                "AMDNR: [Insert] menu, [Home] toggles NR. Use M0 F4-Only or AMDNR Anywhere for zero conflict!"
+            }
             Self::Amdlss5 => {
                 "AMDLSS5: [End] menu, [F10] toggles NR (shared with Larp F10). Zero dxgi.dll conflict!"
             }
@@ -362,24 +391,205 @@ impl AmdNeuralBackend {
                 "DLSSNR-AMD: [End] opens NR Control, [Ctrl+F11] cycles network model."
             }
             Self::None => {
-                "Install AMDLSS5 (RX 9000/7000) or NeuralHub (RX 9000/7000/6000) for DLSS 5 NR on AMD."
+                "Install AMDNR 0.3.5.8.30 (Mochi 0.1.1 / XeFG 6x / Anywhere), AMDLSS5, or NeuralHub for DLSS 5 NR on AMD."
             }
         }
     }
 }
 
-/// Detects whether `AMDLSS5`, `DLSS-NR-on-AMD` (`NeuralHub`), or `DLSSNR-AMD` is installed
-/// inside `Larp\bin\` (or `Larp\`).
+/// Detailed inspection of an `AMDNR 0.3.5.8.30` (`3zwr1/AMD-NR---OptiScaler`) installation
+/// inside `Larp\bin\` and `Larp\M0ModMenu\amdnr\`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AmdnrInstallDetails {
+    pub installed: bool,
+    pub has_mochi: bool,
+    pub has_lmxxf: bool,
+    pub has_neuralhub: bool,
+    pub has_anywhere: bool,
+    pub has_wronggpu_rr: bool,
+    pub has_xefg: bool,
+    pub launcher_path: Option<PathBuf>,
+    pub proxy_count: usize,
+    pub has_dual_proxy_conflict: bool,
+}
+
+impl AmdnrInstallDetails {
+    pub fn active_runtimes_summary(&self) -> String {
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.has_mochi {
+            parts.push("Mochi 0.1.1");
+        }
+        if self.has_lmxxf {
+            parts.push("lmxxf 0.4.6.2");
+        }
+        if self.has_neuralhub {
+            parts.push("NeuralHub");
+        }
+        if self.has_anywhere {
+            parts.push("Anywhere");
+        }
+        if self.has_xefg {
+            parts.push("XeFG 6x");
+        }
+        if self.has_wronggpu_rr {
+            parts.push("FSR-RR");
+        }
+        if parts.is_empty() {
+            if self.installed {
+                "AMDNR OptiScaler".to_owned()
+            } else {
+                "Not Installed".to_owned()
+            }
+        } else {
+            parts.join(" + ")
+        }
+    }
+}
+
+fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Returns true if `path` looks like an OptiScaler / AMDNR proxy DLL (and NOT M0's own `dxgi.dll`).
+fn is_optiscaler_or_amdnr_proxy_dll(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if contains_ascii_bytes(&bytes, b"M0ModMenu") || contains_ascii_bytes(&bytes, b"m0_mod_menu") {
+        return false;
+    }
+    contains_ascii_bytes(&bytes, b"OptiScaler")
+        || contains_ascii_bytes(&bytes, b"MochizukiNrRuntime")
+        || contains_ascii_bytes(&bytes, b"LmxxfNrRuntime")
+        || contains_ascii_bytes(&bytes, b"AMDNR")
+}
+
+/// Returns true if `OptiScaler.ini` contains AMDNR-specific neural rendering configuration markers.
+pub fn optiscaler_ini_has_amdnr_markers(ini_path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(ini_path) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("mochizuki")
+        || lower.contains("foveatednr")
+        || lower.contains("neuralhubnr")
+        || lower.contains("lmxxf")
+        || lower.contains("amdnr")
+        || lower.contains("mochi")
+}
+
+/// Inspects `Larp\bin\` (and `Larp\M0ModMenu\amdnr\`) for `AMDNR 0.3.5.8.30` runtimes,
+/// XeFG MFG, Ray Regeneration, the downloaded Launcher, and dual-proxy conflicts.
+pub fn inspect_amdnr_install(larp_root: &Path) -> AmdnrInstallDetails {
+    let bin = larp_root.join("bin");
+    let sub_opti = bin.join("OptiScaler");
+    let sub_amdnr = bin.join("AMDNR");
+
+    let any_file = |name: &str| {
+        bin.join(name).is_file()
+            || sub_opti.join(name).is_file()
+            || sub_amdnr.join(name).is_file()
+    };
+
+    let has_mochi = any_file("MochizukiNrRuntime.dll") || any_file("MochiNrRuntime.dll");
+    let has_lmxxf = any_file("LmxxfNrRuntime.dll");
+    let has_neuralhub =
+        any_file("nh_fsr_upscaler_dx12.dll") || any_file("nh_fsr_framegeneration_dx12.dll");
+    let has_anywhere = any_file("Amdnr.NativeNrHost.dll")
+        || larp_root.join("Amdnr.NativeNrHost.dll").is_file()
+        || larp_root
+            .join("M0ModMenu")
+            .join("amdnr")
+            .join("Amdnr.NativeNrHost.dll")
+            .is_file();
+    let has_wronggpu_rr =
+        any_file("WrongGPU_RR.dll") || any_file("amd_fidelityfx_denoiser_dx12.dll");
+    let has_xefg =
+        any_file("libxefg.dll") || any_file("libxess_fg.dll") || any_file("libxell.dll");
+
+    let ini_markers = optiscaler_ini_has_amdnr_markers(&bin.join("OptiScaler.ini"));
+    let has_amdnr_aux = bin.join("amdnr.log").is_file()
+        || bin.join("AMDNR_backup").is_dir()
+        || sub_amdnr.is_dir();
+
+    let installed = has_mochi || has_lmxxf || has_anywhere || ini_markers || has_amdnr_aux;
+
+    // Locate portable AMDNR Launcher if downloaded via M0 Setup or placed next to Larp.
+    let managed_launcher = larp_root
+        .join("M0ModMenu")
+        .join("amdnr")
+        .join(AMDNR_LAUNCHER_FILENAME);
+    let launcher_path = if managed_launcher.is_file() {
+        Some(managed_launcher)
+    } else {
+        let root_launcher = larp_root.join(AMDNR_LAUNCHER_FILENAME);
+        root_launcher.is_file().then_some(root_launcher)
+    };
+
+    // Dual-proxy conflict guard (AMDNR FAQ rule: never keep two OptiScaler proxies simultaneously,
+    // e.g. both `dxgi.dll` and `d3d12.dll` / `version.dll` / `winmm.dll` / `winhttp.dll`).
+    const PROXY_CANDIDATES: &[&str] = &[
+        "dxgi.dll",
+        "d3d12.dll",
+        "version.dll",
+        "winmm.dll",
+        "winhttp.dll",
+    ];
+    let existing_candidates: Vec<PathBuf> = PROXY_CANDIDATES
+        .iter()
+        .map(|n| bin.join(n))
+        .filter(|p| p.is_file())
+        .collect();
+    // Fast path: 0 or 1 proxy candidates in Larp\bin\ can never be a dual-proxy conflict!
+    let proxy_count = if existing_candidates.len() >= 2 {
+        existing_candidates
+            .iter()
+            .filter(|p| is_optiscaler_or_amdnr_proxy_dll(p))
+            .count()
+    } else {
+        0
+    };
+
+    AmdnrInstallDetails {
+        installed,
+        has_mochi,
+        has_lmxxf,
+        has_neuralhub,
+        has_anywhere,
+        has_wronggpu_rr,
+        has_xefg,
+        launcher_path,
+        proxy_count,
+        has_dual_proxy_conflict: proxy_count >= 2,
+    }
+}
+
+/// Detects whether `AMDNR 0.3.5.8.30`, `AMDLSS5`, `DLSS-NR-on-AMD` (`NeuralHub`), or `DLSSNR-AMD`
+/// is installed inside `Larp\bin\` (or `Larp\`).
 pub fn detect_amd_neural_backend(larp_root: &Path) -> AmdNeuralBackend {
     let bin = larp_root.join("bin");
-    // 1. Wehaveall/AMDLSS5 (`nr_native_adapter.dll`, `amdlss5.dat`, or `version.dll` + `dlssnr_on_amd.ini`)
+    // 1. 3zwr1/AMD-NR---OptiScaler (AMDNR 0.3.5.8.30 — Mochi 0.1.1 / lmxxf 0.4.6.2 / Anywhere / OptiScaler NR)
+    let amdnr = inspect_amdnr_install(larp_root);
+    if amdnr.installed {
+        return AmdNeuralBackend::AmdnrOptiScaler;
+    }
+    // 2. Wehaveall/AMDLSS5 (`nr_native_adapter.dll`, `amdlss5.dat`, or `version.dll` + `dlssnr_on_amd.ini`)
     if bin.join("nr_native_adapter.dll").is_file()
         || bin.join("amdlss5.dat").is_file()
         || (bin.join("version.dll").is_file() && bin.join("dlssnr_on_amd.ini").is_file())
     {
         return AmdNeuralBackend::Amdlss5;
     }
-    // 2. danielblnc/DLSS-NR-on-AMD / NeuralHub (`nh_fsr_upscaler_dx12.dll`, `nh_fsr_framegeneration_dx12.dll`, `dlssnr_on_amd.log`)
+    // 3. danielblnc/DLSS-NR-on-AMD / NeuralHub (`nh_fsr_upscaler_dx12.dll`, `nh_fsr_framegeneration_dx12.dll`, `dlssnr_on_amd.log`)
     if bin.join("nh_fsr_upscaler_dx12.dll").is_file()
         || bin.join("nh_fsr_framegeneration_dx12.dll").is_file()
         || bin.join("dlssnr_on_amd.log").is_file()
@@ -387,7 +597,7 @@ pub fn detect_amd_neural_backend(larp_root: &Path) -> AmdNeuralBackend {
     {
         return AmdNeuralBackend::NeuralHub;
     }
-    // 3. TheAutomatic/DLSSNR-AMD (`dlssnr-amd/` folder or `dlssnr-amd.ini`)
+    // 4. TheAutomatic/DLSSNR-AMD (`dlssnr-amd/` folder or `dlssnr-amd.ini`)
     if bin.join("dlssnr-amd").is_dir()
         || bin.join("dlssnr-amd.ini").is_file()
         || larp_root.join("dlssnr-amd").is_dir()
@@ -401,15 +611,17 @@ pub fn detect_amd_neural_backend(larp_root: &Path) -> AmdNeuralBackend {
 pub fn amd_arch_support_summary(hw: &HardwareProfile) -> &'static str {
     match hw.gpu_arch {
         GpuArch::AmdRdna4 => {
-            "RDNA 4 (RX 9000): Full FSR 4.1.2 + FG 4.0.2 + AMDLSS5 v2.5 (6x Apex) + NeuralHub v0.9"
+            "RDNA 4 (RX 9000): AMDNR 0.3.5.8 (Mochi 0.1.1 ACO + FSR 4.1.2 Fast + XeFG 6x) | AMDLSS5 | NeuralHub"
         }
         GpuArch::AmdRdna3 => {
-            "RDNA 3 (RX 7000): FSR 4.1.2 + FG 4.0.2 + AMDLSS5 v2.5 (Beta) + NeuralHub v0.9 (D3D12)"
+            "RDNA 3 (RX 7000): AMDNR 0.3.5.8 (Mochi 0.1.1 ACO + FSR 4.1.2 + XeFG 6x) | AMDLSS5 | NeuralHub"
         }
         GpuArch::AmdRdna2 => {
-            "RDNA 2 (RX 6000): FSR 4.1.2 ML (SDK 2.4.0) + NeuralHub v0.9 (HIP; AMDLSS5 needs RDNA 3+)"
+            "RDNA 2 (RX 6000): AMDNR 0.3.5.8 (Mochi 0.1.1 HLSL + FSR 4.1.2 + FSR-FG) | NeuralHub HIP"
         }
-        _ => "AMD / DX12: FSR 4.1.2 / 3.1.6 + FSR-FG 4.0.2 / 3.1.6 + MVFG supported via SDK 2.4.0",
+        _ => {
+            "AMD / DX12: AMDNR 0.3.5.8 (Anywhere / OptiScaler) + FSR 4.1.2 / 3.1.6 + FSR-FG 4.0.2 via SDK 2.4.0"
+        }
     }
 }
 
@@ -642,6 +854,64 @@ mod tests {
         assert!(st.is_ready());
         assert!(st.fg_present);
         assert!(st.dittosr_present);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn amdnr_0358_detection_and_dual_proxy_guard_work() {
+        let tmp = std::env::temp_dir().join(format!("m0_amdnr_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin = tmp.join("bin");
+        let sub = bin.join("OptiScaler");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Clean folder -> None, no dual-proxy conflict
+        assert_eq!(detect_amd_neural_backend(&tmp), AmdNeuralBackend::None);
+        let empty = inspect_amdnr_install(&tmp);
+        assert!(!empty.installed);
+        assert!(!empty.has_dual_proxy_conflict);
+
+        // AMDNR 0.3.5.8.30 Mochi 0.1.1 + lmxxf + XeFG detection
+        std::fs::write(bin.join("MochizukiNrRuntime.dll"), b"MZ").unwrap();
+        std::fs::write(sub.join("LmxxfNrRuntime.dll"), b"MZ").unwrap();
+        std::fs::write(sub.join("libxess_fg.dll"), b"MZ").unwrap();
+        assert_eq!(
+            detect_amd_neural_backend(&tmp),
+            AmdNeuralBackend::AmdnrOptiScaler
+        );
+        let st = inspect_amdnr_install(&tmp);
+        assert!(st.installed);
+        assert!(st.has_mochi);
+        assert!(st.has_lmxxf);
+        assert!(st.has_xefg);
+        assert_eq!(
+            st.active_runtimes_summary(),
+            "Mochi 0.1.1 + lmxxf 0.4.6.2 + XeFG 6x"
+        );
+        assert!(!st.has_dual_proxy_conflict);
+
+        // Single OptiScaler proxy + M0's own dxgi.dll -> NOT a dual-OptiScaler proxy conflict
+        std::fs::write(bin.join("dxgi.dll"), b"MZ...M0ModMenu...").unwrap();
+        std::fs::write(bin.join("d3d12.dll"), b"MZ...OptiScaler.ini...").unwrap();
+        let one_proxy = inspect_amdnr_install(&tmp);
+        assert_eq!(one_proxy.proxy_count, 1);
+        assert!(!one_proxy.has_dual_proxy_conflict);
+
+        // Two OptiScaler proxies simultaneously -> dual-proxy conflict detected!
+        std::fs::write(bin.join("version.dll"), b"MZ...OptiScaler...AMDNR...").unwrap();
+        let dual_proxy = inspect_amdnr_install(&tmp);
+        assert_eq!(dual_proxy.proxy_count, 2);
+        assert!(dual_proxy.has_dual_proxy_conflict);
+
+        // OptiScaler.ini with AMDNR markers alone also triggers AmdnrOptiScaler
+        std::fs::remove_file(bin.join("MochizukiNrRuntime.dll")).unwrap();
+        std::fs::remove_file(sub.join("LmxxfNrRuntime.dll")).unwrap();
+        std::fs::write(bin.join("OptiScaler.ini"), "[NeuralHub]\nFoveatedNr=true\n").unwrap();
+        assert_eq!(
+            detect_amd_neural_backend(&tmp),
+            AmdNeuralBackend::AmdnrOptiScaler
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

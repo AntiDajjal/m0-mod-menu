@@ -5,11 +5,11 @@ resolver = "3"
 
 [package]
 name = "m0-mod-menu"
-version = "1.7.4"
+version = "1.7.5"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "M0 Mod Menu — Auto-tuning DirectX 12 performance suite, built-in GTA VI Trainer with live game-resource vehicle showroom, built-in Protagonist Swap, live OS/thread governor, and bottleneck telemetry HUD for Larp."
+description = "M0 Mod Menu — Universal GTA VI PC Port Trainer (Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports) with live game-resource showroom, Protagonist Swap, and optional DX12 performance booster + DLSS 5 / AMDNR suite."
 
 [lib]
 name = "m0_mod_menu"

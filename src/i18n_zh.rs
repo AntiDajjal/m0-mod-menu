@@ -1442,14 +1442,25 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "FSR Auto-Exposure" => "FSR 自动曝光",
         "AMD UMA Small Copies" => "AMD UMA 小块拷贝优化",
         "Apply AMD NR-Safe F10 Profile" => "应用 AMD 安全重光照 F10 配置",
+        "Dual Proxy Conflict" => "双代理 DLL 冲突",
+        "Tune AMDNR / OptiScaler INI" => "优化 AMDNR / OptiScaler 配置",
+        "Tune AMDNR 0.3.5.8 INI [Found]" => "优化 AMDNR 0.3.5.8 INI [已检测]",
+        "Open AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)" => {
+            "打开 AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)"
+        }
         "Open AMDLSS5 Releases (RX 9000/7000)" => "打开 AMDLSS5 发布页 (RX 9000/7000)",
         "Open NeuralHub Releases (RX 9000/7000/6000)" => "打开 NeuralHub 发布页 (RX 9000/7000/6000)",
         "Open AMD FidelityFX SDK v2.4.0" => "打开 AMD FidelityFX SDK v2.4.0",
         "Open AMD FidelityFX SDK 2.4" => "打开 AMD FidelityFX SDK 2.4",
+        "AMD NR-Safe (AMDNR / AMDLSS5 / NeuralHub)" => {
+            "AMD 安全重光照 (适配 AMDNR / AMDLSS5 / NeuralHub)"
+        }
         "AMD NR-Safe (For AMDLSS5 / NeuralHub)" => "AMD 安全重光照 (适配 AMDLSS5 / NeuralHub)",
         "Pure FSR 4.1.2 Quality + 2x FSR FG" => "纯净 FSR 4.1.2 质量 + 2x FSR 补帧",
         "OFFICIAL AMD DLSS 5 & FSR DOWNLOADS" => "官方 AMD DLSS 5 与 FSR 下载链接",
         "NOT INSTALLED" => "尚未安装",
+        "AMDNR 0.3.5.8" => "AMDNR 0.3.5.8 已就绪",
+        "AMDNR 0.3.5.8 Detected" => "已检测到 AMDNR 0.3.5.8",
         "AMDLSS5 READY" => "AMDLSS5 已就绪",
         "NEURALHUB READY" => "NEURALHUB 已就绪",
         "F10 Off (Apex / NR FG Ready)" => "F10 已关 (可用外部补帧)",

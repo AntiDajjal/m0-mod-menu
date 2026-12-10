@@ -96,9 +96,113 @@ pub fn is_fsr_latest_installed(larp_dir: &Path) -> bool {
     m0_mod_menu::amd_support::detect_fsr_runtime(larp_dir).is_latest_sdk_240()
 }
 
-/// Detects any installed AMD DLSS 5 Neural Rendering backend (`AMDLSS5`, `NeuralHub`, `DLSSNR-AMD`).
+/// Returns the per-user fallback file storing the Setup launcher's selected UI language
+/// (`%LOCALAPPDATA%\M0ModMenu\launcher_lang.txt`), used when no `M0Config.ini` exists yet.
+fn launcher_lang_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
+    Some(PathBuf::from(base).join("M0ModMenu").join("launcher_lang.txt"))
+}
+
+pub fn load_saved_launcher_language() -> Option<m0_mod_menu::config::Language> {
+    let p = launcher_lang_pref_path()?;
+    let txt = std::fs::read_to_string(p).ok()?;
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(m0_mod_menu::config::Language::from_name(trimmed))
+}
+
+pub fn save_launcher_language(lang: m0_mod_menu::config::Language) {
+    if let Some(p) = launcher_lang_pref_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, lang.ini_val());
+    }
+}
+
+/// Detects any installed AMD DLSS 5 Neural Rendering backend (`AMDNR 0.3.5.8.30`, `AMDLSS5`,
+/// `NeuralHub`, `DLSSNR-AMD`).
 pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNeuralBackend {
     m0_mod_menu::amd_support::detect_amd_neural_backend(larp_dir)
+}
+
+/// Returns the path to a downloaded `AMDNR-Launcher-0.3.5.141.exe` inside `Larp\M0ModMenu\amdnr\`
+/// (or `Larp\`) when its file size matches the official release size.
+pub fn amdnr_launcher_path(larp_dir: &Path) -> Option<PathBuf> {
+    use m0_mod_menu::amd_support::{AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_SIZE};
+    let managed = larp_dir
+        .join("M0ModMenu")
+        .join("amdnr")
+        .join(AMDNR_LAUNCHER_FILENAME);
+    if std::fs::metadata(&managed).is_ok_and(|m| m.is_file() && m.len() == AMDNR_LAUNCHER_SIZE) {
+        return Some(managed);
+    }
+    let root = larp_dir.join(AMDNR_LAUNCHER_FILENAME);
+    if std::fs::metadata(&root).is_ok_and(|m| m.is_file() && m.len() == AMDNR_LAUNCHER_SIZE) {
+        return Some(root);
+    }
+    None
+}
+
+/// Launches a SHA-256-verified local executable cleanly via Windows `ShellExecuteW`.
+#[cfg(windows)]
+pub fn launch_local_executable(exe_path: &Path) -> Result<String, String> {
+    if !exe_path.is_file() {
+        return Err(format!("Executable not found: {}", exe_path.display()));
+    }
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file_w: Vec<u16> = exe_path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let dir_w: Vec<u16> = exe_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            file_w.as_ptr(),
+            std::ptr::null(),
+            dir_w.as_ptr(),
+            1, // SW_SHOWNORMAL
+        )
+    };
+    if rc > 32 {
+        Ok(format!("Launched {}", exe_path.display()))
+    } else {
+        Err(format!(
+            "Failed to launch {} (ShellExecuteW code {rc})",
+            exe_path.display()
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn launch_local_executable(_exe_path: &Path) -> Result<String, String> {
+    Err("Launching Windows executables is supported on Windows only.".into())
 }
 
 pub const DLSS5_RUNTIME_HOST: &str = neural_engine::NEURALSCREEN_ARCHIVE_HOST;
@@ -1040,6 +1144,335 @@ where
     Err("Direct download supported on Windows only.".into())
 }
 
+/// Downloads the official GPL-3.0, Authenticode-signed `AMDNR-Launcher-0.3.5.141.exe`
+/// (`3zwr1/AMD-NR---OptiScaler` release `Alpha0.3.5.8.30`) directly from GitHub via native
+/// `winhttp.dll`, verifies its exact pinned FIPS 180-4 SHA-256 BEFORE atomic placement into
+/// `Larp\M0ModMenu\amdnr\`, and optionally launches it when `auto_launch` is true.
+#[cfg(windows)]
+pub fn download_and_verify_amdnr_launcher<F>(
+    larp_raw: &Path,
+    auto_launch: bool,
+    mut on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    use std::ffi::c_void;
+    use std::io::{BufWriter, Write};
+
+    use m0_mod_menu::amd_support::{
+        AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_HOST, AMDNR_LAUNCHER_PATH, AMDNR_LAUNCHER_SHA256,
+        AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_URL, AMDNR_VERSION, sha256_file,
+    };
+
+    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+        format!(
+            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            larp_raw.display()
+        )
+    })?;
+
+    let dst_dir = larp_dir.join("M0ModMenu").join("amdnr");
+    std::fs::create_dir_all(&dst_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dst_dir.display()))?;
+    let dst_exe = dst_dir.join(AMDNR_LAUNCHER_FILENAME);
+
+    let mut log = Vec::new();
+    // Fast path: already downloaded AND passes exact SHA-256 check!
+    if dst_exe.is_file() {
+        on_progress(AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_SIZE, "Verifying");
+        if let Ok(actual) = sha256_file(&dst_exe)
+            && actual.eq_ignore_ascii_case(AMDNR_LAUNCHER_SHA256)
+        {
+            log.push(format!(
+                "Verified existing {AMDNR_LAUNCHER_FILENAME} (SHA-256 {}... OK).",
+                &actual[..12]
+            ));
+            if auto_launch {
+                log.push(launch_local_executable(&dst_exe)?);
+            }
+            log.push(
+                "Tip: Choose AMDNR 'Anywhere' for zero-injection coexistence with M0 [Insert]+[F4], or OptiScaler mode with M0 F4-Only."
+                    .into(),
+            );
+            return Ok(log);
+        }
+    }
+
+    type HInternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *mut c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        fn WinHttpQueryDataAvailable(h_request: HInternet, lpdw_number_of_bytes: *mut u32) -> i32;
+        fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    struct HandleGuard(HInternet);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    on_progress(0, AMDNR_LAUNCHER_SIZE, "Connecting");
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let agent = w(&format!("M0-Mod-Menu-Setup/{}", env!("CARGO_PKG_VERSION")));
+    let session = HandleGuard(unsafe {
+        WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err("WinHttpOpen failed — check Windows network settings.".into());
+    }
+    unsafe {
+        let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 60_000);
+    }
+
+    let host = w(AMDNR_LAUNCHER_HOST);
+    let conn = HandleGuard(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if conn.0.is_null() {
+        return Err("Could not connect to github.com for AMDNR Launcher.".into());
+    }
+
+    let verb = w("GET");
+    let path = w(AMDNR_LAUNCHER_PATH);
+    let req = HandleGuard(unsafe {
+        WinHttpOpenRequest(
+            conn.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if req.0.is_null() {
+        return Err("WinHttpOpenRequest failed for AMDNR Launcher.".into());
+    }
+
+    unsafe {
+        if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
+            return Err("Could not reach GitHub — check internet connection or firewall.".into());
+        }
+        if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
+            return Err("No response received from GitHub CDN for AMDNR Launcher.".into());
+        }
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_len: u32 = 4;
+    unsafe {
+        let _ = WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            std::ptr::null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut status_len,
+            std::ptr::null_mut(),
+        );
+    }
+    if status_code != 200 {
+        return Err(format!(
+            "GitHub returned HTTP {status_code} for {AMDNR_LAUNCHER_URL}."
+        ));
+    }
+
+    let mut cl_buf = [0u16; 64];
+    let mut cl_bytes = (cl_buf.len() * 2) as u32;
+    let total_bytes: u64 = unsafe {
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_LENGTH,
+            std::ptr::null(),
+            cl_buf.as_mut_ptr().cast(),
+            &mut cl_bytes,
+            std::ptr::null_mut(),
+        ) != 0
+        {
+            let chars = (cl_bytes as usize / 2).min(cl_buf.len());
+            String::from_utf16_lossy(&cl_buf[..chars])
+                .trim_matches('\0')
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(AMDNR_LAUNCHER_SIZE)
+        } else {
+            AMDNR_LAUNCHER_SIZE
+        }
+    };
+
+    let tmp_part = dst_dir.join(format!(".{AMDNR_LAUNCHER_FILENAME}.part"));
+    let _ = std::fs::remove_file(&tmp_part);
+    let dl_res: Result<u64, String> = (|| {
+        let file = std::fs::File::create(&tmp_part)
+            .map_err(|e| format!("Failed to create temp download file: {e}"))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut buf = vec![0u8; 65_536];
+        let mut downloaded = 0u64;
+        let mut last_reported = 0u64;
+        on_progress(0, total_bytes, "Downloading");
+
+        loop {
+            let mut avail = 0u32;
+            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                return Err("Network connection interrupted while downloading AMDNR Launcher.".into());
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
+                return Err("Failed reading AMDNR Launcher stream from GitHub.".into());
+            }
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| format!("Disk write error: {e}"))?;
+            downloaded += u64::from(read);
+            if downloaded.saturating_sub(last_reported) >= 262_144
+                || (total_bytes > 0 && downloaded >= total_bytes)
+            {
+                last_reported = downloaded;
+                on_progress(downloaded, total_bytes, "Downloading");
+            }
+        }
+        writer
+            .flush()
+            .map_err(|e| format!("Failed flushing AMDNR Launcher: {e}"))?;
+        Ok(downloaded)
+    })();
+
+    let downloaded = match dl_res {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_part);
+            return Err(e);
+        }
+    };
+
+    on_progress(downloaded, total_bytes.max(downloaded), "Verifying");
+    let actual_sha = match sha256_file(&tmp_part) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_part);
+            return Err(format!("Failed hashing AMDNR Launcher: {e}"));
+        }
+    };
+    if !actual_sha.eq_ignore_ascii_case(AMDNR_LAUNCHER_SHA256) {
+        let _ = std::fs::remove_file(&tmp_part);
+        return Err(format!(
+            "SHA-256 mismatch for {AMDNR_LAUNCHER_FILENAME} (expected {}, got {actual_sha}) — aborted!",
+            AMDNR_LAUNCHER_SHA256
+        ));
+    }
+
+    let _ = std::fs::remove_file(&dst_exe);
+    if let Err(e) = std::fs::rename(&tmp_part, &dst_exe) {
+        let _ = std::fs::remove_file(&tmp_part);
+        return Err(format!("Failed placing {}: {e}", dst_exe.display()));
+    }
+
+    log.push(format!(
+        "Downloaded & verified official AMDNR {AMDNR_VERSION} ({AMDNR_LAUNCHER_FILENAME}, {:.1} MB, SHA-256 {}... OK).",
+        downloaded as f64 / (1024.0 * 1024.0),
+        &actual_sha[..12]
+    ));
+    log.push(format!("Saved -> {}", dst_exe.display()));
+    if auto_launch {
+        log.push(launch_local_executable(&dst_exe)?);
+    }
+    log.push(
+        "READY! In AMDNR choose 'Anywhere' (zero injection, coexists with M0 [Insert]+[F4]) or OptiScaler mode (M0 auto-uses F4-Only!)."
+            .into(),
+    );
+    Ok(log)
+}
+
+#[cfg(not(windows))]
+pub fn download_and_verify_amdnr_launcher<F>(
+    _larp_raw: &Path,
+    _auto_launch: bool,
+    _on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    Err("Direct download supported on Windows only.".into())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresetChoice {
     KeepCurrent = 0,
@@ -1775,9 +2208,24 @@ pub fn is_optiscaler_dll(path: &Path) -> bool {
         || contains_bytes(&bytes, UTF16_OPTISCALER)
 }
 
-/// Detects whether OptiScaler is installed inside `bin_dir` (`Larp\bin\`), returning a short label
-/// describing what was found (e.g. `"bin\\dxgi.dll"`, `"bin\\OptiScaler.ini"`).
+/// Detects whether OptiScaler or `AMDNR 0.3.5.8.30` is installed inside `bin_dir` (`Larp\bin\`),
+/// returning a short label describing what was found (e.g. `"AMDNR OptiScaler (bin\\dxgi.dll)"`,
+/// `"bin\\dxgi.dll"`, `"bin\\OptiScaler.ini"`).
 pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
+    let has_amdnr = bin_dir.join("MochizukiNrRuntime.dll").is_file()
+        || bin_dir.join("LmxxfNrRuntime.dll").is_file()
+        || bin_dir.join("OptiScaler").join("MochizukiNrRuntime.dll").is_file()
+        || bin_dir.join("OptiScaler").join("LmxxfNrRuntime.dll").is_file()
+        || bin_dir.join("AMDNR_backup").is_dir()
+        || bin_dir.join("amdnr.log").is_file()
+        || m0_mod_menu::amd_support::optiscaler_ini_has_amdnr_markers(&bin_dir.join("OptiScaler.ini"));
+    let tag = |base: String| {
+        if has_amdnr {
+            format!("AMDNR OptiScaler ({base})")
+        } else {
+            base
+        }
+    };
     for name in [
         "dxgi.dll",
         "dxgi_chain.dll",
@@ -1791,14 +2239,17 @@ pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
     ] {
         let p = bin_dir.join(name);
         if p.is_file() && !is_m0_proxy_dll(&p) && is_optiscaler_dll(&p) {
-            return Some(format!("bin\\{name}"));
+            return Some(tag(format!("bin\\{name}")));
         }
     }
     if bin_dir.join("OptiScaler.ini").is_file() {
-        return Some("bin\\OptiScaler.ini".into());
+        return Some(tag("bin\\OptiScaler.ini".into()));
     }
     if bin_dir.join("OptiScaler").is_dir() {
-        return Some("bin\\OptiScaler\\".into());
+        return Some(tag("bin\\OptiScaler\\".into()));
+    }
+    if has_amdnr {
+        return Some("AMDNR 0.3.5.8 (bin\\)".into());
     }
     None
 }
@@ -2231,11 +2682,22 @@ pub struct TargetProcess {
     pub access_denied: bool,
 }
 
-/// Classifies known GTA VI PC port host executables (`larp.exe`, `darner.exe`, `clancy.exe`,
-/// `victory.exe`, `game_scarlett_master.exe`, etc.) into short display badges.
+/// Classifies known GTA VI PC port host executables (`victory.exe`, `foxhunter.exe`, `darner.exe`,
+/// `vodka.exe`, `larp.exe`, `clancy.exe`, `game_scarlett_master.exe`, etc.) into short display badges.
 pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
-    if lower_exe == "larp.exe" || lower_exe.starts_with("larp-") || lower_exe.starts_with("larp_") {
-        return Some("LARP");
+    if lower_exe == "victory.exe"
+        || lower_exe.starts_with("victory-")
+        || lower_exe.starts_with("victory_")
+        || lower_exe.contains("sweetvictory")
+    {
+        return Some("VICTORY");
+    }
+    if lower_exe == "foxhunter.exe"
+        || lower_exe.starts_with("foxhunter-")
+        || lower_exe.starts_with("foxhunter_")
+        || lower_exe.starts_with("foxhunt")
+    {
+        return Some("FOXHUNTER");
     }
     if lower_exe == "darner.exe"
         || lower_exe.starts_with("darner-")
@@ -2243,21 +2705,31 @@ pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
     {
         return Some("DARNER");
     }
+    if lower_exe == "vodka.exe"
+        || lower_exe.starts_with("vodka-")
+        || lower_exe.starts_with("vodka_")
+    {
+        return Some("VODKA");
+    }
+    if lower_exe == "larp.exe"
+        || lower_exe.starts_with("larp-")
+        || lower_exe.starts_with("larp_")
+        || lower_exe.starts_with("larpcity")
+    {
+        return Some("LARP");
+    }
     if lower_exe == "clancy.exe"
         || lower_exe.starts_with("clancy-")
         || lower_exe.starts_with("clancy_")
     {
         return Some("CLANCY");
     }
-    if lower_exe == "victory.exe"
-        || lower_exe.starts_with("victory-")
-        || lower_exe.starts_with("victory_")
-    {
-        return Some("VICTORY");
-    }
     if lower_exe.contains("game_scarlett")
+        || lower_exe.contains("scarlett")
         || lower_exe.contains("gta6")
         || lower_exe.contains("gtavi")
+        || lower_exe.contains("gta_vi")
+        || lower_exe.contains("leonida")
     {
         return Some("GTA VI");
     }
@@ -2302,6 +2774,7 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "pwsh.exe"
             | "windowsterminal.exe"
             | "m0-mod-menu-setup.exe"
+            | "m0-mod-menu-standalone.exe"
     )
 }
 
@@ -2540,6 +3013,105 @@ pub fn standalone_stage_dir() -> PathBuf {
         return dir.join("M0Standalone");
     }
     std::env::temp_dir().join("M0ModMenu").join("standalone")
+}
+
+/// Loads saved hotkeys, language, and update preferences from the standalone staging directory
+/// (`%LOCALAPPDATA%\M0ModMenu\standalone\M0Config.ini`) so `M0-Mod-Menu-Standalone.exe` works
+/// seamlessly for Victory, Foxhunter, Darner, Vodka, Larp & all PC ports with zero Larp folder needed.
+pub fn load_standalone_settings(hw: &HardwareProfile) -> HotkeySettings {
+    let dir = standalone_stage_dir();
+    let cfg = BoostConfig::load(&dir, hw);
+    let mut hk = HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: true,
+        language: cfg.language,
+    };
+    if !dir.join("M0Config.ini").is_file()
+        && let Some(saved_lang) = load_saved_launcher_language()
+    {
+        hk.language = saved_lang;
+    }
+    hk
+}
+
+/// Saves hotkeys, language, and update preferences into `%LOCALAPPDATA%\M0ModMenu\standalone\M0Config.ini`.
+pub fn save_standalone_settings(
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+) -> Result<(HotkeySettings, String), String> {
+    hk.mod_menu_only = true;
+    let dir = standalone_stage_dir();
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let mut cfg = BoostConfig::load(&dir, hw);
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = true;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg
+        .save(&dir)
+        .map_err(|e| format!("Failed to save standalone M0Config.ini: {e}"))?;
+    save_launcher_language(cfg.language);
+    let sanitized = HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: true,
+        language: cfg.language,
+    };
+    let summary = format!(
+        "Saved standalone settings -> {}  (Lang={} | Trainer=[{}] | Waypoint=[{}])",
+        saved_path.display(),
+        sanitized.language.ini_val(),
+        vk_display_name(sanitized.trainer_vk),
+        vk_display_name(sanitized.waypoint_vk),
+    );
+    Ok((sanitized, summary))
+}
+
+/// Removes staged `M0ModMenu*.dll` and `trainer\` files from `%LOCALAPPDATA%\M0ModMenu\standalone`
+/// (optionally keeping or deleting `M0Config.ini` based on `purge`).
+pub fn clean_standalone_stage_cache(purge: bool) -> Result<String, String> {
+    let dir = standalone_stage_dir();
+    if !dir.exists() {
+        return Ok("Standalone cache is already clean.".into());
+    }
+    if purge {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| format!("Could not remove {} (close any running game first): {e}", dir.display()))?;
+        return Ok(format!("Removed standalone bundle & config -> {}", dir.display()));
+    }
+    let mut removed = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == "m0config.ini" {
+                continue;
+            }
+            if p.is_dir() {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    removed += 1;
+                }
+            } else if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(format!(
+        "Cleaned {removed} staged standalone file(s) in {} (kept M0Config.ini).",
+        dir.display()
+    ))
 }
 
 /// Stages `M0ModMenu.dll` + `trainer\rvas.json` + `trainer\names.json` + `M0Config.ini`
@@ -3142,13 +3714,23 @@ mod tests {
 
     #[test]
     fn standalone_port_classifier_and_bundle_stage_verify_pe64_f4_only() {
-        assert_eq!(classify_port_exe("larp.exe"), Some("LARP"));
+        assert_eq!(classify_port_exe("victory.exe"), Some("VICTORY"));
+        assert_eq!(classify_port_exe("sweetvictory_x64.exe"), Some("VICTORY"));
+        assert_eq!(classify_port_exe("foxhunter.exe"), Some("FOXHUNTER"));
+        assert_eq!(classify_port_exe("foxhunter_dx12.exe"), Some("FOXHUNTER"));
         assert_eq!(classify_port_exe("darner.exe"), Some("DARNER"));
         assert_eq!(classify_port_exe("darner_x64.exe"), Some("DARNER"));
+        assert_eq!(classify_port_exe("vodka.exe"), Some("VODKA"));
+        assert_eq!(classify_port_exe("vodka_port.exe"), Some("VODKA"));
+        assert_eq!(classify_port_exe("larp.exe"), Some("LARP"));
+        assert_eq!(classify_port_exe("larpcity.exe"), Some("LARP"));
         assert_eq!(classify_port_exe("clancy.exe"), Some("CLANCY"));
-        assert_eq!(classify_port_exe("victory.exe"), Some("VICTORY"));
         assert_eq!(classify_port_exe("game_scarlett_master.exe"), Some("GTA VI"));
+        assert_eq!(classify_port_exe("gta6_pc.exe"), Some("GTA VI"));
+        assert_eq!(classify_port_exe("leonida_client.exe"), Some("GTA VI"));
         assert_eq!(classify_port_exe("notepad.exe"), None);
+        assert!(is_noisy_system_exe("m0-mod-menu-setup.exe"));
+        assert!(is_noisy_system_exe("m0-mod-menu-standalone.exe"));
 
         let tmp = std::env::temp_dir().join(format!("m0_standalone_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3325,6 +3907,34 @@ mod tests {
         );
         assert!(!dst_unverified.join("launch.py").exists());
         assert!(!dst_unverified.join("Spout.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn amdnr_launcher_constants_and_optiscaler_coexistence_detection() {
+        use m0_mod_menu::amd_support::{
+            AMDNR_LAUNCHER_SHA256, AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_URL,
+        };
+        assert_eq!(
+            AMDNR_LAUNCHER_URL,
+            "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe"
+        );
+        assert_eq!(AMDNR_LAUNCHER_SHA256.len(), 64);
+        assert_eq!(AMDNR_LAUNCHER_SIZE, 79_340_408);
+
+        let tmp = std::env::temp_dir().join(format!("m0_amdnr_ops_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let bin = tmp.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(detect_optiscaler_in_larp(&tmp).is_none());
+        assert!(amdnr_launcher_path(&tmp).is_none());
+
+        // AMDNR Mochi + OptiScaler proxy triggers AMDNR-specific standalone coexistence tag
+        std::fs::write(bin.join("MochizukiNrRuntime.dll"), b"MZ").unwrap();
+        std::fs::write(bin.join("dxgi.dll"), b"MZ...OptiScaler.dll...").unwrap();
+        let hit = detect_optiscaler_in_larp(&tmp).expect("must detect AMDNR OptiScaler");
+        assert!(hit.contains("AMDNR OptiScaler"), "unexpected tag: {hit}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1,0 +1,27 @@
+1 ICON "../assets/m0_icon.ico"
+1 24 "m0_setup.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,7,5,0
+PRODUCTVERSION 1,7,5,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
+      VALUE "FileDescription", "M0 Mod Menu Standalone — Universal GTA VI Trainer Injector (Victory, Foxhunter, Darner, Vodka, Larp & All PC Ports)"
+      VALUE "FileVersion", "1.7.5.0"
+      VALUE "InternalName", "M0-Mod-Menu-Standalone"
+      VALUE "OriginalFilename", "M0-Mod-Menu-Standalone.exe"
+      VALUE "ProductName", "M0 Mod Menu Standalone"
+      VALUE "ProductVersion", "1.7.5"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

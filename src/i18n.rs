@@ -1479,13 +1479,24 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "FSR Auto-Exposure" => "FSR Oto Pozlama",
         "AMD UMA Small Copies" => "AMD UMA Küçük Kopyalar",
         "Apply AMD NR-Safe F10 Profile" => "AMD NR-Güvenli F10 Profili Uygula",
+        "Dual Proxy Conflict" => "Çift Proxy Çakışması",
+        "Tune AMDNR / OptiScaler INI" => "AMDNR / OptiScaler INI Ayarla",
+        "Tune AMDNR 0.3.5.8 INI [Found]" => "AMDNR 0.3.5.8 INI Ayarla [Bulundu]",
+        "Open AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)" => {
+            "AMDNR 0.3.5.8.30 Aç (Mochi 0.1.1 + XeFG 6x)"
+        }
         "Open AMDLSS5 Releases (RX 9000/7000)" => "AMDLSS5 Sürümlerini Aç (RX 9000/7000)",
         "Open NeuralHub Releases (RX 9000/7000/6000)" => "NeuralHub Sürümlerini Aç (RX 9000/7000/6000)",
         "Open AMD FidelityFX SDK v2.4.0" => "AMD FidelityFX SDK v2.4.0 Sayfasını Aç",
+        "AMD NR-Safe (AMDNR / AMDLSS5 / NeuralHub)" => {
+            "AMD NR-Güvenli (AMDNR / AMDLSS5 / NeuralHub)"
+        }
         "AMD NR-Safe (For AMDLSS5 / NeuralHub)" => "AMD NR-Güvenli (AMDLSS5 / NeuralHub)",
         "Pure FSR 4.1.2 Quality + 2x FSR FG" => "Saf FSR 4.1.2 Kalite + 2x FSR FG",
         "OFFICIAL AMD DLSS 5 & FSR DOWNLOADS" => "RESMİ AMD DLSS 5 & FSR İNDİRMELERİ",
         "NOT INSTALLED" => "YÜKLÜ DEĞİL",
+        "AMDNR 0.3.5.8" => "AMDNR 0.3.5.8 HAZIR",
+        "AMDNR 0.3.5.8 Detected" => "AMDNR 0.3.5.8 Algılandı",
         "AMDLSS5 READY" => "AMDLSS5 HAZIR",
         "NEURALHUB READY" => "NEURALHUB HAZIR",
         "F10 Off (Apex / NR FG Ready)" => "F10 Kapalı (Apex / NR FG Hazır)",

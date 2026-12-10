@@ -3020,7 +3020,7 @@ pub fn apply_amd_f10_profile_at(path: &Path, disable_f10_fg: bool) -> Result<Str
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
     Ok(if disable_f10_fg {
-        "Applied AMD NR-Safe F10 profile (FSR Quality, Sharpening OFF, F10 FG OFF for AMDLSS5/NeuralHub) — Restart Larp!".into()
+        "Applied AMD NR-Safe F10 profile (FSR Quality, Sharpening OFF, F10 FG OFF for AMDNR 0.3.5.8 / AMDLSS5 / NeuralHub) — Restart Larp!".into()
     } else {
         "Applied FSR 4.1.2 Quality + 2x FSR FG profile to F10 settings.ini — Restart Larp!".into()
     })
@@ -3031,23 +3031,26 @@ pub fn apply_amd_f10_profile(disable_f10_fg: bool) -> Result<String, String> {
     apply_amd_f10_profile_at(&set_path, disable_f10_fg)
 }
 
-/// Status of an optional OptiScaler v10+ installation inside `Larp\bin\`.
+/// Status of an optional OptiScaler v10+ or `AMDNR 0.3.5.8.30` installation inside `Larp\bin\`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptiScalerStatus {
     pub ini_present: bool,
     pub dll_present: bool,
     pub xefg_present: bool,
     pub fsr4_loader_present: bool,
+    pub is_amdnr: bool,
     pub ini_path: PathBuf,
 }
 
 impl OptiScalerStatus {
     pub fn is_installed(&self) -> bool {
-        self.ini_present || self.dll_present
+        self.ini_present || self.dll_present || self.is_amdnr
     }
 
     pub fn short_badge(&self) -> &'static str {
-        if self.dll_present && self.ini_present {
+        if self.is_amdnr {
+            "AMDNR 0.3.5.8 Detected"
+        } else if self.dll_present && self.ini_present {
             "OptiScaler v10 Detected"
         } else if self.ini_present {
             "OptiScaler.ini Found"
@@ -3058,17 +3061,20 @@ impl OptiScalerStatus {
 }
 
 /// Detects OptiScaler v10 (`OptiScaler.ini`, `OptiScaler.dll` / `dxgi_chain.dll`, `OptiScaler\` DLLs)
-/// inside `Larp\bin\`.
+/// and `AMDNR 0.3.5.8.30` (`MochizukiNrRuntime.dll` / `LmxxfNrRuntime.dll` / `AMDNR`) inside `Larp\bin\`.
 pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
     let bin = larp_root.join("bin");
     let ini_path = bin.join("OptiScaler.ini");
     let sub = bin.join("OptiScaler");
+    let amdnr_st = crate::amd_support::inspect_amdnr_install(larp_root);
     let dll_present = bin.join("OptiScaler.dll").is_file()
         || bin.join("dxgi_chain.dll").is_file()
         || bin.join("version.dll").is_file()
         || bin.join("winmm.dll").is_file()
-        || sub.is_dir();
-    let xefg_present = bin.join("libxell.dll").is_file()
+        || sub.is_dir()
+        || amdnr_st.installed;
+    let xefg_present = amdnr_st.has_xefg
+        || bin.join("libxell.dll").is_file()
         || sub.join("libxefg.dll").is_file()
         || sub.join("libxess_fg.dll").is_file()
         || bin.join("libxess_fg.dll").is_file();
@@ -3080,22 +3086,21 @@ pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
         dll_present,
         xefg_present,
         fsr4_loader_present,
+        is_amdnr: amdnr_st.installed,
         ini_path,
     }
 }
 
-/// Tunes an `OptiScaler.ini` (v10.0.0-pre1+) specifically for Larp v1.3.1 + crisp Right-Stick camera
-/// motion + maximum FPS:
-/// - `[Sharpness]`: `Shader=opti`, `OverrideSharpness=true`, `Sharpness=0.4`
-/// - `[CAS]`: `Enabled=true`, `MotionSharpnessEnabled=true`, `MotionSharpness` scaled from
-///   `cfg.rs_motion_sharpness_pct`, `MotionThreshold=1.0`, `MotionScaleLimit=10.0`, `OptiSharpenModel=2`
-///   (FP16 packed Natural D10 — fastest on DX12!)
-/// - `[FSRFG]`: Frame Pacing Tuning Set B (`FramePacingTuning=true`, `FPTSafetyMarginInMs=0.01`,
-///   `FPTVarianceFactor=0.3`, `FPTHybridSpin=false`, `FPTAllowWaitForSingleObjectOnFence=false`)
-/// - `[DLSS]`: `RenderPresetOverride=auto` (avoids Larp `FRAME-GENERATION.md` shimmer warning!)
-/// - `[Anisotropy]`: `AnisotropyOverride=16`, `[Mipmap]`: `MipmapBiasOverride=-0.5` (non-AMD / high-VRAM)
-/// - `[FrameGen]`: GPU-appropriate backend (`xefg`/`fsrfg` for RTX 20/30, `auto` for RTX 40/50, `fsrfg` for AMD)
-/// - `[Hotfix]`: `DisableOverlays=false` so M0 `[F4]` / `[Insert]` overlay is never suppressed.
+/// Tunes an `OptiScaler.ini` (v10.0.0-pre1+ or `AMDNR 0.3.5.8.30`) specifically for Larp v1.3.1:
+/// - **AMDNR 0.3.5.8.30 on AMD Radeon:** disables double post-sharpening (`OverrideSharpness=false`,
+///   `[CAS] Enabled=false`) so Mochi 0.1.1 / lmxxf 0.4.6.2 / NeuralHub never halo characters or
+///   foliage, enforces `[Spoofing] Dxgi=auto`, preserves all existing AMDNR NR keys, routes
+///   `FGOutput=xefg` (up to 6x XeFG MFG) on RDNA 3/4 when XeFG DLLs are present or `fsrfg` on RDNA 2,
+///   applies FSRFG Frame Pacing Set B, and keeps `[Hotfix] DisableOverlays=false`.
+/// - **Standard OptiScaler v10 (NVIDIA RTX 20/30/40/50, Intel, non-NR AMD):** enables FP16
+///   `OptiSharpenModel=2` + Right-Stick `MotionSharpness`, FSRFG Pacing Set B, `RenderPresetOverride=auto`,
+///   16x AF + `-0.5` mip bias, XeFG/FSRFG routing on RTX 20/30 (leaving RTX 40/50 native Streamline
+///   DLSS-G/MFG untouched), and `[Hotfix] DisableOverlays=false`.
 pub fn optimize_optiscaler_v10_ini_at(
     path: &Path,
     cfg: &BoostConfig,
@@ -3123,26 +3128,41 @@ pub fn optimize_optiscaler_v10_ini_at(
         "-0.5"
     };
 
-    // Sharpness + OptiScaler v10 Motion-Adaptive OptiSharpen (eliminates RS pan blur!)
-    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "true", true);
-    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Sharpness", "0.4", true);
-    upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Shader", "opti", true);
+    let larp_root = path.parent().and_then(|b| b.parent());
+    let opti_status = larp_root.map(detect_optiscaler_v10).unwrap_or_default();
+    let has_xefg = opti_status.xefg_present;
+    let is_amdnr = opti_status.is_amdnr || crate::amd_support::optiscaler_ini_has_amdnr_markers(path);
+    let is_amdnr_on_amd = hw.is_amd && is_amdnr;
 
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "Enabled", "true", true);
-    upsert_ini_key_styled(
-        &mut lines,
-        Some("CAS"),
-        "MotionSharpnessEnabled",
-        if cfg.rs_anti_blur { "true" } else { "false" },
-        true,
-    );
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpness", &motion_sharp, true);
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpnessDebug", "false", true);
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionThreshold", "1.0", true);
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionScaleLimit", "10.0", true);
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "Contrast", "0.0", true);
-    // Model 2 = Natural D10 FP16 packed (fastest DX12 shader in OptiScaler v10!)
-    upsert_ini_key_styled(&mut lines, Some("CAS"), "OptiSharpenModel", "2", true);
+    if is_amdnr_on_amd {
+        // AMDNR 0.3.5.8.30 NR-Safe rule: disable double sharpening over Mochi 0.1.1 / lmxxf / NeuralHub
+        // so neural rendering stays artifact-free with zero edge halos, and keep Dxgi spoofing safe.
+        upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "false", true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "Enabled", "false", true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpnessEnabled", "false", true);
+        upsert_ini_key_styled(&mut lines, Some("Spoofing"), "Dxgi", "auto", true);
+    } else {
+        // Sharpness + OptiScaler v10 Motion-Adaptive OptiSharpen (eliminates RS pan blur!)
+        upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "true", true);
+        upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Sharpness", "0.4", true);
+        upsert_ini_key_styled(&mut lines, Some("Sharpness"), "Shader", "opti", true);
+
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "Enabled", "true", true);
+        upsert_ini_key_styled(
+            &mut lines,
+            Some("CAS"),
+            "MotionSharpnessEnabled",
+            if cfg.rs_anti_blur { "true" } else { "false" },
+            true,
+        );
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpness", &motion_sharp, true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpnessDebug", "false", true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionThreshold", "1.0", true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionScaleLimit", "10.0", true);
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "Contrast", "0.0", true);
+        // Model 2 = Natural D10 FP16 packed (fastest DX12 shader in OptiScaler v10!)
+        upsert_ini_key_styled(&mut lines, Some("CAS"), "OptiSharpenModel", "2", true);
+    }
 
     // FSR Frame Generation — Tuning Set B (recovers lost FPS & stabilizes frame pacing)
     upsert_ini_key_styled(&mut lines, Some("FSRFG"), "FramePacingTuning", "true", true);
@@ -3166,10 +3186,17 @@ pub fn optimize_optiscaler_v10_ini_at(
     upsert_ini_key_styled(&mut lines, Some("Mipmap"), "MipmapBiasOverride", mip_bias, true);
 
     // GPU-aware FrameGen routing
-    let larp_root = path.parent().and_then(|b| b.parent());
-    let has_xefg = larp_root.is_some_and(|r| detect_optiscaler_v10(r).xefg_present);
+    let amd_fg_output = if has_xefg
+        && matches!(
+            hw.gpu_arch,
+            crate::config::GpuArch::AmdRdna3 | crate::config::GpuArch::AmdRdna4
+        ) {
+        "xefg"
+    } else {
+        "fsrfg"
+    };
     if hw.is_nvidia && !hw.supports_dlss_fg() {
-        // RTX 20 / 30: route Streamline DLSS-G calls to XeFG (if present) or FSRFG
+        // RTX 20 / 30: route Streamline DLSS-G calls to XeFG (2x-6x MFG if present) or FSRFG
         upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGInput", "dlssg", true);
         upsert_ini_key_styled(
             &mut lines,
@@ -3178,8 +3205,17 @@ pub fn optimize_optiscaler_v10_ini_at(
             if has_xefg { "xefg" } else { "fsrfg" },
             true,
         );
-    } else if hw.is_amd || hw.is_intel {
-        upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGOutput", "fsrfg", true);
+    } else if hw.is_amd {
+        // RDNA 3/4 with XeFG DLLs unlocks XeFG up to 6x MFG; RDNA 2 stays safely on FSRFG!
+        upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGOutput", amd_fg_output, true);
+    } else if hw.is_intel {
+        upsert_ini_key_styled(
+            &mut lines,
+            Some("FrameGen"),
+            "FGOutput",
+            if has_xefg { "xefg" } else { "fsrfg" },
+            true,
+        );
     } else {
         // RTX 40 / 50: let Larp's native Streamline DLSS-G / MFG run untouched
         upsert_ini_key_styled(&mut lines, Some("FrameGen"), "FGType", "auto", true);
@@ -3191,11 +3227,24 @@ pub fn optimize_optiscaler_v10_ini_at(
     let mut out = lines.join("\r\n");
     out.push_str("\r\n");
     atomic_write_text(path, &out).map_err(|e| format!("write OptiScaler.ini failed: {e}"))?;
-    Ok(format!(
-        "Tuned OptiScaler v10 ({} — OptiSharpen FP16 + RS MotionSharp {} + FSRFG Set B + 16x AF)",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        motion_sharp
-    ))
+    if is_amdnr_on_amd {
+        let fg_label = if amd_fg_output == "xefg" {
+            "XeFG 6x MFG"
+        } else {
+            "FSRFG Set B"
+        };
+        Ok(format!(
+            "Tuned AMDNR 0.3.5.8 ({} — NR-Safe Sharpening OFF + {} + Dxgi=auto + 16x AF)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            fg_label
+        ))
+    } else {
+        Ok(format!(
+            "Tuned OptiScaler v10 ({} — OptiSharpen FP16 + RS MotionSharp {} + FSRFG Set B + 16x AF)",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            motion_sharp
+        ))
+    }
 }
 
 pub fn optimize_optiscaler_v10_in_larp(
@@ -4343,6 +4392,44 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let opti_3080 = std::fs::read_to_string(&opti_ini).unwrap();
         assert!(opti_3080.contains("FGInput=dlssg"));
         assert!(opti_3080.contains("FGOutput=xefg"));
+
+        // 4. AMDNR 0.3.5.8.30 NR-Safe OptiScaler tuning (RDNA 4 XeFG 6x vs RDNA 2 FSRFG)
+        std::fs::write(bin_dir.join("MochizukiNrRuntime.dll"), b"MZ").unwrap();
+        std::fs::write(
+            &opti_ini,
+            "[NeuralHub]\nNeuralHubNrEnabled=true\nFoveatedNr=true\n\n[Sharpness]\nOverrideSharpness=true\n",
+        )
+        .unwrap();
+        let amdnr_st = detect_optiscaler_v10(&dir);
+        assert!(amdnr_st.is_amdnr);
+        assert_eq!(amdnr_st.short_badge(), "AMDNR 0.3.5.8 Detected");
+
+        let msg_rdna4 = optimize_optiscaler_v10_ini_at(&opti_ini, &cfg_amd, &hw_amd).unwrap();
+        assert!(msg_rdna4.contains("AMDNR 0.3.5.8"));
+        assert!(msg_rdna4.contains("XeFG 6x MFG"));
+        let ini_rdna4 = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(ini_rdna4.contains("OverrideSharpness=false"));
+        assert!(ini_rdna4.contains("Enabled=false"));
+        assert!(ini_rdna4.contains("Dxgi=auto"));
+        assert!(ini_rdna4.contains("FGOutput=xefg"));
+        assert!(ini_rdna4.contains("DisableOverlays=false"));
+        // Must preserve existing AMDNR NR keys untouched!
+        assert!(ini_rdna4.contains("NeuralHubNrEnabled=true"));
+        assert!(ini_rdna4.contains("FoveatedNr=true"));
+
+        // RDNA 2 (RX 6800 XT) stays safely on FSRFG even when XeFG DLL is present
+        let mut hw_rdna2 = HardwareProfile::default();
+        hw_rdna2.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 6800 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x73BF,
+            vram_mb: 16_384,
+        });
+        let cfg_rdna2 = BoostConfig::for_hardware(&hw_rdna2);
+        let msg_rdna2 = optimize_optiscaler_v10_ini_at(&opti_ini, &cfg_rdna2, &hw_rdna2).unwrap();
+        assert!(msg_rdna2.contains("FSRFG Set B"));
+        let ini_rdna2 = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(ini_rdna2.contains("FGOutput=fsrfg"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -21,6 +21,7 @@ fn main() {
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
 
     println!("cargo:rerun-if-changed=m0_setup.rc");
+    println!("cargo:rerun-if-changed=m0_standalone.rc");
     println!("cargo:rerun-if-changed=m0_setup.manifest");
     println!("cargo:rerun-if-changed=../assets/m0_icon.ico");
     println!("cargo:rerun-if-changed=../assets/m0_badge_52.bin");
@@ -63,28 +64,36 @@ fn main() {
     );
     std::fs::write(out_dir.join("payload_meta.rs"), meta_rs).unwrap();
 
-    // Embed Windows multi-resolution icon, DPI manifest, and VERSIONINFO
+    // Embed Windows multi-resolution icon, DPI manifest, and VERSIONINFO into both EXEs
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os == "windows" && target_env == "msvc" {
-        let rc_path = manifest_dir.join("m0_setup.rc");
-        let res_path = out_dir.join("m0_setup.res");
         let rc_exe = find_rc_exe().unwrap_or_else(|| PathBuf::from("rc.exe"));
-        let status = Command::new(&rc_exe)
-            .arg("/nologo")
-            .arg(format!("/fo{}", res_path.display()))
-            .arg(&rc_path)
-            .status();
-        if let Ok(st) = status
-            && st.success()
-            && res_path.is_file()
-        {
-            println!(
-                "cargo:rustc-link-arg-bin=M0-Mod-Menu-Setup={}",
-                res_path.display()
-            );
-        } else {
-            println!("cargo:warning=rc.exe unavailable — skipping Windows .ico/manifest embedding");
+        for (bin_name, rc_file, res_file) in [
+            ("M0-Mod-Menu-Setup", "m0_setup.rc", "m0_setup.res"),
+            ("M0-Mod-Menu-Standalone", "m0_standalone.rc", "m0_standalone.res"),
+        ] {
+            let rc_path = manifest_dir.join(rc_file);
+            let res_path = out_dir.join(res_file);
+            let status = Command::new(&rc_exe)
+                .arg("/nologo")
+                .arg("/c65001")
+                .arg(format!("/fo{}", res_path.display()))
+                .arg(&rc_path)
+                .status();
+            if let Ok(st) = status
+                && st.success()
+                && res_path.is_file()
+            {
+                println!(
+                    "cargo:rustc-link-arg-bin={bin_name}={}",
+                    res_path.display()
+                );
+            } else {
+                println!(
+                    "cargo:warning=rc.exe unavailable — skipping Windows .ico/manifest embedding for {bin_name}"
+                );
+            }
         }
     }
 }

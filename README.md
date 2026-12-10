@@ -2,29 +2,35 @@
   <img src="assets/m0_icon.png" alt="M0 Mod Menu Logo" width="148" height="148">
 </p>
 
-<h1 align="center">M0 Mod Menu — GTA 6 PC Port (Larp)</h1>
+<h1 align="center">M0 Mod Menu — Universal GTA 6 PC Ports</h1>
 
 <p align="center">
-  <strong>All-in-One Auto-Tuning DX12 Performance Booster • DLSS 4.5 / DLSS 5 Neural Engine • Built-In GTA 6 Trainer • Live Vehicle, Weapon &amp; Wildlife Previews • Protagonist Swap</strong>
+  <strong>Universal GTA 6 Trainer &amp; Mod Menu for ALL PC Ports (Victory • Foxhunter • Darner • Vodka • Larp • Clancy &amp; More) • Live Vehicle, Weapon &amp; Wildlife Previews • Protagonist Swap • Full DX12 Performance Booster + DLSS 5 / AMDNR 0.3.5.8</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Download-M0--Mod--Menu--Setup.exe-00E5FF?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download Setup EXE"></a>
+  <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Standalone-M0--Mod--Menu--Standalone.exe-DE1A8E?style=for-the-badge&logo=windows&logoColor=FFFFFF" alt="Download Universal Standalone EXE"></a>
+  <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Full%20Setup-M0--Mod--Menu--Setup.exe-00E5FF?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download Full Setup EXE"></a>
+  <a href="https://discord.gg/Uk9EzeqYr"><img src="https://img.shields.io/badge/Discord-Issues%20%26%20Requests-5865F2?style=for-the-badge&logo=discord&logoColor=FFFFFF" alt="Join Discord — Issues and Custom Requests"></a>
   <a href="https://buymeacoffee.com/m012"><img src="https://img.shields.io/badge/Support-Moiz%20Chouhan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=0B0E18" alt="Support Moiz Chouhan on Buy Me a Coffee"></a>
-  <img src="https://img.shields.io/badge/GTA%206%20PC%20Port-Larp%20DX12-DE1A8E?style=for-the-badge" alt="GTA 6 PC Port Larp">
-  <img src="https://img.shields.io/badge/DLSS%205%20%26%20FSR%204.1.2-MFG%20%26%20AMDLSS5-16C66A?style=for-the-badge" alt="DLSS 5 and FSR 4.1.2">
-  <img src="https://img.shields.io/badge/Auto--Tune-NVIDIA%20%7C%20AMD%20%7C%20Intel-6F42C1?style=for-the-badge" alt="Auto-Tune All GPUs">
+  <img src="https://img.shields.io/badge/All%20GTA%206%20PC%20Ports-Victory%20%7C%20Foxhunter%20%7C%20Darner%20%7C%20Vodka%20%7C%20Larp-6F42C1?style=for-the-badge" alt="All GTA 6 PC Ports">
+  <img src="https://img.shields.io/badge/DLSS%205%20%26%20AMDNR-FSR%204.1.2%20%26%20XeFG%206x-16C66A?style=for-the-badge" alt="DLSS 5 and AMDNR">
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.4</code> • <code>简体中文 / Türkçe / English UI</code> • <code>Low-Height Safe Teleports</code> • <code>Spawn Cars Alarm-Free</code> • <code>Upstream SHA-256 DLSS 5</code> • <code>Swapped-Char Wardrobe &amp; Outfits</code> • <code>Criminal Profile &amp; Hair Lock</code> • <code>OptiScaler-Safe Standalone Mode</code> • <code>F4-Only Mode</code> • <code>LarpCity v1.3.1 Booster &amp; RS Anti-Blur</code> • <code>Protagonist Swap Alpha 2.0</code> • <code>NVIDIA DLSS 5 + AMD FSR 4.1.2</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.5</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>Dedicated Universal Standalone Injector EXE</code> • <code>Victory / Foxhunter / Darner / Vodka / Larp / Clancy &amp; All Ports</code> • <code>简体中文 / Türkçe / English Launcher &amp; In-Game UI</code> • <code>AMDNR 0.3.5.8.30 + NVIDIA DLSS 5</code>
 </p>
+
+> [!TIP]
+> **Need help, found a bug, or have a custom feature / character request?** Join our official Discord community: **[discord.gg/Uk9EzeqYr](https://discord.gg/Uk9EzeqYr)** — share issues, crash logs, screenshots, and custom requests directly!
 
 ---
 
 ## Why M0 Mod Menu?
 
-> **Drop it in, launch GTA 6 (Larp), and play.** M0 automatically detects your exact GPU, VRAM, CPU cores, RAM, and monitor refresh rate on first launch — tuning Larp's DX12 engine, DLSS 4.5 / DLSS 5 / FSR upscaling & Frame Gen, DirectStorage NVMe streaming, and thread priorities while putting a full **GTA 6 Trainer + Live Vehicle Showroom + Protagonist Swap** on customizable hotkeys (`[F4]` and `[Insert]` by default).
+> **Works across EVERY GTA 6 PC port — no longer limited to Larp.** Use **`M0-Mod-Menu-Standalone.exe`** to live-inject the full **`[F4]` GTA 6 Trainer + Live Vehicle/Weapon/Wildlife Showroom + Wardrobe & Body Studio + Protagonist Swap** into **Victory, Foxhunter, Darner, Vodka, Larp, Clancy, or any other DX12 GTA 6 PC port** with **zero `dxgi.dll` or `options.ini` edits** — or use **`M0-Mod-Menu-Setup.exe`** for the full all-in-one DX12 Performance Booster + DLSS 5 / AMDNR `0.3.5.8.30` / FSR 4.1.2 + Trainer suite!
+
+- **Dedicated Universal Standalone Injector (`M0-Mod-Menu-Standalone.exe` — ALL GTA 6 PC Ports)** — Purpose-built standalone `.exe` that auto-detects **Victory**, **Foxhunter**, **Darner**, **Vodka**, **Larp**, **Clancy**, `game_scarlett_master.exe`, and any running DX12 GTA 6 PC port. Live-injects the full `[F4]` Mod Menu without touching `dxgi.dll` or `options.ini`, keeps `[Insert]` free for OptiScaler / AMDNR / ReShade, supports **Auto-Inject on game launch**, custom `.dll`/`.asi` injection, 1-click **`Export M0ModMenu.dll to Port mods\`**, customizable `[F4]`/`[F6]` hotkeys, and live **English / Türkçe / 简体中文** UI!
 
 - **Full LarpCity `v1.2.4` – `v1.2.6-rc.2` & `v1.2.4-amd` Engine Support** — Native controls for LarpCity switches (`LARP_DSP_REVERB=0` audio reverb bypass for stutter testing, `LARP_KEEP_WORLD_LOAD` world-entry PSO residency, `LARP_DESCRIPTOR_STRIPES` 64/1024/16384 lock striping, `LARP_NO_TEARING`, `LARP_CORES=ccd` first-CCD Ryzen 9 placement, `LARP_EVEN_PACING`, WDDM `LARP_RESIDENCY_PRIORITY` audit, and strictly vendor-safe AMD Radeon `LARP_ANTILAG2` + `LARP_FSR_FG_VERSION` / `fsr_fg_version` pinning) plus automatic strict `launch.ps1` `options.ini` auto-repair on install and game launch.
 - **Zero-Config PC Hardware Auto-Detect & First-Boot Auto-Tune** — Probes your real **GPU vendor & architecture** (NVIDIA RTX 50 Blackwell / RTX 40 Ada / RTX 30 Ampere / RTX 20 Turing, AMD RDNA 2/3/4, Intel Arc), **dedicated VRAM**, **CPU thread count & hybrid/CCD topology** (CPUID), **system RAM**, and **display resolution/Hz** before Larp creates its D3D12 device. Applies optimal settings on launch #1 — and automatically re-tunes if you upgrade your GPU!
@@ -66,22 +72,31 @@ On first boot (or anytime via **Auto-Tune & Presets → Re-Detect & Auto-Tune My
 
 ## Quick Install
 
-### Option 1 — Native Windows Installer, Preset Picker & Direct Launcher (Recommended)
+### Option 1 — Universal Standalone Trainer Injector (`M0-Mod-Menu-Standalone.exe` — ALL GTA 6 PC Ports)
+Works with **Victory, Foxhunter, Darner, Vodka, Larp, Clancy, and every other GTA 6 PC port** with **zero `dxgi.dll` or `options.ini` edits** (100% compatible with OptiScaler, AMDNR, and ReShade):
+1. Download **`M0-Mod-Menu-Standalone.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest).
+2. Launch your GTA 6 PC port (**Victory**, **Foxhunter**, **Darner**, **Vodka**, **Larp**, **Clancy**, or any DX12 build).
+3. Open **`M0-Mod-Menu-Standalone.exe`** — it auto-detects the running port in real time. Click **`INJECT M0 [F4]`** (or toggle **`Auto-Inject when game starts`**), then press **`[F4]`** in-game!
+   - Prefer automatic loading via a port's `mods\` loader? Click **`Export M0ModMenu.dll to Port mods\`** right inside the Standalone EXE.
+   - Switch **English / Türkçe / 简体中文** or customize `[F4]` / `[F6]` hotkeys directly in the Standalone EXE — changes apply live to both the injector and in-game menu.
+   - **Silent CLI:** `M0-Mod-Menu-Standalone.exe --inject [exe_or_pid] [--dll "<custom.dll>"] [--trainer-key F4] [--waypoint-key F6] [--lang en|tr|zh-cn]` or `--export-standalone "C:\Path\To\Port\mods"`.
+
+### Option 2 — Full All-in-One Setup, Performance Booster & Direct Launcher (`M0-Mod-Menu-Setup.exe`)
 1. Download **`M0-Mod-Menu-Setup.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest) *(single self-contained `.exe` — no `.cmd`, `.ps1`, or `.sh` scripts needed; the game does **not** need to be running)*.
 2. Double-click **`M0-Mod-Menu-Setup.exe`**:
    - Automatically checks GitHub for newer releases (top-right live badge) and previews your hardware Auto-Tune plan.
-   - Automatically finds your **`Larp`** folder (or click **`Browse...`** / drag & drop your `Larp` folder onto the window).
+   - Automatically finds your **`Larp`** folder (or click **`Browse...`** / drag & drop your `Larp` folder onto the window — or switch to the **`Standalone`** tab for Victory, Foxhunter, Darner, Vodka, or any PC port).
    - *(Optional)* Pick your **Performance Preset** right from the Setup EXE (**Auto-Tune Smart Balanced**, **Max FPS Series S**, **Series X Balanced 2K**, **Max RT Series X/S 2K or 4K**, **Stock Clean**) and click **`Apply Preset`** — or click **`Menu` / `Trainer` / `Waypoint`** under **Hotkey Keybinds** to customize binds.
    - Click **`INSTALL M0 MOD MENU`** (preserves any existing third-party `dxgi.dll` as `dxgi_chain.dll`, installs the trainer database, repairs `options.ini`, migrates any `protagonist-swap.ini`, and disables duplicate standalone `protagonist-swap.dll`).
 3. Click **`▶ LAUNCH SERIES X`** or **`▶ LAUNCH SERIES S`** directly inside **`M0-Mod-Menu-Setup.exe`** to open GTA 6 — **or** launch normally anytime using your existing **`series-x.cmd`** / **`series-s.cmd`** files in your `Larp` folder. On first launch, M0 auto-tunes itself for your exact PC.
 
 > **Clean Uninstall:** Re-open **`M0-Mod-Menu-Setup.exe`** and click **`UNINSTALL M0`** to remove `dxgi.dll` and restore any chained overlay or standalone mod DLL automatically.
-> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--lang en|tr|zh-cn] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
+> **Silent CLI (Mod Managers):** `M0-Mod-Menu-Setup.exe --install "C:\Path\To\Larp" [--preset auto|max-fps|series-x|max-rt-x-2k|max-rt-s-2k|max-rt-x-4k|max-rt-s-4k|stock] [--lang en|tr|zh-cn] [--menu-key Home] [--trainer-key F11] [--waypoint-key F12] [--no-auto-update] [--no-auto-install]`, `--self-update [--larp-dir "C:\Path\To\Larp"]`, `--preset "C:\Path\To\Larp" max-rt-x-4k`, `--download-dlss5 "C:\Path\To\Larp"`, `--download-fsr "C:\Path\To\Larp"`, `--download-amdnr "C:\Path\To\Larp"`, or `--uninstall "C:\Path\To\Larp" [--purge]`.
 
-### Option 2 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.7.4-Manual-Windows-x64.zip`** and copy:
+### Option 3 — Manual Drop-In ZIP
+Download **`M0-Mod-Menu-v1.7.5-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
-- **OptiScaler Users (Zero Conflict):** Do **not** overwrite OptiScaler's `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → **`Larp\mods\M0ModMenu.dll`** (or run **`M0-Mod-Menu-Setup.exe`** which detects OptiScaler automatically, repairs any broken `dxgi_chain.dll`, and installs Standalone Mode for you!) or use **`M0-Mod-Menu-Setup.exe → Standalone`** tab for any GTA VI port (`Larp`, `Darner`, `Clancy`, `Victory`).
+- **All Other PC Ports / OptiScaler / AMDNR Users (Zero Conflict):** Do **not** overwrite `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → your port's **`mods\M0ModMenu.dll`** alongside `trainer\rvas.json` & `names.json` — or simply run **`M0-Mod-Menu-Standalone.exe`**!
 
 ### 1-Click DLSS 5 (NVIDIA) & Latest FSR 4.1.2 / AMD DLSS 5 Support
 - **Single Universal Release (No Separate AMD Build Needed):** The same `M0-Mod-Menu-Setup.exe` & `dxgi.dll` automatically adapt to NVIDIA, AMD Radeon (RX 6000 / 7000 / 9000 & Ryzen AI), and Intel Arc via DXGI.
@@ -102,13 +117,14 @@ Download **`M0-Mod-Menu-v1.7.4-Manual-Windows-x64.zip`** and copy:
 
 </details>
 - **AMD Radeon (and RTX 20/30 FSR FG Users) — 1-Click Latest FSR 4.1.2 + FSR 3.1.6 + FSR-FG 4.0.2 (`Download FSR 4.1.2`):** On AMD GPUs, **`M0-Mod-Menu-Setup.exe`** automatically offers **`Download FSR 4.1.2`** on the main dock (and on any GPU under **Settings → AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons**). It downloads the official MIT-licensed, AMD Authenticode-signed **FidelityFX SDK v2.4.0** DLLs directly from AMD GPUOpen GitHub, verifies exact SHA-256 checksums, and installs them into `Larp\bin\fsr\` — bringing **FSR 4.1.2 ML upscaling to RX 9000 (RDNA 4), RX 7000 (RDNA 3), and RX 6000 (RDNA 2)** plus **FSR 3.1.6** & **FSR Frame Generation 4.0.2 / 3.1.6**.
-- **AMD DLSS 5 Coexistence — [`AMDLSS5` v2.5](https://github.com/Wehaveall/AMDLSS5) & [`DLSS-NR-on-AMD` (`NeuralHub` v0.9)](https://github.com/danielblnc/DLSS-NR-on-AMD):** Both upstream projects prohibit third-party redistribution of their binaries, so M0 never bundles them — instead, M0 provides **native live detection, zero-conflict coexistence, and 1-click official release links** in both `M0-Mod-Menu-Setup.exe` and the in-game **`[Insert] → AMD DLSS 5 & FSR 4.1 Hub`**:
+- **AMD DLSS 5 — First-Class [`AMDNR 0.3.5.8.30`](https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30) (`Mochi 0.1.1` / `lmxxf 0.4.6.2` / `XeFG 6x` / `Anywhere`) + [`AMDLSS5` v2.5](https://github.com/Wehaveall/AMDLSS5) & [`DLSS-NR-on-AMD` (`NeuralHub` v0.9)](https://github.com/danielblnc/DLSS-NR-on-AMD):** M0 never bundles third-party binaries — instead, M0 streams the official Authenticode-signed GPL-3.0 `AMDNR-Launcher-0.3.5.141.exe` on-demand with pinned SHA-256 verification (`4fe09e9bd16a...1edb7789`) in **`M0-Mod-Menu-Setup.exe → Settings`**, and provides native live detection, AMDNR-safe `OptiScaler.ini` tuning, dual-proxy conflict checks, and official release links in **`[Insert] → AMD DLSS 5 & FSR 4.1 Hub`**:
+  - **`AMDNR 0.3.5.8.30` (RX 9000 / RX 7000 / RX 6000 — Recommended):** Combines **Mochi `0.1.1`** (Direct D3D12 ACO on RDNA 3/3.5/4 + SM 6.4 HLSL on RDNA 2, 50/50 split-workload flat frametimes & Sunburnt Skin Guard), **`lmxxf 0.4.6.2`** (0 MB VRAM leak), **FSR 4.1.2 Fast**, **XeFG MFG (up to 6x)**, and **Ray Regeneration**. Choose **AMDNR Anywhere** (zero DLL injection) for 100% conflict-free coexistence with M0's full `[Insert]` + `[F4]` mode, OR use OptiScaler mode (M0 Setup auto-detects AMDNR OptiScaler and deploys `Larp\mods\M0ModMenu.dll` in F4-Only mode, leaving `[Insert]` free for AMDNR!). M0's **`Tune AMDNR / OptiScaler INI`** button automatically disables double post-sharpening (`OverrideSharpness=false`, `[CAS] Enabled=false`), sets `[Spoofing] Dxgi=auto`, routes `FGOutput=xefg` on RDNA 3/4 (or `fsrfg` on RDNA 2) with FSRFG Pacing Set B, preserves all Mochi/lmxxf/NeuralHub keys, and flags dual-OptiScaler proxy conflicts.
   - **`AMDLSS5` (RX 9000 / RX 7000):** Uses `version.dll` (zero conflict with M0's `dxgi.dll`, and M0's `dxgi.dll` imports `VERSION.dll` so `AMDLSS5-Instalador.exe`'s dependency check passes on `larp.exe`). Open AMDLSS5's overlay with **`End`** *(note: AMDLSS5 also binds `F10` for NR toggle alongside Larp's `F10` menu)*, and click **`Apply AMD NR-Safe F10 Profile`** inside M0's AMD Hub to disable sharpening & Larp F10 FG before enabling Neural Apex 2x–6x FG.
   - **`NeuralHub` (`DLSS-NR-on-AMD` — RX 9000 / RX 7000 / RX 6000 RDNA 2 via HIP):** Coexists cleanly because M0 hooks the real `IDXGISwapChain` vtable in-place without wrapping it. Use **`Apply AMD NR-Safe F10 Profile`** in M0's AMD Hub to avoid sharpening halos and stacked frame generation.
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Setup.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.4-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v1.7.5-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -163,7 +179,15 @@ Build-M0.cmd
 
 This runs the full workspace unit test suite (including the 6-PC hardware auto-tune matrix, vendor-safety, and installer roundtrip tests) and outputs:
 - `target\release\dxgi.dll`
-- `target\release\M0-Mod-Menu-Setup.exe` (self-contained single-file Windows GUI installer with embedded `M0` icon)
+- `target\release\M0-Mod-Menu-Standalone.exe` (dedicated universal GTA VI PC port trainer injector for Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports)
+- `target\release\M0-Mod-Menu-Setup.exe` (self-contained full Setup, Performance Booster & Trainer companion)
+
+---
+
+## Community, Bug Reports & Custom Requests
+
+- **Discord Server:** **[https://discord.gg/Uk9EzeqYr](https://discord.gg/Uk9EzeqYr)** — share issues, screenshots, logs, and custom mod/feature requests directly!
+- **GitHub Issues:** [github.com/AntiDajjal/m0-mod-menu/issues](https://github.com/AntiDajjal/m0-mod-menu/issues)
 
 ---
 

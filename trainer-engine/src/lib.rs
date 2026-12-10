@@ -1044,7 +1044,12 @@ fn is_title_module_name(lower_name: &str) -> bool {
         || lower_name.starts_with("clancy-image-")
         || lower_name.starts_with("victory-image-")
         || lower_name.starts_with("darner-image-")
+        || lower_name.starts_with("foxhunter-image-")
+        || lower_name.starts_with("vodka-image-")
+        || lower_name.contains("-image-")
         || lower_name.contains("game_scarlett")
+        || lower_name.contains("gta6")
+        || lower_name.contains("gtavi")
 }
 
 #[cfg(windows)]

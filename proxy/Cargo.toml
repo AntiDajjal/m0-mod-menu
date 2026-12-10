@@ -1,10 +1,10 @@
 [package]
 name = "m0-dxgi-proxy"
-version = "1.7.4"
+version = "1.7.5"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "M0 Mod Menu — Update-proof DirectX 12 dxgi.dll auto-tuning booster, built-in GTA VI trainer, and protagonist swap proxy for Larp."
+description = "M0 Mod Menu — Universal GTA VI PC Port Trainer (Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports) and update-proof DX12 auto-tuning booster proxy."
 
 [lib]
 name = "dxgi"

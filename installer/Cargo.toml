@@ -1,15 +1,23 @@
 [package]
 name = "m0-setup"
-version = "1.7.4"
+version = "1.7.5"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "Native self-contained Windows GUI installer, keybind configurator & GitHub updater for M0 Mod Menu."
+description = "Native Windows GUI setup companion & standalone universal GTA VI PC port trainer injector (Victory, Foxhunter, Darner, Vodka, Larp & all PC ports) for M0 Mod Menu."
 build = "build.rs"
+
+[lib]
+name = "m0_setup"
+path = "src/lib.rs"
 
 [[bin]]
 name = "M0-Mod-Menu-Setup"
 path = "src/main.rs"
+
+[[bin]]
+name = "M0-Mod-Menu-Standalone"
+path = "src/standalone_main.rs"
 
 [dependencies]
 m0-mod-menu = { path = ".." }

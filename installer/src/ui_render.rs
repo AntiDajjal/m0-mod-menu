@@ -12,6 +12,7 @@ use m0_mod_menu::theme::{self, lerp_rgba, scale_alpha, with_alpha};
 use m0_mod_menu::ui_widgets::{CanvasBuf, blend_premul};
 use m0_mod_menu::updater::UpdateState;
 
+use crate::i18n_setup::{self, tr};
 use crate::ui_state::{
     BASE_H, BASE_W, CONTENT_X, CONTENT_W, DRAWER_MAX_H, HitId, LauncherState, LogSeverity, NavTab,
     PATH_EDIT_H, PATH_EDIT_W, PATH_EDIT_X, PATH_EDIT_Y, SIDEBAR_W, TOPBAR_H, UiRect,
@@ -403,18 +404,24 @@ impl LauncherRenderer {
     }
 
     fn draw_topbar(&mut self, state: &mut LauncherState) {
+        let lang = state.language;
         self.blit_premul(16, 10, TOP_BADGE_SZ, TOP_BADGE_SZ, m0_badge_pixels_28());
 
+        let brand_txt = if state.standalone_only {
+            "M0 STANDALONE"
+        } else {
+            "M0 MOD MENU"
+        };
         self.draw_text(
             52,
             13,
-            230,
+            245,
             FontRole::Title,
             15,
-            "M0 MOD MENU",
+            brand_txt,
             theme::TEXT_PRIMARY,
         );
-        let title_w = self.measure(FontRole::Title, 15, "M0 MOD MENU");
+        let title_w = self.measure(FontRole::Title, 15, brand_txt);
         let ver_txt = format!("v{APP_VERSION}");
         let vw = self.measure(FontRole::MonoBold, 11, &ver_txt) + 12;
         let vx = 52 + title_w + 8;
@@ -432,6 +439,25 @@ impl LauncherRenderer {
             &ver_txt,
             theme::TEXT_MUTED,
         );
+        if state.standalone_only {
+            let ports_lbl = tr(lang, "ALL PC PORTS");
+            let pw = self.measure(FontRole::MonoBold, 10, ports_lbl) + 14;
+            let px = vx + vw + 6;
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(px, 15, pw, 18, 9, with_alpha(theme::ACCENT_CYAN, 26));
+                c.stroke_rounded_rect(px, 15, pw, 18, 9, with_alpha(theme::ACCENT_CYAN, 110));
+            }
+            self.draw_text(
+                px + 7,
+                17,
+                px + pw - 4,
+                FontRole::MonoBold,
+                10,
+                ports_lbl,
+                theme::ACCENT_CYAN,
+            );
+        }
 
         // Minimize & Close window controls (rightmost 76px)
         let close_rc = UiRect::new(BASE_W - 40, 8, 32, 32);
@@ -466,39 +492,40 @@ impl LauncherRenderer {
         }
 
         // Interactive Update Status Pill
+        let lang = state.language;
         let (upd_txt, upd_col, upd_bg) = match &state.update_state {
             UpdateState::Idle => (
-                "Check Updates".to_owned(),
+                tr(lang, "Check Updates").to_owned(),
                 theme::TEXT_SECONDARY,
                 theme::SURFACE_CARD,
             ),
             UpdateState::Checking => (
-                "Checking GitHub...".to_owned(),
+                tr(lang, "Checking GitHub...").to_owned(),
                 theme::ACCENT_CYAN,
                 with_alpha(theme::ACCENT_CYAN, 24),
             ),
             UpdateState::UpToDate { latest_tag } => (
-                format!("Up to date ({latest_tag})"),
+                i18n_setup::fmt_up_to_date(lang, latest_tag),
                 theme::SEMANTIC_SUCCESS,
                 Rgba::new(16, 185, 129, 26),
             ),
             UpdateState::UpdateAvailable { latest_tag, .. } => (
-                format!("⬇ Update to {latest_tag}"),
+                i18n_setup::fmt_update_to(lang, latest_tag),
                 theme::SEMANTIC_WARNING,
                 Rgba::new(245, 158, 11, 36),
             ),
             UpdateState::Downloading { latest_tag, .. } => (
-                format!("Updating {latest_tag}..."),
+                i18n_setup::fmt_updating_tag(lang, latest_tag),
                 theme::ACCENT_CYAN,
                 with_alpha(theme::ACCENT_CYAN, 30),
             ),
             UpdateState::UpdateApplied { latest_tag, .. } => (
-                format!("✓ Updated ({latest_tag})"),
+                i18n_setup::fmt_updated_tag(lang, latest_tag),
                 theme::SEMANTIC_SUCCESS,
                 Rgba::new(16, 185, 129, 30),
             ),
             UpdateState::Offline(_) => (
-                "Offline — Retry".to_owned(),
+                tr(lang, "Offline — Retry").to_owned(),
                 theme::TEXT_MUTED,
                 theme::SURFACE_CARD,
             ),
@@ -566,12 +593,21 @@ impl LauncherRenderer {
             c.draw_glow_left_bar(nav_x + 1, pill_y.round() as i32, nav_h, theme::ACCENT_CYAN);
         }
 
-        let items = [
-            (NavTab::Dashboard, HitId::NavDashboard, "Dashboard"),
-            (NavTab::Standalone, HitId::NavStandalone, "Standalone"),
-            (NavTab::Keybinds, HitId::NavKeybinds, "Keybinds"),
-            (NavTab::Settings, HitId::NavSettings, "Settings"),
-        ];
+        let lang = state.language;
+        let items: Vec<(NavTab, HitId, &str)> = if state.standalone_only {
+            vec![
+                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Injector")),
+                (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
+                (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
+            ]
+        } else {
+            vec![
+                (NavTab::Dashboard, HitId::NavDashboard, tr(lang, "Dashboard")),
+                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Standalone")),
+                (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
+                (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
+            ]
+        };
         for (idx, (tab, hit, label)) in items.iter().enumerate() {
             let iy = nav_top + idx as i32 * (nav_h + nav_gap);
             let rc = UiRect::new(nav_x, iy, nav_w, nav_h);
@@ -627,6 +663,75 @@ impl LauncherRenderer {
             }
         }
 
+        // Sidebar Discord Community Card (Issues & Custom Requests -> discord.gg/Uk9EzeqYr)
+        let disc_col = Rgba::new(88, 101, 242, 255); // Discord Blurple
+        let disc_rc = UiRect::new(12, BASE_H - 186, SIDEBAR_W - 24, 54);
+        state.hit_rects.push((disc_rc, HitId::BtnJoinDiscord));
+        let disc_hov = state.hover_id == HitId::BtnJoinDiscord;
+        let disc_prs = state.pressed_id == HitId::BtnJoinDiscord;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                disc_rc.x,
+                disc_rc.y,
+                disc_rc.w,
+                disc_rc.h,
+                theme::RADIUS_CONTROL,
+                if disc_prs {
+                    with_alpha(disc_col, 62)
+                } else if disc_hov {
+                    with_alpha(disc_col, 42)
+                } else {
+                    with_alpha(disc_col, 24)
+                },
+            );
+            c.stroke_rounded_rect(
+                disc_rc.x,
+                disc_rc.y,
+                disc_rc.w,
+                disc_rc.h,
+                theme::RADIUS_CONTROL,
+                if disc_hov || disc_prs {
+                    with_alpha(disc_col, 220)
+                } else {
+                    with_alpha(disc_col, 115)
+                },
+            );
+            c.fill_circle_aa(
+                (disc_rc.x + 12) as f32,
+                (disc_rc.y + 13) as f32,
+                2.6,
+                Rgba::new(138, 150, 255, 255),
+            );
+        }
+        self.draw_text(
+            disc_rc.x + 20,
+            disc_rc.y + 7,
+            disc_rc.x + disc_rc.w - 8,
+            FontRole::MonoBold,
+            9,
+            tr(lang, "DISCORD"),
+            Rgba::new(172, 180, 255, 255),
+        );
+        self.draw_text(
+            disc_rc.x + 10,
+            disc_rc.y + 19,
+            disc_rc.x + disc_rc.w - 6,
+            FontRole::UiBold,
+            12,
+            tr(lang, "Join Discord ↗"),
+            theme::TEXT_PRIMARY,
+        );
+        self.draw_text(
+            disc_rc.x + 10,
+            disc_rc.y + 36,
+            disc_rc.x + disc_rc.w - 6,
+            FontRole::UiReg,
+            10,
+            tr(lang, "Issues & Requests"),
+            theme::TEXT_SECONDARY,
+        );
+
         // Sidebar Creator & Support Card (Moiz Chouhan • buymeacoffee.com/m012)
         let sup_rc = UiRect::new(12, BASE_H - 124, SIDEBAR_W - 24, 62);
         state.hit_rects.push((sup_rc, HitId::BtnSupportCreator));
@@ -673,7 +778,7 @@ impl LauncherRenderer {
             sup_rc.x + sup_rc.w - 8,
             FontRole::MonoBold,
             9,
-            "CREATED BY",
+            tr(lang, "CREATED BY"),
             theme::TEXT_MUTED,
         );
         self.draw_text(
@@ -691,7 +796,7 @@ impl LauncherRenderer {
             sup_rc.x + sup_rc.w - 6,
             FontRole::MonoBold,
             10,
-            "★ Buy Me a Coffee ↗",
+            tr(lang, "★ Buy Me a Coffee ↗"),
             theme::SEMANTIC_WARNING,
         );
 
@@ -752,10 +857,10 @@ impl LauncherRenderer {
         self.draw_text(
             log_rc.x + 25,
             log_rc.y + 10,
-            log_rc.x + log_rc.w - 30,
+            log_rc.x + log_rc.w - 28,
             FontRole::UiMed,
             13,
-            "Activity Log",
+            tr(lang, "Activity Log"),
             if log_open {
                 theme::TEXT_PRIMARY
             } else {
@@ -810,6 +915,7 @@ impl LauncherRenderer {
     }
 
     fn draw_dashboard(&mut self, state: &mut LauncherState, draw_path_text: bool) {
+        let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2; // 576px
@@ -830,10 +936,10 @@ impl LauncherRenderer {
             cx + 250,
             FontRole::MonoBold,
             11,
-            "HARDWARE & AUTO-TUNE",
+            tr(lang, "HARDWARE & AUTO-TUNE"),
             theme::TEXT_MUTED,
         );
-        let tier_badge = format!("AUTO-TUNE  •  {}", state.hw.tuning_tier_label());
+        let tier_badge = i18n_setup::fmt_auto_tune_tier(lang, &state.hw.tuning_tier_label());
         let tbw = (self.measure(FontRole::MonoBold, 11, &tier_badge) + 18).min(320);
         let tbx = cx + cw - tbw - 14;
         {
@@ -889,9 +995,9 @@ impl LauncherRenderer {
             state.hw.display_w, state.hw.display_h, state.hw.display_hz
         );
         let stats = [
-            ("GPU", gpu_val.as_str(), theme::ACCENT_CYAN),
-            ("CPU & RAM", cpu_val.as_str(), theme::ACCENT_VIOLET),
-            ("DISPLAY", disp_val.as_str(), theme::ACCENT_MAGENTA),
+            (tr(lang, "GPU"), gpu_val.as_str(), theme::ACCENT_CYAN),
+            (tr(lang, "CPU & RAM"), cpu_val.as_str(), theme::ACCENT_VIOLET),
+            (tr(lang, "DISPLAY"), disp_val.as_str(), theme::ACCENT_MAGENTA),
         ];
         for (i, (lbl, val, dot)) in stats.iter().enumerate() {
             let px = cx + 16 + i as i32 * (pill_w + pill_gap);
@@ -939,13 +1045,13 @@ impl LauncherRenderer {
         } else {
             format!("{}x", state.hw.max_native_fg_mult())
         };
-        let plan_txt = format!(
-            "ACTIVE PLAN: {} + {} FG {}  •  {} VRAM  •  {}",
-            plan_up_str,
-            state.hw.recommended_frame_generator().to_ascii_uppercase(),
-            plan_fg_str,
+        let plan_txt = i18n_setup::fmt_active_plan(
+            lang,
+            &plan_up_str,
+            &state.hw.recommended_frame_generator().to_ascii_uppercase(),
+            &plan_fg_str,
             state.hw.recommended_alias_share().name(),
-            state.hw.recommended_console_hint()
+            state.hw.recommended_console_hint(),
         );
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -1030,20 +1136,29 @@ impl LauncherRenderer {
         self.draw_text(
             cx + 16,
             dz_y + 11,
-            cx + 240,
+            cx + 270,
             FontRole::MonoBold,
             11,
-            "LARP FOLDER (DRAG & DROP)",
+            tr(lang, "LARP FOLDER (DRAG & DROP)"),
             theme::TEXT_MUTED,
         );
         let (st_txt, st_col) = if state.path_valid {
             if state.already_installed {
-                ("✓ Valid Larp Folder • Ready to Update", theme::SEMANTIC_SUCCESS)
+                (
+                    tr(lang, "✓ Valid Larp Folder • Ready to Update"),
+                    theme::SEMANTIC_SUCCESS,
+                )
             } else {
-                ("✓ Valid Larp Folder • Ready to Install", theme::SEMANTIC_SUCCESS)
+                (
+                    tr(lang, "✓ Valid Larp Folder • Ready to Install"),
+                    theme::SEMANTIC_SUCCESS,
+                )
             }
         } else {
-            ("Select Larp folder containing bin\\larp.exe", theme::SEMANTIC_WARNING)
+            (
+                tr(lang, "Select Larp folder containing bin\\larp.exe"),
+                theme::SEMANTIC_WARNING,
+            )
         };
         self.draw_text_right(
             cx + cw - 16,
@@ -1079,7 +1194,7 @@ impl LauncherRenderer {
         state.hit_rects.push((browse_rc, HitId::BtnBrowse));
         self.draw_glass_button(
             browse_rc,
-            "Browse",
+            tr(lang, "Browse"),
             theme::ACCENT_CYAN,
             state.hover_id == HitId::BtnBrowse,
             state.pressed_id == HitId::BtnBrowse,
@@ -1092,11 +1207,20 @@ impl LauncherRenderer {
             FontRole::UiReg,
             11,
             if state.optiscaler_detected.is_some() {
-                "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu)."
+                tr(
+                    lang,
+                    "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu).",
+                )
             } else if state.mod_menu_only {
-                "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched)."
+                tr(
+                    lang,
+                    "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched).",
+                )
             } else {
-                "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini."
+                tr(
+                    lang,
+                    "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini.",
+                )
             },
             if state.optiscaler_detected.is_some() {
                 theme::ACCENT_CYAN
@@ -1162,9 +1286,9 @@ impl LauncherRenderer {
             c.stroke_rounded_rect(f4_pill_rc.x, f4_pill_rc.y, f4_pill_rc.w, f4_pill_rc.h, 11, brd);
         }
         let f4_pill_lbl = if state.mod_menu_only {
-            "✓ F4 Only"
+            tr(lang, "✓ F4 Only")
         } else {
-            "F4 Only: OFF"
+            tr(lang, "F4 Only: OFF")
         };
         let f4_lw = self.measure(FontRole::MonoBold, 10, f4_pill_lbl);
         self.draw_text(
@@ -1188,11 +1312,11 @@ impl LauncherRenderer {
             FontRole::MonoBold,
             11,
             if state.mod_menu_only {
-                "MOD MENU [F4] ONLY"
+                tr(lang, "MOD MENU [F4] ONLY")
             } else if state.preset_dirty {
-                "PERFORMANCE PRESET  •  UNSAVED"
+                tr(lang, "PERFORMANCE PRESET  •  UNSAVED")
             } else {
-                "PERFORMANCE PRESET"
+                tr(lang, "PERFORMANCE PRESET")
             },
             if state.mod_menu_only {
                 theme::ACCENT_CYAN
@@ -1235,7 +1359,7 @@ impl LauncherRenderer {
                 banner_rc.x + banner_rc.w - 8,
                 FontRole::UiBold,
                 11,
-                "Injects ONLY [F4] Trainer — skips Boost & INI",
+                tr(lang, "Injects ONLY [F4] Trainer — skips Boost & INI"),
                 theme::TEXT_PRIMARY,
             );
             self.draw_text(
@@ -1244,7 +1368,10 @@ impl LauncherRenderer {
                 cx + left_w - 12,
                 FontRole::UiReg,
                 10,
-                "Keeps [Insert] free for OptiScaler/ReShade • Click pill to switch",
+                tr(
+                    lang,
+                    "Keeps [Insert] free for OptiScaler/ReShade • Click pill to switch",
+                ),
                 theme::TEXT_MUTED,
             );
         } else {
@@ -1266,7 +1393,7 @@ impl LauncherRenderer {
             );
             self.draw_glass_button(
                 name_rc,
-                state.selected_preset.name(),
+                i18n_setup::preset_name(lang, state.selected_preset),
                 if state.preset_dirty {
                     theme::SEMANTIC_WARNING
                 } else {
@@ -1284,7 +1411,11 @@ impl LauncherRenderer {
             );
             self.draw_glass_button(
                 apply_rc,
-                if state.preset_dirty { "Apply*" } else { "Apply" },
+                if state.preset_dirty {
+                    tr(lang, "Apply*")
+                } else {
+                    tr(lang, "Apply")
+                },
                 if state.preset_dirty {
                     theme::SEMANTIC_WARNING
                 } else {
@@ -1293,7 +1424,7 @@ impl LauncherRenderer {
                 state.hover_id == HitId::BtnPresetApply,
                 state.pressed_id == HitId::BtnPresetApply,
             );
-            let summary = state.selected_preset.summary();
+            let summary = i18n_setup::preset_summary(lang, state.selected_preset);
             let sum_px = if self.measure(FontRole::UiReg, 11, summary) > left_w - 28 {
                 10
             } else {
@@ -1336,7 +1467,7 @@ impl LauncherRenderer {
             right_x + right_w - 14,
             FontRole::MonoBold,
             11,
-            "DIRECT LAUNCH",
+            tr(lang, "DIRECT LAUNCH"),
             theme::TEXT_MUTED,
         );
         let lx_rc = UiRect::new(right_x + 12, row3_y + 34, (right_w - 30) / 2, 32);
@@ -1371,7 +1502,7 @@ impl LauncherRenderer {
             right_x + right_w - 12,
             FontRole::UiReg,
             11,
-            "Or use series-x / s.cmd",
+            tr(lang, "Or use series-x / s.cmd"),
             theme::TEXT_MUTED,
         );
 
@@ -1422,6 +1553,7 @@ impl LauncherRenderer {
             }
             let dl_kind = state.download.kind;
             let is_fsr_dl = dl_kind == crate::ui_state::DownloadKind::AmdFsr240;
+            let is_amdnr_dl = dl_kind == crate::ui_state::DownloadKind::AmdnrLauncher;
             let is_self_upd = dl_kind == crate::ui_state::DownloadKind::M0SelfUpdate;
             let stage_title: String = if is_self_upd {
                 let tag = if state.self_update_tag.is_empty() {
@@ -1429,25 +1561,25 @@ impl LauncherRenderer {
                 } else {
                     state.self_update_tag.as_str()
                 };
-                if state.download.stage.eq_ignore_ascii_case("Applying") {
-                    format!("Swapping & Relaunching M0 Mod Menu {tag}...")
-                } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                    format!("Verifying SHA-256 & Signature for M0 {tag}...")
+                i18n_setup::fmt_self_upd_stage(lang, &state.download.stage, tag)
+            } else if is_amdnr_dl {
+                if state.download.stage.eq_ignore_ascii_case("Verifying") {
+                    tr(lang, "Verifying SHA-256 of Official AMDNR 0.3.5.8.30 Launcher...").to_owned()
                 } else {
-                    format!("Auto-Updating M0 Mod Menu to {tag}...")
+                    tr(lang, "Downloading Official AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)...").to_owned()
                 }
             } else if is_fsr_dl {
                 if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                    "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)...".to_owned()
+                    tr(lang, "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)...").to_owned()
                 } else {
-                    "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)...".to_owned()
+                    tr(lang, "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)...").to_owned()
                 }
             } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                "Verifying SHA-256 of Official NeuralScreen v2.7.0...".to_owned()
+                tr(lang, "Verifying SHA-256 of Official NeuralScreen v2.7.0...").to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                "SHA-256 Verified • Extracting 5 Native DLLs...".to_owned()
+                tr(lang, "SHA-256 Verified • Extracting 5 Native DLLs...").to_owned()
             } else {
-                "Downloading Official NeuralScreen v2.7.0 (DLSS 5)...".to_owned()
+                tr(lang, "Downloading Official NeuralScreen v2.7.0 (DLSS 5)...").to_owned()
             };
             self.draw_text(
                 cx + 34,
@@ -1473,6 +1605,8 @@ impl LauncherRenderer {
                 state.download.total_bytes as f64 / (1024.0 * 1024.0)
             } else if is_self_upd {
                 7.2
+            } else if is_amdnr_dl {
+                75.7
             } else if is_fsr_dl {
                 83.3
             } else {
@@ -1489,22 +1623,21 @@ impl LauncherRenderer {
                 theme::TEXT_SECONDARY,
             );
             let rate_txt = if is_self_upd && state.download.stage.eq_ignore_ascii_case("Applying") {
-                "Atomic Swap  •  Relaunching Updated M0 Setup...".to_owned()
+                tr(lang, "Atomic Swap  •  Relaunching Updated M0 Setup...").to_owned()
             } else if is_self_upd && state.download.stage.eq_ignore_ascii_case("Verifying") {
-                "Checking SHA256SUMS.txt  •  PE Marker Guard".to_owned()
+                tr(lang, "Checking SHA256SUMS.txt  •  PE Marker Guard").to_owned()
+            } else if is_amdnr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
+                tr(lang, "Checking Pinned SHA-256  •  3zwr1/AMD-NR---OptiScaler").to_owned()
             } else if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
-                "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\".to_owned()
+                tr(lang, "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\").to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0".to_owned()
+                tr(lang, "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0").to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\".to_owned()
+                tr(lang, "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\").to_owned()
             } else if state.download.speed_mbps > 0.05 {
-                format!(
-                    "{:.1} MB/s  •  ETA {}s",
-                    state.download.speed_mbps, state.download.eta_secs
-                )
+                i18n_setup::fmt_download_speed(lang, state.download.speed_mbps, state.download.eta_secs)
             } else {
-                "Connecting to GitHub CDN...".to_owned()
+                tr(lang, "Connecting to GitHub CDN...").to_owned()
             };
             self.draw_text_right(
                 cx + cw - 16,
@@ -1526,14 +1659,14 @@ impl LauncherRenderer {
             let pri_prs = state.pressed_id == HitId::BtnInstallPrimary;
             let pri_label = if state.mod_menu_only {
                 if state.already_installed {
-                    "UPDATE F4 MOD MENU ONLY"
+                    tr(lang, "UPDATE F4 MOD MENU ONLY")
                 } else {
-                    "INSTALL F4 MOD MENU ONLY"
+                    tr(lang, "INSTALL F4 MOD MENU ONLY")
                 }
             } else if state.already_installed {
-                "UPDATE M0 MOD MENU"
+                tr(lang, "UPDATE M0 MOD MENU")
             } else {
-                "INSTALL M0 MOD MENU"
+                tr(lang, "INSTALL M0 MOD MENU")
             };
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -1572,25 +1705,34 @@ impl LauncherRenderer {
 
             let (dl_lbl, dl_accent, foot_hint) = if state.hw.is_nvidia {
                 let (lbl, col) = if state.dlss5_ready {
-                    ("✓ DLSS 5 Ready", theme::SEMANTIC_SUCCESS)
+                    (tr(lang, "✓ DLSS 5 Ready"), theme::SEMANTIC_SUCCESS)
                 } else {
-                    ("Download DLSS 5", theme::ACCENT_CYAN)
+                    (tr(lang, "Download DLSS 5"), theme::ACCENT_CYAN)
                 };
                 (
                     lbl,
                     col,
-                    "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder.",
+                    tr(
+                        lang,
+                        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder.",
+                    ),
                 )
             } else {
                 let (lbl, col) = if state.fsr_latest_ready {
-                    ("✓ FSR 4.1.2 Ready", theme::SEMANTIC_SUCCESS)
+                    (tr(lang, "✓ FSR 4.1.2 Ready"), theme::SEMANTIC_SUCCESS)
                 } else {
-                    ("Download FSR 4.1.2", theme::ACCENT_CYAN)
+                    (tr(lang, "Download FSR 4.1.2"), theme::ACCENT_CYAN)
                 };
                 let hint = if state.amd_nr_backend.is_installed() {
-                    "AMD DLSS 5 detected! Coexists cleanly with M0 dxgi.dll. See Settings for AMDLSS5 / NeuralHub links."
+                    tr(
+                        lang,
+                        "AMD DLSS 5 detected! Coexists cleanly with M0. See Settings for AMDNR 0.3.5.8 / AMDLSS5 / NeuralHub.",
+                    )
                 } else {
-                    "1-click installs AMD FSR 4.1.2 + FG 4.0.2 (RX 9000/7000/6000). See Settings for AMDLSS5 & NeuralHub."
+                    tr(
+                        lang,
+                        "1-click installs FSR 4.1.2 + FG 4.0.2 (RX 9000/7000/6000). See Settings for AMDNR 0.3.5.8 & AMDLSS5.",
+                    )
                 };
                 (lbl, col, hint)
             };
@@ -1612,7 +1754,10 @@ impl LauncherRenderer {
                 )
             } else if state.mod_menu_only {
                 (
-                    "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini).",
+                    tr(
+                        lang,
+                        "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini).",
+                    ),
                     theme::ACCENT_CYAN,
                 )
             } else {
@@ -1631,6 +1776,7 @@ impl LauncherRenderer {
     }
 
     fn draw_standalone(&mut self, state: &mut LauncherState) {
+        let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2; // 576px
@@ -1641,7 +1787,11 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::Title,
             18,
-            "Standalone Universal Injector",
+            if state.standalone_only {
+                tr(lang, "Universal GTA VI Trainer Injector")
+            } else {
+                tr(lang, "Standalone Universal Injector")
+            },
             theme::TEXT_PRIMARY,
         );
         self.draw_text(
@@ -1650,7 +1800,10 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::UiReg,
             12,
-            "Live-inject [F4] Mod Menu into ANY port (Larp, Darner, Clancy, Victory) — zero dxgi.dll edits.",
+            tr(
+                lang,
+                "Live-inject [F4] Mod Menu into Victory, Foxhunter, Darner, Vodka, Larp & any GTA VI PC port.",
+            ),
             theme::TEXT_MUTED,
         );
 
@@ -1681,26 +1834,25 @@ impl LauncherRenderer {
         self.draw_text(
             cx + 16,
             proc_y + 12,
-            cx + 290,
+            cx + 310,
             FontRole::MonoBold,
             11,
-            "TARGET PROCESS  •  ALL PORTS",
+            tr(lang, "TARGET PROCESS  •  ALL GTA VI PC PORTS"),
             theme::TEXT_MUTED,
         );
         let scan_rc = UiRect::new(cx + cw - 86, proc_y + 7, 72, 22);
         state.hit_rects.push((scan_rc, HitId::BtnScanProcesses));
         self.draw_glass_button(
             scan_rc,
-            "Refresh",
+            tr(lang, "Refresh"),
             theme::ACCENT_CYAN,
             state.hover_id == HitId::BtnScanProcesses,
             state.pressed_id == HitId::BtnScanProcesses,
         );
         let status_txt = if has_target {
-            let n = state.standalone_procs.len();
-            format!("● {n} Target{}", if n == 1 { "" } else { "s" })
+            i18n_setup::fmt_targets_found(lang, state.standalone_procs.len())
         } else {
-            "○ Waiting for game".to_owned()
+            tr(lang, "○ Waiting for game").to_owned()
         };
         self.draw_text_right(
             scan_rc.x - 10,
@@ -1738,7 +1890,10 @@ impl LauncherRenderer {
                     theme::BORDER_SUBTLE,
                 );
             }
-            let l1 = "Launch Larp, Darner, Clancy, Victory, or any GTA VI port...";
+            let l1 = tr(
+                lang,
+                "Launch Victory, Foxhunter, Darner, Vodka, Larp, or any GTA VI PC port...",
+            );
             let w1 = self.measure(FontRole::UiBold, 13, l1);
             self.draw_text(
                 empty_rc.x + ((empty_rc.w - w1) / 2).max(12),
@@ -1749,7 +1904,10 @@ impl LauncherRenderer {
                 l1,
                 theme::TEXT_SECONDARY,
             );
-            let l2 = "Auto-detects any running port every 1.5s — or turn on Show All DX12 Apps below.";
+            let l2 = tr(
+                lang,
+                "Auto-detects any running port every 1.5s — or turn on Show All DX12 Apps below.",
+            );
             let w2 = self.measure(FontRole::UiReg, 11, l2);
             self.draw_text(
                 empty_rc.x + ((empty_rc.w - w2) / 2).max(12),
@@ -1775,10 +1933,13 @@ impl LauncherRenderer {
                 let selected = proc_info.pid == sel_pid;
                 let hovered = state.hover_id == hit;
                 let tag_col = match proc_info.port_tag {
+                    "VICTORY" => theme::SEMANTIC_WARNING,
+                    "FOXHUNTER" => Rgba::new(251, 146, 60, 255),
                     "DARNER" => theme::ACCENT_CYAN,
+                    "VODKA" => Rgba::new(56, 189, 248, 255),
                     "LARP" => theme::ACCENT_VIOLET,
+                    "CLANCY" => theme::SEMANTIC_SUCCESS,
                     "GTA VI" | "GTA VI PORT" => theme::ACCENT_MAGENTA,
-                    "CLANCY" | "VICTORY" => theme::SEMANTIC_WARNING,
                     _ => theme::TEXT_SECONDARY,
                 };
                 {
@@ -1877,13 +2038,13 @@ impl LauncherRenderer {
                     tag_col,
                 );
                 let (st_lbl, st_col) = if proc_info.already_injected {
-                    ("✓ INJECTED", theme::SEMANTIC_SUCCESS)
+                    (tr(lang, "✓ INJECTED"), theme::SEMANTIC_SUCCESS)
                 } else if proc_info.access_denied {
-                    ("ADMIN REQ", theme::SEMANTIC_WARNING)
+                    (tr(lang, "ADMIN REQ"), theme::SEMANTIC_WARNING)
                 } else if !proc_info.has_dx12 {
-                    ("STARTING...", theme::TEXT_MUTED)
+                    (tr(lang, "STARTING..."), theme::TEXT_MUTED)
                 } else {
-                    ("READY", theme::ACCENT_CYAN)
+                    (tr(lang, "READY"), theme::ACCENT_CYAN)
                 };
                 self.draw_text_right(
                     row_rc.x + row_rc.w - 12,
@@ -1907,14 +2068,14 @@ impl LauncherRenderer {
             (
                 auto_rc,
                 HitId::ToggleAutoInject,
-                "Auto-Inject when game starts",
+                tr(lang, "Auto-Inject when game starts"),
                 state.toggle_auto_inj_t,
                 theme::SEMANTIC_SUCCESS,
             ),
             (
                 allp_rc,
                 HitId::ToggleShowAllProcs,
-                "Show all running DX12 apps",
+                tr(lang, "Show all running DX12 apps"),
                 state.toggle_all_procs_t,
                 theme::ACCENT_CYAN,
             ),
@@ -1952,7 +2113,7 @@ impl LauncherRenderer {
             cx + 360,
             FontRole::MonoBold,
             11,
-            "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY",
+            tr(lang, "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY"),
             theme::TEXT_MUTED,
         );
         self.draw_text_right(
@@ -1962,9 +2123,9 @@ impl LauncherRenderer {
             FontRole::MonoBold,
             10,
             if state.custom_dll_path.is_some() {
-                "CUSTOM DLL"
+                tr(lang, "CUSTOM DLL")
             } else {
-                "BUILT-IN [F4] ONLY"
+                tr(lang, "BUILT-IN [F4] ONLY")
             },
             if state.custom_dll_path.is_some() {
                 theme::ACCENT_MAGENTA
@@ -2005,10 +2166,13 @@ impl LauncherRenderer {
         }
         let pay_desc = if let Some(ref p) = state.custom_dll_path {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("custom.dll");
-            format!("Custom x64 Mod DLL: {name}  ({})", p.display())
+            i18n_setup::fmt_custom_dll_desc(lang, name, &p.display().to_string())
         } else {
-            "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)"
-                .to_owned()
+            tr(
+                lang,
+                "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)",
+            )
+            .to_owned()
         };
         let well_text_max = if state.custom_dll_path.is_some() {
             well_rc.x + well_rc.w - 94
@@ -2029,7 +2193,7 @@ impl LauncherRenderer {
             state.hit_rects.push((clr_rc, HitId::BtnClearCustomDll));
             self.draw_glass_button(
                 clr_rc,
-                "Use M0",
+                tr(lang, "Use M0"),
                 theme::ACCENT_CYAN,
                 state.hover_id == HitId::BtnClearCustomDll,
                 state.pressed_id == HitId::BtnClearCustomDll,
@@ -2045,14 +2209,14 @@ impl LauncherRenderer {
         state.hit_rects.push((export_rc, HitId::BtnExportStandalone));
         self.draw_glass_button(
             custom_rc,
-            "Pick Custom .dll / .asi Mod",
+            tr(lang, "Pick Custom .dll / .asi Mod"),
             theme::ACCENT_VIOLET,
             state.hover_id == HitId::BtnBrowseCustomDll,
             state.pressed_id == HitId::BtnBrowseCustomDll,
         );
         self.draw_glass_button(
             export_rc,
-            "Export M0ModMenu.dll to Port mods\\",
+            tr(lang, "Export M0ModMenu.dll to Port mods\\"),
             theme::ACCENT_CYAN,
             state.hover_id == HitId::BtnExportStandalone,
             state.pressed_id == HitId::BtnExportStandalone,
@@ -2075,14 +2239,14 @@ impl LauncherRenderer {
                     .and_then(|n| n.to_str())
                     .unwrap_or("DLL")
                     .to_ascii_uppercase();
-                format!("INJECT {dname} INTO {exe_up}")
+                i18n_setup::fmt_inject_custom(lang, &dname, &exe_up)
             } else if target.already_injected {
-                format!("✓ ALREADY INJECTED IN {exe_up}  (CLICK TO VERIFY)")
+                i18n_setup::fmt_already_injected(lang, &exe_up)
             } else {
-                format!("INJECT M0 [F4] INTO {exe_up}")
+                i18n_setup::fmt_inject_m0(lang, &exe_up)
             }
         } else {
-            "WAITING FOR LARP / DARNER / GTA VI  (CLICK TO SCAN)".to_owned()
+            tr(lang, "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)").to_owned()
         };
 
         {
@@ -2144,7 +2308,10 @@ impl LauncherRenderer {
             )
         } else {
             (
-                "Works with Larp, Darner, Clancy, Victory & future GTA VI ports. Keeps [Insert] & dxgi.dll untouched.",
+                tr(
+                    lang,
+                    "Works on Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits.",
+                ),
                 theme::TEXT_MUTED,
             )
         };
@@ -2160,6 +2327,7 @@ impl LauncherRenderer {
     }
 
     fn draw_keybinds(&mut self, state: &mut LauncherState) {
+        let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2;
@@ -2170,7 +2338,7 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::Title,
             18,
-            "Hotkey Matrix",
+            tr(lang, "Hotkey Matrix"),
             theme::TEXT_PRIMARY,
         );
         self.draw_text(
@@ -2179,7 +2347,10 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::UiReg,
             13,
-            "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini.",
+            tr(
+                lang,
+                "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini.",
+            ),
             theme::TEXT_MUTED,
         );
 
@@ -2191,12 +2362,14 @@ impl LauncherRenderer {
             (
                 1u8,
                 HitId::KeyCardMenu,
-                "M0 BOOST MENU",
+                tr(lang, "M0 BOOST MENU"),
                 vk_display_name(state.open_vk),
-                if state.mod_menu_only {
-                    "Disabled (F4-Only Mode)"
+                if state.standalone_only {
+                    tr(lang, "Disabled (Standalone Mode)")
+                } else if state.mod_menu_only {
+                    tr(lang, "Disabled (F4-Only Mode)")
                 } else {
-                    "Open / close Boost overlay"
+                    tr(lang, "Open / close Boost overlay")
                 },
                 if state.mod_menu_only {
                     theme::TEXT_MUTED
@@ -2207,17 +2380,17 @@ impl LauncherRenderer {
             (
                 2u8,
                 HitId::KeyCardTrainer,
-                "GTA VI TRAINER",
+                tr(lang, "GTA VI TRAINER"),
                 vk_display_name(state.trainer_vk),
-                "Open Trainer & Swap",
+                tr(lang, "Open Trainer & Swap"),
                 theme::ACCENT_VIOLET,
             ),
             (
                 3u8,
                 HitId::KeyCardWaypoint,
-                "WAYPOINT TP",
+                tr(lang, "WAYPOINT TP"),
                 vk_display_name(state.waypoint_vk),
-                "Instant map teleport",
+                tr(lang, "Instant map teleport"),
                 theme::ACCENT_MAGENTA,
             ),
         ];
@@ -2296,7 +2469,11 @@ impl LauncherRenderer {
                 title,
                 theme::TEXT_MUTED,
             );
-            let cap_txt = if capturing { "Press any key..." } else { key_name };
+            let cap_txt = if capturing {
+                tr(lang, "Press any key...")
+            } else {
+                key_name
+            };
             let cap_px = if capturing { 13 } else { 18 };
             let cap_role = if capturing {
                 FontRole::UiBold
@@ -2358,7 +2535,7 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::UiBold,
             13,
-            "Built-In Hotkey Conflict Guard",
+            tr(lang, "Built-In Hotkey Conflict Guard"),
             Rgba::new(253, 224, 138, 255),
         );
         self.draw_text(
@@ -2367,7 +2544,10 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::UiReg,
             12,
-            "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture.",
+            tr(
+                lang,
+                "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture.",
+            ),
             theme::TEXT_SECONDARY,
         );
         self.draw_text(
@@ -2376,7 +2556,10 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::UiReg,
             12,
-            "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer.",
+            tr(
+                lang,
+                "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer.",
+            ),
             theme::TEXT_MUTED,
         );
 
@@ -2429,9 +2612,11 @@ impl LauncherRenderer {
             FontRole::UiBold,
             13,
             if state.keys_dirty {
-                "Unsaved hotkey changes — click Save Keys to apply"
+                tr(lang, "Unsaved hotkey changes — click Save Keys to apply")
+            } else if state.standalone_only {
+                tr(lang, "Hotkeys synced with Standalone M0Config.ini")
             } else {
-                "Hotkeys synced with M0Config.ini"
+                tr(lang, "Hotkeys synced with M0Config.ini")
             },
             if state.keys_dirty {
                 theme::TEXT_PRIMARY
@@ -2441,7 +2626,11 @@ impl LauncherRenderer {
         );
         self.draw_glass_button(
             save_rc,
-            if state.keys_dirty { "Save Keys *" } else { "Save Keys" },
+            if state.keys_dirty {
+                tr(lang, "Save Keys *")
+            } else {
+                tr(lang, "Save Keys")
+            },
             theme::SEMANTIC_SUCCESS,
             state.hover_id == HitId::BtnSaveKeys,
             state.pressed_id == HitId::BtnSaveKeys,
@@ -2451,6 +2640,7 @@ impl LauncherRenderer {
     fn draw_settings(&mut self, state: &mut LauncherState) {
         use m0_mod_menu::config::Language;
 
+        let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2;
@@ -2461,7 +2651,7 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::Title,
             18,
-            "Settings & Maintenance",
+            tr(lang, "Settings & Maintenance"),
             theme::TEXT_PRIMARY,
         );
         self.draw_text(
@@ -2470,24 +2660,36 @@ impl LauncherRenderer {
             cx + cw,
             FontRole::UiReg,
             12,
-            "Choose in-game language, manage GitHub auto-updates, config behavior, and clean uninstallation.",
+            if state.standalone_only {
+                tr(
+                    lang,
+                    "Choose injector & in-game language, GitHub auto-updates, and standalone bundle maintenance.",
+                )
+            } else {
+                tr(
+                    lang,
+                    "Choose launcher & in-game language, manage GitHub auto-updates, config behavior, and uninstallation.",
+                )
+            },
             theme::TEXT_MUTED,
         );
 
-        // Preferences Card: Language Selector (3 pills) + 4 custom animated Toggle Switches
+        // Preferences Card: Language Selector (3 pills) + Toggle Switches
         let pref_y = 108;
-        let pref_h = 198;
+        let pref_h = if state.standalone_only { 120 } else { 198 };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
             c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
             c.fill_rect(cx + 16, pref_y + 42, cw - 32, 1, theme::BORDER_SUBTLE);
             c.fill_rect(cx + 16, pref_y + 81, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 120, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 159, cw - 32, 1, theme::BORDER_SUBTLE);
+            if !state.standalone_only {
+                c.fill_rect(cx + 16, pref_y + 120, cw - 32, 1, theme::BORDER_SUBTLE);
+                c.fill_rect(cx + 16, pref_y + 159, cw - 32, 1, theme::BORDER_SUBTLE);
+            }
         }
 
-        // Row 0: In-Game UI Language (English | Türkçe | 简体中文)
+        // Row 0: Launcher + In-Game UI Language (English | Türkçe | 简体中文)
         let lang_row_y = pref_y + 4;
         self.draw_text(
             cx + 18,
@@ -2495,7 +2697,7 @@ impl LauncherRenderer {
             cx + cw - 270,
             FontRole::UiBold,
             12,
-            "In-Game UI Language / Dil / 语言",
+            "UI Language / Dil / 界面语言",
             theme::TEXT_PRIMARY,
         );
         self.draw_text(
@@ -2504,7 +2706,7 @@ impl LauncherRenderer {
             cx + cw - 270,
             FontRole::UiReg,
             11,
-            "Saved to M0Config.ini (also live in F4 & Insert).",
+            tr(lang, "Applies instantly to Launcher & in-game [F4] / [Insert]."),
             theme::TEXT_MUTED,
         );
         let pill_w = 78;
@@ -2565,6 +2767,142 @@ impl LauncherRenderer {
             self.draw_text(tx, prc.y + 6, prc.x + prc.w - 3, FontRole::UiBold, 11, &lbl, txt_col);
         }
 
+        if state.standalone_only {
+            let row1_rc = UiRect::new(cx + 8, pref_y + 44, cw - 16, 36);
+            let row2_rc = UiRect::new(cx + 8, pref_y + 83, cw - 16, 35);
+            state.hit_rects.push((row1_rc, HitId::ToggleAutoUpdate));
+            state.hit_rects.push((row2_rc, HitId::ToggleAutoInstall));
+            for (rc, hit, title, desc, anim_t, on_col) in [
+                (
+                    row1_rc,
+                    HitId::ToggleAutoUpdate,
+                    tr(lang, "Auto-check GitHub for updates on launch"),
+                    tr(
+                        lang,
+                        "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
+                    ),
+                    state.toggle_upd_t,
+                    theme::SEMANTIC_SUCCESS,
+                ),
+                (
+                    row2_rc,
+                    HitId::ToggleAutoInstall,
+                    tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"),
+                    tr(
+                        lang,
+                        "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
+                    ),
+                    state.toggle_auto_inst_t,
+                    theme::ACCENT_CYAN,
+                ),
+            ] {
+                if state.hover_id == hit {
+                    let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                    c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 8, Rgba::new(255, 255, 255, 8));
+                }
+                self.draw_text(
+                    rc.x + 10,
+                    rc.y + 2,
+                    rc.x + rc.w - 72,
+                    FontRole::UiBold,
+                    12,
+                    title,
+                    theme::TEXT_PRIMARY,
+                );
+                self.draw_text(
+                    rc.x + 10,
+                    rc.y + 18,
+                    rc.x + rc.w - 72,
+                    FontRole::UiReg,
+                    11,
+                    desc,
+                    theme::TEXT_MUTED,
+                );
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 7, 44, 21, anim_t, on_col, 1.0);
+            }
+
+            // Universal GTA VI PC Port Compatibility & Staged Bundle Card
+            let info_y = 240;
+            let info_h = 132;
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
+                c.stroke_rounded_rect(
+                    cx,
+                    info_y,
+                    cw,
+                    info_h,
+                    theme::RADIUS_CARD,
+                    with_alpha(theme::ACCENT_CYAN, 90),
+                );
+            }
+            self.draw_text(
+                cx + 16,
+                info_y + 12,
+                cx + 360,
+                FontRole::MonoBold,
+                11,
+                tr(lang, "UNIVERSAL GTA VI PC PORT COMPATIBILITY"),
+                theme::TEXT_MUTED,
+            );
+            self.draw_text_right(
+                cx + cw - 16,
+                info_y + 12,
+                cx + 350,
+                FontRole::MonoBold,
+                10,
+                tr(lang, "ZERO DXGI.DLL PROXY"),
+                theme::ACCENT_CYAN,
+            );
+            self.draw_text(
+                cx + 16,
+                info_y + 34,
+                cx + cw - 16,
+                FontRole::UiMed,
+                12,
+                tr(
+                    lang,
+                    "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port.",
+                ),
+                theme::TEXT_PRIMARY,
+            );
+            let stage_dir_s = crate::ops::standalone_stage_dir().display().to_string();
+            let cfg_display = format!("Bundle: {stage_dir_s}");
+            self.draw_text(
+                cx + 16,
+                info_y + 58,
+                cx + cw - 16,
+                FontRole::MonoReg,
+                11,
+                &cfg_display,
+                theme::TEXT_MUTED,
+            );
+            let b_y = info_y + 84;
+            let b_w = (cw - 32 - 12) / 2;
+            let open_rc = UiRect::new(cx + 16, b_y, b_w, 34);
+            let clean_rc = UiRect::new(cx + 16 + b_w + 12, b_y, b_w, 34);
+            state.hit_rects.push((open_rc, HitId::BtnOpenStandaloneDir));
+            state
+                .hit_rects
+                .push((clean_rc, HitId::BtnCleanStandaloneCache));
+            self.draw_glass_button(
+                open_rc,
+                tr(lang, "Open Bundle Folder"),
+                theme::ACCENT_CYAN,
+                state.hover_id == HitId::BtnOpenStandaloneDir,
+                state.pressed_id == HitId::BtnOpenStandaloneDir,
+            );
+            self.draw_glass_button(
+                clean_rc,
+                tr(lang, "Clean Staged Cache"),
+                theme::SEMANTIC_WARNING,
+                state.hover_id == HitId::BtnCleanStandaloneCache,
+                state.pressed_id == HitId::BtnCleanStandaloneCache,
+            );
+            return;
+        }
+
         let row1_rc = UiRect::new(cx + 8, pref_y + 44, cw - 16, 36);
         let row2_rc = UiRect::new(cx + 8, pref_y + 83, cw - 16, 36);
         let row3_rc = UiRect::new(cx + 8, pref_y + 122, cw - 16, 36);
@@ -2578,32 +2916,44 @@ impl LauncherRenderer {
             (
                 row1_rc,
                 HitId::ToggleModMenuOnly,
-                "Only inject [F4] Mod Menu (Trainer Only)",
-                "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free.",
+                tr(lang, "Only inject [F4] Mod Menu (Trainer Only)"),
+                tr(
+                    lang,
+                    "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free.",
+                ),
                 state.toggle_mod_only_t,
                 theme::ACCENT_CYAN,
             ),
             (
                 row2_rc,
                 HitId::ToggleAutoUpdate,
-                "Auto-check GitHub for updates on launch",
-                "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
+                tr(lang, "Auto-check GitHub for updates on launch"),
+                tr(
+                    lang,
+                    "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
+                ),
                 state.toggle_upd_t,
                 theme::SEMANTIC_SUCCESS,
             ),
             (
                 row3_rc,
                 HitId::ToggleAutoInstall,
-                "Auto-download & install M0 updates (SHA-256 verified)",
-                "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
+                tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"),
+                tr(
+                    lang,
+                    "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
+                ),
                 state.toggle_auto_inst_t,
                 theme::ACCENT_CYAN,
             ),
             (
                 row4_rc,
                 HitId::TogglePurge,
-                "Delete saved M0ModMenu settings when uninstalling",
-                "Also removes M0Config.ini, saved slots, and Protagonist Swap settings.",
+                tr(lang, "Delete saved M0ModMenu settings when uninstalling"),
+                tr(
+                    lang,
+                    "Also removes M0Config.ini, saved slots, and Protagonist Swap settings.",
+                ),
                 state.toggle_purge_t,
                 theme::SEMANTIC_WARNING,
             ),
@@ -2645,10 +2995,10 @@ impl LauncherRenderer {
         self.draw_text(
             cx + 16,
             info_y + 9,
-            cx + 300,
+            cx + 340,
             FontRole::MonoBold,
             11,
-            "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS",
+            tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"),
             theme::TEXT_MUTED,
         );
         let amd_badge_txt = if state.amd_nr_backend.is_installed() {
@@ -2656,7 +3006,7 @@ impl LauncherRenderer {
         } else if state.fsr_latest_ready {
             "✓ FSR 4.1.2 + FG 4.0.2".to_owned()
         } else {
-            "SDK 2.4.0 (MIT Signed)".to_owned()
+            tr(lang, "SDK 2.4.0 (MIT Signed)").to_owned()
         };
         self.draw_text_right(
             cx + cw - 16,
@@ -2672,9 +3022,9 @@ impl LauncherRenderer {
             },
         );
         let cfg_display = if state.larp_path_text.is_empty() {
-            "Config: (Select a Larp folder on Dashboard first)".to_owned()
+            tr(lang, "Config: (Select a Larp folder on Dashboard first)").to_owned()
         } else {
-            format!("Config: {}\\M0ModMenu\\M0Config.ini", state.larp_path_text.trim_end_matches('\\'))
+            i18n_setup::fmt_config_path(lang, &state.larp_path_text)
         };
         self.draw_text(
             cx + 16,
@@ -2687,21 +3037,25 @@ impl LauncherRenderer {
         );
         let btn_y = info_y + 45;
         let btn_h = 30;
-        let fsr_w = 216;
         let gap = 8;
-        let link_w = (cw - 32 - fsr_w - gap * 2) / 2;
+        let fsr_w = 138;
+        let amdnr_w = 150;
+        let amdlss_w = 112;
+        let nh_w = (cw - 32 - fsr_w - amdnr_w - amdlss_w - gap * 3).max(96);
         let fsr_rc = UiRect::new(cx + 16, btn_y, fsr_w, btn_h);
-        let amdlss_rc = UiRect::new(fsr_rc.x + fsr_w + gap, btn_y, link_w, btn_h);
-        let nh_rc = UiRect::new(amdlss_rc.x + link_w + gap, btn_y, link_w, btn_h);
+        let amdnr_rc = UiRect::new(fsr_rc.x + fsr_w + gap, btn_y, amdnr_w, btn_h);
+        let amdlss_rc = UiRect::new(amdnr_rc.x + amdnr_w + gap, btn_y, amdlss_w, btn_h);
+        let nh_rc = UiRect::new(amdlss_rc.x + amdlss_w + gap, btn_y, nh_w, btn_h);
         state.hit_rects.push((fsr_rc, HitId::BtnInstallFsr));
+        state.hit_rects.push((amdnr_rc, HitId::BtnInstallAmdnr));
         state.hit_rects.push((amdlss_rc, HitId::BtnOpenAmdlss5));
         state.hit_rects.push((nh_rc, HitId::BtnOpenNeuralHub));
         self.draw_glass_button(
             fsr_rc,
             if state.fsr_latest_ready {
-                "✓ Update FSR 4.1.2"
+                "✓ FSR 4.1.2"
             } else {
-                "Install FSR 4.1.2 (SDK 2.4)"
+                tr(lang, "Install FSR 4.1.2")
             },
             if state.fsr_latest_ready {
                 theme::SEMANTIC_SUCCESS
@@ -2712,15 +3066,32 @@ impl LauncherRenderer {
             state.pressed_id == HitId::BtnInstallFsr,
         );
         self.draw_glass_button(
+            amdnr_rc,
+            if state.amdnr_launcher_ready {
+                tr(lang, "▶ Launch AMDNR")
+            } else {
+                tr(lang, "AMDNR 0.3.5.8 ↓")
+            },
+            if state.amd_nr_backend == m0_mod_menu::amd_support::AmdNeuralBackend::AmdnrOptiScaler
+                || state.amdnr_launcher_ready
+            {
+                theme::SEMANTIC_SUCCESS
+            } else {
+                theme::ACCENT_CYAN
+            },
+            state.hover_id == HitId::BtnInstallAmdnr,
+            state.pressed_id == HitId::BtnInstallAmdnr,
+        );
+        self.draw_glass_button(
             amdlss_rc,
-            "AMDLSS5 2.5 ↗",
+            "AMDLSS5 ↗",
             theme::ACCENT_VIOLET,
             state.hover_id == HitId::BtnOpenAmdlss5,
             state.pressed_id == HitId::BtnOpenAmdlss5,
         );
         self.draw_glass_button(
             nh_rc,
-            "NeuralHub 0.9 ↗",
+            "NeuralHub ↗",
             theme::ACCENT_MAGENTA,
             state.hover_id == HitId::BtnOpenNeuralHub,
             state.pressed_id == HitId::BtnOpenNeuralHub,
@@ -2757,7 +3128,7 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::MonoBold,
             12,
-            "DANGER ZONE",
+            tr(lang, "DANGER ZONE"),
             theme::SEMANTIC_DANGER,
         );
         self.draw_text(
@@ -2766,7 +3137,10 @@ impl LauncherRenderer {
             cx + cw - 16,
             FontRole::UiReg,
             12,
-            "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll.",
+            tr(
+                lang,
+                "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll.",
+            ),
             theme::TEXT_SECONDARY,
         );
         self.draw_text(
@@ -2776,15 +3150,15 @@ impl LauncherRenderer {
             FontRole::UiReg,
             11,
             if state.purge_on_uninstall {
-                "Purge ON: saved M0ModMenu settings will also be deleted."
+                tr(lang, "Purge ON: saved M0ModMenu settings will also be deleted.")
             } else {
-                "Purge OFF: your saved M0Config.ini & presets will be kept."
+                tr(lang, "Purge OFF: your saved M0Config.ini & presets will be kept.")
             },
             theme::TEXT_MUTED,
         );
         self.draw_glass_button(
             uninst_rc,
-            "Uninstall M0",
+            tr(lang, "Uninstall M0"),
             theme::SEMANTIC_DANGER,
             state.hover_id == HitId::BtnDangerUninstall,
             state.pressed_id == HitId::BtnDangerUninstall,
@@ -2792,6 +3166,7 @@ impl LauncherRenderer {
     }
 
     fn draw_activity_drawer(&mut self, state: &mut LauncherState) {
+        let lang = state.language;
         let t = state.drawer_t.clamp(0.0, 1.0);
         let dh = ((DRAWER_MAX_H as f32) * t).round() as i32;
         if dh < 12 {
@@ -2820,13 +3195,17 @@ impl LauncherRenderer {
             dx + 220,
             FontRole::MonoBold,
             11,
-            "ACTIVITY LOG  •  CONSOLE",
+            tr(lang, "ACTIVITY LOG  •  CONSOLE"),
             theme::ACCENT_CYAN,
         );
         let copied = state.copied_log_until.is_some();
         self.draw_glass_button(
             copy_rc,
-            if copied { "✓ Copied!" } else { "Copy Log" },
+            if copied {
+                tr(lang, "✓ Copied!")
+            } else {
+                tr(lang, "Copy Log")
+            },
             if copied {
                 theme::SEMANTIC_SUCCESS
             } else {
@@ -2898,6 +3277,7 @@ impl LauncherRenderer {
     }
 
     fn draw_uninstall_modal(&mut self, state: &mut LauncherState) {
+        let lang = state.language;
         let a = state.modal_t.clamp(0.0, 1.0);
         let mw = 420;
         let mh = 200;
@@ -2955,7 +3335,7 @@ impl LauncherRenderer {
             mx + mw - 16,
             FontRole::Title,
             16,
-            "Uninstall M0 Mod Menu?",
+            tr(lang, "Uninstall M0 Mod Menu?"),
             scale_alpha(theme::TEXT_PRIMARY, a),
         );
         self.draw_text(
@@ -2964,7 +3344,7 @@ impl LauncherRenderer {
             mx + mw - 20,
             FontRole::UiReg,
             13,
-            "This removes dxgi.dll from Larp\\bin and restores any",
+            tr(lang, "This removes dxgi.dll from Larp\\bin and restores any"),
             scale_alpha(theme::TEXT_SECONDARY, a),
         );
         self.draw_text(
@@ -2973,7 +3353,7 @@ impl LauncherRenderer {
             mx + mw - 20,
             FontRole::UiReg,
             13,
-            "chained third-party overlay automatically.",
+            tr(lang, "chained third-party overlay automatically."),
             scale_alpha(theme::TEXT_SECONDARY, a),
         );
         self.draw_text(
@@ -2983,9 +3363,9 @@ impl LauncherRenderer {
             FontRole::MonoBold,
             11,
             if state.purge_on_uninstall {
-                "PURGE ENABLED: Saved M0Config.ini & slots will be deleted."
+                tr(lang, "PURGE ENABLED: Saved M0Config.ini & slots will be deleted.")
             } else {
-                "Saved M0Config.ini & presets will be preserved."
+                tr(lang, "Saved M0Config.ini & presets will be preserved.")
             },
             scale_alpha(
                 if state.purge_on_uninstall {
@@ -2998,14 +3378,14 @@ impl LauncherRenderer {
         );
         self.draw_glass_button(
             cancel_rc,
-            "Cancel",
+            tr(lang, "Cancel"),
             theme::TEXT_SECONDARY,
             state.hover_id == HitId::ModalCancelUninstall,
             state.pressed_id == HitId::ModalCancelUninstall,
         );
         self.draw_glass_button(
             confirm_rc,
-            "Yes, Uninstall",
+            tr(lang, "Yes, Uninstall"),
             theme::SEMANTIC_DANGER,
             state.hover_id == HitId::ModalConfirmUninstall,
             state.pressed_id == HitId::ModalConfirmUninstall,
@@ -3042,8 +3422,12 @@ impl LauncherRenderer {
             c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, bg);
             c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, border);
         }
-        let px = if rc.h <= 26 { 11 } else { 13 };
-        let tw = self.measure(FontRole::UiBold, px, label);
+        let mut px = if rc.h <= 26 { 11 } else { 13 };
+        let mut tw = self.measure(FontRole::UiBold, px, label);
+        while px > 10 && tw > rc.w - 10 {
+            px -= 1;
+            tw = self.measure(FontRole::UiBold, px, label);
+        }
         self.draw_text(
             rc.x + ((rc.w - tw) / 2).max(4),
             rc.y + (rc.h - px) / 2 - 2,

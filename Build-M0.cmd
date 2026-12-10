@@ -18,7 +18,7 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v1.7.4 - Building Core DLL, Tests, and Native Setup EXE
+echo  M0 Mod Menu v1.7.5 - Building Core DLL, Setup EXE, and Standalone Injector
 echo ============================================================================
 echo.
 
@@ -31,7 +31,7 @@ cargo build --release -p m0-dxgi-proxy
 if errorlevel 1 exit /b 1
 
 echo.
-echo [M0] Testing and building M0-Mod-Menu-Setup.exe...
+echo [M0] Testing and building M0-Mod-Menu-Setup.exe and M0-Mod-Menu-Standalone.exe...
 cargo test -p m0-setup
 if errorlevel 1 exit /b 1
 cargo build --release -p m0-setup
@@ -41,4 +41,5 @@ echo.
 echo [M0] Build SUCCEEDED:
 echo   - %ROOT%target\release\dxgi.dll
 echo   - %ROOT%target\release\M0-Mod-Menu-Setup.exe
+echo   - %ROOT%target\release\M0-Mod-Menu-Standalone.exe
 exit /b 0

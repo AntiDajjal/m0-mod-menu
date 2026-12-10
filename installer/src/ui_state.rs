@@ -78,6 +78,7 @@ pub enum HitId {
     NavStandalone,
     NavKeybinds,
     NavSettings,
+    BtnJoinDiscord,
     BtnSupportCreator,
     BtnActivityLog,
     BtnBrowse,
@@ -90,6 +91,7 @@ pub enum HitId {
     BtnInstallPrimary,
     BtnDlss5,
     BtnInstallFsr,
+    BtnInstallAmdnr,
     BtnOpenAmdlss5,
     BtnOpenNeuralHub,
     KeyCardMenu,
@@ -119,6 +121,8 @@ pub enum HitId {
     BtnClearCustomDll,
     BtnExportStandalone,
     BtnInjectNow,
+    BtnOpenStandaloneDir,
+    BtnCleanStandaloneCache,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +130,7 @@ pub enum DownloadKind {
     #[default]
     NvidiaDlss5,
     AmdFsr240,
+    AmdnrLauncher,
     M0SelfUpdate,
 }
 
@@ -184,6 +189,9 @@ impl DownloadTelemetry {
 }
 
 pub struct LauncherState {
+    /// True when running as the dedicated `M0-Mod-Menu-Standalone.exe` universal GTA VI PC port
+    /// trainer injector (Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports).
+    pub standalone_only: bool,
     pub hw: HardwareProfile,
     pub active_tab: NavTab,
     pub hover_id: HitId,
@@ -194,6 +202,7 @@ pub struct LauncherState {
     pub optiscaler_detected: Option<String>,
     pub dlss5_ready: bool,
     pub fsr_latest_ready: bool,
+    pub amdnr_launcher_ready: bool,
     pub amd_nr_backend: m0_mod_menu::amd_support::AmdNeuralBackend,
     pub open_vk: u32,
     pub trainer_vk: u32,
@@ -256,25 +265,69 @@ impl LauncherState {
         initial_hk: ops::HotkeySettings,
         initial_preset: ops::PresetChoice,
     ) -> Self {
-        let larp_path_text = initial_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path_valid = initial_dir.is_some();
-        let already_installed = initial_dir.as_deref().is_some_and(ops::is_m0_installed);
-        let optiscaler_detected = initial_dir
-            .as_deref()
-            .and_then(ops::detect_optiscaler_in_larp);
-        let dlss5_ready = initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
-        let fsr_latest_ready = initial_dir.as_deref().is_some_and(ops::is_fsr_latest_installed);
-        let amd_nr_backend = initial_dir
-            .as_deref()
-            .map(ops::detect_amd_nr_backend)
-            .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None);
+        Self::new_with_mode(false, hw, initial_dir, initial_hk, initial_preset)
+    }
+
+    pub fn new_standalone(hw: HardwareProfile, initial_hk: ops::HotkeySettings) -> Self {
+        Self::new_with_mode(true, hw, None, initial_hk, ops::PresetChoice::KeepCurrent)
+    }
+
+    pub fn new_with_mode(
+        standalone_only: bool,
+        hw: HardwareProfile,
+        initial_dir: Option<PathBuf>,
+        mut initial_hk: ops::HotkeySettings,
+        initial_preset: ops::PresetChoice,
+    ) -> Self {
+        if standalone_only {
+            initial_hk.mod_menu_only = true;
+        }
+        let larp_path_text = if standalone_only {
+            String::new()
+        } else {
+            initial_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        };
+        let path_valid = !standalone_only && initial_dir.is_some();
+        let already_installed = !standalone_only
+            && initial_dir.as_deref().is_some_and(ops::is_m0_installed);
+        let optiscaler_detected = if standalone_only {
+            None
+        } else {
+            initial_dir
+                .as_deref()
+                .and_then(ops::detect_optiscaler_in_larp)
+        };
+        let dlss5_ready = !standalone_only
+            && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
+        let fsr_latest_ready = !standalone_only
+            && initial_dir
+                .as_deref()
+                .is_some_and(ops::is_fsr_latest_installed);
+        let amdnr_launcher_ready = !standalone_only
+            && initial_dir
+                .as_deref()
+                .and_then(ops::amdnr_launcher_path)
+                .is_some();
+        let amd_nr_backend = if standalone_only {
+            m0_mod_menu::amd_support::AmdNeuralBackend::None
+        } else {
+            initial_dir
+                .as_deref()
+                .map(ops::detect_amd_nr_backend)
+                .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None)
+        };
 
         let mut st = Self {
+            standalone_only,
             hw,
-            active_tab: NavTab::Dashboard,
+            active_tab: if standalone_only {
+                NavTab::Standalone
+            } else {
+                NavTab::Dashboard
+            },
             hover_id: HitId::None,
             pressed_id: HitId::None,
             larp_path_text,
@@ -283,6 +336,7 @@ impl LauncherState {
             optiscaler_detected,
             dlss5_ready,
             fsr_latest_ready,
+            amdnr_launcher_ready,
             amd_nr_backend,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,
@@ -342,7 +396,12 @@ impl LauncherState {
                 st.hw.display_hz
             ),
         );
-        if st.path_valid {
+        if st.standalone_only {
+            st.push_log(
+                LogSeverity::Success,
+                "Universal Standalone Injector ready — supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all GTA VI PC ports!",
+            );
+        } else if st.path_valid {
             st.push_log(
                 LogSeverity::Success,
                 format!("Auto-detected Larp folder: {}", st.larp_path_text),
@@ -350,10 +409,22 @@ impl LauncherState {
         } else {
             st.push_log(
                 LogSeverity::Warn,
-                "Select or drag & drop your Larp folder (containing bin\\larp.exe).",
+                "Select or drag & drop your Larp folder (containing bin\\larp.exe), or use Standalone for any PC port.",
             );
         }
         st
+    }
+
+    pub fn nav_slot_target(&self) -> f32 {
+        if self.standalone_only {
+            match self.active_tab {
+                NavTab::Standalone | NavTab::Dashboard => 0.0,
+                NavTab::Keybinds => 1.0,
+                NavTab::Settings => 2.0,
+            }
+        } else {
+            self.active_tab as usize as f32
+        }
     }
 
     pub fn current_hotkeys(&self) -> ops::HotkeySettings {
@@ -445,7 +516,7 @@ impl LauncherState {
         self.anim_clock += dt;
         let mut moved = false;
 
-        let target_nav = self.active_tab as usize as f32;
+        let target_nav = self.nav_slot_target();
         let next_nav = damp(self.nav_pill_y, target_nav, 18.0, dt);
         if (next_nav - self.nav_pill_y).abs() > 1e-4 {
             moved = true;
@@ -534,7 +605,7 @@ impl LauncherState {
     }
 
     pub fn needs_animation_timer(&self) -> bool {
-        (self.nav_pill_y - self.active_tab as usize as f32).abs() > 0.002
+        (self.nav_pill_y - self.nav_slot_target()).abs() > 0.002
             || (self.drawer_t - if self.log_drawer_open { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.modal_t - if self.confirm_uninstall_open { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_upd_t - if self.auto_check_updates { 1.0 } else { 0.0 }).abs() > 0.002

@@ -23,6 +23,7 @@ pub const GITHUB_REPO_NAME: &str = "m0-mod-menu";
 pub const RELEASES_PAGE_URL: &str = "https://github.com/AntiDajjal/m0-mod-menu/releases/latest";
 pub const CREATOR_NAME: &str = "Moiz Chouhan";
 pub const SUPPORT_URL: &str = "https://buymeacoffee.com/m012";
+pub const DISCORD_INVITE_URL: &str = "https://discord.gg/Uk9EzeqYr";
 
 const MAX_SETUP_EXE_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB hard cap
 const MIN_SETUP_EXE_BYTES: u64 = 512 * 1024; // 512 KiB sanity floor
@@ -41,6 +42,7 @@ pub enum UpdateState {
         latest_tag: String,
         html_url: String,
         setup_exe_url: Option<String>,
+        standalone_exe_url: Option<String>,
         manual_zip_url: Option<String>,
         sha256sums_url: Option<String>,
     },
@@ -305,6 +307,7 @@ pub fn spawn_in_game_install_update(
                         manual_zip_url,
                         sha256sums_url,
                         setup_exe_url,
+                        standalone_exe_url,
                     } => {
                         let Some(zip_url) = manual_zip_url.clone() else {
                             return Err(format!(
@@ -355,6 +358,7 @@ pub fn spawn_in_game_install_update(
                                     latest_tag,
                                     html_url,
                                     setup_exe_url,
+                                    standalone_exe_url,
                                     manual_zip_url,
                                     sha256sums_url,
                                 });
@@ -549,8 +553,11 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_release_asset_urls(json: &str) -> (Option<String>, Option<String>, Option<String>) {
+fn extract_release_asset_urls(
+    json: &str,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
     let mut setup_exe: Option<String> = None;
+    let mut standalone_exe: Option<String> = None;
     let mut manual_zip: Option<String> = None;
     let mut sha256sums: Option<String> = None;
 
@@ -562,6 +569,8 @@ fn extract_release_asset_urls(json: &str) -> (Option<String>, Option<String>, Op
             let base = url_filename(&low);
             if setup_exe.is_none() && base == "m0-mod-menu-setup.exe" {
                 setup_exe = Some(url);
+            } else if standalone_exe.is_none() && base == "m0-mod-menu-standalone.exe" {
+                standalone_exe = Some(url);
             } else if manual_zip.is_none()
                 && base.starts_with("m0-mod-menu-")
                 && base.ends_with(".zip")
@@ -573,7 +582,7 @@ fn extract_release_asset_urls(json: &str) -> (Option<String>, Option<String>, Op
         }
         pos = start + 22;
     }
-    (setup_exe, manual_zip, sha256sums)
+    (setup_exe, standalone_exe, manual_zip, sha256sums)
 }
 
 pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateState {
@@ -582,13 +591,15 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
     };
     let html_url = extract_json_string(json, "html_url")
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-    let (setup_exe_url, manual_zip_url, sha256sums_url) = extract_release_asset_urls(json);
+    let (setup_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
+        extract_release_asset_urls(json);
 
     if is_newer_version(current_version, &tag) {
         UpdateState::UpdateAvailable {
             latest_tag: tag,
             html_url,
             setup_exe_url,
+            standalone_exe_url,
             manual_zip_url,
             sha256sums_url,
         }
@@ -1544,6 +1555,7 @@ mod tests {
             "html_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.5.4",
             "assets": [
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Standalone.exe"},
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-v1.5.4-Manual-Windows-x64.zip"},
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/SHA256SUMS.txt"}
             ]
@@ -1556,6 +1568,10 @@ mod tests {
                 html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.5.4".into(),
                 setup_exe_url: Some(
                     "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"
+                        .into()
+                ),
+                standalone_exe_url: Some(
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Standalone.exe"
                         .into()
                 ),
                 manual_zip_url: Some(

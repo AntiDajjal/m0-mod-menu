@@ -449,6 +449,7 @@ pub enum ItemAction {
     ToggleAmdInlineSmallCopies,
     ApplyAmdNrSafeF10,
     ApplyAmdFsr4F10,
+    OpenAmdnrPage,
     OpenAmdlss5Page,
     OpenNeuralHubPage,
     OpenFsrSdkPage,
@@ -2602,6 +2603,13 @@ impl BoostMenuState {
                 self.restart_needed = true;
                 io = DeferredIo::ApplyAmdF10Profile(false);
             }
+            ItemAction::OpenAmdnrPage => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.push_toast("Opening 3zwr1/AMD-NR---OptiScaler (AMDNR 0.3.5.8.30) Releases...", true);
+                io = DeferredIo::OpenReleasePage(crate::amd_support::AMDNR_RELEASES_URL.to_owned());
+            }
             ItemAction::OpenAmdlss5Page => {
                 if delta != 0 {
                     return DeferredIo::None;
@@ -3433,6 +3441,7 @@ impl BoostMenuState {
             SubmenuId::Dlss5Engine if hw.is_amd => {
                 let larp_root = crate::config::resolve_larp_root();
                 let amd_nr = crate::amd_support::detect_amd_neural_backend(&larp_root);
+                let amdnr_st = crate::amd_support::inspect_amdnr_install(&larp_root);
                 let fsr_st = crate::amd_support::detect_fsr_runtime(&larp_root);
                 let f10_fg = injector::active_framegen_multiplier().unwrap_or(1);
                 let amd_fg_conflict = amd_nr.is_installed() && f10_fg >= 2;
@@ -3440,69 +3449,109 @@ impl BoostMenuState {
 
                 match self.dlss5_tab {
                     // Tab 0: AMD Neural Engine & FSR 4.1.2 Hub
-                    0 => vec![
-                        MenuItem::status(
-                            "AMD DLSS 5 Backend",
-                            amd_nr.short_badge(),
-                            amd_nr.is_installed(),
-                            if amd_nr.is_installed() {
-                                "Detected in Larp\\bin — coexists cleanly with M0 dxgi.dll"
-                            } else {
-                                "Optional external AMD DLSS 5 add-on (FSR 4.1.2 works standalone)"
-                            },
-                            format!("{} • {}", amd_nr.display_name(), amd_nr.hotkey_hint()),
-                        ),
-                        MenuItem::status(
-                            "AMD FSR Runtime",
-                            fsr_st.short_badge(),
-                            fsr_st.is_ready(),
-                            if fsr_st.is_latest_sdk_240() {
-                                "Official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
-                            } else if fsr_st.is_ready() {
-                                "Update to FSR 4.1.2 + FG 4.0.2 in M0-Mod-Menu-Setup.exe"
-                            } else {
-                                "Click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe"
-                            },
-                            fsr_st.detail_line(),
-                        ),
-                        MenuItem::status(
-                            "Radeon Compatibility",
-                            format!("{} • {fsr_tier}", hw.gpu_arch.short_name()),
-                            true,
-                            "RDNA 4 / RDNA 3 / RDNA 2 support matrix",
-                            crate::amd_support::amd_arch_support_summary(hw),
-                        ),
-                        MenuItem::value(
-                            "Built-In Neural Clarity",
-                            c.neural_clarity.name(),
-                            ItemAction::CycleNeuralClarity,
-                            ApplyMode::LiveInstant,
-                            "Zero-cost DX12 sharpening fallback (keep Off with AMDLSS5)",
-                            "Built-in M0 HLSL clarity shader works on all AMD cards; keep Off when AMDLSS5/NeuralHub runs.",
-                        ),
-                        MenuItem::divider("OFFICIAL AMD DLSS 5 & FSR DOWNLOADS"),
-                        MenuItem::action_btn(
-                            "Apply AMD NR-Safe F10 Profile",
-                            ItemAction::ApplyAmdNrSafeF10,
-                            ApplyMode::SyncSettings,
-                            "Sets FSR Quality, Sharpening OFF & F10 FG OFF for AMDLSS5 / NeuralHub",
-                            "Prevents neural sharpening halos and double Frame Generation when running AMDLSS5 or NeuralHub.",
-                        ),
-                        MenuItem::action_btn(
-                            "Open AMDLSS5 Releases (RX 9000/7000)",
-                            ItemAction::OpenAmdlss5Page,
-                            ApplyMode::Action,
-                            "Wehaveall/AMDLSS5 v2.5 — Vulkan NR + Neural Apex 2x-6x FG",
-                            "Opens official AMDLSS5 GitHub Releases. Uses version.dll (M0 dxgi.dll imports version.dll cleanly!).",
-                        ),
-                        MenuItem::action_btn(
-                            "Open NeuralHub Releases (RX 9000/7000/6000)",
-                            ItemAction::OpenNeuralHubPage,
-                            ApplyMode::Action,
-                            "danielblnc/DLSS-NR-on-AMD v0.9 — D3D12 + RDNA 2 HIP NR/FG",
-                            "Opens official NeuralHub GitHub Releases. M0 hooks the real swapchain without wrapping (coexists cleanly!).",
-                        ),
-                    ],
+                    0 => {
+                        let backend_detail = if amd_nr == crate::amd_support::AmdNeuralBackend::AmdnrOptiScaler {
+                            format!(
+                                "{} • {} • {}",
+                                amd_nr.display_name(),
+                                amdnr_st.active_runtimes_summary(),
+                                amd_nr.hotkey_hint()
+                            )
+                        } else {
+                            format!("{} • {}", amd_nr.display_name(), amd_nr.hotkey_hint())
+                        };
+                        let mut rows = vec![
+                            MenuItem::status(
+                                "AMD DLSS 5 Backend",
+                                amd_nr.short_badge(),
+                                amd_nr.is_installed(),
+                                if amd_nr == crate::amd_support::AmdNeuralBackend::AmdnrOptiScaler {
+                                    "AMDNR 0.3.5.8.30 detected (Mochi 0.1.1 / lmxxf / XeFG 6x)"
+                                } else if amd_nr.is_installed() {
+                                    "Detected in Larp\\bin — coexists cleanly with M0 dxgi.dll"
+                                } else {
+                                    "Optional AMD DLSS 5 add-on (AMDNR 0.3.5.8.30 / AMDLSS5 / NeuralHub)"
+                                },
+                                backend_detail,
+                            ),
+                            MenuItem::status(
+                                "AMD FSR Runtime",
+                                fsr_st.short_badge(),
+                                fsr_st.is_ready(),
+                                if fsr_st.is_latest_sdk_240() {
+                                    "Official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
+                                } else if fsr_st.is_ready() {
+                                    "Update to FSR 4.1.2 + FG 4.0.2 in M0-Mod-Menu-Setup.exe"
+                                } else {
+                                    "Click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe"
+                                },
+                                fsr_st.detail_line(),
+                            ),
+                            MenuItem::status(
+                                "Radeon Compatibility",
+                                format!("{} • {fsr_tier}", hw.gpu_arch.short_name()),
+                                true,
+                                "RDNA 4 / RDNA 3 / RDNA 2 support matrix",
+                                crate::amd_support::amd_arch_support_summary(hw),
+                            ),
+                        ];
+                        if amdnr_st.has_dual_proxy_conflict {
+                            rows.push(MenuItem::status(
+                                "Dual Proxy Conflict",
+                                format!("{} PROXIES", amdnr_st.proxy_count),
+                                false,
+                                "Multiple OptiScaler proxies in Larp\\bin! Keep ONLY ONE (or use AMDNR Anywhere)",
+                                "AMDNR 0.3.5.8 FAQ: having 2+ OptiScaler proxy DLLs (e.g. dxgi.dll + d3d12.dll/version.dll) causes hooks to collide or crash.",
+                            ));
+                        }
+                        rows.extend([
+                            MenuItem::value(
+                                "Built-In Neural Clarity",
+                                c.neural_clarity.name(),
+                                ItemAction::CycleNeuralClarity,
+                                ApplyMode::LiveInstant,
+                                "Zero-cost DX12 sharpening fallback (keep Off with AMDNR / AMDLSS5)",
+                                "Built-in M0 HLSL clarity shader works on all AMD cards; keep Off when AMDNR/AMDLSS5/NeuralHub runs.",
+                            ),
+                            MenuItem::divider("OFFICIAL AMD DLSS 5 & FSR DOWNLOADS"),
+                            MenuItem::action_btn(
+                                "Apply AMD NR-Safe F10 Profile",
+                                ItemAction::ApplyAmdNrSafeF10,
+                                ApplyMode::SyncSettings,
+                                "Sets FSR Quality, Sharpening OFF & F10 FG OFF for AMDNR / AMDLSS5 / NeuralHub",
+                                "Prevents neural sharpening halos and double Frame Generation when running AMDNR 0.3.5.8, AMDLSS5, or NeuralHub.",
+                            ),
+                            MenuItem::action_btn(
+                                "Tune AMDNR / OptiScaler INI",
+                                ItemAction::OptimizeOptiScalerV10,
+                                ApplyMode::SyncSettings,
+                                "NR-Safe Sharpening OFF + Dxgi=auto + XeFG 6x (RDNA 3/4) / FSRFG Set B",
+                                "Tunes Larp\\bin\\OptiScaler.ini for AMDNR 0.3.5.8.30 without overwriting Mochi/lmxxf/NeuralHub keys.",
+                            ),
+                            MenuItem::action_btn(
+                                "Open AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)",
+                                ItemAction::OpenAmdnrPage,
+                                ApplyMode::Action,
+                                "3zwr1/AMD-NR---OptiScaler — Mochi 0.1.1 ACO/HLSL, FSR 4.1.2 Fast, XeFG 6x & Anywhere",
+                                "Opens official AMDNR 0.3.5.8.30 GitHub Releases (or 1-click SHA-256 download in M0-Mod-Menu-Setup.exe -> Settings).",
+                            ),
+                            MenuItem::action_btn(
+                                "Open AMDLSS5 Releases (RX 9000/7000)",
+                                ItemAction::OpenAmdlss5Page,
+                                ApplyMode::Action,
+                                "Wehaveall/AMDLSS5 v2.5 — Vulkan NR + Neural Apex 2x-6x FG",
+                                "Opens official AMDLSS5 GitHub Releases. Uses version.dll (M0 dxgi.dll imports version.dll cleanly!).",
+                            ),
+                            MenuItem::action_btn(
+                                "Open NeuralHub Releases (RX 9000/7000/6000)",
+                                ItemAction::OpenNeuralHubPage,
+                                ApplyMode::Action,
+                                "danielblnc/DLSS-NR-on-AMD v0.9 — D3D12 + RDNA 2 HIP NR/FG",
+                                "Opens official NeuralHub GitHub Releases. M0 hooks the real swapchain without wrapping (coexists cleanly!).",
+                            ),
+                        ]);
+                        rows
+                    }
                     // Tab 1: Boost & AMD Frame Gen / FSR Controls
                     1 => vec![
                         MenuItem::status(
@@ -3518,11 +3567,11 @@ impl BoostMenuState {
                             },
                             !amd_fg_conflict,
                             if amd_fg_conflict {
-                                "Conflict: turn Larp F10 Frame Gen OFF when using AMDLSS5 Apex / NeuralHub FG"
+                                "Conflict: turn Larp F10 Frame Gen OFF when using AMDNR XeFG / AMDLSS5 Apex / NeuralHub FG"
                             } else {
                                 "Clean — never stack two Frame Generators at once"
                             },
-                            "Use either AMDLSS5 Neural Apex / NeuralHub FG (F10 FG OFF) or Larp native FSR-FG 4.0.2 / 3.1.6.",
+                            "Use either AMDNR XeFG 6x / AMDLSS5 Apex / NeuralHub FG (F10 FG OFF) or Larp native FSR-FG 4.0.2 / 3.1.6.",
                         ),
                         MenuItem::value(
                             "Upscaler Backend",
@@ -3619,11 +3668,11 @@ impl BoostMenuState {
                     // Tab 3: AMD Quick Presets & Links
                     _ => vec![
                         MenuItem::action_btn(
-                            "AMD NR-Safe (For AMDLSS5 / NeuralHub)",
+                            "AMD NR-Safe (AMDNR / AMDLSS5 / NeuralHub)",
                             ItemAction::ApplyAmdNrSafeF10,
                             ApplyMode::SyncSettings,
                             "FSR Quality + Sharpening OFF + F10 FG OFF + Anti-Lag 2 ON",
-                            "Recommended baseline before enabling AMDLSS5 Neural Apex (2x-6x) or NeuralHub NR/FG.",
+                            "Recommended baseline before enabling AMDNR 0.3.5.8 (Mochi 0.1.1 / XeFG 6x), AMDLSS5 Apex, or NeuralHub.",
                         ),
                         MenuItem::action_btn(
                             "Pure FSR 4.1.2 Quality + 2x FSR FG",
@@ -4604,15 +4653,21 @@ impl BoostMenuState {
                         "Optional always-on DX12 contrast/clarity pass across SDR & HDR10 (auto-pauses in DLSS 5).",
                     ),
                     MenuItem::action_btn(
-                        if opti_st.is_installed() {
+                        if opti_st.is_amdnr {
+                            "Tune AMDNR 0.3.5.8 INI [Found]"
+                        } else if opti_st.is_installed() {
                             "Tune OptiScaler v10 INI [Found]"
                         } else {
                             "Create Tuned OptiScaler v10 INI"
                         },
                         ItemAction::OptimizeOptiScalerV10,
                         ApplyMode::SyncSettings,
-                        "OptiSharpen FP16 + RS MotionSharp + FSRFG Set B + 16x AF + -0.5 MipBias",
-                        "Writes Larp v1.3.1-optimized Larp\\bin\\OptiScaler.ini (keeps RenderPresetOverride=auto & M0 overlays enabled).",
+                        if opti_st.is_amdnr {
+                            "AMDNR NR-Safe: Sharpening OFF + Dxgi=auto + XeFG 6x / FSRFG Set B + 16x AF"
+                        } else {
+                            "OptiSharpen FP16 + RS MotionSharp + FSRFG Set B + 16x AF + -0.5 MipBias"
+                        },
+                        "Writes Larp v1.3.1-optimized Larp\\bin\\OptiScaler.ini (auto-detects AMDNR 0.3.5.8 vs standard OptiScaler v10).",
                     ),
                     MenuItem::value(
                         "Upscaler Backend",
@@ -5668,6 +5723,8 @@ mod tests {
         assert!(menu_amd.items.iter().any(|i| i.label == "AMD DLSS 5 Backend"));
         assert!(menu_amd.items.iter().any(|i| i.label == "AMD FSR Runtime"));
         assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::ApplyAmdNrSafeF10));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OptimizeOptiScalerV10));
+        assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenAmdnrPage));
         assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenAmdlss5Page));
         assert!(menu_amd.items.iter().any(|i| i.action == ItemAction::OpenNeuralHubPage));
 
