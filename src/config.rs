@@ -3213,9 +3213,9 @@ impl BoostConfig {
             dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
             dlss5_pause_clarity: true,
 
-            vodka_ray_reconstruction: true,
+            vodka_ray_reconstruction: hw.is_nvidia,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
-            vodka_async_compute: true,
+            vodka_async_compute: !hw.is_amd,
             vodka_vsync: false,
             vodka_hide_pipeline_banner: false,
             vodka_draw_scale_pct: 100,
@@ -3494,8 +3494,8 @@ impl BoostConfig {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
                 self.neural_clarity = hw.recommended_neural_clarity();
-                self.vodka_ray_reconstruction = true;
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -3511,7 +3511,8 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
@@ -3522,8 +3523,8 @@ impl BoostConfig {
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
-                self.vodka_ray_reconstruction = true;
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -3563,8 +3564,8 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
-                self.vodka_ray_reconstruction = true;
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -3588,8 +3589,8 @@ impl BoostConfig {
                 };
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
-                self.vodka_ray_reconstruction = true;
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -3602,7 +3603,8 @@ impl BoostConfig {
                 self.kept_mips_mb = 512;
                 self.dstorage_staging_mb = 32;
                 self.neural_clarity = hw.recommended_neural_clarity();
-                self.vodka_async_compute = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
@@ -3677,9 +3679,9 @@ impl BoostConfig {
                 self.dlss5_enabled = false;
                 self.dlss5_fg_mult = 0;
                 self.dlss5_split_pct = 0;
-                self.vodka_ray_reconstruction = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
-                self.vodka_async_compute = true;
+                self.vodka_async_compute = !hw.is_amd;
                 self.vodka_vsync = false;
                 self.vodka_hide_pipeline_banner = false;
                 self.vodka_draw_scale_pct = 100;
@@ -4831,6 +4833,8 @@ mod tests {
         assert!(!cfg_amd.reflex_sleep);
         assert_eq!(cfg_amd.dstorage_workers, 6);
         assert_eq!(cfg_amd.cores_mode, CoresMode::Fast);
+        assert!(!cfg_amd.vodka_ray_reconstruction);
+        assert!(!cfg_amd.vodka_async_compute);
 
         // 2b. 20 GB AMD RX 7900 XT (RDNA 3) + 16-thread Ryzen + 32 GB RAM — must stay AMD-safe
         // (Shared alias, 3500 MB stream cap, 1536 MiB kept mips, 1024 MiB RT pool, 64 MiB staging,
@@ -4859,6 +4863,8 @@ mod tests {
         assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
         assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
         assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);
+        assert!(!cfg_7900xt.vodka_ray_reconstruction);
+        assert!(!cfg_7900xt.vodka_async_compute);
         cfg_7900xt.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900xt);
         assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Shared);
         assert_eq!(cfg_7900xt.stream_budget_mb, 3500);
@@ -4866,6 +4872,8 @@ mod tests {
         assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
         assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
         assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);
+        assert!(!cfg_7900xt.vodka_ray_reconstruction);
+        assert!(!cfg_7900xt.vodka_async_compute);
 
         // 3. 16 GB NVIDIA RTX 5060 Ti + 12-thread Ryzen + 32 GB RAM (Blackwell)
         let mut hw_5060 = HardwareProfile {

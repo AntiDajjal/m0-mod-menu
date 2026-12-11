@@ -2852,6 +2852,12 @@ pub fn find_vodka_launcher_config(vodka_dir: &Path) -> Option<PathBuf> {
     if exe_portable.is_file() {
         return Some(exe_portable);
     }
+    if let Some(parent) = vodka_dir.parent() {
+        let sibling = parent.join("app.skuza.vodka").join("launcher-config.json");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
     let f_drive = PathBuf::from(r"F:\UserData\larp-launcher\launcher-config.json");
     if f_drive.is_file() {
         return Some(f_drive);
@@ -2882,6 +2888,12 @@ pub fn resolve_vodka_data_dir(vodka_dir: &Path) -> PathBuf {
     let local_data = vodka_dir.join("data");
     if local_data.is_dir() {
         return local_data;
+    }
+    if let Some(parent) = vodka_dir.parent() {
+        let sibling_data = parent.join("app.skuza.vodka").join("data");
+        if sibling_data.is_dir() {
+            return sibling_data;
+        }
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let app_data = PathBuf::from(appdata).join("app.skuza.vodka").join("data");

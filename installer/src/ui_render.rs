@@ -818,7 +818,7 @@ impl LauncherRenderer {
     fn draw_sidebar(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
 
-        // Centered Real M0 Logo (88x46) + Stacked Brand Title + [v1.7.7] + Edition Badge
+        // Centered Real M0 Logo (88x46) + Stacked Brand Title + [v1.7.8] + Edition Badge
         let logo_x = (SIDEBAR_W - 88) / 2;
         if pal.is_cyber_violet {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);

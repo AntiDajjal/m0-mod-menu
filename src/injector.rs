@@ -128,11 +128,21 @@ pub fn resolve_larp_settings_ini_path() -> PathBuf {
             return PathBuf::from(t).join("7952987A").join("settings.ini");
         }
     }
-    let portable = resolve_larp_root()
+    let root = resolve_larp_root();
+    let portable = root
         .join("data")
         .join("7952987A")
         .join("settings.ini");
     if is_vodka_process() && !portable.is_file() {
+        if let Some(sibling) = root.parent().map(|p| {
+            p.join("app.skuza.vodka")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini")
+        }) && sibling.is_file()
+        {
+            return sibling;
+        }
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let vodka_appdata = PathBuf::from(appdata)
                 .join("app.skuza.vodka")
@@ -742,14 +752,25 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
             ));
         }
     }
+    let vodka = is_vodka_process();
     // Auto-clean any duplicate keys or misplaced [picture] keep_graphics_pipelines in settings.ini
     // before Larp reads it (zero disk writes when already clean!).
-    if let Ok(cleaned) = sanitize_larp_settings_ini_at(&resolve_larp_settings_ini_path())
+    let settings_path = resolve_larp_settings_ini_path();
+    if let Ok(cleaned) = sanitize_larp_settings_ini_at(&settings_path)
         && cleaned > 0
     {
         crate::config::append_boost_log(&format!(
             "[M0 Mod Menu] Cleaned {cleaned} duplicate/misplaced line(s) in Larp F10 settings.ini"
         ));
+    }
+    if vodka && hw.is_amd {
+        if let Ok(fixed) = sanitize_amd_vodka_settings_ini_at(&settings_path, cfg.amd_antilag2)
+            && fixed > 0
+        {
+            crate::config::append_boost_log(&format!(
+                "[M0 AMD VODKA Guard] Sanitized {fixed} AMD-incompatible/recompiling setting(s) in VODKA settings.ini"
+            ));
+        }
     }
     if !cfg.quad_prewarm {
         remove_env_var("LARP_QUAD_PREWARM");
@@ -761,7 +782,6 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if cfg.wait_spin_us == 0 {
         remove_env_var("LARP_WAIT_SPIN_US");
     }
-    let vodka = is_vodka_process();
     if !vodka && !cfg.weather_fix {
         remove_env_var("LARP_WEATHER_FIX");
     }
@@ -816,9 +836,16 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !vodka && eff_kept_mips == 0 {
         remove_env_var("LARP_KEPT_MIPS_MB");
     }
-    if !cfg.amd_crash_shield {
+    if !cfg.amd_crash_shield && !(vodka && hw.is_amd) {
         remove_env_var("LARP_ONE_QUEUE");
         remove_env_var("LARP_RT_WHOLE");
+    }
+    if !vodka {
+        remove_env_var("LARP_WAIT_PIPELINES");
+        remove_env_var("LARP_PIPELINE_WORKERS");
+        remove_env_var("LARP_IN_WORLD_PIPELINE_WORKERS");
+        remove_env_var("LARP_DLSS_INT8");
+        remove_env_var("LARP_REFLEX");
     }
     if cfg.nvidia_shadow_replace.env_val().is_none() {
         remove_env_var("LARP_NVIDIA_SHADOW_REPLACE");
@@ -896,7 +923,8 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     for (k, v) in plan {
         let existing = std::env::var(k).ok();
         if vodka && is_vodka_launcher_managed_key(k) {
-            if let Some(ref cur) = existing
+            if !(hw.is_amd && k == "LARP_ASYNC_COMPUTE")
+                && let Some(ref cur) = existing
                 && !cur.trim().is_empty()
             {
                 rep.preserved_existing.push((k.to_owned(), cur.clone()));
@@ -1824,6 +1852,123 @@ pub fn sanitize_larp_settings_ini_at(path: &Path) -> Result<usize, String> {
         atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
     }
     Ok(total)
+}
+
+fn read_ini_section_key(lines: &[String], section: &str, key: &str) -> Option<String> {
+    let header = format!("[{section}]");
+    let start = lines
+        .iter()
+        .position(|l| l.trim().eq_ignore_ascii_case(&header))?;
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.trim().starts_with('['))
+        .map_or(lines.len(), |n| start + 1 + n);
+    let mut found = None;
+    for l in &lines[start + 1..end] {
+        let t = l.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            found = Some(v.trim().to_owned());
+        }
+    }
+    found
+}
+
+const AMD_VODKA_DEFAULT_SCREEN_KEYS: &[&str] = &[
+    "depth_of_field",
+    "vignette",
+    "aim_vignette",
+    "dark_edges",
+    "heat_haze",
+];
+
+fn repair_amd_vodka_picture_keys(
+    lines: &mut Vec<String>,
+    antilag2: bool,
+    force_enforce: bool,
+) -> usize {
+    let mut changed = 0usize;
+    for &key in AMD_VODKA_DEFAULT_SCREEN_KEYS {
+        if let Some(cur) = read_ini_section_key(lines, "picture", key)
+            && !cur.eq_ignore_ascii_case("default")
+        {
+            upsert_ini_key(lines, Some("picture"), key, "default");
+            changed += 1;
+        }
+    }
+    if let Some(cur) = read_ini_section_key(lines, "picture", "upscaler")
+        && cur.eq_ignore_ascii_case("dlss")
+    {
+        upsert_ini_key(lines, Some("picture"), "upscaler", "fsr");
+        changed += 1;
+    }
+    if let Some(cur) = read_ini_section_key(lines, "picture", "frame_generator")
+        && cur.eq_ignore_ascii_case("dlss")
+    {
+        upsert_ini_key(lines, Some("picture"), "frame_generator", "fsr");
+        changed += 1;
+    }
+    let ray_cur = read_ini_section_key(lines, "picture", "ray_reconstruction");
+    if force_enforce {
+        if ray_cur.as_deref().is_none_or(|v| !v.eq_ignore_ascii_case("off")) {
+            upsert_ini_key(lines, Some("picture"), "ray_reconstruction", "off");
+            changed += 1;
+        }
+    } else if ray_cur.is_some_and(|v| !v.eq_ignore_ascii_case("off")) {
+        upsert_ini_key(lines, Some("picture"), "ray_reconstruction", "off");
+        changed += 1;
+    }
+    let reflex_cur = read_ini_section_key(lines, "picture", "reflex");
+    if force_enforce {
+        if reflex_cur.as_deref().is_none_or(|v| !v.eq_ignore_ascii_case("off")) {
+            upsert_ini_key(lines, Some("picture"), "reflex", "off");
+            changed += 1;
+        }
+    } else if reflex_cur.is_some_and(|v| !v.eq_ignore_ascii_case("off")) {
+        upsert_ini_key(lines, Some("picture"), "reflex", "off");
+        changed += 1;
+    }
+    let al2_target = if antilag2 { "on" } else { "off" };
+    let al2_cur = read_ini_section_key(lines, "picture", "antilag2");
+    if force_enforce {
+        if al2_cur
+            .as_deref()
+            .is_none_or(|v| !v.eq_ignore_ascii_case(al2_target))
+        {
+            upsert_ini_key(lines, Some("picture"), "antilag2", al2_target);
+            changed += 1;
+        }
+    } else if al2_cur.is_some_and(|v| !v.eq_ignore_ascii_case(al2_target)) {
+        upsert_ini_key(lines, Some("picture"), "antilag2", al2_target);
+        changed += 1;
+    }
+    changed
+}
+
+/// Sanitizes AMD-incompatible or shader-cache-invalidating `[picture]` entries in VODKA's
+/// `settings.ini` on boot (rewrites stale `upscaler`/`frame_generator = dlss` to `fsr`,
+/// forces `ray_reconstruction = off` / `reflex = off`, restores screen-effect shader strips to
+/// `default` so `amdxc64.dll` does not bypass pre-translated shaders). Only writes when needed.
+pub fn sanitize_amd_vodka_settings_ini_at(path: &Path, antilag2: bool) -> Result<usize, String> {
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let existing =
+        std::fs::read_to_string(path).map_err(|e| format!("read settings.ini failed: {e}"))?;
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let changed = repair_amd_vodka_picture_keys(&mut lines, antilag2, false);
+    if changed > 0 {
+        let _ = dedup_ini_sections(&mut lines);
+        let mut out = lines.join("\n");
+        out.push('\n');
+        atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
+        invalidate_fg_cache();
+    }
+    Ok(changed)
 }
 
 fn remove_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str) {
@@ -3088,8 +3233,40 @@ pub fn apply_vodka_switch_plan_adjustments(
     plan.push(("LARP_VSYNC", if cfg.vodka_vsync { "1" } else { "0" }.into()));
     plan.push((
         "LARP_ASYNC_COMPUTE",
-        if cfg.vodka_async_compute { "1" } else { "0" }.into(),
+        if !hw.is_amd && cfg.vodka_async_compute {
+            "1"
+        } else {
+            "0"
+        }
+        .into(),
     ));
+
+    if !hw.is_nvidia {
+        plan.push(("LARP_DLSS_INT8", "0".into()));
+    }
+    if hw.is_amd {
+        if cfg.pipeline_wait_ms > 0 {
+            plan.push(("LARP_WAIT_PIPELINES", "0".into()));
+        }
+        if cfg.preload_threads == crate::config::PreloadThreadsMode::Auto {
+            let workers = if hw.logical_cpus <= 12 {
+                2
+            } else if hw.logical_cpus <= 16 {
+                3
+            } else {
+                4
+            };
+            plan.push(("LARP_PIPELINE_WORKERS", workers.to_string()));
+        }
+        plan.push(("LARP_IN_WORLD_PIPELINE_WORKERS", "1".into()));
+        if !plan.iter().any(|(k, _)| *k == "LARP_ONE_QUEUE") {
+            plan.push(("LARP_ONE_QUEUE", "1".into()));
+        }
+        if !plan.iter().any(|(k, _)| *k == "LARP_RT_WHOLE") {
+            plan.push(("LARP_RT_WHOLE", "1".into()));
+        }
+        plan.push(("LARP_REFLEX", "0".into()));
+    }
 
     if cfg.dlss5_enabled && hw.vram_mb <= 18_432 {
         for (k, v) in plan.iter_mut() {
@@ -3154,11 +3331,13 @@ pub fn sync_vodka_settings_ini_at(
 
     if cfg.rs_anti_blur {
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
+        if !hw.is_amd {
+            upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
+            upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
+            upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
+            upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
+            upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
+        }
     }
 
     upsert_ini_key(
@@ -3174,8 +3353,15 @@ pub fn sync_vodka_settings_ini_at(
         &mut lines,
         Some("picture"),
         "ray_reconstruction",
-        if cfg.vodka_ray_reconstruction { "on" } else { "off" },
+        if hw.is_nvidia && cfg.vodka_ray_reconstruction {
+            "on"
+        } else {
+            "off"
+        },
     );
+    if hw.is_amd {
+        let _ = repair_amd_vodka_picture_keys(&mut lines, cfg.amd_antilag2, true);
+    }
     upsert_ini_key(
         &mut lines,
         Some("picture"),
@@ -3208,6 +3394,12 @@ pub fn sync_vodka_settings_ini_at(
 pub fn find_vodka_launcher_config_for_root(vodka_root: &Path) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     candidates.push(vodka_root.join("launcher-config.json"));
+    if let Some(parent) = vodka_root.parent() {
+        let sibling = parent.join("app.skuza.vodka").join("launcher-config.json");
+        if sibling != candidates[0] {
+            candidates.push(sibling);
+        }
+    }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -3460,8 +3652,15 @@ pub fn patch_vodka_launcher_config_at(
     if json_patch_launch_field(
         &mut text,
         "asyncCompute",
-        if cfg.vodka_async_compute { "true" } else { "false" },
+        if !hw.is_amd && cfg.vodka_async_compute {
+            "true"
+        } else {
+            "false"
+        },
     ) {
+        changed += 1;
+    }
+    if !hw.is_nvidia && json_patch_launch_field(&mut text, "dlssInt8", "false") {
         changed += 1;
     }
     if json_patch_launch_field(
@@ -3536,6 +3735,7 @@ pub fn apply_amd_f10_profile_at(path: &Path, disable_f10_fg: bool) -> Result<Str
             ("upscaler", "fsr"),
             ("upscaler_mode", "quality"),
             ("upscaler_sharpening", "off"),
+            ("ray_reconstruction", "off"),
             ("frame_generation", "off"),
             ("frame_generator", "fsr"),
             ("reflex", "off"),
@@ -3547,6 +3747,7 @@ pub fn apply_amd_f10_profile_at(path: &Path, disable_f10_fg: bool) -> Result<Str
             ("upscaler", "fsr"),
             ("upscaler_mode", "quality"),
             ("upscaler_sharpening", "0.2"),
+            ("ray_reconstruction", "off"),
             ("frame_generation", "2x"),
             ("frame_generator", "fsr"),
             ("reflex", "off"),
@@ -5308,6 +5509,106 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(out.contains("\"useMfgUnlocker\": true"));
         assert!(out.contains("\"preset\": \"ember\""));
         assert!(out.contains("\"language\": \"en\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn amd_vodka_anti_hang_env_sanitizer_and_launcher_config_work() {
+        let dir = std::env::temp_dir().join(format!("m0_amd_vodka_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let vodka_root = dir.join("Vodka");
+        let sibling_data = dir.join("app.skuza.vodka").join("data").join("7952987A");
+        std::fs::create_dir_all(&vodka_root).unwrap();
+        std::fs::create_dir_all(&sibling_data).unwrap();
+        std::fs::write(vodka_root.join("vodka.exe"), b"MZ").unwrap();
+
+        let sibling_lcfg = dir.join("app.skuza.vodka").join("launcher-config.json");
+        let lcfg_raw = r#"{
+  "paths": { "gameDir": "G:\\downloads\\Games\\Grand Theft Auto VI\\game" },
+  "launch": {
+    "console": "series-x",
+    "resolution": "2560x1440",
+    "dlssInt8": true,
+    "asyncCompute": true
+  },
+  "language": "en"
+}"#;
+        std::fs::write(&sibling_lcfg, lcfg_raw).unwrap();
+        assert_eq!(
+            find_vodka_launcher_config_for_root(&vodka_root).as_deref(),
+            Some(sibling_lcfg.as_path())
+        );
+
+        // Reproduce the 12-thread AMD Radeon hardware profile from the user's VODKA log.
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            is_ryzen_or_amd_cpu: true,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 6700 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x73DF,
+            vram_mb: 12_288,
+        });
+        let cfg = BoostConfig::for_hardware(&hw);
+        assert!(!cfg.vodka_ray_reconstruction);
+        assert!(!cfg.vodka_async_compute);
+
+        let mut plan = build_switch_plan(&cfg, &hw);
+        apply_vodka_switch_plan_adjustments(&mut plan, &cfg, &hw);
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_WAIT_PIPELINES" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_PIPELINE_WORKERS" && v == "2"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_IN_WORLD_PIPELINE_WORKERS" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_DLSS_INT8" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_ONE_QUEUE" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_RT_WHOLE" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_ASYNC_COMPUTE" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_REFLEX" && v == "0"));
+
+        // Sanitize stale NVIDIA-only & shader-recompiling keys in sibling VODKA settings.ini.
+        let set_path = sibling_data.join("settings.ini");
+        std::fs::write(
+            &set_path,
+            "[picture]\nupscaler = dlss\nframe_generator = dlss\nray_reconstruction = on\nreflex = boost\ndepth_of_field = off\nvignette = off\naim_vignette = off\ndark_edges = off\nheat_haze = off\n",
+        )
+        .unwrap();
+        let fixed = sanitize_amd_vodka_settings_ini_at(&set_path, cfg.amd_antilag2).unwrap();
+        assert!(fixed >= 8, "expected all stale AMD keys rewritten, got {fixed}");
+        // Second call must be a zero-write no-op.
+        assert_eq!(
+            sanitize_amd_vodka_settings_ini_at(&set_path, cfg.amd_antilag2).unwrap(),
+            0
+        );
+
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let ini = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini.contains("upscaler = fsr"), "expected fsr:\n{ini}");
+        assert!(ini.contains("frame_generator = fsr"), "expected fsr fg:\n{ini}");
+        assert!(ini.contains("ray_reconstruction = off"), "expected rr off:\n{ini}");
+        assert!(ini.contains("reflex = off"), "expected reflex off:\n{ini}");
+        assert!(ini.contains("antilag2 = on"), "expected antilag2 on:\n{ini}");
+        assert!(ini.contains("depth_of_field = default"), "expected dof default:\n{ini}");
+        assert!(ini.contains("vignette = default"), "expected vignette default:\n{ini}");
+        assert!(ini.contains("aim_vignette = default"), "expected aim_vignette default:\n{ini}");
+        assert!(ini.contains("dark_edges = default"), "expected dark_edges default:\n{ini}");
+        assert!(ini.contains("heat_haze = default"), "expected heat_haze default:\n{ini}");
+        assert!(ini.contains("motion_blur = off"), "expected motion_blur off:\n{ini}");
+
+        // launcher-config.json must disable dlssInt8 and asyncCompute on AMD.
+        let lcfg_changed = patch_vodka_launcher_config_at(&sibling_lcfg, &cfg, &hw).unwrap();
+        assert!(lcfg_changed >= 2);
+        let lcfg_out = std::fs::read_to_string(&sibling_lcfg).unwrap();
+        assert!(lcfg_out.contains("\"dlssInt8\": false"), "expected dlssInt8 false:\n{lcfg_out}");
+        assert!(
+            lcfg_out.contains("\"asyncCompute\": false"),
+            "expected asyncCompute false:\n{lcfg_out}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
