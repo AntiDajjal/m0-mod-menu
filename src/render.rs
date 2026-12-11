@@ -882,6 +882,7 @@ impl BoostRenderer {
                     crate::config::SmartPreset::MaxRtSeriesS2k
                     | crate::config::SmartPreset::MaxRtSeriesS4k => "SERIES S RT",
                     crate::config::SmartPreset::LowVramSafe => "LOW-VRAM",
+                    crate::config::SmartPreset::Dlss5Neural => "DLSS 5",
                     crate::config::SmartPreset::StockClean => "STOCK",
                 },
                 crate::config::ActiveProfile::Custom => "CUSTOM",

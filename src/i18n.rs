@@ -364,6 +364,7 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "SHADER / CPU SPIKES" => "SHADER / CPU TAKILMA",
         "RAM PAGING TO SSD" => "RAM SSD'YE TAŞIYOR",
         "BELOW 15 FPS CLIFF" => "15 FPS ALTI DÜŞÜŞ",
+        "REFLEX 2 < 70 FPS" => "REFLEX 2 < 70 FPS",
         "ON" => "AÇIK",
         "OFF" => "KAPALI",
         "READY" => "HAZIR",
@@ -543,6 +544,9 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "Low-VRAM Safe (6-12 GB)" => "Düşük VRAM Güvenli (6-12 GB)",
         "Prevents PCIe spillover on 6-12 GB cards" => "6-12 GB ekran kartlarında PCIe bellek taşmasını önler",
         "Series S 1080p, 2500 MB stream budget, shared alias pools & 512 MiB mips." => "Series S 1080p, 2500 MB akış bütçesi, paylaşımlı havuz ve 512 MiB mip.",
+        "DLSS 5 Neural (No F10 FG)" => "DLSS 5 Neural (F10 FG Kapalı)",
+        "NVIDIA-only DLSS 5 NeuralScreen (disables F10 FG & tweaks)" => "Yalnızca NVIDIA DLSS 5 NeuralScreen (F10 FG ve ek ayarlar kapalı)",
+        "Enables DLSS 5 Neural at 2K Series X with F10 Frame Gen, Reflex 2, and extra post-processing off." => "2K Series X üzerinde F10 Frame Gen, Reflex 2 ve ek efektler kapalıyken DLSS 5 Neural açar.",
         "Stock Clean (A/B Compare)" => "Temiz Varsayılan (A/B Karşılaştır)",
         "Restores stock priorities and disables M0 Engine switches" => "Varsayılan önceliklere döner ve M0 Motor anahtarlarını kapatır",
         "Clean baseline for comparing performance before and after tuning." => "Ayar öncesi ve sonrası performans karşılaştırması için temiz taban.",
@@ -777,9 +781,21 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "Keep Game TAA" => "Oyun TAA'sını Koru",
         "Recommended OFF — prevents double blur with DLSS" => "KAPALI önerilir — DLSS ile çift bulanıklığı önler",
         "Larp v1.1.10+ automatically disables game TAA when DLSS/FSR runs." => "Larp, DLSS/FSR çalışırken oyun TAA'sını otomatik kapatır.",
+        "NVIDIA Reflex Mode" => "NVIDIA Reflex Modu",
+        "Reflex 1 (Low Latency)" => "Reflex 1 (Düşük Gecikme)",
+        "Reflex 2 (Frame Warp)" => "Reflex 2 (Frame Warp)",
+        "READY (Latewarp + Host)" => "HAZIR (Latewarp + Host)",
+        "DLLs Staged (Host Pending)" => "DLL'ler Hazır (Host Bekleniyor)",
+        "Reflex 1 Ready (No Latewarp)" => "Reflex 1 Hazır (Latewarp Yok)",
+        "Streamline Missing" => "Streamline Eksik",
+        "Reflex 1 + PCL (Reflex 2 Frame Warp requires RTX)" => "Reflex 1 + PCL (Reflex 2 Frame Warp için RTX gerekir)",
+        "Reflex 2 Latewarp READY (FG, MFG Unlocker & V-Sync auto-disabled)" => "Reflex 2 Latewarp HAZIR (FG, MFG Unlocker ve V-Sync otomatik kapatıldı)",
+        "Latewarp DLLs staged (waiting for Larp/VODKA host Latewarp build)" => "Latewarp DLL'leri hazır (Larp/VODKA host Latewarp desteği bekleniyor)",
+        "Stage sl.latewarp.dll + nvngx_latewarp.dll via Setup/VODKA Booster" => "Setup/VODKA Booster ile sl.latewarp.dll + nvngx_latewarp.dll kurun",
+        "Sets LARP_REFLEX2=1 + LARP_FG_BACKEND=streamline for Larp & VODKA; auto-disables FG, MFG Unlocker & V-Sync." => "Larp ve VODKA için LARP_REFLEX2=1 + LARP_FG_BACKEND=streamline ayarlar; FG, MFG Unlocker ve V-Sync'i otomatik kapatır.",
         "Reflex CPU Sleep" => "Reflex CPU Uykusu",
-        "ON = lowest input lag; OFF = skip pre-tick sleep" => "AÇIK = en düşük gecikme; KAPALI = ön beklemeyi atla",
-        "Keeps Streamline latency markers active either way." => "Her iki durumda da Streamline gecikme işaretçilerini aktif tutar.",
+        "ON = lowest input lag; OFF = skip pre-tick sleep (#4642)" => "AÇIK = en düşük gecikme; KAPALI = ön beklemeyi atla (#4642)",
+        "Keeps Streamline latency markers active either way (OFF sets LARP_REFLEX_SLEEP=0)." => "Her iki durumda da Streamline gecikme işaretçilerini aktif tutar (KAPALI: LARP_REFLEX_SLEEP=0).",
         "Display Mode" => "Görüntü Modu",
         "Borderless is best for overlays and Alt-Tab" => "Çerçevesiz mod arayüz ve Alt-Tab için en iyisidir",
         "Alt+Enter also toggles fullscreen live in Larp." => "Alt+Enter ile Larp'ta canlı tam ekrana geçebilirsin.",
@@ -934,21 +950,19 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "All 312+ Characters" => "Tüm 312+ Karakterler",
         "No Recent Picks Yet" => "Henüz Son Seçim Yok",
         "Base Skin" => "Temel Görünüm",
-        "FULL BODY CLOTHES MOD" => "TAM KAPALI KIYAFET MODU",
-        "Full Body Clothes Mod (World + Player)" => "Tam Kapalı Kıyafet Modu (Dünya + Oyuncu)",
-        "Full Body Clothes Mod (City)" => "Tam Kapalı Kıyafet Modu (Şehir)",
-        "Full Body Outfit Style" => "Tam Kapalı Kıyafet Stili",
-        "Full Body Target Scope" => "Tam Kapalı Hedef Kapsamı",
-        "Dress Player in Full Body Clothes" => "Oyuncuya Tam Kapalı Kıyafet Giydir",
-        "Dress All Nearby Peds Now (Burst)" => "Yakındaki Herkese Şimdi Giydir (Toplu)",
-        "Full Cover Black (Hoodie + Mask)" => "Tam Kapalı Siyah (Kapüşonlu + Maske)",
-        "Layered Black Coat & Mask" => "Katmanlı Siyah Hırka & Maske",
-        "Full Cover Black (Face Open)" => "Tam Kapalı Siyah (Yüz Açık)",
-        "Modest Navy & Emerald (Face Open)" => "Lacivert & Zümrüt Kapalı (Yüz Açık)",
+        "CHASE & LIONESS FURSUIT MOD" => "CHASE & LIONESS KOSTÜM MODU",
+        "Chase & Lioness Mod (Females + NPCs)" => "Chase & Lioness Modu (Kadın Oyuncu + NPC)",
+        "Chase & Lioness Fursuit Mod (City)" => "Chase & Lioness Kostüm Modu (Şehir)",
+        "Fursuit Style" => "Kostüm Stili",
+        "Fursuit Target Scope" => "Kostüm Hedef Kapsamı",
+        "Swap Player to Chase / Lioness Now" => "Oyuncuyu Şimdi Chase / Lioness Yap",
+        "Swap All Nearby Females Now (Burst)" => "Yakındaki Tüm Kadınları Şimdi Değiştir",
+        "Chase & Lioness Mix (50/50)" => "Chase & Lioness Karışık (50/50)",
+        "Chase Only (Fox Fursuit)" => "Sadece Chase (Tilki Kostümü)",
+        "Lioness Only (Apex Fursuit)" => "Sadece Lioness (Dişi Aslan)",
+        "All Females (Lucia + Female NPCs)" => "Tüm Kadınlar (Lucia + Kadın NPC'ler)",
+        "Female NPCs Only (City Women)" => "Sadece Kadın NPC'ler (Şehir)",
         "Everyone (All Peds + Player)" => "Herkes (Tüm NPC'ler + Oyuncu)",
-        "All Women (Female NPCs + Lucia)" => "Tüm Kadınlar (Kadın NPC'ler + Lucia)",
-        "World NPCs Only (Everyone)" => "Sadece Dünya NPC'leri (Herkes)",
-        "World Women Only (Strippers & NPCs)" => "Sadece Dünya Kadınları",
         "Player Only" => "Sadece Oyuncu",
         "Play As Animals" => "Hayvan Olarak Oyna",
         "Transform into Panthers, Alligators, Sharks, Dogs, Eagles & more" => "Panter, Timsah, Köpekbalığı, Köpek, Kartal ve dahasına dönüş",
@@ -2061,6 +2075,8 @@ mod tests {
             "Varlık ID: 0x1234  •  Dünyada oluşturulur."
         );
         assert_eq!(uppercase(Language::Turkish, "Hızlı İşlemler"), "HIZLI İŞLEMLER");
+        assert_eq!(tr(Language::Turkish, "NVIDIA Reflex Mode"), "NVIDIA Reflex Modu");
+        assert_eq!(tr(Language::Turkish, "Reflex 1 (Low Latency)"), "Reflex 1 (Düşük Gecikme)");
     }
 
     #[test]
@@ -2109,5 +2125,7 @@ mod tests {
         assert!(
             footer_hint(Language::Chinese, true, "Insert", "F4", "F6", true).contains("修改器")
         );
+        assert_eq!(tr(Language::Chinese, "NVIDIA Reflex Mode"), "NVIDIA Reflex 模式");
+        assert_eq!(tr(Language::Chinese, "REFLEX 2 < 70 FPS"), "Reflex 2 低于 70 FPS");
     }
 }

@@ -1513,11 +1513,12 @@ pub enum PresetChoice {
     MaxRtSeriesS4k = 7,
     MaxVisualsRt = 8,
     LowVramSafe = 9,
-    StockClean = 10,
+    Dlss5Neural = 10,
+    StockClean = 11,
 }
 
 impl PresetChoice {
-    pub const ALL: [PresetChoice; 11] = [
+    pub const ALL: [PresetChoice; 12] = [
         PresetChoice::KeepCurrent,
         PresetChoice::SmartBalanced,
         PresetChoice::MaxFpsSeriesS,
@@ -1528,6 +1529,7 @@ impl PresetChoice {
         PresetChoice::MaxRtSeriesS4k,
         PresetChoice::MaxVisualsRt,
         PresetChoice::LowVramSafe,
+        PresetChoice::Dlss5Neural,
         PresetChoice::StockClean,
     ];
 
@@ -1535,6 +1537,15 @@ impl PresetChoice {
         let len = Self::ALL.len() as i32;
         let next = (self as i32 + delta).rem_euclid(len) as usize;
         Self::ALL[next]
+    }
+
+    pub fn step_for_hw(self, delta: i32, hw: &HardwareProfile) -> Self {
+        let mut next = self.step(delta);
+        if !hw.is_nvidia && next == Self::Dlss5Neural {
+            let dir = if delta >= 0 { 1 } else { -1 };
+            next = next.step(dir);
+        }
+        next
     }
 
     pub fn to_smart_preset(self) -> Option<SmartPreset> {
@@ -1549,6 +1560,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS4k => Some(SmartPreset::MaxRtSeriesS4k),
             Self::MaxVisualsRt => Some(SmartPreset::MaxVisualsRt),
             Self::LowVramSafe => Some(SmartPreset::LowVramSafe),
+            Self::Dlss5Neural => Some(SmartPreset::Dlss5Neural),
             Self::StockClean => Some(SmartPreset::StockClean),
         }
     }
@@ -1564,6 +1576,7 @@ impl PresetChoice {
             ActiveProfile::Template(SmartPreset::MaxRtSeriesS4k) => Self::MaxRtSeriesS4k,
             ActiveProfile::Template(SmartPreset::MaxVisualsRt) => Self::MaxVisualsRt,
             ActiveProfile::Template(SmartPreset::LowVramSafe) => Self::LowVramSafe,
+            ActiveProfile::Template(SmartPreset::Dlss5Neural) => Self::Dlss5Neural,
             ActiveProfile::Template(SmartPreset::StockClean) => Self::StockClean,
             ActiveProfile::Custom | ActiveProfile::CustomSlot(_) => Self::KeepCurrent,
         }
@@ -1581,6 +1594,7 @@ impl PresetChoice {
             "max-rt-s-4k" => Some(Self::MaxRtSeriesS4k),
             "max-visuals" | "visuals" | "cinema" => Some(Self::MaxVisualsRt),
             "low-vram" | "lowvram" | "8gb" | "safe" => Some(Self::LowVramSafe),
+            "dlss5" | "dlss-5" | "dlss5-neural" => Some(Self::Dlss5Neural),
             "stock" | "clean" | "stock-clean" => Some(Self::StockClean),
             _ => None,
         }
@@ -1598,6 +1612,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS4k => "Max RT Series S — 4K (2160p)",
             Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
+            Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
         }
     }
@@ -1614,6 +1629,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS4k => "4K 2160p Series S Max RT + 3x FG (Smooth 4K RT w/ headroom)",
             Self::MaxVisualsRt => "4K Series X Ultra Visuals + 3x FG + Neural Clarity sharpening",
             Self::LowVramSafe => "Safe 8-12 GB VRAM cap + shared alias + 512M mips (Series S)",
+            Self::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen (F10 FG, Reflex 2 & extra tweaks OFF)",
             Self::StockClean => "100% vanilla Larp defaults — zero M0 engine overrides",
         }
     }
@@ -1627,7 +1643,8 @@ impl PresetChoice {
             Self::SeriesXBalanced
             | Self::MaxRtSeriesX2k
             | Self::MaxRtSeriesX4k
-            | Self::MaxVisualsRt => "Series X",
+            | Self::MaxVisualsRt
+            | Self::Dlss5Neural => "Series X",
             _ => "Series X or Series S",
         }
     }
@@ -1641,7 +1658,12 @@ pub fn load_preset_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> PresetCho
         return PresetChoice::SmartBalanced;
     }
     let cfg = BoostConfig::load_from_file(&ini, hw);
-    PresetChoice::from_active_profile(cfg.active_profile)
+    let choice = PresetChoice::from_active_profile(cfg.active_profile);
+    if !hw.is_nvidia && choice == PresetChoice::Dlss5Neural {
+        PresetChoice::SmartBalanced
+    } else {
+        choice
+    }
 }
 
 /// Applies the chosen preset to `M0Config.ini`, syncs `Larp\options.ini` (strict `options.ps1`-safe)
@@ -3493,6 +3515,65 @@ pub fn uninstall_m0_vodka(raw_path: &Path, purge_config: bool) -> Result<Vec<Str
     Ok(log)
 }
 
+/// Builds VODKA Direct Play runtime env overrides (`LARP_RESOLUTION`, `LARP_DLSS_PATH`,
+/// `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`, `LARP_XESS_PATH`, and Ryzen 6C/12T contention guards).
+pub fn vodka_direct_launch_env(
+    vodka_dir: &Path,
+    exe_dir: &Path,
+    cfg_txt: &str,
+    hw: &HardwareProfile,
+) -> Vec<(&'static str, String)> {
+    let mut envs = Vec::new();
+    let res = json_extract_string_field(cfg_txt, "resolution")
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            let (w_s, h_s) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))?;
+            let w = w_s.trim().parse::<u32>().ok()?;
+            let h = h_s.trim().parse::<u32>().ok()?;
+            (w >= 1280 && h >= 720).then(|| format!("{w}x{h}"))
+        })
+        .or_else(|| {
+            (hw.display_w >= 1280 && hw.display_h >= 720)
+                .then(|| format!("{}x{}", hw.display_w, hw.display_h))
+        });
+    if let Some(r) = res {
+        envs.push(("LARP_RESOLUTION", r));
+    }
+    if let Some(dlss_dir) = [exe_dir.join("dlss"), vodka_dir.join("dlss"), exe_dir.to_path_buf()]
+        .into_iter()
+        .find(|d| d.join("nvngx_dlss.dll").is_file())
+    {
+        envs.push(("LARP_DLSS_PATH", dlss_dir.to_string_lossy().into_owned()));
+    }
+    if let Some(sl_dir) = [exe_dir.join("streamline"), vodka_dir.join("streamline")]
+        .into_iter()
+        .find(|d| d.join("sl.interposer.dll").is_file())
+    {
+        envs.push(("LARP_STREAMLINE_DIR", sl_dir.to_string_lossy().into_owned()));
+    }
+    if let Some(fsr_dir) = [exe_dir.join("fsr"), vodka_dir.join("fsr")]
+        .into_iter()
+        .find(|d| d.join("amd_fidelityfx_upscaler_dx12.dll").is_file() || d.is_dir())
+    {
+        envs.push(("LARP_FSR_PATH", fsr_dir.to_string_lossy().into_owned()));
+    }
+    if let Some(xess_dir) = [exe_dir.join("xess"), vodka_dir.join("xess")]
+        .into_iter()
+        .find(|d| d.join("libxess.dll").is_file() || d.is_dir())
+    {
+        envs.push(("LARP_XESS_PATH", xess_dir.to_string_lossy().into_owned()));
+    }
+    if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
+        envs.push(("LARP_OPT_FEED_UNLOCKED", "0".into()));
+        envs.push(("LARP_DEFER_LISTS", "0".into()));
+    }
+    if hw.total_ram_mb >= 28_000 {
+        envs.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
+    }
+    envs.push(("LARP_SEND_AS_PREPARED", "1".into()));
+    envs
+}
+
 /// Launches VODKA either via `vodka-launcher.exe` (`direct_series_s == None`) or directly via
 /// `vodka.exe run <gameDir>\game_scarlett_master.exe --execute --console <series-x|series-s>`.
 #[cfg(windows)]
@@ -3605,6 +3686,10 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
         .filter(|s| !s.is_empty())
     {
         cmd.env("LARP_SHADER_REPLACE", sr);
+    }
+    let hw = HardwareProfile::detect_basic();
+    for (k, v) in vodka_direct_launch_env(&vodka_dir, &exe_dir, &cfg_txt, &hw) {
+        cmd.env(k, v);
     }
 
     cmd.spawn()
@@ -3931,6 +4016,437 @@ pub fn scan_injectable_processes(show_all: bool) -> Vec<TargetProcess> {
 #[cfg(not(windows))]
 pub fn scan_injectable_processes(_show_all: bool) -> Vec<TargetProcess> {
     Vec::new()
+}
+
+/// Core NVIDIA Streamline runtime DLLs required by Larp (`LARP_STREAMLINE_DIR`) and VODKA (`<Vodka>\streamline\`).
+pub const STREAMLINE_CORE_FILES: &[&str] = &[
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+];
+
+/// Optional Reflex 2 Frame Warp (`kFeatureLatewarp`) DLLs staged alongside Streamline core DLLs.
+pub const STREAMLINE_LATEWARP_FILES: &[&str] = &["sl.latewarp.dll", "nvngx_latewarp.dll"];
+
+pub fn detect_streamline_status(port_dir: &Path) -> injector::NvidiaDlssRuntimeStatus {
+    injector::detect_nvidia_dlss_runtime(port_dir)
+}
+
+fn parse_sha256_manifest_file(path: &Path) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read SHA-256 manifest {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once('=') {
+            let hash = v.trim();
+            let base = k.trim().rsplit(['/', '\\']).next().unwrap_or("");
+            if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !base.is_empty() {
+                out.push((base.to_ascii_lowercase(), hash.to_ascii_lowercase()));
+            }
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let Some(raw_name) = parts.next() else { continue };
+        let clean = raw_name.trim_start_matches('*');
+        let base = clean.rsplit(['/', '\\']).next().unwrap_or("");
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && !base.is_empty() {
+            out.push((base.to_ascii_lowercase(), hash.to_ascii_lowercase()));
+        }
+    }
+    if out.is_empty() {
+        return Err(format!("No valid SHA-256 entries found in {}", path.display()));
+    }
+    Ok(out)
+}
+
+fn extract_streamline_zip_to_temp(zip_path: &Path, dst_dir: &Path) -> Result<usize, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let allowlist: Vec<&str> = STREAMLINE_CORE_FILES
+        .iter()
+        .chain(STREAMLINE_LATEWARP_FILES.iter())
+        .chain(["sl.dlss_g.dll", "nvngx_dlssg.dll"].iter())
+        .copied()
+        .collect();
+
+    let mut f = std::fs::File::open(zip_path)
+        .map_err(|e| format!("Failed to open Streamline archive {}: {e}", zip_path.display()))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("Failed to stat archive: {e}"))?
+        .len();
+    if file_len < 22 {
+        return Err("Streamline ZIP archive is truncated or empty.".into());
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    f.seek(SeekFrom::Start(file_len - tail_len as u64))
+        .map_err(|e| format!("Seek ZIP EOCD failed: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail)
+        .map_err(|e| format!("Read ZIP EOCD failed: {e}"))?;
+
+    let eocd_rel = (0..=tail_len.saturating_sub(22))
+        .rev()
+        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "File is not a valid ZIP archive (missing EOCD).".to_owned())?;
+    let u16_le = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_le = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+
+    let cd_entries = u16_le(&tail, eocd_rel + 10) as usize;
+    let cd_size = u32_le(&tail, eocd_rel + 12) as usize;
+    let cd_offset = u64::from(u32_le(&tail, eocd_rel + 16));
+    if cd_offset + cd_size as u64 > file_len || cd_size > 16 * 1024 * 1024 {
+        return Err("Streamline ZIP central directory bounds are invalid.".into());
+    }
+    f.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("Seek CD failed: {e}"))?;
+    let mut cd = vec![0u8; cd_size];
+    f.read_exact(&mut cd)
+        .map_err(|e| format!("Read CD failed: {e}"))?;
+
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Create temp stage dir {} failed: {e}", dst_dir.display()))?;
+
+    let mut extracted = 0usize;
+    let mut pos = 0usize;
+    for _ in 0..cd_entries {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = u16_le(&cd, pos + 10);
+        let expected_crc = u32_le(&cd, pos + 16);
+        let comp_size = u32_le(&cd, pos + 20) as usize;
+        let uncomp_size = u32_le(&cd, pos + 24) as usize;
+        let name_len = u16_le(&cd, pos + 28) as usize;
+        let extra_len = u16_le(&cd, pos + 30) as usize;
+        let comment_len = u16_le(&cd, pos + 32) as usize;
+        let lfh_offset = u64::from(u32_le(&cd, pos + 42));
+        let next_pos = pos + 46 + name_len + extra_len + comment_len;
+        if next_pos > cd.len() {
+            break;
+        }
+        let raw_name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
+        pos = next_pos;
+
+        if is_unsafe_zip_entry_path(&raw_name) || raw_name.ends_with(['/', '\\']) {
+            continue;
+        }
+        let base = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
+        let Some(&canon_name) = allowlist.iter().find(|allow| allow.eq_ignore_ascii_case(base))
+        else {
+            continue;
+        };
+        if uncomp_size > 256 * 1024 * 1024 || comp_size > 256 * 1024 * 1024 {
+            return Err(format!("Unexpectedly large ZIP entry: {canon_name}"));
+        }
+
+        let mut lfh = [0u8; 30];
+        f.seek(SeekFrom::Start(lfh_offset))
+            .map_err(|e| format!("Seek LFH for {canon_name} failed: {e}"))?;
+        f.read_exact(&mut lfh)
+            .map_err(|e| format!("Read LFH for {canon_name} failed: {e}"))?;
+        if &lfh[0..4] != b"PK\x03\x04" {
+            return Err(format!("Invalid ZIP local header for {canon_name}"));
+        }
+        let data_off = lfh_offset + 30 + u16_le(&lfh, 26) as u64 + u16_le(&lfh, 28) as u64;
+        f.seek(SeekFrom::Start(data_off))
+            .map_err(|e| format!("Seek ZIP data for {canon_name} failed: {e}"))?;
+        let mut comp_buf = vec![0u8; comp_size];
+        f.read_exact(&mut comp_buf)
+            .map_err(|e| format!("Read compressed {canon_name} failed: {e}"))?;
+        let raw_out = match method {
+            0 => comp_buf,
+            8 => {
+                let mut out = vec![0u8; uncomp_size];
+                let (decoded, rc) = zlib_rs::decompress_slice(
+                    &mut out,
+                    &comp_buf,
+                    zlib_rs::InflateConfig { window_bits: -15 },
+                );
+                if rc != zlib_rs::ReturnCode::Ok || decoded.len() != uncomp_size {
+                    return Err(format!("Deflate failed for {canon_name} (rc={rc:?})"));
+                }
+                out
+            }
+            m => return Err(format!("Unsupported ZIP method {m} for {canon_name}")),
+        };
+        let actual_crc = crc32_ieee(&raw_out);
+        if actual_crc != expected_crc {
+            return Err(format!("CRC-32 mismatch for {canon_name}"));
+        }
+        let dst_path = dst_dir.join(canon_name);
+        if !dst_path.exists() {
+            std::fs::write(&dst_path, &raw_out)
+                .map_err(|e| format!("Write temp {canon_name} failed: {e}"))?;
+            extracted += 1;
+        }
+    }
+    Ok(extracted)
+}
+
+fn find_dll_in_sdk_dir(src_root: &Path, filename: &str) -> Option<PathBuf> {
+    for sub in [
+        src_root.to_path_buf(),
+        src_root.join("streamline"),
+        src_root.join("bin").join("streamline"),
+        src_root.join("bin").join("x64"),
+        src_root.join("lib").join("x64"),
+        src_root.join("x64"),
+    ] {
+        let cand = sub.join(filename);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Stages & SHA-256 verifies NVIDIA Streamline + Reflex 2 Latewarp DLLs into
+/// `<Larp>\bin\streamline\` or `<Vodka>\streamline\` (works cleanly for BOTH ports).
+/// Preserves Streamline Authenticode signatures untouched and aborts before writing if any
+/// PE64 check or optional `sha256_manifest` (`SHA256SUMS.txt`) digest fails.
+pub fn stage_streamline_runtime(
+    port_raw: &Path,
+    src_raw: &Path,
+    sha256_manifest: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    let port_dir = normalize_port_dir_any(port_raw).ok_or_else(|| {
+        format!(
+            "Select a valid Larp or VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
+            port_raw.display()
+        )
+    })?;
+    let dst_streamline = injector::resolve_streamline_dir_for_root(&port_dir);
+    let expected_hashes = match sha256_manifest {
+        Some(m) => Some(parse_sha256_manifest_file(m)?),
+        None => None,
+    };
+
+    let tmp_extract_dir = if src_raw.is_file()
+        && src_raw
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "m0_sl_stage_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        extract_streamline_zip_to_temp(src_raw, &tmp)?;
+        Some(tmp)
+    } else if src_raw.is_dir() {
+        None
+    } else {
+        return Err(format!(
+            "Streamline source must be an extracted SDK folder or .zip archive: {}",
+            src_raw.display()
+        ));
+    };
+
+    let stage_result = (|| -> Result<Vec<String>, String> {
+        let search_root = tmp_extract_dir.as_deref().unwrap_or(src_raw);
+        let mut to_copy: Vec<(&'static str, PathBuf, String)> = Vec::new();
+
+        for &name in STREAMLINE_CORE_FILES {
+            let Some(p) = find_dll_in_sdk_dir(search_root, name) else {
+                return Err(format!(
+                    "Streamline source is missing required core DLL {name} inside {}",
+                    search_root.display()
+                ));
+            };
+            validate_pe64_dll(&p)?;
+            let sha = m0_mod_menu::amd_support::sha256_file(&p)
+                .map_err(|e| format!("Failed hashing {name}: {e}"))?;
+            to_copy.push((name, p, sha));
+        }
+
+        let mut has_all_latewarp = true;
+        for &name in STREAMLINE_LATEWARP_FILES {
+            if let Some(p) = find_dll_in_sdk_dir(search_root, name) {
+                validate_pe64_dll(&p)?;
+                let sha = m0_mod_menu::amd_support::sha256_file(&p)
+                    .map_err(|e| format!("Failed hashing {name}: {e}"))?;
+                to_copy.push((name, p, sha));
+            } else {
+                has_all_latewarp = false;
+            }
+        }
+        for &opt_name in &["sl.dlss_g.dll", "nvngx_dlssg.dll"] {
+            if let Some(p) = find_dll_in_sdk_dir(search_root, opt_name) {
+                validate_pe64_dll(&p)?;
+                let sha = m0_mod_menu::amd_support::sha256_file(&p)
+                    .map_err(|e| format!("Failed hashing {opt_name}: {e}"))?;
+                to_copy.push((opt_name, p, sha));
+            }
+        }
+
+        if let Some(ref manifest) = expected_hashes {
+            for (name, _src, actual_sha) in &to_copy {
+                let expected = manifest
+                    .iter()
+                    .find(|(f, _)| f.eq_ignore_ascii_case(name))
+                    .map(|(_, h)| h.as_str())
+                    .ok_or_else(|| {
+                        format!("SHA-256 manifest does not list staged DLL {name}")
+                    })?;
+                if !actual_sha.eq_ignore_ascii_case(expected) {
+                    return Err(format!(
+                        "SHA-256 mismatch for {name}: expected {expected}, got {actual_sha}"
+                    ));
+                }
+            }
+        }
+
+        std::fs::create_dir_all(&dst_streamline).map_err(|e| {
+            format!(
+                "Failed to create Streamline folder {}: {e}",
+                dst_streamline.display()
+            )
+        })?;
+
+        let mut receipt_lines = Vec::new();
+        let mut out = vec![format!(
+            "Staged Streamline runtime -> {}",
+            dst_streamline.display()
+        )];
+        for (name, src, sha) in &to_copy {
+            let dst = dst_streamline.join(name);
+            let part = dst_streamline.join(format!(".{name}.part"));
+            std::fs::copy(src, &part)
+                .map_err(|e| format!("Failed staging {name}: {e}"))?;
+            if dst.exists() {
+                let _ = std::fs::remove_file(&dst);
+            }
+            if let Err(e) = std::fs::rename(&part, &dst) {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("Failed installing {}: {e}", dst.display()));
+            }
+            let zone = PathBuf::from(format!("{}:Zone.Identifier", dst.display()));
+            let _ = std::fs::remove_file(&zone);
+            receipt_lines.push(format!("{sha}  {name}"));
+            out.push(format!("  {name} (PE64 + SHA-256 {}...)", &sha[..12]));
+        }
+
+        let m0_dir = port_dir.join("M0ModMenu");
+        let _ = std::fs::create_dir_all(&m0_dir);
+        let receipt_path = m0_dir.join("streamline_sha256.txt");
+        let _ = m0_mod_menu::config::atomic_write_text(
+            &receipt_path,
+            &format!("{}\r\n", receipt_lines.join("\r\n")),
+        );
+
+        let st = detect_streamline_status(&port_dir);
+        out.push(if has_all_latewarp {
+            format!(
+                "Latewarp DLLs verified ({} DLLs staged) — Status: {}",
+                to_copy.len(),
+                st.reflex2_status_badge()
+            )
+        } else {
+            format!(
+                "Streamline core staged ({} DLLs; sl.latewarp.dll/nvngx_latewarp.dll pending SDK drop) — Status: {}",
+                to_copy.len(),
+                st.reflex2_status_badge()
+            )
+        });
+        Ok(out)
+    })();
+
+    if let Some(ref tmp) = tmp_extract_dir {
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+    stage_result
+}
+
+/// Applies NVIDIA Reflex mode (`Off` / `Reflex 1` / `Reflex 2 Frame Warp`) cleanly for EITHER
+/// Larp or VODKA, enforcing RTX gating, FG/MFG mutual exclusion, and port config sync.
+pub fn apply_reflex_mode_to_port(
+    port_raw: &Path,
+    mode: m0_mod_menu::config::ReflexMode,
+    reflex_sleep: Option<bool>,
+    hw: &HardwareProfile,
+) -> Result<Vec<String>, String> {
+    let port_dir = normalize_port_dir_any(port_raw).ok_or_else(|| {
+        format!(
+            "Could not find bin\\larp.exe or vodka.exe inside:\r\n{}",
+            port_raw.display()
+        )
+    })?;
+    if !hw.is_nvidia {
+        return Err("NVIDIA Reflex 1/2 is only supported on NVIDIA GPUs (use Anti-Lag 2 on AMD).".into());
+    }
+    if mode == m0_mod_menu::config::ReflexMode::Reflex2FrameWarp && !hw.supports_reflex2() {
+        return Err("Reflex 2 (Frame Warp) requires an NVIDIA RTX GPU.".into());
+    }
+
+    let is_vodka = normalize_vodka_dir(&port_dir).is_some();
+    let m0_dir = port_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    cfg.reflex_mode = mode;
+    if let Some(sleep) = reflex_sleep {
+        cfg.reflex_sleep = sleep;
+    }
+    cfg.enforce_reflex2_mutual_exclusion(hw);
+    cfg.sanitize_guardrails();
+    let saved = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed saving {}: {e}", m0_dir.join("M0Config.ini").display()))?;
+
+    let mut log = vec![format!(
+        "Saved {} (reflex2_mode={}, reflex_sleep={})",
+        saved.display(),
+        cfg.reflex_mode.ini_val(),
+        u8::from(cfg.reflex_sleep)
+    )];
+
+    if is_vodka {
+        let data_dir = resolve_vodka_data_dir(&port_dir);
+        let f10_ini = data_dir.join("7952987A").join("settings.ini");
+        if f10_ini.is_file()
+            || cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+        {
+            if let Some(parent) = f10_ini.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            injector::sync_vodka_settings_ini_at(&f10_ini, &cfg, hw)?;
+            log.push(format!("Synced VODKA {}", f10_ini.display()));
+        }
+        if let Some(lcfg) = find_vodka_launcher_config(&port_dir) {
+            let n = patch_vodka_launcher_config_at(&lcfg, &cfg, hw)?;
+            log.push(format!("Synced VODKA {} ({n} field(s))", lcfg.display()));
+        }
+    } else {
+        let opt_ini = port_dir.join("options.ini");
+        if opt_ini.is_file() {
+            injector::sync_options_ini_at(&opt_ini, &cfg, hw)?;
+            log.push(format!("Synced Larp {}", opt_ini.display()));
+        }
+        let f10_ini = port_dir.join("data").join("7952987A").join("settings.ini");
+        if f10_ini.is_file()
+            || cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+        {
+            if let Some(parent) = f10_ini.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            injector::sync_f10_settings_ini_at(&f10_ini, &cfg, hw)?;
+            log.push(format!("Synced Larp {}", f10_ini.display()));
+        }
+    }
+
+    let st = detect_streamline_status(&port_dir);
+    log.push(format!("Streamline status: {}", st.reflex2_status_badge()));
+    Ok(log)
 }
 
 /// Validates that `path` is a real 64-bit (`PE32+`) Windows DLL before attempting injection.
@@ -4966,7 +5482,7 @@ mod tests {
         assert!(!vodka.join("options.ini").exists(), "VODKA preset must NEVER create options.ini");
         let set_txt = std::fs::read_to_string(data_dir.join("7952987A").join("settings.ini"))
             .expect("VODKA settings.ini written");
-        assert!(set_txt.contains("resolution = 2560x1440"));
+        assert!(!set_txt.contains("resolution ="));
         assert!(set_txt.contains("depth_of_field = off"));
         assert!(set_txt.contains("aim_vignette = off"));
         assert!(set_txt.contains("dark_edges = off"));
@@ -4995,6 +5511,157 @@ mod tests {
         let loaded = load_hotkeys_from_larp(&vodka, &hw);
         assert!(!loaded.mod_menu_only);
         assert_eq!(loaded.open_vk, 0x24);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn streamline_latewarp_staging_verifies_pe64_and_sha256_for_larp_and_vodka() {
+        fn fake_pe64_dll(tag: &[u8]) -> Vec<u8> {
+            let mut buf = vec![0u8; 0x200];
+            buf[0..2].copy_from_slice(b"MZ");
+            buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+            buf[0x80 + 22..0x80 + 24].copy_from_slice(&0x2000u16.to_le_bytes());
+            buf[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+            let copy_len = tag.len().min(64);
+            buf[0x140..0x140 + copy_len].copy_from_slice(&tag[..copy_len]);
+            buf
+        }
+
+        let tmp = std::env::temp_dir().join(format!("m0_sl_stage_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        let vodka = tmp.join("Vodka");
+        let sdk = tmp.join("sdk_drop").join("bin").join("x64");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::create_dir_all(larp.join("data").join("7952987A")).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(larp.join("options.ini"), "frame_rate = 60\n").unwrap();
+        std::fs::write(
+            larp.join("data").join("7952987A").join("settings.ini"),
+            "[picture]\nframe_generation = 4x\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(&vodka).unwrap();
+        std::fs::create_dir_all(vodka.join("data").join("7952987A")).unwrap();
+        std::fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(
+            vodka.join("data").join("7952987A").join("settings.ini"),
+            "[picture]\nframe_generation = 3x\n",
+        )
+        .unwrap();
+
+        std::fs::create_dir_all(&sdk).unwrap();
+        let mut manifest = String::new();
+        for &name in STREAMLINE_CORE_FILES
+            .iter()
+            .chain(STREAMLINE_LATEWARP_FILES.iter())
+        {
+            let bytes = fake_pe64_dll(name.as_bytes());
+            let sha = m0_mod_menu::amd_support::sha256_bytes(&bytes);
+            std::fs::write(sdk.join(name), &bytes).unwrap();
+            manifest.push_str(&format!("{sha}  {name}\n"));
+        }
+        let manifest_path = tmp.join("SHA256SUMS.txt");
+        std::fs::write(&manifest_path, &manifest).unwrap();
+
+        // Stages cleanly into Larp\bin\streamline AND Vodka\streamline!
+        let llog = stage_streamline_runtime(&larp, &tmp.join("sdk_drop"), Some(&manifest_path))
+            .expect("stage Larp streamline");
+        assert!(llog.iter().any(|l| l.contains("Latewarp DLLs verified")));
+        assert!(larp.join("bin").join("streamline").join("sl.latewarp.dll").is_file());
+        assert!(larp.join("bin").join("streamline").join("nvngx_latewarp.dll").is_file());
+        assert!(larp.join("M0ModMenu").join("streamline_sha256.txt").is_file());
+
+        let vlog = stage_streamline_runtime(&vodka, &tmp.join("sdk_drop"), Some(&manifest_path))
+            .expect("stage VODKA streamline");
+        assert!(vlog.iter().any(|l| l.contains("Latewarp DLLs verified")));
+        assert!(vodka.join("streamline").join("sl.latewarp.dll").is_file());
+        assert!(vodka.join("streamline").join("nvngx_latewarp.dll").is_file());
+
+        // Reject tampered SHA-256 manifest before writing.
+        let bad_manifest = tmp.join("BAD_SUMS.txt");
+        std::fs::write(
+            &bad_manifest,
+            format!("{}  sl.interposer.dll\n", "0".repeat(64)),
+        )
+        .unwrap();
+        assert!(stage_streamline_runtime(&vodka, &tmp.join("sdk_drop"), Some(&bad_manifest)).is_err());
+
+        // Reject non-PE64 payload.
+        let bad_sdk = tmp.join("bad_sdk");
+        std::fs::create_dir_all(&bad_sdk).unwrap();
+        std::fs::write(bad_sdk.join("sl.interposer.dll"), b"not-a-pe64-dll").unwrap();
+        assert!(stage_streamline_runtime(&larp, &bad_sdk, None).is_err());
+
+        // CLI reflex2 setter works on both Larp and VODKA.
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        apply_reflex_mode_to_port(
+            &larp,
+            m0_mod_menu::config::ReflexMode::Reflex2FrameWarp,
+            Some(false),
+            &hw,
+        )
+        .expect("apply reflex2 to larp");
+        assert!(
+            std::fs::read_to_string(larp.join("data").join("7952987A").join("settings.ini"))
+                .unwrap()
+                .contains("frame_generation = off")
+        );
+        apply_reflex_mode_to_port(
+            &vodka,
+            m0_mod_menu::config::ReflexMode::Reflex2FrameWarp,
+            Some(false),
+            &hw,
+        )
+        .expect("apply reflex2 to vodka");
+        assert!(
+            std::fs::read_to_string(vodka.join("data").join("7952987A").join("settings.ini"))
+                .unwrap()
+                .contains("frame_generation = off")
+        );
+
+        // Direct Play launcher env emits DLSS/Streamline/resolution + 5600X contention guards.
+        std::fs::create_dir_all(vodka.join("dlss")).unwrap();
+        std::fs::write(vodka.join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+        std::fs::create_dir_all(vodka.join("fsr")).unwrap();
+        std::fs::create_dir_all(vodka.join("xess")).unwrap();
+        let mut hw_5600x = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            ..HardwareProfile::default()
+        };
+        hw_5600x.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_050,
+        });
+        let direct_env = vodka_direct_launch_env(
+            &vodka,
+            &vodka,
+            "{\n  \"launch\": {\n    \"resolution\": \"2560x1440\"\n  }\n}\n",
+            &hw_5600x,
+        );
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_RESOLUTION" && v == "2560x1440"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DLSS_PATH" && v.ends_with("dlss")));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_STREAMLINE_DIR" && v.ends_with("streamline")));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_FSR_PATH"));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_XESS_PATH"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_OPT_FEED_UNLOCKED" && v == "0"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "0"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_SEND_AS_PREPARED" && v == "1"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

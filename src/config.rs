@@ -669,7 +669,7 @@ impl FrameGeneratorChoiceMode {
     }
 }
 
-/// Larp parallel render-phase recording threads (`LARP_SUBRENDER_WORKERS`: 5..8).
+/// Larp parallel render-phase recording threads (`LARP_SUBRENDER_WORKERS`: 2..8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubrenderWorkersMode {
     Auto = 0,
@@ -677,14 +677,20 @@ pub enum SubrenderWorkersMode {
     Six = 2,
     Seven = 3,
     Eight = 4,
+    Two = 5,
+    Three = 6,
+    Four = 7,
 }
 
 impl SubrenderWorkersMode {
     pub fn name(self) -> &'static str {
         match self {
             Self::Auto => "Auto (8)",
+            Self::Two => "2 (6C Safe)",
+            Self::Three => "3 (6C Fit)",
+            Self::Four => "4 Workers",
             Self::Five => "5 (Stock)",
-            Self::Six => "6 (6C Fit)",
+            Self::Six => "6 Workers",
             Self::Seven => "7 Workers",
             Self::Eight => "8 (Max)",
         }
@@ -693,6 +699,9 @@ impl SubrenderWorkersMode {
     pub fn env_val(self) -> Option<&'static str> {
         match self {
             Self::Auto => None,
+            Self::Two => Some("2"),
+            Self::Three => Some("3"),
+            Self::Four => Some("4"),
             Self::Five => Some("5"),
             Self::Six => Some("6"),
             Self::Seven => Some("7"),
@@ -702,6 +711,9 @@ impl SubrenderWorkersMode {
 
     pub fn from_str(s: &str) -> Self {
         match s.trim().to_ascii_lowercase().as_str() {
+            "2" | "two" => Self::Two,
+            "3" | "three" => Self::Three,
+            "4" | "four" => Self::Four,
             "5" | "five" => Self::Five,
             "6" | "six" => Self::Six,
             "7" | "seven" => Self::Seven,
@@ -711,13 +723,18 @@ impl SubrenderWorkersMode {
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(5) {
-            1 => Self::Five,
-            2 => Self::Six,
-            3 => Self::Seven,
-            4 => Self::Eight,
-            _ => Self::Auto,
-        }
+        const ORDER: &[SubrenderWorkersMode] = &[
+            SubrenderWorkersMode::Auto,
+            SubrenderWorkersMode::Two,
+            SubrenderWorkersMode::Three,
+            SubrenderWorkersMode::Four,
+            SubrenderWorkersMode::Five,
+            SubrenderWorkersMode::Six,
+            SubrenderWorkersMode::Seven,
+            SubrenderWorkersMode::Eight,
+        ];
+        let pos = ORDER.iter().position(|&x| x == self).unwrap_or(0) as i32;
+        ORDER[(pos + delta).rem_euclid(ORDER.len() as i32) as usize]
     }
 }
 
@@ -1031,6 +1048,51 @@ impl BorderlessFlipMode {
             2 => Self::ExactVrr,
             _ => Self::Auto,
         }
+    }
+}
+
+/// NVIDIA Reflex latency / Frame Warp mode (`LARP_REFLEX` / `LARP_REFLEX2` / `LARP_LATEWARP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflexMode {
+    Off = 0,
+    Reflex1 = 1,
+    Reflex2FrameWarp = 2,
+}
+
+impl ReflexMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Reflex1 => "Reflex 1 (Low Latency)",
+            Self::Reflex2FrameWarp => "Reflex 2 (Frame Warp)",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Reflex1 => "reflex1",
+            Self::Reflex2FrameWarp => "reflex2",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "disabled" => Self::Off,
+            "reflex2" | "2" | "latewarp" | "framewarp" | "frame_warp" => Self::Reflex2FrameWarp,
+            "reflex1" | "1" | "on" | "boost" => Self::Reflex1,
+            _ => Self::Reflex1,
+        }
+    }
+
+    pub fn next_for_hw(self, delta: i32, supports_reflex2: bool) -> Self {
+        let opts: &[Self] = if supports_reflex2 {
+            &[Self::Off, Self::Reflex1, Self::Reflex2FrameWarp]
+        } else {
+            &[Self::Off, Self::Reflex1]
+        };
+        let pos = opts.iter().position(|&x| x == self).unwrap_or(0) as i32;
+        opts[(pos + delta).rem_euclid(opts.len() as i32) as usize]
     }
 }
 
@@ -1708,11 +1770,12 @@ pub enum SmartPreset {
     MaxRtSeriesS4k,
     MaxVisualsRt,
     LowVramSafe,
+    Dlss5Neural,
     StockClean,
 }
 
 impl SmartPreset {
-    pub const CYCLE_ORDER: [SmartPreset; 10] = [
+    pub const CYCLE_ORDER: [SmartPreset; 11] = [
         SmartPreset::SmartBalanced,
         SmartPreset::MaxFpsSeriesS,
         SmartPreset::SeriesXBalanced,
@@ -1722,6 +1785,7 @@ impl SmartPreset {
         SmartPreset::MaxRtSeriesS4k,
         SmartPreset::MaxVisualsRt,
         SmartPreset::LowVramSafe,
+        SmartPreset::Dlss5Neural,
         SmartPreset::StockClean,
     ];
 
@@ -1736,6 +1800,7 @@ impl SmartPreset {
             Self::MaxRtSeriesS4k => "Max RT — Series S (4K / 2160p)",
             Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
+            Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
         }
     }
@@ -1751,6 +1816,7 @@ impl SmartPreset {
             Self::MaxRtSeriesS4k => "MAX RT S 4K",
             Self::MaxVisualsRt => "MAX 4K RT",
             Self::LowVramSafe => "LOW VRAM",
+            Self::Dlss5Neural => "DLSS 5 NEURAL",
             Self::StockClean => "STOCK A/B",
         }
     }
@@ -1788,6 +1854,7 @@ impl ActiveProfile {
             Self::Template(SmartPreset::MaxRtSeriesS4k) => "max_rt_s_4k",
             Self::Template(SmartPreset::MaxVisualsRt) => "max_4k_rt",
             Self::Template(SmartPreset::LowVramSafe) => "low_vram",
+            Self::Template(SmartPreset::Dlss5Neural) => "dlss5_neural",
             Self::Template(SmartPreset::StockClean) => "stock_clean",
             Self::Custom => "custom",
             Self::CustomSlot(1) => "slot_1",
@@ -1809,6 +1876,7 @@ impl ActiveProfile {
             "max_rt_s_4k" => Self::Template(SmartPreset::MaxRtSeriesS4k),
             "max_4k_rt" => Self::Template(SmartPreset::MaxVisualsRt),
             "low_vram" => Self::Template(SmartPreset::LowVramSafe),
+            "dlss5_neural" => Self::Template(SmartPreset::Dlss5Neural),
             "stock_clean" => Self::Template(SmartPreset::StockClean),
             "slot_1" => Self::CustomSlot(1),
             "slot_2" => Self::CustomSlot(2),
@@ -1834,10 +1902,11 @@ pub enum F10PictureTarget {
     SeriesX4kMaxRtDlss5 = 8,
     SeriesS4kMaxRtDlss5 = 9,
     SeriesX1080Quality2xFg = 10,
+    SeriesX1440Dlss5NoFg = 11,
 }
 
 impl F10PictureTarget {
-    pub const CYCLE_ORDER: [F10PictureTarget; 11] = [
+    pub const CYCLE_ORDER: [F10PictureTarget; 12] = [
         F10PictureTarget::KeepUserCurrent,
         F10PictureTarget::SeriesS1080Quality2xFg,
         F10PictureTarget::SeriesS1440Quality2xFg,
@@ -1849,6 +1918,7 @@ impl F10PictureTarget {
         F10PictureTarget::SeriesX1440MaxRtDlss5,
         F10PictureTarget::SeriesX4kMaxRtDlss5,
         F10PictureTarget::SeriesX4kQuality3xFg,
+        F10PictureTarget::SeriesX1440Dlss5NoFg,
     ];
 
     pub fn name(self) -> &'static str {
@@ -1864,6 +1934,7 @@ impl F10PictureTarget {
             Self::SeriesS1440MaxRtDlss5 => "Series S 2K MaxRT",
             Self::SeriesX4kMaxRtDlss5 => "Series X 4K MaxRT",
             Self::SeriesS4kMaxRtDlss5 => "Series S 4K MaxRT",
+            Self::SeriesX1440Dlss5NoFg => "Series X 2K DLSS5 (No FG)",
         }
     }
 
@@ -1879,7 +1950,8 @@ impl F10PictureTarget {
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
             | Self::SeriesX4kMaxRtDlss5
-            | Self::SeriesX4kQuality3xFg => Some("series-x"),
+            | Self::SeriesX4kQuality3xFg
+            | Self::SeriesX1440Dlss5NoFg => Some("series-x"),
         }
     }
 
@@ -1891,7 +1963,8 @@ impl F10PictureTarget {
             | Self::SeriesX1440Quality2xFg
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
-            | Self::SeriesS1440MaxRtDlss5 => Some("2560x1440"),
+            | Self::SeriesS1440MaxRtDlss5
+            | Self::SeriesX1440Dlss5NoFg => Some("2560x1440"),
             Self::SeriesX4kQuality3xFg
             | Self::SeriesX4kMaxRtDlss5
             | Self::SeriesS4kMaxRtDlss5 => Some("3840x2160"),
@@ -1900,7 +1973,7 @@ impl F10PictureTarget {
 
     /// True whenever this F10 picture profile enables Larp's native F10 Frame Generation (`2x`..`4x`).
     pub fn enables_larp_fg(self) -> bool {
-        self != Self::KeepUserCurrent
+        !matches!(self, Self::KeepUserCurrent | Self::SeriesX1440Dlss5NoFg)
     }
 
     /// Expected Larp native F10 Frame Generation multiplier (`2`, `3`, or `4`) for this target on `hw`.
@@ -1932,6 +2005,7 @@ impl F10PictureTarget {
             | Self::SeriesS4kMaxRtDlss5
             | Self::SeriesX4kQuality3xFg => m3,
             Self::SeriesX1440MaxRtDlss5 | Self::SeriesX4kMaxRtDlss5 => m4,
+            Self::SeriesX1440Dlss5NoFg => return None,
         })
     }
 
@@ -1947,6 +2021,7 @@ impl F10PictureTarget {
             8 => Self::SeriesX4kMaxRtDlss5,
             9 => Self::SeriesS4kMaxRtDlss5,
             10 => Self::SeriesX1080Quality2xFg,
+            11 => Self::SeriesX1440Dlss5NoFg,
             _ => Self::KeepUserCurrent,
         }
     }
@@ -2420,6 +2495,11 @@ impl HardwareProfile {
         self.is_nvidia && self.gpu_arch == GpuArch::NvidiaBlackwell
     }
 
+    /// True on NVIDIA RTX GPUs (Turing/Ampere/Ada/Blackwell) capable of Reflex 2 Frame Warp (`kFeatureLatewarp`).
+    pub fn supports_reflex2(&self) -> bool {
+        self.is_nvidia && self.supports_dlss()
+    }
+
     /// True on AMD Radeon RX 9000 (RDNA 4), RX 7000 / Ryzen AI (RDNA 3/3.5), and RX 6000 (RDNA 2),
     /// all of which support official AMD FSR 4.1.2 ML upscaling with FidelityFX SDK v2.4.0!
     pub fn supports_fsr4_ml(&self) -> bool {
@@ -2546,14 +2626,14 @@ impl HardwareProfile {
         } else {
             match self.vram_tier() {
                 VramTier::Ultra20GPlus => 2048,
-                VramTier::High16G => 1536,
+                VramTier::High16G => 1024,
                 VramTier::Mid12G => 1024,
                 VramTier::Standard8G | VramTier::Entry | VramTier::Unknown => 0,
             }
         }
     }
 
-    /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM & GPU vendor.
+    /// Recommended Larp `LARP_DSTORAGE_STAGING_MB` based on system RAM, CPU thread count & GPU vendor.
     pub fn recommended_dstorage_staging_mb(&self) -> u32 {
         let base = if self.total_ram_mb >= 56_000 {
             256
@@ -2564,7 +2644,7 @@ impl HardwareProfile {
         } else {
             32
         };
-        if self.is_amd {
+        if self.is_amd || self.logical_cpus <= 12 {
             base.min(64)
         } else {
             base
@@ -2579,14 +2659,14 @@ impl HardwareProfile {
         NeuralClarityMode::Off
     }
 
-    /// Recommended `LARP_DSTORAGE_WORKERS` (`0` = Auto on 16T+, capped on 6-12T CPUs to cut hitching).
+    /// Recommended `LARP_DSTORAGE_WORKERS` (`0` = Auto on 16T+, capped to `2` on <=12T CPUs to cut oversubscription).
     pub fn recommended_dstorage_workers(&self) -> u32 {
         if self.logical_cpus >= 16 {
             0
-        } else if self.logical_cpus >= 10 {
-            6
-        } else {
+        } else if self.logical_cpus >= 13 {
             4
+        } else {
+            2
         }
     }
 
@@ -2629,8 +2709,10 @@ impl HardwareProfile {
 
     /// Limits command-list recording thread thrash on <=12-thread CPUs.
     pub fn recommended_subrender_workers(&self) -> SubrenderWorkersMode {
-        if self.logical_cpus <= 12 {
-            SubrenderWorkersMode::Six
+        if self.logical_cpus <= 8 {
+            SubrenderWorkersMode::Two
+        } else if self.logical_cpus <= 12 {
+            SubrenderWorkersMode::Three
         } else {
             SubrenderWorkersMode::Auto
         }
@@ -2658,7 +2740,18 @@ impl HardwareProfile {
 
     /// Recommended Larp v1.3.1 non-alertable single-object wait spin (`LARP_WAIT_SPIN_US`).
     pub fn recommended_wait_spin_us(&self) -> u32 {
-        if self.logical_cpus >= 8 { 50 } else { 0 }
+        if self.logical_cpus >= 16 {
+            25
+        } else if self.logical_cpus >= 12 {
+            10
+        } else {
+            0
+        }
+    }
+
+    /// Recommended `LARP_PIPELINE_WAIT_MS` kept well below a 16.6 ms 60 FPS frame budget.
+    pub fn recommended_pipeline_wait_ms(&self) -> u32 {
+        if self.logical_cpus <= 12 { 3 } else { 4 }
     }
 
     /// Recommended F10 resolution + console tier when user chooses Auto-Tune F10 Sync.
@@ -2985,6 +3078,7 @@ pub struct BoostConfig {
     pub dlss_preset: DlssPresetMode,
     pub nvidia_shadow_replace: ShadowReplaceMode, // v1.1.12 Blackwell -Od / Ada -O3 shadow fix
     pub keep_game_taa: bool,                      // false = v1.1.10+ auto-bypass double TAA
+    pub reflex_mode: ReflexMode,                    // NVIDIA Reflex 1 / Reflex 2 (Frame Warp) / Off
     pub reflex_sleep: bool,                       // true = default; false = LARP_REFLEX_SLEEP=0
     pub display_mode: DisplayModeOpt,
     pub borderless_flip: BorderlessFlipMode,
@@ -3128,7 +3222,7 @@ impl BoostConfig {
             keep_ram_gb: hw.recommended_keep_ram_gb(),
 
             inject_enabled: true,
-            pipeline_wait_ms: 8,
+            pipeline_wait_ms: hw.recommended_pipeline_wait_ms(),
             keep_drawn_pipelines: true,
             keep_world_load: false,
             // Strictly honor Larp v1.3.1's official 64 GB+ RAM requirement (never auto-enable on <=32 GB!).
@@ -3163,12 +3257,27 @@ impl BoostConfig {
             memory_orphans: false,
 
             neural_clarity: hw.recommended_neural_clarity(),
-            picture: PictureSettings::default(),
+            picture: if hw.is_nvidia {
+                PictureSettings::from_preset(PicturePreset::CrispNoBlur)
+            } else {
+                PictureSettings::default()
+            },
             rs_anti_blur: true,
-            rs_motion_sharpness_pct: 45,
-            dlss_preset: DlssPresetMode::ModelK,
+            rs_motion_sharpness_pct: if hw.is_nvidia { 100 } else { 45 },
+            dlss_preset: if hw.is_nvidia {
+                DlssPresetMode::ModelM
+            } else {
+                DlssPresetMode::ModelK
+            },
             nvidia_shadow_replace: hw.recommended_shadow_replace(),
             keep_game_taa: false,
+            reflex_mode: if hw.gpu_arch == GpuArch::NvidiaBlackwell && hw.supports_reflex2() {
+                ReflexMode::Reflex2FrameWarp
+            } else if hw.is_nvidia {
+                ReflexMode::Reflex1
+            } else {
+                ReflexMode::Off
+            },
             reflex_sleep: hw.is_nvidia || hw.vram_mb == 0,
             display_mode: DisplayModeOpt::Borderless,
             borderless_flip: BorderlessFlipMode::Auto,
@@ -3204,10 +3313,10 @@ impl BoostConfig {
             dlss5_local_structure_pct: 75,
             dlss5_skin_structure_pct: -100,
             dlss5_work_scale_pct: 65,
-            dlss5_nr_interval: 1,
+            dlss5_nr_interval: 2,
             dlss5_stabilizer: true,
             dlss5_fg_mult: 0,
-            dlss5_fg_lite: false,
+            dlss5_fg_lite: hw.vram_mb > 0 && hw.vram_mb <= 18_432,
             dlss5_split_pct: 0,
             dlss5_hdr_mode: Dlss5HdrMode::Auto,
             dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
@@ -3222,6 +3331,7 @@ impl BoostConfig {
             vodka_crowd_density_pct: 100,
             vodka_traffic_density_pct: 100,
         };
+        cfg.enforce_reflex2_mutual_exclusion(hw);
         cfg.sanitize_guardrails();
         cfg
     }
@@ -3243,6 +3353,26 @@ impl BoostConfig {
             Dlss5ArchSpoofMode::Auto => hw.needs_dlss5_arch_spoof(),
             Dlss5ArchSpoofMode::ForceOn => true,
             Dlss5ArchSpoofMode::ForceOff => false,
+        }
+    }
+
+    /// Enforces NVIDIA RTX gating and strict Frame Warp mutual exclusion (disables MFG Unlocker,
+    /// external DLSS-G, FPS caps, V-Sync & no-tearing while leaving AMD/Intel completely untouched).
+    pub fn enforce_reflex2_mutual_exclusion(&mut self, hw: &HardwareProfile) {
+        if self.reflex_mode == ReflexMode::Reflex2FrameWarp {
+            if !hw.supports_reflex2() {
+                self.reflex_mode = if hw.is_nvidia {
+                    ReflexMode::Reflex1
+                } else {
+                    ReflexMode::Off
+                };
+                return;
+            }
+            self.mfg_unlocker = false;
+            self.dlss5_fg_mult = 0;
+            self.fps_cap = 0;
+            self.vodka_vsync = false;
+            self.no_tearing = false;
         }
     }
 
@@ -3282,6 +3412,7 @@ impl BoostConfig {
         let keep_fsr_auto_exp = self.fsr_auto_exposure;
         let keep_amd_inline_cp = self.amd_inline_small_copies;
         let keep_weather_fix = self.weather_fix;
+        let keep_reflex_mode = self.reflex_mode;
         let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
@@ -3321,10 +3452,12 @@ impl BoostConfig {
         self.fsr_auto_exposure = keep_fsr_auto_exp;
         self.amd_inline_small_copies = keep_amd_inline_cp;
         self.weather_fix = keep_weather_fix;
+        self.reflex_mode = keep_reflex_mode;
         self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
+        self.enforce_reflex2_mutual_exclusion(hw);
         self.sanitize_guardrails();
     }
 
@@ -3391,6 +3524,7 @@ impl BoostConfig {
         let keep_wait_spin = self.wait_spin_us;
         let keep_nvapi_cvv = self.nvapi_cvv;
         let keep_weather_fix = self.weather_fix;
+        let keep_reflex_mode = self.reflex_mode;
         let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
@@ -3463,6 +3597,7 @@ impl BoostConfig {
         self.wait_spin_us = keep_wait_spin;
         self.nvapi_cvv = keep_nvapi_cvv;
         self.weather_fix = keep_weather_fix;
+        self.reflex_mode = keep_reflex_mode;
         self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
@@ -3490,6 +3625,28 @@ impl BoostConfig {
         self.dlss5_arch_spoof = keep_dlss5_spoof;
         self.dlss5_pause_clarity = keep_dlss5_pause;
 
+        let preset = if preset == SmartPreset::Dlss5Neural && !hw.is_nvidia {
+            SmartPreset::SmartBalanced
+        } else {
+            preset
+        };
+
+        let apply_nvidia_standard_defaults = |cfg: &mut Self| {
+            if hw.is_nvidia {
+                cfg.dlss_preset = DlssPresetMode::ModelM;
+                cfg.picture = PictureSettings::from_preset(PicturePreset::CrispNoBlur);
+                cfg.rs_anti_blur = true;
+                cfg.rs_motion_sharpness_pct = 100;
+                cfg.reflex_mode = if hw.gpu_arch == GpuArch::NvidiaBlackwell && hw.supports_reflex2() {
+                    ReflexMode::Reflex2FrameWarp
+                } else {
+                    ReflexMode::Reflex1
+                };
+                cfg.dlss5_enabled = false;
+                cfg.dlss5_fg_mult = 0;
+            }
+        };
+
         match preset {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
@@ -3499,6 +3656,7 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
+                apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxFpsSeriesS => {
                 self.f10_picture_target = if hw.vram_mb == 0 || hw.vram_mb >= 12_000 {
@@ -3506,7 +3664,7 @@ impl BoostConfig {
                 } else {
                     F10PictureTarget::SeriesS1080Quality2xFg
                 };
-                self.pipeline_wait_ms = 8;
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 // Zero-copy native upscaler sharpening + RS Motion-Adaptive RCAS gives maximum FPS!
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
@@ -3516,10 +3674,11 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
+                apply_nvidia_standard_defaults(self);
             }
             SmartPreset::SeriesXBalanced => {
                 self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
-                self.pipeline_wait_ms = 8;
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
@@ -3528,6 +3687,7 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
+                apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxRtDlss5CitySafe
             | SmartPreset::MaxRtSeriesS2k
@@ -3542,7 +3702,7 @@ impl BoostConfig {
                 };
                 self.compiler_throttle = hw.recommended_compiler_throttle();
                 self.keep_ram_gb = hw.recommended_keep_ram_gb();
-                self.pipeline_wait_ms = 8;
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 self.preload_threads = PreloadThreadsMode::Auto;
                 self.quad_prewarm = false;
                 self.dstorage_staging_mb = hw.recommended_dstorage_staging_mb();
@@ -3560,7 +3720,7 @@ impl BoostConfig {
                     1024
                 };
                 // Avoid per-frame full-res CopyResource tax by default; native sharpening +
-                // RS Motion-Adaptive RCAS + DLSS Preset K deliver max FPS and crisp pans!
+                // RS Motion-Adaptive RCAS + DLSS Preset M deliver max FPS and crisp pans!
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
@@ -3569,6 +3729,7 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
+                apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxVisualsRt => {
                 self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
@@ -3581,7 +3742,7 @@ impl BoostConfig {
                 };
                 self.kept_mips_mb = hw.recommended_kept_mips_mb();
                 self.rt_positions_mb = hw.recommended_rt_positions_mb();
-                self.pipeline_wait_ms = 8;
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 self.neural_clarity = if hw.is_amd {
                     NeuralClarityMode::Off
                 } else {
@@ -3594,6 +3755,7 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
+                apply_nvidia_standard_defaults(self);
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
@@ -3608,6 +3770,48 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
+                apply_nvidia_standard_defaults(self);
+            }
+            SmartPreset::Dlss5Neural => {
+                // NVIDIA-only NeuralScreen DLSS 5 preset: disables F10 Frame Gen, Reflex 2,
+                // MFG Unlocker, and extra post-processing/compute tweaks so DLSS 5 runs cleanly.
+                self.f10_picture_target = F10PictureTarget::SeriesX1440Dlss5NoFg;
+                self.dlss5_enabled = true;
+                self.dlss5_capture_mode = Dlss5CaptureMode::DdaDisplay;
+                self.dlss5_fg_mult = if hw.supports_dlss_fg() && (hw.vram_mb == 0 || hw.vram_mb >= 12_000) {
+                    2
+                } else {
+                    0
+                };
+                self.dlss5_work_scale_pct = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
+                    75
+                } else {
+                    67
+                };
+                self.dlss5_nr_interval = 2;
+                self.dlss5_stabilizer = true;
+                self.apply_dlss5_profile(Dlss5Profile::Natural);
+                self.dlss_preset = DlssPresetMode::ModelM;
+                self.reflex_mode = ReflexMode::Reflex1;
+                self.mfg_unlocker = false;
+                self.frame_generator_choice = FrameGeneratorChoiceMode::Auto;
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.picture = PictureSettings::default();
+                self.rs_anti_blur = false;
+                self.rs_motion_sharpness_pct = 45;
+                self.vodka_ray_reconstruction = false;
+                self.vodka_async_compute = false;
+                self.rt_positions_mb = 1024;
+                self.alias_share = hw.recommended_alias_share();
+                self.kept_mips_mb = hw.recommended_kept_mips_mb();
+                self.stream_budget_mb = hw.recommended_stream_budget_mb();
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
+                self.dstorage_staging_mb = hw.recommended_dstorage_staging_mb();
+                self.dstorage_workers = hw.recommended_dstorage_workers();
+                self.compiler_throttle = hw.recommended_compiler_throttle();
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::StockClean => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
@@ -3645,6 +3849,11 @@ impl BoostConfig {
                 self.dlss_preset = DlssPresetMode::Auto;
                 self.nvidia_shadow_replace = ShadowReplaceMode::Auto;
                 self.keep_game_taa = false;
+                self.reflex_mode = if hw.is_nvidia {
+                    ReflexMode::Reflex1
+                } else {
+                    ReflexMode::Off
+                };
                 self.reflex_sleep = true;
                 self.keep_drawn_pipelines = true;
                 self.keep_world_load = false;
@@ -3695,6 +3904,7 @@ impl BoostConfig {
         if self.f10_picture_target.enables_larp_fg() {
             self.dlss5_fg_mult = 0;
         }
+        self.enforce_reflex2_mutual_exclusion(hw);
         self.active_profile = ActiveProfile::Template(preset);
         self.sanitize_guardrails();
     }
@@ -3937,6 +4147,9 @@ impl BoostConfig {
             cfg.nvidia_shadow_replace = ShadowReplaceMode::from_str(v);
         }
         cfg.keep_game_taa = get_bool("keep_game_taa", cfg.keep_game_taa);
+        if let Some(v) = map.get("reflex2_mode").or_else(|| map.get("reflex_mode")) {
+            cfg.reflex_mode = ReflexMode::from_str(v);
+        }
         cfg.reflex_sleep = get_bool("reflex_sleep", cfg.reflex_sleep);
         if let Some(v) = map.get("display_mode") {
             cfg.display_mode = DisplayModeOpt::from_str(v);
@@ -4063,6 +4276,7 @@ impl BoostConfig {
         cfg.vodka_traffic_density_pct =
             get_u32("vodka_traffic_density_pct", cfg.vodka_traffic_density_pct);
 
+        cfg.enforce_reflex2_mutual_exclusion(hw);
         cfg.sanitize_guardrails();
         cfg
     }
@@ -4152,6 +4366,7 @@ impl BoostConfig {
              dlss_preset={}\r\n\
              nvidia_shadow_replace={}\r\n\
              keep_game_taa={}\r\n\
+             reflex2_mode={}\r\n\
              reflex_sleep={}\r\n\
              display_mode={}\r\n\
              borderless_flip={}\r\n\
@@ -4289,6 +4504,7 @@ impl BoostConfig {
             self.dlss_preset.env_val(),
             self.nvidia_shadow_replace.ini_val(),
             b_u8(self.keep_game_taa),
+            self.reflex_mode.ini_val(),
             b_u8(self.reflex_sleep),
             self.display_mode.env_val(),
             self.borderless_flip.ini_val(),
@@ -4796,7 +5012,10 @@ mod tests {
         assert_eq!(cfg_3060.stream_budget_mb, 2500);
         assert_eq!(cfg_3060.alias_share, AliasShareMode::Shared);
         assert_eq!(cfg_3060.kept_mips_mb, 512);
-        assert_eq!(cfg_3060.dstorage_workers, 4);
+        assert_eq!(cfg_3060.dstorage_workers, 2);
+        assert_eq!(cfg_3060.subrender_workers, SubrenderWorkersMode::Two);
+        assert_eq!(cfg_3060.pipeline_wait_ms, 3);
+        assert_eq!(cfg_3060.wait_spin_us, 0);
         assert_eq!(cfg_3060.dstorage_staging_mb, 32);
         assert_eq!(cfg_3060.keep_ram_gb, 0);
         assert_eq!(cfg_3060.compiler_throttle, CompilerThrottle::BelowNormal);
@@ -4831,7 +5050,7 @@ mod tests {
         assert_eq!(cfg_amd.neural_clarity, NeuralClarityMode::Off);
         assert_eq!(cfg_amd.nvidia_shadow_replace, ShadowReplaceMode::Off);
         assert!(!cfg_amd.reflex_sleep);
-        assert_eq!(cfg_amd.dstorage_workers, 6);
+        assert_eq!(cfg_amd.dstorage_workers, 2);
         assert_eq!(cfg_amd.cores_mode, CoresMode::Fast);
         assert!(!cfg_amd.vodka_ray_reconstruction);
         assert!(!cfg_amd.vodka_async_compute);
@@ -4898,23 +5117,34 @@ mod tests {
         let cfg_5060 = BoostConfig::for_hardware(&hw_5060);
         assert_eq!(cfg_5060.stream_budget_mb, 0);
         assert_eq!(cfg_5060.alias_share, AliasShareMode::Dedicated);
-        assert_eq!(cfg_5060.rt_positions_mb, 1536);
+        assert_eq!(cfg_5060.rt_positions_mb, 1024);
         // On Larp v1.3.x, Auto keeps fast -O3 shadows on 621.47+ and only falls back to -Od on 616-620!
         assert_eq!(cfg_5060.nvidia_shadow_replace, ShadowReplaceMode::Auto);
         assert_eq!(cfg_5060.neural_clarity, NeuralClarityMode::Off);
-        assert_eq!(cfg_5060.dlss_preset, DlssPresetMode::ModelK);
+        assert_eq!(cfg_5060.dlss_preset, DlssPresetMode::ModelM);
+        assert_eq!(cfg_5060.picture.preset, PicturePreset::CrispNoBlur);
+        assert_eq!(cfg_5060.rs_motion_sharpness_pct, 100);
+        assert_eq!(cfg_5060.reflex_mode, ReflexMode::Reflex2FrameWarp);
         // Opt-in PSO/shader switches stay OFF on 32 GB RAM to prevent 26+ GB commit & nvwgf2umx crashes!
         assert!(!cfg_5060.host_float_fast);
         assert!(cfg_5060.residency_priority);
         assert!(!cfg_5060.keep_graphics_pipelines);
         assert!(!cfg_5060.quad_prewarm);
-        assert_eq!(cfg_5060.wait_spin_us, 50);
+        assert_eq!(cfg_5060.wait_spin_us, 10);
+        assert_eq!(cfg_5060.pipeline_wait_ms, 3);
         assert!(cfg_5060.weather_fix);
         assert!(cfg_5060.rs_anti_blur);
-        assert_eq!(cfg_5060.dstorage_staging_mb, 128);
-        assert_eq!(cfg_5060.dstorage_workers, 6);
+        assert_eq!(cfg_5060.dstorage_staging_mb, 64);
+        assert_eq!(cfg_5060.dstorage_workers, 2);
         assert_eq!(cfg_5060.keep_ram_gb, 8);
-        assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Six);
+        assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Three);
+        assert_eq!(cfg_5060.dlss5_nr_interval, 2);
+
+        assert_eq!(SubrenderWorkersMode::from_str("2"), SubrenderWorkersMode::Two);
+        assert_eq!(SubrenderWorkersMode::from_str("3"), SubrenderWorkersMode::Three);
+        assert_eq!(SubrenderWorkersMode::from_str("4"), SubrenderWorkersMode::Four);
+        assert_eq!(SubrenderWorkersMode::Auto.next(1), SubrenderWorkersMode::Two);
+        assert_eq!(SubrenderWorkersMode::Eight.next(1), SubrenderWorkersMode::Auto);
 
         // MaxRtDlss5CitySafe on 12T / 32 GB must NOT starve shader compilers (Lowest) or bloat staging!
         let mut cfg_5060_rt = cfg_5060.clone();
@@ -4922,7 +5152,7 @@ mod tests {
         cfg_5060_rt.quad_prewarm = true;
         cfg_5060_rt.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_5060);
         assert_eq!(cfg_5060_rt.compiler_throttle, CompilerThrottle::Off);
-        assert_eq!(cfg_5060_rt.dstorage_staging_mb, 128);
+        assert_eq!(cfg_5060_rt.dstorage_staging_mb, 64);
         assert_eq!(cfg_5060_rt.keep_ram_gb, 8);
         assert!(!cfg_5060_rt.keep_graphics_pipelines);
         assert!(!cfg_5060_rt.quad_prewarm);
@@ -5077,5 +5307,165 @@ mod tests {
         let short2 = hw.short_gpu_name();
         assert_eq!(short2.chars().count(), 26);
         assert!(short2.ends_with('™'));
+    }
+
+    #[test]
+    fn reflex2_rtx_gating_mutual_exclusion_and_ini_roundtrip() {
+        let mut hw_rtx = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 300,
+            ..HardwareProfile::default()
+        };
+        hw_rtx.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        assert!(hw_rtx.supports_reflex2());
+
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        assert!(!hw_amd.supports_reflex2());
+
+        let mut cfg = BoostConfig::for_hardware(&hw_rtx);
+        assert_eq!(cfg.reflex_mode, ReflexMode::Reflex1);
+        cfg.mfg_unlocker = true;
+        cfg.dlss5_fg_mult = 4;
+        cfg.fps_cap = 120;
+        cfg.vodka_vsync = true;
+        cfg.no_tearing = true;
+        cfg.reflex_mode = ReflexMode::Reflex2FrameWarp;
+        cfg.reflex_sleep = false;
+        cfg.enforce_reflex2_mutual_exclusion(&hw_rtx);
+        assert!(!cfg.mfg_unlocker);
+        assert_eq!(cfg.dlss5_fg_mult, 0);
+        assert_eq!(cfg.fps_cap, 0);
+        assert!(!cfg.vodka_vsync);
+        assert!(!cfg.no_tearing);
+
+        let dir = std::env::temp_dir().join(format!("m0_reflex2_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.save(&dir).unwrap();
+        let loaded = BoostConfig::load(&dir, &hw_rtx);
+        assert_eq!(loaded.reflex_mode, ReflexMode::Reflex2FrameWarp);
+        assert!(!loaded.reflex_sleep);
+
+        // AMD GPU loading same INI downgrades Reflex2FrameWarp cleanly and preserves Anti-Lag 2.
+        let mut cfg_amd = BoostConfig::load(&dir, &hw_amd);
+        assert_eq!(cfg_amd.reflex_mode, ReflexMode::Off);
+        cfg_amd.reflex_mode = ReflexMode::Reflex2FrameWarp;
+        cfg_amd.amd_antilag2 = true;
+        cfg_amd.enforce_reflex2_mutual_exclusion(&hw_amd);
+        assert_eq!(cfg_amd.reflex_mode, ReflexMode::Off);
+        assert!(cfg_amd.amd_antilag2);
+
+        // StockClean resets Reflex2 back to Reflex1 + reflex_sleep=true on RTX.
+        let mut reverted = loaded.clone();
+        reverted.apply_preset(SmartPreset::StockClean, &hw_rtx);
+        assert_eq!(reverted.reflex_mode, ReflexMode::Reflex1);
+        assert!(reverted.reflex_sleep);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvidia_only_preset_defaults_and_dlss5_neural_preset() {
+        let mut hw_5060 = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 300,
+            ..HardwareProfile::default()
+        };
+        hw_5060.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+
+        let mut cfg_nv50 = BoostConfig::for_hardware(&hw_5060);
+        assert_eq!(cfg_nv50.dlss_preset, DlssPresetMode::ModelM);
+        assert_eq!(cfg_nv50.picture.preset, PicturePreset::CrispNoBlur);
+        assert!(cfg_nv50.rs_anti_blur);
+        assert_eq!(cfg_nv50.rs_motion_sharpness_pct, 100);
+        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex2FrameWarp);
+
+        // Standard preset preserves ModelM, CrispNoBlur, and Reflex 2 on RTX 50 series
+        cfg_nv50.apply_preset(SmartPreset::SeriesXBalanced, &hw_5060);
+        assert_eq!(cfg_nv50.dlss_preset, DlssPresetMode::ModelM);
+        assert_eq!(cfg_nv50.picture.preset, PicturePreset::CrispNoBlur);
+        assert_eq!(cfg_nv50.rs_motion_sharpness_pct, 100);
+        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex2FrameWarp);
+        assert!(!cfg_nv50.dlss5_enabled);
+
+        // Separate DLSS 5 Neural preset enables DLSS 5 and disables F10 FG + conflicting tweaks
+        cfg_nv50.apply_preset(SmartPreset::Dlss5Neural, &hw_5060);
+        assert_eq!(cfg_nv50.active_profile, ActiveProfile::Template(SmartPreset::Dlss5Neural));
+        assert!(cfg_nv50.dlss5_enabled);
+        assert_eq!(cfg_nv50.dlss5_fg_mult, 2);
+        assert_eq!(cfg_nv50.f10_picture_target, F10PictureTarget::SeriesX1440Dlss5NoFg);
+        assert!(!cfg_nv50.f10_picture_target.enables_larp_fg());
+        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex1);
+        assert!(!cfg_nv50.mfg_unlocker);
+        assert_eq!(cfg_nv50.picture.preset, PicturePreset::Off);
+        assert!(!cfg_nv50.rs_anti_blur);
+        assert!(!cfg_nv50.vodka_ray_reconstruction);
+        assert!(!cfg_nv50.vodka_async_compute);
+
+        // Non-50 series RTX (Ada) gets ModelM + CrispNoBlur, Reflex 1 (not Reflex 2)
+        let mut hw_4090 = HardwareProfile::default();
+        hw_4090.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let cfg_4090 = BoostConfig::for_hardware(&hw_4090);
+        assert_eq!(cfg_4090.dlss_preset, DlssPresetMode::ModelM);
+        assert_eq!(cfg_4090.picture.preset, PicturePreset::CrispNoBlur);
+        assert_eq!(cfg_4090.reflex_mode, ReflexMode::Reflex1);
+
+        // AMD & Intel remain completely untouched and fall back cleanly from Dlss5Neural
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let mut cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        assert_eq!(cfg_amd.picture.preset, PicturePreset::Off);
+        assert_eq!(cfg_amd.rs_motion_sharpness_pct, 45);
+        assert_eq!(cfg_amd.reflex_mode, ReflexMode::Off);
+        cfg_amd.apply_preset(SmartPreset::Dlss5Neural, &hw_amd);
+        assert_eq!(cfg_amd.active_profile, ActiveProfile::Template(SmartPreset::SmartBalanced));
+        assert!(!cfg_amd.dlss5_enabled);
+        assert_eq!(cfg_amd.picture.preset, PicturePreset::Off);
+
+        let mut hw_arc = HardwareProfile::default();
+        hw_arc.update_gpu_full(DxgiGpuInfo {
+            name: "Intel(R) Arc(TM) A770 Graphics".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56A0,
+            vram_mb: 16_384,
+        });
+        let mut cfg_arc = BoostConfig::for_hardware(&hw_arc);
+        assert_eq!(cfg_arc.picture.preset, PicturePreset::Off);
+        assert_eq!(cfg_arc.reflex_mode, ReflexMode::Off);
+        cfg_arc.apply_preset(SmartPreset::Dlss5Neural, &hw_arc);
+        assert_eq!(cfg_arc.active_profile, ActiveProfile::Template(SmartPreset::SmartBalanced));
+        assert!(!cfg_arc.dlss5_enabled);
     }
 }

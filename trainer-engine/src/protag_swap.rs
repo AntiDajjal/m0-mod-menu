@@ -1200,6 +1200,48 @@ pub fn uninstall() {
     }
 }
 
+/// Ensures both `FURVERTS_KEY` fursuit archetypes (`Chase` Look #2 & `Apex Lioness` Look #3) are
+/// pinned and asynchronously streamed via RAGE9's `StreamReq24`. Main-thread only; returns
+/// `(chase_ready, lioness_ready)`.
+pub fn prepare_crowd_fursuits() -> (bool, bool) {
+    #[cfg(windows)]
+    {
+        win_impl::prepare_crowd_fursuits_impl()
+    }
+    #[cfg(not(windows))]
+    {
+        (false, false)
+    }
+}
+
+/// Dresses any live human MetaPed (`ped`) into `Chase (Fox Fursuit)` or `Apex (Lioness Fursuit)`
+/// atomically via native RAGE9 `DRESS` (`0x019e_4e60`). Main-thread only; returns `false` while
+/// the fursuit asset is still streaming or if `DRESS` defers.
+pub fn dress_ped_as_fursuit(ped: u64, is_lioness: bool, is_player: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::dress_ped_as_fursuit_impl(ped, is_lioness, is_player)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (ped, is_lioness, is_player);
+        false
+    }
+}
+
+/// Releases pinned Chase & Lioness crowd `StreamReq24` handles when the mod turns OFF or resets,
+/// and optionally restores Lucia's clean outfit if no manual Protagonist Swap is active.
+pub fn release_crowd_fursuits(restore_player: bool) {
+    #[cfg(windows)]
+    {
+        win_impl::release_crowd_fursuits_impl(restore_player);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = restore_player;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Windows Implementation (Game 1.0.2.1 Memory, Hooks, Composer & Wears Engine)
 // ---------------------------------------------------------------------------
@@ -1623,6 +1665,39 @@ mod win_impl {
     static LOOK_RING: Mutex<([usize; 32], usize)> = Mutex::new(([0; 32], 0));
     static IN_TICK: AtomicBool = AtomicBool::new(false);
     static TICKS: AtomicU64 = AtomicU64::new(0);
+
+    // Crowd Chase & Lioness Fursuit Swap state: max 2 pinned `StreamReq24`s for the entire city!
+    static FURSUIT_CHASE_SLOT: AtomicUsize = AtomicUsize::new(0);
+    static FURSUIT_LIONESS_SLOT: AtomicUsize = AtomicUsize::new(0);
+    static FURSUIT_PLAYER_PROTECT: AtomicBool = AtomicBool::new(false);
+    static FURSUIT_PLAYER_IS_LIONESS: AtomicBool = AtomicBool::new(false);
+    static FURSUIT_PLAYER_LEAD_IDX: AtomicU8 = AtomicU8::new(0);
+
+    struct FursuitStreamEntry {
+        req: Option<Box<StreamReq24>>,
+        slot: usize,
+        ready: bool,
+    }
+
+    struct FursuitCrowdState {
+        chase: FursuitStreamEntry,
+        lioness: FursuitStreamEntry,
+        need_session_release: bool,
+    }
+
+    static FURSUIT_CROWD_STATE: Mutex<FursuitCrowdState> = Mutex::new(FursuitCrowdState {
+        chase: FursuitStreamEntry {
+            req: None,
+            slot: 0,
+            ready: false,
+        },
+        lioness: FursuitStreamEntry {
+            req: None,
+            slot: 0,
+            ready: false,
+        },
+        need_session_release: false,
+    });
 
     #[repr(C, align(16))]
     struct Sixteen([u8; 16]);
@@ -3262,6 +3337,19 @@ mod win_impl {
             }
             lead.files_this_session(look_ptr);
             regs.rdx = look_ptr;
+        } else if lead.index == usize::from(FURSUIT_PLAYER_LEAD_IDX.load(Acquire))
+            && FURSUIT_PLAYER_PROTECT.load(Acquire)
+            && (crate::hook::active_loop_mask_ex() & crate::hook::LOOP_EX_BURKA_MODE) != 0
+        {
+            // Lock-free atomic redirect so whichever lead wears Chase/Lioness keeps it through vehicles & interiors.
+            let slot = if FURSUIT_PLAYER_IS_LIONESS.load(Acquire) {
+                FURSUIT_LIONESS_SLOT.load(Acquire)
+            } else {
+                FURSUIT_CHASE_SLOT.load(Acquire)
+            };
+            if slot >= 0x1_0000 {
+                regs.rdx = slot as u64;
+            }
         }
     }
 
@@ -3354,6 +3442,16 @@ mod win_impl {
             *last = None;
         }
         reset_repeat_guard();
+        FURSUIT_PLAYER_PROTECT.store(false, Release);
+        FURSUIT_CHASE_SLOT.store(0, Release);
+        FURSUIT_LIONESS_SLOT.store(0, Release);
+        if let Ok(mut fc) = FURSUIT_CROWD_STATE.try_lock() {
+            fc.need_session_release = true;
+            fc.chase.ready = false;
+            fc.chase.slot = 0;
+            fc.lioness.ready = false;
+            fc.lioness.slot = 0;
+        }
         if let Ok(mut seen) = PIECES_SEEN.lock() {
             seen.clear();
         }
@@ -3649,6 +3747,222 @@ mod win_impl {
         set_status_note("Alpha 2.0 • 5 hooks + managed StreamReq24 + anti-flicker + Base Skin");
         log_line("installed 5 built-in protagonist swap alpha 2.0 hooks (managed StreamReq24 + anti-flicker)");
         Ok(())
+    }
+
+    fn step_fursuit_entry(
+        entry: &mut FursuitStreamEntry,
+        furverts: Model,
+        count: usize,
+        id: &str,
+        fallback_idx: usize,
+        slot_atomic: &AtomicUsize,
+    ) -> bool {
+        if entry.ready && entry.slot >= 0x1_0000 {
+            return true;
+        }
+        if entry.req.is_none() {
+            let idx = Lead::resolve_look_index(furverts.number, count, fallback_idx.min(count - 1), id);
+            let (raw16, _) = look_of(furverts.number, idx);
+            let mut raw12 = [0u8; 12];
+            raw12.copy_from_slice(&raw16[..12]);
+            entry.req = Some(enqueue_stream_req(furverts.number, raw12));
+        }
+        let Some(ref req) = entry.req else {
+            return false;
+        };
+        if unsafe { is_stream_req_loaded_fn()(req.as_ref() as *const StreamReq24) == 0 } {
+            return false;
+        }
+        if entry.slot < 0x1_0000 {
+            let mut resolved12 = [0u8; 12];
+            unsafe {
+                resolve_stream_req_look_fn()(
+                    req.as_ref() as *const StreamReq24,
+                    &mut resolved12 as *mut [u8; 12],
+                );
+            }
+            if resolved12[0..4] == [0u8; 4] {
+                resolved12 = req.look;
+            }
+            entry.slot = alloc_immutable_look_slot(&resolved12);
+            slot_atomic.store(entry.slot, Release);
+        }
+        let mut call_look = [0u8; 12];
+        if !mem_bytes(entry.slot, &mut call_look) {
+            return false;
+        }
+        let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+        let record = unsafe { record_of_fn(call_look.as_ptr()) } as usize;
+        if record < 0x1_0000 || mem_u64(record + 0x3d8).is_none() {
+            return false;
+        }
+        let lod_flags = mem_u8(record + OUTFIT_RECORD_LOD_OFF).unwrap_or(0);
+        if crate::hook::adjust_appearance_lod_mask(call_look[10], lod_flags).is_none() {
+            return false;
+        }
+        entry.ready = true;
+        true
+    }
+
+    pub fn prepare_crowd_fursuits_impl() -> (bool, bool) {
+        if !HOOKS_INSTALLED.load(Acquire) || BASE.load(Relaxed) == 0 || !is_main_thread() {
+            return (false, false);
+        }
+        let Ok(mut fc) = FURSUIT_CROWD_STATE.try_lock() else {
+            return (false, false);
+        };
+        if fc.need_session_release {
+            fc.need_session_release = false;
+            release_stream_req(&mut fc.chase.req);
+            release_stream_req(&mut fc.lioness.req);
+            fc.chase.slot = 0;
+            fc.chase.ready = false;
+            fc.lioness.slot = 0;
+            fc.lioness.ready = false;
+            FURSUIT_CHASE_SLOT.store(0, Release);
+            FURSUIT_LIONESS_SLOT.store(0, Release);
+        }
+        if fc.chase.ready && fc.lioness.ready {
+            return (true, true);
+        }
+        let Some(furverts) = lookup(FURVERTS_KEY) else {
+            return (false, false);
+        };
+        let (_, count) = Lead::count_looks_for(furverts);
+        if count == 0 {
+            return (false, false);
+        }
+        let chase_ok = step_fursuit_entry(
+            &mut fc.chase,
+            furverts,
+            count,
+            "chase",
+            2,
+            &FURSUIT_CHASE_SLOT,
+        );
+        let lioness_ok = step_fursuit_entry(
+            &mut fc.lioness,
+            furverts,
+            count,
+            "apex",
+            3,
+            &FURSUIT_LIONESS_SLOT,
+        );
+        (chase_ok, lioness_ok)
+    }
+
+    pub fn dress_ped_as_fursuit_impl(ped: u64, is_lioness: bool, is_player: bool) -> bool {
+        if ped < 0x1_0000 || !HOOKS_INSTALLED.load(Acquire) || BASE.load(Relaxed) == 0 || !is_main_thread() {
+            return false;
+        }
+        let (chase_ready, lioness_ready) = prepare_crowd_fursuits_impl();
+        let ready = if is_lioness { lioness_ready } else { chase_ready };
+        if !ready {
+            return false;
+        }
+        let look_ptr = if is_lioness {
+            FURSUIT_LIONESS_SLOT.load(Acquire)
+        } else {
+            FURSUIT_CHASE_SLOT.load(Acquire)
+        };
+        if look_ptr < 0x1_0000 {
+            return false;
+        }
+        let mut call_look = Sixteen([0u8; 16]);
+        if !mem_bytes(look_ptr, &mut call_look.0[..12]) {
+            return false;
+        }
+        let (record_of_fn, dress_fn): (OutfitRecordOf, Dress) = unsafe {
+            (
+                std::mem::transmute(at(OUTFIT_RECORD_OF)),
+                std::mem::transmute(at(DRESS)),
+            )
+        };
+        let record = unsafe { record_of_fn(call_look.0.as_ptr()) } as usize;
+        let Some(token) = mem_u64(record + 0x3d8).filter(|_| record >= 0x1_0000) else {
+            return false;
+        };
+        let lod_flags = mem_u8(record + OUTFIT_RECORD_LOD_OFF).unwrap_or(0);
+        let Some(valid_lod) = crate::hook::adjust_appearance_lod_mask(call_look.0[10], lod_flags)
+        else {
+            return false;
+        };
+        call_look.0[10] = valid_lod;
+        #[repr(C, align(32))]
+        struct Zero32([u8; 32]);
+        let block0 = Zero32([0u8; 32]);
+        let block1 = Zero32([0u8; 32]);
+        let done = unsafe {
+            dress_fn(
+                ped,
+                call_look.0.as_ptr(),
+                2,
+                token,
+                block0.0.as_ptr(),
+                block1.0.as_ptr(),
+            )
+        };
+        if done != 0 {
+            if is_player {
+                let ped_rec = mem_u64(ped as usize + 0x20).unwrap_or(0) as usize;
+                let jason_rec = LEAD_STATE[1].record.load(Acquire);
+                let lead_idx = u8::from(jason_rec != 0 && ped_rec == jason_rec);
+                FURSUIT_PLAYER_LEAD_IDX.store(lead_idx, Release);
+                FURSUIT_PLAYER_PROTECT.store(true, Release);
+                FURSUIT_PLAYER_IS_LIONESS.store(is_lioness, Release);
+                crate::hook::schedule_external_fit_rebind(ped);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn release_crowd_fursuits_impl(restore_player: bool) {
+        FURSUIT_PLAYER_PROTECT.store(false, Release);
+        FURSUIT_PLAYER_IS_LIONESS.store(false, Release);
+        FURSUIT_PLAYER_LEAD_IDX.store(0, Release);
+        FURSUIT_CHASE_SLOT.store(0, Release);
+        FURSUIT_LIONESS_SLOT.store(0, Release);
+        if let Ok(mut fc) = FURSUIT_CROWD_STATE.lock() {
+            if is_main_thread() && BASE.load(Relaxed) != 0 {
+                release_stream_req(&mut fc.chase.req);
+                release_stream_req(&mut fc.lioness.req);
+                fc.need_session_release = false;
+            } else if fc.chase.req.is_some() || fc.lioness.req.is_some() {
+                fc.need_session_release = true;
+            }
+            fc.chase.slot = 0;
+            fc.chase.ready = false;
+            fc.lioness.slot = 0;
+            fc.lioness.ready = false;
+        }
+        if restore_player && is_main_thread() && HOOKS_INSTALLED.load(Acquire) && BASE.load(Relaxed) != 0 {
+            let player = local_player();
+            if player >= 0x1_0000 {
+                let player_rec = mem_u64(player as usize + 0x20).unwrap_or(0);
+                for lead in &LEAD_STATE {
+                    let lead_rec = lead.record.load(Acquire) as u64;
+                    if !lead.is_ready_to_wear()
+                        && lead_rec >= 0x1_0000
+                        && player_rec == lead_rec
+                    {
+                        let mut look_ptr = lead.own_look.load(Acquire);
+                        if look_ptr < 0x1_0000
+                            && let Some(clean) = lookup_clean_lead_look(lead_rec as usize, lead.index == 0)
+                        {
+                            let mut b12 = [0u8; 12];
+                            b12.copy_from_slice(&clean[..12]);
+                            look_ptr = alloc_immutable_look_slot(&b12);
+                        }
+                        if look_ptr >= 0x1_0000 {
+                            let _ = lead.dress_player(look_ptr, "fursuit revert", false);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     pub fn uninstall_impl() {

@@ -10,7 +10,7 @@
 //! - Dedicated animated download progress bar with live MB/s transfer speed and ETA for DLSS 5 Neural Engine Runtime.
 //! - Visual interactive Keycap Matrix (Menu, GTA VI Trainer, Waypoint Teleport) with Conflict Guard saved to `M0Config.ini`.
 //! - Auto-detects `Larp\` folder, supports modern Windows `Browse` dialog & Drag-and-Drop dropzone.
-//! - Also supports silent CLI flags: `--install "<path>" [--f4-only] [--preset <name>] [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]`, `--inject [exe_or_pid] [--dll "<custom.dll>"]`, `--export-standalone "<dir>"`, `--preset "<path>" <name>`, `--download-dlss5 "<path>"`, `--uninstall "<path>" [--purge]`, and `--snapshot-gui "<dir>"`.
+//! - Also supports silent CLI flags: `--install "<path>" [--f4-only] [--preset <name>] [--menu-key K] [--trainer-key K] [--waypoint-key K] [--no-auto-update]`, `--inject [exe_or_pid] [--dll "<custom.dll>"]`, `--export-standalone "<dir>"`, `--preset "<path>" <name>`, `--download-dlss5 "<path>"`, `--stage-streamline "<larp_or_vodka_dir>" "<sdk_dir_or_zip>" [--sha256 "<manifest.txt>"]`, `--reflex2 <off|reflex1|reflex2> "<larp_or_vodka_dir>" [--no-reflex-sleep]`, `--uninstall "<path>" [--purge]`, and `--snapshot-gui "<dir>"`.
 
 #![allow(clippy::too_many_lines)]
 
@@ -416,7 +416,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
 
     // 2b. Standalone Universal Injector (all ports: Darner, Larp, Clancy, Victory, etc.)
     st.active_tab = NavTab::Standalone;
-    st.nav_pill_y = 1.0;
+    st.nav_pill_y = st.nav_slot_target();
     st.standalone_procs = vec![
         ops::TargetProcess {
             pid: 14820,
@@ -455,7 +455,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
 
     // 3. Keybinds Matrix (interactive keycap cards + unsaved bar)
     st.active_tab = NavTab::Keybinds;
-    st.nav_pill_y = 2.0;
+    st.nav_pill_y = st.nav_slot_target();
     st.keys_dirty = true;
     st.capturing_slot = 0;
     renderer.render(&mut st, true);
@@ -469,7 +469,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
 
     // 4. Settings + Danger Zone + Confirmation Modal
     st.active_tab = NavTab::Settings;
-    st.nav_pill_y = 3.0;
+    st.nav_pill_y = st.nav_slot_target();
     st.keys_dirty = false;
     st.toggle_upd_t = 1.0;
     st.toggle_auto_inst_t = 1.0;
@@ -919,6 +919,60 @@ pub fn run_app(edition: ui_state::AppEdition) {
             Ok(lines) => {
                 for l in lines {
                     println!("[M0] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.len() >= 4 && args[1].eq_ignore_ascii_case("--stage-streamline") {
+        let port_dir = PathBuf::from(&args[2]);
+        let sdk_src = PathBuf::from(&args[3]);
+        let mut manifest: Option<PathBuf> = None;
+        let mut i = 4usize;
+        while i < args.len() {
+            if args[i].eq_ignore_ascii_case("--sha256")
+                && let Some(v) = args.get(i + 1)
+            {
+                manifest = Some(PathBuf::from(v));
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        match ops::stage_streamline_runtime(&port_dir, &sdk_src, manifest.as_deref()) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0 Streamline] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if args.len() >= 4 && args[1].eq_ignore_ascii_case("--reflex2") {
+        let mode = m0_mod_menu::config::ReflexMode::from_str(&args[2]);
+        let port_dir = PathBuf::from(&args[3]);
+        let reflex_sleep = if args.iter().any(|a| a.eq_ignore_ascii_case("--no-reflex-sleep")) {
+            Some(false)
+        } else if args.iter().any(|a| a.eq_ignore_ascii_case("--reflex-sleep")) {
+            Some(true)
+        } else {
+            None
+        };
+        let hw = HardwareProfile::detect_basic();
+        match ops::apply_reflex_mode_to_port(&port_dir, mode, reflex_sleep, &hw) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0 Reflex] {l}");
                 }
                 std::process::exit(0);
             }
@@ -1830,11 +1884,13 @@ mod win_gui {
                 }
             }
             HitId::NavDashboard
+            | HitId::NavPresets
             | HitId::NavStandalone
             | HitId::NavKeybinds
             | HitId::NavSettings => {
                 let next_tab = match hit {
                     HitId::NavDashboard => NavTab::Dashboard,
+                    HitId::NavPresets => NavTab::Presets,
                     HitId::NavStandalone => NavTab::Standalone,
                     HitId::NavKeybinds => NavTab::Keybinds,
                     _ => NavTab::Settings,
@@ -1934,6 +1990,29 @@ mod win_gui {
                     request_repaint(hwnd);
                 }
             }
+            HitId::PresetCard(preset) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    let next = if !st.hw.is_nvidia && preset == ops::PresetChoice::Dlss5Neural {
+                        ops::PresetChoice::SmartBalanced
+                    } else {
+                        preset
+                    };
+                    st.selected_preset = next;
+                    st.preset_dirty = true;
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Preset selected: {} — {} (Recommended: {}). Click 'Apply Preset' or 'INSTALL / UPDATE'.",
+                            next.name(),
+                            next.summary(),
+                            next.preferred_launcher_hint(),
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
+            }
             HitId::PresetQuickAuto | HitId::PresetQuickBalanced | HitId::PresetQuickPerf => {
                 let next = match hit {
                     HitId::PresetQuickBalanced => ops::PresetChoice::SeriesXBalanced,
@@ -1961,7 +2040,7 @@ mod win_gui {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    let next = st.selected_preset.step(delta);
+                    let next = st.selected_preset.step_for_hw(delta, &st.hw);
                     st.selected_preset = next;
                     st.preset_dirty = true;
                     st.push_log(
@@ -1992,6 +2071,9 @@ mod win_gui {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             st.preset_dirty = false;
+                            let banner = format!("✓ Applied preset: {}", st.selected_preset.name());
+                            st.status_banner =
+                                Some((banner, true, Instant::now() + Duration::from_secs(5)));
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
                             }
@@ -1999,9 +2081,13 @@ mod win_gui {
                     }
                     Some(Err(err)) => {
                         with_app(|ctx| {
-                            ctx.ui
-                                .borrow_mut()
-                                .push_log(LogSeverity::Error, format!("Preset Error: {err}"));
+                            let mut st = ctx.ui.borrow_mut();
+                            st.status_banner = Some((
+                                format!("Preset Error: {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                            st.push_log(LogSeverity::Error, format!("Preset Error: {err}"));
                         });
                     }
                     None => {}

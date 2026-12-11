@@ -348,7 +348,7 @@ impl TrainerPreset {
             ((s.loop_mask & LOOP_VEH_INF_FUEL) != 0, "Inf Fuel"),
             ((s.loop_mask_ex & LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER) != 0, "No Cam Center"),
             ((s.loop_mask_ex & LOOP_EX_UNLOCK_CASH_CAPS) != 0, "$500M Cap"),
-            ((s.loop_mask_ex & LOOP_EX_BURKA_MODE) != 0, "Full Body Clothes"),
+            ((s.loop_mask_ex & LOOP_EX_BURKA_MODE) != 0, "Chase & Lioness"),
             ((s.loop_mask_ex & LOOP_EX_LOCK_GROOMING) != 0, "Lock Hair"),
             (s.reveal_map, "Full Map"),
             (s.has_custom_physique(), "Body Sculpt"),

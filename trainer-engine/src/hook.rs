@@ -2110,8 +2110,8 @@ static LAST_GRIP_VEH_PTR: AtomicU64 = AtomicU64::new(0);
 static LAST_GRIP_APPLIED_BITS: AtomicU32 = AtomicU32::new(0);
 static STRIP_WORLD_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BURKA_MODE_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
-static BURKA_MODE_STYLE: AtomicU8 = AtomicU8::new(crate::wardrobe::BURKA_STYLE_FULL_BURKA);
-static BURKA_MODE_SCOPE: AtomicU8 = AtomicU8::new(crate::wardrobe::BURKA_SCOPE_EVERYONE);
+static BURKA_MODE_STYLE: AtomicU8 = AtomicU8::new(crate::wardrobe::FURSUIT_STYLE_MIX);
+static BURKA_MODE_SCOPE: AtomicU8 = AtomicU8::new(crate::wardrobe::FURSUIT_SCOPE_ALL_FEMALES);
 static BURKA_LAST_PLAYER_PED: AtomicU64 = AtomicU64::new(0);
 static BURKA_DRESSED_COUNT: AtomicU64 = AtomicU64::new(0);
 static POOL_CUR_BURKA: AtomicU32 = AtomicU32::new(0);
@@ -2555,6 +2555,7 @@ static LOCKED_GROOMING_SLOTS: Mutex<[(u32, u32, u32); 5]> = Mutex::new([
     (crate::wardrobe::CAT_STUBBLE, 0, 0),
 ]);
 static LOCKED_GROOMING_COUNT: AtomicU32 = AtomicU32::new(0);
+static LOCKED_GROOMING_MODEL_HASH64: AtomicU64 = AtomicU64::new(0);
 static METAPED_STACK_MODE: AtomicBool = AtomicBool::new(true);
 static METAPED_SMART_FIT: AtomicBool = AtomicBool::new(true);
 static METAPED_JACKET_LAYER_OVER_TOP: AtomicBool = AtomicBool::new(true);
@@ -2739,9 +2740,37 @@ pub fn locked_grooming_count() -> u32 {
     LOCKED_GROOMING_COUNT.load(Ordering::Relaxed)
 }
 
-fn record_locked_grooming_item(cat_hash: u32, item_hash: u32, var_hash: u32) {
+#[inline]
+pub(crate) fn is_story_protagonist_hash(rvas: &RvaTable, h64: u64) -> bool {
+    h64 != 0
+        && (h64 == crate::protag_swap::LEAD_KEYS[0]
+            || h64 == crate::protag_swap::LEAD_KEYS[1]
+            || (rvas.protag_model_hash_0 != 0 && h64 == rvas.protag_model_hash_0)
+            || (rvas.protag_model_hash_1 != 0 && h64 == rvas.protag_model_hash_1))
+}
+
+#[inline]
+fn is_story_protagonist_ped(base: u64, rvas: &RvaTable, ped: u64) -> bool {
+    let _ = base;
+    ped > 0x10000
+        && read_ped_model_hash64(ped).is_some_and(|h64| is_story_protagonist_hash(rvas, h64))
+}
+
+#[inline]
+pub(crate) fn grooming_lock_matches_ped(locked_h64: u64, cur_h64: u64) -> bool {
+    locked_h64 == 0 || cur_h64 == 0 || locked_h64 == cur_h64
+}
+
+fn record_locked_grooming_item(model_h64: u64, cat_hash: u32, item_hash: u32, var_hash: u32) {
     if cat_hash == 0 || item_hash == 0 {
         return;
+    }
+    let prev_h64 = LOCKED_GROOMING_MODEL_HASH64.load(Ordering::Relaxed);
+    if prev_h64 != 0 && model_h64 != 0 && prev_h64 != model_h64 {
+        clear_locked_grooming_cats(&[]);
+    }
+    if model_h64 != 0 {
+        LOCKED_GROOMING_MODEL_HASH64.store(model_h64, Ordering::Relaxed);
     }
     if let Ok(mut slots) = LOCKED_GROOMING_SLOTS.try_lock() {
         let mut updated = false;
@@ -2761,6 +2790,9 @@ fn record_locked_grooming_item(cat_hash: u32, item_hash: u32, var_hash: u32) {
 }
 
 fn clear_locked_grooming_cats(cats: &[u32]) {
+    if cats.is_empty() {
+        LOCKED_GROOMING_MODEL_HASH64.store(0, Ordering::Relaxed);
+    }
     if let Ok(mut slots) = LOCKED_GROOMING_SLOTS.try_lock() {
         for entry in slots.iter_mut() {
             if cats.is_empty() || cats.contains(&entry.0) {
@@ -4608,6 +4640,28 @@ static HAS_WEAPON_QUEUE: AtomicBool = AtomicBool::new(false);
 static LOOP_MASK: AtomicU64 = AtomicU64::new(0);
 static LOOP_MASK_EX: AtomicU64 = AtomicU64::new(0);
 static EXPLOSION_TAG: AtomicU32 = AtomicU32::new(4); // Default EXP_TAG_HI_OCTANE=4 (selectable across all 69 tags!)
+static EXPL_AMMO_PREV_CLIP: AtomicU32 = AtomicU32::new(u32::MAX);
+static EXPL_AMMO_PREV_FIRE: AtomicBool = AtomicBool::new(false);
+static EXPL_AMMO_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static DIAG_EXPL_AMMO_SHOTS: AtomicU32 = AtomicU32::new(0);
+
+static SUPER_JUMP_PREV_BTN: AtomicBool = AtomicBool::new(false);
+static SUPER_JUMP_LAST_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_ARC_START_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_START_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_FX_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_FY_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_FWD_SPD_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_PREV_PED: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_PREV_VZ_BITS: AtomicU32 = AtomicU32::new(0);
+static DIAG_SUPER_JUMPS: AtomicU32 = AtomicU32::new(0);
+
+static SUPER_RUN_PREV_PED: AtomicU64 = AtomicU64::new(0);
+static SUPER_RUN_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_RUN_SPRINT_LATCH_MS: AtomicU64 = AtomicU64::new(0);
 static CAM_FOV_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static VEH_MAX_SPEED_BITS: AtomicU32 = AtomicU32::new(90.0f32.to_bits());
 static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -7917,11 +7971,30 @@ extern "system" fn menyoo_main_tick_trampoline() {
     if (loops & LOOP_FREECAM_NOCLIP) == 0 && NOCLIP_ANCHOR_VALID.load(Ordering::Relaxed) {
         NOCLIP_ANCHOR_VALID.store(false, Ordering::Release);
     }
+    if (loops & LOOP_SUPER_JUMP) != 0 && (loops & LOOP_FREECAM_NOCLIP) == 0 {
+        step_super_jump(base, &rvas, menu_open);
+    } else {
+        SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
+        SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+    }
+    if (loops & (LOOP_EXPLOSIVE_AMMO | LOOP_FIRE_AMMO)) != 0
+        && (loops & LOOP_FREECAM_NOCLIP) == 0
+        && !menu_open
+    {
+        step_explosive_and_fire_ammo(base, &rvas, loops);
+    } else {
+        EXPL_AMMO_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+        EXPL_AMMO_PREV_FIRE.store(false, Ordering::Relaxed);
+    }
     if (loops & LOOP_FREECAM_NOCLIP) != 0 {
+        SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
         step_noclip_flight(base, &rvas, menu_open);
     } else if !menu_open {
         if (loops & LOOP_SUPER_RUN) != 0 {
-            step_super_run(base, &rvas);
+            step_super_run(base, &rvas, tick);
+        } else {
+            SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_HORN_BOOST) != 0 {
             step_veh_horn_boost(base, &rvas);
@@ -8823,28 +8896,304 @@ fn step_noclip_flight(base: u64, rvas: &RvaTable, menu_open: bool) {
     }
 }
 
-fn step_super_run(base: u64, rvas: &RvaTable) {
-    if read_current_vehicle(base, rvas).is_some() {
+#[inline]
+pub(crate) fn explosive_ammo_should_trigger(
+    has_gun: bool,
+    clip_now: i32,
+    prev_clip: u32,
+    fire_held: bool,
+    prev_fire: bool,
+    elapsed_ms: u64,
+    fun_gun_mode: u32,
+) -> bool {
+    if !has_gun || fun_gun_mode == 2 {
+        return false;
+    }
+    if clip_now >= 0 && prev_clip != u32::MAX && (clip_now as u32) < prev_clip {
+        return true;
+    }
+    fire_held && (!prev_fire || elapsed_ms >= 140)
+}
+
+fn step_explosive_and_fire_ammo(base: u64, rvas: &RvaTable, loops: u64) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        EXPL_AMMO_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+        EXPL_AMMO_PREV_FIRE.store(false, Ordering::Relaxed);
+        return;
+    };
+    let mut has_gun = false;
+    let mut clip_now = -1i32;
+    if let Some((_mgr, cur_wep)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur_wep > 0x10000
+    {
+        let (cn, max_clip) = read_weapon_clip_counts(cur_wep, rvas);
+        if max_clip > 0 {
+            has_gun = true;
+            clip_now = cn;
+        }
+    }
+    let prev_clip = if has_gun && clip_now >= 0 {
+        EXPL_AMMO_PREV_CLIP.swap(clip_now as u32, Ordering::Relaxed)
+    } else {
+        EXPL_AMMO_PREV_CLIP.swap(u32::MAX, Ordering::Relaxed)
+    };
+    let fire_held = input_fire_held();
+    let prev_fire = EXPL_AMMO_PREV_FIRE.swap(fire_held, Ordering::Relaxed);
+    let now_ms = mono_now_ms();
+    let last_ms = EXPL_AMMO_LAST_MS.load(Ordering::Relaxed);
+    let elapsed_ms = if last_ms == 0 {
+        u64::MAX
+    } else {
+        now_ms.saturating_sub(last_ms)
+    };
+    if !explosive_ammo_should_trigger(
+        has_gun,
+        clip_now,
+        prev_clip,
+        fire_held,
+        prev_fire,
+        elapsed_ms,
+        FUN_GUN_MODE.load(Ordering::Relaxed),
+    ) {
         return;
     }
-    if !(input_forward_on_foot() && input_sprint_held()) {
-        return; // Requires W+Shift or Left Stick Forward + A held
+    EXPL_AMMO_LAST_MS.store(now_ms, Ordering::Relaxed);
+
+    let Some((_pr, pfwd, _pu, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (ray_origin, ray_dir) = if let Some((_cr, cf, _cu, cp)) = trainer::read_camera_mat34(base, rvas) {
+        (cp, cf)
+    } else {
+        let len = pfwd[0].hypot(pfwd[1]).max(0.001);
+        ([ppos[0], ppos[1], ppos[2] + 0.65], [pfwd[0] / len, pfwd[1] / len, 0.0])
+    };
+    let cur_veh = read_current_vehicle(base, rvas);
+    let exclude_ent = cur_veh.unwrap_or(ped);
+    let mut aim_pt = if let Some((hp, _)) =
+        worldprobe_raycast_camera(base, rvas, exclude_ent, ray_origin, ray_dir, 300.0)
+    {
+        hp
+    } else {
+        let mut fallback = [
+            ray_origin[0] + ray_dir[0] * 35.0,
+            ray_origin[1] + ray_dir[1] * 35.0,
+            ray_origin[2] + ray_dir[2] * 35.0,
+        ];
+        for pool_rva in [rvas.vehicle_pool, rvas.ped_pool] {
+            if let Some((_, ent)) = trainer::find_entity_along_ray(
+                base,
+                rvas,
+                pool_rva,
+                ray_origin,
+                ray_dir,
+                120.0,
+                1.6,
+                &[ped, exclude_ent],
+            ) && let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas)
+            {
+                fallback = epos;
+                break;
+            }
+        }
+        fallback
+    };
+    let dx = aim_pt[0] - ppos[0];
+    let dy = aim_pt[1] - ppos[1];
+    let dz = aim_pt[2] - ppos[2];
+    if dx * dx + dy * dy + dz * dz < 2.2 * 2.2 {
+        aim_pt = [
+            ppos[0] + ray_dir[0] * 2.5,
+            ppos[1] + ray_dir[1] * 2.5,
+            ppos[2] + 0.55 + ray_dir[2] * 2.5,
+        ];
+    }
+    if (loops & LOOP_EXPLOSIVE_AMMO) != 0 {
+        let tag = EXPLOSION_TAG.load(Ordering::Relaxed) as i32;
+        spawn_explosion_at(base, rvas, tag, aim_pt);
+    }
+    if (loops & LOOP_FIRE_AMMO) != 0 {
+        spawn_explosion_at(base, rvas, 3, aim_pt);
+    }
+    DIAG_EXPL_AMMO_SHOTS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn super_jump_arc_height(t_sec: f32) -> Option<(f32, f32)> {
+    if !t_sec.is_finite() || !(0.0..=0.30).contains(&t_sec) {
+        return None;
+    }
+    let dz = 0.30 + 18.5 * t_sec - 16.0 * t_sec * t_sec;
+    let vz = (18.5 - 32.0 * t_sec).max(4.0);
+    Some((dz, vz))
+}
+
+fn step_super_jump(base: u64, rvas: &RvaTable, menu_open: bool) {
+    if read_current_vehicle(base, rvas).is_some() || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
+        return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
+        SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
         return;
     };
-    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+    let Some((_right, fwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    let len = fwd[0].hypot(fwd[1]);
-    if len > 0.1 {
-        let nx = fwd[0] / len;
-        let ny = fwd[1] / len;
-        pos[0] += nx * 0.34;
-        pos[1] += ny * 0.34;
-        let _ = teleport_entity_native(base, rvas, ped, pos, None, false);
-        set_entity_velocity_native(base, rvas, ped, [nx * 14.0, ny * 14.0, 0.0]);
+    let now_ms = mono_now_ms();
+    let prev_ped = SUPER_JUMP_PREV_PED.swap(ped, Ordering::Relaxed);
+    let prev_z = f32::from_bits(SUPER_JUMP_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed));
+    let est_vz = if prev_ped == ped && prev_z.is_finite() {
+        ((pos[2] - prev_z) * 60.0).clamp(-30.0, 25.0)
+    } else {
+        0.0
+    };
+    let prev_vz =
+        f32::from_bits(SUPER_JUMP_PREV_VZ_BITS.swap(est_vz.to_bits(), Ordering::Relaxed));
+
+    let arc_start = SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed);
+    if arc_start != 0 {
+        let elapsed_s = now_ms.saturating_sub(arc_start) as f32 * 0.001;
+        if let Some((arc_dz, arc_vz)) = super_jump_arc_height(elapsed_s) {
+            let start_z = f32::from_bits(SUPER_JUMP_START_Z_BITS.load(Ordering::Relaxed));
+            let fx = f32::from_bits(SUPER_JUMP_FX_BITS.load(Ordering::Relaxed));
+            let fy = f32::from_bits(SUPER_JUMP_FY_BITS.load(Ordering::Relaxed));
+            let fwd_spd = f32::from_bits(SUPER_JUMP_FWD_SPD_BITS.load(Ordering::Relaxed));
+            if elapsed_s <= 0.08 && pos[2] < start_z + 0.10 {
+                let lift_z = (start_z + arc_dz).min(start_z + 0.30);
+                let _ = teleport_entity_native(base, rvas, ped, [pos[0], pos[1], lift_z], None, false);
+            }
+            set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, arc_vz]);
+            return;
+        } else {
+            SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+        }
     }
+
+    if menu_open {
+        SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
+        return;
+    }
+    let btn_now = input_jump_held();
+    let btn_prev = SUPER_JUMP_PREV_BTN.swap(btn_now, Ordering::Relaxed);
+    let btn_edge = btn_now && !btn_prev;
+    let native_takeoff = prev_ped == ped && est_vz >= 2.6 && prev_vz < 1.2;
+    let last_ms = SUPER_JUMP_LAST_MS.load(Ordering::Relaxed);
+    if !(btn_edge || native_takeoff) || (last_ms != 0 && now_ms.saturating_sub(last_ms) < 650) {
+        return;
+    }
+
+    let dir = trainer::read_camera_mat34(base, rvas)
+        .map(|(_, cf, _, _)| cf)
+        .unwrap_or(fwd);
+    let len = dir[0].hypot(dir[1]).max(0.001);
+    let fx = dir[0] / len;
+    let fy = dir[1] / len;
+    let moving = input_sprint_held() || input_moving_on_foot();
+    let fwd_spd = if moving { 10.5 } else { 3.5 };
+    arm_tp_fall_shield(base, rvas, pos[2]);
+    set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, 18.5]);
+    SUPER_JUMP_START_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_FX_BITS.store(fx.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_FY_BITS.store(fy.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_FWD_SPD_BITS.store(fwd_spd.to_bits(), Ordering::Relaxed);
+    SUPER_JUMP_ARC_START_MS.store(now_ms, Ordering::Relaxed);
+    SUPER_JUMP_LAST_MS.store(now_ms, Ordering::Relaxed);
+    DIAG_SUPER_JUMPS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn super_run_target_speed(
+    sprint_active: bool,
+    moving_input: bool,
+    est_horiz_spd: f32,
+) -> Option<f32> {
+    if moving_input {
+        Some(if sprint_active { 19.5 } else { 12.0 })
+    } else if !est_horiz_spd.is_finite() {
+        None
+    } else if est_horiz_spd >= 4.5 {
+        Some(19.5)
+    } else if est_horiz_spd >= 2.8 {
+        Some(13.5)
+    } else {
+        None
+    }
+}
+
+fn step_super_run(base: u64, rvas: &RvaTable, tick: u64) {
+    if read_current_vehicle(base, rvas).is_some() || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
+        SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+        return;
+    }
+    if tick % 15 == 0 {
+        apply_ped_replenish_stamina_only(base, rvas);
+    }
+    let Some(ped) = read_local_ped(base, rvas) else {
+        SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+        return;
+    };
+    let Some((pr, pfwd, _pu, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let prev_ped = SUPER_RUN_PREV_PED.swap(ped, Ordering::Relaxed);
+    let prev_x = f32::from_bits(SUPER_RUN_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
+    let prev_y = f32::from_bits(SUPER_RUN_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
+    let prev_z = f32::from_bits(SUPER_RUN_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed));
+    let (dx, dy, est_horiz_spd, est_vz) = if prev_ped == ped && prev_z.is_finite() {
+        let dx = pos[0] - prev_x;
+        let dy = pos[1] - prev_y;
+        let dz = pos[2] - prev_z;
+        (dx, dy, (dx.hypot(dy) * 60.0).clamp(0.0, 40.0), (dz * 60.0).clamp(-24.0, 12.0))
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    };
+
+    let now_ms = mono_now_ms();
+    let raw_sprint = input_sprint_held() || pad_btn(PAD_L3);
+    if raw_sprint {
+        SUPER_RUN_SPRINT_LATCH_MS.store(now_ms, Ordering::Relaxed);
+    }
+    if SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+
+    let (mx, my) = read_on_foot_move_axes();
+    let cam_basis = trainer::read_camera_mat34(base, rvas).map(|(cr, cf, _, _)| (cr, cf));
+    let input_wish = if let Some((cr, cf)) = cam_basis {
+        animal_move_wish_dir(cr, cf, mx, my).map(|(w, _)| w)
+    } else {
+        animal_move_wish_dir(pr, pfwd, mx, my).map(|(w, _)| w)
+    };
+    let latch_ms = SUPER_RUN_SPRINT_LATCH_MS.load(Ordering::Relaxed);
+    let sprint_active = raw_sprint
+        || (latch_ms != 0
+            && now_ms.saturating_sub(latch_ms) <= 500
+            && (input_wish.is_some() || est_horiz_spd >= 2.8));
+
+    let Some(spd) = super_run_target_speed(sprint_active, input_wish.is_some(), est_horiz_spd)
+    else {
+        return;
+    };
+
+    let wish = if let Some(w) = input_wish {
+        set_entity_heading_smooth_no_warp(ped, rvas, w, 0.22);
+        w
+    } else {
+        let dlen = dx.hypot(dy);
+        if dlen <= 1e-4 {
+            return;
+        }
+        [dx / dlen, dy / dlen]
+    };
+
+    let Some(vz) = animal_ground_or_fall_vz(est_vz, est_vz > 1.5) else {
+        return;
+    };
+    set_entity_velocity_native(base, rvas, ped, [wish[0] * spd, wish[1] * spd, vz]);
 }
 
 fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
@@ -9135,7 +9484,7 @@ fn step_extra_powers_and_photo_freeze(
         cache.clear();
     }
     if (loops_ex & LOOP_EX_BURKA_MODE) != 0 {
-        // Automatically prevent Nudist City from fighting Burka / Hijab Mode!
+        // Automatically prevent Nudist City from fighting Chase & Lioness Fursuit Mode!
         if (loops_ex & LOOP_EX_STRIP_WORLD_NPCS) != 0 {
             LOOP_MASK_EX.fetch_and(!LOOP_EX_STRIP_WORLD_NPCS, Ordering::AcqRel);
         }
@@ -9146,6 +9495,7 @@ fn step_extra_powers_and_photo_freeze(
             cache.clear();
         }
         BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+        crate::protag_swap::release_crowd_fursuits(true);
     }
     if HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed) {
         step_car_launch_impulse(base, rvas);
@@ -11015,6 +11365,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_burka_nearby_now(base, rvas, 90.0, 16);
         }
         MainThreadCmd::ApplyBurkaToPlayerNow => {
+            let _ = crate::protag_swap::prepare_crowd_fursuits();
             if let Some(ped) = read_local_ped(base, rvas)
                 && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
             {
@@ -11940,6 +12291,14 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     VEH_MAX_SPEED_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     VEH_SLAM_Z_BITS.store(0.0f32.to_bits(), Ordering::Relaxed);
     LOD_SCALE_BITS.store(1.0f32.to_bits(), Ordering::Relaxed);
+    EXPL_AMMO_PREV_CLIP.store(u32::MAX, Ordering::Relaxed);
+    EXPL_AMMO_PREV_FIRE.store(false, Ordering::Relaxed);
+    EXPL_AMMO_LAST_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
+    SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+    SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+    SUPER_RUN_SPRINT_LATCH_MS.store(0, Ordering::Relaxed);
 
     // 1. Stop Goofy/Chaos Engine, Rainbomizer, Telekinesis, Wave Survival, Bodyguards, Spooner,
     //    Zombie Apocalypse, Ped Riot, Freeze World, Burka/Nudist, Ghost Preview & Weapon Mods cleanly.
@@ -11961,6 +12320,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     reset_burka_mode_cache();
     BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
     BURKA_MODE_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    crate::protag_swap::release_crowd_fursuits(true);
     release_gravity_gun_target();
     release_telekinesis_target();
     apply_set_rainbomizer_traffic(base, rvas, false, false);
@@ -12102,7 +12462,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_vehicle_frozen(base, rvas, false);
     apply_vehicle_lock_state(base, rvas, false);
     apply_vehicle_grip_mult(base, rvas, 1.0);
-    apply_vehicle_gravity_float(base, rvas, 1.0);
+    apply_vehicle_gravity_float(base, rvas, DEFAULT_VEHICLE_GRAVITY_MS2);
     apply_vehicle_fuel_rate(base, rvas, 1.0);
     apply_vehicle_alpha(base, rvas, 255);
     apply_vehicle_neon_enabled(base, rvas, false);
@@ -21147,6 +21507,20 @@ fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
     }
 }
 
+/// Binary-verified GTA VI native Earth vehicle gravity (`veh_set_gravity_enabled` sets `9.8f`).
+const DEFAULT_VEHICLE_GRAVITY_MS2: f32 = 9.8;
+
+#[inline]
+pub(crate) fn resolved_grip_mult_arg(mult: f32) -> (f32, bool) {
+    let clamped = if mult.is_finite() {
+        mult.clamp(0.1, 3.0)
+    } else {
+        1.0
+    };
+    let is_default = (clamped - 1.0).abs() < 0.01;
+    (if is_default { 1.0 } else { clamped }, is_default)
+}
+
 /// Sets custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) on every axle block
 /// of `CVehicleWheelComp` (`+0x64/+0x68` -> `[axle+0x60..+0x70] = [base_grip * mult; 4]`) + native
 /// `[veh_engine_comp + 0x444]` hook, persisted per-tick while `mult != 1.0` so physics recovery never overwrites it!
@@ -21163,10 +21537,9 @@ fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
         return;
     }
     let eng = read_veh_engine_comp(base, rvas, veh);
-    let clamped = mult.clamp(0.1, 3.0);
-    let is_default = (clamped - 1.0).abs() < 0.01;
+    let (grip_arg, is_default) = resolved_grip_mult_arg(mult);
     VEH_GRIP_MULT_OVERRIDE_BITS.store(
-        if is_default { 0 } else { clamped.to_bits() },
+        if is_default { 0 } else { grip_arg.to_bits() },
         Ordering::Relaxed,
     );
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
@@ -21178,10 +21551,15 @@ fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
         if eng > 0x10000 && rvas.fn_veh_set_grip_mult != 0 {
             let set_grip: extern "system" fn(*const trainer::ScriptHandle, f32) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_grip_mult) as usize) };
-            set_grip(&vh, if is_default { -1.0 } else { clamped });
+            // `[eng + 0x444]` defaults to `1.0f` (`0x3f800000`); never write `-1.0f`!
+            set_grip(&vh, grip_arg);
+        } else if eng > 0x10000 {
+            let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, grip_arg);
         }
+    } else if eng > 0x10000 {
+        let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, grip_arg);
     }
-    write_vehicle_axle_grip(wc, clamped);
+    write_vehicle_axle_grip(wc, grip_arg);
 }
 
 fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
@@ -23150,20 +23528,28 @@ fn apply_metaped_outfit_for_ped(
         return (0, 0);
     };
 
+    let is_local_player = read_local_ped(base, rvas) == Some(ped);
     let mut oh = MetaPedOutfitHandle::default();
     if outfit_hash != 0 && rvas.fn_lookup_metaped_outfit != 0 {
         // SAFETY: verified 3-arg `LookupMetaPedOutfit(&mut out_handle12, u32 model_id, u32 outfit_hash)`.
         let lookup_fn: extern "system" fn(*mut MetaPedOutfitHandle, u32, u32) -> *mut MetaPedOutfitHandle =
             unsafe { std::mem::transmute((base + rvas.fn_lookup_metaped_outfit) as usize) };
         lookup_fn(&mut oh, model_id, outfit_hash);
+        if oh.outfit_hash == 0 && is_local_player {
+            let clean_h = clean_default_outfit_hash_for_ped(base, rvas, ped);
+            if clean_h != 0 && clean_h != outfit_hash {
+                lookup_fn(&mut oh, model_id, clean_h);
+            }
+        }
     }
-    if oh.outfit_hash == 0 && rvas.fn_pick_random_metaped_outfit != 0 {
+    if outfit_hash == 0 && oh.outfit_hash == 0 && rvas.fn_pick_random_metaped_outfit != 0 {
         // SAFETY: verified 3-arg `PickRandomMetaPedOutfit(&mut out_handle12, u32 model_id, *const u8 filter=null)`.
         let pick_fn: extern "system" fn(*mut MetaPedOutfitHandle, u32, *const u8) -> *mut MetaPedOutfitHandle =
             unsafe { std::mem::transmute((base + rvas.fn_pick_random_metaped_outfit) as usize) };
         pick_fn(&mut oh, model_id, std::ptr::null());
     }
-    if oh.outfit_hash == 0
+    if outfit_hash == 0
+        && oh.outfit_hash == 0
         && rvas.fn_lookup_metaped_outfit != 0
         && let Some(mp_key) = trainer::safe_read::<u32>((model_info + 0x21c) as usize)
         && let Some(store_oh) = trainer::first_metaped_outfit_for_key(base, rvas, mp_key)
@@ -23184,7 +23570,6 @@ fn apply_metaped_outfit_for_ped(
     // M0 v1.6.7 Fix: Ensure HD LOD0 (`0x01`) WITHOUT blindly fabricating nonexistent LOD2/LOD3
     // (`0x0f`) bits — querying `fn_lookup_outfit_record` prevents `StreamAndApplyMetaPedOutfit`
     // from stalling mid-teardown on outfits that only carry LOD0 (`rec_lod == 0x01`)!
-    let is_local_player = read_local_ped(base, rvas) == Some(ped);
     if is_local_player {
         crate::protag_swap::note_m0_wardrobe_activity();
         let want_lod = (((oh.flags >> 16) & 0xFF) as u8) | 0x01;
@@ -23739,52 +24124,10 @@ pub fn reset_burka_mode_cache() {
     BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
 }
 
-/// Enqueues a single verified MetaPed garment targeting an explicit live `CPed*` (either player or
-/// a specific world NPC) without cross-ped deduplication collisions.
-fn enqueue_metaped_item_for_ped(
-    item_hash: u32,
-    var_hash: u32,
-    target_ped: u64,
-    is_npc: bool,
-    force_stack: bool,
-    burka_post_clean_style: Option<u8>,
-) {
-    if item_hash == 0 || (is_npc && target_ped <= 0x10000) {
-        return;
-    }
-    if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock()
-        && q.len() < 256
-    {
-        if q.iter().any(|prev| {
-            prev.item_hash == item_hash
-                && prev.var_hash == var_hash
-                && prev.nearest_npc == is_npc
-                && prev.target_ped == target_ped
-                && prev.burka_post_clean_style == burka_post_clean_style
-        }) {
-            return;
-        }
-        q.push_back(QueuedMetaPedItem {
-            item_hash,
-            var_hash,
-            nearest_npc: is_npc,
-            target_ped: if is_npc { target_ped } else { 0 },
-            force_stack,
-            burka_post_clean_style,
-        });
-        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
-        HAS_METAPED_WORK.store(true, Ordering::Release);
-    }
-}
-
-/// Dresses any live MetaPed (`ped`: player, stripper, dancer, story NPC, President, or pedestrian)
-/// in full-body modest coverage (`Full Burka`, `Niqab`, `Hijab`, or `Dupatta`).
-///
-/// M0 v1.6.7 ZERO-NUDITY PIPELINE:
-/// NEVER strips the ped nude beforehand! Applies the full-body modest garments (Torso -> Pants ->
-/// Footwear -> Gloves -> Head Wrap -> Veil) DIRECTLY over existing clothes first, and ONLY trims
-/// protruding non-burka slots (`burka_post_cleanup_cats`: hair, shades, bikinis, shorts, skirts)
-/// +240 ms AFTER the final Burka layer has already committed on the ped!
+/// Swaps any live MetaPed (`ped`: Lucia, stripper, dancer, story NPC, or pedestrian) into
+/// **Chase (Fox Fursuit)** or **Apex (Lioness Fursuit)** via native RAGE9 `DRESS` (`0x019e_4e60`).
+/// Uses pre-streamed `FURVERTS_KEY` Look #2 & Look #3 (`StreamReq24`), so there are zero
+/// `g_MetaPedQueueA` floods, zero nudity frames, zero chest clipping, and zero worker-thread hazards.
 fn apply_burka_to_ped(
     base: u64,
     rvas: &RvaTable,
@@ -23795,41 +24138,32 @@ fn apply_burka_to_ped(
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return false;
     }
-    let (base_mp, mp_type) = effective_ped_metaped_type(base, rvas, ped);
-    let items = crate::wardrobe::burka_garments_for_ped(style, mp_type);
-    if items.is_empty() {
-        return false;
+    let ped_seed = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+        .filter(|&id| id != 0)
+        .map(u64::from)
+        .unwrap_or(ped);
+    let is_lioness = crate::wardrobe::pick_fursuit_is_lioness(style, ped_seed, is_player);
+    if crate::protag_swap::dress_ped_as_fursuit(ped, is_lioness, is_player) {
+        BURKA_DRESSED_COUNT.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
-    if is_player {
-        crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
-    }
-    // M0 v1.6.9: Fast O(1) null-safe chest expression write (NO synchronous `apply_ped_metaped_exprs`
-    // inside bulk crowd loops!) + throttled 1-ped/frame wall-clock fit rebind (`+260 ms` & `+620 ms`)
-    // guarded by `[ped + 0x28]` drawable + expr-slot checks!
-    if mp_type == 1 {
-        apply_female_chest_anticlip_tuck(base, rvas, ped, 2, false);
-        schedule_post_equip_fit_rebind_ex(ped, 2);
-    }
-    let last_idx = items.len().saturating_sub(1);
-    for (idx, &item_hash) in items.iter().enumerate() {
-        let post_clean = if idx == last_idx { Some(style) } else { None };
-        enqueue_metaped_item_for_ped(item_hash, 0, ped, !is_player, true, post_clean);
-    }
-    BURKA_DRESSED_COUNT.fetch_add(1, Ordering::Relaxed);
-    true
 }
 
-/// 1-click burst: immediately dresses eligible local player + up to `max_npcs` nearby live human
-/// NPCs (strippers, dancers, pedestrians, story NPCs, President) within `radius` meters!
+/// 1-click burst: pre-streams Chase & Lioness fursuits and swaps eligible local player + up to
+/// `max_npcs` nearby live human NPCs (strippers, dancers, pedestrians, female story NPCs) within
+/// `radius` meters!
 fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usize) {
+    let _ = crate::protag_swap::prepare_crowd_fursuits();
     let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
     let scope = BURKA_MODE_SCOPE.load(Ordering::Relaxed);
     let Some(player) = read_local_ped(base, rvas) else {
         return;
     };
     if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) && ped_has_metaped(base, rvas, player) {
-        let p_mp = effective_ped_metaped_type(base, rvas, player).1;
-        if crate::wardrobe::burka_should_affect_ped(scope, true, p_mp)
+        let p_mp = read_ped_metaped_type(base, rvas, player);
+        if crate::wardrobe::fursuit_should_affect_ped(scope, true, p_mp)
             && apply_burka_to_ped(base, rvas, player, style, true)
         {
             BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
@@ -23847,32 +24181,39 @@ fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usi
         &[player],
         48,
     );
-    let cap = max_npcs.min(8);
+    let cap = max_npcs.min(12);
     let mut dressed = 0usize;
     for &(_, npc) in &nearby {
         if dressed >= cap {
             break;
         }
+        if is_story_protagonist_ped(base, rvas, npc) {
+            continue;
+        }
         if !is_safe_human_npc(base, rvas, npc, player) {
             continue;
         }
         let npc_mp = read_ped_metaped_type(base, rvas, npc);
-        if !crate::wardrobe::burka_should_affect_ped(scope, false, npc_mp) {
+        if !crate::wardrobe::fursuit_should_affect_ped(scope, false, npc_mp) {
             continue;
         }
-        if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
-            let _ = cache.insert(npc);
-        }
         if apply_burka_to_ped(base, rvas, npc, style, false) {
+            if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
+                let _ = cache.insert(npc);
+            }
             dressed += 1;
         }
     }
 }
 
-/// Continuous world loop (`LOOP_EX_BURKA_MODE`): dresses the player immediately when eligible and
-/// smoothly covers every newly spawned nearby human NPC (strippers, beachgoers, dancers, President,
-/// story characters, pedestrians) within 90 m without stalling `g_MetaPedQueueA` or dropping FPS!
+/// Continuous world loop (`LOOP_EX_BURKA_MODE`): pre-streams Chase & Lioness, swaps the player
+/// when eligible, and smoothly swaps every newly spawned female/eligible NPC within 90 m without
+/// permanently skipping NPCs while fursuits are still streaming.
 fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
+    let (chase_ready, lioness_ready) = crate::protag_swap::prepare_crowd_fursuits();
+    if !chase_ready && !lioness_ready {
+        return;
+    }
     let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
     let scope = BURKA_MODE_SCOPE.load(Ordering::Relaxed);
     let Some(player) = read_local_ped(base, rvas) else {
@@ -23882,8 +24223,8 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
         && BURKA_LAST_PLAYER_PED.load(Ordering::Relaxed) != player
         && ped_has_metaped(base, rvas, player)
     {
-        let p_mp = effective_ped_metaped_type(base, rvas, player).1;
-        if crate::wardrobe::burka_should_affect_ped(scope, true, p_mp) {
+        let p_mp = read_ped_metaped_type(base, rvas, player);
+        if crate::wardrobe::fursuit_should_affect_ped(scope, true, p_mp) {
             if apply_burka_to_ped(base, rvas, player, style, true) {
                 BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
             }
@@ -23892,7 +24233,7 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    if tick % 15 != 11 || METAPED_QUEUE_LEN.load(Ordering::Relaxed) >= 18 {
+    if tick % 10 != 5 {
         return;
     }
     let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
@@ -23911,24 +24252,30 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
     );
     let mut queued_peds = 0usize;
     for &(_, npc) in &nearby {
-        if queued_peds >= 2 {
+        if queued_peds >= 4 {
             break;
+        }
+        if is_story_protagonist_ped(base, rvas, npc) {
+            continue;
         }
         if !is_safe_human_npc(base, rvas, npc, player) {
             continue;
         }
         let npc_mp = read_ped_metaped_type(base, rvas, npc);
-        if !crate::wardrobe::burka_should_affect_ped(scope, false, npc_mp) {
+        if !crate::wardrobe::fursuit_should_affect_ped(scope, false, npc_mp) {
             continue;
         }
-        let is_new = BURKA_DRESSED_NPCS
+        let already = BURKA_DRESSED_NPCS
             .try_lock()
-            .map(|mut c| c.insert(npc))
-            .unwrap_or(true);
-        if !is_new {
+            .map(|c| c.contains(npc))
+            .unwrap_or(false);
+        if already {
             continue;
         }
         if apply_burka_to_ped(base, rvas, npc, style, false) {
+            if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
+                let _ = cache.insert(npc);
+            }
             queued_peds += 1;
         }
     }
@@ -24231,11 +24578,19 @@ fn apply_vehicle_extra(base: u64, rvas: &RvaTable, extra_id: u32, enable: bool) 
 
 /// Native Vehicle Gravity Float (`0.0` Zero-G, `2.45` Moon, `9.8` Earth, `29.4` 3x Downforce)!
 fn apply_vehicle_gravity_float(base: u64, rvas: &RvaTable, g: f32) {
-    let clamped = g.clamp(0.0, 35.0);
+    let clamped = if g.is_finite() { g.clamp(0.0, 35.0) } else { DEFAULT_VEHICLE_GRAVITY_MS2 };
     DIAG_VEH_GRAVITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    if (clamped - DEFAULT_VEHICLE_GRAVITY_MS2).abs() < 0.05
+        && rvas.fn_veh_set_gravity_enabled != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize) };
+        f(&h, 1);
+    }
     if rvas.fn_get_veh_engine_comp != 0
         && rvas.fn_veh_set_gravity_float != 0
         && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
@@ -25845,14 +26200,14 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 11. Vehicle Stance / Downforce Compression Loop (bounded native gravity â€” never sinks cars through ground!)
+    // 11. Vehicle Stance / Downforce Compression Loop (bounded native gravity — never sinks cars through ground!)
     if (ex & LOOP_EX_VEH_SLAM_STANCE) != 0 && tick % 10 == 0 {
         let dz = f32::from_bits(VEH_SLAM_Z_BITS.load(Ordering::Relaxed));
         if dz.abs() > 0.01 {
-            let target_g = (9.8 * (1.0 - dz * 4.0)).clamp(2.0, 28.0);
+            let target_g = (DEFAULT_VEHICLE_GRAVITY_MS2 * (1.0 - dz * 4.0)).clamp(2.0, 28.0);
             apply_vehicle_gravity_float(base, rvas, target_g);
         } else {
-            apply_vehicle_gravity_float(base, rvas, 9.8);
+            apply_vehicle_gravity_float(base, rvas, DEFAULT_VEHICLE_GRAVITY_MS2);
             let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_VEH_SLAM_STANCE;
             LOOP_MASK_EX.store(mask, Ordering::Release);
         }
@@ -28124,7 +28479,6 @@ struct QueuedMetaPedItem {
     nearest_npc: bool,
     target_ped: u64,
     force_stack: bool,
-    burka_post_clean_style: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -28141,7 +28495,6 @@ struct ActiveMetaPedStream {
     /// already appeared on the ped (NEVER strips clothes before equipping — zero nude frames!).
     conflict_cats: [u32; 8],
     conflict_count: u8,
-    burka_post_clean_style: Option<u8>,
     chest_tuck_mode: u8,
 }
 
@@ -29403,7 +29756,6 @@ fn enqueue_metaped_item_on_main_ex(
                 nearest_npc,
                 target_ped,
                 force_stack,
-                burka_post_clean_style: None,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -29543,40 +29895,25 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                     now_ms.saturating_add(cd_ms),
                     Ordering::Relaxed,
                 );
-                if let Some(style) = act.burka_post_clean_style {
-                    let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, act.mp_type);
-                    let tuck = if act.mp_type == 1 { 2u8 } else { 0u8 };
-                    if tuck != 0 {
-                        apply_female_chest_anticlip_tuck(base, rvas, act.ped, tuck, false);
-                    }
+                if act.chest_tuck_mode != 0 && act.mp_type == 1 {
+                    apply_female_chest_anticlip_tuck(
+                        base,
+                        rvas,
+                        act.ped,
+                        act.chest_tuck_mode,
+                        false,
+                    );
+                }
+                if act.conflict_count > 0 {
+                    let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
                     schedule_post_equip_cleanup(
                         act.ped,
                         now_ms.saturating_add(240),
-                        &cleanup,
-                        tuck,
+                        &act.conflict_cats[..n],
+                        act.chest_tuck_mode,
                     );
-                    schedule_post_equip_fit_rebind_ex(act.ped, tuck);
-                } else {
-                    if act.chest_tuck_mode != 0 && act.mp_type == 1 {
-                        apply_female_chest_anticlip_tuck(
-                            base,
-                            rvas,
-                            act.ped,
-                            act.chest_tuck_mode,
-                            false,
-                        );
-                    }
-                    if act.conflict_count > 0 {
-                        let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
-                        schedule_post_equip_cleanup(
-                            act.ped,
-                            now_ms.saturating_add(240),
-                            &act.conflict_cats[..n],
-                            act.chest_tuck_mode,
-                        );
-                    }
-                    schedule_post_equip_fit_rebind_ex(act.ped, act.chest_tuck_mode);
                 }
+                schedule_post_equip_fit_rebind_ex(act.ped, act.chest_tuck_mode);
                 if crate::names::lookup_tattoo(act.item_hash).is_some() {
                     DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
                 }
@@ -29743,7 +30080,8 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         && wi.grooming
         && wi.cat_hash != 0
     {
-        record_locked_grooming_item(wi.cat_hash, item.item_hash, var_hash);
+        let model_h64 = read_ped_model_hash64(ped).unwrap_or(0);
+        record_locked_grooming_item(model_h64, wi.cat_hash, item.item_hash, var_hash);
     }
 
     // ALWAYS query native `fn_metaped_set_handle_lod_mask` from the ped's MetaPed component first
@@ -29787,13 +30125,11 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let mut conflict_cats = [0u32; 8];
     let mut conflict_count = 0usize;
     let item_cat_hash = wardrobe_entry.as_ref().map(|wi| wi.cat_hash).unwrap_or(0);
-    // Determine female chest anti-clip tuck mode for Wardrobe tops & Full Body Clothes:
-    // 2 = Full Body Clothes strong tuck (or NPC covered top), 1 = Player Wardrobe covered top,
+    // Determine female chest anti-clip tuck mode for Wardrobe tops:
+    // 2 = NPC covered top, 1 = Player Wardrobe covered top,
     // 3 = release tuck when intentionally switching to a bikini/bra!
     let chest_tuck_mode: u8 = if mp_type != 1 {
         0
-    } else if item.burka_post_clean_style.is_some() {
-        2
     } else if let Some(ref wi) = wardrobe_entry {
         if crate::wardrobe::is_covered_upper_slot(&wi.slot, wi.cat_hash) {
             if is_local_player {
@@ -29856,28 +30192,18 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 now_ms.saturating_add(cd_ms),
                 Ordering::Relaxed,
             );
-            if let Some(style) = item.burka_post_clean_style {
-                let cleanup = crate::wardrobe::burka_post_cleanup_cats(style, mp_type);
-                let tuck = if mp_type == 1 { 2u8 } else { 0u8 };
-                if tuck != 0 {
-                    apply_female_chest_anticlip_tuck(base, rvas, ped, tuck, false);
-                }
-                schedule_post_equip_cleanup(ped, now_ms.saturating_add(240), &cleanup, tuck);
-                schedule_post_equip_fit_rebind_ex(ped, tuck);
-            } else {
-                if chest_tuck_mode != 0 {
-                    apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
-                }
-                if conflict_count > 0 {
-                    schedule_post_equip_cleanup(
-                        ped,
-                        now_ms.saturating_add(240),
-                        &conflict_cats[..conflict_count],
-                        chest_tuck_mode,
-                    );
-                }
-                schedule_post_equip_fit_rebind_ex(ped, chest_tuck_mode);
+            if chest_tuck_mode != 0 {
+                apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
             }
+            if conflict_count > 0 {
+                schedule_post_equip_cleanup(
+                    ped,
+                    now_ms.saturating_add(240),
+                    &conflict_cats[..conflict_count],
+                    chest_tuck_mode,
+                );
+            }
+            schedule_post_equip_fit_rebind_ex(ped, chest_tuck_mode);
             record_last_metaped_item_variations(base, rvas, mp_type, item.item_hash, var_hash);
             if is_tattoo {
                 DIAG_W6_TATTOOS_APPLIED.fetch_add(1, Ordering::Relaxed);
@@ -29912,7 +30238,6 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             use_replace: use_replace_override,
             conflict_cats,
             conflict_count: conflict_count as u8,
-            burka_post_clean_style: item.burka_post_clean_style,
             chest_tuck_mode,
         });
     }
@@ -31303,6 +31628,9 @@ fn is_safe_human_npc(base: u64, rvas: &RvaTable, ped: u64, local_ped: u64) -> bo
         return false;
     }
     if let Some(h64) = read_ped_model_hash64(ped) {
+        if is_story_protagonist_hash(rvas, h64) {
+            return false;
+        }
         if crate::names::lookup_ped(h64)
             .is_some_and(|e| e.category == crate::names::PedCatalogCategory::Animal)
         {
@@ -34132,7 +34460,8 @@ fn apply_remove_tattoo_categories(
     };
     let remove_cats: extern "system" fn(u64, *const trainer::MetaPedCatSlice, *mut u8, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
-    remove_cats(ped, &slice, std::ptr::null_mut(), 1u8);
+    // Pass `0u8` so `0x27ab720` preserves `[comp + 0x2a]` natively instead of forcing rebuild flag `1`.
+    remove_cats(ped, &slice, std::ptr::null_mut(), 0u8);
     DIAG_W6_TATTOOS_REMOVED_OPS.fetch_add(1, Ordering::Relaxed);
     DIAG_W6_LAST_TATTOO_CATS_REMOVED.store(cats.len() as u32, Ordering::Relaxed);
 }
@@ -35609,11 +35938,13 @@ fn apply_snapshot_locked_grooming(base: u64, rvas: &RvaTable) {
     {
         return;
     }
+    let model_h64 = read_ped_model_hash64(ped).unwrap_or(0);
     let live = read_live_grooming_slots(base, rvas, ped);
     let cnt = live.iter().filter(|e| e.1 != 0).count() as u32;
     if let Ok(mut g) = LOCKED_GROOMING_SLOTS.try_lock() {
         *g = live;
     }
+    LOCKED_GROOMING_MODEL_HASH64.store(model_h64, Ordering::Relaxed);
     LOCKED_GROOMING_COUNT.store(cnt, Ordering::Relaxed);
 }
 
@@ -35638,12 +35969,23 @@ fn step_lock_grooming_watchdog(base: u64, rvas: &RvaTable) {
     {
         return;
     }
-    // If Full Body Clothes Mod is actively covering the player's head, don't fight its headwrap/hood.
+    let cur_h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    let locked_h64 = LOCKED_GROOMING_MODEL_HASH64.load(Ordering::Relaxed);
+    if !grooming_lock_matches_ped(locked_h64, cur_h64) {
+        // Player switched protagonists (e.g. Lucia -> Jason): re-snapshot the active protagonist's
+        // grooming slots cleanly so Lucia's female hair hashes NEVER overwrite Jason's hair!
+        apply_snapshot_locked_grooming(base, rvas);
+        return;
+    }
+    if locked_h64 == 0 && cur_h64 != 0 {
+        LOCKED_GROOMING_MODEL_HASH64.store(cur_h64, Ordering::Relaxed);
+    }
+    // If Chase & Lioness Fursuit Mode is actively covering the player, don't fight its fursuit head.
     let burka_hides_hair = (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_BURKA_MODE) != 0
-        && crate::wardrobe::burka_should_affect_ped(
+        && crate::wardrobe::fursuit_should_affect_ped(
             BURKA_MODE_SCOPE.load(Ordering::Relaxed),
             true,
-            effective_ped_metaped_type(base, rvas, ped).1,
+            read_ped_metaped_type(base, rvas, ped),
         );
 
     let locked = match LOCKED_GROOMING_SLOTS.try_lock() {
@@ -35731,17 +36073,28 @@ fn apply_female_chest_anticlip_tuck(
     }
 }
 
-/// Schedules a multi-ped 2-pass wall-clock MetaPed expression + female chest anti-clip fit rebind
-/// (`+260 ms` & `+620 ms` after equip) so newly streamed garments bind their native shrink-wrap
-/// skull/shoulder/chest deformers cleanly at ANY framerate (60–240 FPS + DLSS 5 MFG) and across
-/// up to 48 simultaneous NPCs without overwriting earlier peds!
+/// Returns `true` only when a post-equip `apply_ped_metaped_exprs` rebind is actually required
+/// (active female chest anti-clip tuck or custom Body Studio / fat / muscle overrides).
+/// Skipping redundant `[ped + 0x32] |= 1; apply_ped_metaped_exprs` slams on vanilla cloth changes
+/// prevents detaching Jason's hair or corrupting Lucia's facial shaders mid-rebuild.
+#[inline]
+pub(crate) fn should_run_post_equip_expr_rebind(
+    chest_tuck_mode: u8,
+    has_body_morph_override: bool,
+) -> bool {
+    chest_tuck_mode != 0 || has_body_morph_override
+}
+
+/// Schedules a settled post-equip MetaPed expression + female chest anti-clip fit rebind (`+650 ms`)
+/// so newly streamed garments bind cleanly without double-slamming `apply_ped_metaped_exprs` while
+/// `g_MetaPedQueueA` is still rebuilding hair/face drawables.
 fn schedule_post_equip_fit_rebind_ex(ped: u64, chest_tuck_mode: u8) {
     if ped <= 0x10000 {
         return;
     }
     let now_ms = mono_now_ms();
-    let pass1_ms = now_ms.saturating_add(260);
-    let pass2_ms = now_ms.saturating_add(620);
+    let pass1_ms = now_ms.saturating_add(650);
+    let pass2_ms = 0u64;
     if let Ok(mut q) = POST_EQUIP_REBIND.try_lock() {
         if let Some(existing) = q.iter_mut().find(|j| j.ped == ped) {
             existing.pass1_ms = pass1_ms;
@@ -35787,21 +36140,31 @@ fn execute_ped_fit_rebind_now(base: u64, rvas: &RvaTable, ped: u64, chest_tuck_m
     if is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         return;
     }
-    // Single guarded rebind per pass (never double-call `apply_ped_metaped_exprs`!);
+    let (fat, muscle, eff_mus, has_body_morph_override) = if is_local {
+        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
+        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
+        let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
+        let eff_mus = effective_muscle_expr_value(muscle, mus_def);
+        let has_override = fat.abs() > 0.01
+            || eff_mus.abs() > 0.01
+            || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed);
+        (fat, muscle, eff_mus, has_override)
+    } else {
+        (0.0f32, 0.0f32, 0.0f32, false)
+    };
+    if !should_run_post_equip_expr_rebind(chest_tuck_mode, has_body_morph_override) {
+        return;
+    }
+    let _ = eff_mus;
+    // Single guarded rebind when chest tuck or custom body morphs are actually active;
     // write chest tuck floats before & after so RAGE9 keeps them locked cleanly.
     if chest_tuck_mode != 0 {
         apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
     }
     rebind_ped_metaped_exprs(base, rvas, ped);
-    if is_local {
-        let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
-        let muscle = f32::from_bits(BODY_MUSCLE_BITS.load(Ordering::Relaxed));
-        let mus_def = f32::from_bits(BODY_MUSCLE_DEF_BITS.load(Ordering::Relaxed));
-        let eff_mus = effective_muscle_expr_value(muscle, mus_def);
-        if fat.abs() > 0.01 || eff_mus.abs() > 0.01 || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed) {
-            reapply_locked_granular_body_morphs(base, rvas);
-            sync_player_body_skeleton(base, rvas, fat, muscle);
-        }
+    if is_local && has_body_morph_override {
+        reapply_locked_granular_body_morphs(base, rvas);
+        sync_player_body_skeleton(base, rvas, fat, muscle);
     }
     if chest_tuck_mode != 0 {
         apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
@@ -35818,8 +36181,13 @@ fn step_post_equip_fit_rebind(base: u64, rvas: &RvaTable, _tick: u64) {
     if let Ok(mut q) = POST_EQUIP_REBIND.try_lock() {
         for i in 0..q.len() {
             if q[i].pass1_ms != 0 && now_ms >= q[i].pass1_ms {
-                q[i].pass1_ms = 0;
-                ready = Some((q[i].ped, q[i].chest_tuck_mode));
+                if q[i].pass2_ms == 0 {
+                    let job = q.remove(i);
+                    ready = Some((job.ped, job.chest_tuck_mode));
+                } else {
+                    q[i].pass1_ms = 0;
+                    ready = Some((q[i].ped, q[i].chest_tuck_mode));
+                }
                 break;
             } else if q[i].pass2_ms != 0 && now_ms >= q[i].pass2_ms {
                 let job = q.remove(i);
@@ -35895,11 +36263,33 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
         let is_local = read_local_ped(base, rvas) == Some(job.ped);
         if !(is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) {
             let n = usize::from(job.cat_count).min(job.cats.len());
-            remove_metaped_categories_on_ped(base, rvas, job.ped, &job.cats[..n]);
+            let mut safe_cats = [0u32; 24];
+            let mut safe_n = 0usize;
+            for &c in &job.cats[..n] {
+                let is_grooming = matches!(
+                    c,
+                    crate::wardrobe::CAT_HAIR
+                        | crate::wardrobe::CAT_HAIRCOLOR
+                        | crate::wardrobe::CAT_BEARD
+                        | crate::wardrobe::CAT_MUSTACHE
+                        | crate::wardrobe::CAT_STUBBLE
+                );
+                if c != 0
+                    && !is_protected_base_body_cat(rvas, c)
+                    && !is_grooming
+                    && safe_n < safe_cats.len()
+                {
+                    safe_cats[safe_n] = c;
+                    safe_n += 1;
+                }
+            }
+            if safe_n > 0 {
+                remove_metaped_categories_on_ped(base, rvas, job.ped, &safe_cats[..safe_n]);
+            }
             if job.chest_tuck_mode != 0 {
                 apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode, false);
+                schedule_post_equip_fit_rebind_ex(job.ped, job.chest_tuck_mode);
             }
-            schedule_post_equip_fit_rebind_ex(job.ped, job.chest_tuck_mode);
         }
     }
 }
@@ -36295,10 +36685,10 @@ static HAS_PENDING_CHAR_RESET: AtomicBool = AtomicBool::new(false);
 fn clean_default_outfit_hash_for_ped(base: u64, rvas: &RvaTable, ped: u64) -> u32 {
     if read_ped_metaped_type(base, rvas, ped) == 1 {
         crate::protag_swap::LUCIA_CLEAN_DEFAULT_LOOK_IDS[0]
-    } else if rvas.default_outfit_hash != 0 {
-        rvas.default_outfit_hash
-    } else {
+    } else if crate::protag_swap::JASON_CLEAN_DEFAULT_LOOK_IDS[0] != 0 {
         crate::protag_swap::JASON_CLEAN_DEFAULT_LOOK_IDS[0]
+    } else {
+        rvas.default_outfit_hash
     }
 }
 
@@ -36519,22 +36909,11 @@ fn step_pending_char_reset(base: u64, rvas: &RvaTable, tick: u64) {
                     && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
                     && ped_has_metaped(base, rvas, ped)
                 {
-                    // Trim leftover custom overlay/costume/jacket/hat/beard categories AFTER default
-                    // outfit commits so nothing clips through the vanilla T-shirt and zero nude flash!
+                    // Trim leftover custom overlay/costume/bag categories AFTER default outfit commits
+                    // while leaving normal protagonist hair, shirt, pants, boots, and facial hair intact!
                     const CUSTOM_RESET_STRIP_CATS: &[u32] = &[
                         crate::wardrobe::CAT_COSTUME,
                         crate::wardrobe::CAT_MASKS,
-                        crate::wardrobe::CAT_HATS,
-                        crate::wardrobe::CAT_GLOVES,
-                        crate::wardrobe::CAT_SHADES,
-                        crate::wardrobe::CAT_JACKETS,
-                        crate::wardrobe::CAT_HOODIES,
-                        crate::wardrobe::CAT_VESTS,
-                        crate::wardrobe::CAT_SHIRTS,
-                        crate::wardrobe::CAT_BOOTS,
-                        crate::wardrobe::CAT_BEARD,
-                        crate::wardrobe::CAT_MUSTACHE,
-                        crate::wardrobe::CAT_STUBBLE,
                         crate::wardrobe::CAT_BACKPACK,
                         crate::wardrobe::CAT_DUFFEL,
                     ];
@@ -39839,7 +40218,7 @@ fn step_rainbomizer_tick(base: u64, rvas: &RvaTable, tick: u64) {
             let rand_var: extern "system" fn(u64, u32, u32) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_ped_random_variation) as usize) };
             for (_, npc) in nearby {
-                if st.outfitted_peds.contains(&npc) {
+                if st.outfitted_peds.contains(&npc) || is_story_protagonist_ped(base, rvas, npc) {
                     continue;
                 }
                 st.outfitted_peds.push(npc);
@@ -41979,7 +42358,8 @@ fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: 
         };
         let remove_cats: extern "system" fn(u64, *const trainer::MetaPedCatSlice, *mut u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
-        remove_cats(ped, &slice, std::ptr::null_mut(), 1u8);
+        // Pass `0u8` so `0x27ab720` reads the ped's own `[comp + 0x2a]` byte cleanly instead of forcing `1`.
+        remove_cats(ped, &slice, std::ptr::null_mut(), 0u8);
     } else {
         for &c in &buf[..n] {
             apply_remove_metaped_category(base, rvas, c, false);
@@ -48176,5 +48556,57 @@ mod tests {
         assert!(!HAS_TP_FALL_SHIELD.load(Ordering::Relaxed));
         assert!(FLAG_LOG.lock().unwrap().is_empty());
         LOOP_MASK.store(0, Ordering::Release);
+    }
+
+    #[test]
+    fn vehicle_grip_gravity_protagonist_protection_explosive_jump_run_regression_checks() {
+        // 1. Vehicle grip reset uses +1.0 (never -1.0) & default gravity is 9.8 m/s^2.
+        assert!((DEFAULT_VEHICLE_GRAVITY_MS2 - 9.8).abs() < 1e-4);
+        assert_eq!(resolved_grip_mult_arg(1.0), (1.0, true));
+        assert_eq!(resolved_grip_mult_arg(f32::NAN), (1.0, true));
+        assert_eq!(resolved_grip_mult_arg(0.25), (0.25, false));
+        assert_eq!(resolved_grip_mult_arg(5.0), (3.0, false));
+
+        // 2. Story protagonist guard protects Jason & Lucia from NPC sweeps + cross-ped grooming locks.
+        let rvas = RvaTable::default();
+        assert!(is_story_protagonist_hash(&rvas, crate::protag_swap::LEAD_KEYS[0]));
+        assert!(is_story_protagonist_hash(&rvas, crate::protag_swap::LEAD_KEYS[1]));
+        assert!(!is_story_protagonist_hash(&rvas, 0x1234_5678_9abc_def0));
+        assert!(grooming_lock_matches_ped(
+            crate::protag_swap::LEAD_KEYS[0],
+            crate::protag_swap::LEAD_KEYS[0]
+        ));
+        assert!(!grooming_lock_matches_ped(
+            crate::protag_swap::LEAD_KEYS[0],
+            crate::protag_swap::LEAD_KEYS[1]
+        ));
+
+        // 3. Explosive Ammo triggers on clip decrement OR fire press / Inf Ammo cadence.
+        assert!(explosive_ammo_should_trigger(true, 11, 12, false, false, 10, 0));
+        assert!(explosive_ammo_should_trigger(true, 12, 12, true, false, 10, 0));
+        assert!(!explosive_ammo_should_trigger(true, 12, 12, true, true, 50, 0));
+        assert!(explosive_ammo_should_trigger(true, 12, 12, true, true, 160, 0));
+        assert!(!explosive_ammo_should_trigger(false, 0, 0, true, false, 200, 0));
+        assert!(!explosive_ammo_should_trigger(true, 11, 12, true, false, 200, 2));
+
+        // 4. Super Jump rising envelope covers 0.0..=0.30s smoothly and exits cleanly afterward.
+        let (dz0, vz0) = super_jump_arc_height(0.0).expect("arc start");
+        assert!(dz0 > 0.2 && vz0 >= 18.0);
+        let (dz_mid, vz_mid) = super_jump_arc_height(0.15).expect("arc mid");
+        assert!(dz_mid > dz0 && vz_mid >= 4.0);
+        assert!(super_jump_arc_height(0.31).is_none());
+
+        // 5. Super Run boosts both WASD/XInput motion and DualSense/HID motion fallback.
+        assert_eq!(super_run_target_speed(false, true, 0.0), Some(12.0));
+        assert_eq!(super_run_target_speed(true, true, 0.0), Some(19.5));
+        assert_eq!(super_run_target_speed(false, false, 3.2), Some(13.5));
+        assert_eq!(super_run_target_speed(false, false, 5.2), Some(19.5));
+        assert_eq!(super_run_target_speed(false, false, 1.0), None);
+
+        // 6. Post-equip expression rebind skips vanilla cloth changes with zero chest tuck or morphs.
+        assert!(!should_run_post_equip_expr_rebind(0, false));
+        assert!(should_run_post_equip_expr_rebind(1, false));
+        assert!(should_run_post_equip_expr_rebind(3, false));
+        assert!(should_run_post_equip_expr_rebind(0, true));
     }
 }

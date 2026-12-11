@@ -158,11 +158,10 @@ pub fn conflict_categories_for_item(
             CAT_SWEATSHIRTS,
             CAT_DRESS,
             CAT_UNDERWEAR_BRA,
-            CAT_BODYNIPPLES,
         ],
         "jackets" => {
             if cat_hash == CAT_HOODIES || !jacket_layer_over_top {
-                // Pullover/zip hoodies or Replace-Top mode: clean bulky inner tops, bra & nipple overlay.
+                // Pullover/zip hoodies or Replace-Top mode: clean bulky inner tops & bra.
                 vec![
                     CAT_JACKETS,
                     CAT_HOODIES,
@@ -173,7 +172,6 @@ pub fn conflict_categories_for_item(
                     CAT_SWEATSHIRTS,
                     CAT_DRESS,
                     CAT_UNDERWEAR_BRA,
-                    CAT_BODYNIPPLES,
                 ]
             } else {
                 // Open jacket/vest layered over shirt/tank: only replace other outerwear, sweatshirts & dresses.
@@ -183,7 +181,6 @@ pub fn conflict_categories_for_item(
                     CAT_VESTS,
                     CAT_SWEATSHIRTS,
                     CAT_DRESS,
-                    CAT_BODYNIPPLES,
                 ]
             }
         }
@@ -201,7 +198,6 @@ pub fn conflict_categories_for_item(
             CAT_SHORTS,
             CAT_SKIRTS,
             CAT_UNDERWEAR_BRA,
-            CAT_BODYNIPPLES,
         ],
         "pants" | "shorts" | "skirts" => vec![
             CAT_PANTS,
@@ -476,209 +472,82 @@ impl WardrobePreviewCtrl {
 }
 
 // =================================================================================================
-// M0 v1.6.8: Full Body Clothes Mod (World NPCs + Player, Zero-Nudity & Anti-Clip Chest Fit)
+// Chase & Lioness Fursuit Swap Mod (`v1.7.9`):
+// Swaps Lucia and/or female world NPCs (stripper, dancer, pedestrians, or everyone) into GTA VI
+// 1.0.2.1's native RAGE9 `FURVERTS_KEY` (`0xc10b_46c5_b409_c8e8`) Look #2 (**Chase Fox Fursuit**)
+// and Look #3 (**Apex Lioness Fursuit**) via managed `StreamReq24` + atomic `DRESS`.
 // =================================================================================================
 
-/// Full Body Clothes style presets (built from 100% verified native GTA VI MetaPed items).
-pub const BURKA_STYLE_FULL_BURKA: u8 = 0;
-pub const BURKA_STYLE_NIQAB: u8 = 1;
-pub const BURKA_STYLE_HIJAB: u8 = 2;
-pub const BURKA_STYLE_DUPATTA: u8 = 3;
-pub const BURKA_STYLE_COUNT: u8 = 4;
+/// Chase & Lioness Fursuit style presets.
+pub const FURSUIT_STYLE_MIX: u8 = 0;
+pub const FURSUIT_STYLE_CHASE: u8 = 1;
+pub const FURSUIT_STYLE_LIONESS: u8 = 2;
+pub const BURKA_STYLE_FULL_BURKA: u8 = FURSUIT_STYLE_MIX;
+pub const BURKA_STYLE_COUNT: u8 = 3;
 
-pub const BURKA_STYLE_NAMES: [&str; 4] = [
-    "Full Cover Black (Hoodie + Mask)",
-    "Layered Black Coat & Mask",
-    "Full Cover Black (Face Open)",
-    "Modest Navy & Emerald (Face Open)",
+pub const BURKA_STYLE_NAMES: [&str; 3] = [
+    "Chase & Lioness Mix (50/50)",
+    "Chase Only (Fox Fursuit)",
+    "Lioness Only (Apex Fursuit)",
 ];
 
-/// Target scope options for Full Body Clothes Mod.
-pub const BURKA_SCOPE_EVERYONE: u8 = 0;
-pub const BURKA_SCOPE_ALL_WOMEN: u8 = 1;
-pub const BURKA_SCOPE_WORLD_ALL: u8 = 2;
-pub const BURKA_SCOPE_WORLD_WOMEN: u8 = 3;
-pub const BURKA_SCOPE_PLAYER_ONLY: u8 = 4;
-pub const BURKA_SCOPE_COUNT: u8 = 5;
+/// Target scope options for Chase & Lioness Fursuit Swap Mod (`0` default = All Females!).
+pub const FURSUIT_SCOPE_ALL_FEMALES: u8 = 0;
+pub const FURSUIT_SCOPE_WORLD_FEMALES: u8 = 1;
+pub const FURSUIT_SCOPE_EVERYONE: u8 = 2;
+pub const FURSUIT_SCOPE_PLAYER_ONLY: u8 = 3;
+pub const BURKA_SCOPE_ALL_WOMEN: u8 = FURSUIT_SCOPE_ALL_FEMALES;
+pub const BURKA_SCOPE_WORLD_WOMEN: u8 = FURSUIT_SCOPE_WORLD_FEMALES;
+pub const BURKA_SCOPE_EVERYONE: u8 = FURSUIT_SCOPE_EVERYONE;
+pub const BURKA_SCOPE_PLAYER_ONLY: u8 = FURSUIT_SCOPE_PLAYER_ONLY;
+pub const BURKA_SCOPE_COUNT: u8 = 4;
 
-pub const BURKA_SCOPE_NAMES: [&str; 5] = [
+pub const BURKA_SCOPE_NAMES: [&str; 4] = [
+    "All Females (Lucia + Female NPCs)",
+    "Female NPCs Only (City Women)",
     "Everyone (All Peds + Player)",
-    "All Women (Female NPCs + Lucia)",
-    "World NPCs Only (Everyone)",
-    "World Women Only (Strippers & NPCs)",
     "Player Only",
 ];
 
-/// All outer wearable + revealing + bare-chest detail + hair categories trimmed AFTER Full Body
-/// Clothes have landed so bikinis, nipples, shorts, tank tops, shades, or hair never clip through.
-/// NEVER includes `bodyuppers`/`bodylowers`!
-pub const BURKA_CLEAR_CATS: [u32; 22] = [
-    CAT_SHIRTS,
-    CAT_TSHIRTS,
-    CAT_TANKTOPS,
-    CAT_SWEATSHIRTS,
-    CAT_JACKETS,
-    CAT_HOODIES,
-    CAT_VESTS,
-    CAT_DRESS,
-    CAT_PANTS,
-    CAT_SHORTS,
-    CAT_SKIRTS,
-    CAT_UNDERWEAR_BRA,
-    CAT_UNDERWEAR_BOTTOM,
-    CAT_BODYNIPPLES,
-    CAT_BOOTS,
-    CAT_SHOES,
-    CAT_HATS,
-    CAT_SHADES,
-    CAT_MASKS,
-    CAT_GLOVES,
-    CAT_WATCHES,
-    CAT_HAIR,
-];
-
 /// Returns `true` if a live MetaPed (`is_player`, `mp_type`: `1 = Female`, `0 = Male`) should be
-/// dressed under the selected `scope`.
+/// swapped into a Chase or Lioness fursuit under the selected `scope`.
 #[inline]
 pub fn burka_should_affect_ped(scope: u8, is_player: bool, mp_type: u8) -> bool {
     match scope % BURKA_SCOPE_COUNT {
-        BURKA_SCOPE_EVERYONE => true,
-        BURKA_SCOPE_ALL_WOMEN => mp_type == 1,
-        BURKA_SCOPE_WORLD_ALL => !is_player,
-        BURKA_SCOPE_WORLD_WOMEN => !is_player && mp_type == 1,
-        BURKA_SCOPE_PLAYER_ONLY => is_player,
-        _ => true,
+        FURSUIT_SCOPE_ALL_FEMALES => mp_type == 1,
+        FURSUIT_SCOPE_WORLD_FEMALES => !is_player && mp_type == 1,
+        FURSUIT_SCOPE_EVERYONE => true,
+        FURSUIT_SCOPE_PLAYER_ONLY => is_player,
+        _ => mp_type == 1,
     }
 }
 
-/// Returns the ordered list of verified native GTA VI 1.0.2.1 MetaPed item hashes
-/// (`assets/trainer/names.json`) for `(style, mp_type)` (`1 = Female`, `0 = Male`).
-/// Every item strictly matches its rig gender and occupies a non-conflicting category slot so
-/// all layers equip cleanly together with solid dark fabrics (zero checkered/skeleton textures!).
-pub fn burka_garments_for_ped(style: u8, mp_type: u8) -> &'static [u32] {
-    let is_female = mp_type == 1;
-    match (style % BURKA_STYLE_COUNT, is_female) {
-        // 0: Full Cover Black (Solid Black Pullover Hoodie + Black Dress Pants + Boots +
-        //    Black Tactical Gloves + Clean Beanie + Black Face Mask)
-        (BURKA_STYLE_FULL_BURKA, true) => &[
-            0x00eb_36e5, // Black Pullover Hoodie #03 (F)
-            0x6e37_33f4, // Black Dress Pants #08 (F)
-            0x5fbc_5b9f, // Black Boots #02 (F)
-            0xd160_cba6, // Black Tactical Gloves #02 (F) — clean solid black (no skeleton print!)
-            0x6e42_5b34, // Beanie Hat #02 (F) — clean snug beanie (no checkered tall hat!)
-            0x5e75_d4f2, // Black Mask #01 (F) — clean black face cover (no respirator snout!)
-        ],
-        (BURKA_STYLE_FULL_BURKA, false) => &[
-            0x01b9_ea0a, // Black Pullover Hoodie #01 (M)
-            0x0e4c_e3c3, // Black Dress Pants #01 (M)
-            0x2ff8_fff7, // Black Boots #01 (M)
-            0x4dbf_0664, // Black Gloves #01 (M)
-            0x8fc9_17c1, // Black Beanie Hat #02 (M)
-            0x6fa0_a94b, // Black Mask #02 (M)
-        ],
-        // 1: Layered Black Coat & Mask (Black Dress Shirt + Long Black Cardigan + Full Pants + Gloves + Mask)
-        (BURKA_STYLE_NIQAB, true) => &[
-            0x249d_1f28, // Black Dress Shirt #04 (F)
-            0x5555_e524, // Black Cardigan Jacket #01 (F)
-            0xa868_84d4, // Black Dress Pants #09 (F)
-            0x0173_2501, // Black Shoes #01 (F)
-            0x17a4_3eea, // Black Gloves #07 (F)
-            0x6e42_5b34, // Beanie Hat #02 (F)
-            0xe247_3ae8, // Black Mask #04 (F)
-        ],
-        (BURKA_STYLE_NIQAB, false) => &[
-            0xab96_d66c, // Black Pullover Hoodie #02 (M)
-            0x2bdb_9191, // Black Dress Pants #02 (M)
-            0x64c3_dc17, // Black Boots #03 (M)
-            0x5159_87ea, // Black Gloves #02 (M)
-            0xa0ee_4a34, // Black Beanie Hat #03 (M)
-            0x6fa0_a94b, // Black Mask #02 (M)
-        ],
-        // 2: Full Cover Black (Face Open: Black Sweatshirt + Black Cardigan + Full Pants + Shoes + Beanie)
-        (BURKA_STYLE_HIJAB, true) => &[
-            0x324e_cb8c, // Black Crewneck Sweatshirt #01 (F)
-            0x5555_e524, // Black Cardigan Jacket #01 (F)
-            0xc56a_ed90, // Black Dress Pants #10 (F)
-            0x0277_eb31, // Black Shoes #02 (F)
-            0x6e42_5b34, // Beanie Hat #02 (F)
-        ],
-        (BURKA_STYLE_HIJAB, false) => &[
-            0x43f5_b0c5, // Black Crewneck Sweatshirt #02 (M)
-            0x4506_512d, // Black Dress Pants #03 (M)
-            0x2ff8_fff7, // Black Boots #01 (M)
-            0xd43f_4b5a, // Black Beanie Hat #04 (M)
-        ],
-        // 3: Modest Navy & Emerald (Face Open: Emerald/Navy Sweatshirt + Navy Cardigan + Black Pants + Beanie)
-        (BURKA_STYLE_DUPATTA, true) => &[
-            0x1dba_9c94, // Green Crewneck Sweatshirt #01 (F)
-            0x85cb_7ec3, // Navy Cardigan Jacket #01 (F)
-            0xe4ff_680d, // Black Dress Pants #11 (F)
-            0x0999_0404, // Black Shoes #04 (F)
-            0x6e42_5b34, // Beanie Hat #02 (F)
-        ],
-        (BURKA_STYLE_DUPATTA, false) => &[
-            0x054f_2796, // Navy Crewneck Sweatshirt #01 (M)
-            0x475e_ad28, // Black Dress Pants #04 (M)
-            0x64c3_dc17, // Black Boots #03 (M)
-            0x8fc9_17c1, // Black Beanie Hat #02 (M)
-        ],
-        _ => &[],
-    }
+/// Alias matching the Chase & Lioness Fursuit naming.
+#[inline]
+pub fn fursuit_should_affect_ped(scope: u8, is_player: bool, mp_type: u8) -> bool {
+    burka_should_affect_ped(scope, is_player, mp_type)
 }
 
-/// Returns the exact non-worn categories to trim AFTER a Full Body Clothes ensemble has already
-/// applied onto the ped — strictly excluding every category worn by `(style, mp_type)` so hair,
-/// shades, bikinis, nipples, shorts & skirts are cleaned up AFTER full coverage is already on screen
-/// (ZERO nude frame before equipping!).
-pub fn burka_post_cleanup_cats(style: u8, mp_type: u8) -> Vec<u32> {
-    let is_female = mp_type == 1;
-    let worn_cats: &[u32] = match (style % BURKA_STYLE_COUNT, is_female) {
-        (BURKA_STYLE_FULL_BURKA, true) => &[
-            CAT_HOODIES,
-            CAT_PANTS,
-            CAT_BOOTS,
-            CAT_GLOVES,
-            CAT_HATS,
-            CAT_MASKS,
-        ],
-        (BURKA_STYLE_FULL_BURKA, false) => &[
-            CAT_HOODIES,
-            CAT_PANTS,
-            CAT_BOOTS,
-            CAT_GLOVES,
-            CAT_HATS,
-            CAT_MASKS,
-        ],
-        (BURKA_STYLE_NIQAB, true) => &[
-            CAT_SHIRTS,
-            CAT_JACKETS,
-            CAT_PANTS,
-            CAT_SHOES,
-            CAT_GLOVES,
-            CAT_HATS,
-            CAT_MASKS,
-        ],
-        (BURKA_STYLE_NIQAB, false) => &[
-            CAT_HOODIES,
-            CAT_PANTS,
-            CAT_BOOTS,
-            CAT_GLOVES,
-            CAT_HATS,
-            CAT_MASKS,
-        ],
-        (BURKA_STYLE_HIJAB, true) => &[CAT_SWEATSHIRTS, CAT_JACKETS, CAT_PANTS, CAT_SHOES, CAT_HATS],
-        (BURKA_STYLE_HIJAB, false) => &[CAT_SWEATSHIRTS, CAT_PANTS, CAT_BOOTS, CAT_HATS],
-        (BURKA_STYLE_DUPATTA, true) => {
-            &[CAT_SWEATSHIRTS, CAT_JACKETS, CAT_PANTS, CAT_SHOES, CAT_HATS]
+/// Deterministically chooses **Chase (Fox)** (`false`) or **Lioness (Apex)** (`true`) for a
+/// live ped so mixed crowds never flicker on re-checks. In `Mix` mode, `is_player` uses Chase
+/// while world NPCs split ~50/50 via SplitMix64 on `ped_seed`.
+#[inline]
+pub fn pick_fursuit_is_lioness(style: u8, ped_seed: u64, is_player: bool) -> bool {
+    match style % BURKA_STYLE_COUNT {
+        FURSUIT_STYLE_CHASE => false,
+        FURSUIT_STYLE_LIONESS => true,
+        _ => {
+            if is_player {
+                false
+            } else {
+                let mut z = ped_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^= z >> 31;
+                (z & 1) == 1
+            }
         }
-        (BURKA_STYLE_DUPATTA, false) => &[CAT_SWEATSHIRTS, CAT_PANTS, CAT_BOOTS, CAT_HATS],
-        _ => &[],
-    };
-    BURKA_CLEAR_CATS
-        .iter()
-        .copied()
-        .filter(|c| !worn_cats.contains(c))
-        .collect()
+    }
 }
 
 #[cfg(test)]
@@ -795,87 +664,57 @@ mod tests {
 
     #[test]
     fn burka_mode_scopes_and_all_verified_catalog_garments_match_strict_rig_genders() {
-        // Scope truth table: Everyone, All Women, World All, World Women, Player Only.
-        assert!(burka_should_affect_ped(BURKA_SCOPE_EVERYONE, true, 0));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_EVERYONE, true, 1));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_EVERYONE, false, 0));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_EVERYONE, false, 1));
+        // Scope truth table: All Females (default), Female NPCs Only, Everyone, Player Only.
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_ALL_FEMALES, true, 1));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_ALL_FEMALES, false, 1));
+        assert!(!fursuit_should_affect_ped(FURSUIT_SCOPE_ALL_FEMALES, true, 0));
+        assert!(!fursuit_should_affect_ped(FURSUIT_SCOPE_ALL_FEMALES, false, 0));
 
-        assert!(burka_should_affect_ped(BURKA_SCOPE_ALL_WOMEN, true, 1));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_ALL_WOMEN, false, 1));
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_ALL_WOMEN, true, 0));
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_ALL_WOMEN, false, 0));
+        assert!(!fursuit_should_affect_ped(FURSUIT_SCOPE_WORLD_FEMALES, true, 1));
+        assert!(!fursuit_should_affect_ped(FURSUIT_SCOPE_WORLD_FEMALES, false, 0));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_WORLD_FEMALES, false, 1));
 
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_WORLD_ALL, true, 1));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_WORLD_ALL, false, 0));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_WORLD_ALL, false, 1));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_EVERYONE, true, 0));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_EVERYONE, true, 1));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_EVERYONE, false, 0));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_EVERYONE, false, 1));
 
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_WORLD_WOMEN, true, 1));
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_WORLD_WOMEN, false, 0));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_WORLD_WOMEN, false, 1));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_PLAYER_ONLY, true, 0));
+        assert!(fursuit_should_affect_ped(FURSUIT_SCOPE_PLAYER_ONLY, true, 1));
+        assert!(!fursuit_should_affect_ped(FURSUIT_SCOPE_PLAYER_ONLY, false, 1));
 
-        assert!(burka_should_affect_ped(BURKA_SCOPE_PLAYER_ONLY, true, 0));
-        assert!(burka_should_affect_ped(BURKA_SCOPE_PLAYER_ONLY, true, 1));
-        assert!(!burka_should_affect_ped(BURKA_SCOPE_PLAYER_ONLY, false, 1));
-
-        // Verify EVERY garment hash in every Burka/Niqab/Hijab/Dupatta style exists in
-        // `assets/trainer/names.json`, matches its strict rig gender (`F` for 1, `M` for 0),
-        // and never duplicates a category slot inside the same ensemble!
-        let names_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("workspace root")
-            .join("assets")
-            .join("trainer");
-        let _ = crate::names::reload(&names_dir);
-        let all_items = crate::names::wardrobe_items();
-        assert!(!all_items.is_empty(), "assets/trainer/names.json must load wardrobe_items");
-        for style in 0..BURKA_STYLE_COUNT {
-            for mp_type in [0u8, 1u8] {
-                let items = burka_garments_for_ped(style, mp_type);
-                assert!(items.len() >= 4, "style {style} mp {mp_type} must have >=4 full-cover layers");
-                let mut seen_cats = Vec::new();
-                for &h in items {
-                    let entry = all_items
-                        .iter()
-                        .find(|w| w.item_hash == h)
-                        .unwrap_or_else(|| {
-                            panic!("missing burka garment {h:#010x} (style={style}, mp={mp_type})")
-                        });
-                    assert!(
-                        is_gender_compatible(mp_type, &entry.gender, false),
-                        "garment {} ({h:#010x}, gender={}) incompatible with mp_type={mp_type}",
-                        entry.name,
-                        entry.gender
-                    );
-                    assert!(
-                        !seen_cats.contains(&entry.cat_hash),
-                        "duplicate category {:#010x} in style {style} mp {mp_type}",
-                        entry.cat_hash
-                    );
-                    seen_cats.push(entry.cat_hash);
-                }
-                // Post-equip cleanup list MUST NEVER remove any category actually worn by this
-                // Burka/Niqab/Hijab/Dupatta ensemble!
-                let cleanup = burka_post_cleanup_cats(style, mp_type);
-                assert!(
-                    cleanup.contains(&CAT_HAIR),
-                    "burka post-cleanup must trim protruding hair after coverage lands"
-                );
-                for &wc in &seen_cats {
-                    assert!(
-                        !cleanup.contains(&wc),
-                        "burka post-cleanup for style {style} mp {mp_type} must not remove worn cat {wc:#010x}"
-                    );
-                }
+        // Deterministic Chase & Lioness style selection:
+        // - Chase Only always returns false; Lioness Only always returns true.
+        // - Mix (50/50) selects Chase for player, is 100% deterministic per NPC seed, and mixes both.
+        assert!(!pick_fursuit_is_lioness(FURSUIT_STYLE_MIX, 12345, true));
+        let mut saw_chase = false;
+        let mut saw_lioness = false;
+        for seed in 1u64..=64 {
+            assert!(!pick_fursuit_is_lioness(FURSUIT_STYLE_CHASE, seed, false));
+            assert!(pick_fursuit_is_lioness(FURSUIT_STYLE_LIONESS, seed, false));
+            let mix_a = pick_fursuit_is_lioness(FURSUIT_STYLE_MIX, seed, false);
+            let mix_b = pick_fursuit_is_lioness(FURSUIT_STYLE_MIX, seed, false);
+            assert_eq!(mix_a, mix_b, "mix assignment must stay stable per ped");
+            if mix_a {
+                saw_lioness = true;
+            } else {
+                saw_chase = true;
             }
         }
+        assert!(saw_chase && saw_lioness, "Mix mode must pick both Chase and Lioness across NPCs");
 
         // Wardrobe post-equip conflict cleanup MUST exclude the newly equipped item's own category
-        // and MUST include CAT_BODYNIPPLES on covered tops so female chest never pokes through!
+        // and MUST NEVER strip base-body (`CAT_BODYNIPPLES`) or grooming categories (`CAT_HAIR` etc.)
+        // on routine cloth changes (female chest anti-clip tuck handles chest poking safely!).
         let shirt_post = post_equip_conflict_cats("shirts", CAT_SHIRTS, true, false, [0; 5]);
         assert!(!shirt_post.contains(&CAT_SHIRTS));
         assert!(shirt_post.contains(&CAT_UNDERWEAR_BRA));
-        assert!(shirt_post.contains(&CAT_BODYNIPPLES));
+        assert!(!shirt_post.contains(&CAT_BODYNIPPLES));
+        assert!(!shirt_post.contains(&CAT_HAIR));
+        assert!(!shirt_post.contains(&CAT_HAIRCOLOR));
+        assert!(!shirt_post.contains(&CAT_BEARD));
+        assert!(!shirt_post.contains(&CAT_MUSTACHE));
+        assert!(!shirt_post.contains(&CAT_STUBBLE));
         assert!(is_covered_upper_slot("shirts", CAT_SHIRTS));
         assert!(is_covered_upper_slot("jackets", CAT_HOODIES));
         assert!(!is_covered_upper_slot("pants", CAT_PANTS));
@@ -884,8 +723,7 @@ mod tests {
         let pants_post = post_equip_conflict_cats("pants", CAT_PANTS, true, false, [0; 5]);
         assert!(!pants_post.contains(&CAT_PANTS));
         assert!(pants_post.contains(&CAT_SHORTS));
-        // Full Body post-cleanup must also clear CAT_BODYNIPPLES!
-        let fb_clean = burka_post_cleanup_cats(BURKA_STYLE_FULL_BURKA, 1);
-        assert!(fb_clean.contains(&CAT_BODYNIPPLES));
+        assert!(!pants_post.contains(&CAT_BODYNIPPLES));
+        assert!(!pants_post.contains(&CAT_HAIR));
     }
 }

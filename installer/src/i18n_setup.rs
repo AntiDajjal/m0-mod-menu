@@ -32,6 +32,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS4k => "Maks RT Series S — 4K",
             PresetChoice::MaxVisualsRt => "Maks Görsel (Series X 4K)",
             PresetChoice::LowVramSafe => "Düşük VRAM Güvenli (8-12G)",
+            PresetChoice::Dlss5Neural => "DLSS 5 Neural (F10 FG Yok)",
             PresetChoice::StockClean => "Stok Temiz (A/B Kıyasla)",
         },
         Language::Chinese => match preset {
@@ -45,6 +46,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS4k => "满光追 Series S — 4K",
             PresetChoice::MaxVisualsRt => "极致画质 (Series X 4K+3x)",
             PresetChoice::LowVramSafe => "低显存安全模式 (8-12GB)",
+            PresetChoice::Dlss5Neural => "DLSS 5 神经网络 (无 F10 FG)",
             PresetChoice::StockClean => "纯净原版 (A/B 对比)",
         },
     }
@@ -65,6 +67,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S Maks RT + 3x FG (Akıcı 4K RT)",
             PresetChoice::MaxVisualsRt => "En üst kalite — 4K Series X Tam RT + DLAA + 3x FG",
             PresetChoice::LowVramSafe => "8-12 GB kartlar için güvenli — Series S + 1080p + 2x FG",
+            PresetChoice::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen — F10 FG, Reflex 2 ve ek ayarlar kapalı",
             PresetChoice::StockClean => "Tüm M0 iyileştirmelerini kapatır, saf Larp ile kıyaslar",
         },
         Language::Chinese => match preset {
@@ -78,6 +81,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S 满光追 + 3x 帧生成 (流畅 4K 光追)",
             PresetChoice::MaxVisualsRt => "最高画质 — 4K Series X 全光追 + DLAA + 3x 帧生成",
             PresetChoice::LowVramSafe => "8-12GB 显存安全档 — Series S + 1080p + 2x 帧生成",
+            PresetChoice::Dlss5Neural => "NVIDIA 专属 DLSS 5 神经网络超清 — 自动关闭 F10 帧生成与冲突调优",
             PresetChoice::StockClean => "关闭全部 M0 加速开关，方便与原版 Larp 帧数对比",
         },
     }
@@ -251,6 +255,18 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Checking GitHub..." => "GitHub Kontrol...",
         "Offline — Retry" => "Çevrimdışı — Tekrar",
         "Dashboard" => "Ana Panel",
+        "Presets" => "Ön Ayarlar",
+        "PERFORMANCE PRESETS" => "PERFORMANS ÖN AYARLARI",
+        "Apply Preset" => "Ön Ayarı Uygula",
+        "Apply Preset*" => "Ön Ayarı Uygula*",
+        "ACTIVE" => "AKTİF",
+        "NVIDIA" => "NVIDIA",
+        "Click Apply Preset above (or Install on Dashboard) to write configs" => {
+            "Ayarları yazmak için yukarıdan Ön Ayarı Uygula'ya (veya Ana Panelde Yükle'ye) tıklayın"
+        }
+        "F4 Trainer-Only mode is active — disable it on Dashboard to apply Boost presets" => {
+            "F4 Yalnızca Trainer modu aktif — Boost ön ayarları için Ana Panelden kapatın"
+        }
         "Standalone" => "Bağımsız",
         "Trainer Only" => "Trainer Mod",
         "Keybinds" => "Tuşlar",
@@ -644,6 +660,18 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Checking GitHub..." => "正在检查 GitHub...",
         "Offline — Retry" => "离线 — 点击重试",
         "Dashboard" => "主面板",
+        "Presets" => "性能预设",
+        "PERFORMANCE PRESETS" => "性能预设中心",
+        "Apply Preset" => "应用预设",
+        "Apply Preset*" => "应用预设*",
+        "ACTIVE" => "当前启用",
+        "NVIDIA" => "NVIDIA 专属",
+        "Click Apply Preset above (or Install on Dashboard) to write configs" => {
+            "点击上方“应用预设”（或在主面板点击安装）即可立即写入配置文件"
+        }
+        "F4 Trainer-Only mode is active — disable it on Dashboard to apply Boost presets" => {
+            "当前已开启仅 F4 修改器模式 — 请先在主面板关闭后再应用加速预设"
+        }
         "Standalone" => "独立注入",
         "Trainer Only" => "纯修改器",
         "Keybinds" => "热键设置",
@@ -1035,6 +1063,8 @@ mod tests {
     fn setup_i18n_translates_core_ui_and_presets_in_tr_and_zh() {
         for &key in &[
             "Dashboard",
+            "Presets",
+            "PERFORMANCE PRESETS",
             "Standalone",
             "Keybinds",
             "Settings",

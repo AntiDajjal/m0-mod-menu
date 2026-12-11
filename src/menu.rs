@@ -451,6 +451,7 @@ pub enum ItemAction {
     CycleDlssPreset,
     CycleShadowReplace,
     ToggleKeepGameTaa,
+    CycleReflexMode,
     ToggleReflexSleep,
     ToggleVodkaRayReconstruction,
     CycleVodkaSharpener,
@@ -1705,14 +1706,18 @@ impl BoostMenuState {
     }
 
     pub fn cycle_quick_preset(&mut self) -> DeferredIo {
-        let cur_idx = match self.cfg.active_profile {
+        let len = SmartPreset::CYCLE_ORDER.len();
+        let mut cur_idx = match self.cfg.active_profile {
             crate::config::ActiveProfile::Template(p) => SmartPreset::CYCLE_ORDER
                 .iter()
                 .position(|&x| x == p)
-                .map(|i| (i + 1) % SmartPreset::CYCLE_ORDER.len())
+                .map(|i| (i + 1) % len)
                 .unwrap_or(0),
             _ => 0,
         };
+        if !self.hw.is_nvidia && SmartPreset::CYCLE_ORDER[cur_idx] == SmartPreset::Dlss5Neural {
+            cur_idx = (cur_idx + 1) % len;
+        }
         let next_preset = SmartPreset::CYCLE_ORDER[cur_idx];
         self.cfg.apply_preset(next_preset, &self.hw);
         self.restart_needed = true;
@@ -1902,7 +1907,7 @@ impl BoostMenuState {
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
                 self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_nr_interval = 2;
                 self.cfg.dlss5_stabilizer = true;
                 let is_legacy_nv_no_dlssg = self.hw.is_nvidia
                     && matches!(
@@ -1913,7 +1918,7 @@ impl BoostMenuState {
                 self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
                     0
                 } else {
-                    3
+                    2
                 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
@@ -1932,7 +1937,7 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
-                    self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + 60 Cap + Faithful + Full Quality 3x FG!)", true);
+                    self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + 60 Cap + 2nd-Frame NR + 2x FG!)", true);
                 }
             }
             ItemAction::ApplyDlss5Balanced => {
@@ -1950,12 +1955,12 @@ impl BoostMenuState {
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Natural);
                 self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_nr_interval = 2;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
                     0
                 } else {
-                    3
+                    2
                 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
@@ -1974,7 +1979,7 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
-                    self.push_toast("DLSS 5 Natural + Full Quality 3x FG active (DDA 10-bit + 60 Cap!)", true);
+                    self.push_toast("DLSS 5 Natural + 2x FG active (DDA 10-bit + 60 Cap + 2nd-Frame NR!)", true);
                 }
             }
             ItemAction::ApplyDlss5MaxFps => {
@@ -1988,7 +1993,7 @@ impl BoostMenuState {
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
                 self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_nr_interval = 2;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = 0;
                 self.cfg.dlss5_fg_lite = false;
@@ -2014,12 +2019,12 @@ impl BoostMenuState {
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Cinematic);
                 self.cfg.dlss5_work_scale_pct = 75;
-                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_nr_interval = 2;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
                     0
                 } else {
-                    3
+                    2
                 };
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
@@ -2038,7 +2043,7 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
-                    self.push_toast("DLSS 5 Cinema HDR + 3x FG active (DDA 10-bit + 75% Boost!)", true);
+                    self.push_toast("DLSS 5 Cinema HDR + 2x FG active (DDA 10-bit + 75% Boost!)", true);
                 }
             }
             ItemAction::CycleDlss5CaptureMode => {
@@ -2046,6 +2051,14 @@ impl BoostMenuState {
                 self.cfg.dlss5_capture_mode = self.cfg.dlss5_capture_mode.next(d);
                 wake_dlss5 = true;
                 save_auto = true;
+                if self.cfg.dlss5_capture_mode == crate::config::Dlss5CaptureMode::WgcWindow
+                    && crate::injector::is_vodka_process()
+                {
+                    self.push_toast(
+                        "VODKA note: WGC shares DWM & drops to 8-bit SDR — DDA 10-bit recommended!",
+                        true,
+                    );
+                }
             }
             ItemAction::CycleDlss5InputCap => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -2058,6 +2071,12 @@ impl BoostMenuState {
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
                 wake_dlss5 = true;
                 save_auto = true;
+                if self.cfg.dlss5_input_cap == 30 {
+                    self.push_toast(
+                        "30 FPS input cap adds judder on high-Hz displays — 60 FPS recommended!",
+                        true,
+                    );
+                }
             }
             ItemAction::CycleDlss5Profile => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -2789,6 +2808,37 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::CycleReflexMode => {
+                if !self.hw.is_nvidia {
+                    self.push_toast(
+                        "NVIDIA Reflex is NVIDIA-only (use Anti-Lag 2 on AMD).",
+                        false,
+                    );
+                    return DeferredIo::None;
+                }
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.reflex_mode = self
+                    .cfg
+                    .reflex_mode
+                    .next_for_hw(d, self.hw.supports_reflex2());
+                self.cfg.enforce_reflex2_mutual_exclusion(&self.hw);
+                crate::telemetry::set_reflex2_active(
+                    self.hw.supports_reflex2()
+                        && self.cfg.reflex_mode
+                            == crate::config::ReflexMode::Reflex2FrameWarp,
+                );
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+                let msg = match self.cfg.reflex_mode {
+                    crate::config::ReflexMode::Reflex2FrameWarp => {
+                        "Reflex 2 (Frame Warp) ON — FG, MFG Unlocker, V-Sync & FPS cap cleared! Restart to apply."
+                    }
+                    crate::config::ReflexMode::Reflex1 => "Reflex 1 (Low Latency + PCL) active.",
+                    crate::config::ReflexMode::Off => "NVIDIA Reflex OFF.",
+                };
+                self.push_toast(msg, true);
+            }
             ItemAction::ToggleReflexSleep => {
                 self.cfg.reflex_sleep = !self.cfg.reflex_sleep;
                 custom_tweaked = true;
@@ -2933,10 +2983,19 @@ impl BoostMenuState {
             }
             ItemAction::ToggleMfgUnlocker => {
                 self.cfg.mfg_unlocker = !self.cfg.mfg_unlocker;
+                let stepped_back_reflex2 = self.cfg.mfg_unlocker
+                    && self.cfg.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp;
+                if stepped_back_reflex2 {
+                    self.cfg.reflex_mode = crate::config::ReflexMode::Reflex1;
+                    crate::telemetry::set_reflex2_active(false);
+                    sync_vodka_settings = true;
+                }
                 custom_tweaked = true;
                 save_auto = true;
                 let msg = if self.cfg.mfg_unlocker {
-                    if self.hw.supports_ada_builtin_mfg_unlock() {
+                    if stepped_back_reflex2 {
+                        "RTX 40 MFG Unlocker ON — Reflex 2 stepped back to Reflex 1 to prevent NGX conflict!"
+                    } else if self.hw.supports_ada_builtin_mfg_unlock() {
                         "RTX 40 MFG Unlocker ON (LARP_MFG_UNLOCKER=1) — Apply & Restart Larp for native 3x–6x DLSS MFG!"
                     } else if self.hw.supports_dlss_mfg() {
                         "RTX 50 Blackwell already supports native 2x–6x MFG without unlocker."
@@ -3596,7 +3655,7 @@ impl BoostMenuState {
                     hw.recommended_upscaler().to_ascii_uppercase()
                 };
                 let rec_f10 = hw.recommended_f10_target_for_cfg(c);
-                vec![
+                let mut preset_items = vec![
                 MenuItem::status(
                     "Detected PC",
                     hw.tuning_tier_label(),
@@ -3753,6 +3812,17 @@ impl BoostMenuState {
                     "Prevents PCIe spillover on 6-12 GB cards",
                     "Series S 1080p, 2500 MB stream budget, shared alias pools & 512 MiB mips.",
                 ),
+                ];
+                if hw.is_nvidia {
+                    preset_items.push(MenuItem::action_btn(
+                        "DLSS 5 Neural (No F10 FG)",
+                        ItemAction::ApplyPreset(SmartPreset::Dlss5Neural),
+                        ApplyMode::Action,
+                        "NVIDIA-only DLSS 5 NeuralScreen (disables F10 FG & tweaks)",
+                        "Enables DLSS 5 Neural at 2K Series X with F10 Frame Gen, Reflex 2, and extra post-processing off.",
+                    ));
+                }
+                preset_items.extend([
                 MenuItem::action_btn(
                     "Stock Clean (A/B Compare)",
                     ItemAction::ApplyPreset(SmartPreset::StockClean),
@@ -3854,7 +3924,8 @@ impl BoostMenuState {
                     "Writes configs and restarts Larp cleanly",
                     "Applies all engine, VRAM, and picture changes immediately.",
                 ),
-            ]
+            ]);
+            preset_items
             }
 
             SubmenuId::Dlss5Engine if hw.is_amd => {
@@ -4508,33 +4579,33 @@ impl BoostMenuState {
                     // Tab 3: Presets & Quick Reset
                     _ => vec![
                         MenuItem::action_btn(
-                            "Classic Smooth (3x FG)",
+                            "Classic Smooth (2x FG)",
                             ItemAction::ApplyDlss5PostNrFg,
                             ApplyMode::LiveInstant,
                             if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                                "DDA 10-bit + 60 Cap + Faithful + Full 3x FG (turn F10 FG OFF)"
+                                "DDA 10-bit + 60 Cap + Faithful + 2x FG (turn F10 FG OFF)"
                             } else {
-                                "DDA 10-bit + 60 Cap + Faithful + Full 3x FG"
+                                "DDA 10-bit + 60 Cap + Faithful + 2nd-Frame NR + 2x FG"
                             },
                             if is_legacy_nv_no_dlssg {
                                 "Applies DDA 10-bit + 60 Cap + Faithful NR (auto-keeps DLSS-G Off on RTX 30/20)."
                             } else {
-                                "Matches smooth NeuralScreen tuning. Keep Larp F10 Frame Gen OFF."
+                                "Balanced NeuralScreen tuning with 2x FG & 2nd-Frame NR. Keep Larp F10 Frame Gen OFF."
                             },
                         ),
                         MenuItem::action_btn(
-                            "Natural + 3x FG",
+                            "Natural + 2x FG",
                             ItemAction::ApplyDlss5Balanced,
                             ApplyMode::LiveInstant,
                             if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                                "Stronger Natural look + DDA 10-bit + Full 3x FG (turn F10 FG OFF)"
+                                "Stronger Natural look + DDA 10-bit + 2x FG (turn F10 FG OFF)"
                             } else {
-                                "Stronger Natural look + DDA 10-bit + Full 3x FG"
+                                "Stronger Natural look + DDA 10-bit + 2x FG"
                             },
                             if is_legacy_nv_no_dlssg {
                                 "Full 100% Natural relighting with 65% Boost (auto-keeps DLSS-G Off on RTX 30/20)."
                             } else {
-                                "Full 100% Natural relighting with 65% Boost. Keep Larp F10 Frame Gen OFF."
+                                "Full 100% Natural relighting with 65% Boost & 2x FG. Keep Larp F10 Frame Gen OFF."
                             },
                         ),
                         MenuItem::action_btn(
@@ -4545,7 +4616,7 @@ impl BoostMenuState {
                             "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off.",
                         ),
                         MenuItem::action_btn(
-                            "Cinema HDR (75% + 3x)",
+                            "Cinema HDR (75% + 2x)",
                             ItemAction::ApplyDlss5CinemaHdr,
                             ApplyMode::LiveInstant,
                             if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
@@ -4556,7 +4627,7 @@ impl BoostMenuState {
                             if is_legacy_nv_no_dlssg {
                                 "Cinematic relighting with 75% Boost + Auto HDR10 (auto-keeps DLSS-G Off on RTX 30/20)."
                             } else {
-                                "Cinematic relighting with Full Quality 3x DLSS-G."
+                                "Cinematic relighting with safe 2x DLSS-G."
                             },
                         ),
                         MenuItem::divider("SYSTEM RESET"),
@@ -5162,14 +5233,49 @@ impl BoostMenuState {
                     "ON (Default) — turn OFF if FSR causes brightness pumping at night",
                     "OFF sets LARP_FSR_AUTO_EXPOSURE=0 to clear FFX_UPSCALE_ENABLE_AUTO_EXPOSURE (AMD FSR only).",
                 ));
+                if hw.is_nvidia {
+                    let nv_rt = crate::injector::detect_nvidia_dlss_runtime(
+                        &crate::config::resolve_larp_root(),
+                    );
+                    let supports_r2 = hw.supports_reflex2();
+                    let seg_count = if supports_r2 { 3 } else { 2 };
+                    let seg_idx = if supports_r2 {
+                        c.reflex_mode as usize
+                    } else {
+                        usize::from(c.reflex_mode != crate::config::ReflexMode::Off)
+                    };
+                    let reflex_impact = if !supports_r2 {
+                        "Reflex 1 + PCL (Reflex 2 Frame Warp requires RTX)"
+                    } else if c.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp {
+                        if nv_rt.has_latewarp_dlls() && nv_rt.host_latewarp_advertised {
+                            "Reflex 2 Latewarp READY (FG, MFG Unlocker & V-Sync auto-disabled)"
+                        } else if nv_rt.has_latewarp_dlls() {
+                            "Latewarp DLLs staged (waiting for Larp/VODKA host Latewarp build)"
+                        } else {
+                            "Stage sl.latewarp.dll + nvngx_latewarp.dll via Setup/VODKA Booster"
+                        }
+                    } else {
+                        nv_rt.reflex2_status_badge()
+                    };
+                    items.push(MenuItem::segmented(
+                        "NVIDIA Reflex Mode",
+                        c.reflex_mode.name(),
+                        seg_idx,
+                        seg_count,
+                        ItemAction::CycleReflexMode,
+                        ApplyMode::SyncSettings,
+                        reflex_impact,
+                        "Sets LARP_REFLEX2=1 + LARP_FG_BACKEND=streamline for Larp & VODKA; auto-disables FG, MFG Unlocker & V-Sync.",
+                    ));
+                }
                 if !hw.is_amd {
                     items.push(MenuItem::toggle(
                         "Reflex CPU Sleep",
                         c.reflex_sleep,
                         ItemAction::ToggleReflexSleep,
                         ApplyMode::SyncSettings,
-                        "ON = lowest input lag; OFF = skip pre-tick sleep",
-                        "Keeps Streamline latency markers active either way.",
+                        "ON = lowest input lag; OFF = skip pre-tick sleep (#4642)",
+                        "Keeps Streamline latency markers active either way (OFF sets LARP_REFLEX_SLEEP=0).",
                     ));
                 }
                 items.extend([
@@ -6893,11 +6999,11 @@ mod tests {
         use m0_trainer_engine::hook;
         use m0_trainer_engine::wardrobe;
 
-        // Ensure a clean starting baseline for Burka & Nudist loops.
+        // Ensure a clean starting baseline for Chase & Lioness and Nudist loops.
         eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, false);
         eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
-        hook::set_burka_mode_style(wardrobe::BURKA_STYLE_FULL_BURKA);
-        hook::set_burka_mode_scope(wardrobe::BURKA_SCOPE_EVERYONE);
+        hook::set_burka_mode_style(wardrobe::FURSUIT_STYLE_MIX);
+        hook::set_burka_mode_scope(wardrobe::FURSUIT_SCOPE_ALL_FEMALES);
 
         let hw = HardwareProfile::default();
         let cfg = BoostConfig::for_hardware(&hw);
@@ -6945,15 +7051,15 @@ mod tests {
             "Enabling Burka Mode must auto-disable Nudist City"
         );
 
-        // 3. Cycle through all 4 modest styles and wrap cleanly (0 -> 1 -> 2 -> 3 -> 0).
-        for expected in [1u8, 2, 3, 0] {
+        // 3. Cycle through all 3 Chase & Lioness styles and wrap cleanly (0 -> 1 -> 2 -> 0).
+        for expected in [1u8, 2, 0] {
             menu.cursor = style_pos;
             let _ = menu.activate(1);
             assert_eq!(hook::burka_mode_style(), expected);
         }
 
-        // 4. Cycle through all 5 scopes and wrap cleanly (0 -> 1 -> 2 -> 3 -> 4 -> 0).
-        for expected in [1u8, 2, 3, 4, 0] {
+        // 4. Cycle through all 4 scopes and wrap cleanly (0 -> 1 -> 2 -> 3 -> 0).
+        for expected in [1u8, 2, 3, 0] {
             menu.cursor = scope_pos;
             let _ = menu.activate(1);
             assert_eq!(hook::burka_mode_scope(), expected);
@@ -6984,8 +7090,8 @@ mod tests {
         // Cleanly restore static flags so other tests see untouched defaults.
         eng::set_loop_ex(hook::LOOP_EX_BURKA_MODE, false);
         eng::set_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS, false);
-        hook::set_burka_mode_style(wardrobe::BURKA_STYLE_FULL_BURKA);
-        hook::set_burka_mode_scope(wardrobe::BURKA_SCOPE_EVERYONE);
+        hook::set_burka_mode_style(wardrobe::FURSUIT_STYLE_MIX);
+        hook::set_burka_mode_scope(wardrobe::FURSUIT_SCOPE_ALL_FEMALES);
     }
 
     #[test]
@@ -7411,5 +7517,109 @@ mod tests {
         let _ = menu.activate(0);
         assert!(menu.cfg.picture.is_neutral());
         assert_eq!(menu.cfg.picture.preset, PicturePreset::Off);
+    }
+
+    #[test]
+    fn reflex2_menu_rtx_gating_and_mfg_mutual_exclusion() {
+        let mut hw_rtx = HardwareProfile::default();
+        hw_rtx.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw_rtx);
+        cfg.mfg_unlocker = true;
+        let mut menu = BoostMenuState::new(cfg, hw_rtx.clone());
+        menu.submenu = SubmenuId::VisualsQol;
+        menu.rebuild_items();
+
+        let idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleReflexMode)
+            .expect("NVIDIA Reflex Mode must appear on RTX");
+        menu.cursor = idx;
+        let _ = menu.activate(1);
+        assert_eq!(
+            menu.cfg.reflex_mode,
+            crate::config::ReflexMode::Reflex2FrameWarp
+        );
+        assert!(!menu.cfg.mfg_unlocker);
+
+        // Enabling MfgUnlocker steps Reflex 2 cleanly back to Reflex 1.
+        let mfg_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::ToggleMfgUnlocker)
+            .expect("ToggleMfgUnlocker missing");
+        menu.cursor = mfg_idx;
+        let _ = menu.activate(0);
+        assert!(menu.cfg.mfg_unlocker);
+        assert_eq!(menu.cfg.reflex_mode, crate::config::ReflexMode::Reflex1);
+
+        // AMD Radeon hides NVIDIA Reflex Mode completely.
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let mut menu_amd = BoostMenuState::new(BoostConfig::for_hardware(&hw_amd), hw_amd);
+        menu_amd.submenu = SubmenuId::VisualsQol;
+        menu_amd.rebuild_items();
+        assert!(!menu_amd
+            .items
+            .iter()
+            .any(|i| i.action == ItemAction::CycleReflexMode));
+    }
+
+    #[test]
+    fn dlss5_neural_preset_visible_only_on_nvidia() {
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        let mut menu_nv = BoostMenuState::new(BoostConfig::for_hardware(&hw_nv), hw_nv);
+        menu_nv.submenu = SubmenuId::Presets;
+        menu_nv.rebuild_items();
+        assert!(menu_nv
+            .items
+            .iter()
+            .any(|i| i.action == ItemAction::ApplyPreset(SmartPreset::Dlss5Neural)));
+
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let mut menu_amd = BoostMenuState::new(BoostConfig::for_hardware(&hw_amd), hw_amd);
+        menu_amd.submenu = SubmenuId::Presets;
+        menu_amd.rebuild_items();
+        assert!(!menu_amd
+            .items
+            .iter()
+            .any(|i| i.action == ItemAction::ApplyPreset(SmartPreset::Dlss5Neural)));
+
+        let mut hw_intel = HardwareProfile::default();
+        hw_intel.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "Intel(R) Arc(TM) A770 Graphics".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56A0,
+            vram_mb: 16_384,
+        });
+        let mut menu_intel = BoostMenuState::new(BoostConfig::for_hardware(&hw_intel), hw_intel);
+        menu_intel.submenu = SubmenuId::Presets;
+        menu_intel.rebuild_items();
+        assert!(!menu_intel
+            .items
+            .iter()
+            .any(|i| i.action == ItemAction::ApplyPreset(SmartPreset::Dlss5Neural)));
     }
 }

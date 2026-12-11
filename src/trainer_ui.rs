@@ -3037,7 +3037,7 @@ pub fn build_trainer_items(
                         }
                     ),
                     cur_on > 0 || auto_slot > 0,
-                    "Saves Player, Vehicle, Weapon, World, Full Body Clothes & Physique settings",
+                    "Saves Player, Vehicle, Weapon, World, Chase & Lioness & Physique settings",
                     format!(
                         "Currently active: {} • Stored in M0ModMenu\\trainer\\Presets\\.",
                         cur_snap.preview_tags()
@@ -4824,7 +4824,7 @@ pub fn build_trainer_items(
                     act(TrainerAction::ToggleProtagWardrobe(0)),
                     ApplyMode::LiveInstant,
                     "ON = in-game shops & wardrobe apply on swapped characters; OFF = keep look above",
-                    "M0 Wardrobe, Outfits, Saved Looks & Full Body Clothes also work directly on swapped chars!",
+                    "M0 Wardrobe, Outfits, Saved Looks & Chase/Lioness Mod also work cleanly on swapped chars!",
                 ),
                 MenuItem::divider("JASON"),
                 MenuItem::value(
@@ -4857,7 +4857,7 @@ pub fn build_trainer_items(
                     act(TrainerAction::ToggleProtagWardrobe(1)),
                     ApplyMode::LiveInstant,
                     "ON = in-game shops & wardrobe apply on swapped characters; OFF = keep look above",
-                    "M0 Wardrobe, Outfits, Saved Looks & Full Body Clothes also work directly on swapped chars!",
+                    "M0 Wardrobe, Outfits, Saved Looks & Chase/Lioness Mod also work cleanly on swapped chars!",
                 ),
                 MenuItem::divider("SCENE & ENGINE"),
                 MenuItem::toggle(
@@ -5557,13 +5557,13 @@ pub fn build_trainer_items(
                 MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
                 MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
                 MenuItem::toggle(
-                    "Full Body Clothes Mod (City)",
+                    "Chase & Lioness Fursuit Mod (City)",
                     eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
                     act(TrainerAction::ToggleBurkaMode),
                     ApplyMode::LiveInstant,
-                    "Continuously covers everyone (strippers, President, NPCs & player) in full-body clothes",
+                    "Swaps female player (Lucia) & female world NPCs into Chase (Fox) and Apex (Lioness) fursuits",
                     format!(
-                        "{} • {} • Covered: {} (pick Style/Scope in Wardrobe & Outfits)",
+                        "{} • {} • Swapped: {} (pick Style/Scope in Wardrobe & Outfits)",
                         m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
                         m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
                         hook::burka_dressed_count()
@@ -5797,48 +5797,48 @@ pub fn build_trainer_items(
                     "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
                     "Pullover hoodies always clear bulky inner layers automatically.",
                 ),
-                MenuItem::divider("FULL BODY CLOTHES MOD"),
+                MenuItem::divider("CHASE & LIONESS FURSUIT MOD"),
                 MenuItem::toggle(
-                    "Full Body Clothes Mod (World + Player)",
+                    "Chase & Lioness Mod (Females + NPCs)",
                     eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
                     act(TrainerAction::ToggleBurkaMode),
                     ApplyMode::LiveInstant,
-                    "Full-body covered clothes for everyone — strippers, President, pedestrians, Lucia & Jason!",
+                    "Swaps every female player (Lucia) & female NPC (strippers, dancers, pedestrians) into Chase & Lioness fursuits!",
                     format!(
-                        "Auto-dresses newly spawned NPCs within 90 m (zero-nudity equip-first + chest anti-clip) • Dressed: {}",
+                        "Auto-swaps nearby NPCs within 90 m via native Fursuit Looks (zero nudity/clipping) • Swapped: {}",
                         hook::burka_dressed_count()
                     ),
                 ),
                 MenuItem::value(
-                    "Full Body Outfit Style",
+                    "Fursuit Style",
                     m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize
                         % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
                     act(TrainerAction::CycleBurkaStyle),
                     ApplyMode::LiveInstant,
-                    "Full Cover Black (Hoodie + Mask) | Layered Black Coat & Mask | Full Cover Black (Face Open) | Modest Navy & Emerald",
-                    "Uses 100% verified native GTA VI garments with automatic chest anti-clip fit.",
+                    "Chase & Lioness Mix (50/50) | Chase Only (Fox Fursuit) | Lioness Only (Apex Fursuit)",
+                    "Uses GTA VI's native Furverts Chase (Look #2) & Apex Lioness (Look #3) archetypes.",
                 ),
                 MenuItem::value(
-                    "Full Body Target Scope",
+                    "Fursuit Target Scope",
                     m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize
                         % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
                     act(TrainerAction::CycleBurkaScope),
                     ApplyMode::LiveInstant,
-                    "Everyone (All Peds + Player) | All Women (Female NPCs + Lucia) | World Only | Player Only",
-                    "Switch to 'All Women' for women-only mode or 'Everyone' for strippers, President & all peds.",
+                    "All Females (Lucia + Female NPCs) | Female NPCs Only | Everyone | Player Only",
+                    "Default swaps Lucia + every female NPC (strippers, beach & street NPCs) into Chase & Lioness.",
                 ),
                 MenuItem::action_btn(
-                    "Dress Player in Full Body Clothes",
+                    "Swap Player to Chase / Lioness Now",
                     act(TrainerAction::ApplyBurkaPlayerNow),
                     ApplyMode::Action,
-                    "Instantly dresses your character in the selected Full Body Clothes style",
-                    "Zero-nudity equip-first + post-equip chest anti-clip & fit rebind.",
+                    "Immediately swaps your player character into the selected Chase or Lioness fursuit",
+                    "Uses native FURVERTS_KEY fursuit streaming with clean look protection.",
                 ),
                 MenuItem::action_btn(
-                    "Dress All Nearby Peds Now (Burst)",
+                    "Swap All Nearby Females Now (Burst)",
                     act(TrainerAction::ApplyBurkaNearbyNow),
                     ApplyMode::Action,
-                    "Immediately dresses eligible player + nearby strippers, club dancers & NPCs within 90 m",
+                    "Immediately swaps eligible player + nearby female NPCs, strippers & dancers within 90 m into Chase & Lioness",
                     "Great inside clubs, Vice Beach, or crowded streets!",
                 ),
                 MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
@@ -8253,9 +8253,9 @@ pub fn execute_trainer_action(
                 [hook::burka_mode_scope() as usize % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()];
             return Some((
                 if on {
-                    format!("Full Body Clothes Mod ON — {style_name} ({scope_name})")
+                    format!("Chase & Lioness Mod ON — {style_name} ({scope_name})")
                 } else {
-                    "Full Body Clothes Mod OFF".into()
+                    "Chase & Lioness Mod OFF".into()
                 },
                 true,
             ));
@@ -8269,7 +8269,7 @@ pub fn execute_trainer_action(
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
             let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[next as usize];
-            return Some((format!("Full Body Style: {name}"), true));
+            return Some((format!("Fursuit Style: {name}"), true));
         }
         CycleBurkaScope => {
             let cnt = m0_trainer_engine::wardrobe::BURKA_SCOPE_COUNT as usize;
@@ -8280,14 +8280,14 @@ pub fn execute_trainer_action(
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
             let name = m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[next as usize];
-            return Some((format!("Full Body Target Scope: {name}"), true));
+            return Some((format!("Fursuit Target Scope: {name}"), true));
         }
         ApplyBurkaNearbyNow => {
             hook::reset_burka_mode_cache();
             if eng::status().attached {
                 eng::enqueue(MainThreadCmd::ApplyBurkaModeNow);
             }
-            return Some(("Dressing player & nearby NPCs in Full Body Clothes!".into(), true));
+            return Some(("Swapping eligible peds nearby into Chase & Lioness!".into(), true));
         }
         ApplyBurkaPlayerNow => {
             if eng::status().attached {
@@ -8295,7 +8295,7 @@ pub fn execute_trainer_action(
             }
             let name = m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES
                 [hook::burka_mode_style() as usize % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()];
-            return Some((format!("Full Body Clothes: {name}"), true));
+            return Some((format!("Player Fursuit Swap: {name}"), true));
         }
         RestoreDefaultOutfit => {
             if let Some(w) = require_attached_or_warn() {

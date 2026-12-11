@@ -1,8 +1,20 @@
 //! Live real-time frame-time ring buffer (zero heap allocations on Present!),
 //! DXGI VRAM + OS RAM/paging telemetry, and Larp-specific Smart Bottleneck Advisor.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+static REFLEX2_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_reflex2_active(active: bool) {
+    REFLEX2_ACTIVE.store(active, Ordering::Release);
+}
+
+#[inline]
+pub fn is_reflex2_active() -> bool {
+    REFLEX2_ACTIVE.load(Ordering::Acquire)
+}
 
 pub const HISTORY_LEN: usize = 180;
 pub const SPARKLINE_LEN: usize = 72;
@@ -255,10 +267,18 @@ pub fn is_ram_paging_pressure(s: &TelemetrySnapshot) -> bool {
 
 pub fn diagnose_bottleneck(s: &TelemetrySnapshot) -> BottleneckAdvice {
     let fg_mult = crate::injector::active_framegen_multiplier().unwrap_or(1);
-    diagnose_bottleneck_with_fg(s, fg_mult)
+    diagnose_bottleneck_full(s, fg_mult, is_reflex2_active())
 }
 
 pub fn diagnose_bottleneck_with_fg(s: &TelemetrySnapshot, fg_mult: u32) -> BottleneckAdvice {
+    diagnose_bottleneck_full(s, fg_mult, false)
+}
+
+pub fn diagnose_bottleneck_full(
+    s: &TelemetrySnapshot,
+    fg_mult: u32,
+    reflex2_active: bool,
+) -> BottleneckAdvice {
     let mult = fg_mult.max(1);
     let mult_f = mult as f32;
     let base_fps = s.fps / mult_f;
@@ -308,6 +328,17 @@ pub fn diagnose_bottleneck_with_fg(s: &TelemetrySnapshot, fg_mult: u32) -> Bottl
             detail: format!(
                 "{} MB paged out (free RAM {} MB) — close browser/apps or enable RAM Guard",
                 s.ram_paged_mb, s.pc_free_ram_mb
+            ),
+        };
+    }
+
+    if reflex2_active && s.fps > 1.0 && s.fps < 70.0 {
+        return BottleneckAdvice {
+            severity: BottleneckSeverity::Warn,
+            badge: "REFLEX 2 < 70 FPS",
+            detail: format!(
+                "{:.1} FPS (<70 FPS floor for Frame Warp) — lower resolution/RT or switch to Reflex 1 + FG",
+                s.fps
             ),
         };
     }
@@ -441,5 +472,18 @@ mod tests {
         assert!(is_ram_paging_pressure(&s));
         let b5 = diagnose_bottleneck_with_fg(&s, 1);
         assert_eq!(b5.badge, "RAM PAGING TO SSD");
+
+        // Reflex 2 warns below 70 FPS and clears to OPTIMAL at >= 70 FPS.
+        s.ram_paged_mb = 512;
+        s.pc_free_ram_mb = 20_000;
+        s.fps = 64.0;
+        s.median_ms = 15.6;
+        s.p95_ms = 18.0;
+        let b6 = diagnose_bottleneck_full(&s, 1, true);
+        assert_eq!(b6.severity, BottleneckSeverity::Warn);
+        assert_eq!(b6.badge, "REFLEX 2 < 70 FPS");
+        s.fps = 88.0;
+        let b7 = diagnose_bottleneck_full(&s, 1, true);
+        assert_eq!(b7.severity, BottleneckSeverity::Optimal);
     }
 }

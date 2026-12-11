@@ -643,6 +643,7 @@ impl LauncherRenderer {
         // 4. Active Content View
         match state.active_tab {
             NavTab::Dashboard => self.draw_dashboard(state, &pal, draw_path_text),
+            NavTab::Presets => self.draw_presets(state, &pal),
             NavTab::Standalone => self.draw_standalone(state, &pal),
             NavTab::Keybinds => self.draw_keybinds(state, &pal),
             NavTab::Settings => self.draw_settings(state, &pal),
@@ -818,7 +819,7 @@ impl LauncherRenderer {
     fn draw_sidebar(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
 
-        // Centered Real M0 Logo (88x46) + Stacked Brand Title + [v1.7.8] + Edition Badge
+        // Centered Real M0 Logo (88x46) + Stacked Brand Title + [v1.7.9] + Edition Badge
         let logo_x = (SIDEBAR_W - 88) / 2;
         if pal.is_cyber_violet {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -912,6 +913,7 @@ impl LauncherRenderer {
         } else {
             vec![
                 (NavTab::Dashboard, HitId::NavDashboard, tr(lang, "Dashboard")),
+                (NavTab::Presets, HitId::NavPresets, tr(lang, "Presets")),
                 (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Trainer Only")),
                 (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
@@ -1033,7 +1035,9 @@ impl LauncherRenderer {
                     pal.text_muted
                 },
             );
-            if *tab == NavTab::Keybinds && state.keys_dirty {
+            if (*tab == NavTab::Keybinds && state.keys_dirty)
+                || (*tab == NavTab::Presets && state.preset_dirty)
+            {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
                 c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, pal.warning);
             } else if *tab == NavTab::Standalone
@@ -1426,6 +1430,12 @@ impl LauncherRenderer {
                 c.fill_rounded_rect(x + 8, y, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x, y + 8, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x + 8, y + 8, 6, 6, 2, col);
+            }
+            NavTab::Presets => {
+                c.fill_rounded_rect(x, y + 1, 14, 3, 1, col);
+                c.fill_rounded_rect(x, y + 6, 10, 3, 1, with_alpha(col, 195));
+                c.fill_rounded_rect(x, y + 11, 14, 3, 1, with_alpha(col, 150));
+                c.fill_circle_aa((x + 12) as f32, (y + 7) as f32, 1.8, col);
             }
             NavTab::Standalone => {
                 c.stroke_rounded_rect(x + 1, y + 1, 12, 12, 6, with_alpha(col, 155));
@@ -3334,6 +3344,335 @@ impl LauncherRenderer {
         self.draw_text(cx + 2, cap_y, cx + cw - 2, FontRole::UiReg, 11, caption_txt, caption_col);
     }
 
+    fn draw_presets(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
+        use crate::ops::PresetChoice;
+        use m0_mod_menu::config::GpuArch;
+
+        let lang = state.language;
+        let pad = 20;
+        let cx = CONTENT_X + pad; // 196
+        let cw = CONTENT_W - pad * 2; // 684
+
+        // 1. Header + Top-Right Apply Button
+        self.draw_text(
+            cx,
+            52,
+            cx + cw - 170,
+            FontRole::Title,
+            20,
+            tr(lang, "PERFORMANCE PRESETS"),
+            pal.text_primary,
+        );
+        let subtitle = if state.hw.is_nvidia {
+            if state.hw.gpu_arch == GpuArch::NvidiaBlackwell {
+                format!(
+                    "{} • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 2 Auto",
+                    state.hw.short_gpu_name()
+                )
+            } else {
+                format!(
+                    "{} • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 1",
+                    state.hw.short_gpu_name()
+                )
+            }
+        } else {
+            state.hw.hardware_summary()
+        };
+        self.draw_text(
+            cx,
+            78,
+            cx + cw - 170,
+            FontRole::UiReg,
+            12,
+            &subtitle,
+            pal.text_secondary,
+        );
+
+        let apply_rc = UiRect::new(cx + cw - 158, 58, 158, 32);
+        state.hit_rects.push((apply_rc, HitId::BtnPresetApply));
+        let ctrl_well = if pal.is_plush {
+            Rgba::new(14, 28, 54, 255)
+        } else {
+            pal.well_bg
+        };
+        self.draw_themed_button(
+            apply_rc,
+            if state.preset_dirty {
+                tr(lang, "Apply Preset*")
+            } else {
+                tr(lang, "Apply Preset")
+            },
+            if state.preset_dirty { pal.warning } else { pal.success },
+            ctrl_well,
+            pal.text_primary,
+            state.hover_id == HitId::BtnPresetApply,
+            state.pressed_id == HitId::BtnPresetApply,
+        );
+
+        // 2. 2-Column Selectable Preset Cards Grid (6 rows x 2 cols = up to 12 presets)
+        let mut presets = vec![PresetChoice::SmartBalanced];
+        if state.hw.is_nvidia {
+            presets.push(PresetChoice::Dlss5Neural);
+        }
+        presets.extend([
+            PresetChoice::SeriesXBalanced,
+            PresetChoice::MaxFpsSeriesS,
+            PresetChoice::MaxRtSeriesX2k,
+            PresetChoice::MaxRtSeriesS2k,
+            PresetChoice::MaxRtSeriesX4k,
+            PresetChoice::MaxRtSeriesS4k,
+            PresetChoice::MaxVisualsRt,
+            PresetChoice::LowVramSafe,
+            PresetChoice::StockClean,
+            PresetChoice::KeepCurrent,
+        ]);
+
+        let grid_y = 108;
+        let col_gap = 10;
+        let row_gap = 7;
+        let card_w = (cw - col_gap) / 2; // 337px
+        let card_h = 64;
+
+        for (idx, preset) in presets.iter().copied().enumerate() {
+            let col = (idx % 2) as i32;
+            let row = (idx / 2) as i32;
+            let x = cx + col * (card_w + col_gap);
+            let y = grid_y + row * (card_h + row_gap);
+            let rc = UiRect::new(x, y, card_w, card_h);
+            let hit = HitId::PresetCard(preset);
+            state.hit_rects.push((rc, hit));
+
+            let selected = state.selected_preset == preset;
+            let hovered = state.hover_id == hit;
+            let is_dlss5 = preset == PresetChoice::Dlss5Neural;
+            let accent = if is_dlss5 {
+                pal.accent_3
+            } else if selected {
+                pal.accent_2
+            } else {
+                pal.accent
+            };
+
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                let border = if selected {
+                    accent
+                } else if hovered {
+                    with_alpha(accent, 180)
+                } else if is_dlss5 {
+                    with_alpha(pal.accent_3, 120)
+                } else {
+                    pal.border
+                };
+                if pal.is_plush {
+                    fill_plush_pillow(
+                        &mut c,
+                        rc,
+                        theme::RADIUS_CONTROL,
+                        if selected {
+                            Rgba::new(34, 72, 138, 255)
+                        } else if hovered {
+                            Rgba::new(28, 52, 96, 255)
+                        } else {
+                            Rgba::new(22, 40, 74, 255)
+                        },
+                        Rgba::new(12, 22, 46, 255),
+                        border,
+                        44,
+                        true,
+                    );
+                } else if pal.is_cyber_violet {
+                    fill_cyber_glass_card(
+                        &mut c,
+                        rc,
+                        theme::RADIUS_CONTROL,
+                        if selected {
+                            Rgba::new(56, 28, 108, 238)
+                        } else if hovered {
+                            Rgba::new(38, 20, 72, 232)
+                        } else {
+                            Rgba::new(22, 14, 42, 224)
+                        },
+                        Rgba::new(14, 9, 28, 235),
+                        border,
+                        if selected {
+                            with_alpha(accent, 75)
+                        } else {
+                            Rgba::new(0, 0, 0, 0)
+                        },
+                    );
+                } else {
+                    c.fill_rounded_rect(
+                        rc.x,
+                        rc.y,
+                        rc.w,
+                        rc.h,
+                        theme::RADIUS_CONTROL,
+                        if selected {
+                            with_alpha(accent, 34)
+                        } else if hovered {
+                            pal.card_alt
+                        } else {
+                            pal.card_bg
+                        },
+                    );
+                    c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, border);
+                }
+                if selected {
+                    c.draw_glow_left_bar(rc.x + 1, rc.y + 4, rc.h - 8, accent);
+                }
+            }
+
+            // Right pill badge
+            let (badge_txt, badge_col) = if selected {
+                (tr(lang, "ACTIVE"), pal.success)
+            } else if is_dlss5 {
+                (tr(lang, "NVIDIA"), pal.accent_3)
+            } else {
+                match preset {
+                    PresetChoice::MaxFpsSeriesS
+                    | PresetChoice::MaxRtSeriesS2k
+                    | PresetChoice::MaxRtSeriesS4k
+                    | PresetChoice::LowVramSafe => ("Series S", pal.accent_2),
+                    PresetChoice::SeriesXBalanced
+                    | PresetChoice::MaxRtSeriesX2k
+                    | PresetChoice::MaxRtSeriesX4k
+                    | PresetChoice::MaxVisualsRt => ("Series X", pal.accent),
+                    PresetChoice::StockClean => ("A/B", pal.text_muted),
+                    PresetChoice::KeepCurrent => ("CUSTOM", pal.text_muted),
+                    _ => ("AUTO", pal.accent_2),
+                }
+            };
+            let bw = (self.measure(FontRole::UiBold, 9, badge_txt) + 14).max(46);
+            let brc = UiRect::new(rc.x + rc.w - bw - 10, rc.y + 8, bw, 16);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(brc.x, brc.y, brc.w, brc.h, 8, with_alpha(badge_col, 32));
+                c.stroke_rounded_rect(brc.x, brc.y, brc.w, brc.h, 8, with_alpha(badge_col, 140));
+            }
+            let btw = self.measure(FontRole::UiBold, 9, badge_txt);
+            self.draw_text(
+                brc.x + ((brc.w - btw) / 2).max(4),
+                brc.y + 3,
+                brc.x + brc.w - 3,
+                FontRole::UiBold,
+                9,
+                badge_txt,
+                badge_col,
+            );
+
+            // Title (Row 1)
+            self.draw_text(
+                rc.x + 12,
+                rc.y + 7,
+                brc.x - 6,
+                FontRole::UiBold,
+                12,
+                i18n_setup::preset_name(lang, preset),
+                pal.text_primary,
+            );
+            // Summary (Row 2)
+            self.draw_text(
+                rc.x + 12,
+                rc.y + 25,
+                rc.x + rc.w - 10,
+                FontRole::UiReg,
+                10,
+                i18n_setup::preset_summary(lang, preset),
+                pal.text_secondary,
+            );
+            // Concrete hardware-aware engine detail (Row 3)
+            let spec_line = match preset {
+                PresetChoice::Dlss5Neural => "DLSS 5 Neural • F10 FG OFF • Reflex 1 • Extra Tweaks OFF",
+                PresetChoice::StockClean => "Vanilla engine defaults • Zero M0 overrides",
+                PresetChoice::KeepCurrent => "Preserves your current M0Config.ini & F10 settings",
+                _ if state.hw.is_nvidia && state.hw.gpu_arch == GpuArch::NvidiaBlackwell => {
+                    "DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 2 Auto"
+                }
+                _ if state.hw.is_nvidia => "DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 1",
+                _ if state.hw.is_amd => "AMD FSR / Anti-Lag 2 Safe • Shared Alias Guard",
+                _ => "Intel / Universal Hardware-Calibrated Defaults",
+            };
+            self.draw_text(
+                rc.x + 12,
+                rc.y + 44,
+                rc.x + rc.w - 10,
+                FontRole::UiMed,
+                10,
+                spec_line,
+                if selected { accent } else { pal.text_muted },
+            );
+        }
+
+        // 3. Bottom Active Preset Info Strip (y = 540..592)
+        let foot_rc = UiRect::new(cx, 540, cw, 52);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                foot_rc.x,
+                foot_rc.y,
+                foot_rc.w,
+                foot_rc.h,
+                theme::RADIUS_CONTROL,
+                if pal.is_plush {
+                    Rgba::new(16, 30, 58, 245)
+                } else {
+                    pal.well_bg
+                },
+            );
+            c.stroke_rounded_rect(
+                foot_rc.x,
+                foot_rc.y,
+                foot_rc.w,
+                foot_rc.h,
+                theme::RADIUS_CONTROL,
+                if state.mod_menu_only {
+                    with_alpha(pal.warning, 160)
+                } else {
+                    pal.border
+                },
+            );
+        }
+        let active_hdr = format!(
+            "{}  •  {}",
+            i18n_setup::preset_name(lang, state.selected_preset),
+            state.selected_preset.preferred_launcher_hint()
+        );
+        self.draw_text(
+            foot_rc.x + 14,
+            foot_rc.y + 8,
+            foot_rc.x + foot_rc.w - 14,
+            FontRole::UiBold,
+            12,
+            &active_hdr,
+            pal.accent_2,
+        );
+        let foot_hint = if state.mod_menu_only {
+            tr(
+                lang,
+                "F4 Trainer-Only mode is active — disable it on Dashboard to apply Boost presets",
+            )
+        } else {
+            tr(
+                lang,
+                "Click Apply Preset above (or Install on Dashboard) to write configs",
+            )
+        };
+        self.draw_text(
+            foot_rc.x + 14,
+            foot_rc.y + 28,
+            foot_rc.x + foot_rc.w - 14,
+            FontRole::UiReg,
+            11,
+            foot_hint,
+            if state.mod_menu_only {
+                pal.warning
+            } else {
+                pal.text_secondary
+            },
+        );
+    }
+
     fn draw_keybinds(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
         let pad = 20;
@@ -3596,7 +3935,7 @@ impl LauncherRenderer {
             self.draw_selector_pill(prc, label, state.language == lang_val, state.hover_id == hit_id, state.pressed_id == hit_id, pal);
         }
 
-        // Row 1: Launcher Theme Selector (Monster Plush | Obsidian Blue | Vice Glass | Cyber Violet)
+        // Row 1: Launcher Theme Selector (Cyber Violet | Monster Plush | Obsidian Blue | Vice Glass)
         let theme_row_y = pref_y + 42;
         let th_w = 104;
         let th_gap = 6;
@@ -3605,10 +3944,10 @@ impl LauncherRenderer {
         self.draw_text_ellipsis(cx + 18, theme_row_y + 19, th_start_x - 10, FontRole::UiReg, 11, tr(lang, "Switch visual style instantly across all launcher tabs."), pal.text_muted);
         let th_y = theme_row_y + 5;
         for (idx, (th_val, hit_id, label)) in [
+            (LauncherTheme::CyberViolet, HitId::ThemeCyberViolet, tr(lang, "Cyber Violet")),
             (LauncherTheme::MonsterPlush, HitId::ThemeMonsterPlush, tr(lang, "Monster Plush")),
             (LauncherTheme::ObsidianBlue, HitId::ThemeObsidian, tr(lang, "Obsidian Blue")),
             (LauncherTheme::ViceGlass, HitId::ThemeViceGlass, tr(lang, "Vice Glass")),
-            (LauncherTheme::CyberViolet, HitId::ThemeCyberViolet, tr(lang, "Cyber Violet")),
         ]
         .into_iter()
         .enumerate()
@@ -5395,4 +5734,94 @@ pub fn write_canvas_png(path: &std::path::Path, pixels: &[u32], w: usize, h: usi
     push_chunk(&mut png, b"IDAT", &compressed);
     push_chunk(&mut png, b"IEND", &[]);
     std::fs::write(path, png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::{HotkeySettings, PresetChoice};
+    use crate::ui_state::AppEdition;
+    use m0_mod_menu::config::{DxgiGpuInfo, HardwareProfile};
+
+    #[test]
+    fn presets_tab_renders_dlss5_card_only_on_nvidia_within_bounds() {
+        let mut renderer = LauncherRenderer::new();
+
+        // 1. NVIDIA RTX 5060 Ti -> shows DLSS 5 Neural card + all 12 cards inside window bounds
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        let mut st_nv = LauncherState::new_with_edition(
+            AppEdition::VodkaBooster,
+            hw_nv,
+            None,
+            HotkeySettings::default(),
+            PresetChoice::SmartBalanced,
+        );
+        st_nv.active_tab = NavTab::Presets;
+        renderer.render(&mut st_nv, true);
+
+        let nv_cards: Vec<(UiRect, PresetChoice)> = st_nv
+            .hit_rects
+            .iter()
+            .filter_map(|(rc, h)| match *h {
+                HitId::PresetCard(p) => Some((*rc, p)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nv_cards.len(), 12);
+        assert!(nv_cards.iter().any(|(_, p)| *p == PresetChoice::Dlss5Neural));
+        for (rc, _) in &nv_cards {
+            assert!(rc.x >= CONTENT_X && rc.x + rc.w <= BASE_W);
+            assert!(rc.y >= TOPBAR_H && rc.y + rc.h <= BASE_H);
+        }
+
+        // 2. AMD Radeon RX 7900 XT -> hides DLSS 5 Neural card (11 cards)
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let mut st_amd = LauncherState::new_with_edition(
+            AppEdition::VodkaBooster,
+            hw_amd,
+            None,
+            HotkeySettings::default(),
+            PresetChoice::SmartBalanced,
+        );
+        st_amd.active_tab = NavTab::Presets;
+        renderer.render(&mut st_amd, true);
+        assert!(!st_amd
+            .hit_rects
+            .iter()
+            .any(|(_, h)| *h == HitId::PresetCard(PresetChoice::Dlss5Neural)));
+
+        // 3. Intel Arc A770 -> hides DLSS 5 Neural card (11 cards)
+        let mut hw_intel = HardwareProfile::default();
+        hw_intel.update_gpu_full(DxgiGpuInfo {
+            name: "Intel(R) Arc(TM) A770 Graphics".into(),
+            vendor_id: 0x8086,
+            device_id: 0x56A0,
+            vram_mb: 16_384,
+        });
+        let mut st_intel = LauncherState::new_with_edition(
+            AppEdition::LarpSetup,
+            hw_intel,
+            None,
+            HotkeySettings::default(),
+            PresetChoice::SmartBalanced,
+        );
+        st_intel.active_tab = NavTab::Presets;
+        renderer.render(&mut st_intel, true);
+        assert!(!st_intel
+            .hit_rects
+            .iter()
+            .any(|(_, h)| *h == HitId::PresetCard(PresetChoice::Dlss5Neural)));
+    }
 }

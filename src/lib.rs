@@ -251,6 +251,11 @@ fn sync_mirrors(menu: &BoostMenuState) {
     MOUSE_NAV_MIRROR.store(menu.cfg.mouse_nav, Ordering::Relaxed);
     HUD_ENABLED_MIRROR.store(menu.cfg.hud_enabled && !mod_only, Ordering::Release);
     TOAST_ACTIVE_MIRROR.store(menu.toast.is_some(), Ordering::Release);
+    telemetry::set_reflex2_active(
+        !mod_only
+            && menu.hw.supports_reflex2()
+            && menu.cfg.reflex_mode == config::ReflexMode::Reflex2FrameWarp,
+    );
     QUICK_HOTKEYS_MIRROR.store(menu.cfg.quick_hotkeys && !mod_only, Ordering::Relaxed);
     NEURAL_CLARITY_MIRROR.store(
         if mod_only {

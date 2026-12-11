@@ -28,9 +28,9 @@ pub const PATH_EDIT_H: i32 = 26;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum LauncherTheme {
     ObsidianBlue = 0,
-    #[default]
     MonsterPlush = 1,
     ViceGlass = 2,
+    #[default]
     CyberViolet = 3,
 }
 
@@ -47,9 +47,10 @@ impl LauncherTheme {
     pub fn from_name(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "obsidian" | "obsidian-blue" | "obsidian_blue" | "blue" => Self::ObsidianBlue,
+            "plush" | "monster-plush" | "monster_plush" | "monster" => Self::MonsterPlush,
             "vice" | "vice-glass" | "vice_glass" | "neon" | "classic" => Self::ViceGlass,
             "cyber" | "cyber-violet" | "cyber_violet" | "violet" | "amethyst" => Self::CyberViolet,
-            _ => Self::MonsterPlush,
+            _ => Self::CyberViolet,
         }
     }
 
@@ -88,9 +89,10 @@ impl AppEdition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
     Dashboard = 0,
-    Standalone = 1,
-    Keybinds = 2,
-    Settings = 3,
+    Presets = 1,
+    Standalone = 2,
+    Keybinds = 3,
+    Settings = 4,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,9 +137,11 @@ pub enum HitId {
     BtnClose,
     BtnUpdatePill,
     NavDashboard,
+    NavPresets,
     NavStandalone,
     NavKeybinds,
     NavSettings,
+    PresetCard(ops::PresetChoice),
     BtnJoinDiscord,
     BtnSupportCreator,
     BtnActivityLog,
@@ -461,7 +465,7 @@ impl LauncherState {
             auto_install_updates: initial_hk.auto_install_updates,
             mod_menu_only: initial_hk.mod_menu_only,
             language: initial_hk.language,
-            theme: ops::load_saved_launcher_theme().unwrap_or(LauncherTheme::MonsterPlush),
+            theme: ops::load_saved_launcher_theme().unwrap_or(LauncherTheme::CyberViolet),
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -547,7 +551,7 @@ impl LauncherState {
     pub fn nav_slot_target(&self) -> f32 {
         if self.is_standalone_only() {
             match self.active_tab {
-                NavTab::Standalone | NavTab::Dashboard => 0.0,
+                NavTab::Standalone | NavTab::Dashboard | NavTab::Presets => 0.0,
                 NavTab::Keybinds => 1.0,
                 NavTab::Settings => 2.0,
             }
@@ -827,7 +831,7 @@ mod tests {
 
     #[test]
     fn launcher_theme_roundtrips_and_geometry_fits_edit_well() {
-        assert_eq!(LauncherTheme::default(), LauncherTheme::MonsterPlush);
+        assert_eq!(LauncherTheme::default(), LauncherTheme::CyberViolet);
         assert_eq!(LauncherTheme::ObsidianBlue.ini_val(), "obsidian");
         assert_eq!(LauncherTheme::MonsterPlush.ini_val(), "plush");
         assert_eq!(LauncherTheme::ViceGlass.ini_val(), "vice");
@@ -837,8 +841,44 @@ mod tests {
         assert_eq!(LauncherTheme::from_name("vice"), LauncherTheme::ViceGlass);
         assert_eq!(LauncherTheme::from_name("cyber"), LauncherTheme::CyberViolet);
         assert_eq!(LauncherTheme::from_name("violet"), LauncherTheme::CyberViolet);
-        assert_eq!(LauncherTheme::from_name("unknown"), LauncherTheme::MonsterPlush);
+        assert_eq!(LauncherTheme::from_name("unknown"), LauncherTheme::CyberViolet);
         assert!(BASE_W == 900 && BASE_H == 620);
         assert!(PATH_EDIT_X > CONTENT_X && PATH_EDIT_X + PATH_EDIT_W < BASE_W);
+    }
+
+    #[test]
+    fn presets_tab_nav_slot_targets_and_standalone_layout() {
+        let hw = HardwareProfile::default();
+        let mut st = LauncherState::new_with_edition(
+            AppEdition::VodkaBooster,
+            hw.clone(),
+            None,
+            ops::HotkeySettings::default(),
+            ops::PresetChoice::SmartBalanced,
+        );
+        st.active_tab = NavTab::Dashboard;
+        assert_eq!(st.nav_slot_target(), 0.0);
+        st.active_tab = NavTab::Presets;
+        assert_eq!(st.nav_slot_target(), 1.0);
+        st.active_tab = NavTab::Standalone;
+        assert_eq!(st.nav_slot_target(), 2.0);
+        st.active_tab = NavTab::Keybinds;
+        assert_eq!(st.nav_slot_target(), 3.0);
+        st.active_tab = NavTab::Settings;
+        assert_eq!(st.nav_slot_target(), 4.0);
+
+        let mut st_only = LauncherState::new_with_edition(
+            AppEdition::TrainerOnly,
+            hw,
+            None,
+            ops::HotkeySettings::default(),
+            ops::PresetChoice::KeepCurrent,
+        );
+        st_only.active_tab = NavTab::Standalone;
+        assert_eq!(st_only.nav_slot_target(), 0.0);
+        st_only.active_tab = NavTab::Keybinds;
+        assert_eq!(st_only.nav_slot_target(), 1.0);
+        st_only.active_tab = NavTab::Settings;
+        assert_eq!(st_only.nav_slot_target(), 2.0);
     }
 }

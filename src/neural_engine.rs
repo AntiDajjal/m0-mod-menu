@@ -3,15 +3,15 @@
 //! Replaces the external Python/pygame `NeuralScreen.exe` app completely:
 //! - Zero external UI popups, zero tray icon, zero Python runtime, zero manual `Num5` window lock.
 //! - Runs the standalone native `nvngx.dll --live` worker completely hidden (`CREATE_NO_WINDOW`) at
-//!   `ABOVE_NORMAL_PRIORITY_CLASS` with Windows 11 Anti-EcoQoS (`SetProcessInformation`
-//!   `ProcessPowerThrottling` + `IGNORE_TIMER_RESOLUTION`), `NS_GPU_PRIORITY=above_normal`, and a
-//!   Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so `larp.exe` can never leave an
-//!   orphaned overlay window even on a hard crash or Task Manager kill.
+//!   normal CPU & GPU priority (`NS_GPU_PRIORITY=normal`) with Windows 11 Anti-EcoQoS
+//!   (`SetProcessInformation` `ProcessPowerThrottling` + `IGNORE_TIMER_RESOLUTION`) and a
+//!   Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so `larp.exe`/`vodka.exe` never
+//!   gets starved or leaves an orphaned overlay window even on a hard crash.
 //! - Defaults to hardware-paced 10-bit FP16 Desktop Duplication (`DDA1` via `IDXGIOutput5`) with
 //!   optional per-window capture (`WGCW` for OBS/Discord capture), automatic Blackwell hardware
 //!   optical flow (`NS_MOTION_BACKEND=nvofa`, 0% CPU), Temporal Edit Stabilizer (`NS_STAB=1`),
 //!   Matched Residual Composite (`NS_NR_SMALL=1`), drift-resistant monotonic `FramePacer` (default
-//!   `60 FPS` cap), automatic HDR10/SDR sync, and calm 2s-debounced Alt-Tab suspend/resume.
+//!   `60 FPS` cap), automatic HDR10/SDR sync, and debounced Alt-Tab suspend/resume.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -398,6 +398,23 @@ pub struct NeuralParams {
     pub pause_clarity: bool,
 }
 
+/// Returns `(nr_interval, fg_lite)` paced cleanly for DLSS 5 + DLSS-G on <= 18 GiB GPUs
+/// (such as RTX 5060 Ti 16 GB 128-bit) so Tensor cores & VRAM bandwidth don't collapse base FPS.
+#[inline]
+pub(crate) fn effective_dlss5_fg_pacing(
+    nr_interval: u32,
+    fg_mult: u32,
+    fg_lite: bool,
+    vram_mb: u64,
+) -> (u32, bool) {
+    let clamped_interval = nr_interval.clamp(1, 3);
+    if fg_mult >= 2 && vram_mb > 0 && vram_mb <= 18_432 {
+        (clamped_interval.max(2), true)
+    } else {
+        (clamped_interval, fg_lite)
+    }
+}
+
 impl NeuralParams {
     pub fn from_config(cfg: &BoostConfig) -> Self {
         let arch_spoof = match cfg.dlss5_arch_spoof {
@@ -405,6 +422,17 @@ impl NeuralParams {
             Dlss5ArchSpoofMode::ForceOn => true,
             Dlss5ArchSpoofMode::ForceOff => false,
         };
+        let fg_mult = if cfg.dlss5_fg_mult >= 2 {
+            cfg.dlss5_fg_mult.clamp(2, 6)
+        } else {
+            0
+        };
+        let (nr_interval, fg_lite) = effective_dlss5_fg_pacing(
+            cfg.dlss5_nr_interval,
+            fg_mult,
+            cfg.dlss5_fg_lite,
+            u64::from(GPU_VRAM_MB.load(Ordering::Acquire)),
+        );
         Self {
             enabled: cfg.dlss5_enabled,
             capture_mode: cfg.dlss5_capture_mode,
@@ -415,14 +443,10 @@ impl NeuralParams {
             local_structure_pct: cfg.dlss5_local_structure_pct.min(200),
             skin_structure_pct: cfg.dlss5_skin_structure_pct.clamp(-100, 250),
             work_scale_pct: cfg.dlss5_work_scale_pct.clamp(50, 100),
-            nr_interval: cfg.dlss5_nr_interval.clamp(1, 3),
+            nr_interval,
             stabilizer: cfg.dlss5_stabilizer,
-            fg_mult: if cfg.dlss5_fg_mult >= 2 {
-                cfg.dlss5_fg_mult.clamp(2, 6)
-            } else {
-                0
-            },
-            fg_lite: cfg.dlss5_fg_lite,
+            fg_mult,
+            fg_lite,
             split_pct: cfg.dlss5_split_pct.min(90),
             hdr_mode: cfg.dlss5_hdr_mode,
             arch_spoof,
@@ -476,6 +500,56 @@ impl NeuralParams {
             },
             full_w: if nr_small { full_w } else { 0 },
             full_h: if nr_small { full_h } else { 0 },
+        }
+    }
+}
+
+pub const WORKER_COLD_START_ACK_TIMEOUT_SECS: u64 = 60;
+pub const RNSZ_DEBOUNCE_MS: u64 = 700;
+pub const OVERLAY_POST_OPEN_GRACE_MS: u64 = 3000;
+pub const OVERLAY_UNFOCUSED_SUSPEND_MS: u64 = 4000;
+
+/// Rejects invalid zero/tiny full-frame dimensions before sending `RNSZ` to `nvngx.dll`.
+pub fn validate_rnsz_full_size(full_w: u32, full_h: u32) -> Result<(u32, u32), String> {
+    if full_w < 64 || full_h < 64 {
+        return Err(format!("RNSZ rejected invalid full size {full_w}x{full_h}"));
+    }
+    Ok((full_w, full_h))
+}
+
+/// Non-blocking settle debouncer so rapid slider steps trigger a single `RNSZ` rebuild.
+#[derive(Clone, Debug, Default)]
+pub struct RnszDebouncer {
+    pending: Option<(u64, Instant)>,
+}
+
+impl RnszDebouncer {
+    pub fn new() -> Self {
+        Self { pending: None }
+    }
+
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn should_apply(&mut self, needs_rnsz: bool, generation: u64, now: Instant) -> bool {
+        if !needs_rnsz {
+            self.pending = None;
+            return false;
+        }
+        match self.pending {
+            Some((g, t0)) if g == generation => {
+                if now.duration_since(t0) >= Duration::from_millis(RNSZ_DEBOUNCE_MS) {
+                    self.pending = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.pending = Some((generation, now));
+                false
+            }
         }
     }
 }
@@ -546,6 +620,7 @@ static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
 static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
 static GPU_NEEDS_ARCH_SPOOF: AtomicBool = AtomicBool::new(false);
 static GPU_NON_NVIDIA: AtomicBool = AtomicBool::new(false);
+static GPU_VRAM_MB: AtomicU32 = AtomicU32::new(0);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
@@ -734,7 +809,8 @@ pub fn report_gpu_arch(hw: &HardwareProfile) {
     let prev_nv = GPU_NON_NVIDIA.swap(non_nv, Ordering::AcqRel);
     let need = hw.needs_dlss5_arch_spoof();
     let prev = GPU_NEEDS_ARCH_SPOOF.swap(need, Ordering::AcqRel);
-    if prev != need || prev_nv != non_nv {
+    let prev_vram = GPU_VRAM_MB.swap(hw.vram_mb, Ordering::AcqRel);
+    if prev != need || prev_nv != non_nv || prev_vram != hw.vram_mb {
         ctl().1.notify_all();
     }
 }
@@ -840,13 +916,13 @@ mod win_impl {
     use windows_sys::Win32::System::Memory::{CreateFileMappingA, PAGE_READWRITE};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
+        GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindow, IsWindowVisible,
     };
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
@@ -1142,6 +1218,7 @@ mod win_impl {
     /// `launch.ps1:60` `Add-Content` and threw "file is being used by another process" on exit!).
     pub(super) struct IsolatedChild {
         process_handle: HANDLE,
+        pid: u32,
     }
 
     impl IsolatedChild {
@@ -1294,12 +1371,17 @@ mod win_impl {
 
                 let child = Self {
                     process_handle: pi.h_process,
+                    pid: pi.dw_process_id,
                 };
                 let stdin = File::from_raw_handle(stdin_w as *mut c_void);
                 let stdout = File::from_raw_handle(stdout_r as *mut c_void);
                 let stderr = File::from_raw_handle(stderr_r as *mut c_void);
                 Ok((child, stdin, stdout, stderr))
             }
+        }
+
+        pub fn pid(&self) -> u32 {
+            self.pid
         }
 
         pub fn raw_handle(&self) -> HANDLE {
@@ -1716,21 +1798,38 @@ mod win_impl {
         }
     }
 
-    fn is_larp_foreground_and_visible(hwnd: HWND) -> bool {
+    /// Returns `(foreground_ok, is_minimized)` so transient focus handoffs to the game/worker
+    /// or 1-frame NULL foreground transitions do not tear down `WNDO` + `DDA1`.
+    fn is_larp_foreground_and_visible(hwnd: HWND, worker_pid: u32) -> (bool, bool) {
         if hwnd.is_null() {
-            return false;
+            return (false, false);
         }
         unsafe {
-            if IsWindow(hwnd) == 0 || IsIconic(hwnd) != 0 {
-                return false;
+            if IsWindow(hwnd) == 0 {
+                return (false, false);
+            }
+            if IsIconic(hwnd) != 0 {
+                return (false, true);
             }
             let fg = GetForegroundWindow();
             if fg.is_null() {
-                return false;
+                return (IsWindowVisible(hwnd) != 0, false);
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(fg, &mut pid);
-            pid == GetCurrentProcessId()
+            let self_pid = GetCurrentProcessId();
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            if fg_pid == self_pid || (worker_pid != 0 && fg_pid == worker_pid) {
+                return (true, false);
+            }
+            let root = GetAncestor(fg, GA_ROOTOWNER);
+            if !root.is_null() && root != fg {
+                let mut root_pid = 0u32;
+                GetWindowThreadProcessId(root, &mut root_pid);
+                if root_pid == self_pid || (worker_pid != 0 && root_pid == worker_pid) {
+                    return (true, false);
+                }
+            }
+            (false, false)
         }
     }
 
@@ -1771,9 +1870,11 @@ mod win_impl {
             let (work_w, work_h) = compute_work_size(init_w, init_h, params.work_scale_pct);
             let nr_small = work_w < init_w || work_h < init_h;
 
+            // Note: Do NOT pass game HWND in NS_HUD_HWND — nvngx.dll hides the overlay below
+            // NS_HUD_HWND in Z-order (it is intended only for an external control-panel window).
             let mut env_overrides: Vec<(&str, Option<String>)> = vec![
                 ("NS_GPU", Some("0".into())),
-                ("NS_GPU_PRIORITY", Some("above_normal".into())),
+                ("NS_GPU_PRIORITY", Some("normal".into())),
                 ("NS_MOTION_BACKEND", Some("nvofa".into())),
                 ("NS_NR_SMALL", Some(if nr_small { "1" } else { "0" }.into())),
                 ("NS_NR_RESIDUAL", Some("1".into())),
@@ -1804,7 +1905,7 @@ mod win_impl {
                 "--live",
                 runtime_dir,
                 &env_overrides,
-                CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
+                CREATE_NO_WINDOW,
                 true,
             )
             .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
@@ -1812,18 +1913,43 @@ mod win_impl {
             let rx = spawn_stdout_reader(stdout);
             spawn_stderr_drain(stderr);
 
+            let terminate_failed_child = |c: &mut IsolatedChild| {
+                let dead_pid = c.pid();
+                c.kill();
+                let _ = c.wait_timeout(2000);
+                crate::config::append_boost_log(&format!(
+                    "[DLSS5] Terminated failed/timed-out worker pid={dead_pid} before retry"
+                ));
+            };
+
             let hdr = params.build_header(VIDEO_MAGIC_EXT, work_w, work_h, init_w, init_h, warmup);
-            stdin
+            if let Err(e) = stdin
                 .write_all(as_bytes(&hdr))
                 .and_then(|_| stdin.flush())
-                .map_err(|e| format!("Failed sending D5V3 header: {e}"))?;
+            {
+                drop(stdin);
+                terminate_failed_child(&mut child);
+                return Err(format!("Failed sending D5V3 header: {e}"));
+            }
 
-            // Wait up to 35s for NGX init + CreateFeature(18) -> CACK.
-            let cack = wait_ack(&rx, CREATE_ACK_MAGIC, Duration::from_secs(35))?;
+            // Wait up to 60s for NGX init + CreateFeature(18) -> CACK, killing timed-out children.
+            let cack = match wait_ack(
+                &rx,
+                CREATE_ACK_MAGIC,
+                Duration::from_secs(WORKER_COLD_START_ACK_TIMEOUT_SECS),
+            ) {
+                Ok(ack) => ack,
+                Err(err) => {
+                    drop(stdin);
+                    terminate_failed_child(&mut child);
+                    return Err(err);
+                }
+            };
             if cack.field1 == 0 {
                 let code = cack.field2;
                 let cat = cack.field3;
-                child.kill();
+                drop(stdin);
+                terminate_failed_child(&mut child);
                 return Err(format!(
                     "NGX DLSS 5 CreateFeature refused (0x{code:08X}, cat={cat})"
                 ));
@@ -2018,6 +2144,7 @@ mod win_impl {
             full_h: u32,
             warmup: u32,
         ) -> Result<(), String> {
+            let (full_w, full_h) = validate_rnsz_full_size(full_w, full_h)?;
             let (work_w, work_h) = compute_work_size(full_w, full_h, params.work_scale_pct);
             let cmd = params.build_header(RESIZE_MAGIC, work_w, work_h, full_w, full_h, warmup);
             self.write_all(as_bytes(&cmd))?;
@@ -2450,6 +2577,7 @@ mod win_impl {
             }
 
             let sess_started_at = Instant::now();
+            let mut last_overlay_opened_at = Instant::now();
             let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
             ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
             RUNTIME_ACTIVE_FOR_CLARITY.store(desired.pause_clarity, Ordering::Release);
@@ -2464,6 +2592,8 @@ mod win_impl {
             let mut unfocused_since: Option<Instant> = None;
             let mut pending_resize: Option<((i32, i32), (u32, u32), Instant)> = None;
             let mut last_size_poll = Instant::now();
+            let mut rnsz_debouncer = RnszDebouncer::new();
+            let mut rnsz_invalid_logged = false;
             let mut force_reset = true;
             let mut loop_iter = 0u32;
 
@@ -2522,55 +2652,96 @@ mod win_impl {
                     break;
                 }
 
+                let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
                 if cur.needs_rnsz(&sess.active_params) {
-                    let fw = sess.full_w;
-                    let fh = sess.full_h;
-                    if let Err(err) = sess.reconfigure_rnsz(&cur, fw, fh, 10) {
-                        crate::config::append_boost_log(&format!("[DLSS5] RNSZ error: {err}"));
-                        if is_vodka && !sess.using_dda && sess_started_at.elapsed() < Duration::from_secs(15) {
-                            wgc_fallback_to_dda = true;
+                    if rnsz_debouncer.should_apply(true, cur_gen, Instant::now()) {
+                        let fw = sess.full_w;
+                        let fh = sess.full_h;
+                        if let Err(size_err) = validate_rnsz_full_size(fw, fh) {
+                            if !rnsz_invalid_logged {
+                                rnsz_invalid_logged = true;
+                                crate::config::append_boost_log(&format!(
+                                    "[DLSS5] Skipping RNSZ: {size_err}"
+                                ));
+                            }
+                        } else {
+                            rnsz_invalid_logged = false;
+                            if let Err(err) = sess.reconfigure_rnsz(&cur, fw, fh, 10) {
+                                crate::config::append_boost_log(&format!(
+                                    "[DLSS5] RNSZ error: {err}"
+                                ));
+                                if is_vodka
+                                    && !sess.using_dda
+                                    && sess_started_at.elapsed() < Duration::from_secs(15)
+                                {
+                                    wgc_fallback_to_dda = true;
+                                }
+                                sess.close_gracefully();
+                                clear_live_metrics(EnginePhase::Error);
+                                set_status_text(err);
+                                backoff_until = Some(Instant::now() + Duration::from_secs(4));
+                                break;
+                            }
+                            let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+                            set_status_text(format!(
+                                "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                                sess.full_w, sess.full_h, sess.work_w, sess.work_h, tag
+                            ));
                         }
-                        sess.close_gracefully();
-                        clear_live_metrics(EnginePhase::Error);
-                        set_status_text(err);
-                        backoff_until = Some(Instant::now() + Duration::from_secs(4));
-                        break;
                     }
-                    let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
-                    set_status_text(format!(
-                        "Active {}x{} -> work {}x{} ({} + NVOFA)",
-                        sess.full_w, sess.full_h, sess.work_w, sess.work_h, tag
-                    ));
                 } else {
+                    rnsz_debouncer.reset();
+                    rnsz_invalid_logged = false;
                     sess.active_params = cur.clone();
                 }
 
-                // Automatic Alt-Tab / Minimize guard (calm 2s debounce avoids Z-ROX/click flicker!):
-                // suspends BOTH overlay & capture at 0% GPU without tearing down NGX!
-                if !is_larp_foreground_and_visible(hwnd) {
-                    let since = *unfocused_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(2000) {
-                        if sess.overlay_open || sess.capture_active {
-                            sess.suspend_for_idle();
-                            pacer.reset();
+                // Automatic Alt-Tab / Minimize guard (3s post-open grace + 4s unfocused debounce):
+                // suspends overlay & capture cleanly at 0% GPU without thrashing on transient focus changes.
+                let (fg_ok, is_minimized) =
+                    is_larp_foreground_and_visible(hwnd, sess.child.pid());
+                if is_minimized {
+                    unfocused_since = None;
+                    if sess.overlay_open || sess.capture_active {
+                        sess.suspend_for_idle();
+                        pacer.reset();
+                    }
+                    ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
+                    NR_FPS_X10.store(0, Ordering::Relaxed);
+                    FG_FPS_X10.store(0, Ordering::Relaxed);
+                    set_status_text("Minimized (Paused — 0% GPU, instant resume)");
+                    std::thread::sleep(Duration::from_millis(60));
+                    continue;
+                } else if !fg_ok {
+                    if last_overlay_opened_at.elapsed()
+                        < Duration::from_millis(OVERLAY_POST_OPEN_GRACE_MS)
+                    {
+                        unfocused_since = None;
+                    } else {
+                        let since = *unfocused_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(OVERLAY_UNFOCUSED_SUSPEND_MS) {
+                            if sess.overlay_open || sess.capture_active {
+                                sess.suspend_for_idle();
+                                pacer.reset();
+                            }
+                            ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
+                            NR_FPS_X10.store(0, Ordering::Relaxed);
+                            FG_FPS_X10.store(0, Ordering::Relaxed);
+                            set_status_text("Alt-Tabbed (Paused — 0% GPU, instant resume)");
+                            std::thread::sleep(Duration::from_millis(60));
+                            continue;
                         }
-                        ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
-                        NR_FPS_X10.store(0, Ordering::Relaxed);
-                        FG_FPS_X10.store(0, Ordering::Relaxed);
-                        set_status_text("Alt-Tabbed (Paused — 0% GPU, instant resume)");
-                        std::thread::sleep(Duration::from_millis(60));
-                        continue;
                     }
                 } else {
                     unfocused_since = None;
                     if !sess.overlay_open || !sess.capture_active {
-                        if let Err(err) = sess.attach_capture_and_overlay(hwnd, cur.capture_mode) {
+                        if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
                             crate::config::append_boost_log(&format!(
                                 "[DLSS5] Overlay resume failed: {err}"
                             ));
                             sess.close_gracefully();
                             break;
                         }
+                        last_overlay_opened_at = Instant::now();
                         sess.reassert_worker_power();
                         pacer.reset();
                         ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
@@ -2646,8 +2817,8 @@ mod win_impl {
                         if (out.ok & OUT_STATUS_FRESH) != 0 {
                             fps_win_frames += 1;
                         } else {
-                            // Still/duplicate frame: yield calmly (8ms WGC, 4ms DDA) so we never spam FRM1!
-                            let idle_ms = if sess.using_dda { 4 } else { 8 };
+                            // Still/duplicate frame: brief yield (1ms DDA, 4ms WGC) avoids cadence jitter.
+                            let idle_ms = if sess.using_dda { 1 } else { 4 };
                             std::thread::sleep(Duration::from_millis(idle_ms));
                         }
                         let dt = fps_win_start.elapsed().as_secs_f32();
@@ -2938,5 +3109,47 @@ mod tests {
         if std::env::var("LARP_BOOST_RUN_LIVE_NR_TEST").ok().as_deref() == Some("1") {
             win_impl::run_headless_cack_smoke_test().expect("headless DLSS 5 CACK handshake");
         }
+    }
+
+    #[test]
+    fn rnsz_debouncer_batches_rapid_slider_steps_and_validates_full_size() {
+        let mut debouncer = RnszDebouncer::new();
+        let t0 = Instant::now();
+
+        // 7 rapid slider steps within 300ms MUST NOT emit intermediate RNSZ rebuilds!
+        for step in 1u64..=7 {
+            let t = t0 + Duration::from_millis(step * 45);
+            assert!(
+                !debouncer.should_apply(true, step, t),
+                "step {step} should remain debounced"
+            );
+        }
+
+        // Just before 700ms quiet window elapses, still debounced.
+        assert!(!debouncer.should_apply(true, 7, t0 + Duration::from_millis(315 + RNSZ_DEBOUNCE_MS - 1)));
+        // At >=700ms of quiet, triggers once and clears pending state.
+        assert!(debouncer.should_apply(true, 7, t0 + Duration::from_millis(315 + RNSZ_DEBOUNCE_MS)));
+        // Clearing needs_rnsz keeps pending empty.
+        assert!(!debouncer.should_apply(false, 8, t0 + Duration::from_millis(1200)));
+
+        // WGC full 0x0 guard checks.
+        assert!(validate_rnsz_full_size(0, 0).is_err());
+        assert!(validate_rnsz_full_size(2560, 0).is_err());
+        assert!(validate_rnsz_full_size(0, 1440).is_err());
+        assert!(validate_rnsz_full_size(32, 32).is_err());
+        assert_eq!(validate_rnsz_full_size(2560, 1440).unwrap(), (2560, 1440));
+
+        // Timeout & overlay grace constants.
+        assert_eq!(WORKER_COLD_START_ACK_TIMEOUT_SECS, 60);
+        assert!(OVERLAY_UNFOCUSED_SUSPEND_MS >= 4000);
+        assert!(OVERLAY_POST_OPEN_GRACE_MS >= 3000);
+    }
+
+    #[test]
+    fn dlss5_fg_pacing_lifts_interval_and_lite_for_16gb_gpus() {
+        assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 16_050), (2, true));
+        assert_eq!(effective_dlss5_fg_pacing(3, 4, false, 16_384), (3, true));
+        assert_eq!(effective_dlss5_fg_pacing(1, 0, false, 16_050), (1, false));
+        assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 24_576), (1, false));
     }
 }
