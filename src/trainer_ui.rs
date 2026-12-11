@@ -2946,6 +2946,16 @@ pub fn build_trainer_items(
                 "Control atmosphere, time-scale, sea level, traffic, and world state.",
             ));
 
+            rows.push(MenuItem::submenu_badge(
+                "Picture & Visual Settings",
+                SubmenuId::TrainerPicture,
+                "LIVE",
+                true,
+                ApplyMode::LiveInstant,
+                "No Blur, Sharpening, De-Haze, Brightness, Contrast, Vibrance & Anti-Vignette",
+                "Real-time DX12 visual studio (SDR/HDR10) with live Before/After split — works on Darner, Victory, Foxhunter, Vodka & Larp!",
+            ));
+
             rows.push(MenuItem::submenu(
                 "Bodyguards & NPCs",
                 SubmenuId::TrainerPeds,

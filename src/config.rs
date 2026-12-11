@@ -602,7 +602,7 @@ impl UpscalerChoiceMode {
     }
 }
 
-/// LarpCity Frame Generator backend selection (`LARP_FRAME_GENERATOR`).
+/// LarpCity / VODKA Frame Generator backend selection (`LARP_FRAME_GENERATOR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameGeneratorChoiceMode {
     Auto = 0,
@@ -610,6 +610,7 @@ pub enum FrameGeneratorChoiceMode {
     Mvfg = 2,
     Ditto = 3,
     Dlss = 4,
+    Xess = 5,
 }
 
 impl FrameGeneratorChoiceMode {
@@ -620,6 +621,7 @@ impl FrameGeneratorChoiceMode {
             Self::Mvfg => "Larp MVFG (Any GPU)",
             Self::Ditto => "DittoSR FG",
             Self::Dlss => "NVIDIA DLSS-G",
+            Self::Xess => "Intel XeSS 3 FG",
         }
     }
 
@@ -630,6 +632,7 @@ impl FrameGeneratorChoiceMode {
             Self::Mvfg => Some("mvfg"),
             Self::Ditto => Some("ditto"),
             Self::Dlss => Some("dlss"),
+            Self::Xess => Some("xess"),
         }
     }
 
@@ -643,15 +646,23 @@ impl FrameGeneratorChoiceMode {
             "mvfg" | "3" => Self::Mvfg,
             "ditto" | "dittosr" | "4" => Self::Ditto,
             "dlss" | "dlssg" | "1" => Self::Dlss,
+            "xess" | "xefg" | "5" => Self::Xess,
             _ => Self::Auto,
         }
     }
 
     pub fn next_for_vendor(self, delta: i32, supports_dlss_fg: bool) -> Self {
         let opts: &[Self] = if supports_dlss_fg {
-            &[Self::Auto, Self::Dlss, Self::Fsr, Self::Mvfg, Self::Ditto]
+            &[
+                Self::Auto,
+                Self::Dlss,
+                Self::Xess,
+                Self::Fsr,
+                Self::Mvfg,
+                Self::Ditto,
+            ]
         } else {
-            &[Self::Auto, Self::Fsr, Self::Mvfg, Self::Ditto]
+            &[Self::Auto, Self::Xess, Self::Fsr, Self::Mvfg, Self::Ditto]
         };
         let pos = opts.iter().position(|&x| x == self).unwrap_or(0) as i32;
         opts[(pos + delta).rem_euclid(opts.len() as i32) as usize]
@@ -1130,6 +1141,255 @@ impl NeuralClarityMode {
             // contact shadows (restrained shadow lift so shadows stay rich, zero haze!).
             Self::RtRealism => Some([0.54, 0.48, 0.045, 0.18]),
         }
+    }
+}
+
+/// Curated live DX12 Picture & Visual presets (works across SDR, HDR10 & scRGB on ALL PC ports,
+/// in both Full Booster mode and `[F4]` Trainer-Only mode!).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PicturePreset {
+    Off = 0,
+    Natural = 1,
+    CrispNoBlur = 2,
+    VividLeonida = 3,
+    CinemaHdr = 4,
+    NightClarity = 5,
+    Custom = 6,
+}
+
+impl PicturePreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Vanilla)",
+            Self::Natural => "Natural",
+            Self::CrispNoBlur => "No Blur + Sharp",
+            Self::VividLeonida => "Vivid Leonida",
+            Self::CinemaHdr => "Cinema HDR",
+            Self::NightClarity => "Night Clarity",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Natural,
+            2 => Self::CrispNoBlur,
+            3 => Self::VividLeonida,
+            4 => Self::CinemaHdr,
+            5 => Self::NightClarity,
+            6 => Self::Custom,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "natural" => Self::Natural,
+            "2" | "crisp" | "noblur" | "crispnoblur" | "no blur + sharp" => Self::CrispNoBlur,
+            "3" | "vivid" | "vividleonida" | "vivid leonida" => Self::VividLeonida,
+            "4" | "cinema" | "cinemahdr" | "cinema hdr" => Self::CinemaHdr,
+            "5" | "night" | "nightclarity" | "night clarity" => Self::NightClarity,
+            "6" | "custom" => Self::Custom,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn next_selectable(self, delta: i32) -> Self {
+        let base = if self == Self::Custom { 0i32 } else { self as i32 };
+        Self::from_u8((base + delta).rem_euclid(6) as u8)
+    }
+}
+
+/// Real-time DX12 Picture & Visual Settings (0 restart, 0.00ms GPU cost when neutral!).
+/// Runs identically across SDR, HDR10 (PQ Rec.2020), and scRGB (FP16) on Larp, Darner,
+/// Victory, Foxhunter, Vodka, Clancy, and all DX12 GTA VI PC ports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureSettings {
+    pub preset: PicturePreset,
+    /// Static Luma-Only RCAS sharpening (`0..=100`, zero chroma halos).
+    pub sharpen_pct: u8,
+    /// Wide 2px micro-contrast / De-Blur detail recovery (`0..=100`).
+    pub clarity_pct: u8,
+    /// Atmospheric De-Haze / milky fog clearer (`0..=100`).
+    pub dehaze_pct: u8,
+    /// Highlight-protected exposure / brightness (`-30..=30`).
+    pub brightness_pct: i8,
+    /// Perceptual S-curve contrast (`-30..=40`).
+    pub contrast_pct: i8,
+    /// Gamma curve percentage (`70..=140`, `100` = neutral `1.00`).
+    pub gamma_pct: u8,
+    /// Skin-safe perceptual vibrance (`-40..=60`).
+    pub vibrance_pct: i8,
+    /// Master color saturation (`-50..=50`).
+    pub saturation_pct: i8,
+    /// Color temperature / warmth (`-30..=30`, negative cool cyan, positive Vice gold).
+    pub temperature_pct: i8,
+    /// Shadow lift / deep black anchor (`-20..=40`).
+    pub shadow_lift_pct: i8,
+    /// Vignette (`-40..=50`; negative removes dark screen-edge vignette, positive adds Cinema vignette).
+    pub vignette_pct: i8,
+    /// Live 50% Before / After split-screen wipe preview.
+    pub split_compare: bool,
+}
+
+impl Default for PictureSettings {
+    fn default() -> Self {
+        Self::from_preset(PicturePreset::Off)
+    }
+}
+
+impl PictureSettings {
+    pub const fn from_preset(preset: PicturePreset) -> Self {
+        match preset {
+            PicturePreset::Off | PicturePreset::Custom => Self {
+                preset,
+                sharpen_pct: 0,
+                clarity_pct: 0,
+                dehaze_pct: 0,
+                brightness_pct: 0,
+                contrast_pct: 0,
+                gamma_pct: 100,
+                vibrance_pct: 0,
+                saturation_pct: 0,
+                temperature_pct: 0,
+                shadow_lift_pct: 0,
+                vignette_pct: 0,
+                split_compare: false,
+            },
+            PicturePreset::Natural => Self {
+                preset,
+                sharpen_pct: 30,
+                clarity_pct: 20,
+                dehaze_pct: 10,
+                brightness_pct: 0,
+                contrast_pct: 4,
+                gamma_pct: 100,
+                vibrance_pct: 12,
+                saturation_pct: 0,
+                temperature_pct: 0,
+                shadow_lift_pct: 5,
+                vignette_pct: 0,
+                split_compare: false,
+            },
+            PicturePreset::CrispNoBlur => Self {
+                preset,
+                sharpen_pct: 60,
+                clarity_pct: 45,
+                dehaze_pct: 20,
+                brightness_pct: 0,
+                contrast_pct: 6,
+                gamma_pct: 100,
+                vibrance_pct: 10,
+                saturation_pct: 0,
+                temperature_pct: 0,
+                shadow_lift_pct: 4,
+                vignette_pct: -15,
+                split_compare: false,
+            },
+            PicturePreset::VividLeonida => Self {
+                preset,
+                sharpen_pct: 40,
+                clarity_pct: 30,
+                dehaze_pct: 20,
+                brightness_pct: 2,
+                contrast_pct: 10,
+                gamma_pct: 100,
+                vibrance_pct: 28,
+                saturation_pct: 8,
+                temperature_pct: 8,
+                shadow_lift_pct: 5,
+                vignette_pct: -10,
+                split_compare: false,
+            },
+            PicturePreset::CinemaHdr => Self {
+                preset,
+                sharpen_pct: 35,
+                clarity_pct: 35,
+                dehaze_pct: 15,
+                brightness_pct: 0,
+                contrast_pct: 14,
+                gamma_pct: 95,
+                vibrance_pct: 16,
+                saturation_pct: 0,
+                temperature_pct: 6,
+                shadow_lift_pct: -6,
+                vignette_pct: 12,
+                split_compare: false,
+            },
+            PicturePreset::NightClarity => Self {
+                preset,
+                sharpen_pct: 45,
+                clarity_pct: 35,
+                dehaze_pct: 25,
+                brightness_pct: 8,
+                contrast_pct: 6,
+                gamma_pct: 110,
+                vibrance_pct: 14,
+                saturation_pct: 0,
+                temperature_pct: 0,
+                shadow_lift_pct: 22,
+                vignette_pct: -20,
+                split_compare: false,
+            },
+        }
+    }
+
+    pub fn apply_preset(&mut self, preset: PicturePreset) {
+        let keep_split = self.split_compare;
+        *self = Self::from_preset(preset);
+        self.split_compare = if preset == PicturePreset::Off {
+            false
+        } else {
+            keep_split
+        };
+    }
+
+    pub fn clamp_all(&mut self) {
+        self.sharpen_pct = self.sharpen_pct.min(100);
+        self.clarity_pct = self.clarity_pct.min(100);
+        self.dehaze_pct = self.dehaze_pct.min(100);
+        self.brightness_pct = self.brightness_pct.clamp(-30, 30);
+        self.contrast_pct = self.contrast_pct.clamp(-30, 40);
+        self.gamma_pct = self.gamma_pct.clamp(70, 140);
+        self.vibrance_pct = self.vibrance_pct.clamp(-40, 60);
+        self.saturation_pct = self.saturation_pct.clamp(-50, 50);
+        self.temperature_pct = self.temperature_pct.clamp(-30, 30);
+        self.shadow_lift_pct = self.shadow_lift_pct.clamp(-20, 40);
+        self.vignette_pct = self.vignette_pct.clamp(-40, 50);
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.sharpen_pct == 0
+            && self.clarity_pct == 0
+            && self.dehaze_pct == 0
+            && self.brightness_pct == 0
+            && self.contrast_pct == 0
+            && self.gamma_pct == 100
+            && self.vibrance_pct == 0
+            && self.saturation_pct == 0
+            && self.temperature_pct == 0
+            && self.shadow_lift_pct == 0
+            && self.vignette_pct == 0
+    }
+
+    /// Converts live picture settings into the 12-float HLSL constant buffer layout:
+    /// `[sharpen, clarity, shadow_lift, vibrance, brightness, contrast, gamma, saturation,
+    ///   temperature, dehaze, vignette, split_x]`.
+    pub fn to_shader_params(&self) -> [f32; 12] {
+        [
+            (self.sharpen_pct as f32) * 0.01,
+            (self.clarity_pct as f32) * 0.006,
+            (self.shadow_lift_pct as f32) * 0.0045,
+            (self.vibrance_pct as f32) * 0.01,
+            (self.brightness_pct as f32) * 0.01,
+            (self.contrast_pct as f32) * 0.01,
+            (self.gamma_pct as f32) * 0.01,
+            (self.saturation_pct as f32) * 0.01,
+            (self.temperature_pct as f32) * 0.01,
+            (self.dehaze_pct as f32) * 0.01,
+            (self.vignette_pct as f32) * 0.01,
+            if self.split_compare { 0.5 } else { 0.0 },
+        ]
     }
 }
 
@@ -1623,6 +1883,21 @@ impl F10PictureTarget {
         }
     }
 
+    pub fn target_resolution(self) -> Option<&'static str> {
+        match self {
+            Self::KeepUserCurrent => None,
+            Self::SeriesS1080Quality2xFg | Self::SeriesX1080Quality2xFg => Some("1920x1080"),
+            Self::SeriesS1440Quality2xFg
+            | Self::SeriesX1440Quality2xFg
+            | Self::SeriesX1440Balanced3xFg
+            | Self::SeriesX1440MaxRtDlss5
+            | Self::SeriesS1440MaxRtDlss5 => Some("2560x1440"),
+            Self::SeriesX4kQuality3xFg
+            | Self::SeriesX4kMaxRtDlss5
+            | Self::SeriesS4kMaxRtDlss5 => Some("3840x2160"),
+        }
+    }
+
     /// True whenever this F10 picture profile enables Larp's native F10 Frame Generation (`2x`..`4x`).
     pub fn enables_larp_fg(self) -> bool {
         self != Self::KeepUserCurrent
@@ -1634,7 +1909,9 @@ impl F10PictureTarget {
             return None;
         }
         let fg_max = if cfg.frame_generator_choice == FrameGeneratorChoiceMode::Fsr
-            || (!hw.supports_dlss_fg() && cfg.frame_generator_choice == FrameGeneratorChoiceMode::Auto)
+            || (cfg.frame_generator_choice == FrameGeneratorChoiceMode::Xess && !hw.is_intel)
+            || (!hw.supports_dlss_fg()
+                && cfg.frame_generator_choice == FrameGeneratorChoiceMode::Auto)
         {
             2
         } else {
@@ -2696,6 +2973,10 @@ pub struct BoostConfig {
 
     // --- Visuals, DLSS, HDR & QoL ---
     pub neural_clarity: NeuralClarityMode,
+    /// Live DX12 Picture & Visual Settings (No Blur, Sharpness, De-Haze, Brightness, Contrast,
+    /// Gamma, Vibrance, Saturation, Warmth, Shadow Lift, Anti-Vignette & Split Compare — works in
+    /// both Full Booster AND `[F4]` Trainer-Only across ALL GTA VI PC ports!).
+    pub picture: PictureSettings,
     /// OptiScaler v10-style Motion-Adaptive Luma RCAS + F10 anti-blur (disables double TAA,
     /// caps residual motion blur/vignette/film grain, and sharpens ONLY during RS/mouse pans -> 0.00ms idle!).
     pub rs_anti_blur: bool,
@@ -2748,6 +3029,54 @@ pub struct BoostConfig {
     pub dlss5_hdr_mode: Dlss5HdrMode,  // Auto-Match Larp SwapChain HDR10/SDR
     pub dlss5_arch_spoof: Dlss5ArchSpoofMode, // Auto = NS_ARCH_SPOOF=1 on RTX 40/30, 0 on RTX 50 Blackwell
     pub dlss5_pause_clarity: bool,     // Auto-pause HLSL Clarity while real DLSS 5 NR runs
+
+    // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
+    pub vodka_ray_reconstruction: bool,
+    pub vodka_sharpener: VodkaSharpenerMode,
+    pub vodka_async_compute: bool,
+    pub vodka_vsync: bool,
+    pub vodka_hide_pipeline_banner: bool,
+    pub vodka_draw_scale_pct: u32,
+    pub vodka_crowd_density_pct: u32,
+    pub vodka_traffic_density_pct: u32,
+}
+
+/// VODKA `upscaler_sharpener` selection (`rcas` clean anti-ringing vs `cas` micro-contrast).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VodkaSharpenerMode {
+    Rcas = 0,
+    Cas = 1,
+}
+
+impl VodkaSharpenerMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Rcas => "AMD RCAS (Clean)",
+            Self::Cas => "AMD CAS (Crisp)",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Rcas => "rcas",
+            Self::Cas => "cas",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("cas") || s.trim() == "1" {
+            Self::Cas
+        } else {
+            Self::Rcas
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Rcas => Self::Cas,
+            Self::Cas => Self::Rcas,
+        }
+    }
 }
 
 impl Default for BoostConfig {
@@ -2834,6 +3163,7 @@ impl BoostConfig {
             memory_orphans: false,
 
             neural_clarity: hw.recommended_neural_clarity(),
+            picture: PictureSettings::default(),
             rs_anti_blur: true,
             rs_motion_sharpness_pct: 45,
             dlss_preset: DlssPresetMode::ModelK,
@@ -2882,6 +3212,15 @@ impl BoostConfig {
             dlss5_hdr_mode: Dlss5HdrMode::Auto,
             dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
             dlss5_pause_clarity: true,
+
+            vodka_ray_reconstruction: true,
+            vodka_sharpener: VodkaSharpenerMode::Rcas,
+            vodka_async_compute: true,
+            vodka_vsync: false,
+            vodka_hide_pipeline_banner: false,
+            vodka_draw_scale_pct: 100,
+            vodka_crowd_density_pct: 100,
+            vodka_traffic_density_pct: 100,
         };
         cfg.sanitize_guardrails();
         cfg
@@ -2943,6 +3282,7 @@ impl BoostConfig {
         let keep_fsr_auto_exp = self.fsr_auto_exposure;
         let keep_amd_inline_cp = self.amd_inline_small_copies;
         let keep_weather_fix = self.weather_fix;
+        let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
 
@@ -2981,6 +3321,7 @@ impl BoostConfig {
         self.fsr_auto_exposure = keep_fsr_auto_exp;
         self.amd_inline_small_copies = keep_amd_inline_cp;
         self.weather_fix = keep_weather_fix;
+        self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
@@ -3050,6 +3391,7 @@ impl BoostConfig {
         let keep_wait_spin = self.wait_spin_us;
         let keep_nvapi_cvv = self.nvapi_cvv;
         let keep_weather_fix = self.weather_fix;
+        let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
         let keep_tex_cache = self.texture_at_cache;
@@ -3121,6 +3463,7 @@ impl BoostConfig {
         self.wait_spin_us = keep_wait_spin;
         self.nvapi_cvv = keep_nvapi_cvv;
         self.weather_fix = keep_weather_fix;
+        self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.texture_at_cache = keep_tex_cache;
@@ -3151,6 +3494,11 @@ impl BoostConfig {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
                 self.neural_clarity = hw.recommended_neural_clarity();
+                self.vodka_ray_reconstruction = true;
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::MaxFpsSeriesS => {
                 self.f10_picture_target = if hw.vram_mb == 0 || hw.vram_mb >= 12_000 {
@@ -3163,6 +3511,10 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 85;
+                self.vodka_crowd_density_pct = 75;
+                self.vodka_traffic_density_pct = 75;
             }
             SmartPreset::SeriesXBalanced => {
                 self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
@@ -3170,6 +3522,11 @@ impl BoostConfig {
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
+                self.vodka_ray_reconstruction = true;
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::MaxRtDlss5CitySafe
             | SmartPreset::MaxRtSeriesS2k
@@ -3206,6 +3563,11 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
+                self.vodka_ray_reconstruction = true;
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::MaxVisualsRt => {
                 self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
@@ -3226,6 +3588,11 @@ impl BoostConfig {
                 };
                 self.rs_anti_blur = true;
                 self.dlss_preset = DlssPresetMode::ModelK;
+                self.vodka_ray_reconstruction = true;
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
@@ -3235,6 +3602,10 @@ impl BoostConfig {
                 self.kept_mips_mb = 512;
                 self.dstorage_staging_mb = 32;
                 self.neural_clarity = hw.recommended_neural_clarity();
+                self.vodka_async_compute = true;
+                self.vodka_draw_scale_pct = 85;
+                self.vodka_crowd_density_pct = 75;
+                self.vodka_traffic_density_pct = 75;
             }
             SmartPreset::StockClean => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
@@ -3266,6 +3637,7 @@ impl BoostConfig {
                 self.amd_crash_shield = false;
                 self.memory_orphans = false;
                 self.neural_clarity = NeuralClarityMode::Off;
+                self.picture = PictureSettings::default();
                 self.rs_anti_blur = false;
                 self.rs_motion_sharpness_pct = 45;
                 self.dlss_preset = DlssPresetMode::Auto;
@@ -3305,6 +3677,14 @@ impl BoostConfig {
                 self.dlss5_enabled = false;
                 self.dlss5_fg_mult = 0;
                 self.dlss5_split_pct = 0;
+                self.vodka_ray_reconstruction = true;
+                self.vodka_sharpener = VodkaSharpenerMode::Rcas;
+                self.vodka_async_compute = true;
+                self.vodka_vsync = false;
+                self.vodka_hide_pipeline_banner = false;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
         }
         // Whenever a preset enables Larp native F10 Frame Gen (e.g. Series X Max RT 4x FG,
@@ -3349,6 +3729,7 @@ impl BoostConfig {
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
         self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
         self.wait_spin_us = self.wait_spin_us.min(500);
+        self.picture.clamp_all();
         self.rs_motion_sharpness_pct = self.rs_motion_sharpness_pct.min(100);
         self.dstorage_staging_mb = self.dstorage_staging_mb.clamp(16, 512);
         self.dstorage_workers = self.dstorage_workers.min(32);
@@ -3384,6 +3765,9 @@ impl BoostConfig {
             self.dlss5_fg_mult = self.dlss5_fg_mult.clamp(2, 6);
         }
         self.dlss5_split_pct = self.dlss5_split_pct.min(90);
+        self.vodka_draw_scale_pct = self.vodka_draw_scale_pct.clamp(50, 100);
+        self.vodka_crowd_density_pct = self.vodka_crowd_density_pct.clamp(50, 100);
+        self.vodka_traffic_density_pct = self.vodka_traffic_density_pct.clamp(50, 100);
     }
 
     pub fn load(dir: &Path, hw: &HardwareProfile) -> Self {
@@ -3624,6 +4008,59 @@ impl BoostConfig {
         }
         cfg.dlss5_pause_clarity = get_bool("dlss5_pause_clarity", cfg.dlss5_pause_clarity);
 
+        if let Some(v) = map.get("pic_preset") {
+            cfg.picture.apply_preset(PicturePreset::from_str(v));
+        }
+        if let Some(v) = map.get("pic_sharpen_pct").and_then(|s| s.parse::<u8>().ok()) {
+            cfg.picture.sharpen_pct = v;
+        }
+        if let Some(v) = map.get("pic_clarity_pct").and_then(|s| s.parse::<u8>().ok()) {
+            cfg.picture.clarity_pct = v;
+        }
+        if let Some(v) = map.get("pic_dehaze_pct").and_then(|s| s.parse::<u8>().ok()) {
+            cfg.picture.dehaze_pct = v;
+        }
+        if let Some(v) = map.get("pic_brightness_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.brightness_pct = v;
+        }
+        if let Some(v) = map.get("pic_contrast_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.contrast_pct = v;
+        }
+        if let Some(v) = map.get("pic_gamma_pct").and_then(|s| s.parse::<u8>().ok()) {
+            cfg.picture.gamma_pct = v;
+        }
+        if let Some(v) = map.get("pic_vibrance_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.vibrance_pct = v;
+        }
+        if let Some(v) = map.get("pic_saturation_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.saturation_pct = v;
+        }
+        if let Some(v) = map.get("pic_temperature_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.temperature_pct = v;
+        }
+        if let Some(v) = map.get("pic_shadow_lift_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.shadow_lift_pct = v;
+        }
+        if let Some(v) = map.get("pic_vignette_pct").and_then(|s| s.parse::<i8>().ok()) {
+            cfg.picture.vignette_pct = v;
+        }
+        cfg.picture.split_compare = get_bool("pic_split_compare", cfg.picture.split_compare);
+
+        cfg.vodka_ray_reconstruction =
+            get_bool("vodka_ray_reconstruction", cfg.vodka_ray_reconstruction);
+        if let Some(v) = map.get("vodka_sharpener") {
+            cfg.vodka_sharpener = VodkaSharpenerMode::from_str(v);
+        }
+        cfg.vodka_async_compute = get_bool("vodka_async_compute", cfg.vodka_async_compute);
+        cfg.vodka_vsync = get_bool("vodka_vsync", cfg.vodka_vsync);
+        cfg.vodka_hide_pipeline_banner =
+            get_bool("vodka_hide_pipeline_banner", cfg.vodka_hide_pipeline_banner);
+        cfg.vodka_draw_scale_pct = get_u32("vodka_draw_scale_pct", cfg.vodka_draw_scale_pct);
+        cfg.vodka_crowd_density_pct =
+            get_u32("vodka_crowd_density_pct", cfg.vodka_crowd_density_pct);
+        cfg.vodka_traffic_density_pct =
+            get_u32("vodka_traffic_density_pct", cfg.vodka_traffic_density_pct);
+
         cfg.sanitize_guardrails();
         cfg
     }
@@ -3756,7 +4193,32 @@ impl BoostConfig {
              dlss5_split_pct={}\r\n\
              dlss5_hdr_mode={}\r\n\
              dlss5_arch_spoof={}\r\n\
-             dlss5_pause_clarity={}\r\n",
+             dlss5_pause_clarity={}\r\n\
+             \r\n\
+             [PictureSettings]\r\n\
+             pic_preset={}\r\n\
+             pic_sharpen_pct={}\r\n\
+             pic_clarity_pct={}\r\n\
+             pic_dehaze_pct={}\r\n\
+             pic_brightness_pct={}\r\n\
+             pic_contrast_pct={}\r\n\
+             pic_gamma_pct={}\r\n\
+             pic_vibrance_pct={}\r\n\
+             pic_saturation_pct={}\r\n\
+             pic_temperature_pct={}\r\n\
+             pic_shadow_lift_pct={}\r\n\
+             pic_vignette_pct={}\r\n\
+             pic_split_compare={}\r\n\
+             \r\n\
+             [VodkaSettings]\r\n\
+             vodka_ray_reconstruction={}\r\n\
+             vodka_sharpener={}\r\n\
+             vodka_async_compute={}\r\n\
+             vodka_vsync={}\r\n\
+             vodka_hide_pipeline_banner={}\r\n\
+             vodka_draw_scale_pct={}\r\n\
+             vodka_crowd_density_pct={}\r\n\
+             vodka_traffic_density_pct={}\r\n",
             env!("CARGO_PKG_VERSION"),
             self.auto_tuned_gpu,
             self.auto_tuned_vram_mb,
@@ -3867,6 +4329,27 @@ impl BoostConfig {
             self.dlss5_hdr_mode.ini_val(),
             self.dlss5_arch_spoof.ini_val(),
             b_u8(self.dlss5_pause_clarity),
+            self.picture.preset as u8,
+            self.picture.sharpen_pct,
+            self.picture.clarity_pct,
+            self.picture.dehaze_pct,
+            self.picture.brightness_pct,
+            self.picture.contrast_pct,
+            self.picture.gamma_pct,
+            self.picture.vibrance_pct,
+            self.picture.saturation_pct,
+            self.picture.temperature_pct,
+            self.picture.shadow_lift_pct,
+            self.picture.vignette_pct,
+            b_u8(self.picture.split_compare),
+            b_u8(self.vodka_ray_reconstruction),
+            self.vodka_sharpener.ini_val(),
+            b_u8(self.vodka_async_compute),
+            b_u8(self.vodka_vsync),
+            b_u8(self.vodka_hide_pipeline_banner),
+            self.vodka_draw_scale_pct,
+            self.vodka_crowd_density_pct,
+            self.vodka_traffic_density_pct,
         )
     }
 

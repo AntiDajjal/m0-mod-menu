@@ -35,6 +35,13 @@ pub fn latest_report() -> InjectionReport {
     report_lock().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+pub fn is_vodka_process() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .is_some_and(|n| n.contains("vodka"))
+}
+
 pub fn is_larp_process() -> bool {
     if std::env::var_os("LARP_GAME_DIR").is_some()
         || std::env::var_os("LARP_DATA_DIR").is_some()
@@ -46,7 +53,43 @@ pub fn is_larp_process() -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
-        .is_some_and(|n| n.contains("larp"))
+        .is_some_and(|n| n.contains("larp") || n.contains("vodka"))
+}
+
+/// Keys owned by `vodka-launcher.exe` (`MANAGED_LARP_ENV_KEYS`). M0 preserves values already
+/// supplied by the VODKA launcher instead of overwriting or stripping them at runtime.
+const VODKA_LAUNCHER_MANAGED_KEYS: &[&str] = &[
+    "LARP_GAME_DIR",
+    "LARP_DATA_DIR",
+    "LARP_CACHE_DIR",
+    "LARP_SHADER_REPLACE",
+    "LARP_DLSS_PATH",
+    "LARP_FSR_PATH",
+    "LARP_XESS_PATH",
+    "LARP_STREAMLINE_DIR",
+    "LARP_MFG_UNLOCKER",
+    "LARP_OVERLAY_THEME",
+    "LARP_DLSS_PRESET",
+    "LARP_SUBRENDER_WORKERS",
+    "LARP_LAZY_PIPELINES",
+    "LARP_ULTRAWIDE",
+    "LARP_NO_TEARING",
+    "LARP_VSYNC",
+    "LARP_ASYNC_COMPUTE",
+    "LARP_HIDE_PIPELINE_BANNER",
+    "LARP_RT",
+    "LARP_PERF_OVERLAY",
+    "LARP_WEATHER_FIX",
+    "LARP_MIP_BIAS",
+    "LARP_KEPT_MIPS_MB",
+    "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DS_TRIGGERS",
+];
+
+fn is_vodka_launcher_managed_key(key: &str) -> bool {
+    VODKA_LAUNCHER_MANAGED_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
 }
 
 /// Detects the current console tier (`series-x` or `series-s`) from `larp.exe`'s CLI args.
@@ -85,10 +128,30 @@ pub fn resolve_larp_settings_ini_path() -> PathBuf {
             return PathBuf::from(t).join("7952987A").join("settings.ini");
         }
     }
-    resolve_larp_root()
+    let portable = resolve_larp_root()
         .join("data")
         .join("7952987A")
-        .join("settings.ini")
+        .join("settings.ini");
+    if is_vodka_process() && !portable.is_file() {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let vodka_appdata = PathBuf::from(appdata)
+                .join("app.skuza.vodka")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini");
+            if vodka_appdata.is_file() {
+                return vodka_appdata;
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("larp")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini");
+        }
+    }
+    portable
 }
 
 /// Parses Larp's `frame_generation` value (`off`, `2x`, `3x`, `4x`, `5x`, `6x`, `1`..`6`, etc.).
@@ -574,16 +637,21 @@ pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionRep
             set_early("LARP_BORDERLESS_EXACT", "1", rep);
         }
     }
-    if cfg.no_tearing {
-        set_early("LARP_NO_TEARING", "1", rep);
-    } else {
-        remove_env_var("LARP_NO_TEARING");
+    let vodka = is_vodka_process();
+    if !vodka || std::env::var_os("LARP_NO_TEARING").is_none() {
+        if cfg.no_tearing {
+            set_early("LARP_NO_TEARING", "1", rep);
+        } else if !vodka {
+            remove_env_var("LARP_NO_TEARING");
+        }
     }
     if cfg.prompts_mode != crate::config::PromptsModeOpt::Auto {
         set_early("LARP_PROMPTS", cfg.prompts_mode.env_val(), rep);
     }
     set_early("LARP_CORES", cfg.cores_mode.env_val(), rep);
-    set_early("LARP_DS_TRIGGERS", &u8::from(cfg.ds_triggers).to_string(), rep);
+    if !vodka || std::env::var_os("LARP_DS_TRIGGERS").is_none() {
+        set_early("LARP_DS_TRIGGERS", &u8::from(cfg.ds_triggers).to_string(), rep);
+    }
     if cfg.trainer_compat {
         set_early("LARP_TRAINER", "1", rep);
     }
@@ -693,7 +761,8 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if cfg.wait_spin_us == 0 {
         remove_env_var("LARP_WAIT_SPIN_US");
     }
-    if !cfg.weather_fix {
+    let vodka = is_vodka_process();
+    if !vodka && !cfg.weather_fix {
         remove_env_var("LARP_WEATHER_FIX");
     }
     if !hw.is_nvidia || !cfg.host_float_fast {
@@ -702,13 +771,13 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !hw.is_nvidia || !cfg.nvapi_cvv {
         remove_env_var("LARP_CVV");
     }
-    if !hw.supports_dlss() || cfg.dlss_preset.env_val_opt().is_none() {
+    if !vodka && (!hw.supports_dlss() || cfg.dlss_preset.env_val_opt().is_none()) {
         remove_env_var("LARP_DLSS_PRESET");
     }
     if cfg.descriptor_stripes.env_val().is_none() {
         remove_env_var("LARP_DESCRIPTOR_STRIPES");
     }
-    if !cfg.no_tearing {
+    if !vodka && !cfg.no_tearing {
         remove_env_var("LARP_NO_TEARING");
     }
     if !cfg.even_pacing {
@@ -744,7 +813,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     } else {
         cfg.kept_mips_mb
     };
-    if eff_kept_mips == 0 {
+    if !vodka && eff_kept_mips == 0 {
         remove_env_var("LARP_KEPT_MIPS_MB");
     }
     if !cfg.amd_crash_shield {
@@ -760,7 +829,11 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if cfg.reflex_sleep {
         remove_env_var("LARP_REFLEX_SLEEP");
     }
-    if !cfg.mfg_unlocker || !hw.is_nvidia || hw.gpu_arch == crate::config::GpuArch::NvidiaBlackwell {
+    if !vodka
+        && (!cfg.mfg_unlocker
+            || !hw.is_nvidia
+            || hw.gpu_arch == crate::config::GpuArch::NvidiaBlackwell)
+    {
         remove_env_var("LARP_MFG_UNLOCKER");
     }
     if !cfg.keyboard_driving {
@@ -816,9 +889,20 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         remove_env_var("LARP_DSP_REVERB");
     }
 
-    let plan = build_switch_plan(cfg, hw);
+    let mut plan = build_switch_plan(cfg, hw);
+    if vodka {
+        apply_vodka_switch_plan_adjustments(&mut plan, cfg, hw);
+    }
     for (k, v) in plan {
         let existing = std::env::var(k).ok();
+        if vodka && is_vodka_launcher_managed_key(k) {
+            if let Some(ref cur) = existing
+                && !cur.trim().is_empty()
+            {
+                rep.preserved_existing.push((k.to_owned(), cur.clone()));
+                continue;
+            }
+        }
         let should_write = existing
             .as_deref()
             .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(&v));
@@ -2602,19 +2686,25 @@ impl NvidiaDlssRuntimeStatus {
     }
 }
 
-/// Inspects `LARP_DLSS_PATH`, `Larp\bin\dlss\`, and `Larp\bin\` for installed NVIDIA DLSS,
+/// Inspects `LARP_DLSS_PATH`, `LARP_STREAMLINE_DIR`, `Larp\bin\dlss\`, `Larp\bin\`, and VODKA root
+/// folders (`<Vodka>\dlss\`, `<Vodka>\streamline\`, `<Vodka>\`) for installed NVIDIA DLSS,
 /// Streamline (`sl.interposer.dll`), and DLSS Frame Generation (`nvngx_dlssg.dll` / `sl.dlss_g.dll`).
 pub fn detect_nvidia_dlss_runtime(larp_root: &Path) -> NvidiaDlssRuntimeStatus {
     let bin = larp_root.join("bin");
-    let mut dirs = Vec::with_capacity(3);
-    if let Ok(env_p) = std::env::var("LARP_DLSS_PATH") {
-        let t = env_p.trim();
-        if !t.is_empty() {
-            dirs.push(PathBuf::from(t));
+    let mut dirs = Vec::with_capacity(7);
+    for env_key in ["LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+        if let Ok(env_p) = std::env::var(env_key) {
+            let t = env_p.trim();
+            if !t.is_empty() {
+                dirs.push(PathBuf::from(t));
+            }
         }
     }
     dirs.push(bin.join("dlss"));
     dirs.push(bin);
+    dirs.push(larp_root.join("dlss"));
+    dirs.push(larp_root.join("streamline"));
+    dirs.push(larp_root.to_path_buf());
 
     let mut st = NvidiaDlssRuntimeStatus::default();
     for dir in &dirs {
@@ -2651,8 +2741,11 @@ pub fn sync_f10_settings_ini_at(
         }
     }
 
-    // Resolve Larp root from `Larp\data\7952987A\settings.ini` to detect installed DLSS/Streamline/FSR runtimes.
-    let larp_root_opt = path.ancestors().nth(3).filter(|r| r.join("bin").is_dir());
+    // Resolve Larp / VODKA root from `<Root>\data\7952987A\settings.ini` to detect installed DLSS/Streamline/FSR runtimes.
+    let larp_root_opt = path
+        .ancestors()
+        .nth(3)
+        .filter(|r| r.join("bin").is_dir() || r.join("vodka.exe").is_file());
     let nv_rt = larp_root_opt.map(detect_nvidia_dlss_runtime);
     let fsr_rt = larp_root_opt.map(crate::amd_support::detect_fsr_runtime);
 
@@ -2694,7 +2787,7 @@ pub fn sync_f10_settings_ini_at(
             }
         }
     };
-    let fg_max = if frame_gen_backend == "fsr" {
+    let fg_max = if frame_gen_backend == "fsr" || (frame_gen_backend == "xess" && !hw.is_intel) {
         2
     } else {
         cfg.effective_max_fg_mult(hw)
@@ -2968,6 +3061,454 @@ pub fn sync_f10_settings_ini_at(
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
     invalidate_fg_cache();
     Ok(())
+}
+
+/// Syncs VODKA's `<dataDir>\7952987A\settings.ini` (`skuza-oss/vodka` v0.5+):
+/// applies the full F10 upscaler / FG / Reflex / texture profile AND adds VODKA-native
+/// `[picture]` screen-effect strips (`depth_of_field = off`, `aim_vignette = off`,
+/// `dark_edges = off`, `heat_haze = off`, `sharpener = rcas`) when RS Anti-Blur is enabled.
+/// Never touches `options.ini` (VODKA does not use `options.ini`).
+/// Applies VODKA-specific env adjustments and caps `LARP_RT_POSITIONS_MB` when DLSS 5 is active
+/// on GPUs <= 18 GiB so DXR sparse heaps do not starve NeuralScreen's D3D12 interop textures.
+pub fn apply_vodka_switch_plan_adjustments(
+    plan: &mut Vec<(&'static str, String)>,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) {
+    if hw.is_nvidia {
+        plan.push(("LARP_RT_FAST_TRACE", "1".into()));
+    }
+    if hw.vram_mb >= 10_500 {
+        plan.push(("LARP_FILLED_LEVELS", "1".into()));
+    }
+    plan.push((
+        "LARP_HIDE_PIPELINE_BANNER",
+        if cfg.vodka_hide_pipeline_banner { "1" } else { "0" }.into(),
+    ));
+    plan.push(("LARP_VSYNC", if cfg.vodka_vsync { "1" } else { "0" }.into()));
+    plan.push((
+        "LARP_ASYNC_COMPUTE",
+        if cfg.vodka_async_compute { "1" } else { "0" }.into(),
+    ));
+
+    if cfg.dlss5_enabled && hw.vram_mb <= 18_432 {
+        for (k, v) in plan.iter_mut() {
+            if *k == "LARP_RT_POSITIONS_MB" {
+                if let Ok(mb) = v.parse::<u32>() {
+                    if mb > 1024 {
+                        *v = "1024".into();
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn vodka_draw_scale_ini_val(pct: u32) -> &'static str {
+    if pct <= 55 {
+        "50%"
+    } else if pct <= 65 {
+        "60%"
+    } else if pct <= 75 {
+        "70%"
+    } else if pct <= 85 {
+        "80%"
+    } else if pct <= 95 {
+        "90%"
+    } else {
+        "default"
+    }
+}
+
+pub fn vodka_density_ini_val(pct: u32) -> &'static str {
+    if pct <= 57 {
+        "50%"
+    } else if pct <= 70 {
+        "65%"
+    } else if pct <= 80 {
+        "75%"
+    } else if pct <= 92 {
+        "85%"
+    } else {
+        "default"
+    }
+}
+
+pub fn sync_vodka_settings_ini_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<(), String> {
+    if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
+        sync_f10_settings_ini_at(path, cfg, hw)?;
+    } else if !path.is_file() {
+        return Ok(());
+    }
+
+    let existing = std::fs::read_to_string(path)
+        .map_err(|e| format!("re-read VODKA settings.ini failed: {e}"))?;
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    // Remove legacy incorrect key written by pre-v1.7.6 M0 builds (`vodka.exe` reads `upscaler_sharpener`).
+    remove_ini_key(&mut lines, Some("picture"), "sharpener");
+
+    if cfg.rs_anti_blur {
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
+    }
+
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "upscaler_sharpener",
+        cfg.vodka_sharpener.ini_val(),
+    );
+    if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", "0");
+    }
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "ray_reconstruction",
+        if cfg.vodka_ray_reconstruction { "on" } else { "off" },
+    );
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "draw_scale",
+        vodka_draw_scale_ini_val(cfg.vodka_draw_scale_pct),
+    );
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "crowd_density",
+        vodka_density_ini_val(cfg.vodka_crowd_density_pct),
+    );
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "traffic_density",
+        vodka_density_ini_val(cfg.vodka_traffic_density_pct),
+    );
+
+    let _ = dedup_ini_sections(&mut lines);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    atomic_write_text(path, &out).map_err(|e| format!("write VODKA settings.ini failed: {e}"))?;
+    invalidate_fg_cache();
+    Ok(())
+}
+
+/// Locates `launcher-config.json` for a VODKA installation root (checks `vodka_root`, exe dir,
+/// legacy `F:\UserData\larp-launcher`, and `%APPDATA%\app.skuza.vodka`).
+pub fn find_vodka_launcher_config_for_root(vodka_root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    candidates.push(vodka_root.join("launcher-config.json"));
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let c = dir.join("launcher-config.json");
+        if c != candidates[0] {
+            candidates.push(c);
+        }
+    }
+    candidates.push(PathBuf::from(r"F:\UserData\larp-launcher\launcher-config.json"));
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(
+            PathBuf::from(appdata)
+                .join("app.skuza.vodka")
+                .join("launcher-config.json"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn json_escape_str_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_find_value_span_in_slice(json: &str, key: &str) -> Option<(usize, usize)> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut parsed = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    parsed.push(bytes[i] as char);
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = json[i..].chars().next()?;
+                    parsed.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if parsed == key && j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return None;
+                }
+                let val_start = j;
+                if bytes[j] == b'"' {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else if bytes[j] == b'"' {
+                            j += 1;
+                            return Some((val_start, j));
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    return None;
+                } else {
+                    while j < bytes.len()
+                        && !matches!(bytes[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+                    {
+                        j += 1;
+                    }
+                    if j > val_start {
+                        return Some((val_start, j));
+                    }
+                    return None;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn json_launch_object_range(json: &str) -> (usize, usize) {
+    if let Some((start, _)) = json_find_value_span_in_slice(json, "launch") {
+        let bytes = json.as_bytes();
+        if start < bytes.len() && bytes[start] == b'{' {
+            let mut depth = 0i32;
+            let mut in_str = false;
+            let mut i = start;
+            while i < bytes.len() {
+                if in_str {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match bytes[i] {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return (start, i + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    (0, json.len())
+}
+
+fn json_patch_launch_field(json: &mut String, key: &str, raw_value: &str) -> bool {
+    let (obj_start, obj_end) = json_launch_object_range(json);
+    if let Some((rel_s, rel_e)) = json_find_value_span_in_slice(&json[obj_start..obj_end], key) {
+        let start = obj_start + rel_s;
+        let end = obj_start + rel_e;
+        if &json[start..end] != raw_value {
+            json.replace_range(start..end, raw_value);
+            return true;
+        }
+    }
+    false
+}
+
+/// Syncs M0's active VODKA & Boost settings into `launcher-config.json`'s `"launch"` object
+/// without touching `paths`, `theme`, `language`, `autoMinimize`, `gameLanguage`, or `resolution`
+/// when `ultrawide` is `true`. Returns the number of modified JSON fields.
+pub fn patch_vodka_launcher_config_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<usize, String> {
+    let mut text = std::fs::read_to_string(path)
+        .map_err(|e| format!("read launcher-config.json {}: {e}", path.display()))?;
+    let mut changed = 0usize;
+
+    let (obj_start, obj_end) = json_launch_object_range(&text);
+    let ultrawide_on = json_find_value_span_in_slice(&text[obj_start..obj_end], "ultrawide")
+        .is_some_and(|(s, e)| &text[obj_start + s..obj_start + e] == "true");
+
+    if let Some(console) = cfg.f10_picture_target.target_console()
+        && json_patch_launch_field(&mut text, "console", &json_escape_str_val(console))
+    {
+        changed += 1;
+    }
+    if !ultrawide_on
+        && let Some(res) = cfg.f10_picture_target.target_resolution()
+        && json_patch_launch_field(&mut text, "resolution", &json_escape_str_val(res))
+    {
+        changed += 1;
+    }
+
+    let eff_stream = if cfg.auto_vram_tuning {
+        hw.recommended_stream_budget_mb()
+    } else {
+        cfg.stream_budget_mb
+    };
+    if eff_stream > 0
+        && json_patch_launch_field(&mut text, "streamBudget", &eff_stream.to_string())
+    {
+        changed += 1;
+    }
+
+    if cfg.card_budget_mb > 0
+        && json_patch_launch_field(&mut text, "cardBudget", &cfg.card_budget_mb.to_string())
+    {
+        changed += 1;
+    }
+
+    let eff_mips = if cfg.auto_vram_tuning {
+        hw.recommended_kept_mips_mb()
+    } else {
+        cfg.kept_mips_mb
+    };
+    if eff_mips > 0 && json_patch_launch_field(&mut text, "keptMipsMb", &eff_mips.to_string()) {
+        changed += 1;
+    }
+
+    if hw.supports_dlss() {
+        let dlss_p = cfg.dlss_preset.env_val();
+        if json_patch_launch_field(&mut text, "dlssPreset", &json_escape_str_val(dlss_p)) {
+            changed += 1;
+        }
+    }
+
+    let workers = cfg
+        .subrender_workers
+        .env_val()
+        .or_else(|| hw.recommended_subrender_workers().env_val())
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(if hw.logical_cpus <= 12 { 6 } else { 8 })
+        .clamp(5, 8);
+    if json_patch_launch_field(&mut text, "subrenderWorkers", &workers.to_string()) {
+        changed += 1;
+    }
+
+    let ds_cache = if cfg.dstorage_cache_gb > 0 {
+        cfg.dstorage_cache_gb
+    } else {
+        hw.recommended_dstorage_cache_gb()
+    };
+    if ds_cache > 0
+        && json_patch_launch_field(
+            &mut text,
+            "dstorageCacheGb",
+            &ds_cache.to_string(),
+        )
+    {
+        changed += 1;
+    }
+
+    let allow_tearing = if cfg.no_tearing { "false" } else { "true" };
+    if json_patch_launch_field(&mut text, "allowTearing", allow_tearing) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "vsync",
+        if cfg.vodka_vsync { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "asyncCompute",
+        if cfg.vodka_async_compute { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "hidePipelineBanner",
+        if cfg.vodka_hide_pipeline_banner { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "weatherFix",
+        if cfg.weather_fix { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "dsTriggers",
+        if cfg.ds_triggers { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+    if json_patch_launch_field(
+        &mut text,
+        "perfOverlay",
+        if cfg.larp_perf_overlay_boot { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+
+    let use_mfg = hw.is_nvidia
+        && cfg.mfg_unlocker
+        && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell;
+    if json_patch_launch_field(
+        &mut text,
+        "useMfgUnlocker",
+        if use_mfg { "true" } else { "false" },
+    ) {
+        changed += 1;
+    }
+
+    if changed > 0 {
+        atomic_write_text(path, &text)
+            .map_err(|e| format!("write launcher-config.json {}: {e}", path.display()))?;
+    }
+    Ok(changed)
 }
 
 /// Applies AMD-optimized F10 `settings.ini` values for either:
@@ -3251,7 +3792,18 @@ pub fn optimize_optiscaler_v10_in_larp(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<String, String> {
-    let ini = resolve_larp_root().join("bin").join("OptiScaler.ini");
+    let root = resolve_larp_root();
+    let bin_ini = root.join("bin").join("OptiScaler.ini");
+    let ini = if bin_ini.is_file() {
+        bin_ini
+    } else {
+        let root_ini = root.join("OptiScaler.ini");
+        if root_ini.is_file() || is_vodka_process() {
+            root_ini
+        } else {
+            bin_ini
+        }
+    };
     optimize_optiscaler_v10_ini_at(&ini, cfg, hw)
 }
 
@@ -3259,6 +3811,34 @@ pub fn sync_to_larp_files(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<String, String> {
+    let root = resolve_larp_root();
+    if is_vodka_process() {
+        // VODKA does NOT use options.ini — sync VODKA F10 settings.ini, launcher-config.json & OptiScaler.ini only!
+        let mut synced: Vec<&'static str> = Vec::new();
+        let set_path = resolve_larp_settings_ini_path();
+        if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent || set_path.is_file() {
+            sync_vodka_settings_ini_at(&set_path, cfg, hw)?;
+            synced.push("VODKA settings.ini");
+        }
+        if let Some(lcfg) = find_vodka_launcher_config_for_root(&root)
+            && patch_vodka_launcher_config_at(&lcfg, cfg, hw).is_ok()
+        {
+            synced.push("launcher-config.json");
+        }
+        let opti_ini = [root.join("OptiScaler.ini"), root.join("bin").join("OptiScaler.ini")]
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(ini) = opti_ini
+            && optimize_optiscaler_v10_ini_at(&ini, cfg, hw).is_ok()
+        {
+            synced.push("OptiScaler.ini");
+        }
+        if synced.is_empty() {
+            synced.push("M0Config.ini (VODKA)");
+        }
+        return Ok(synced.join(" + "));
+    }
+
     let opt_path = resolve_options_ini_path();
     sync_options_ini_at(&opt_path, cfg, hw)?;
     let mut synced = vec!["options.ini"];
@@ -3267,7 +3847,7 @@ pub fn sync_to_larp_files(
         sync_f10_settings_ini_at(&set_path, cfg, hw)?;
         synced.push("F10 settings.ini");
     }
-    let opti_ini = resolve_larp_root().join("bin").join("OptiScaler.ini");
+    let opti_ini = root.join("bin").join("OptiScaler.ini");
     if opti_ini.is_file() && optimize_optiscaler_v10_ini_at(&opti_ini, cfg, hw).is_ok() {
         synced.push("OptiScaler.ini");
     }
@@ -3276,7 +3856,7 @@ pub fn sync_to_larp_files(
 
 pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<(), String> {
     if !is_larp_process() {
-        return Err("Restart is only active inside larp.exe".into());
+        return Err("Restart is only active inside larp.exe / vodka.exe".into());
     }
     sync_to_larp_files(cfg, hw)?;
     let _ = cfg.save(&crate::config::resolve_stuff_dir());
@@ -3286,6 +3866,115 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
         .f10_picture_target
         .target_console()
         .unwrap_or_else(current_console_tier);
+
+    // VODKA relaunch path: re-invoke vodka.exe with its live CLI args (updating --console if
+    // target changed) and preserve launcher-managed LARP_* paths, or fall back to vodka-launcher.exe.
+    if is_vodka_process() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+            let cur_exe = std::env::current_exe()
+                .map_err(|e| format!("Failed resolving vodka.exe path: {e}"))?;
+            let raw_args: Vec<String> = std::env::args().skip(1).collect();
+            let mut updated_args: Vec<String> = Vec::with_capacity(raw_args.len());
+            let mut i = 0;
+            while i < raw_args.len() {
+                if raw_args[i].eq_ignore_ascii_case("--console") && i + 1 < raw_args.len() {
+                    updated_args.push("--console".into());
+                    updated_args.push(target_console.into());
+                    i += 2;
+                } else if raw_args[i].to_ascii_lowercase().starts_with("--console=") {
+                    updated_args.push(format!("--console={target_console}"));
+                    i += 1;
+                } else {
+                    updated_args.push(raw_args[i].clone());
+                    i += 1;
+                }
+            }
+            let launcher_exe = [
+                root.join("vodka-launcher.exe"),
+                cur_exe
+                    .parent()
+                    .unwrap_or(&root)
+                    .join("vodka-launcher.exe"),
+            ]
+            .into_iter()
+            .find(|p| p.is_file());
+
+            let (relaunch_exe, relaunch_args) = if !updated_args.is_empty() {
+                (cur_exe, updated_args)
+            } else if let Some(l) = launcher_exe {
+                (l, Vec::new())
+            } else {
+                return Err(format!(
+                    "VODKA relaunch failed: neither active CLI args nor vodka-launcher.exe found in {}",
+                    root.display()
+                ));
+            };
+
+            const VODKA_RELAUNCH_PS: &str = concat!(
+                "$oldPid = [int]$env:M0_OLD_PID; ",
+                "Wait-Process -Id $oldPid -Timeout 10 -ErrorAction SilentlyContinue; ",
+                "Start-Sleep -Milliseconds 500; ",
+                "Set-Location -LiteralPath $env:M0_ROOT; ",
+                "$argsList = @(); ",
+                "if ($env:M0_VODKA_ARGS) { $argsList = $env:M0_VODKA_ARGS -split \"`n\" | Where-Object { $_ -ne '' } }; ",
+                "if ($argsList.Count -gt 0) { ",
+                "  Start-Process -FilePath $env:M0_VODKA_EXE -ArgumentList $argsList -WorkingDirectory $env:M0_ROOT ",
+                "} else { ",
+                "  Start-Process -FilePath $env:M0_VODKA_EXE -WorkingDirectory $env:M0_ROOT ",
+                "}"
+            );
+
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                VODKA_RELAUNCH_PS,
+            ])
+            .current_dir(&root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP)
+            .env("M0_OLD_PID", std::process::id().to_string())
+            .env("M0_ROOT", &root)
+            .env("M0_VODKA_EXE", &relaunch_exe)
+            .env("M0_VODKA_ARGS", relaunch_args.join("\n"));
+
+            // Scrub only M0 unmanaged LARP_* overrides so fresh M0Config.ini applies cleanly,
+            // while preserving vodka-launcher.exe's path variables (`LARP_GAME_DIR`, `LARP_DATA_DIR`, etc.).
+            for (k, _) in std::env::vars_os() {
+                let up = k.to_string_lossy().to_ascii_uppercase();
+                if (up.starts_with("LARP_") && !is_vodka_launcher_managed_key(&up))
+                    || up == "DARNER_HDR"
+                {
+                    cmd.env_remove(&k);
+                }
+            }
+
+            crate::hdr_ctl::mark_restarting_keep_hdr();
+            cmd.spawn()
+                .map_err(|e| format!("Failed to spawn VODKA relauncher: {e}"))?;
+
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(150));
+                unsafe {
+                    windows_sys::Win32::System::Threading::TerminateProcess(
+                        windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                        0,
+                    );
+                }
+            });
+        }
+        return Ok(());
+    }
     let launcher_candidates: &[&str] = if target_console == "series-s" {
         &["series-s.cmd", "series-s.bat", "Series S.cmd", "Series S.bat"]
     } else {
@@ -4431,6 +5120,194 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let ini_rdna2 = std::fs::read_to_string(&opti_ini).unwrap();
         assert!(ini_rdna2.contains("FGOutput=fsrfg"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vodka_settings_ini_sync_writes_native_screen_effect_strips() {
+        let dir = std::env::temp_dir().join(format!(
+            "m0_vodka_settings_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data").join("7952987A");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(dir.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("nvngx_dlss.dll"), b"MZ").unwrap();
+        std::fs::write(dir.join("sl.interposer.dll"), b"MZ").unwrap();
+        std::fs::write(dir.join("nvngx_dlssg.dll"), b"MZ").unwrap();
+
+        let nv_rt = detect_nvidia_dlss_runtime(&dir);
+        assert!(nv_rt.dlss_present && nv_rt.has_streamline_fg());
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5070 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C05,
+            vram_mb: 16_384,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw);
+
+        let set_path = data_dir.join("settings.ini");
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let txt = std::fs::read_to_string(&set_path).unwrap();
+        assert!(txt.contains("upscaler = dlss"));
+        assert!(txt.contains("frame_generator = dlss"));
+        assert!(txt.contains("motion_blur = off"));
+        assert!(txt.contains("depth_of_field = off"));
+        assert!(txt.contains("aim_vignette = off"));
+        assert!(txt.contains("dark_edges = off"));
+        assert!(txt.contains("heat_haze = off"));
+        assert!(txt.contains("upscaler_sharpener = rcas"));
+        assert!(!txt.contains("\nsharpener ="), "legacy typo key must be stripped:\n{txt}");
+        assert!(txt.contains("ray_reconstruction = on"));
+        assert!(txt.contains("draw_scale = default"));
+        assert!(txt.contains("crowd_density = default"));
+        assert!(txt.contains("traffic_density = default"));
+        assert!(!dir.join("options.ini").exists());
+
+        // KeepUserCurrent mode preserves F10 upscaler/FG choices while still syncing VODKA-specific keys.
+        cfg.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+        cfg.vodka_sharpener = crate::config::VodkaSharpenerMode::Cas;
+        cfg.vodka_ray_reconstruction = false;
+        cfg.vodka_draw_scale_pct = 80;
+        cfg.vodka_crowd_density_pct = 65;
+        cfg.vodka_traffic_density_pct = 75;
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let txt2 = std::fs::read_to_string(&set_path).unwrap();
+        assert!(txt2.contains("upscaler = dlss"));
+        assert!(txt2.contains("upscaler_sharpener = cas"));
+        assert!(txt2.contains("ray_reconstruction = off"));
+        assert!(txt2.contains("draw_scale = 80%"));
+        assert!(txt2.contains("crowd_density = 65%"));
+        assert!(txt2.contains("traffic_density = 75%"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vodka_dlss5_caps_rt_positions_and_xess_caps_non_intel_fg() {
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D05,
+            vram_mb: 16_384,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.dlss5_enabled = true;
+        cfg.auto_vram_tuning = false;
+        cfg.rt_positions_mb = 2048;
+        cfg.vodka_vsync = true;
+        cfg.vodka_hide_pipeline_banner = true;
+        cfg.vodka_async_compute = false;
+
+        let mut plan = build_switch_plan(&cfg, &hw);
+        apply_vodka_switch_plan_adjustments(&mut plan, &cfg, &hw);
+        assert!(
+            plan.iter().any(|(k, v)| *k == "LARP_RT_POSITIONS_MB" && v == "1024"),
+            "expected RT positions capped at 1024 MiB under DLSS 5: {plan:?}"
+        );
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_HIDE_PIPELINE_BANNER" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_VSYNC" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_ASYNC_COMPUTE" && v == "0"));
+
+        // Non-Intel GPU with XeSS 3 FG must clamp F10 frame_generation to 2x max.
+        let dir = std::env::temp_dir().join(format!("m0_xess_fg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let set_path = dir.join("settings.ini");
+        cfg.frame_generator_choice = crate::config::FrameGeneratorChoiceMode::Xess;
+        cfg.f10_picture_target = F10PictureTarget::SeriesX1440MaxRtDlss5;
+        assert_eq!(
+            cfg.f10_picture_target.expected_larp_fg_mult(&cfg, &hw),
+            Some(2)
+        );
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let ini_txt = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini_txt.contains("frame_generator = xess"));
+        assert!(ini_txt.contains("frame_generation = 2x"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_vodka_launcher_config_syncs_and_respects_ultrawide() {
+        let dir = std::env::temp_dir().join(format!("m0_vodka_lcfg_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("launcher-config.json");
+        let raw = r#"{
+  "paths": { "gameDir": "D:\\GTA VI" },
+  "launch": {
+    "console": "series-s",
+    "resolution": "3440x1440",
+    "streamBudget": 2500,
+    "keptMipsMb": 256,
+    "dlssPreset": "default",
+    "subrenderWorkers": 5,
+    "ultrawide": true,
+    "allowTearing": true,
+    "vsync": false,
+    "asyncCompute": true,
+    "hidePipelineBanner": false,
+    "weatherFix": false,
+    "dsTriggers": true,
+    "perfOverlay": false,
+    "useMfgUnlocker": false,
+    "dstorageCacheGb": 16
+  },
+  "theme": { "preset": "ember" },
+  "language": "en"
+}"#;
+        std::fs::write(&cfg_path, raw).unwrap();
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4070".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2786,
+            vram_mb: 12_288,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.f10_picture_target = F10PictureTarget::SeriesX1440MaxRtDlss5;
+        cfg.no_tearing = true;
+        cfg.vodka_vsync = true;
+        cfg.vodka_async_compute = false;
+        cfg.vodka_hide_pipeline_banner = true;
+        cfg.mfg_unlocker = true;
+
+        let changed = patch_vodka_launcher_config_at(&cfg_path, &cfg, &hw).unwrap();
+        assert!(changed > 0);
+        let out = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(out.contains("\"console\": \"series-x\""));
+        assert!(out.contains("\"resolution\": \"3440x1440\""), "ultrawide resolution must be preserved:\n{out}");
+        assert!(out.contains("\"allowTearing\": false"));
+        assert!(out.contains("\"vsync\": true"));
+        assert!(out.contains("\"asyncCompute\": false"));
+        assert!(out.contains("\"hidePipelineBanner\": true"));
+        assert!(out.contains("\"useMfgUnlocker\": true"));
+        assert!(out.contains("\"preset\": \"ember\""));
+        assert!(out.contains("\"language\": \"en\""));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

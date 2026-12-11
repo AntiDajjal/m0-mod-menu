@@ -171,7 +171,7 @@ impl OverlayUploadState {
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
         back: &ID3D12Resource,
-        params: [f32; 4],
+        params: [f32; 12],
     ) -> (bool, bool) {
         self.pending_clarity_init = false;
         let back_desc = unsafe { back.GetDesc() };

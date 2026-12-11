@@ -231,39 +231,84 @@ pub fn fmt_lang_saved_banner(lang: Language) -> String {
     }
 }
 
+pub fn fmt_theme_saved_banner(lang: Language, theme: crate::ui_state::LauncherTheme) -> String {
+    let t_name = tr(lang, theme.display_name());
+    match lang {
+        Language::English => format!("✓ Theme switched to {t_name} (saved)"),
+        Language::Turkish => format!("✓ Tema {t_name} olarak değiştirildi (kaydedildi)"),
+        Language::Chinese => format!("✓ 界面主题已切换为 {t_name} (已保存)"),
+    }
+}
+
 fn tr_turkish(en: &'static str) -> &'static str {
     match en {
         // Topbar & Sidebar
         "ALL PC PORTS" => "TÜM PORTLAR",
+        "LARP EDITION" => "LARP SÜRÜM",
+        "VODKA EDITION" => "VODKA SÜRÜM",
         "Injector" => "Enjektör",
         "Check Updates" => "Güncelleme Kontrol",
         "Checking GitHub..." => "GitHub Kontrol...",
         "Offline — Retry" => "Çevrimdışı — Tekrar",
         "Dashboard" => "Ana Panel",
         "Standalone" => "Bağımsız",
+        "Trainer Only" => "Trainer Mod",
         "Keybinds" => "Tuşlar",
         "Settings" => "Ayarlar",
         "CREATED BY" => "GELİŞTİRİCİ",
+        "Created by" => "Geliştirici",
         "★ Buy Me a Coffee ↗" => "★ Destek Ol ↗",
+        "Buy Me a Coffee ↗" => "Destek Ol ↗",
         "DISCORD" => "DISCORD",
+        "Discord" => "Discord",
         "Join Discord ↗" => "Discord'a Katıl ↗",
         "Issues & Requests" => "Hata & İstekler",
         "Activity Log" => "İşlem Kaydı",
 
-        // Dashboard — Hardware Card
+        // Dashboard — Hero & Hardware Bento Row
+        "Boost. Optimize. Perform." => "Hızlandır. Optimize Et. Performans.",
+        "SYSTEM READY" => "SİSTEM HAZIR",
+        "SELECT FOLDER  •  AUTO-TUNE" => "KLASÖR SEÇ  •  OTO-AYAR",
         "HARDWARE & AUTO-TUNE" => "DONANIM & OTO-AYAR",
         "GPU" => "GPU",
         "CPU & RAM" => "CPU & RAM",
         "DISPLAY" => "EKRAN",
+        "STATUS" => "DURUM",
+        "Optimized" => "Optimize",
+        "High-Refresh" => "Yüksek Hz",
+        "Standard" => "Standart",
+        "OptiScaler Safe" => "OptiScaler Uyumlu",
+        "F4-Only Active" => "Yalnız F4 Aktif",
+        "Installed • Ready" => "Kurulu • Hazır",
+        "Ready to Install" => "Kuruluma Hazır",
+        "Select Folder" => "Klasör Seç",
 
-        // Dashboard — Larp Dropzone
+        // Dashboard — Larp / VODKA Dropzone
         "LARP FOLDER (DRAG & DROP)" => "LARP KLASÖRÜ (SÜRÜKLE & BIRAK)",
+        "VODKA FOLDER (DRAG & DROP)" => "VODKA KLASÖRÜ (SÜRÜKLE & BIRAK)",
+        "LARP FOLDER LOCATION" => "LARP KLASÖRÜ KONUMU",
+        "VODKA FOLDER LOCATION" => "VODKA KLASÖRÜ KONUMU",
+        "Valid Larp Folder • Verified" => "Geçerli Larp Klasörü • Doğrulandı",
+        "Valid VODKA Folder • Verified" => "Geçerli VODKA Klasörü • Doğrulandı",
         "✓ Valid Larp Folder • Ready to Update" => "✓ Geçerli Klasör • Güncellemeye Hazır",
         "✓ Valid Larp Folder • Ready to Install" => "✓ Geçerli Klasör • Kuruluma Hazır",
+        "✓ Valid VODKA Folder • Ready to Update" => "✓ Geçerli VODKA • Güncellemeye Hazır",
+        "✓ Valid VODKA Folder • Ready to Install" => "✓ Geçerli VODKA • Kuruluma Hazır",
         "Select Larp folder containing bin\\larp.exe" => "bin\\larp.exe içeren Larp klasörünü seçin",
+        "Select VODKA folder containing vodka.exe" => "vodka.exe içeren VODKA klasörünü seçin",
+        "Browse Folder..." => "Klasör Seç...",
         "Browse" => "Gözat",
         "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu)." => {
             "OptiScaler algılandı — Kurulum mods\\M0ModMenu.dll kullanır (dxgi.dll çakışması yok, [F4] Mod Menüsü)."
+        }
+        "OptiScaler / AMDNR detected — Installs Full Booster + Trainer via mods\\M0ModMenu.dll ([Home] Boost, [Insert] free!)." => {
+            "OptiScaler / AMDNR algılandı — Tam Booster + Trainer mods\\M0ModMenu.dll ile kurulur ([Home] Boost, [Insert] boş!)."
+        }
+        "Preserves existing dxgi.dll as dxgi_chain.dll (VODKA F4-Only — leaves VODKA config untouched)." => {
+            "Mevcut dxgi.dll'i dxgi_chain.dll olarak korur (VODKA Yalnız F4 — ayarlara dokunulmaz)."
+        }
+        "Preserves dxgi.dll as dxgi_chain.dll • Syncs VODKA settings.ini & launcher-config.json (never writes options.ini)." => {
+            "dxgi.dll'i korur • VODKA settings.ini & launcher-config.json eşitler (options.ini yazılmaz)."
         }
         "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched)." => {
             "Mevcut dxgi.dll dosyasını dxgi_chain.dll olarak korur (options.ini değiştirilmez)."
@@ -286,18 +331,64 @@ fn tr_turkish(en: &'static str) -> &'static str {
         }
         "Apply*" => "Uygula*",
         "Apply" => "Uygula",
+        "Auto-Tune" => "Oto-Ayar",
+        "(Smart Balanced)" => "(Akıllı Denge)",
+        "Balanced" => "Dengeli",
+        "Performance" => "Performans",
         "DIRECT LAUNCH" => "DOĞRUDAN BAŞLAT",
         "Or use series-x / s.cmd" => "Veya series-x / s.cmd kullanın",
+        "▶ VODKA App" => "▶ VODKA",
+        "▶ Direct Play" => "▶ Doğrudan",
+        "Or run vodka-launcher.exe" => "Veya vodka-launcher.exe",
 
         // Dashboard — Primary Action & Download Dock
         "UPDATE F4 MOD MENU ONLY" => "F4 MOD MENÜSÜNÜ GÜNCELLE",
         "INSTALL F4 MOD MENU ONLY" => "YALNIZCA F4 MOD MENÜSÜ KUR",
+        "UPDATE M0 FOR VODKA" => "VODKA İÇİN M0 GÜNCELLE",
+        "INSTALL M0 FOR VODKA" => "VODKA İÇİN M0 KUR",
         "UPDATE M0 MOD MENU" => "M0 MOD MENÜSÜNÜ GÜNCELLE",
         "INSTALL M0 MOD MENU" => "M0 MOD MENÜSÜNÜ KUR",
         "✓ DLSS 5 Ready" => "✓ DLSS 5 Hazır",
         "Download DLSS 5" => "DLSS 5 İndir",
         "✓ FSR 4.1.2 Ready" => "✓ FSR 4.1.2 Hazır",
         "Download FSR 4.1.2" => "FSR 4.1.2 İndir",
+        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)" => {
+            "✓ DLSS 5 Hazır  •  Resmi perseval-BLR/NeuralScreen v2.7.0 (SHA-256 doğrulandı)"
+        }
+        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 verified (Click to Download)" => {
+            "DLSS 5  •  Resmi perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 doğrulamalı (İndirmek için tıkla)"
+        }
+        "✓ FSR 4.1.2 + FG 4.0.2 Ready  •  AMD FidelityFX SDK 2.4.0 (SHA-256 verified)" => {
+            "✓ FSR 4.1.2 + FG 4.0.2 Hazır  •  AMD FidelityFX SDK 2.4.0 (SHA-256 doğrulandı)"
+        }
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 verified) — Click to Install" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 doğrulamalı) — Kurmak için tıkla"
+        }
+        "F4-Only" => "Yalnız F4",
+        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)" => {
+            "DLSS 5 Nöral Sürücü  •  Resmi NeuralScreen v2.7.0 (SHA-256 doğrulandı)"
+        }
+        "✓ DLSS 5 Installed" => "✓ DLSS 5 Kurulu",
+        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)" => {
+            "DLSS 5 Nöral Sürücü  •  Kurulu Değil (Resmi NeuralScreen v2.7.0, SHA-256)"
+        }
+        "↓ Click to Download" => "↓ İndirmek İçin Tıkla",
+        "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 ve AMD DLSS 5 (AMDNR)  •  SHA-256 doğrulandı"
+        }
+        "✓ Installed" => "✓ Kurulu",
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)  •  Ready (See Settings for AMDNR)" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)  •  Hazır (AMDNR için Ayarlar)"
+        }
+        "✓ FSR Installed" => "✓ FSR Kurulu",
+        "AMD DLSS 5 (AMDNR) Ready  •  Optional AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)" => {
+            "AMD DLSS 5 (AMDNR) Hazır  •  İsteğe Bağlı AMD FSR 4.1.2 + FG 4.0.2"
+        }
+        "↓ Click to Install FSR" => "↓ FSR Kurmak İçin Tıkla",
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  Not Installed" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  Kurulu Değil"
+        }
+        "↓ Click to Install" => "↓ Kurmak İçin Tıkla",
         "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder." => {
             "DLSS 5 resmi NeuralScreen v2.7.0'ı indirir (SHA-256 doğrulamalı). Yerel klasör için Shift+Tık."
         }
@@ -353,11 +444,16 @@ fn tr_turkish(en: &'static str) -> &'static str {
         }
         "Connecting to GitHub CDN..." => "GitHub CDN'e bağlanılıyor...",
 
-        // Standalone Tab
+        // Standalone / Trainer-Only Tab
         "Standalone Universal Injector" => "Bağımsız Evrensel Enjektör",
         "Universal GTA VI Trainer Injector" => "Evrensel GTA VI Trainer Enjektörü",
+        "M0 Trainer-Only Injector (All PC Ports)" => "M0 Sadece Trainer Enjektörü (Tüm Portlar)",
+        "Trainer-Only Universal Injector" => "Sadece Trainer Evrensel Enjektör",
         "Live-inject [F4] Mod Menu into Victory, Foxhunter, Darner, Vodka, Larp & any GTA VI PC port." => {
             "Victory, Foxhunter, Darner, Vodka, Larp ve tüm GTA VI PC portlarına canlı [F4] Mod Menüsü enjekte edin."
+        }
+        "Inject [F4] Trainer & Picture Settings into Darner, Victory, Foxhunter, Vodka, Larp & any port (no Booster)." => {
+            "Darner, Victory, Foxhunter, Vodka, Larp ve tüm portlara [F4] Trainer ve Görüntü Ayarları enjekte eder."
         }
         "TARGET PROCESS  •  ALL GTA VI PC PORTS" => "HEDEF İŞLEM  •  TÜM GTA VI PC PORTLARI",
         "Refresh" => "Yenile",
@@ -375,16 +471,26 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Auto-Inject when game starts" => "Oyun başlayınca Oto-Enjekte",
         "Show all running DX12 apps" => "Tüm çalışan DX12 uygulamaları",
         "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY" => "BAĞIMSIZ YÜK  •  DXGI.DLL PROXY YOK",
+        "TRAINER-ONLY PAYLOAD  •  ZERO DXGI.DLL PROXY" => "SADECE TRAINER  •  DXGI.DLL PROXY YOK",
         "CUSTOM DLL" => "ÖZEL DLL",
         "BUILT-IN [F4] ONLY" => "DAHİLİ YALNIZ [F4]",
         "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)" => {
             "Dahili M0ModMenu.dll + Trainer DB  •  Yalnızca [F4] Mod Menüsü (Boost/INI atlanır)"
+        }
+        "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Trainer & Picture Settings (No Larp Booster)" => {
+            "Dahili M0ModMenu.dll + Trainer DB  •  [F4] Trainer ve Görüntü Ayarları (Booster yok)"
         }
         "Use M0" => "M0 Kullan",
         "Pick Custom .dll / .asi Mod" => "Özel .dll / .asi Mod Seç",
         "Export M0ModMenu.dll to Port mods\\" => "M0ModMenu.dll'yi mods\\ Klasörüne Aktar",
         "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)" => {
             "HERHANGİ BİR GTA VI PC PORTU BEKLENİYOR  (TARA)"
+        }
+        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe" => {
+            "Sadece Trainer — Larp Booster ve AMDNR / DLSS 5 için M0-Mod-Menu-Setup.exe kullanın"
+        }
+        "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
+            "Darner, Victory, Foxhunter, Vodka, Larp, Clancy ve tüm PC portlarında çalışır. dxgi.dll'ye dokunmaz."
         }
         "Works on Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
             "Victory, Foxhunter, Darner, Vodka, Larp, Clancy ve tüm PC portlarında çalışır. dxgi.dll'ye dokunmaz."
@@ -398,6 +504,7 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "M0 BOOST MENU" => "M0 BOOST MENÜSÜ",
         "Disabled (F4-Only Mode)" => "Devre Dışı (Yalnız F4)",
         "Disabled (Standalone Mode)" => "Devre Dışı (Bağımsız Mod)",
+        "Disabled (Trainer-Only Mode)" => "Devre Dışı (Sadece Trainer)",
         "Open / close Boost overlay" => "Boost arayüzünü aç / kapat",
         "GTA VI TRAINER" => "GTA VI TRAINER",
         "Open Trainer & Swap" => "Trainer ve Karakter Değişim",
@@ -416,17 +523,28 @@ fn tr_turkish(en: &'static str) -> &'static str {
         }
         "Hotkeys synced with M0Config.ini" => "Kısayollar M0Config.ini ile eşitlendi",
         "Hotkeys synced with Standalone M0Config.ini" => "Kısayollar Bağımsız M0Config.ini ile eşitlendi",
+        "Hotkeys synced with Trainer-Only M0Config.ini" => "Kısayollar Trainer-Only M0Config.ini ile eşitlendi",
         "Save Keys *" => "Kaydet *",
         "Save Keys" => "Tuşları Kaydet",
 
         // Settings Tab
         "Settings & Maintenance" => "Ayarlar ve Bakım",
+        "Choose launcher & in-game language, theme, GitHub auto-updates, config behavior, and uninstallation." => {
+            "Başlatıcı ve oyun içi dili, temayı, GitHub güncellemelerini ve temiz kaldırmayı yönetin."
+        }
         "Choose launcher & in-game language, manage GitHub auto-updates, config behavior, and uninstallation." => {
             "Başlatıcı ve oyun içi dili seçin, GitHub güncellemelerini ve temiz kaldırmayı yönetin."
         }
         "Choose injector & in-game language, GitHub auto-updates, and standalone bundle maintenance." => {
             "Enjektör ve oyun içi dili seçin, GitHub güncellemelerini ve bağımsız paketi yönetin."
         }
+        "Launcher Theme" => "Başlatıcı Teması",
+        "Switch visual style instantly across all launcher tabs." => {
+            "Tüm başlatıcı sekmelerinde görsel temayı anında değiştirin."
+        }
+        "Obsidian Blue" => "Obsidyen Mavi",
+        "Monster Plush" => "Canavar Peluş",
+        "Vice Glass" => "Vice Cam",
         "UNIVERSAL GTA VI PC PORT COMPATIBILITY" => "EVRENSEL GTA VI PC PORT UYUMLULUĞU",
         "ZERO DXGI.DLL PROXY" => "DXGI.DLL PROXY YOK",
         "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port." => {
@@ -463,12 +581,18 @@ fn tr_turkish(en: &'static str) -> &'static str {
         }
         "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS" => "AMD FSR 4.1.2 & AMD DLSS 5 EKLENTİLERİ",
         "SDK 2.4.0 (MIT Signed)" => "SDK 2.4.0 (MIT İmzalı)",
+        "Config: (Select a Larp / VODKA folder on Dashboard first)" => {
+            "Ayar: (Önce Ana Panelden bir Larp / VODKA klasörü seçin)"
+        }
         "Config: (Select a Larp folder on Dashboard first)" => {
             "Ayar: (Önce Ana Panelden bir Larp klasörü seçin)"
         }
         "Install FSR 4.1.2" => "FSR 4.1.2 Kur",
         "▶ Launch AMDNR" => "▶ AMDNR Başlat",
         "DANGER ZONE" => "TEHLİKELİ BÖLGE",
+        "Removes M0 dxgi.dll / mods\\M0ModMenu.dll and cleanly restores any chained dxgi_chain.dll." => {
+            "M0 dxgi.dll / mods\\M0ModMenu.dll dosyalarını kaldırır ve varsa dxgi_chain.dll'yi geri yükler."
+        }
         "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll." => {
             "M0 dxgi.dll dosyasını Larp\\bin'den kaldırır ve varsa dxgi_chain.dll'yi geri yükler."
         }
@@ -485,6 +609,9 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "✓ Copied!" => "✓ Kopyalandı!",
         "Copy Log" => "Kopyala",
         "Uninstall M0 Mod Menu?" => "M0 Mod Menu Kaldırılsın mı?",
+        "This removes M0 dxgi.dll / mods\\M0ModMenu.dll and restores any" => {
+            "Bu işlem M0 dxgi.dll / mods\\M0ModMenu.dll dosyalarını kaldırır"
+        }
         "This removes dxgi.dll from Larp\\bin and restores any" => {
             "Bu işlem Larp\\bin klasöründen dxgi.dll dosyasını kaldırır"
         }
@@ -508,35 +635,71 @@ fn tr_chinese(en: &'static str) -> &'static str {
     match en {
         // Topbar & Sidebar
         "ALL PC PORTS" => "全端口通用",
+        "LARP EDITION" => "LARP 专用版",
+        "VODKA EDITION" => "VODKA 专用版",
         "Injector" => "通用注入",
         "Check Updates" => "检查更新",
         "Checking GitHub..." => "正在检查 GitHub...",
         "Offline — Retry" => "离线 — 点击重试",
         "Dashboard" => "主面板",
         "Standalone" => "独立注入",
+        "Trainer Only" => "纯修改器",
         "Keybinds" => "热键设置",
         "Settings" => "设置",
         "CREATED BY" => "开发者",
+        "Created by" => "开发者",
         "★ Buy Me a Coffee ↗" => "★ 请作者喝咖啡 ↗",
+        "Buy Me a Coffee ↗" => "请作者喝咖啡 ↗",
         "DISCORD" => "官方 DISCORD",
+        "Discord" => "官方 Discord",
         "Join Discord ↗" => "加入 Discord ↗",
         "Issues & Requests" => "问题反馈与定制需求",
         "Activity Log" => "运行日志",
 
-        // Dashboard — Hardware Card
+        // Dashboard — Hero & Hardware Bento Row
+        "Boost. Optimize. Perform." => "极速增效 · 智能调优 · 巅峰性能",
+        "SYSTEM READY" => "系统就绪",
+        "SELECT FOLDER  •  AUTO-TUNE" => "选择目录  •  智能调优",
         "HARDWARE & AUTO-TUNE" => "硬件检测与自动调优",
         "GPU" => "显卡 GPU",
         "CPU & RAM" => "处理器与内存",
         "DISPLAY" => "显示器",
+        "STATUS" => "运行状态",
+        "Optimized" => "已优化",
+        "High-Refresh" => "高刷新率",
+        "Standard" => "标准模式",
+        "OptiScaler Safe" => "OptiScaler 兼容",
+        "F4-Only Active" => "仅 F4 模式",
+        "Installed • Ready" => "已安装 • 就绪",
+        "Ready to Install" => "待安装",
+        "Select Folder" => "请选择目录",
 
-        // Dashboard — Larp Dropzone
+        // Dashboard — Larp / VODKA Dropzone
         "LARP FOLDER (DRAG & DROP)" => "LARP 目录 (支持拖放文件夹)",
+        "VODKA FOLDER (DRAG & DROP)" => "VODKA 目录 (支持拖放文件夹)",
+        "LARP FOLDER LOCATION" => "LARP 游戏目录路径",
+        "VODKA FOLDER LOCATION" => "VODKA 游戏目录路径",
+        "Valid Larp Folder • Verified" => "有效 Larp 目录 • 已验证",
+        "Valid VODKA Folder • Verified" => "有效 VODKA 目录 • 已验证",
         "✓ Valid Larp Folder • Ready to Update" => "✓ 目录有效 • 可立即更新",
         "✓ Valid Larp Folder • Ready to Install" => "✓ 目录有效 • 可立即安装",
+        "✓ Valid VODKA Folder • Ready to Update" => "✓ VODKA 有效 • 可立即更新",
+        "✓ Valid VODKA Folder • Ready to Install" => "✓ VODKA 有效 • 可立即安装",
         "Select Larp folder containing bin\\larp.exe" => "请选择包含 bin\\larp.exe 的 Larp 目录",
+        "Select VODKA folder containing vodka.exe" => "请选择包含 vodka.exe 的 VODKA 目录",
+        "Browse Folder..." => "浏览文件夹...",
         "Browse" => "浏览",
         "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu)." => {
             "检测到 OptiScaler — 将安装独立 mods\\M0ModMenu.dll (零 dxgi.dll 冲突，仅启用 [F4] 修改器)。"
+        }
+        "OptiScaler / AMDNR detected — Installs Full Booster + Trainer via mods\\M0ModMenu.dll ([Home] Boost, [Insert] free!)." => {
+            "检测到 OptiScaler / AMDNR — 通过 mods\\M0ModMenu.dll 安装完整加速 + 修改器 ([Home] 加速，[Insert] 不冲突！)"
+        }
+        "Preserves existing dxgi.dll as dxgi_chain.dll (VODKA F4-Only — leaves VODKA config untouched)." => {
+            "自动保留原有 dxgi.dll 为 dxgi_chain.dll (VODKA 仅 F4 模式，不改动 VODKA 配置)。"
+        }
+        "Preserves dxgi.dll as dxgi_chain.dll • Syncs VODKA settings.ini & launcher-config.json (never writes options.ini)." => {
+            "自动保留原有 dxgi.dll • 同步 VODKA settings.ini 与 launcher-config.json (绝不写入 options.ini)。"
         }
         "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched)." => {
             "自动保留原有 dxgi.dll 为 dxgi_chain.dll (不会修改 options.ini)。"
@@ -559,18 +722,64 @@ fn tr_chinese(en: &'static str) -> &'static str {
         }
         "Apply*" => "应用*",
         "Apply" => "应用",
+        "Auto-Tune" => "智能调优",
+        "(Smart Balanced)" => "(智能均衡)",
+        "Balanced" => "均衡画质",
+        "Performance" => "极致帧率",
         "DIRECT LAUNCH" => "快速启动游戏",
         "Or use series-x / s.cmd" => "或使用 series-x / s.cmd 启动",
+        "▶ VODKA App" => "▶ 启动器",
+        "▶ Direct Play" => "▶ 直接运行",
+        "Or run vodka-launcher.exe" => "或运行 vodka-launcher.exe",
 
         // Dashboard — Primary Action & Download Dock
         "UPDATE F4 MOD MENU ONLY" => "更新仅 [F4] 修改器",
         "INSTALL F4 MOD MENU ONLY" => "安装仅 [F4] 修改器",
+        "UPDATE M0 FOR VODKA" => "为 VODKA 更新 M0 加速器",
+        "INSTALL M0 FOR VODKA" => "为 VODKA 安装 M0 加速器",
         "UPDATE M0 MOD MENU" => "更新 M0 MOD MENU",
         "INSTALL M0 MOD MENU" => "安装 M0 MOD MENU",
         "✓ DLSS 5 Ready" => "✓ DLSS 5 已就绪",
         "Download DLSS 5" => "下载 DLSS 5",
         "✓ FSR 4.1.2 Ready" => "✓ FSR 4.1.2 已就绪",
         "Download FSR 4.1.2" => "下载 FSR 4.1.2",
+        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)" => {
+            "✓ DLSS 5 已就绪  •  官方 perseval-BLR/NeuralScreen v2.7.0 (SHA-256 已校验)"
+        }
+        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 verified (Click to Download)" => {
+            "DLSS 5  •  官方 perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 校验 (点击下载)"
+        }
+        "✓ FSR 4.1.2 + FG 4.0.2 Ready  •  AMD FidelityFX SDK 2.4.0 (SHA-256 verified)" => {
+            "✓ FSR 4.1.2 + FG 4.0.2 已就绪  •  AMD FidelityFX SDK 2.4.0 (SHA-256 已校验)"
+        }
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 verified) — Click to Install" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 校验) — 点击安装"
+        }
+        "F4-Only" => "仅 F4 模式",
+        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)" => {
+            "DLSS 5 神经网络运行库  •  官方 NeuralScreen v2.7.0 (SHA-256 已校验)"
+        }
+        "✓ DLSS 5 Installed" => "✓ DLSS 5 已安装",
+        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)" => {
+            "DLSS 5 神经网络运行库  •  尚未安装 (官方 NeuralScreen v2.7.0, SHA-256)"
+        }
+        "↓ Click to Download" => "↓ 点击下载",
+        "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 与 AMD DLSS 5 (AMDNR)  •  SHA-256 已校验"
+        }
+        "✓ Installed" => "✓ 已安装",
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)  •  Ready (See Settings for AMDNR)" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)  •  已就绪 (AMDNR 请见设置页)"
+        }
+        "✓ FSR Installed" => "✓ FSR 已安装",
+        "AMD DLSS 5 (AMDNR) Ready  •  Optional AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)" => {
+            "AMD DLSS 5 (AMDNR) 已就绪  •  可选安装 AMD FSR 4.1.2 + FG 4.0.2"
+        }
+        "↓ Click to Install FSR" => "↓ 点击安装 FSR",
+        "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  Not Installed" => {
+            "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  尚未安装"
+        }
+        "↓ Click to Install" => "↓ 点击安装",
         "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder." => {
             "DLSS 5 直接拉取官方 NeuralScreen v2.7.0 (SHA-256 校验)。按住 Shift 点击可导入本地目录。"
         }
@@ -626,11 +835,16 @@ fn tr_chinese(en: &'static str) -> &'static str {
         }
         "Connecting to GitHub CDN..." => "正在连接 GitHub CDN...",
 
-        // Standalone Tab
+        // Standalone / Trainer-Only Tab
         "Standalone Universal Injector" => "独立通用 Mod 注入器",
         "Universal GTA VI Trainer Injector" => "GTA VI 全端口通用修改器注入器",
+        "M0 Trainer-Only Injector (All PC Ports)" => "M0 纯修改器注入器 (全 PC 端口通用)",
+        "Trainer-Only Universal Injector" => "纯修改器全端口注入器",
         "Live-inject [F4] Mod Menu into Victory, Foxhunter, Darner, Vodka, Larp & any GTA VI PC port." => {
             "实时向 Victory、Foxhunter、Darner、Vodka、Larp 及任意 GTA VI PC 端口注入 [F4] 修改器。"
+        }
+        "Inject [F4] Trainer & Picture Settings into Darner, Victory, Foxhunter, Vodka, Larp & any port (no Booster)." => {
+            "向 Darner、Victory、Foxhunter、Vodka、Larp 等所有端口注入 [F4] 修改器与画面调节 (不含 Larp 加速)。"
         }
         "TARGET PROCESS  •  ALL GTA VI PC PORTS" => "目标进程  •  兼容所有 GTA VI PC 端口",
         "Refresh" => "刷新",
@@ -648,16 +862,26 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Auto-Inject when game starts" => "游戏启动时自动注入",
         "Show all running DX12 apps" => "显示全部运行中的 DX12 应用",
         "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY" => "独立注入模块  •  无需替换 DXGI.DLL",
+        "TRAINER-ONLY PAYLOAD  •  ZERO DXGI.DLL PROXY" => "纯修改器模块  •  无需替换 DXGI.DLL",
         "CUSTOM DLL" => "自定义 DLL",
         "BUILT-IN [F4] ONLY" => "内置仅 [F4]",
         "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)" => {
             "内置 M0ModMenu.dll + 修改器数据  •  仅 [F4] 修改器 (跳过加速与 INI)"
+        }
+        "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Trainer & Picture Settings (No Larp Booster)" => {
+            "内置 M0ModMenu.dll + 修改器数据  •  [F4] 修改器与实时画面设置 (不含 Larp 加速)"
         }
         "Use M0" => "使用 M0",
         "Pick Custom .dll / .asi Mod" => "选择自定义 .dll / .asi 模组",
         "Export M0ModMenu.dll to Port mods\\" => "导出 M0ModMenu.dll 至端口 mods\\ 目录",
         "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)" => {
             "等待任意 GTA VI PC 端口启动  (点击扫描)"
+        }
+        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe" => {
+            "纯修改器版 — 如需 Larp 性能优化与 AMDNR / DLSS 5 中心，请用 M0-Mod-Menu-Setup.exe"
+        }
+        "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
+            "全面兼容 Darner、Victory、Foxhunter、Vodka、Larp、Clancy 及所有 PC 端口，零 dxgi.dll 修改。"
         }
         "Works on Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
             "全面兼容 Victory、Foxhunter、Darner、Vodka、Larp、Clancy 及所有 PC 端口，零 dxgi.dll 修改。"
@@ -671,6 +895,7 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "M0 BOOST MENU" => "M0 加速主菜单",
         "Disabled (F4-Only Mode)" => "已禁用 (仅 F4 模式)",
         "Disabled (Standalone Mode)" => "已禁用 (独立注入模式)",
+        "Disabled (Trainer-Only Mode)" => "已禁用 (纯修改器模式)",
         "Open / close Boost overlay" => "打开 / 关闭加速面板",
         "GTA VI TRAINER" => "GTA VI 修改器",
         "Open Trainer & Swap" => "打开修改器与角色切换",
@@ -689,17 +914,28 @@ fn tr_chinese(en: &'static str) -> &'static str {
         }
         "Hotkeys synced with M0Config.ini" => "热键已与 M0Config.ini 保持同步",
         "Hotkeys synced with Standalone M0Config.ini" => "热键已与独立版 M0Config.ini 保持同步",
+        "Hotkeys synced with Trainer-Only M0Config.ini" => "热键已与纯修改器 M0Config.ini 保持同步",
         "Save Keys *" => "保存热键 *",
         "Save Keys" => "保存热键",
 
         // Settings Tab
         "Settings & Maintenance" => "设置与维护",
+        "Choose launcher & in-game language, theme, GitHub auto-updates, config behavior, and uninstallation." => {
+            "切换启动器与游戏内语言、界面主题、GitHub 自动更新、配置行为及一键干净卸载。"
+        }
         "Choose launcher & in-game language, manage GitHub auto-updates, config behavior, and uninstallation." => {
             "切换启动器与游戏内语言、管理 GitHub 自动更新、配置行为及一键干净卸载。"
         }
         "Choose injector & in-game language, GitHub auto-updates, and standalone bundle maintenance." => {
             "切换注入器与游戏内语言、管理 GitHub 自动更新及独立运行包维护。"
         }
+        "Launcher Theme" => "启动器外观主题",
+        "Switch visual style instantly across all launcher tabs." => {
+            "在所有启动器页面中即时切换界面视觉风格。"
+        }
+        "Obsidian Blue" => "曜石深蓝",
+        "Monster Plush" => "毛绒怪兽",
+        "Vice Glass" => "罪恶霓虹玻璃",
         "UNIVERSAL GTA VI PC PORT COMPATIBILITY" => "全平台 GTA VI PC 端口兼容性",
         "ZERO DXGI.DLL PROXY" => "无需替换 DXGI.DLL",
         "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port." => {
@@ -736,6 +972,9 @@ fn tr_chinese(en: &'static str) -> &'static str {
         }
         "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS" => "AMD FSR 4.1.2 与 AMD DLSS 5 扩展组件",
         "SDK 2.4.0 (MIT Signed)" => "SDK 2.4.0 (MIT 官方签名)",
+        "Config: (Select a Larp / VODKA folder on Dashboard first)" => {
+            "配置路径: (请先在主面板选择 Larp / VODKA 目录)"
+        }
         "Config: (Select a Larp folder on Dashboard first)" => {
             "配置路径: (请先在主面板选择 Larp 目录)"
         }
@@ -743,6 +982,9 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "▶ Launch AMDNR" => "▶ 启动 AMDNR",
         "AMDNR 0.3.5.8 ↓" => "下载 AMDNR ↓",
         "DANGER ZONE" => "危险操作区",
+        "Removes M0 dxgi.dll / mods\\M0ModMenu.dll and cleanly restores any chained dxgi_chain.dll." => {
+            "移除 M0 dxgi.dll / mods\\M0ModMenu.dll，并自动还原被链式加载的 dxgi_chain.dll。"
+        }
         "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll." => {
             "从 Larp\\bin 移除 M0 dxgi.dll，并自动还原被链式加载的 dxgi_chain.dll。"
         }
@@ -759,6 +1001,9 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "✓ Copied!" => "✓ 已复制!",
         "Copy Log" => "复制日志",
         "Uninstall M0 Mod Menu?" => "确认卸载 M0 Mod Menu？",
+        "This removes M0 dxgi.dll / mods\\M0ModMenu.dll and restores any" => {
+            "此操作将移除 M0 dxgi.dll / mods\\M0ModMenu.dll，并自动还原"
+        }
         "This removes dxgi.dll from Larp\\bin and restores any" => {
             "此操作将从 Larp\\bin 目录移除 dxgi.dll，并自动还原"
         }
@@ -795,6 +1040,16 @@ mod tests {
             "Hotkey Matrix",
             "Uninstall M0 Mod Menu?",
             "Activity Log",
+            "Launcher Theme",
+            "Obsidian Blue",
+            "Monster Plush",
+            "Vice Glass",
+            "Boost. Optimize. Perform.",
+            "SYSTEM READY",
+            "✓ DLSS 5 Installed",
+            "↓ Click to Download",
+            "✓ FSR Installed",
+            "↓ Click to Install",
         ] {
             assert_eq!(tr(Language::English, key), key);
             assert_ne!(

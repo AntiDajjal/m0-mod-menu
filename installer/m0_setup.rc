@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,7,5,0
-PRODUCTVERSION 1,7,5,0
+FILEVERSION 1,7,6,0
+PRODUCTVERSION 1,7,6,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -12,12 +12,12 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
-      VALUE "FileDescription", "M0 Mod Menu Setup — Universal GTA VI Booster, Trainer, Direct Launcher & Hotkeys"
-      VALUE "FileVersion", "1.7.5.0"
+      VALUE "FileDescription", "M0 Mod Menu Setup — Full Larp Booster, AMDNR/DLSS 5 Hub, Live Picture Studio & Trainer"
+      VALUE "FileVersion", "1.7.6.0"
       VALUE "InternalName", "M0-Mod-Menu-Setup"
       VALUE "OriginalFilename", "M0-Mod-Menu-Setup.exe"
       VALUE "ProductName", "M0 Mod Menu"
-      VALUE "ProductVersion", "1.7.5"
+      VALUE "ProductVersion", "1.7.6"
     END
   END
   BLOCK "VarFileInfo"

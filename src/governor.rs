@@ -141,7 +141,12 @@ pub fn classify_thread_name(name: &str) -> ThreadRole {
     if low.is_empty() || low.starts_with("larp-boost-") || low == "larp-reaper" {
         return ThreadRole::Other;
     }
-    if low.contains("xma") || low.contains("audio") || low.contains("wasapi") {
+    if low.contains("xma")
+        || low.contains("audio")
+        || low.contains("wasapi")
+        || low == "larp-apu"
+        || low == "larp-dsp"
+    {
         return ThreadRole::Audio;
     }
     if low.starts_with("larp-pipelines")
@@ -472,11 +477,17 @@ fn apply_governor_pass(cfg: &BoostConfig, tr: &mut GovernorTracker) -> GovernorS
                 };
 
                 if let Some(target) = desired {
-                    tr.orig_thread_prios.entry(tid).or_insert(cur_prio);
-                    if cur_prio != target && unsafe { SetThreadPriority(th, target) != 0 } {
-                        cur_prio = target;
+                    // Never downgrade real-time THREAD_PRIORITY_TIME_CRITICAL (+15) audio/mixer threads
+                    // (e.g. VODKA v0.5.1+ real-time WASAPI/APU mixer threads)!
+                    if cur_prio >= 15 && target < cur_prio {
+                        snap.tuned_threads = snap.tuned_threads.saturating_add(1);
+                    } else {
+                        tr.orig_thread_prios.entry(tid).or_insert(cur_prio);
+                        if cur_prio != target && unsafe { SetThreadPriority(th, target) != 0 } {
+                            cur_prio = target;
+                        }
+                        snap.tuned_threads = snap.tuned_threads.saturating_add(1);
                     }
-                    snap.tuned_threads = snap.tuned_threads.saturating_add(1);
                 } else if let Some(orig) = tr.orig_thread_prios.remove(&tid) {
                     if cur_prio != orig && unsafe { SetThreadPriority(th, orig) != 0 } {
                         cur_prio = orig;
@@ -595,6 +606,8 @@ mod tests {
     #[test]
     fn thread_classifier_recognizes_real_larp_workers() {
         assert_eq!(classify_thread_name("larp XMA decoder"), ThreadRole::Audio);
+        assert_eq!(classify_thread_name("larp-apu"), ThreadRole::Audio);
+        assert_eq!(classify_thread_name("larp-dsp"), ThreadRole::Audio);
         assert_eq!(classify_thread_name("larp-frame-pacer"), ThreadRole::HotRender);
         assert_eq!(classify_thread_name("larp-late-wait"), ThreadRole::HotRender);
         assert_eq!(classify_thread_name("larp-land"), ThreadRole::HotRender);

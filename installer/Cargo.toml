@@ -1,6 +1,6 @@
 [package]
 name = "m0-setup"
-version = "1.7.5"
+version = "1.7.6"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -16,7 +16,11 @@ name = "M0-Mod-Menu-Setup"
 path = "src/main.rs"
 
 [[bin]]
-name = "M0-Mod-Menu-Standalone"
+name = "M0-Vodka-Booster"
+path = "src/vodka_main.rs"
+
+[[bin]]
+name = "M0-Trainer-Only"
 path = "src/standalone_main.rs"
 
 [dependencies]

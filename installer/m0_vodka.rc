@@ -1,0 +1,27 @@
+1 ICON "../assets/m0_icon.ico"
+1 24 "m0_setup.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,7,6,0
+PRODUCTVERSION 1,7,6,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
+      VALUE "FileDescription", "M0 VODKA Booster — Auto-Tuning DX12 Booster, Live Picture Studio & Trainer for VODKA (skuza-oss/vodka)"
+      VALUE "FileVersion", "1.7.6.0"
+      VALUE "InternalName", "M0-Vodka-Booster"
+      VALUE "OriginalFilename", "M0-Vodka-Booster.exe"
+      VALUE "ProductName", "M0 VODKA Booster"
+      VALUE "ProductVersion", "1.7.6"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

@@ -31,7 +31,7 @@ jobs:
       - name: Run installer unit tests
         run: cargo test -p m0-setup
 
-      - name: Build release Setup & Standalone EXEs
+      - name: Build release Larp Setup, VODKA Booster & Trainer-Only EXEs
         run: cargo build --release -p m0-setup
 
       - name: Package & checksum release artifacts
@@ -39,7 +39,8 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\M0-Mod-Menu-Setup.exe dist\M0-Mod-Menu-Setup.exe
-          Copy-Item target\release\M0-Mod-Menu-Standalone.exe dist\M0-Mod-Menu-Standalone.exe
+          Copy-Item target\release\M0-Vodka-Booster.exe dist\M0-Vodka-Booster.exe
+          Copy-Item target\release\M0-Trainer-Only.exe dist\M0-Trainer-Only.exe
           Copy-Item target\release\dxgi.dll dist\dxgi.dll
           $hashes = Get-ChildItem dist -File | ForEach-Object {
             "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"

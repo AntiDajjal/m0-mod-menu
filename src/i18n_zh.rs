@@ -53,6 +53,7 @@ pub(crate) fn submenu_title(sub: SubmenuId) -> &'static str {
         SubmenuId::TrainerTattooStudio => "纹身工坊",
         SubmenuId::TrainerEquippedParts => "穿搭与已穿部件",
         SubmenuId::TrainerStatus => "修改器引擎状态",
+        SubmenuId::PictureStudio | SubmenuId::TrainerPicture => "画面与视觉调节",
     }
 }
 
@@ -102,6 +103,7 @@ pub(crate) fn submenu_breadcrumb(sub: SubmenuId) -> &'static str {
         SubmenuId::TrainerTattooStudio => "按部位与子区域浏览 1,458 款纹身",
         SubmenuId::TrainerEquippedParts => "服装防穿模适配、快速脱卸与部件管理",
         SubmenuId::TrainerStatus => "钩子健康状态、RVA 数据库与语言切换",
+        SubmenuId::PictureStudio | SubmenuId::TrainerPicture => "去模糊、锐化、去雾与实时色彩工作室",
     }
 }
 
@@ -1448,6 +1450,35 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "Open AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)" => {
             "打开 AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)"
         }
+        // Picture & Visual Settings Studio (v1.7.6)
+        "PICTURE & VISUALS" => "画面与视觉调节",
+        "NO BLUR, SHARPENING, DE-HAZE & COLOR STUDIO" => "去模糊、锐化、去雾与实时色彩工作室",
+        "Picture & Visual Settings" => "画面与视觉设置 (去模糊 / 锐化)",
+        "Picture Preset" => "画面视觉预设",
+        "Off (Vanilla)" => "关闭 (原版画面)",
+        "No Blur + Sharp" => "去模糊 + 清晰锐化",
+        "Vivid Leonida" => "鲜艳莱昂尼达",
+        "Cinema HDR" => "电影级 HDR",
+        "Night Clarity" => "夜景通透增强",
+        "1-Click No Blur + Sharp Look" => "一键去模糊 + 锐利清晰",
+        "Before / After Split Compare" => "实时左右分屏对比 (原版 / 增强)",
+        "NO BLUR & SHARPENING" => "去模糊与锐化",
+        "Camera Anti-Blur (No Motion Blur)" => "镜头动态防模糊 (去动态模糊)",
+        "Motion Anti-Blur Strength" => "镜头转动锐化强度",
+        "Sharpening (Luma RCAS)" => "画面锐化 (无彩边 Luma RCAS)",
+        "De-Blur & Micro-Clarity" => "去糊与微细节清晰度",
+        "De-Haze (Clear Milky Fog)" => "去灰雾 (通透化)",
+        "COLOR, TONE & VIGNETTE" => "色彩、色调与暗角",
+        "Brightness / Exposure" => "亮度 / 曝光",
+        "Contrast" => "对比度",
+        "Gamma" => "伽马值 (Gamma)",
+        "Vibrance (Skin-Safe)" => "自然饱和度 (护肤色)",
+        "Saturation" => "全局饱和度",
+        "Color Temperature" => "色温 (冷暖色调)",
+        "Shadow Lift / Black Depth" => "暗部提亮 / 黑位深度",
+        "Vignette / Anti-Vignette" => "暗角 / 去暗角 (边缘提亮)",
+        "IN-GAME VISION FX & RESET" => "游戏视觉特效与重置",
+        "Reset Picture Settings (Vanilla)" => "重置画面设置 (恢复原版 0 损耗)",
         "Open AMDLSS5 Releases (RX 9000/7000)" => "打开 AMDLSS5 发布页 (RX 9000/7000)",
         "Open NeuralHub Releases (RX 9000/7000/6000)" => "打开 NeuralHub 发布页 (RX 9000/7000/6000)",
         "Open AMD FidelityFX SDK v2.4.0" => "打开 AMD FidelityFX SDK v2.4.0",

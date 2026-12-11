@@ -42,6 +42,7 @@ pub enum UpdateState {
         latest_tag: String,
         html_url: String,
         setup_exe_url: Option<String>,
+        vodka_exe_url: Option<String>,
         standalone_exe_url: Option<String>,
         manual_zip_url: Option<String>,
         sha256sums_url: Option<String>,
@@ -307,6 +308,7 @@ pub fn spawn_in_game_install_update(
                         manual_zip_url,
                         sha256sums_url,
                         setup_exe_url,
+                        vodka_exe_url,
                         standalone_exe_url,
                     } => {
                         let Some(zip_url) = manual_zip_url.clone() else {
@@ -358,6 +360,7 @@ pub fn spawn_in_game_install_update(
                                     latest_tag,
                                     html_url,
                                     setup_exe_url,
+                                    vodka_exe_url,
                                     standalone_exe_url,
                                     manual_zip_url,
                                     sha256sums_url,
@@ -400,10 +403,14 @@ pub fn cleanup_stale_larp_update_files() {
         return;
     }
     let bin_dir = crate::config::resolve_bin_dir();
-    let removed = cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+    let mut removed = cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+    let mods_dir = crate::config::resolve_larp_root().join("mods");
+    if mods_dir.is_dir() {
+        removed += cleanup_stale_old_files(&mods_dir, "M0ModMenu.dll");
+    }
     if removed > 0 {
         crate::config::append_boost_log(&format!(
-            "[AutoUpdate] Cleaned {removed} previous dxgi.dll.old backup(s) after successful update to v{}",
+            "[AutoUpdate] Cleaned {removed} previous .old backup(s) after successful update to v{}",
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -555,8 +562,15 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
 
 fn extract_release_asset_urls(
     json: &str,
-) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+) {
     let mut setup_exe: Option<String> = None;
+    let mut vodka_exe: Option<String> = None;
     let mut standalone_exe: Option<String> = None;
     let mut manual_zip: Option<String> = None;
     let mut sha256sums: Option<String> = None;
@@ -569,7 +583,11 @@ fn extract_release_asset_urls(
             let base = url_filename(&low);
             if setup_exe.is_none() && base == "m0-mod-menu-setup.exe" {
                 setup_exe = Some(url);
-            } else if standalone_exe.is_none() && base == "m0-mod-menu-standalone.exe" {
+            } else if vodka_exe.is_none() && base == "m0-vodka-booster.exe" {
+                vodka_exe = Some(url);
+            } else if standalone_exe.is_none()
+                && (base == "m0-trainer-only.exe" || base == "m0-mod-menu-standalone.exe")
+            {
                 standalone_exe = Some(url);
             } else if manual_zip.is_none()
                 && base.starts_with("m0-mod-menu-")
@@ -582,7 +600,7 @@ fn extract_release_asset_urls(
         }
         pos = start + 22;
     }
-    (setup_exe, standalone_exe, manual_zip, sha256sums)
+    (setup_exe, vodka_exe, standalone_exe, manual_zip, sha256sums)
 }
 
 pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateState {
@@ -591,7 +609,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
     };
     let html_url = extract_json_string(json, "html_url")
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-    let (setup_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
+    let (setup_exe_url, vodka_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
         extract_release_asset_urls(json);
 
     if is_newer_version(current_version, &tag) {
@@ -599,6 +617,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
             latest_tag: tag,
             html_url,
             setup_exe_url,
+            vodka_exe_url,
             standalone_exe_url,
             manual_zip_url,
             sha256sums_url,
@@ -819,59 +838,84 @@ pub fn apply_staged_larp_update(
         return Err("Staged dxgi.dll failed M0 signature marker check.".into());
     }
 
-    let bin_dir = larp_dir.join("bin");
-    if !bin_dir.is_dir() {
-        return Err(format!("Missing Larp bin directory: {}", bin_dir.display()));
-    }
-    let dst_dll = bin_dir.join("dxgi.dll");
-    if dst_dll.is_file() && !is_m0_binary_file(&dst_dll) {
-        return Err(
-            "Refusing to overwrite non-M0 dxgi.dll — use M0-Mod-Menu-Setup.exe to preserve it as dxgi_chain.dll."
-                .into(),
-        );
-    }
+    // Support Larp (`<Root>\bin\dxgi.dll`), VODKA root (`<Root>\dxgi.dll`), and
+    // OptiScaler/AMDNR coexistence (`<Root>\mods\M0ModMenu.dll`).
+    let is_vodka_root = larp_dir.join("vodka.exe").is_file();
+    let exe_dir = if is_vodka_root {
+        larp_dir.to_path_buf()
+    } else {
+        let bin = larp_dir.join("bin");
+        if !bin.is_dir() {
+            return Err(format!("Missing Larp bin directory: {}", bin.display()));
+        }
+        bin
+    };
+    let mods_dll = larp_dir.join("mods").join("M0ModMenu.dll");
+    let proxy_dll = exe_dir.join("dxgi.dll");
+    let (target_dir, target_name, dst_dll, target_label) =
+        if proxy_dll.is_file() && !is_m0_binary_file(&proxy_dll) && mods_dll.is_file() && is_m0_binary_file(&mods_dll) {
+            (
+                larp_dir.join("mods"),
+                "M0ModMenu.dll",
+                mods_dll,
+                "mods\\M0ModMenu.dll",
+            )
+        } else {
+            if proxy_dll.is_file() && !is_m0_binary_file(&proxy_dll) {
+                return Err(
+                    "Refusing to overwrite non-M0 dxgi.dll — use M0 Setup / VODKA Booster to preserve it as dxgi_chain.dll."
+                        .into(),
+                );
+            }
+            let lbl = if is_vodka_root {
+                "Vodka\\dxgi.dll"
+            } else {
+                "Larp\\bin\\dxgi.dll"
+            };
+            (exe_dir, "dxgi.dll", proxy_dll, lbl)
+        };
 
-    let _ = cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+    let _ = cleanup_stale_old_files(&target_dir, target_name);
 
-    // Stage onto the same volume as Larp\bin\dxgi.dll so rename is instantaneous & atomic
-    let tmp_new = bin_dir.join(".dxgi.dll.m0new");
+    // Stage onto the same volume as target DLL so rename is instantaneous & atomic
+    let tmp_new = target_dir.join(format!(".{target_name}.m0new"));
     std::fs::write(&tmp_new, &dll_bytes)
-        .map_err(|e| format!("Failed staging new dxgi.dll in bin\\: {e}"))?;
+        .map_err(|e| format!("Failed staging new {target_name}: {e}"))?;
     remove_zone_identifier(&tmp_new);
 
     let mut moved_old: Option<PathBuf> = None;
     if dst_dll.is_file() {
-        let primary_old = bin_dir.join("dxgi.dll.old");
+        let primary_old = target_dir.join(format!("{target_name}.old"));
         let backup_path = if !primary_old.exists() || std::fs::remove_file(&primary_old).is_ok() {
             primary_old
         } else {
-            bin_dir.join(format!("dxgi.dll.old.{}", std::process::id()))
+            target_dir.join(format!("{target_name}.old.{}", std::process::id()))
         };
         if let Err(e) = std::fs::rename(&dst_dll, &backup_path) {
             let _ = std::fs::remove_file(&tmp_new);
             return Err(format!(
-                "Could not rotate active dxgi.dll for live swap: {e}"
+                "Could not rotate active {target_name} for live swap: {e}"
             ));
         }
         moved_old = Some(backup_path);
     }
 
     if let Err(e) = std::fs::rename(&tmp_new, &dst_dll) {
-        // Atomic rollback so Larp\bin\dxgi.dll is NEVER left missing!
+        // Atomic rollback so the active DLL is NEVER left missing!
         if let Some(ref old_p) = moved_old {
             let _ = std::fs::rename(old_p, &dst_dll);
         }
         let _ = std::fs::remove_file(&tmp_new);
-        return Err(format!("Failed activating updated dxgi.dll: {e}"));
+        return Err(format!("Failed activating updated {target_name}: {e}"));
     }
 
-    // Best-effort immediate cleanup of .old (succeeds when larp.exe is closed; cleaned next boot if running)
+    // Best-effort immediate cleanup of .old (succeeds when closed; cleaned next boot if running)
     if let Some(ref old_p) = moved_old {
         let _ = std::fs::remove_file(old_p);
     }
 
     let mut log = vec![format!(
-        "Swapped Larp\\bin\\dxgi.dll ({:.2} MB)",
+        "Swapped {target_label} ({:.2} MB)",
         dll_bytes.len() as f64 / (1024.0 * 1024.0)
     )];
 
@@ -1551,45 +1595,50 @@ mod tests {
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
 
         let sample = r#"{
-            "tag_name": "v1.5.4",
-            "html_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.5.4",
+            "tag_name": "v1.7.6",
+            "html_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.7.6",
             "assets": [
-                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"},
-                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Standalone.exe"},
-                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-v1.5.4-Manual-Windows-x64.zip"},
-                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/SHA256SUMS.txt"}
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Setup.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Vodka-Booster.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Trainer-Only.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-v1.7.6-Manual-Windows-x64.zip"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/SHA256SUMS.txt"}
             ]
         }"#;
-        let st = parse_github_release_json(sample, "1.5.3");
+        let st = parse_github_release_json(sample, "1.7.5");
         assert_eq!(
             st,
             UpdateState::UpdateAvailable {
-                latest_tag: "v1.5.4".into(),
-                html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.5.4".into(),
+                latest_tag: "v1.7.6".into(),
+                html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.7.6".into(),
                 setup_exe_url: Some(
-                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Setup.exe"
+                        .into()
+                ),
+                vodka_exe_url: Some(
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Vodka-Booster.exe"
                         .into()
                 ),
                 standalone_exe_url: Some(
-                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Standalone.exe"
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Trainer-Only.exe"
                         .into()
                 ),
                 manual_zip_url: Some(
-                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-v1.5.4-Manual-Windows-x64.zip"
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-v1.7.6-Manual-Windows-x64.zip"
                         .into()
                 ),
                 sha256sums_url: Some(
-                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/SHA256SUMS.txt"
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/SHA256SUMS.txt"
                         .into()
                 ),
             }
         );
 
-        let same = parse_github_release_json(sample, "1.5.4");
+        let same = parse_github_release_json(sample, "1.7.6");
         assert_eq!(
             same,
             UpdateState::UpToDate {
-                latest_tag: "v1.5.4".into()
+                latest_tag: "v1.7.6".into()
             }
         );
     }

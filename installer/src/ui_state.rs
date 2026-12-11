@@ -10,20 +10,76 @@ use m0_mod_menu::updater::UpdateState;
 
 use crate::ops;
 
-/// Logical DIP dimensions (`780x560` default, scaled crisply for 100% / 125% / 150% / 200% DPI).
-pub const BASE_W: i32 = 780;
-pub const BASE_H: i32 = 560;
-pub const TOPBAR_H: i32 = 48;
-pub const SIDEBAR_W: i32 = 164;
+/// Logical DIP dimensions (`900x620` modern wide glass layout, scaled crisply for 100%–200% DPI).
+pub const BASE_W: i32 = 900;
+pub const BASE_H: i32 = 620;
+pub const TOPBAR_H: i32 = 44;
+pub const SIDEBAR_W: i32 = 176;
 pub const CONTENT_X: i32 = SIDEBAR_W;
 pub const CONTENT_W: i32 = BASE_W - SIDEBAR_W;
-pub const DRAWER_MAX_H: i32 = 204;
+pub const DRAWER_MAX_H: i32 = 220;
 
 /// Native path input box placement (in logical DIP coordinates, visible on Dashboard tab only).
-pub const PATH_EDIT_X: i32 = CONTENT_X + 42;
-pub const PATH_EDIT_Y: i32 = 250;
-pub const PATH_EDIT_W: i32 = CONTENT_W - 186;
+pub const PATH_EDIT_X: i32 = CONTENT_X + 40;
+pub const PATH_EDIT_Y: i32 = 264;
+pub const PATH_EDIT_W: i32 = CONTENT_W - 234;
 pub const PATH_EDIT_H: i32 = 26;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LauncherTheme {
+    ObsidianBlue = 0,
+    #[default]
+    MonsterPlush = 1,
+    ViceGlass = 2,
+}
+
+impl LauncherTheme {
+    pub const fn ini_val(self) -> &'static str {
+        match self {
+            Self::ObsidianBlue => "obsidian",
+            Self::MonsterPlush => "plush",
+            Self::ViceGlass => "vice",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "obsidian" | "obsidian-blue" | "obsidian_blue" | "blue" => Self::ObsidianBlue,
+            "vice" | "vice-glass" | "vice_glass" | "neon" | "classic" => Self::ViceGlass,
+            _ => Self::MonsterPlush,
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ObsidianBlue => "Obsidian Blue",
+            Self::MonsterPlush => "Monster Plush",
+            Self::ViceGlass => "Vice Glass",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppEdition {
+    /// `M0-Mod-Menu-Setup.exe` — Full Larp Edition (Booster + Picture Studio + Trainer + Injector).
+    LarpSetup,
+    /// `M0-Vodka-Booster.exe` — Dedicated VODKA Edition (`skuza-oss/vodka`: root `vodka.exe`, `mods\`, `launcher-config.json`, VODKA `settings.ini`).
+    VodkaBooster,
+    /// `M0-Trainer-Only.exe` — Universal GTA VI Trainer & Picture Settings Injector for Darner, Victory, Foxhunter, Vodka, Larp & all PC ports.
+    TrainerOnly,
+}
+
+impl AppEdition {
+    #[inline]
+    pub const fn is_standalone_only(self) -> bool {
+        matches!(self, Self::TrainerOnly)
+    }
+
+    #[inline]
+    pub const fn is_vodka(self) -> bool {
+        matches!(self, Self::VodkaBooster)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavTab {
@@ -86,6 +142,9 @@ pub enum HitId {
     BtnPresetName,
     BtnPresetNext,
     BtnPresetApply,
+    PresetQuickAuto,
+    PresetQuickBalanced,
+    PresetQuickPerf,
     BtnLaunchX,
     BtnLaunchS,
     BtnInstallPrimary,
@@ -101,6 +160,9 @@ pub enum HitId {
     LangEnglish,
     LangTurkish,
     LangChinese,
+    ThemeObsidian,
+    ThemeMonsterPlush,
+    ThemeViceGlass,
     ToggleModMenuOnly,
     ToggleAutoUpdate,
     ToggleAutoInstall,
@@ -189,9 +251,8 @@ impl DownloadTelemetry {
 }
 
 pub struct LauncherState {
-    /// True when running as the dedicated `M0-Mod-Menu-Standalone.exe` universal GTA VI PC port
-    /// trainer injector (Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports).
-    pub standalone_only: bool,
+    /// Active desktop binary edition (`LarpSetup`, `VodkaBooster`, or `TrainerOnly`).
+    pub edition: AppEdition,
     pub hw: HardwareProfile,
     pub active_tab: NavTab,
     pub hover_id: HitId,
@@ -211,6 +272,7 @@ pub struct LauncherState {
     pub auto_install_updates: bool,
     pub mod_menu_only: bool,
     pub language: Language,
+    pub theme: LauncherTheme,
     pub purge_on_uninstall: bool,
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
@@ -259,26 +321,65 @@ pub struct LauncherState {
 }
 
 impl LauncherState {
+    #[inline]
+    pub const fn is_standalone_only(&self) -> bool {
+        self.edition.is_standalone_only()
+    }
+
+    #[inline]
+    pub const fn is_vodka(&self) -> bool {
+        self.edition.is_vodka()
+    }
+
     pub fn new(
         hw: HardwareProfile,
         initial_dir: Option<PathBuf>,
         initial_hk: ops::HotkeySettings,
         initial_preset: ops::PresetChoice,
     ) -> Self {
-        Self::new_with_mode(false, hw, initial_dir, initial_hk, initial_preset)
+        Self::new_with_edition(
+            AppEdition::LarpSetup,
+            hw,
+            initial_dir,
+            initial_hk,
+            initial_preset,
+        )
+    }
+
+    pub fn new_vodka(
+        hw: HardwareProfile,
+        initial_dir: Option<PathBuf>,
+        initial_hk: ops::HotkeySettings,
+        initial_preset: ops::PresetChoice,
+    ) -> Self {
+        Self::new_with_edition(
+            AppEdition::VodkaBooster,
+            hw,
+            initial_dir,
+            initial_hk,
+            initial_preset,
+        )
     }
 
     pub fn new_standalone(hw: HardwareProfile, initial_hk: ops::HotkeySettings) -> Self {
-        Self::new_with_mode(true, hw, None, initial_hk, ops::PresetChoice::KeepCurrent)
+        Self::new_with_edition(
+            AppEdition::TrainerOnly,
+            hw,
+            None,
+            initial_hk,
+            ops::PresetChoice::KeepCurrent,
+        )
     }
 
-    pub fn new_with_mode(
-        standalone_only: bool,
+    pub fn new_with_edition(
+        edition: AppEdition,
         hw: HardwareProfile,
         initial_dir: Option<PathBuf>,
         mut initial_hk: ops::HotkeySettings,
         initial_preset: ops::PresetChoice,
     ) -> Self {
+        let standalone_only = edition.is_standalone_only();
+        let is_vodka = edition.is_vodka();
         if standalone_only {
             initial_hk.mod_menu_only = true;
         }
@@ -292,13 +393,23 @@ impl LauncherState {
         };
         let path_valid = !standalone_only && initial_dir.is_some();
         let already_installed = !standalone_only
-            && initial_dir.as_deref().is_some_and(ops::is_m0_installed);
+            && initial_dir.as_deref().is_some_and(|d| {
+                if is_vodka {
+                    ops::is_m0_installed_vodka(d)
+                } else {
+                    ops::is_m0_installed(d)
+                }
+            });
         let optiscaler_detected = if standalone_only {
             None
         } else {
-            initial_dir
-                .as_deref()
-                .and_then(ops::detect_optiscaler_in_larp)
+            initial_dir.as_deref().and_then(|d| {
+                if is_vodka {
+                    ops::detect_optiscaler_in_vodka(d)
+                } else {
+                    ops::detect_optiscaler_in_larp(d)
+                }
+            })
         };
         let dlss5_ready = !standalone_only
             && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
@@ -321,7 +432,7 @@ impl LauncherState {
         };
 
         let mut st = Self {
-            standalone_only,
+            edition,
             hw,
             active_tab: if standalone_only {
                 NavTab::Standalone
@@ -345,6 +456,7 @@ impl LauncherState {
             auto_install_updates: initial_hk.auto_install_updates,
             mod_menu_only: initial_hk.mod_menu_only,
             language: initial_hk.language,
+            theme: ops::load_saved_launcher_theme().unwrap_or(LauncherTheme::MonsterPlush),
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -396,11 +508,23 @@ impl LauncherState {
                 st.hw.display_hz
             ),
         );
-        if st.standalone_only {
+        if st.is_standalone_only() {
             st.push_log(
                 LogSeverity::Success,
-                "Universal Standalone Injector ready — supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all GTA VI PC ports!",
+                "M0 Trainer-Only Injector ready — supports Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all GTA VI PC ports!",
             );
+        } else if st.is_vodka() {
+            if st.path_valid {
+                st.push_log(
+                    LogSeverity::Success,
+                    format!("Auto-detected VODKA folder: {}", st.larp_path_text),
+                );
+            } else {
+                st.push_log(
+                    LogSeverity::Warn,
+                    "Select or drag & drop your VODKA folder (containing vodka.exe) to install M0 VODKA Booster.",
+                );
+            }
         } else if st.path_valid {
             st.push_log(
                 LogSeverity::Success,
@@ -409,14 +533,14 @@ impl LauncherState {
         } else {
             st.push_log(
                 LogSeverity::Warn,
-                "Select or drag & drop your Larp folder (containing bin\\larp.exe), or use Standalone for any PC port.",
+                "Select or drag & drop your Larp folder (containing bin\\larp.exe), or use Trainer Only for any PC port.",
             );
         }
         st
     }
 
     pub fn nav_slot_target(&self) -> f32 {
-        if self.standalone_only {
+        if self.is_standalone_only() {
             match self.active_tab {
                 NavTab::Standalone | NavTab::Dashboard => 0.0,
                 NavTab::Keybinds => 1.0,
@@ -505,7 +629,7 @@ impl LauncherState {
                 return id;
             }
         }
-        if ly < TOPBAR_H && lx < BASE_W - 84 {
+        if (ly < TOPBAR_H && lx < BASE_W - 84) || (lx < SIDEBAR_W && ly < 130) {
             return HitId::TitleDrag;
         }
         HitId::None
@@ -694,5 +818,19 @@ mod tests {
         assert_eq!(st.hit_test(150, 120), HitId::ModalConfirmUninstall);
         assert_eq!(st.hit_test(250, 120), HitId::ModalBackdrop);
         assert_eq!(st.hit_test(240, 18), HitId::ModalBackdrop);
+    }
+
+    #[test]
+    fn launcher_theme_roundtrips_and_geometry_fits_edit_well() {
+        assert_eq!(LauncherTheme::default(), LauncherTheme::MonsterPlush);
+        assert_eq!(LauncherTheme::ObsidianBlue.ini_val(), "obsidian");
+        assert_eq!(LauncherTheme::MonsterPlush.ini_val(), "plush");
+        assert_eq!(LauncherTheme::ViceGlass.ini_val(), "vice");
+        assert_eq!(LauncherTheme::from_name("obsidian"), LauncherTheme::ObsidianBlue);
+        assert_eq!(LauncherTheme::from_name("plush"), LauncherTheme::MonsterPlush);
+        assert_eq!(LauncherTheme::from_name("vice"), LauncherTheme::ViceGlass);
+        assert_eq!(LauncherTheme::from_name("unknown"), LauncherTheme::MonsterPlush);
+        assert!(BASE_W == 900 && BASE_H == 620);
+        assert!(PATH_EDIT_X > CONTENT_X && PATH_EDIT_X + PATH_EDIT_W < BASE_W);
     }
 }

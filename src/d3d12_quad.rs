@@ -347,7 +347,8 @@ fn create_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option<QuadPip
     }
 }
 
-/// Live 1-pass Neural Clarity shader supporting SDR, HDR10 (PQ Rec.2020), and scRGB!
+/// Live 1-pass Picture & Visual Settings + Motion-Adaptive Luma RCAS shader supporting
+/// SDR (`R8G8B8A8` / `B8G8R8A8`), HDR10 (`R10G10B10A2_UNORM` PQ Rec.2020), and scRGB (`FP16`)!
 #[cfg(windows)]
 const CLARITY_HLSL: &str = r#"
 Texture2D<float4> gSrc : register(t0);
@@ -356,6 +357,14 @@ cbuffer ClarityParams : register(b0) {
     float gLocalContrast;
     float gShadowLift;
     float gVibrance;
+    float gBrightness;
+    float gContrast;
+    float gGamma;
+    float gSaturation;
+    float gTemperature;
+    float gDehaze;
+    float gVignette;
+    float gSplitX;
 };
 
 struct VSOut {
@@ -379,10 +388,26 @@ float luma2020(float3 c) {
     return dot(c, float3(0.2627, 0.6780, 0.0593));
 }
 
+bool has_extra_grading() {
+    return gLocalContrast > 1e-4
+        || abs(gShadowLift) > 1e-4
+        || abs(gVibrance) > 1e-4
+        || abs(gBrightness) > 1e-4
+        || abs(gContrast) > 1e-4
+        || abs(gGamma - 1.0) > 1e-4
+        || abs(gSaturation) > 1e-4
+        || abs(gTemperature) > 1e-4
+        || gDehaze > 1e-4
+        || abs(gVignette) > 1e-4;
+}
+
 // OptiScaler v10 / AMD FidelityFX RCAS-inspired Luma-Only adaptive sharpener:
 // - Sharpens luminance ONLY -> zero chroma fringing on neon signs, hair & car edges during RS pans!
 // - Contrast-adaptive negative lobe clamped to neighborhood min/max -> zero halos & zero fireflies!
 float3 rcas_luma_01(float3 c, float3 n, float3 s, float3 e, float3 w, float3 lumaW, float sharpness) {
+    if (sharpness <= 1e-4) {
+        return c;
+    }
     float lC = dot(c, lumaW);
     float lN = dot(n, lumaW);
     float lS = dot(s, lumaW);
@@ -408,7 +433,87 @@ float3 rcas_luma_01(float3 c, float3 n, float3 s, float3 e, float3 w, float3 lum
     return saturate(c * ratio);
 }
 
-// SDR 8-bit backbuffer clarity + Motion-Adaptive Luma RCAS pass (~0.07ms 5-tap RS fast path)
+// Shared perceptual Picture & Visual grading (Dehaze, Brightness, Gamma, Contrast, Shadow Lift,
+// Color Temperature, Vibrance, Saturation, Anti-Vignette / Cinema Vignette).
+float3 apply_picture_grade_01(float3 rgb, float2 uv, float3 lumaW, float strengthScale, float pivot) {
+    // 1. Atmospheric De-Haze (lifts milky fog/TAA veil while protecting deep shadows & highlights)
+    if (gDehaze > 1e-4) {
+        float lH = dot(rgb, lumaW);
+        float minC = min(rgb.r, min(rgb.g, rgb.b));
+        float hazeMask = smoothstep(0.06, 0.40, lH) * smoothstep(0.96, 0.58, lH);
+        float veil = minC * gDehaze * 0.24 * strengthScale * hazeMask;
+        rgb = saturate((rgb - veil) / max(1.0 - veil * 0.85, 0.55));
+    }
+
+    // 2. Highlight-protected Brightness / Exposure
+    if (abs(gBrightness) > 1e-4) {
+        float b = gBrightness * 0.80 * strengthScale;
+        if (b > 0.0) {
+            float lB = dot(rgb, lumaW);
+            float hiRoll = smoothstep(1.0, 0.62, lB);
+            rgb = saturate(rgb + (rgb * 0.65 + 0.08) * b * hiRoll);
+        } else {
+            rgb = saturate(rgb * (1.0 + b));
+        }
+    }
+
+    // 3. Perceptual Gamma
+    if (abs(gGamma - 1.0) > 1e-4) {
+        float gEff = lerp(1.0, clamp(gGamma, 0.65, 1.45), strengthScale);
+        rgb = pow(max(rgb, 1e-5), 1.0 / gEff);
+    }
+
+    // 4. Perceptual Contrast around mid-grey pivot
+    if (abs(gContrast) > 1e-4) {
+        float cMul = 1.0 + gContrast * 0.90 * strengthScale;
+        rgb = saturate((rgb - pivot) * cMul + pivot);
+    }
+
+    // 5. Shadow Lift / Deep Black Anchor
+    if (abs(gShadowLift) > 1e-4) {
+        float l2 = dot(rgb, lumaW);
+        float contactAnchor = smoothstep(0.015, 0.085, l2);
+        float shadowMask = (1.0 - smoothstep(0.04, 0.42, l2)) * contactAnchor;
+        rgb = saturate(rgb + rgb * (gShadowLift * shadowMask * 2.1 * strengthScale));
+    }
+
+    // 6. White-balanced Color Temperature (cool cyan <-> warm Vice golden sunset)
+    if (abs(gTemperature) > 1e-4) {
+        float t = gTemperature * strengthScale;
+        float lBefore = dot(rgb, lumaW);
+        float3 wb = float3(1.0 + t * 0.22, 1.0 + t * 0.03, 1.0 - t * 0.24);
+        float3 tinted = max(rgb * wb, 0.0);
+        float lAfter = dot(tinted, lumaW);
+        rgb = saturate(tinted * (lBefore / max(lAfter, 1e-4)));
+    }
+
+    // 7. Skin-safe Perceptual Vibrance + Master Saturation
+    if (abs(gVibrance) > 1e-4 || abs(gSaturation) > 1e-4) {
+        float mx = max(rgb.r, max(rgb.g, rgb.b));
+        float mn = min(rgb.r, min(rgb.g, rgb.b));
+        float sat = mx - mn;
+        float l3 = dot(rgb, lumaW);
+        float vib = (gVibrance * strengthScale) * (1.0 - sat) * smoothstep(0.04, 0.18, l3);
+        float satAdj = gSaturation * strengthScale;
+        rgb = saturate(lerp(float3(l3, l3, l3), rgb, max(1.0 + vib + satAdj, 0.0)));
+    }
+
+    // 8. Anti-Vignette (negative = lift GTA dark edges!) or Cinema Vignette (positive)
+    if (abs(gVignette) > 1e-4) {
+        float2 d = uv - 0.5;
+        float r2 = dot(d, d) * 2.0;
+        float edge = smoothstep(0.18, 1.0, r2);
+        if (gVignette < 0.0) {
+            rgb = saturate(rgb * (1.0 + (-gVignette) * edge * 0.55 * strengthScale));
+        } else {
+            rgb = saturate(rgb * (1.0 - gVignette * edge * 0.65 * strengthScale));
+        }
+    }
+
+    return rgb;
+}
+
+// SDR 8-bit backbuffer clarity + Picture Settings + Motion-Adaptive Luma RCAS pass (~0.07ms fast path)
 float4 PSMainClaritySdr(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -416,53 +521,52 @@ float4 PSMainClaritySdr(VSOut i) : SV_Target {
     int2 p  = clamp(int2(i.pos.xy), int2(0, 0), hi);
 
     float4 center = gSrc.Load(int3(p, 0));
+    if (gSplitX > 0.01) {
+        float splitPx = gSplitX * (float)gw;
+        if (abs(i.pos.x - splitPx) < 1.25) {
+            return float4(0.09, 0.88, 1.0, center.a);
+        }
+        if (i.pos.x < splitPx) {
+            return center;
+        }
+    }
+
     float3 c = center.rgb;
     float3 n = gSrc.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb;
     float3 s = gSrc.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb;
     float3 e = gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb;
     float3 w = gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb;
+    const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
 
     // 1. OptiScaler v10-style Luma-Only RCAS (zero chroma shift, zero halos, crisp RS camera pans!)
-    float3 rgb = rcas_luma_01(c, n, s, e, w, float3(0.2126, 0.7152, 0.0722), gSharpen);
+    float3 rgb = rcas_luma_01(c, n, s, e, w, lumaW, gSharpen);
 
-    // Ultra-fast 5-tap early exit when running RS Camera Anti-Blur alone (skips 4 wide taps + grading!)
+    // Ultra-fast 5-tap early exit when running RS Camera Anti-Blur / Sharpness alone
     [branch]
-    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+    if (!has_extra_grading()) {
         return float4(rgb, center.a);
     }
 
-    // 2. Wide 2px local-structure micro-contrast + RT specular highlight preservation
-    float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
-    float3 ne = gSrc.Load(int3(clamp(p + int2( 2, -2), int2(0, 0), hi), 0)).rgb;
-    float3 sw = gSrc.Load(int3(clamp(p + int2(-2,  2), int2(0, 0), hi), 0)).rgb;
-    float3 se = gSrc.Load(int3(clamp(p + int2( 2,  2), int2(0, 0), hi), 0)).rgb;
-    float lC = luma709(rgb);
-    float lWide = luma709((n + s + e + w + nw + ne + sw + se) * 0.125);
-    float protect = smoothstep(0.02, 0.12, lC) * smoothstep(0.99, 0.86, lC);
-    float micro = clamp((lC - lWide) * gLocalContrast * 2.15 * protect, -0.11, 0.14);
-    // Crisp RT specular reflection gleam (wet roads, glass, clearcoat) without clipping
-    float specEdge = max(lC - lWide, 0.0) * smoothstep(0.50, 0.85, lC) * smoothstep(0.99, 0.90, lC);
-    float specPop = min(specEdge * gLocalContrast * 0.55, 0.055);
-    rgb = saturate(rgb * (1.0 + micro + specPop));
+    // 2. Wide 2px local-structure micro-contrast (De-Blur) + RT specular highlight preservation
+    if (gLocalContrast > 1e-4) {
+        float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
+        float3 ne = gSrc.Load(int3(clamp(p + int2( 2, -2), int2(0, 0), hi), 0)).rgb;
+        float3 sw = gSrc.Load(int3(clamp(p + int2(-2,  2), int2(0, 0), hi), 0)).rgb;
+        float3 se = gSrc.Load(int3(clamp(p + int2( 2,  2), int2(0, 0), hi), 0)).rgb;
+        float lC = luma709(rgb);
+        float lWide = luma709((n + s + e + w + nw + ne + sw + se) * 0.125);
+        float protect = smoothstep(0.02, 0.12, lC) * smoothstep(0.99, 0.86, lC);
+        float micro = clamp((lC - lWide) * gLocalContrast * 2.15 * protect, -0.11, 0.14);
+        float specEdge = max(lC - lWide, 0.0) * smoothstep(0.50, 0.85, lC) * smoothstep(0.99, 0.90, lC);
+        float specPop = min(specEdge * gLocalContrast * 0.55, 0.055);
+        rgb = saturate(rgb * (1.0 + micro + specPop));
+    }
 
-    // 3. RT Contact-Shadow Anchor + adaptive RTGI bounce reveal (rich blacks, zero milky haze!)
-    float l2 = luma709(rgb);
-    float contactAnchor = smoothstep(0.015, 0.085, l2);
-    float shadowMask = (1.0 - smoothstep(0.04, 0.42, l2)) * contactAnchor;
-    rgb = saturate(rgb + rgb * (gShadowLift * shadowMask * 2.1));
-
-    // 4. Natural perceptual vibrance (boosts muted RT bounces without clipping reds/skin)
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    float mn = min(rgb.r, min(rgb.g, rgb.b));
-    float sat = mx - mn;
-    float l3 = luma709(rgb);
-    float vib = gVibrance * (1.0 - sat) * smoothstep(0.04, 0.18, l3);
-    rgb = saturate(lerp(float3(l3, l3, l3), rgb, 1.0 + vib));
-
+    rgb = apply_picture_grade_01(rgb, i.uv, lumaW, 1.0, 0.50);
     return float4(rgb, center.a);
 }
 
-// HDR10 ST.2084 PQ Rec.2020 RT-aware clarity + Motion-Adaptive Luma RCAS pass
+// HDR10 ST.2084 PQ Rec.2020 RT-aware clarity + Picture Settings + Motion-Adaptive Luma RCAS pass
 float4 PSMainClarityHdr10(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -470,48 +574,50 @@ float4 PSMainClarityHdr10(VSOut i) : SV_Target {
     int2 p  = clamp(int2(i.pos.xy), int2(0, 0), hi);
 
     float4 center = gSrc.Load(int3(p, 0));
+    if (gSplitX > 0.01) {
+        float splitPx = gSplitX * (float)gw;
+        if (abs(i.pos.x - splitPx) < 1.25) {
+            return float4(0.38, 0.58, 0.62, center.a);
+        }
+        if (i.pos.x < splitPx) {
+            return center;
+        }
+    }
+
     float3 c = center.rgb;
     float3 n = gSrc.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb;
     float3 s = gSrc.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb;
     float3 e = gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb;
     float3 w = gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb;
+    const float3 lumaW = float3(0.2627, 0.6780, 0.0593);
 
-    float3 rgb = rcas_luma_01(c, n, s, e, w, float3(0.2627, 0.6780, 0.0593), gSharpen * 0.90);
+    float3 rgb = rcas_luma_01(c, n, s, e, w, lumaW, gSharpen * 0.90);
 
     [branch]
-    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+    if (!has_extra_grading()) {
         return float4(rgb, center.a);
     }
 
-    float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
-    float3 ne = gSrc.Load(int3(clamp(p + int2( 2, -2), int2(0, 0), hi), 0)).rgb;
-    float3 sw = gSrc.Load(int3(clamp(p + int2(-2,  2), int2(0, 0), hi), 0)).rgb;
-    float3 se = gSrc.Load(int3(clamp(p + int2( 2,  2), int2(0, 0), hi), 0)).rgb;
-    float lC = luma2020(rgb);
-    float lWide = luma2020((n + s + e + w + nw + ne + sw + se) * 0.125);
-    // Protect deep blacks and bright specular HDR highlights (> ~600 nits PQ ~0.70)
-    float protect = smoothstep(0.03, 0.14, lC) * smoothstep(0.86, 0.66, lC);
-    float micro = clamp((lC - lWide) * gLocalContrast * 1.70 * protect, -0.07, 0.085);
-    float specEdge = max(lC - lWide, 0.0) * smoothstep(0.42, 0.66, lC) * smoothstep(0.84, 0.70, lC);
-    float specPop = min(specEdge * gLocalContrast * 0.38, 0.035);
-    rgb = saturate(rgb + rgb * (micro + specPop));
+    if (gLocalContrast > 1e-4) {
+        float3 nw = gSrc.Load(int3(clamp(p + int2(-2, -2), int2(0, 0), hi), 0)).rgb;
+        float3 ne = gSrc.Load(int3(clamp(p + int2( 2, -2), int2(0, 0), hi), 0)).rgb;
+        float3 sw = gSrc.Load(int3(clamp(p + int2(-2,  2), int2(0, 0), hi), 0)).rgb;
+        float3 se = gSrc.Load(int3(clamp(p + int2( 2,  2), int2(0, 0), hi), 0)).rgb;
+        float lC = luma2020(rgb);
+        float lWide = luma2020((n + s + e + w + nw + ne + sw + se) * 0.125);
+        float protect = smoothstep(0.03, 0.14, lC) * smoothstep(0.86, 0.66, lC);
+        float micro = clamp((lC - lWide) * gLocalContrast * 1.70 * protect, -0.07, 0.085);
+        float specEdge = max(lC - lWide, 0.0) * smoothstep(0.42, 0.66, lC) * smoothstep(0.84, 0.70, lC);
+        float specPop = min(specEdge * gLocalContrast * 0.38, 0.035);
+        rgb = saturate(rgb + rgb * (micro + specPop));
+    }
 
-    float l2 = luma2020(rgb);
-    float contactAnchor = smoothstep(0.02, 0.10, l2);
-    float shadowMask = (1.0 - smoothstep(0.04, 0.36, l2)) * contactAnchor;
-    rgb = saturate(rgb + rgb * (gShadowLift * shadowMask * 1.45));
-
-    float mx = max(rgb.r, max(rgb.g, rgb.b));
-    float mn = min(rgb.r, min(rgb.g, rgb.b));
-    float sat = mx - mn;
-    float l3 = luma2020(rgb);
-    float vib = (gVibrance * 0.75) * (1.0 - sat) * smoothstep(0.06, 0.20, l3) * smoothstep(0.85, 0.65, l3);
-    rgb = saturate(lerp(float3(l3, l3, l3), rgb, 1.0 + vib));
-
+    // Restrained HDR PQ grading scale (0.72) preserves peak highlight headroom cleanly
+    rgb = apply_picture_grade_01(rgb, i.uv, lumaW, 0.72, 0.42);
     return float4(rgb, center.a);
 }
 
-// scRGB linear FP16 clarity + Motion-Adaptive Luma RCAS pass
+// scRGB linear FP16 clarity + Picture Settings + Motion-Adaptive Luma RCAS pass
 float4 PSMainClarityScRgb(VSOut i) : SV_Target {
     uint gw, gh;
     gSrc.GetDimensions(gw, gh);
@@ -519,40 +625,60 @@ float4 PSMainClarityScRgb(VSOut i) : SV_Target {
     int2 p  = clamp(int2(i.pos.xy), int2(0, 0), hi);
 
     float4 center = gSrc.Load(int3(p, 0));
+    if (gSplitX > 0.01) {
+        float splitPx = gSplitX * (float)gw;
+        if (abs(i.pos.x - splitPx) < 1.25) {
+            return float4(0.20, 2.10, 2.50, center.a);
+        }
+        if (i.pos.x < splitPx) {
+            return center;
+        }
+    }
+
     float3 c = sqrt(max(center.rgb, 0.0));
     float3 n = sqrt(max(gSrc.Load(int3(clamp(p + int2( 0, -1), int2(0, 0), hi), 0)).rgb, 0.0));
     float3 s = sqrt(max(gSrc.Load(int3(clamp(p + int2( 0,  1), int2(0, 0), hi), 0)).rgb, 0.0));
     float3 e = sqrt(max(gSrc.Load(int3(clamp(p + int2( 1,  0), int2(0, 0), hi), 0)).rgb, 0.0));
     float3 w = sqrt(max(gSrc.Load(int3(clamp(p + int2(-1,  0), int2(0, 0), hi), 0)).rgb, 0.0));
+    const float3 lumaW = float3(0.2126, 0.7152, 0.0722);
 
-    float lC = luma709(c);
-    float lN = luma709(n);
-    float lS = luma709(s);
-    float lE = luma709(e);
-    float lW = luma709(w);
-    float minL = min(lC, min(min(lN, lS), min(lE, lW)));
-    float maxL = max(lC, max(max(lN, lS), max(lE, lW)));
-    float ceiling = max(maxL, 1.0);
-    float ampMin = minL / max(4.0 * maxL, 1e-4);
-    float ampMax = (ceiling - maxL) / max(4.0 * (ceiling - minL), 1e-4);
-    float peak = -rcp(lerp(8.0, 5.1, saturate(gSharpen * 0.90)));
-    float lobe = max(-min(ampMin, ampMax), peak) * saturate(gSharpen * 0.90);
-    float lSharp = clamp((lC + lobe * (lN + lS + lE + lW)) * rcp(1.0 + 4.0 * lobe), minL, maxL);
-    float ratio = lerp(1.0, lSharp / max(lC, 1e-4), smoothstep(0.02, 0.08, lC));
-    float3 rgb = max(c * ratio, 0.0);
+    float3 rgb = c;
+    if (gSharpen > 1e-4) {
+        float lC = luma709(c);
+        float lN = luma709(n);
+        float lS = luma709(s);
+        float lE = luma709(e);
+        float lW = luma709(w);
+        float minL = min(lC, min(min(lN, lS), min(lE, lW)));
+        float maxL = max(lC, max(max(lN, lS), max(lE, lW)));
+        float ceiling = max(maxL, 1.0);
+        float ampMin = minL / max(4.0 * maxL, 1e-4);
+        float ampMax = (ceiling - maxL) / max(4.0 * (ceiling - minL), 1e-4);
+        float peak = -rcp(lerp(8.0, 5.1, saturate(gSharpen * 0.90)));
+        float lobe = max(-min(ampMin, ampMax), peak) * saturate(gSharpen * 0.90);
+        float lSharp = clamp((lC + lobe * (lN + lS + lE + lW)) * rcp(1.0 + 4.0 * lobe), minL, maxL);
+        float ratio = lerp(1.0, lSharp / max(lC, 1e-4), smoothstep(0.02, 0.08, lC));
+        rgb = max(c * ratio, 0.0);
+    }
 
     [branch]
-    if (gLocalContrast <= 1e-4 && gShadowLift <= 1e-4 && gVibrance <= 1e-4) {
+    if (!has_extra_grading()) {
         return float4(rgb * rgb, center.a);
     }
 
-    float lCur = luma709(rgb);
-    float lAvg = luma709((n + s + e + w) * 0.25);
-    float protect = smoothstep(0.04, 0.16, lCur) * smoothstep(3.0, 1.5, lCur);
-    float micro = clamp((lCur - lAvg) * gLocalContrast * 1.6 * protect, -0.08, 0.09);
-    rgb = max(rgb * (1.0 + micro), 0.0);
+    if (gLocalContrast > 1e-4) {
+        float lCur = luma709(rgb);
+        float lAvg = luma709((n + s + e + w) * 0.25);
+        float protect = smoothstep(0.04, 0.16, lCur) * smoothstep(3.0, 1.5, lCur);
+        float micro = clamp((lCur - lAvg) * gLocalContrast * 1.6 * protect, -0.08, 0.09);
+        rgb = max(rgb * (1.0 + micro), 0.0);
+    }
 
-    return float4(rgb * rgb, center.a);
+    // Tone-map SDR range smoothly while preserving HDR > 1.0 specular energy
+    float peakVal = max(max(rgb.r, max(rgb.g, rgb.b)), 1.0);
+    float3 norm = saturate(rgb / peakVal);
+    float3 graded = apply_picture_grade_01(norm, i.uv, lumaW, 0.85, 0.50) * peakVal;
+    return float4(graded * graded, center.a);
 }
 "#;
 
@@ -629,7 +755,7 @@ fn create_clarity_pipeline(device: &ID3D12Device, format: DXGI_FORMAT) -> Option
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 4,
+                    Num32BitValues: 12,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -730,7 +856,7 @@ pub fn record_neural_clarity(
     back: &ID3D12Resource,
     src_copy: &ID3D12Resource,
     tex_format: DXGI_FORMAT,
-    params: [f32; 4],
+    params: [f32; 12],
 ) -> bool {
     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
         return false;
@@ -820,7 +946,7 @@ pub fn record_neural_clarity(
         let heaps = [Some(pipe.srv_heap.clone())];
         list.SetDescriptorHeaps(&heaps);
         list.SetGraphicsRootDescriptorTable(0, srv_gpu);
-        list.SetGraphicsRoot32BitConstants(1, 4, params.as_ptr().cast(), 0);
+        list.SetGraphicsRoot32BitConstants(1, 12, params.as_ptr().cast(), 0);
         list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         list.DrawInstanced(3, 1, 0, 0);
     }
@@ -1060,5 +1186,26 @@ mod tests {
         let reloaded = crate::config::BoostConfig::load(&dir, &hw);
         assert_eq!(reloaded.ui_scale, UiScaleMode::Scale65);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn picture_and_clarity_hlsl_shaders_compile_cleanly() {
+        assert!(
+            compile_hlsl_src(CLARITY_HLSL, s!("VSMain"), s!("vs_5_0")).is_some(),
+            "CLARITY_HLSL VSMain failed to compile"
+        );
+        assert!(
+            compile_hlsl_src(CLARITY_HLSL, s!("PSMainClaritySdr"), s!("ps_5_0")).is_some(),
+            "CLARITY_HLSL PSMainClaritySdr failed to compile"
+        );
+        assert!(
+            compile_hlsl_src(CLARITY_HLSL, s!("PSMainClarityHdr10"), s!("ps_5_0")).is_some(),
+            "CLARITY_HLSL PSMainClarityHdr10 failed to compile"
+        );
+        assert!(
+            compile_hlsl_src(CLARITY_HLSL, s!("PSMainClarityScRgb"), s!("ps_5_0")).is_some(),
+            "CLARITY_HLSL PSMainClarityScRgb failed to compile"
+        );
     }
 }

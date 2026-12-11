@@ -41,9 +41,9 @@ fn copy_dlss5_files(src_dir: &Path, dst_dir: &Path) -> Result<usize, String> {
 /// Imports external NeuralScreen / DLSS 5 runtime DLLs (`nvngx.dll` + `nvngx_dlssnr.dll` + `Spout*.dll`)
 /// from a user-selected folder (supports `native\`, `_internal\`, `neural\` subfolders) into `Larp\M0ModMenu\neural\`.
 pub fn import_dlss5_runtime(larp_raw: &Path, src_raw: &Path) -> Result<Vec<String>, String> {
-    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+    let larp_dir = normalize_port_dir_any(larp_raw).ok_or_else(|| {
         format!(
-            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            "Select a valid Larp / VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
             larp_raw.display()
         )
     })?;
@@ -119,6 +119,30 @@ pub fn save_launcher_language(lang: m0_mod_menu::config::Language) {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::write(p, lang.ini_val());
+    }
+}
+
+fn launcher_theme_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
+    Some(PathBuf::from(base).join("M0ModMenu").join("launcher_theme.txt"))
+}
+
+pub fn load_saved_launcher_theme() -> Option<crate::ui_state::LauncherTheme> {
+    let p = launcher_theme_pref_path()?;
+    let txt = std::fs::read_to_string(p).ok()?;
+    let trimmed = txt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(crate::ui_state::LauncherTheme::from_name(trimmed))
+}
+
+pub fn save_launcher_theme(theme: crate::ui_state::LauncherTheme) {
+    if let Some(p) = launcher_theme_pref_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, theme.ini_val());
     }
 }
 
@@ -500,15 +524,15 @@ where
     use std::ffi::c_void;
     use std::io::{BufWriter, Write};
 
-    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+    let larp_dir = normalize_port_dir_any(larp_raw).ok_or_else(|| {
         format!(
-            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            "Select a valid Larp / VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
             larp_raw.display()
         )
     })?;
-    if is_larp_running() {
+    if is_larp_running() || is_vodka_running() {
         return Err(
-            "larp.exe is currently running! Close the game first, then click Download DLSS 5 again."
+            "larp.exe / vodka.exe is currently running! Close the game first, then click Download DLSS 5 again."
                 .into(),
         );
     }
@@ -829,20 +853,24 @@ where
         FSR_SDK_240_ASSETS, FSR_SDK_240_TOTAL_BYTES, FSR_SDK_HOST, FSR_SDK_VERSION, sha256_file,
     };
 
-    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+    let larp_dir = normalize_port_dir_any(larp_raw).ok_or_else(|| {
         format!(
-            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            "Select a valid Larp / VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
             larp_raw.display()
         )
     })?;
-    if is_larp_running() {
+    if is_larp_running() || is_vodka_running() {
         return Err(
-            "larp.exe is currently running! Close the game first, then click Download FSR 4.1.2 again."
+            "larp.exe / vodka.exe is currently running! Close the game first, then click Download FSR 4.1.2 again."
                 .into(),
         );
     }
 
-    let dst_fsr = larp_dir.join("bin").join("fsr");
+    let dst_fsr = if larp_dir.join("vodka.exe").is_file() {
+        larp_dir.join("fsr")
+    } else {
+        larp_dir.join("bin").join("fsr")
+    };
     std::fs::create_dir_all(&dst_fsr)
         .map_err(|e| format!("Failed to create {}: {e}", dst_fsr.display()))?;
 
@@ -1165,9 +1193,9 @@ where
         AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_URL, AMDNR_VERSION, sha256_file,
     };
 
-    let larp_dir = normalize_larp_dir(larp_raw).ok_or_else(|| {
+    let larp_dir = normalize_port_dir_any(larp_raw).ok_or_else(|| {
         format!(
-            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            "Select a valid Larp / VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
             larp_raw.display()
         )
     })?;
@@ -2414,11 +2442,12 @@ pub fn install_m0(
     let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
     let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
 
-    // Detect OptiScaler in Larp\bin\: OptiScaler checks its own DLL filename (`dxgi.dll` /
+    // Detect OptiScaler / AMDNR in Larp\bin\: OptiScaler checks its own DLL filename (`dxgi.dll` /
     // `winmm.dll` / etc.) and Detours DXGI/D3D12 internally, so renaming OptiScaler to
     // `dxgi_chain.dll` causes `exit -1073741571` / `exit -1073741819`!
-    // When OptiScaler is present, auto-repair any broken chain and install M0 cleanly in
-    // OptiScaler-Safe Standalone mode (`Larp\mods\M0ModMenu.dll`, F4-Only, [Insert] free)!
+    // When OptiScaler / AMDNR is present, auto-repair any broken chain and install M0 cleanly at
+    // `Larp\mods\M0ModMenu.dll` while KEEPING the full Booster + AMD Hub + Picture Settings active
+    // (auto-shifting M0's Booster key from [Insert] -> [Home] so OptiScaler/AMDNR keeps [Insert]!).
     let dst_dll = bin_dir.join("dxgi.dll");
     let chain_dll = bin_dir.join("dxgi_chain.dll");
     let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
@@ -2427,7 +2456,7 @@ pub fn install_m0(
 
     if let Some(ref opti_where) = optiscaler_hit {
         log.push(format!(
-            "OptiScaler detected ({opti_where}) — switching automatically to OptiScaler-Safe Standalone mode!"
+            "OptiScaler / AMDNR detected ({opti_where}) — using crash-free Larp\\mods\\M0ModMenu.dll coexistence!"
         ));
         // Auto-repair any previous install that renamed OptiScaler's dxgi.dll -> dxgi_chain.dll
         if chain_dll.is_file() && is_optiscaler_dll(&chain_dll) {
@@ -2444,7 +2473,7 @@ pub fn install_m0(
             std::fs::remove_file(&dst_dll).map_err(|e| {
                 format!("Failed to remove conflicting M0 bin\\dxgi.dll next to OptiScaler: {e}")
             })?;
-            log.push("Removed conflicting M0 bin\\dxgi.dll (OptiScaler owns DXGI hook)".into());
+            log.push("Removed conflicting M0 bin\\dxgi.dll (OptiScaler / AMDNR owns DXGI hook)".into());
         }
         let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
 
@@ -2456,9 +2485,21 @@ pub fn install_m0(
                 mods_m0_dll.display()
             )
         })?;
-        hk.mod_menu_only = true;
+        // Keep FULL Booster + AMD Hub + Picture Settings enabled (do NOT force Trainer-Only!),
+        // and shift M0's Booster hotkey off [Insert] -> [Home] so OptiScaler/AMDNR keeps [Insert]!
+        if !hk.mod_menu_only && hk.open_vk == 0x2D {
+            hk.open_vk = if hk.trainer_vk != 0x24 && hk.waypoint_vk != 0x24 {
+                0x24 // VK_HOME
+            } else {
+                0x21 // VK_PRIOR (PgUp)
+            };
+            log.push(format!(
+                "Auto-shifted M0 Booster key to [{}] so OptiScaler / AMDNR keeps [Insert] free!",
+                vk_display_name(hk.open_vk)
+            ));
+        }
         log.push(format!(
-            "Installed OptiScaler-safe Standalone Mod Menu ({:.2} MB) -> {}",
+            "Installed OptiScaler-safe M0 Mod Menu ({:.2} MB) -> {}",
             dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
             mods_m0_dll.display()
         ));
@@ -2668,6 +2709,909 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
 }
 
 // ============================================================================
+// Native VODKA Booster Engine (skuza-oss/vodka — root vodka.exe, mods\, launcher-config.json)
+// ============================================================================
+
+/// Accepts either a valid Larp folder (`bin\larp.exe`) or a valid VODKA folder (`vodka.exe`).
+pub fn normalize_port_dir_any(raw: &Path) -> Option<PathBuf> {
+    normalize_larp_dir(raw).or_else(|| normalize_vodka_dir(raw))
+}
+
+/// Normalizes a user-supplied VODKA folder path:
+/// accepts `<Vodka>\` (`vodka.exe` at root OR `bin\vodka.exe`), `<Vodka>\bin\`, or a parent
+/// folder containing `Vodka\`, `VODKA\`, or `vodka-win64\`.
+pub fn normalize_vodka_dir(raw: &Path) -> Option<PathBuf> {
+    let trimmed = raw
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    if p.join("vodka.exe").is_file() {
+        if p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
+            && let Some(parent) = p.parent()
+        {
+            return Some(parent.to_path_buf());
+        }
+        return Some(p);
+    }
+    if p.join("bin").join("vodka.exe").is_file() {
+        return Some(p);
+    }
+    for sub in ["Vodka", "VODKA", "vodka", "vodka-win64", "Vodka-win64"] {
+        let child = p.join(sub);
+        if child.join("vodka.exe").is_file() || child.join("bin").join("vodka.exe").is_file() {
+            return Some(child);
+        }
+    }
+    None
+}
+
+/// Returns the folder holding `vodka.exe` (`<Vodka>\` for standard `vodka-win64.zip`,
+/// or `<Vodka>\bin\` for `bin\` layouts).
+pub fn vodka_exe_dir(vodka_dir: &Path) -> PathBuf {
+    if vodka_dir.join("vodka.exe").is_file() {
+        vodka_dir.to_path_buf()
+    } else if vodka_dir.join("bin").join("vodka.exe").is_file() {
+        vodka_dir.join("bin")
+    } else {
+        vodka_dir.to_path_buf()
+    }
+}
+
+/// Extracts a JSON string value for `key` (skipping string contents properly so nested text never collides).
+fn json_extract_string_field(json: &str, key: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let key_start = i + 1;
+            i += 1;
+            let mut parsed = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'"' => parsed.push('"'),
+                        b'\\' => parsed.push('\\'),
+                        b'/' => parsed.push('/'),
+                        b'n' => parsed.push('\n'),
+                        b'r' => parsed.push('\r'),
+                        b't' => parsed.push('\t'),
+                        other => parsed.push(other as char),
+                    }
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = json[i..].chars().next()?;
+                    parsed.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            let _ = key_start;
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if parsed == key && j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let mut val = String::new();
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 1;
+                            match bytes[j] {
+                                b'"' => val.push('"'),
+                                b'\\' => val.push('\\'),
+                                b'/' => val.push('/'),
+                                b'n' => val.push('\n'),
+                                b'r' => val.push('\r'),
+                                b't' => val.push('\t'),
+                                other => val.push(other as char),
+                            }
+                            j += 1;
+                        } else if bytes[j] == b'"' {
+                            return Some(val);
+                        } else {
+                            let ch = json[j..].chars().next()?;
+                            val.push(ch);
+                            j += ch.len_utf8();
+                        }
+                    }
+                    return None;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Locates VODKA's `launcher-config.json` following `skuza-oss/vodka`'s exact lookup priority:
+/// 1. Portable `<Vodka>\launcher-config.json`
+/// 2. `F:\UserData\larp-launcher\launcher-config.json`
+/// 3. `%APPDATA%\app.skuza.vodka\launcher-config.json`
+pub fn find_vodka_launcher_config(vodka_dir: &Path) -> Option<PathBuf> {
+    let portable = vodka_dir.join("launcher-config.json");
+    if portable.is_file() {
+        return Some(portable);
+    }
+    let exe_portable = vodka_exe_dir(vodka_dir).join("launcher-config.json");
+    if exe_portable.is_file() {
+        return Some(exe_portable);
+    }
+    let f_drive = PathBuf::from(r"F:\UserData\larp-launcher\launcher-config.json");
+    if f_drive.is_file() {
+        return Some(f_drive);
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let std_cfg = PathBuf::from(appdata)
+            .join("app.skuza.vodka")
+            .join("launcher-config.json");
+        if std_cfg.is_file() {
+            return Some(std_cfg);
+        }
+    }
+    None
+}
+
+/// Resolves VODKA's active `data` directory (`<dataDir>\7952987A\settings.ini`).
+pub fn resolve_vodka_data_dir(vodka_dir: &Path) -> PathBuf {
+    if let Some(cfg_path) = find_vodka_launcher_config(vodka_dir)
+        && let Ok(txt) = std::fs::read_to_string(&cfg_path)
+        && let Some(data_dir) = json_extract_string_field(&txt, "dataDir")
+    {
+        let t = data_dir.trim();
+        if !t.is_empty() {
+            let p = PathBuf::from(t);
+            return if p.is_absolute() { p } else { vodka_dir.join(p) };
+        }
+    }
+    let local_data = vodka_dir.join("data");
+    if local_data.is_dir() {
+        return local_data;
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let app_data = PathBuf::from(appdata).join("app.skuza.vodka").join("data");
+        if app_data.is_dir() {
+            return app_data;
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("larp").join("data");
+    }
+    local_data
+}
+
+/// Automatically discovers an existing VODKA installation (`vodka.exe`):
+/// 1. Reads `%APPDATA%\app.skuza.vodka\launcher-config.json` (`larpExe` path) for instant discovery.
+/// 2. Scans current EXE folder, Desktop, Downloads, and shallow drive roots.
+pub fn auto_detect_vodka_dir() -> Option<PathBuf> {
+    // 1. Instant hit from VODKA Launcher's saved launcher-config.json (`larpExe`)
+    let mut cfg_cands = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        cfg_cands.push(
+            PathBuf::from(appdata)
+                .join("app.skuza.vodka")
+                .join("launcher-config.json"),
+        );
+    }
+    cfg_cands.push(PathBuf::from(r"F:\UserData\larp-launcher\launcher-config.json"));
+    for cfg_p in cfg_cands {
+        if let Ok(txt) = std::fs::read_to_string(&cfg_p)
+            && let Some(exe_str) = json_extract_string_field(&txt, "larpExe")
+        {
+            let exe_p = PathBuf::from(exe_str.trim());
+            if let Some(parent) = exe_p.parent()
+                && let Some(found) = normalize_vodka_dir(parent)
+            {
+                return Some(found);
+            }
+        }
+    }
+
+    // 2. Nearby folders, Desktop, Downloads
+    let mut direct_cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        direct_cands.push(dir.to_path_buf());
+        if let Some(p1) = dir.parent() {
+            direct_cands.push(p1.to_path_buf());
+            if let Some(p2) = p1.parent() {
+                direct_cands.push(p2.to_path_buf());
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        direct_cands.push(cwd);
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let up = PathBuf::from(profile);
+        direct_cands.push(up.join("Desktop"));
+        direct_cands.push(up.join("Downloads"));
+    }
+    for c in direct_cands {
+        if let Some(found) = normalize_vodka_dir(&c) {
+            return Some(found);
+        }
+        if let Ok(rd) = std::fs::read_dir(&c) {
+            for e in rd.flatten().take(48) {
+                let ep = e.path();
+                if ep.is_dir()
+                    && let Some(found) = normalize_vodka_dir(&ep)
+                {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    // 3. Fast shallow scan of drive roots (C:\..Z:\)
+    for letter in b'C'..=b'Z' {
+        let root = PathBuf::from(format!("{}:\\", letter as char));
+        if !root.is_dir() {
+            continue;
+        }
+        if let Some(found) = normalize_vodka_dir(&root) {
+            return Some(found);
+        }
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten().take(96) {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(found) = normalize_vodka_dir(&path) {
+                return Some(found);
+            }
+            let name_low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                name_low.as_str(),
+                "games" | "game" | "gta" | "gta6" | "vodka" | "larp" | "program files"
+            ) && let Ok(sub) = std::fs::read_dir(&path)
+            {
+                for se in sub.flatten().take(64) {
+                    let sp = se.path();
+                    if sp.is_dir()
+                        && let Some(found) = normalize_vodka_dir(&sp)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if `vodka.exe` is currently running.
+#[cfg(all(windows, not(test)))]
+pub fn is_vodka_running() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    let h = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return false;
+    }
+    let mut pe = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut found = false;
+    let mut ok = unsafe { Process32FirstW(h, &mut pe) != 0 };
+    while ok {
+        let len = pe
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(pe.szExeFile.len());
+        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+        if name.eq_ignore_ascii_case("vodka.exe") {
+            found = true;
+            break;
+        }
+        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        ok = unsafe { Process32NextW(h, &mut pe) != 0 };
+    }
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    found
+}
+
+#[cfg(any(not(windows), test))]
+pub fn is_vodka_running() -> bool {
+    false
+}
+
+/// Checks if M0 Mod Menu is already installed in `vodka_dir` (either as `<exe_dir>\dxgi.dll`
+/// proxy or as OptiScaler-safe `<Vodka>\mods\M0ModMenu.dll`).
+pub fn is_m0_installed_vodka(vodka_dir: &Path) -> bool {
+    let dll = vodka_exe_dir(vodka_dir).join("dxgi.dll");
+    let mods_dll = vodka_dir.join("mods").join("M0ModMenu.dll");
+    (dll.is_file() && is_m0_proxy_dll(&dll)) || (mods_dll.is_file() && is_m0_proxy_dll(&mods_dll))
+}
+
+/// Detects whether OptiScaler / AMDNR is installed inside `vodka_dir`.
+pub fn detect_optiscaler_in_vodka(vodka_dir: &Path) -> Option<String> {
+    let exe_dir = vodka_exe_dir(vodka_dir);
+    let raw = detect_optiscaler_in_bin(&exe_dir)?;
+    if exe_dir == vodka_dir {
+        Some(raw.replace("bin\\", ""))
+    } else {
+        Some(raw)
+    }
+}
+
+/// Saves hotkeys, language & auto-update toggle into `<Vodka>\M0ModMenu\M0Config.ini`.
+pub fn save_hotkeys_to_vodka(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<(HotkeySettings, String), String> {
+    let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find vodka.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = vodka_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = hk.mod_menu_only;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg.save(&m0_dir).map_err(|e| {
+        format!(
+            "Failed to save {}: {e}",
+            m0_dir.join("M0Config.ini").display()
+        )
+    })?;
+    let sanitized = HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: cfg.mod_menu_only,
+        language: cfg.language,
+    };
+    let mode_tag = if sanitized.mod_menu_only {
+        "F4-Only"
+    } else {
+        "Full"
+    };
+    let summary = format!(
+        "Saved VODKA settings -> {}  (Mode={} | Lang={} | Menu=[{}] | Trainer=[{}] | Waypoint=[{}] | Auto-Check={} | Auto-Install={})",
+        saved_path.display(),
+        mode_tag,
+        sanitized.language.ini_val(),
+        vk_display_name(sanitized.open_vk),
+        vk_display_name(sanitized.trainer_vk),
+        vk_display_name(sanitized.waypoint_vk),
+        if sanitized.auto_check_updates { "ON" } else { "OFF" },
+        if sanitized.auto_install_updates { "ON" } else { "OFF" }
+    );
+    Ok((sanitized, summary))
+}
+
+/// Installs or updates M0 Mod Menu cleanly into a VODKA folder (`vodka.exe` at root or `bin\`).
+/// Never writes `options.ini` (VODKA uses `launcher-config.json` + `<dataDir>\7952987A\settings.ini`).
+pub fn install_m0_vodka(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find vodka.exe inside:\r\n{}\r\n\r\nPlease select your extracted VODKA folder (containing vodka.exe).",
+            raw_path.display()
+        )
+    })?;
+
+    if is_vodka_running() {
+        return Err(
+            "vodka.exe is currently running! Please close the game first, then click Install again."
+                .into(),
+        );
+    }
+
+    let mut log = Vec::new();
+    let exe_dir = vodka_exe_dir(&vodka_dir);
+    let m0_dir = vodka_dir.join("M0ModMenu");
+    let trainer_dir = m0_dir.join("trainer");
+    let mods_dir = vodka_dir.join("mods");
+
+    let dxgi_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
+    let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
+    let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
+
+    let dst_dll = exe_dir.join("dxgi.dll");
+    let chain_dll = exe_dir.join("dxgi_chain.dll");
+    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    let optiscaler_hit = detect_optiscaler_in_vodka(&vodka_dir);
+    let mut hk = hk;
+
+    if let Some(ref opti_where) = optiscaler_hit {
+        log.push(format!(
+            "OptiScaler / AMDNR detected ({opti_where}) — using crash-free VODKA mods\\M0ModMenu.dll coexistence!"
+        ));
+        if chain_dll.is_file() && is_optiscaler_dll(&chain_dll) {
+            if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+                let _ = std::fs::remove_file(&dst_dll);
+            }
+            if !dst_dll.is_file() {
+                std::fs::rename(&chain_dll, &dst_dll).map_err(|e| {
+                    format!("Failed to restore OptiScaler from dxgi_chain.dll -> dxgi.dll: {e}")
+                })?;
+                log.push("Auto-repaired OptiScaler: restored dxgi_chain.dll -> dxgi.dll".into());
+            }
+        } else if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+            std::fs::remove_file(&dst_dll).map_err(|e| {
+                format!("Failed to remove conflicting M0 dxgi.dll next to OptiScaler: {e}")
+            })?;
+            log.push("Removed conflicting M0 dxgi.dll (OptiScaler / AMDNR owns DXGI hook)".into());
+        }
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
+
+        std::fs::create_dir_all(&mods_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
+        std::fs::write(&mods_m0_dll, &dxgi_bytes).map_err(|e| {
+            format!(
+                "Failed to write {}: {e} (make sure vodka.exe is closed and folder is writable)",
+                mods_m0_dll.display()
+            )
+        })?;
+        if !hk.mod_menu_only && hk.open_vk == 0x2D {
+            hk.open_vk = if hk.trainer_vk != 0x24 && hk.waypoint_vk != 0x24 {
+                0x24 // VK_HOME
+            } else {
+                0x21 // VK_PRIOR
+            };
+            log.push(format!(
+                "Auto-shifted M0 Booster key to [{}] so OptiScaler / AMDNR keeps [Insert] free!",
+                vk_display_name(hk.open_vk)
+            ));
+        }
+        log.push(format!(
+            "Installed OptiScaler-safe M0 Mod Menu ({:.2} MB) -> {}",
+            dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
+            mods_m0_dll.display()
+        ));
+    } else {
+        if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
+            let _ = std::fs::remove_file(&mods_m0_dll);
+            log.push("Cleaned previous mods\\M0ModMenu.dll (switching to VODKA dxgi.dll proxy)".into());
+        }
+        if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
+            std::fs::rename(&dst_dll, &chain_dll).map_err(|e| {
+                format!("Failed to preserve existing third-party dxgi.dll as dxgi_chain.dll: {e}")
+            })?;
+            log.push("Preserved existing third-party dxgi.dll -> dxgi_chain.dll".into());
+        }
+
+        std::fs::write(&dst_dll, &dxgi_bytes).map_err(|e| {
+            format!(
+                "Failed to write {}: {e} (make sure vodka.exe is closed and folder is writable)",
+                dst_dll.display()
+            )
+        })?;
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
+        log.push(format!(
+            "Installed VODKA dxgi.dll ({:.2} MB) -> {}",
+            dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
+            dst_dll.display()
+        ));
+    }
+
+    std::fs::create_dir_all(&trainer_dir)
+        .map_err(|e| format!("Failed to create {}: {e}", trainer_dir.display()))?;
+    std::fs::write(trainer_dir.join("rvas.json"), &rvas_bytes)
+        .map_err(|e| format!("Failed to write rvas.json: {e}"))?;
+    std::fs::write(trainer_dir.join("names.json"), &names_bytes)
+        .map_err(|e| format!("Failed to write names.json: {e}"))?;
+    log.push(format!(
+        "Installed trainer database (rvas.json + names.json) -> {}",
+        trainer_dir.display()
+    ));
+
+    let old_ps_ini = mods_dir.join("protagonist-swap.ini");
+    let new_ps_ini = trainer_dir.join("protagonist-swap.ini");
+    if old_ps_ini.is_file() && !new_ps_ini.is_file() {
+        let _ = std::fs::copy(&old_ps_ini, &new_ps_ini);
+        log.push("Migrated mods\\protagonist-swap.ini -> M0ModMenu\\trainer\\protagonist-swap.ini".into());
+    }
+    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
+    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
+    if old_ps_dll.is_file() {
+        let _ = std::fs::rename(&old_ps_dll, &disabled_ps_dll);
+        log.push("Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into());
+    }
+
+    if !hk.mod_menu_only {
+        let dst_neural = m0_dir.join("neural");
+        if !neural_engine::is_valid_runtime_dir(&dst_neural) {
+            if let Some(found_src) = neural_engine::resolve_runtime_dir_from(&m0_dir, &vodka_dir)
+                && found_src != dst_neural
+                && let Ok(copied) = copy_dlss5_files(&found_src, &dst_neural)
+                && copied > 0
+            {
+                log.push(format!(
+                    "Auto-imported {copied} DLSS 5 Neural runtime file(s) -> M0ModMenu\\neural\\"
+                ));
+            } else {
+                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to install official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)!".into());
+            }
+        } else {
+            log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
+        }
+    } else {
+        log.push("F4 Mod Menu Only mode active — skipped Boost tweaks, HUD, Governor & DLSS 5.".into());
+    }
+
+    if !hk.mod_menu_only {
+        let install_cfg = BoostConfig::load(&m0_dir, hw);
+        let data_dir = resolve_vodka_data_dir(&vodka_dir);
+        let f10_ini = data_dir.join("7952987A").join("settings.ini");
+        if install_cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+            || f10_ini.is_file()
+        {
+            if let Some(parent) = f10_ini.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            match injector::sync_vodka_settings_ini_at(&f10_ini, &install_cfg, hw) {
+                Ok(()) => log.push(format!("Synced VODKA settings.ini -> {}", f10_ini.display())),
+                Err(e) => log.push(format!("Note: VODKA settings.ini sync skipped ({e})")),
+            }
+        }
+        if let Some(lcfg) = find_vodka_launcher_config(&vodka_dir) {
+            if let Ok(n) = patch_vodka_launcher_config_at(&lcfg, &install_cfg, hw)
+                && n > 0
+            {
+                log.push(format!("Synced {n} VODKA setting(s) -> {}", lcfg.display()));
+            }
+        }
+    }
+
+    let (saved_hk, hk_msg) = save_hotkeys_to_vodka(&vodka_dir, hw, hk)?;
+    log.push(hk_msg);
+
+    log.push("READY! Click 'VODKA Launcher' or 'Direct Play' below — VODKA's launcher-config.json & paths are preserved cleanly.".into());
+    if saved_hk.mod_menu_only {
+        log.push(format!(
+            "Hotkeys (F4-Only): [{}] GTA VI Trainer & Picture Studio  |  [{}] Waypoint",
+            vk_display_name(saved_hk.trainer_vk),
+            vk_display_name(saved_hk.waypoint_vk),
+        ));
+    } else {
+        log.push(format!(
+            "Hotkeys: [{}] M0 Booster & Picture Studio  |  [{}] GTA VI Trainer  |  [Tab] Switch  |  [{}] Waypoint",
+            vk_display_name(saved_hk.open_vk),
+            vk_display_name(saved_hk.trainer_vk),
+            vk_display_name(saved_hk.waypoint_vk),
+        ));
+    }
+    Ok(log)
+}
+
+/// Safely patches existing tuning keys inside VODKA's `launcher-config.json` while leaving
+/// `paths`, `theme`, `language`, and all user overrides 100% untouched.
+pub fn patch_vodka_launcher_config_at(
+    cfg_path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<usize, String> {
+    injector::patch_vodka_launcher_config_at(cfg_path, cfg, hw)
+}
+
+/// Applies the chosen preset to VODKA: updates `<Vodka>\M0ModMenu\M0Config.ini`, syncs VODKA's
+/// `<dataDir>\7952987A\settings.ini` (including VODKA-native anti-blur screen-effect strips),
+/// and safely patches `launcher-config.json` tuning knobs when present (never creates `options.ini`).
+pub fn apply_preset_to_vodka(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find vodka.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = vodka_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    if let Some(sp) = preset.to_smart_preset() {
+        cfg.apply_preset(sp, hw);
+    }
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg.save(&m0_dir).map_err(|e| {
+        format!(
+            "Failed to save {}: {e}",
+            m0_dir.join("M0Config.ini").display()
+        )
+    })?;
+
+    let mut log = vec![format!(
+        "Applied VODKA preset: {} -> {}",
+        preset.name(),
+        saved_path.display()
+    )];
+
+    // Sync VODKA's <dataDir>\7952987A\settings.ini (never touches options.ini!)
+    let data_dir = resolve_vodka_data_dir(&vodka_dir);
+    let f10_ini = data_dir.join("7952987A").join("settings.ini");
+    if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+        || f10_ini.is_file()
+    {
+        if let Some(parent) = f10_ini.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Err(e) = injector::sync_vodka_settings_ini_at(&f10_ini, &cfg, hw) {
+            log.push(format!("Note: VODKA settings.ini sync skipped ({e})"));
+        } else {
+            log.push(format!(
+                "Synced VODKA picture profile ({}) + Anti-Blur strips -> {}",
+                cfg.f10_picture_target.name(),
+                f10_ini.display()
+            ));
+        }
+    }
+
+    // Safely sync existing tuning keys inside VODKA's launcher-config.json if present
+    if let Some(lcfg) = find_vodka_launcher_config(&vodka_dir) {
+        match patch_vodka_launcher_config_at(&lcfg, &cfg, hw) {
+            Ok(n) if n > 0 => log.push(format!(
+                "Updated {n} tuning knob(s) in {} (paths & theme untouched)",
+                lcfg.display()
+            )),
+            Ok(_) => log.push(format!(
+                "VODKA {} already aligned with preset",
+                lcfg.display()
+            )),
+            Err(e) => log.push(format!("Note: launcher-config.json sync skipped ({e})")),
+        }
+    }
+
+    let opti_ini = vodka_exe_dir(&vodka_dir).join("OptiScaler.ini");
+    if opti_ini.is_file() {
+        match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
+            Ok(msg) => log.push(msg),
+            Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
+        }
+    }
+
+    log.push("READY! Click 'VODKA Launcher' or 'Direct Play' below to run VODKA with M0 Booster!".into());
+    Ok(log)
+}
+
+/// Cleanly uninstalls M0 Mod Menu from a VODKA folder and restores any chained overlay or swap DLL.
+pub fn uninstall_m0_vodka(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find vodka.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+
+    if is_vodka_running() {
+        return Err(
+            "vodka.exe is currently running! Close VODKA first, then click Uninstall again.".into(),
+        );
+    }
+
+    let mut log = Vec::new();
+    let exe_dir = vodka_exe_dir(&vodka_dir);
+    let mods_dir = vodka_dir.join("mods");
+    let m0_dir = vodka_dir.join("M0ModMenu");
+
+    let dst_dll = exe_dir.join("dxgi.dll");
+    let chain_dll = exe_dir.join("dxgi_chain.dll");
+    if dst_dll.is_file() {
+        if is_m0_proxy_dll(&dst_dll) {
+            std::fs::remove_file(&dst_dll)
+                .map_err(|e| format!("Failed to remove dxgi.dll: {e}"))?;
+            log.push("Removed M0 Mod Menu proxy (VODKA dxgi.dll)".into());
+        } else {
+            log.push("Skipped dxgi.dll (belongs to another overlay, not M0)".into());
+        }
+    } else {
+        log.push("VODKA dxgi.dll was already absent".into());
+    }
+
+    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
+
+    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
+        std::fs::remove_file(&mods_m0_dll)
+            .map_err(|e| format!("Failed to remove mods\\M0ModMenu.dll: {e}"))?;
+        log.push("Removed OptiScaler-safe M0 Mod Menu (mods\\M0ModMenu.dll)".into());
+    }
+
+    if chain_dll.is_file() && !dst_dll.is_file() {
+        std::fs::rename(&chain_dll, &dst_dll)
+            .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
+        log.push("Restored previous third-party overlay: dxgi_chain.dll -> dxgi.dll".into());
+    }
+
+    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
+    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
+    if disabled_ps_dll.is_file() && !old_ps_dll.is_file() {
+        let _ = std::fs::rename(&disabled_ps_dll, &old_ps_dll);
+        log.push("Restored standalone mods\\protagonist-swap.dll".into());
+    }
+
+    if purge_config && m0_dir.is_dir() {
+        std::fs::remove_dir_all(&m0_dir)
+            .map_err(|e| format!("Failed to remove M0ModMenu folder: {e}"))?;
+        log.push("Deleted saved M0ModMenu settings & cache folder".into());
+    } else if m0_dir.is_dir() {
+        log.push("Kept your saved settings in VODKA\\M0ModMenu (safe for reinstall)".into());
+    }
+
+    log.push("VODKA uninstall complete.".into());
+    Ok(log)
+}
+
+/// Launches VODKA either via `vodka-launcher.exe` (`direct_series_s == None`) or directly via
+/// `vodka.exe run <gameDir>\game_scarlett_master.exe --execute --console <series-x|series-s>`.
+#[cfg(windows)]
+pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Result<String, String> {
+    let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Select a valid VODKA folder first (missing vodka.exe in {}).",
+            raw_path.display()
+        )
+    })?;
+    if is_vodka_running() {
+        return Err(
+            "vodka.exe is already running! Close the active game window before launching again."
+                .into(),
+        );
+    }
+
+    let exe_dir = vodka_exe_dir(&vodka_dir);
+    let launcher_exe = [
+        vodka_dir.join("vodka-launcher.exe"),
+        exe_dir.join("vodka-launcher.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
+
+    // Primary launcher mode: open VODKA's native Tauri desktop launcher directly
+    if direct_series_s.is_none() {
+        if let Some(ref l_exe) = launcher_exe {
+            remove_zone_identifier(l_exe);
+            launch_local_executable(l_exe)?;
+            return Ok(format!("Launched VODKA Launcher ({})!", l_exe.display()));
+        }
+    }
+
+    // Direct CLI launch via vodka.exe run <game_scarlett_master.exe> --execute --console ...
+    let vodka_exe = exe_dir.join("vodka.exe");
+    let cfg_txt = find_vodka_launcher_config(&vodka_dir)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let mut game_dir_opt: Option<PathBuf> = json_extract_string_field(&cfg_txt, "gameDir")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.join("game_scarlett_master.exe").is_file());
+
+    // Fallback: check parent folder of VODKA in case user extracted VODKA beside game_scarlett_master.exe
+    if game_dir_opt.is_none() {
+        if vodka_dir.join("game_scarlett_master.exe").is_file() {
+            game_dir_opt = Some(vodka_dir.clone());
+        } else if let Some(parent) = vodka_dir.parent()
+            && parent.join("game_scarlett_master.exe").is_file()
+        {
+            game_dir_opt = Some(parent.to_path_buf());
+        }
+    }
+
+    let Some(game_dir) = game_dir_opt else {
+        if let Some(ref l_exe) = launcher_exe {
+            remove_zone_identifier(l_exe);
+            launch_local_executable(l_exe)?;
+            return Ok("Opened VODKA Launcher (configure your GTA VI Game Dir once inside VODKA Launcher for Direct Play!).".into());
+        }
+        return Err(
+            "Could not locate game_scarlett_master.exe (not set in launcher-config.json and vodka-launcher.exe not found). Open VODKA Launcher once to set your Game folder."
+                .into(),
+        );
+    };
+
+    let console = match direct_series_s {
+        Some(true) => "series-s",
+        Some(false) => "series-x",
+        None => {
+            if json_extract_string_field(&cfg_txt, "console")
+                .is_some_and(|c| c.eq_ignore_ascii_case("series-s"))
+            {
+                "series-s"
+            } else {
+                "series-x"
+            }
+        }
+    };
+    let data_dir = resolve_vodka_data_dir(&vodka_dir);
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    remove_zone_identifier(&vodka_exe);
+    let mut cmd = std::process::Command::new(&vodka_exe);
+    cmd.arg("run")
+        .arg(game_dir.join("game_scarlett_master.exe"))
+        .arg("--execute")
+        .arg("--console")
+        .arg(console)
+        .arg("--")
+        .arg("-skipToIIS")
+        .current_dir(&exe_dir)
+        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+    scrub_larp_env(&mut cmd);
+    cmd.env("LARP_GAME_DIR", &game_dir);
+    cmd.env("LARP_DATA_DIR", &data_dir);
+    if let Some(cache_dir) = json_extract_string_field(&cfg_txt, "cacheDir")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("LARP_CACHE_DIR", cache_dir);
+    }
+    if let Some(sr) = json_extract_string_field(&cfg_txt, "shaderReplace")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        cmd.env("LARP_SHADER_REPLACE", sr);
+    }
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch {}: {e}", vodka_exe.display()))?;
+    let label = if console == "series-s" { "Series S" } else { "Series X" };
+    Ok(format!(
+        "Launched GTA 6 directly via VODKA ({label})!"
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn launch_vodka_game(
+    _raw_path: &Path,
+    _direct_series_s: Option<bool>,
+) -> Result<String, String> {
+    Err("Direct VODKA launch is supported on Windows only.".into())
+}
+
+// ============================================================================
 // Universal Standalone Mod Injection Engine (All Ports: Larp, Darner, Clancy, Victory, etc.)
 // ============================================================================
 
@@ -2774,7 +3718,9 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "pwsh.exe"
             | "windowsterminal.exe"
             | "m0-mod-menu-setup.exe"
+            | "m0-vodka-booster.exe"
             | "m0-mod-menu-standalone.exe"
+            | "m0-trainer-only.exe"
     )
 }
 
@@ -3047,7 +3993,11 @@ pub fn save_standalone_settings(
     let dir = standalone_stage_dir();
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create {}: {e}", dir.display()))?;
+    let is_fresh = !dir.join("M0Config.ini").is_file();
     let mut cfg = BoostConfig::load(&dir, hw);
+    if is_fresh {
+        cfg.rs_anti_blur = false;
+    }
     cfg.open_vk = hk.open_vk;
     cfg.trainer_vk = hk.trainer_vk;
     cfg.waypoint_vk = hk.waypoint_vk;
@@ -3162,7 +4112,11 @@ pub fn stage_standalone_bundle_at(
     std::fs::write(trainer_dir.join("names.json"), &names_bytes)
         .map_err(|e| format!("Failed to write standalone names.json: {e}"))?;
 
+    let is_fresh = !dst_dir.join("M0Config.ini").is_file();
     let mut cfg = BoostConfig::load(dst_dir, hw);
+    if is_fresh {
+        cfg.rs_anti_blur = false;
+    }
     cfg.open_vk = hk.open_vk;
     cfg.trainer_vk = hk.trainer_vk;
     cfg.waypoint_vk = hk.waypoint_vk;
@@ -3777,15 +4731,18 @@ mod tests {
         let hw = HardwareProfile::default();
         let hk = HotkeySettings::default();
         let ilog = install_m0(&larp, &hw, hk).expect("install M0 alongside OptiScaler");
-        assert!(ilog.iter().any(|l| l.contains("OptiScaler-Safe Standalone")));
+        assert!(ilog.iter().any(|l| l.contains("Larp\\mods\\M0ModMenu.dll coexistence")));
         // OptiScaler's dxgi.dll MUST remain completely untouched and NEVER renamed to dxgi_chain.dll!
         assert_eq!(std::fs::read(bin.join("dxgi.dll")).unwrap(), fake_opti);
         assert!(!bin.join("dxgi_chain.dll").exists());
-        // M0 MUST be installed as Larp\mods\M0ModMenu.dll in F4-Only mode!
+        // M0 MUST be installed as Larp\mods\M0ModMenu.dll while KEEPING Full Booster + AMD Hub
+        // enabled on [Home] (auto-shifted off [Insert] so OptiScaler/AMDNR keeps [Insert] free)!
         assert!(larp.join("mods").join("M0ModMenu.dll").is_file());
         assert!(is_m0_proxy_dll(&larp.join("mods").join("M0ModMenu.dll")));
         assert!(is_m0_installed(&larp));
-        assert!(load_hotkeys_from_larp(&larp, &hw).mod_menu_only);
+        let loaded_hk = load_hotkeys_from_larp(&larp, &hw);
+        assert!(!loaded_hk.mod_menu_only, "OptiScaler/AMDNR coexistence must keep Booster unlocked!");
+        assert_eq!(loaded_hk.open_vk, 0x24, "Booster key must auto-shift to [Home] so OptiScaler keeps [Insert]");
 
         // 2. Broken legacy install: OptiScaler was previously renamed to dxgi_chain.dll + M0 owns dxgi.dll
         let m0_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll").unwrap();
@@ -3935,6 +4892,97 @@ mod tests {
         std::fs::write(bin.join("dxgi.dll"), b"MZ...OptiScaler.dll...").unwrap();
         let hit = detect_optiscaler_in_larp(&tmp).expect("must detect AMDNR OptiScaler");
         assert!(hit.contains("AMDNR OptiScaler"), "unexpected tag: {hit}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vodka_install_optiscaler_coexistence_preset_sync_and_uninstall_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("m0_vodka_ops_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vodka = tmp.join("vodka-win64");
+        let data_dir = tmp.join("vodka_data");
+        std::fs::create_dir_all(&vodka).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::write(vodka.join("vodka.exe"), b"MZvodka").unwrap();
+        std::fs::write(vodka.join("dxgi.dll"), b"MZthirdparty-reshade").unwrap();
+
+        // Portable launcher-config.json mimicking real skuza-oss/vodka schema
+        let data_escaped = data_dir.to_string_lossy().replace('\\', "\\\\");
+        let launcher_json = format!(
+            "{{\n  \"paths\": {{\n    \"gameDir\": \"D:\\\\GTA VI\",\n    \"dataDir\": \"{data_escaped}\"\n  }},\n  \"launch\": {{\n    \"console\": \"series-s\",\n    \"streamBudget\": 2500,\n    \"keptMipsMb\": 256,\n    \"dlssPreset\": \"default\",\n    \"subrenderWorkers\": 5,\n    \"dstorageCacheGb\": 16,\n    \"weatherFix\": false\n  }},\n  \"theme\": \"dark\"\n}}\n"
+        );
+        std::fs::write(vodka.join("launcher-config.json"), &launcher_json).unwrap();
+
+        // 1. Folder normalization works from parent folder AND root folder
+        assert_eq!(normalize_vodka_dir(&tmp), Some(vodka.clone()));
+        assert_eq!(normalize_vodka_dir(&vodka), Some(vodka.clone()));
+        assert_eq!(vodka_exe_dir(&vodka), vodka);
+        assert_eq!(resolve_vodka_data_dir(&vodka), data_dir);
+
+        // 2. Standard VODKA install places root dxgi.dll + chains third-party dxgi_chain.dll, never writes options.ini
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5070 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2C05,
+            vram_mb: 16_384,
+        });
+        let hk = HotkeySettings::default();
+        let ilog = install_m0_vodka(&tmp, &hw, hk).expect("install M0 for VODKA");
+        assert!(!ilog.is_empty());
+        assert!(is_m0_installed_vodka(&vodka));
+        assert!(is_m0_proxy_dll(&vodka.join("dxgi.dll")));
+        assert_eq!(
+            std::fs::read(vodka.join("dxgi_chain.dll")).unwrap(),
+            b"MZthirdparty-reshade"
+        );
+        assert!(vodka.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        assert!(!vodka.join("options.ini").exists(), "VODKA must NEVER create options.ini");
+
+        // 3. Apply VODKA preset syncs <dataDir>\7952987A\settings.ini + patches launcher-config.json safely
+        let plog = apply_preset_to_vodka(&vodka, &hw, hk, PresetChoice::MaxRtSeriesX2k)
+            .expect("apply VODKA preset");
+        assert!(!plog.is_empty());
+        assert!(!vodka.join("options.ini").exists(), "VODKA preset must NEVER create options.ini");
+        let set_txt = std::fs::read_to_string(data_dir.join("7952987A").join("settings.ini"))
+            .expect("VODKA settings.ini written");
+        assert!(set_txt.contains("resolution = 2560x1440"));
+        assert!(set_txt.contains("depth_of_field = off"));
+        assert!(set_txt.contains("aim_vignette = off"));
+        assert!(set_txt.contains("dark_edges = off"));
+        assert!(set_txt.contains("heat_haze = off"));
+        assert!(set_txt.contains("upscaler_sharpener = rcas"));
+        assert!(!set_txt.contains("\nsharpener ="));
+
+        let patched_json = std::fs::read_to_string(vodka.join("launcher-config.json")).unwrap();
+        assert!(patched_json.contains("\"console\": \"series-x\""), "got:\n{patched_json}");
+        assert!(patched_json.contains("\"weatherFix\": true"), "got:\n{patched_json}");
+        assert!(patched_json.contains("\"theme\": \"dark\""), "theme must stay preserved");
+        assert!(patched_json.contains("\"gameDir\": \"D:\\\\GTA VI\""), "paths must stay preserved");
+
+        // 4. Uninstall cleanly restores dxgi_chain.dll -> dxgi.dll
+        let _ = uninstall_m0_vodka(&vodka, true).expect("uninstall VODKA");
+        assert!(!is_m0_installed_vodka(&vodka));
+        assert_eq!(std::fs::read(vodka.join("dxgi.dll")).unwrap(), b"MZthirdparty-reshade");
+
+        // 5. OptiScaler coexistence in VODKA root installs mods\M0ModMenu.dll with Full Booster on [Home]!
+        let fake_opti = b"MZfake-optiscaler-OptiScaler.dll-OptiScaler.ini";
+        std::fs::write(vodka.join("dxgi.dll"), fake_opti).unwrap();
+        let olog = install_m0_vodka(&vodka, &hw, hk).expect("VODKA OptiScaler coexistence");
+        assert!(olog.iter().any(|l| l.contains("mods\\M0ModMenu.dll coexistence")));
+        assert_eq!(std::fs::read(vodka.join("dxgi.dll")).unwrap(), fake_opti);
+        assert!(vodka.join("mods").join("M0ModMenu.dll").is_file());
+        let loaded = load_hotkeys_from_larp(&vodka, &hw);
+        assert!(!loaded.mod_menu_only);
+        assert_eq!(loaded.open_vk, 0x24);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

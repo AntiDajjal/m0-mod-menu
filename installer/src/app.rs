@@ -97,8 +97,8 @@ fn parse_cli_preset(args: &[String]) -> Result<Option<ops::PresetChoice>, String
 }
 
 /// Renders deterministic Vice Glass PNG snapshots of every Desktop Launcher view for visual QA.
-fn export_gui_snapshots(out_dir: &Path, standalone_only: bool) -> Result<(), String> {
-    use ui_state::{LauncherState, LogSeverity, NavTab};
+fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result<(), String> {
+    use ui_state::{AppEdition, LauncherState, LogSeverity, NavTab};
 
     let mut hw = HardwareProfile::detect_basic();
     hw.probe_dxgi_now();
@@ -106,7 +106,106 @@ fn export_gui_snapshots(out_dir: &Path, standalone_only: bool) -> Result<(), Str
     let hk = ops::HotkeySettings::default();
     let mut renderer = ui_render::LauncherRenderer::new();
 
-    if standalone_only {
+    if edition == AppEdition::VodkaBooster {
+        let vodka_sample = PathBuf::from(r"C:\Games\GTA VI\vodka-win64");
+        let mut st = LauncherState::new_vodka(
+            hw,
+            Some(vodka_sample),
+            hk,
+            ops::PresetChoice::SmartBalanced,
+        );
+        st.path_valid = true;
+        st.already_installed = false;
+        st.dlss5_ready = false;
+        st.update_state = UpdateState::UpToDate {
+            latest_tag: format!("v{APP_VERSION}"),
+        };
+
+        // 1. Reference 1: Obsidian Blue (Dashboard)
+        st.theme = ui_state::LauncherTheme::ObsidianBlue;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_01_obsidian.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_01_obsidian.png: {e}"))?;
+
+        // 2. Reference 2: Monster Plush (Dashboard with DLSS 5 Installed badge)
+        st.theme = ui_state::LauncherTheme::MonsterPlush;
+        st.dlss5_ready = true;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_02_plush.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_02_plush.png: {e}"))?;
+        st.dlss5_ready = false;
+
+        // 3. Settings Tab (Obsidian Blue) with Language + Launcher Theme selector
+        st.theme = ui_state::LauncherTheme::ObsidianBlue;
+        st.active_tab = NavTab::Settings;
+        st.nav_pill_y = 3.0;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_03_settings_obsidian.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_03_settings_obsidian.png: {e}"))?;
+
+        // 4. Settings Tab (Monster Plush)
+        st.theme = ui_state::LauncherTheme::MonsterPlush;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_04_settings_plush.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_04_settings_plush.png: {e}"))?;
+
+        // 5. Keybinds Tab (Obsidian Blue)
+        st.theme = ui_state::LauncherTheme::ObsidianBlue;
+        st.active_tab = NavTab::Keybinds;
+        st.nav_pill_y = 2.0;
+        st.keys_dirty = true;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_05_keybinds_obsidian.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_05_keybinds_obsidian.png: {e}"))?;
+
+        // 6. Localized Dashboard PNGs (Turkish + Simplified Chinese)
+        st.active_tab = NavTab::Dashboard;
+        st.nav_pill_y = 0.0;
+        st.keys_dirty = false;
+        st.already_installed = true;
+        for (tag, lang) in [
+            ("tr", m0_mod_menu::config::Language::Turkish),
+            ("zh", m0_mod_menu::config::Language::Chinese),
+        ] {
+            st.language = lang;
+            renderer.render(&mut st, true);
+            ui_render::write_canvas_png(
+                &out_dir.join(format!("vodka_06_{tag}.png")),
+                &renderer.pixels,
+                renderer.w,
+                renderer.h,
+            )
+            .map_err(|e| format!("write vodka_06_{tag}.png: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    if edition.is_standalone_only() {
         let mut st = LauncherState::new_standalone(hw, hk);
         st.update_state = UpdateState::UpToDate {
             latest_tag: format!("v{APP_VERSION}"),
@@ -482,14 +581,14 @@ fn cleanup_previous_setup_backups_async() {
         });
 }
 
-pub fn run_app(standalone_only: bool) {
+pub fn run_app(edition: ui_state::AppEdition) {
     let args: Vec<String> = std::env::args().collect();
     cleanup_previous_setup_backups_async();
 
     // Developer visual QA snapshot mode (renders all Vice Glass desktop views to PNGs)
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--snapshot-gui") {
         let out_dir = PathBuf::from(&args[2]);
-        match export_gui_snapshots(&out_dir, standalone_only) {
+        match export_gui_snapshots(&out_dir, edition) {
             Ok(()) => {
                 println!("[M0] Exported Vice Glass snapshots to {}", out_dir.display());
                 std::process::exit(0);
@@ -607,7 +706,12 @@ pub fn run_app(standalone_only: bool) {
                 std::process::exit(1);
             }
         };
-        match ops::install_m0(&p, &hw, hk) {
+        let install_res = if edition.is_vodka() {
+            ops::install_m0_vodka(&p, &hw, hk)
+        } else {
+            ops::install_m0(&p, &hw, hk)
+        };
+        match install_res {
             Ok(lines) => {
                 for l in lines {
                     println!("[M0] {l}");
@@ -616,7 +720,12 @@ pub fn run_app(standalone_only: bool) {
                     && let Some(preset) = cli_preset
                     && preset != ops::PresetChoice::KeepCurrent
                 {
-                    match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
+                    let preset_res = if edition.is_vodka() {
+                        ops::apply_preset_to_vodka(&p, &hw, hk, preset)
+                    } else {
+                        ops::apply_preset_to_larp(&p, &hw, hk, preset)
+                    };
+                    match preset_res {
                         Ok(plines) => {
                             for l in plines {
                                 println!("[M0] {l}");
@@ -647,7 +756,12 @@ pub fn run_app(standalone_only: bool) {
         };
         let mut hw = HardwareProfile::detect_basic();
         hw.probe_dxgi_now();
-        let mut hk = ops::normalize_larp_dir(&p)
+        let norm_dir = if edition.is_vodka() {
+            ops::normalize_vodka_dir(&p)
+        } else {
+            ops::normalize_larp_dir(&p)
+        };
+        let mut hk = norm_dir
             .map(|d| ops::load_hotkeys_from_larp(&d, &hw))
             .unwrap_or_default();
         let cli_hk = parse_cli_hotkeys(&args[4..]);
@@ -667,7 +781,12 @@ pub fn run_app(standalone_only: bool) {
         if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-install")) {
             hk.auto_install_updates = false;
         }
-        match ops::apply_preset_to_larp(&p, &hw, hk, preset) {
+        let preset_res = if edition.is_vodka() {
+            ops::apply_preset_to_vodka(&p, &hw, hk, preset)
+        } else {
+            ops::apply_preset_to_larp(&p, &hw, hk, preset)
+        };
+        match preset_res {
             Ok(lines) => {
                 for l in lines {
                     println!("[M0] {l}");
@@ -683,7 +802,12 @@ pub fn run_app(standalone_only: bool) {
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--uninstall") {
         let p = PathBuf::from(&args[2]);
         let purge = args.iter().any(|a| a.eq_ignore_ascii_case("--purge"));
-        match ops::uninstall_m0(&p, purge) {
+        let uninstall_res = if edition.is_vodka() {
+            ops::uninstall_m0_vodka(&p, purge)
+        } else {
+            ops::uninstall_m0(&p, purge)
+        };
+        match uninstall_res {
             Ok(lines) => {
                 for l in lines {
                     println!("[M0] {l}");
@@ -800,14 +924,15 @@ pub fn run_app(standalone_only: bool) {
             UpdateState::UpdateAvailable {
                 latest_tag,
                 setup_exe_url,
+                vodka_exe_url,
                 standalone_exe_url,
                 sha256sums_url,
                 ..
             } => {
-                let target_url = if standalone_only {
-                    standalone_exe_url
-                } else {
-                    setup_exe_url
+                let target_url = match edition {
+                    ui_state::AppEdition::TrainerOnly => standalone_exe_url,
+                    ui_state::AppEdition::VodkaBooster => vodka_exe_url,
+                    ui_state::AppEdition::LarpSetup => setup_exe_url,
                 };
                 let Some(exe_url) = target_url else {
                     eprintln!("[M0 ERROR] Release {latest_tag} has no matching EXE asset.");
@@ -855,6 +980,7 @@ pub fn run_app(standalone_only: bool) {
     let mut initial_arg: Option<PathBuf> = None;
     let mut post_update_from: Option<String> = None;
     let mut cli_lang_override: Option<m0_mod_menu::config::Language> = None;
+    let mut cli_theme_override: Option<ui_state::LauncherTheme> = None;
     let mut idx = 1usize;
     while idx < args.len() {
         let a = args[idx].as_str();
@@ -876,6 +1002,12 @@ pub fn run_app(standalone_only: bool) {
                 idx += 2;
                 continue;
             }
+        } else if a.eq_ignore_ascii_case("--theme") {
+            if let Some(v) = args.get(idx + 1) {
+                cli_theme_override = Some(ui_state::LauncherTheme::from_name(v));
+                idx += 2;
+                continue;
+            }
         } else if !a.starts_with("--") && initial_arg.is_none() {
             initial_arg = Some(PathBuf::from(a));
         }
@@ -883,7 +1015,13 @@ pub fn run_app(standalone_only: bool) {
     }
 
     #[cfg(windows)]
-    win_gui::run_gui(standalone_only, initial_arg, post_update_from, cli_lang_override);
+    win_gui::run_gui(
+        edition,
+        initial_arg,
+        post_update_from,
+        cli_lang_override,
+        cli_theme_override,
+    );
 }
 
 #[cfg(windows)]
@@ -974,7 +1112,9 @@ mod win_gui {
 
     struct AppContext {
         hwnd_edit_path: HWND,
-        brush_well: HBRUSH,
+        brush_well_obsidian: HBRUSH,
+        brush_well_plush: HBRUSH,
+        brush_well_vice: HBRUSH,
         font_mono: Cell<HFONT>,
         dpi_scale: Cell<f32>,
         updating_path: Cell<bool>,
@@ -1082,7 +1222,7 @@ mod win_gui {
     }
 
     fn should_show_path_edit(st: &LauncherState) -> bool {
-        !st.standalone_only
+        !st.is_standalone_only()
             && st.active_tab == NavTab::Dashboard
             && !st.log_drawer_open
             && !st.confirm_uninstall_open
@@ -1312,7 +1452,12 @@ mod win_gui {
                 ),
             );
             let p = PathBuf::from(st.larp_path_text.trim());
-            Some(ops::normalize_larp_dir(&p))
+            let norm = if st.is_vodka() {
+                ops::normalize_vodka_dir(&p)
+            } else {
+                ops::normalize_larp_dir(&p)
+            };
+            Some(norm)
         })
         .flatten();
 
@@ -1369,12 +1514,27 @@ mod win_gui {
         with_app(|ctx| {
             let mut st = ctx.ui.borrow_mut();
             st.larp_path_text = raw.clone();
-            let norm = ops::normalize_larp_dir(&PathBuf::from(raw.trim()));
+            let is_vodka = st.is_vodka();
+            let norm = if is_vodka {
+                ops::normalize_vodka_dir(&PathBuf::from(raw.trim()))
+            } else {
+                ops::normalize_larp_dir(&PathBuf::from(raw.trim()))
+            };
             st.path_valid = norm.is_some();
-            st.already_installed = norm.as_deref().is_some_and(ops::is_m0_installed);
-            st.optiscaler_detected = norm
-                .as_deref()
-                .and_then(ops::detect_optiscaler_in_larp);
+            st.already_installed = norm.as_deref().is_some_and(|d| {
+                if is_vodka {
+                    ops::is_m0_installed_vodka(d)
+                } else {
+                    ops::is_m0_installed(d)
+                }
+            });
+            st.optiscaler_detected = norm.as_deref().and_then(|d| {
+                if is_vodka {
+                    ops::detect_optiscaler_in_vodka(d)
+                } else {
+                    ops::detect_optiscaler_in_larp(d)
+                }
+            });
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
             st.fsr_latest_ready = norm.as_deref().is_some_and(ops::is_fsr_latest_installed);
             st.amdnr_launcher_ready = norm
@@ -1592,11 +1752,11 @@ mod win_gui {
                 let _ = DestroyWindow(hwnd);
             },
             HitId::BtnUpdatePill => {
-                let (busy, is_standalone) = with_app(|ctx| {
+                let (busy, edition) = with_app(|ctx| {
                     let st = ctx.ui.borrow();
-                    (st.download.active, st.standalone_only)
+                    (st.download.active, st.edition)
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, ui_state::AppEdition::LarpSetup));
                 if busy {
                     return;
                 }
@@ -1607,14 +1767,15 @@ mod win_gui {
                         latest_tag,
                         html_url,
                         setup_exe_url,
+                        vodka_exe_url,
                         standalone_exe_url,
                         sha256sums_url,
                         ..
                     } => {
-                        let target_exe_url = if is_standalone {
-                            standalone_exe_url
-                        } else {
-                            setup_exe_url
+                        let target_exe_url = match edition {
+                            ui_state::AppEdition::TrainerOnly => standalone_exe_url,
+                            ui_state::AppEdition::VodkaBooster => vodka_exe_url,
+                            ui_state::AppEdition::LarpSetup => setup_exe_url,
                         };
                         if shift_down || target_exe_url.is_none() {
                             let _ = updater::open_url_in_browser(&html_url);
@@ -1714,13 +1875,24 @@ mod win_gui {
                 }
             }
             HitId::BtnBrowse => {
-                with_app(|ctx| ctx.ui.borrow_mut().capturing_slot = 0);
+                let is_vodka = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    st.is_vodka()
+                })
+                .unwrap_or(false);
                 // IMPORTANT: Drop all borrows BEFORE opening modal Windows folder dialog!
-                if let Some(chosen) = pick_folder_dialog(
-                    hwnd,
-                    "Select your Larp folder (containing bin\\larp.exe)",
-                ) {
-                    let resolved = ops::normalize_larp_dir(&chosen).unwrap_or(chosen);
+                let prompt = if is_vodka {
+                    "Select your VODKA folder (containing vodka.exe)"
+                } else {
+                    "Select your Larp folder (containing bin\\larp.exe)"
+                };
+                if let Some(chosen) = pick_folder_dialog(hwnd, prompt) {
+                    let resolved = if is_vodka {
+                        ops::normalize_vodka_dir(&chosen).unwrap_or(chosen)
+                    } else {
+                        ops::normalize_larp_dir(&chosen).unwrap_or(chosen)
+                    };
                     let resolved_s = resolved.to_string_lossy().into_owned();
                     set_path_and_refresh(hwnd, &resolved_s);
                     with_app(|ctx| {
@@ -1734,6 +1906,28 @@ mod win_gui {
                     });
                     request_repaint(hwnd);
                 }
+            }
+            HitId::PresetQuickAuto | HitId::PresetQuickBalanced | HitId::PresetQuickPerf => {
+                let next = match hit {
+                    HitId::PresetQuickBalanced => ops::PresetChoice::SeriesXBalanced,
+                    HitId::PresetQuickPerf => ops::PresetChoice::MaxFpsSeriesS,
+                    _ => ops::PresetChoice::SmartBalanced,
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    st.selected_preset = next;
+                    st.preset_dirty = true;
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Preset selected: {} — {}. Click 'Apply' or 'INSTALL / UPDATE'.",
+                            next.name(),
+                            next.summary(),
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
             }
             HitId::BtnPresetPrev | HitId::BtnPresetName | HitId::BtnPresetNext => {
                 let delta = if hit == HitId::BtnPresetPrev { -1 } else { 1 };
@@ -1760,7 +1954,11 @@ mod win_gui {
                     let st = ctx.ui.borrow();
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let hk = st.current_hotkeys();
-                    ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset)
+                    if st.is_vodka() {
+                        ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
+                    } else {
+                        ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset)
+                    }
                 });
                 match res {
                     Some(Ok(lines)) => {
@@ -1801,7 +1999,12 @@ mod win_gui {
                         && st.already_installed
                     {
                         let hk = st.current_hotkeys();
-                        match ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset) {
+                        let preset_res = if st.is_vodka() {
+                            ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
+                        } else {
+                            ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset)
+                        };
+                        match preset_res {
                             Ok(lines) => {
                                 st.preset_dirty = false;
                                 pre_lines.extend(lines);
@@ -1809,7 +2012,24 @@ mod win_gui {
                             Err(e) => return Err(e),
                         }
                     }
-                    let msg = ops::launch_larp_game(&p, series_s)?;
+                    let msg = if st.is_vodka() {
+                        // Left button (BtnLaunchX) opens VODKA Launcher; right button (BtnLaunchS) Direct Play!
+                        let direct_s = if series_s {
+                            let use_s = matches!(
+                                st.selected_preset,
+                                ops::PresetChoice::MaxFpsSeriesS
+                                    | ops::PresetChoice::MaxRtSeriesS2k
+                                    | ops::PresetChoice::MaxRtSeriesS4k
+                                    | ops::PresetChoice::LowVramSafe
+                            );
+                            Some(use_s)
+                        } else {
+                            None
+                        };
+                        ops::launch_vodka_game(&p, direct_s)?
+                    } else {
+                        ops::launch_larp_game(&p, series_s)?
+                    };
                     pre_lines.push(msg);
                     Ok(pre_lines)
                 });
@@ -1849,14 +2069,33 @@ mod win_gui {
                     st.capturing_slot = 0;
                     let path = PathBuf::from(st.larp_path_text.trim());
                     let hk = st.current_hotkeys();
-                    let mut lines = ops::install_m0(&path, &st.hw, hk)?;
+                    let is_vodka = st.is_vodka();
+                    let mut lines = if is_vodka {
+                        ops::install_m0_vodka(&path, &st.hw, hk)?
+                    } else {
+                        ops::install_m0(&path, &st.hw, hk)?
+                    };
+                    let norm_dir = if is_vodka {
+                        ops::normalize_vodka_dir(&path)
+                    } else {
+                        ops::normalize_larp_dir(&path)
+                    }
+                    .unwrap_or_else(|| path.clone());
+                    let saved_hk = ops::load_hotkeys_from_larp(&norm_dir, &st.hw);
+                    st.open_vk = saved_hk.open_vk;
+                    st.trainer_vk = saved_hk.trainer_vk;
+                    st.waypoint_vk = saved_hk.waypoint_vk;
+                    st.mod_menu_only = saved_hk.mod_menu_only;
                     st.keys_dirty = false;
                     if !st.mod_menu_only
                         && st.preset_dirty
                         && st.selected_preset != ops::PresetChoice::KeepCurrent
                     {
-                        let plines =
-                            ops::apply_preset_to_larp(&path, &st.hw, hk, st.selected_preset)?;
+                        let plines = if is_vodka {
+                            ops::apply_preset_to_vodka(&path, &st.hw, saved_hk, st.selected_preset)?
+                        } else {
+                            ops::apply_preset_to_larp(&path, &st.hw, saved_hk, st.selected_preset)?
+                        };
                         st.preset_dirty = false;
                         lines.extend(plines);
                     } else if st.mod_menu_only {
@@ -1896,11 +2135,11 @@ mod win_gui {
                     return;
                 }
                 let larp_path = PathBuf::from(larp_str.trim());
-                if ops::normalize_larp_dir(&larp_path).is_none() {
+                if ops::normalize_port_dir_any(&larp_path).is_none() {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            "Please select a valid Larp folder (containing bin\\larp.exe) before downloading AMDNR 0.3.5.8.30.",
+                            "Please select a valid Larp / VODKA folder before downloading AMDNR 0.3.5.8.30.",
                         );
                     });
                     request_repaint(hwnd);
@@ -2001,14 +2240,14 @@ mod win_gui {
                 }
                 let want_fsr = hit == HitId::BtnInstallFsr || !is_nvidia;
                 let larp_path = PathBuf::from(larp_str.trim());
-                if ops::normalize_larp_dir(&larp_path).is_none() {
+                if ops::normalize_port_dir_any(&larp_path).is_none() {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
                             if want_fsr {
-                                "Please select a valid Larp folder (containing bin\\larp.exe) before installing AMD FSR 4.1.2."
+                                "Please select a valid Larp / VODKA folder before installing AMD FSR 4.1.2."
                             } else {
-                                "Please select a valid Larp folder (containing bin\\larp.exe) before downloading DLSS 5."
+                                "Please select a valid Larp / VODKA folder before downloading DLSS 5."
                             },
                         );
                     });
@@ -2166,7 +2405,7 @@ mod win_gui {
                 };
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    if st.standalone_only && target_slot == 1 {
+                    if st.is_standalone_only() && target_slot == 1 {
                         return;
                     }
                     st.capturing_slot = if st.capturing_slot == target_slot {
@@ -2185,8 +2424,11 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
                     let hk = st.current_hotkeys();
-                    if st.standalone_only {
+                    if st.is_standalone_only() {
                         ops::save_standalone_settings(&st.hw, hk)
+                    } else if st.is_vodka() {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                     } else {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -2236,7 +2478,7 @@ mod win_gui {
                         Instant::now() + Duration::from_secs(5),
                     ));
                     let hk = st.current_hotkeys();
-                    if st.standalone_only {
+                    if st.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
                             Ok((_, msg)) => st.push_log(LogSeverity::Success, msg),
                             Err(e) => st.push_log(
@@ -2246,7 +2488,12 @@ mod win_gui {
                         }
                     } else if st.path_valid {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                        let save_res = if st.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        };
+                        match save_res {
                             Ok(_) => {
                                 st.push_log(
                                     LogSeverity::Success,
@@ -2275,6 +2522,37 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
+            HitId::ThemeObsidian | HitId::ThemeMonsterPlush | HitId::ThemeViceGlass => {
+                use crate::ui_state::LauncherTheme;
+                let chosen = match hit {
+                    HitId::ThemeMonsterPlush => LauncherTheme::MonsterPlush,
+                    HitId::ThemeViceGlass => LauncherTheme::ViceGlass,
+                    _ => LauncherTheme::ObsidianBlue,
+                };
+                ops::save_launcher_theme(chosen);
+                let edit_hwnd = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    st.theme = chosen;
+                    let lang = st.language;
+                    st.status_banner = Some((
+                        crate::i18n_setup::fmt_theme_saved_banner(lang, chosen),
+                        true,
+                        Instant::now() + Duration::from_secs(5),
+                    ));
+                    st.push_log(
+                        LogSeverity::Success,
+                        format!("Launcher theme set to {}.", chosen.display_name()),
+                    );
+                    ctx.hwnd_edit_path
+                });
+                if let Some(eh) = edit_hwnd {
+                    unsafe {
+                        let _ = InvalidateRect(Some(eh), None, true);
+                    }
+                }
+                request_repaint(hwnd);
+            }
             HitId::ToggleModMenuOnly => {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
@@ -2287,7 +2565,12 @@ mod win_gui {
                     if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         let hk = st.current_hotkeys();
-                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                        let save_res = if st.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        };
+                        match save_res {
                             Ok(_) => {
                                 let msg = if enabled {
                                     "F4 Mod Menu Only ON (saved to M0Config.ini — skips Boost, HUD, Governor, DLSS 5 & options.ini; [Insert] stays free)."
@@ -2329,14 +2612,19 @@ mod win_gui {
                     st.auto_check_updates = !st.auto_check_updates;
                     let enabled = st.auto_check_updates;
                     let hk = st.current_hotkeys();
-                    if st.standalone_only {
+                    if st.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
                             Ok((_, msg)) => st.push_log(LogSeverity::Success, msg),
                             Err(e) => st.push_log(LogSeverity::Warn, format!("Could not persist setting yet: {e}")),
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                        let save_res = if st.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        };
+                        match save_res {
                             Ok(_) => st.push_log(
                                 LogSeverity::Success,
                                 format!(
@@ -2365,14 +2653,19 @@ mod win_gui {
                     st.auto_install_updates = !st.auto_install_updates;
                     let enabled = st.auto_install_updates;
                     let hk = st.current_hotkeys();
-                    if st.standalone_only {
+                    if st.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
                             Ok((_, msg)) => st.push_log(LogSeverity::Success, msg),
                             Err(e) => st.push_log(LogSeverity::Warn, format!("Could not persist setting yet: {e}")),
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        match ops::save_hotkeys_to_larp(&p, &st.hw, hk) {
+                        let save_res = if st.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        };
+                        match save_res {
                             Ok(_) => st.push_log(
                                 LogSeverity::Success,
                                 format!(
@@ -2472,7 +2765,11 @@ mod win_gui {
                     st.confirm_uninstall_open = false;
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let purge = st.purge_on_uninstall;
-                    ops::uninstall_m0(&p, purge)
+                    if st.is_vodka() {
+                        ops::uninstall_m0_vodka(&p, purge)
+                    } else {
+                        ops::uninstall_m0(&p, purge)
+                    }
                 });
                 match res {
                     Some(Ok(lines)) => {
@@ -3001,15 +3298,16 @@ mod win_gui {
                         ref latest_tag,
                         ref html_url,
                         ref setup_exe_url,
+                        ref vodka_exe_url,
                         ref standalone_exe_url,
                         ref sha256sums_url,
                         ..
                     } = state
                     {
-                        let target_url = if st.standalone_only {
-                            standalone_exe_url.as_ref()
-                        } else {
-                            setup_exe_url.as_ref()
+                        let target_url = match st.edition {
+                            ui_state::AppEdition::TrainerOnly => standalone_exe_url.as_ref(),
+                            ui_state::AppEdition::VodkaBooster => vodka_exe_url.as_ref(),
+                            ui_state::AppEdition::LarpSetup => setup_exe_url.as_ref(),
                         };
                         if st.auto_install_updates
                             && st.post_update_from.is_none()
@@ -3161,9 +3459,16 @@ mod win_gui {
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 with_app(|ctx| unsafe {
+                    let cur_theme = ctx.ui.borrow().theme;
+                    let well_col = crate::ui_render::theme_well_color(cur_theme);
+                    let brush = match cur_theme {
+                        crate::ui_state::LauncherTheme::ObsidianBlue => ctx.brush_well_obsidian,
+                        crate::ui_state::LauncherTheme::MonsterPlush => ctx.brush_well_plush,
+                        crate::ui_state::LauncherTheme::ViceGlass => ctx.brush_well_vice,
+                    };
                     SetTextColor(hdc, COLORREF(theme::to_colorref(theme::TEXT_PRIMARY)));
-                    SetBkColor(hdc, COLORREF(theme::to_colorref(theme::SURFACE_WELL)));
-                    LRESULT(ctx.brush_well.0 as isize)
+                    SetBkColor(hdc, COLORREF(theme::to_colorref(well_col)));
+                    LRESULT(brush.0 as isize)
                 })
                 .unwrap_or_else(|| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
             }
@@ -3214,9 +3519,14 @@ mod win_gui {
                         request_repaint(hwnd);
                         return LRESULT(0);
                     }
-                    let display = ops::normalize_larp_dir(&dropped_path)
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or(dropped);
+                    let is_vodka = with_app(|ctx| ctx.ui.borrow().is_vodka()).unwrap_or(false);
+                    let display = if is_vodka {
+                        ops::normalize_vodka_dir(&dropped_path)
+                    } else {
+                        ops::normalize_larp_dir(&dropped_path)
+                    }
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or(dropped);
                     set_path_and_refresh(hwnd, &display);
                     with_app(|ctx| {
                         let mut st = ctx.ui.borrow_mut();
@@ -3247,7 +3557,9 @@ mod win_gui {
                 with_app(|ctx| unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                     let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
-                    let _ = DeleteObject(ctx.brush_well.into());
+                    let _ = DeleteObject(ctx.brush_well_obsidian.into());
+                    let _ = DeleteObject(ctx.brush_well_plush.into());
+                    let _ = DeleteObject(ctx.brush_well_vice.into());
                     let _ = DeleteObject(ctx.font_mono.get().into());
                 });
                 unsafe { PostQuitMessage(0) };
@@ -3279,10 +3591,11 @@ mod win_gui {
     }
 
     pub fn run_gui(
-        standalone_only: bool,
+        edition: ui_state::AppEdition,
         initial_arg: Option<PathBuf>,
         post_update_from: Option<String>,
         cli_lang_override: Option<m0_mod_menu::config::Language>,
+        cli_theme_override: Option<ui_state::LauncherTheme>,
     ) {
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -3291,16 +3604,29 @@ mod win_gui {
         let mut hw = HardwareProfile::detect_basic();
         hw.probe_dxgi_now();
 
-        let (initial_dir, mut initial_hk, initial_preset) = if standalone_only {
+        let (initial_dir, mut initial_hk, initial_preset) = if edition.is_standalone_only() {
             (
                 None,
                 ops::load_standalone_settings(&hw),
                 ops::PresetChoice::KeepCurrent,
             )
         } else {
+            let is_vodka = edition.is_vodka();
             let dir = initial_arg
-                .and_then(|p| ops::normalize_larp_dir(&p))
-                .or_else(ops::auto_detect_larp_dir);
+                .and_then(|p| {
+                    if is_vodka {
+                        ops::normalize_vodka_dir(&p)
+                    } else {
+                        ops::normalize_larp_dir(&p)
+                    }
+                })
+                .or_else(|| {
+                    if is_vodka {
+                        ops::auto_detect_vodka_dir()
+                    } else {
+                        ops::auto_detect_larp_dir()
+                    }
+                });
             let mut hk = dir
                 .as_deref()
                 .map(|d| ops::load_hotkeys_from_larp(d, &hw))
@@ -3323,20 +3649,25 @@ mod win_gui {
             initial_hk.language = lang;
         }
 
-        let mut ui_state = if standalone_only {
-            LauncherState::new_standalone(hw, initial_hk)
-        } else {
-            LauncherState::new(hw, initial_dir.clone(), initial_hk, initial_preset)
-        };
+        let mut ui_state = LauncherState::new_with_edition(
+            edition,
+            hw,
+            initial_dir.clone(),
+            initial_hk,
+            initial_preset,
+        );
+        if let Some(t) = cli_theme_override {
+            ui_state.theme = t;
+        }
         ui_state.post_update_from = post_update_from.clone();
         let renderer = LauncherRenderer::new();
 
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
-            let class_name = if standalone_only {
-                w!("M0ModMenuViceGlassStandaloneWnd")
-            } else {
-                w!("M0ModMenuViceGlassSetupWnd")
+            let class_name = match edition {
+                ui_state::AppEdition::TrainerOnly => w!("M0ModMenuViceGlassStandaloneWnd"),
+                ui_state::AppEdition::VodkaBooster => w!("M0ModMenuViceGlassVodkaWnd"),
+                ui_state::AppEdition::LarpSetup => w!("M0ModMenuViceGlassSetupWnd"),
             };
             let app_icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default();
             let wc = WNDCLASSW {
@@ -3355,10 +3686,16 @@ mod win_gui {
             let sx = (GetSystemMetrics(SM_CXSCREEN) - BASE_W) / 2;
             let sy = (GetSystemMetrics(SM_CYSCREEN) - BASE_H) / 2;
 
-            let title_w = to_wide(&if standalone_only {
-                format!("M0 Mod Menu Standalone v{APP_VERSION} — Universal GTA VI Trainer Injector")
-            } else {
-                format!("M0 Mod Menu v{APP_VERSION} — Setup")
+            let title_w = to_wide(&match edition {
+                ui_state::AppEdition::TrainerOnly => format!(
+                    "M0 Trainer Only v{APP_VERSION} — Universal GTA VI Trainer & Visuals Injector"
+                ),
+                ui_state::AppEdition::VodkaBooster => format!(
+                    "M0 VODKA Booster v{APP_VERSION} — Auto-Tuning Booster, Picture Studio & Trainer"
+                ),
+                ui_state::AppEdition::LarpSetup => format!(
+                    "M0 Mod Menu v{APP_VERSION} — Full Setup (Booster + Trainer)"
+                ),
             });
             let hwnd = CreateWindowExW(
                 WS_EX_APPWINDOW,
@@ -3425,7 +3762,15 @@ mod win_gui {
             // Accept folder drag-and-drop onto window
             windows_sys::Win32::UI::Shell::DragAcceptFiles(hwnd.0, 1);
 
-            let brush_well = CreateSolidBrush(COLORREF(theme::to_colorref(theme::SURFACE_WELL)));
+            let brush_well_obsidian = CreateSolidBrush(COLORREF(theme::to_colorref(
+                crate::ui_render::theme_well_color(ui_state::LauncherTheme::ObsidianBlue),
+            )));
+            let brush_well_plush = CreateSolidBrush(COLORREF(theme::to_colorref(
+                crate::ui_render::theme_well_color(ui_state::LauncherTheme::MonsterPlush),
+            )));
+            let brush_well_vice = CreateSolidBrush(COLORREF(theme::to_colorref(
+                crate::ui_render::theme_well_color(ui_state::LauncherTheme::ViceGlass),
+            )));
             let font_mono = make_mono_font(dpi_scale);
 
             // Single borderless dark native EDIT control for crisp typing/copy-paste of the Larp path
@@ -3453,7 +3798,7 @@ mod win_gui {
             );
 
             ui_state.refresh_standalone_procs();
-            if !standalone_only
+            if !edition.is_standalone_only()
                 && !ui_state.path_valid
                 && ui_state.standalone_procs.iter().any(|p| p.is_known_port)
             {
@@ -3464,7 +3809,9 @@ mod win_gui {
             APP.with(|cell| {
                 let _ = cell.set(AppContext {
                     hwnd_edit_path,
-                    brush_well,
+                    brush_well_obsidian,
+                    brush_well_plush,
+                    brush_well_vice,
                     font_mono: Cell::new(font_mono),
                     dpi_scale: Cell::new(dpi_scale),
                     updating_path: Cell::new(false),
@@ -3476,7 +3823,7 @@ mod win_gui {
                 });
             });
 
-            if standalone_only {
+            if edition.is_standalone_only() {
                 sync_path_edit_visibility(hwnd);
                 sync_scan_timer(hwnd);
                 request_repaint(hwnd);
@@ -3490,24 +3837,35 @@ mod win_gui {
             }
 
             if let Some(prev_ver) = post_update_from {
-                // Newly relaunched after self-update: auto-sync Larp\bin\dxgi.dll + trainer DB if
-                // M0 is already installed and larp.exe is closed (loop-proof: skip re-check!).
+                // Newly relaunched after self-update: auto-sync dxgi.dll + trainer DB if
+                // M0 is already installed and the host is closed (loop-proof: skip re-check!).
                 let sync_res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.update_state = UpdateState::UpToDate {
                         latest_tag: format!("v{APP_VERSION}"),
                     };
-                    if st.path_valid && st.already_installed && !ops::is_larp_running() {
+                    let host_running = if st.is_vodka() {
+                        ops::is_vodka_running()
+                    } else {
+                        ops::is_larp_running()
+                    };
+                    let host_name = if st.is_vodka() { "VODKA" } else { "Larp" };
+                    if st.path_valid && st.already_installed && !host_running {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         let hk = st.current_hotkeys();
-                        match ops::install_m0(&p, &st.hw, hk) {
+                        let res = if st.is_vodka() {
+                            ops::install_m0_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::install_m0(&p, &st.hw, hk)
+                        };
+                        match res {
                             Ok(lines) => {
                                 for l in lines {
                                     st.push_log(LogSeverity::Success, l);
                                 }
                                 st.status_banner = Some((
                                     format!(
-                                        "✓ Auto-updated M0 (v{prev_ver} → v{APP_VERSION}) & synced Larp!"
+                                        "✓ Auto-updated M0 (v{prev_ver} → v{APP_VERSION}) & synced {host_name}!"
                                     ),
                                     true,
                                     Instant::now() + Duration::from_secs(10),
@@ -3517,11 +3875,11 @@ mod win_gui {
                             Err(e) => {
                                 st.push_log(
                                     LogSeverity::Warn,
-                                    format!("Updated Setup to v{APP_VERSION}; Larp sync note: {e}"),
+                                    format!("Updated launcher to v{APP_VERSION}; {host_name} sync note: {e}"),
                                 );
                                 st.status_banner = Some((
                                     format!(
-                                        "✓ Updated Setup to v{APP_VERSION}! Click UPDATE M0 to sync Larp."
+                                        "✓ Updated to v{APP_VERSION}! Click UPDATE M0 to sync {host_name}."
                                     ),
                                     true,
                                     Instant::now() + Duration::from_secs(10),
@@ -3529,16 +3887,16 @@ mod win_gui {
                                 false
                             }
                         }
-                    } else if st.path_valid && st.already_installed && ops::is_larp_running() {
+                    } else if st.path_valid && st.already_installed && host_running {
                         st.push_log(
                             LogSeverity::Success,
                             format!(
-                                "Updated Setup EXE (v{prev_ver} → v{APP_VERSION}). Close larp.exe & click UPDATE M0 to sync dxgi.dll."
+                                "Updated launcher (v{prev_ver} → v{APP_VERSION}). Close {host_name} & click UPDATE M0 to sync dxgi.dll."
                             ),
                         );
                         st.status_banner = Some((
                             format!(
-                                "✓ Updated Setup to v{APP_VERSION}! Close Larp & click UPDATE M0."
+                                "✓ Updated to v{APP_VERSION}! Close {host_name} & click UPDATE M0."
                             ),
                             true,
                             Instant::now() + Duration::from_secs(10),

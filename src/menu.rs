@@ -95,11 +95,13 @@ pub enum SubmenuId {
     EngineSpeedups,
     VramManager,
     VisualsQol,
+    PictureStudio,
     HudThemes,
     Diagnostics,
 
     // Built-In GTA VI 1.0.2.1 Trainer (v4.0.0+)
     TrainerHome,
+    TrainerPicture,
     TrainerPresets,
     TrainerPlayer,
     TrainerProfile,
@@ -142,6 +144,7 @@ impl SubmenuId {
         matches!(
             self,
             Self::TrainerHome
+                | Self::TrainerPicture
                 | Self::TrainerPresets
                 | Self::TrainerPlayer
                 | Self::TrainerProfile
@@ -208,6 +211,7 @@ impl SubmenuId {
             Self::EngineSpeedups => "ENGINE & NVME",
             Self::VramManager => "VRAM & RT",
             Self::VisualsQol => "VISUALS & INPUT",
+            Self::PictureStudio | Self::TrainerPicture => "PICTURE & VISUALS",
             Self::HudThemes => "HUD & THEMES",
             Self::Diagnostics => "DIAGNOSTICS",
             Self::TrainerHome => "M0 TRAINER",
@@ -257,6 +261,7 @@ impl SubmenuId {
             Self::EngineSpeedups => "ENGINE & DIRECTSTORAGE",
             Self::VramManager => "VRAM & RAY TRACING",
             Self::VisualsQol => "VISUALS & CONTROLS",
+            Self::PictureStudio | Self::TrainerPicture => "NO BLUR, SHARPENING, DE-HAZE & COLOR STUDIO",
             Self::HudThemes => "HUD & THEMES",
             Self::Diagnostics => "HARDWARE & LIVE DIAGNOSTICS",
             Self::TrainerHome => "M0 TRAINER HOME  •  [TAB] BOOST",
@@ -427,11 +432,34 @@ pub enum ItemAction {
     CycleNeuralClarity,
     ToggleRsAntiBlur,
     CycleRsMotionSharpness,
+    CyclePicturePreset,
+    ApplyCrispNoBlurQuick,
+    AdjustPicSharpen,
+    AdjustPicClarity,
+    AdjustPicDehaze,
+    AdjustPicBrightness,
+    AdjustPicContrast,
+    AdjustPicGamma,
+    AdjustPicVibrance,
+    AdjustPicSaturation,
+    AdjustPicTemperature,
+    AdjustPicShadowLift,
+    AdjustPicVignette,
+    TogglePicSplitCompare,
+    ResetPictureSettings,
     OptimizeOptiScalerV10,
     CycleDlssPreset,
     CycleShadowReplace,
     ToggleKeepGameTaa,
     ToggleReflexSleep,
+    ToggleVodkaRayReconstruction,
+    CycleVodkaSharpener,
+    ToggleVodkaAsyncCompute,
+    ToggleVodkaVsync,
+    ToggleVodkaHidePipelineBanner,
+    CycleVodkaDrawScale,
+    CycleVodkaCrowdDensity,
+    CycleVodkaTrafficDensity,
     CycleDisplayMode,
     CycleBorderlessFlip,
     ToggleNoTearing,
@@ -1383,6 +1411,145 @@ impl BoostMenuState {
                 }
                 return DeferredIo::None;
             }
+            ItemAction::CycleRsMotionSharpness => {
+                let v = pick_u32(&[25, 35, 45, 60, 75, 90, 100]);
+                if self.cfg.rs_motion_sharpness_pct != v {
+                    self.cfg.rs_motion_sharpness_pct = v;
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicSharpen => {
+                let v = ((f * 20.0).round() as u8 * 5).min(100);
+                if self.cfg.picture.sharpen_pct != v {
+                    self.cfg.picture.sharpen_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicClarity => {
+                let v = ((f * 20.0).round() as u8 * 5).min(100);
+                if self.cfg.picture.clarity_pct != v {
+                    self.cfg.picture.clarity_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicDehaze => {
+                let v = ((f * 20.0).round() as u8 * 5).min(100);
+                if self.cfg.picture.dehaze_pct != v {
+                    self.cfg.picture.dehaze_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicBrightness => {
+                let v = (((f * 30.0).round() as i32 * 2) - 30).clamp(-30, 30) as i8;
+                if self.cfg.picture.brightness_pct != v {
+                    self.cfg.picture.brightness_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicContrast => {
+                let v = (((f * 35.0).round() as i32 * 2) - 30).clamp(-30, 40) as i8;
+                if self.cfg.picture.contrast_pct != v {
+                    self.cfg.picture.contrast_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicGamma => {
+                let v = (70 + (f * 14.0).round() as u8 * 5).clamp(70, 140);
+                if self.cfg.picture.gamma_pct != v {
+                    self.cfg.picture.gamma_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicVibrance => {
+                let v = (((f * 20.0).round() as i32 * 5) - 40).clamp(-40, 60) as i8;
+                if self.cfg.picture.vibrance_pct != v {
+                    self.cfg.picture.vibrance_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicSaturation => {
+                let v = (((f * 20.0).round() as i32 * 5) - 50).clamp(-50, 50) as i8;
+                if self.cfg.picture.saturation_pct != v {
+                    self.cfg.picture.saturation_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicTemperature => {
+                let v = (((f * 12.0).round() as i32 * 5) - 30).clamp(-30, 30) as i8;
+                if self.cfg.picture.temperature_pct != v {
+                    self.cfg.picture.temperature_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicShadowLift => {
+                let v = (((f * 12.0).round() as i32 * 5) - 20).clamp(-20, 40) as i8;
+                if self.cfg.picture.shadow_lift_pct != v {
+                    self.cfg.picture.shadow_lift_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
+            ItemAction::AdjustPicVignette => {
+                let v = (((f * 18.0).round() as i32 * 5) - 40).clamp(-40, 50) as i8;
+                if self.cfg.picture.vignette_pct != v {
+                    self.cfg.picture.vignette_pct = v;
+                    self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                        crate::config::PicturePreset::Off
+                    } else {
+                        crate::config::PicturePreset::Custom
+                    };
+                    changed = true;
+                }
+            }
             _ => return DeferredIo::None,
         }
         if !changed {
@@ -1568,6 +1735,7 @@ impl BoostMenuState {
             return DeferredIo::None;
         };
         let mut save_auto = false;
+        let mut sync_vodka_settings = false;
         let mut wake_gov = false;
         let mut wake_dlss5 = false;
         let mut custom_tweaked = false;
@@ -2433,6 +2601,174 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::CyclePicturePreset => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = self.cfg.picture.preset.next_selectable(d);
+                self.cfg.picture.apply_preset(next);
+                if next == crate::config::PicturePreset::CrispNoBlur {
+                    self.cfg.rs_anti_blur = true;
+                }
+                self.push_toast(format!("Picture Preset: {}", next.name()), true);
+                save_auto = true;
+            }
+            ItemAction::ApplyCrispNoBlurQuick => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg
+                    .picture
+                    .apply_preset(crate::config::PicturePreset::CrispNoBlur);
+                self.cfg.rs_anti_blur = true;
+                self.cfg.rs_motion_sharpness_pct = 55;
+                self.push_toast(
+                    "No Blur + Sharp APPLIED (RCAS 60% + Clarity 45% + De-Haze 20% + Anti-Vignette)!",
+                    true,
+                );
+                save_auto = true;
+            }
+            ItemAction::AdjustPicSharpen => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.sharpen_pct as i32 + d * 5).clamp(0, 100) as u8;
+                self.cfg.picture.sharpen_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicClarity => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.clarity_pct as i32 + d * 5).clamp(0, 100) as u8;
+                self.cfg.picture.clarity_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicDehaze => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.dehaze_pct as i32 + d * 5).clamp(0, 100) as u8;
+                self.cfg.picture.dehaze_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicBrightness => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.brightness_pct as i32 + d * 2).clamp(-30, 30) as i8;
+                self.cfg.picture.brightness_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicContrast => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.contrast_pct as i32 + d * 2).clamp(-30, 40) as i8;
+                self.cfg.picture.contrast_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicGamma => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.gamma_pct as i32 + d * 5).clamp(70, 140) as u8;
+                self.cfg.picture.gamma_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicVibrance => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.vibrance_pct as i32 + d * 5).clamp(-40, 60) as i8;
+                self.cfg.picture.vibrance_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicSaturation => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.saturation_pct as i32 + d * 5).clamp(-50, 50) as i8;
+                self.cfg.picture.saturation_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicTemperature => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.temperature_pct as i32 + d * 5).clamp(-30, 30) as i8;
+                self.cfg.picture.temperature_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicShadowLift => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.shadow_lift_pct as i32 + d * 5).clamp(-20, 40) as i8;
+                self.cfg.picture.shadow_lift_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::AdjustPicVignette => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.picture.vignette_pct as i32 + d * 5).clamp(-40, 50) as i8;
+                self.cfg.picture.vignette_pct = next;
+                self.cfg.picture.preset = if self.cfg.picture.is_neutral() {
+                    crate::config::PicturePreset::Off
+                } else {
+                    crate::config::PicturePreset::Custom
+                };
+                save_auto = true;
+            }
+            ItemAction::TogglePicSplitCompare => {
+                self.cfg.picture.split_compare = !self.cfg.picture.split_compare;
+                let on = self.cfg.picture.split_compare;
+                self.push_toast(
+                    if on {
+                        "Split Compare ON — Left = Vanilla  |  Right = Picture Settings"
+                    } else {
+                        "Split Compare OFF (Full Screen)"
+                    },
+                    true,
+                );
+                save_auto = true;
+            }
+            ItemAction::ResetPictureSettings => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg.picture = crate::config::PictureSettings::default();
+                self.cfg.neural_clarity = crate::config::NeuralClarityMode::Off;
+                self.push_toast("Picture Settings reset to Vanilla (0.00ms GPU overhead)", true);
+                save_auto = true;
+            }
             ItemAction::OptimizeOptiScalerV10 => {
                 io = DeferredIo::OptimizeOptiScalerV10(self.cfg.clone(), self.hw.clone());
             }
@@ -2457,6 +2793,81 @@ impl BoostMenuState {
                 self.cfg.reflex_sleep = !self.cfg.reflex_sleep;
                 custom_tweaked = true;
                 save_auto = true;
+            }
+            ItemAction::ToggleVodkaRayReconstruction => {
+                self.cfg.vodka_ray_reconstruction = !self.cfg.vodka_ray_reconstruction;
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::CycleVodkaSharpener => {
+                self.cfg.vodka_sharpener = self.cfg.vodka_sharpener.next();
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::ToggleVodkaAsyncCompute => {
+                self.cfg.vodka_async_compute = !self.cfg.vodka_async_compute;
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::ToggleVodkaVsync => {
+                self.cfg.vodka_vsync = !self.cfg.vodka_vsync;
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::ToggleVodkaHidePipelineBanner => {
+                self.cfg.vodka_hide_pipeline_banner = !self.cfg.vodka_hide_pipeline_banner;
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::CycleVodkaDrawScale => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [50u32, 60, 70, 80, 90, 100];
+                let pos = vals
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.abs_diff(self.cfg.vodka_draw_scale_pct))
+                    .map(|(i, _)| i)
+                    .unwrap_or(vals.len() - 1) as i32;
+                self.cfg.vodka_draw_scale_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::CycleVodkaCrowdDensity => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [50u32, 65, 75, 85, 100];
+                let pos = vals
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.abs_diff(self.cfg.vodka_crowd_density_pct))
+                    .map(|(i, _)| i)
+                    .unwrap_or(vals.len() - 1) as i32;
+                self.cfg.vodka_crowd_density_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::CycleVodkaTrafficDensity => {
+                let d = if delta == 0 { 1 } else { delta };
+                let vals = [50u32, 65, 75, 85, 100];
+                let pos = vals
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.abs_diff(self.cfg.vodka_traffic_density_pct))
+                    .map(|(i, _)| i)
+                    .unwrap_or(vals.len() - 1) as i32;
+                self.cfg.vodka_traffic_density_pct =
+                    vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
             }
             ItemAction::CycleDisplayMode => {
                 let d = if delta == 0 { 1 } else { delta };
@@ -2903,10 +3314,12 @@ impl BoostMenuState {
             neural_engine::update_config(&self.cfg);
         }
         if save_auto && matches!(io, DeferredIo::None) {
-            if matches!(
-                action,
-                ItemAction::ApplyPreset(_) | ItemAction::AutoTuneForHardware
-            ) || matches!(item_mode, ApplyMode::SyncSettings | ApplyMode::PreDeviceAuto)
+            if sync_vodka_settings
+                || matches!(
+                    action,
+                    ItemAction::ApplyPreset(_) | ItemAction::AutoTuneForHardware
+                )
+                || matches!(item_mode, ApplyMode::SyncSettings | ApplyMode::PreDeviceAuto)
             {
                 io = DeferredIo::SaveAndSyncOptionsSilent(self.cfg.clone(), self.hw.clone());
             } else {
@@ -3116,16 +3529,22 @@ impl BoostMenuState {
                         "Live VRAM monitor, mip cap, and sparse RT pool",
                         "Balances GPU streaming, alias pools, kept mips, and DXR triangle memory.",
                     ),
-                    MenuItem::submenu(
+                    MenuItem::submenu_badge(
                         "Visuals & Controls",
                         SubmenuId::VisualsQol,
+                        if !c.picture.is_neutral() {
+                            c.picture.preset.name().to_ascii_uppercase()
+                        } else {
+                            "LIVE".to_owned()
+                        },
+                        !c.picture.is_neutral(),
                         ApplyMode::LiveInstant,
                         if hw.is_amd {
-                            "FSR 4.1.2, Anti-Lag 2, Clarity, HDR & Input"
+                            "Picture Settings (No Blur / Sharpen), FSR 4.1.2, Anti-Lag 2 & HDR"
                         } else {
-                            "Clarity shader, DLSS M/F, Shadow Fix, HDR & Input"
+                            "Picture Settings (No Blur / Sharpen), DLSS M/K, Shadow Fix & HDR"
                         },
-                        "Adjusts upscaler, frame gen, clarity, HDR, mouse camera, and flight.",
+                        "Live No-Blur, Sharpness, De-Haze, Color grading, upscaler, HDR & controls.",
                     ),
                     MenuItem::submenu(
                         "HUD & Themes",
@@ -4628,6 +5047,21 @@ impl BoostMenuState {
                     &crate::config::resolve_larp_root(),
                 );
                 let mut items = vec![
+                    MenuItem::submenu_badge(
+                        "Picture & Visual Settings",
+                        SubmenuId::PictureStudio,
+                        if !c.picture.is_neutral() {
+                            c.picture.preset.name().to_ascii_uppercase()
+                        } else if c.rs_anti_blur {
+                            "ANTI-BLUR".to_owned()
+                        } else {
+                            "OFF".to_owned()
+                        },
+                        !c.picture.is_neutral() || c.rs_anti_blur,
+                        ApplyMode::LiveInstant,
+                        "Live No Blur, Sharpening, De-Haze, Brightness, Contrast, Vibrance & Vignette",
+                        "Real-time GPU picture studio (SDR, HDR10 & scRGB) with live 50% Before/After split — works on ALL PC ports!",
+                    ),
                     MenuItem::toggle(
                         "RS Camera Anti-Blur (RCAS)",
                         c.rs_anti_blur,
@@ -4918,6 +5352,90 @@ impl BoostMenuState {
                     "Keep OFF to toggle F9 manually when needed.",
                 ),
                 ]);
+                if crate::injector::is_vodka_process() {
+                    let draw_badge = if c.vodka_draw_scale_pct >= 96 {
+                        "100% (Default)".to_owned()
+                    } else {
+                        format!("{}%", c.vodka_draw_scale_pct)
+                    };
+                    let crowd_badge = if c.vodka_crowd_density_pct >= 93 {
+                        "100% (Default)".to_owned()
+                    } else {
+                        format!("{}%", c.vodka_crowd_density_pct)
+                    };
+                    let traffic_badge = if c.vodka_traffic_density_pct >= 93 {
+                        "100% (Default)".to_owned()
+                    } else {
+                        format!("{}%", c.vodka_traffic_density_pct)
+                    };
+                    items.extend([
+                        MenuItem::divider("VODKA SETTINGS & SYNC"),
+                        MenuItem::toggle(
+                            "VODKA Ray Reconstruction",
+                            c.vodka_ray_reconstruction,
+                            ItemAction::ToggleVodkaRayReconstruction,
+                            ApplyMode::SyncSettings,
+                            "Requires nvngx_dlssd.dll (synced to settings.ini -> next launch)",
+                            "Enables VODKA native DLSS Ray Reconstruction denoiser for reflections & shadows.",
+                        ),
+                        MenuItem::value(
+                            "VODKA DLSS Sharpener",
+                            c.vodka_sharpener.name(),
+                            ItemAction::CycleVodkaSharpener,
+                            ApplyMode::LiveInstant,
+                            "RCAS (anti-ringing denoise, default) vs CAS (micro-contrast)",
+                            "Syncs VODKA upscaler_sharpener in settings.ini (rcas | cas).",
+                        ),
+                        MenuItem::value(
+                            "VODKA Draw Distance",
+                            draw_badge,
+                            ItemAction::CycleVodkaDrawScale,
+                            ApplyMode::LiveInstant,
+                            "Lower to 70-80% in dense city areas to reduce CPU draw calls",
+                            "Syncs VODKA draw_scale in settings.ini (50%..100%).",
+                        ),
+                        MenuItem::value(
+                            "VODKA Crowd Density",
+                            crowd_badge,
+                            ItemAction::CycleVodkaCrowdDensity,
+                            ApplyMode::LiveInstant,
+                            "Lower to 65-75% to cut CPU pedestrian & scenario simulation load",
+                            "Syncs VODKA crowd_density in settings.ini (50%..100%).",
+                        ),
+                        MenuItem::value(
+                            "VODKA Traffic Density",
+                            traffic_badge,
+                            ItemAction::CycleVodkaTrafficDensity,
+                            ApplyMode::LiveInstant,
+                            "Lower to 65-75% to cut CPU vehicle simulation & draw load",
+                            "Syncs VODKA traffic_density in settings.ini (50%..100%).",
+                        ),
+                        MenuItem::toggle(
+                            "VODKA Async Compute",
+                            c.vodka_async_compute,
+                            ItemAction::ToggleVodkaAsyncCompute,
+                            ApplyMode::SyncSettings,
+                            "Syncs LARP_ASYNC_COMPUTE & launcher-config.json (Next Launch)",
+                            "Runs eligible compute workloads on VODKA's async compute queue.",
+                        ),
+                        MenuItem::toggle(
+                            "VODKA VSync",
+                            c.vodka_vsync,
+                            ItemAction::ToggleVodkaVsync,
+                            ApplyMode::SyncSettings,
+                            "Syncs LARP_VSYNC & launcher-config.json (Next Launch)",
+                            "Forces explicit VSync pacing in VODKA (disable when using Allow Tearing VRR).",
+                        ),
+                        MenuItem::toggle(
+                            "VODKA Hide Pipeline Banner",
+                            c.vodka_hide_pipeline_banner,
+                            ItemAction::ToggleVodkaHidePipelineBanner,
+                            ApplyMode::SyncSettings,
+                            "Syncs LARP_HIDE_PIPELINE_BANNER & launcher-config.json (Next Launch)",
+                            "Hides VODKA's shader/pipeline warm-up banner overlay.",
+                        ),
+                    ]);
+                }
                 items
             }
 
@@ -5316,6 +5834,10 @@ impl BoostMenuState {
                 rows
             }
 
+            SubmenuId::PictureStudio | SubmenuId::TrainerPicture => {
+                self.build_picture_studio_items()
+            }
+
             sub if sub.is_trainer() => {
                 crate::trainer_ui::build_trainer_items(sub, &self.trainer, self.cfg.language)
             }
@@ -5323,6 +5845,199 @@ impl BoostMenuState {
         };
         self.snap_cursor_to_selectable(1);
         self.sync_vehicle_preview();
+    }
+
+    fn build_picture_studio_items(&self) -> Vec<MenuItem> {
+        let c = &self.cfg;
+        let p = c.picture;
+        let fmt_signed = |v: i8| -> String {
+            if v > 0 {
+                format!("+{v}%")
+            } else {
+                format!("{v}%")
+            }
+        };
+        let vig_label = if p.vignette_pct < 0 {
+            format!("Anti {}%", -p.vignette_pct)
+        } else if p.vignette_pct > 0 {
+            format!("+{}% Cinema", p.vignette_pct)
+        } else {
+            "0% (Off)".to_owned()
+        };
+        let temp_label = if p.temperature_pct < 0 {
+            format!("{}% Cool", p.temperature_pct)
+        } else if p.temperature_pct > 0 {
+            format!("+{}% Warm", p.temperature_pct)
+        } else {
+            "0% (Neutral)".to_owned()
+        };
+        vec![
+            MenuItem::value(
+                "Picture Preset",
+                p.preset.name(),
+                ItemAction::CyclePicturePreset,
+                ApplyMode::LiveInstant,
+                "Instant curated looks: No Blur + Sharp, Natural, Vivid Leonida, Cinema HDR, Night Clarity",
+                "Zero restart — works live in SDR, HDR10 & scRGB across Darner, Victory, Foxhunter, Vodka & Larp.",
+            ),
+            MenuItem::action_btn(
+                "1-Click No Blur + Sharp Look",
+                ItemAction::ApplyCrispNoBlurQuick,
+                ApplyMode::LiveInstant,
+                "Eliminates TAA/motion softness with Luma RCAS 60% + Clarity 45% + De-Haze 20% + Anti-Vignette",
+                "Also enables Motion-Adaptive Camera Anti-Blur (0 halos, zero chroma fringing on neon & hair).",
+            ),
+            MenuItem::toggle(
+                "Before / After Split Compare",
+                p.split_compare,
+                ItemAction::TogglePicSplitCompare,
+                ApplyMode::LiveInstant,
+                "50% vertical split wipe: Left = Vanilla  |  Right = M0 Picture Settings",
+                "Preview your exact sharpening, de-blur, and color changes side-by-side live in-world.",
+            ),
+            MenuItem::divider("NO BLUR & SHARPENING"),
+            MenuItem::toggle(
+                "Camera Anti-Blur (No Motion Blur)",
+                c.rs_anti_blur,
+                ItemAction::ToggleRsAntiBlur,
+                ApplyMode::LiveInstant,
+                "Dynamic 5-tap Luma RCAS during fast camera turns + clears F10 blur/grain",
+                "Sharpens automatically while panning mouse or right-stick so motion stays razor-clear (0.00ms idle).",
+            ),
+            MenuItem::slider(
+                "Motion Anti-Blur Strength",
+                format!("{}%", c.rs_motion_sharpness_pct),
+                (c.rs_motion_sharpness_pct.saturating_sub(25) as f32) / 75.0,
+                ItemAction::CycleRsMotionSharpness,
+                ApplyMode::LiveInstant,
+                "Peak Luma-Only RCAS strength during fast camera pans (45–60% recommended)",
+                "Drag slider or press Left/Right to tune motion anti-blur strength live.",
+            ),
+            MenuItem::slider(
+                "Sharpening (Luma RCAS)",
+                format!("{}%", p.sharpen_pct),
+                (p.sharpen_pct as f32) / 100.0,
+                ItemAction::AdjustPicSharpen,
+                ApplyMode::LiveInstant,
+                "Halo-free luminance-only adaptive sharpening (0% = Off, 40–65% = Crisp)",
+                "Sharpens luminance only so neon signs, hair, foliage & car chrome never get colored ringing.",
+            ),
+            MenuItem::slider(
+                "De-Blur & Micro-Clarity",
+                format!("{}%", p.clarity_pct),
+                (p.clarity_pct as f32) / 100.0,
+                ItemAction::AdjustPicClarity,
+                ApplyMode::LiveInstant,
+                "Wide 2px local-structure detail recovery that cuts TAA softness & boosts RT reflections",
+                "Restores crisp pavement, clothing fabric, and specular gleam without blowing highlights.",
+            ),
+            MenuItem::slider(
+                "De-Haze (Clear Milky Fog)",
+                format!("{}%", p.dehaze_pct),
+                (p.dehaze_pct as f32) / 100.0,
+                ItemAction::AdjustPicDehaze,
+                ApplyMode::LiveInstant,
+                "Cuts washed-out grey atmospheric haze & restores crisp distant skylines",
+                "Uses a highlight- and black-protected dark-channel veil filter so shadows never crush.",
+            ),
+            MenuItem::divider("COLOR, TONE & VIGNETTE"),
+            MenuItem::slider(
+                "Brightness / Exposure",
+                fmt_signed(p.brightness_pct),
+                (p.brightness_pct as f32 + 30.0) / 60.0,
+                ItemAction::AdjustPicBrightness,
+                ApplyMode::LiveInstant,
+                "Highlight-protected scene brightness (-30% to +30%)",
+                "Lifts dark interiors or tames bright midday glare while protecting sky/neon highlights.",
+            ),
+            MenuItem::slider(
+                "Contrast",
+                fmt_signed(p.contrast_pct),
+                (p.contrast_pct as f32 + 30.0) / 70.0,
+                ItemAction::AdjustPicContrast,
+                ApplyMode::LiveInstant,
+                "Perceptual contrast around mid-grey (-30% to +40%)",
+                "Adds punch and depth to flat daytime lighting or softens harsh contrast.",
+            ),
+            MenuItem::slider(
+                "Gamma",
+                format!("{:.2}", (p.gamma_pct as f32) * 0.01),
+                (p.gamma_pct as f32 - 70.0) / 70.0,
+                ItemAction::AdjustPicGamma,
+                ApplyMode::LiveInstant,
+                "Midtone gamma curve (0.70 rich darks — 1.00 neutral — 1.40 bright midtones)",
+                "Fine-tunes display gamma live across SDR and HDR10 displays.",
+            ),
+            MenuItem::slider(
+                "Vibrance (Skin-Safe)",
+                fmt_signed(p.vibrance_pct),
+                (p.vibrance_pct as f32 + 40.0) / 100.0,
+                ItemAction::AdjustPicVibrance,
+                ApplyMode::LiveInstant,
+                "Smart perceptual color boost that enriches muted tones without oversaturating skin",
+                "Great for Leonida ocean turquoise, sunsets, and neon nights without sunburnt skin.",
+            ),
+            MenuItem::slider(
+                "Saturation",
+                fmt_signed(p.saturation_pct),
+                (p.saturation_pct as f32 + 50.0) / 100.0,
+                ItemAction::AdjustPicSaturation,
+                ApplyMode::LiveInstant,
+                "Master color saturation (-50% cinematic muted to +50% vivid)",
+                "Linear master color intensity adjustment applied cleanly after vibrance.",
+            ),
+            MenuItem::slider(
+                "Color Temperature",
+                temp_label,
+                (p.temperature_pct as f32 + 30.0) / 60.0,
+                ItemAction::AdjustPicTemperature,
+                ApplyMode::LiveInstant,
+                "White-balanced cool blue (-30%) to golden Vice sunset (+30%)",
+                "Shifts color warmth while preserving overall scene luminance.",
+            ),
+            MenuItem::slider(
+                "Shadow Lift / Black Depth",
+                fmt_signed(p.shadow_lift_pct),
+                (p.shadow_lift_pct as f32 + 20.0) / 60.0,
+                ItemAction::AdjustPicShadowLift,
+                ApplyMode::LiveInstant,
+                "Negative = deeper OLED blacks  |  Positive = brighter shadow detail (contact-anchored)",
+                "Reveals dark alley/interior detail without turning true blacks milky grey.",
+            ),
+            MenuItem::slider(
+                "Vignette / Anti-Vignette",
+                vig_label,
+                (p.vignette_pct as f32 + 40.0) / 90.0,
+                ItemAction::AdjustPicVignette,
+                ApplyMode::LiveInstant,
+                "Negative removes GTA's dark screen edges (Anti-Vignette); positive adds Cinema vignette",
+                "Set to -15% .. -30% to remove dark corner shading around the edges of your screen.",
+            ),
+            MenuItem::divider("IN-GAME VISION FX & RESET"),
+            MenuItem::toggle(
+                "Night Vision Goggles FX",
+                self.trainer.nightvision_on,
+                ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleNightvisionFx),
+                ApplyMode::LiveInstant,
+                "Native green night-vision shader pass (0 performance cost)",
+                "Toggles GTA VI's built-in night vision post-FX live.",
+            ),
+            MenuItem::toggle(
+                "Thermal Vision FX",
+                self.trainer.thermal_on,
+                ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleThermalFx),
+                ApplyMode::LiveInstant,
+                "Native heat-signature predator vision",
+                "Spot NPCs and animals cleanly through foliage and dark interiors.",
+            ),
+            MenuItem::action_btn(
+                "Reset Picture Settings (Vanilla)",
+                ItemAction::ResetPictureSettings,
+                ApplyMode::LiveInstant,
+                "Resets all Picture sliders back to neutral (literal 0.00ms GPU cost)",
+                "Instantly disables all custom sharpening, de-haze, grading, and split compare.",
+            ),
+        ]
     }
 }
 
@@ -6602,5 +7317,99 @@ mod tests {
         assert!(!menu.trainer.veh_disable_alarm);
         let _ = menu.activate(0);
         assert!(menu.trainer.veh_disable_alarm);
+    }
+
+    #[test]
+    fn picture_and_visual_settings_studio_works_in_both_boost_and_trainer_only() {
+        use crate::config::{NeuralClarityMode, PicturePreset};
+
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu("AMD Radeon RX 7900 XTX".into(), 24_576);
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.mod_menu_only = true;
+        cfg.rs_anti_blur = false;
+
+        // Neutral default -> literal 0.00ms GPU cost!
+        assert!(cfg.picture.is_neutral());
+        assert!(crate::compute_picture_and_motion_params(
+            cfg.picture,
+            NeuralClarityMode::Off,
+            false,
+            45,
+            0,
+        )
+        .is_none());
+
+        let mut menu = BoostMenuState::new(cfg, hw.clone());
+        menu.toggle_trainer();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // TrainerHome exposes Picture & Visual Settings even in Trainer-Only mode!
+        let pic_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerPicture))
+            .expect("TrainerHome must expose Picture & Visual Settings");
+        menu.cursor = pic_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerPicture);
+        assert!(menu.submenu.is_trainer());
+
+        // 1-click No Blur + Sharp Look populates RCAS/Clarity/De-Haze/Anti-Vignette + RS Anti-Blur
+        let quick_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::ApplyCrispNoBlurQuick)
+            .expect("1-Click No Blur + Sharp Look button missing");
+        menu.cursor = quick_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.cfg.picture.preset, PicturePreset::CrispNoBlur);
+        assert_eq!(menu.cfg.picture.sharpen_pct, 60);
+        assert_eq!(menu.cfg.picture.clarity_pct, 45);
+        assert_eq!(menu.cfg.picture.dehaze_pct, 20);
+        assert_eq!(menu.cfg.picture.vignette_pct, -15);
+        assert!(menu.cfg.rs_anti_blur);
+
+        // Slider scrubbing switches preset to Custom & updates shader params immediately
+        let vib_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::AdjustPicVibrance)
+            .expect("Vibrance slider missing");
+        let _ = menu.set_slider_fraction(vib_idx, 1.0);
+        assert_eq!(menu.cfg.picture.vibrance_pct, 60);
+        assert_eq!(menu.cfg.picture.preset, PicturePreset::Custom);
+
+        let params = crate::compute_picture_and_motion_params(
+            menu.cfg.picture,
+            NeuralClarityMode::Off,
+            menu.cfg.rs_anti_blur,
+            menu.cfg.rs_motion_sharpness_pct,
+            0,
+        )
+        .expect("Active PictureSettings must produce shader params");
+        assert!((params[0] - 0.60).abs() < 1e-4);
+        assert!((params[3] - 0.60).abs() < 1e-4);
+        assert!((params[9] - 0.20).abs() < 1e-4);
+        assert!((params[10] + 0.15).abs() < 1e-4);
+
+        // INI roundtrip preserves all PictureSettings fields cleanly
+        let dir = std::env::temp_dir().join(format!("m0_pic_cfg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        menu.cfg.save(&dir).unwrap();
+        let loaded = BoostConfig::load(&dir, &hw);
+        assert_eq!(loaded.picture, menu.cfg.picture);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Reset restores neutral 0.00ms state
+        let rst_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::ResetPictureSettings)
+            .expect("Reset Picture Settings button missing");
+        menu.cursor = rst_idx;
+        let _ = menu.activate(0);
+        assert!(menu.cfg.picture.is_neutral());
+        assert_eq!(menu.cfg.picture.preset, PicturePreset::Off);
     }
 }

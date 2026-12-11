@@ -418,6 +418,7 @@ extern "system" fn init_real_dxgi_exports() {
         // Run Phase A BEFORE publishing atomic passthrough slots (never unwind across FFI).
         let _ = catch_unwind(AssertUnwindSafe(|| {
             m0_mod_menu::on_dxgi_early_init(DLL_DIR.get().cloned());
+            install_input_iat_hooks();
         }));
 
         let resolve_sys = |name: &[u8]| -> usize {
@@ -2449,12 +2450,16 @@ fn is_menu_nav_vk(vk: u32) -> bool {
                 | 0x0D
                 | 0x08
                 | 0x1B
+                | 0x45
+                | 0x51
                 | 0x60
                 | 0x62
                 | 0x64
                 | 0x65
                 | 0x66
                 | 0x68
+                | 0xDB
+                | 0xDD
         )
 }
 
@@ -2653,6 +2658,17 @@ fn subclassed_wndproc_intercept(
     if !mod_only && msg == WM_SYSCHAR && is_vk_swallowed(open_vk) {
         return Some(0);
     }
+    // Swallow nav/arrow keys even during the 300ms post-close release latch while preserving Alt+F4.
+    if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
+        && !(msg == WM_SYSKEYDOWN && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk) || wvk == 0x73))
+        && m0_mod_menu::should_block_game_vk(wvk)
+    {
+        let is_repeat = (lparam & (1 << 30)) != 0;
+        if !is_repeat || is_vk_swallowed(wvk) {
+            mark_vk_swallowed(wvk);
+        }
+        return Some(0);
+    }
 
     if !menu_open && msg == WM_INPUT {
         // Sample raw mouse delta (non-destructively) for Motion-Adaptive Luma RCAS camera anti-blur.
@@ -2744,11 +2760,23 @@ static IAT_INPUT_HOOKED: Once = Once::new();
 static ORIG_GET_ASYNC_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_RAW_INPUT_DATA: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_WINDOW_LONG_PTR_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_WINDOW_LONG_PTR_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_GET_STATE: AtomicUsize = AtomicUsize::new(0);
 
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 type GetKeyboardStateFn = unsafe extern "system" fn(*mut u8) -> i32;
+type GetRawInputDataFn = unsafe extern "system" fn(
+    windows_sys::Win32::UI::Input::HRAWINPUT,
+    u32,
+    *mut c_void,
+    *mut u32,
+    u32,
+) -> u32;
+type SetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32, isize) -> isize;
+type GetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32) -> isize;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2802,7 +2830,7 @@ unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 
     }
     let orig: GetKeyboardStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let ok = unsafe { orig(lp_key_state) };
-    if ok != 0 && !lp_key_state.is_null() && m0_mod_menu::is_menu_open() {
+    if ok != 0 && !lp_key_state.is_null() {
         for vk in 0u32..256u32 {
             if m0_mod_menu::should_block_game_vk(vk) {
                 unsafe {
@@ -2812,6 +2840,108 @@ unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 
         }
     }
     ok
+}
+
+unsafe extern "system" fn hook_get_raw_input_data(
+    h_raw_input: windows_sys::Win32::UI::Input::HRAWINPUT,
+    ui_command: u32,
+    p_data: *mut c_void,
+    pcb_size: *mut u32,
+    cb_size_header: u32,
+) -> u32 {
+    let orig_ptr = ORIG_GET_RAW_INPUT_DATA.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return u32::MAX;
+    }
+    let orig: GetRawInputDataFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(h_raw_input, ui_command, p_data, pcb_size, cb_size_header) };
+    use windows_sys::Win32::UI::Input::{
+        RAWINPUT, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RID_INPUT, RIM_TYPEKEYBOARD,
+        RIM_TYPEMOUSE,
+    };
+    if res != u32::MAX
+        && res >= cb_size_header
+        && !p_data.is_null()
+        && ui_command == RID_INPUT
+        && (res as usize) >= std::mem::size_of::<RAWINPUTHEADER>()
+    {
+        let raw = unsafe { &mut *(p_data as *mut RAWINPUT) };
+        if raw.header.dwType == RIM_TYPEMOUSE
+            && m0_mod_menu::is_menu_open()
+            && (res as usize)
+                >= std::mem::size_of::<RAWINPUTHEADER>() + std::mem::size_of::<RAWMOUSE>()
+        {
+            raw.data.mouse.lLastX = 0;
+            raw.data.mouse.lLastY = 0;
+            raw.data.mouse.Anonymous.Anonymous.usButtonFlags = 0;
+            raw.data.mouse.Anonymous.Anonymous.usButtonData = 0;
+            raw.data.mouse.ulRawButtons = 0;
+        } else if raw.header.dwType == RIM_TYPEKEYBOARD
+            && (res as usize)
+                >= std::mem::size_of::<RAWINPUTHEADER>() + std::mem::size_of::<RAWKEYBOARD>()
+        {
+            let vk = unsafe { raw.data.keyboard.VKey } as u32;
+            if m0_mod_menu::should_block_game_vk(vk) {
+                raw.data.keyboard.VKey = 0;
+                raw.data.keyboard.MakeCode = 0;
+                raw.data.keyboard.Message = 0;
+                raw.data.keyboard.Flags = 0;
+            }
+        }
+    }
+    res
+}
+
+unsafe extern "system" fn hook_set_window_long_ptr_w(
+    hwnd: HWND,
+    index: i32,
+    new_val: isize,
+) -> isize {
+    let self_proc = subclassed_wndproc as *const () as isize;
+    if index == GWLP_WNDPROC && new_val != 0 && new_val != self_proc {
+        let key = hwnd as usize;
+        if let Ok(mut map) = orig_wndprocs().lock()
+            && let Some(slot) = map.get_mut(&key)
+        {
+            let prev = *slot;
+            if new_val != prev {
+                *slot = new_val;
+                if FAST_WNDPROC_HWND.load(Ordering::Acquire) == key {
+                    FAST_WNDPROC_FN.store(new_val as usize, Ordering::Release);
+                }
+            }
+            return prev;
+        }
+    }
+    let orig_ptr = ORIG_SET_WINDOW_LONG_PTR_W.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SetWindowLongPtrWFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(hwnd, index, new_val) }
+}
+
+unsafe extern "system" fn hook_get_window_long_ptr_w(hwnd: HWND, index: i32) -> isize {
+    if index == GWLP_WNDPROC {
+        let key = hwnd as usize;
+        if FAST_WNDPROC_HWND.load(Ordering::Acquire) == key {
+            let cached = FAST_WNDPROC_FN.load(Ordering::Relaxed);
+            if cached != 0 {
+                return cached as isize;
+            }
+        }
+        if let Ok(map) = orig_wndprocs().lock()
+            && let Some(&prev) = map.get(&key)
+        {
+            return prev;
+        }
+    }
+    let orig_ptr = ORIG_GET_WINDOW_LONG_PTR_W.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetWindowLongPtrWFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(hwnd, index) }
 }
 
 unsafe extern "system" fn hook_xinput_get_state(
@@ -2916,6 +3046,9 @@ fn install_input_iat_hooks() {
             let mut hooked_gaks = false;
             let mut hooked_gks = false;
             let mut hooked_gkbs = false;
+            let mut hooked_raw = false;
+            let mut hooked_swlp = false;
+            let mut hooked_gwlp = false;
             let mut hooked_xinput = false;
 
             let mut desc = (hmod + import_rva) as *const ImageImportDescriptor;
@@ -2963,6 +3096,27 @@ fn install_input_iat_hooks() {
                                             hook_get_keyboard_state as *const () as usize,
                                         );
                                     }
+                                    "GetRawInputData" => {
+                                        hooked_raw |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_GET_RAW_INPUT_DATA,
+                                            hook_get_raw_input_data as *const () as usize,
+                                        );
+                                    }
+                                    "SetWindowLongPtrW" => {
+                                        hooked_swlp |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_SET_WINDOW_LONG_PTR_W,
+                                            hook_set_window_long_ptr_w as *const () as usize,
+                                        );
+                                    }
+                                    "GetWindowLongPtrW" => {
+                                        hooked_gwlp |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_GET_WINDOW_LONG_PTR_W,
+                                            hook_get_window_long_ptr_w as *const () as usize,
+                                        );
+                                    }
                                     _ => {}
                                 }
                             } else if is_xinput && fn_name == "XInputGetState" {
@@ -2980,8 +3134,8 @@ fn install_input_iat_hooks() {
                 desc = desc.add(1);
             }
             proxy_log(&format!(
-                "[M0 Mod Menu] Input isolation IAT hooks: GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} XInputGetState={}",
-                hooked_gaks, hooked_gks, hooked_gkbs, hooked_xinput
+                "[M0 Mod Menu] Input isolation IAT hooks: GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} GetRawInputData={} SetWindowLongPtrW={} GetWindowLongPtrW={} XInputGetState={}",
+                hooked_gaks, hooked_gks, hooked_gkbs, hooked_raw, hooked_swlp, hooked_gwlp, hooked_xinput
             ));
         }
     });

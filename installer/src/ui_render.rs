@@ -1,8 +1,5 @@
-//! Double-buffered 32-bit BGRA "Vice Glass" renderer for `M0-Mod-Menu-Setup.exe`.
-//!
-//! Uses the shared `m0_mod_menu::theme` design tokens and `m0_mod_menu::ui_widgets::CanvasBuf`
-//! anti-aliased SDF primitives so the Desktop Launcher and In-Game Overlay feel like one
-//! unified flagship product.
+//! Double-buffered 32-bit BGRA multi-theme renderer (`Obsidian Blue`, `Monster Plush`, `Vice Glass`)
+//! for `M0-Mod-Menu-Setup.exe`, `M0-Vodka-Booster.exe`, and `M0-Trainer-Only.exe`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -14,52 +11,196 @@ use m0_mod_menu::updater::UpdateState;
 
 use crate::i18n_setup::{self, tr};
 use crate::ui_state::{
-    BASE_H, BASE_W, CONTENT_X, CONTENT_W, DRAWER_MAX_H, HitId, LauncherState, LogSeverity, NavTab,
-    PATH_EDIT_H, PATH_EDIT_W, PATH_EDIT_X, PATH_EDIT_Y, SIDEBAR_W, TOPBAR_H, UiRect,
+    AppEdition, BASE_H, BASE_W, CONTENT_X, CONTENT_W, DRAWER_MAX_H, HitId, LauncherState,
+    LauncherTheme, LogSeverity, NavTab, PATH_EDIT_H, PATH_EDIT_W, PATH_EDIT_X, PATH_EDIT_Y,
+    SIDEBAR_W, TOPBAR_H, UiRect,
 };
 
 const M0_BADGE_RAW: &[u8] = include_bytes!("../../assets/m0_badge_52.bin");
 const M0_BADGE_SRC: usize = 52;
-const TOP_BADGE_SZ: usize = 28;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn m0_badge_pixels_28() -> &'static [u32] {
-    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
-    PIXELS.get_or_init(|| {
-        let src: Vec<u32> = M0_BADGE_RAW
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        let mut out = vec![0u32; TOP_BADGE_SZ * TOP_BADGE_SZ];
-        for dy in 0..TOP_BADGE_SZ {
-            let fy = (dy as f32 + 0.5) * (M0_BADGE_SRC as f32 / TOP_BADGE_SZ as f32) - 0.5;
-            let y0 = (fy.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
-            let y1 = (y0 + 1).min(M0_BADGE_SRC - 1);
-            let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-            for dx in 0..TOP_BADGE_SZ {
-                let fx = (dx as f32 + 0.5) * (M0_BADGE_SRC as f32 / TOP_BADGE_SZ as f32) - 0.5;
-                let x0 = (fx.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
-                let x1 = (x0 + 1).min(M0_BADGE_SRC - 1);
-                let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-                let p00 = src[y0 * M0_BADGE_SRC + x0];
-                let p10 = src[y0 * M0_BADGE_SRC + x1];
-                let p01 = src[y1 * M0_BADGE_SRC + x0];
-                let p11 = src[y1 * M0_BADGE_SRC + x1];
-                let bilerp = |shift: u32| -> u32 {
-                    let c00 = ((p00 >> shift) & 0xFF) as f32;
-                    let c10 = ((p10 >> shift) & 0xFF) as f32;
-                    let c01 = ((p01 >> shift) & 0xFF) as f32;
-                    let c11 = ((p11 >> shift) & 0xFF) as f32;
-                    let top = c00 + (c10 - c00) * tx;
-                    let bot = c01 + (c11 - c01) * tx;
-                    (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
-                };
-                out[dy * TOP_BADGE_SZ + dx] =
-                    (bilerp(24) << 24) | (bilerp(16) << 16) | (bilerp(8) << 8) | bilerp(0);
-            }
+/// Returns the native Win32 `EDIT` background well color matching `theme`.
+pub const fn theme_well_color(theme: LauncherTheme) -> Rgba {
+    match theme {
+        LauncherTheme::ObsidianBlue => Rgba::new(11, 15, 23, 255),
+        LauncherTheme::MonsterPlush => Rgba::new(20, 12, 34, 255),
+        LauncherTheme::ViceGlass => Rgba::new(10, 14, 24, 255),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ThemePalette {
+    bg: Rgba,
+    bg_bottom: Rgba,
+    sidebar_bg: Rgba,
+    sidebar_bg_bottom: Rgba,
+    topbar_bg: Rgba,
+    card_bg: Rgba,
+    card_alt: Rgba,
+    folder_card_bg: Rgba,
+    well_bg: Rgba,
+    border: Rgba,
+    border_strong: Rgba,
+    accent: Rgba,
+    accent_2: Rgba,
+    accent_3: Rgba,
+    cta_left: Rgba,
+    cta_mid: Rgba,
+    cta_right: Rgba,
+    success: Rgba,
+    warning: Rgba,
+    danger: Rgba,
+    text_primary: Rgba,
+    text_secondary: Rgba,
+    text_muted: Rgba,
+    stat_gpu_bg: Rgba,
+    stat_cpu_bg: Rgba,
+    stat_disp_bg: Rgba,
+    stat_status_bg: Rgba,
+    is_plush: bool,
+}
+
+impl ThemePalette {
+    fn for_theme(theme: LauncherTheme) -> Self {
+        match theme {
+            LauncherTheme::ObsidianBlue => Self {
+                bg: Rgba::new(12, 16, 24, 255),
+                bg_bottom: Rgba::new(12, 16, 24, 255),
+                sidebar_bg: Rgba::new(15, 20, 30, 255),
+                sidebar_bg_bottom: Rgba::new(15, 20, 30, 255),
+                topbar_bg: Rgba::new(12, 17, 26, 255),
+                card_bg: Rgba::new(19, 26, 38, 255),
+                card_alt: Rgba::new(24, 33, 48, 255),
+                folder_card_bg: Rgba::new(19, 26, 38, 255),
+                well_bg: theme_well_color(LauncherTheme::ObsidianBlue),
+                border: Rgba::new(46, 62, 86, 180),
+                border_strong: Rgba::new(56, 189, 248, 170),
+                accent: Rgba::new(34, 158, 245, 255),
+                accent_2: Rgba::new(56, 189, 248, 255),
+                accent_3: Rgba::new(16, 185, 129, 255),
+                cta_left: Rgba::new(22, 118, 210, 255),
+                cta_mid: Rgba::new(29, 134, 232, 255),
+                cta_right: Rgba::new(34, 152, 245, 255),
+                success: Rgba::new(16, 185, 129, 255),
+                warning: Rgba::new(245, 158, 11, 255),
+                danger: Rgba::new(239, 68, 68, 255),
+                text_primary: Rgba::new(241, 246, 255, 255),
+                text_secondary: Rgba::new(186, 198, 218, 255),
+                text_muted: Rgba::new(118, 134, 160, 255),
+                stat_gpu_bg: Rgba::new(19, 26, 38, 255),
+                stat_cpu_bg: Rgba::new(19, 26, 38, 255),
+                stat_disp_bg: Rgba::new(19, 26, 38, 255),
+                stat_status_bg: Rgba::new(14, 42, 42, 255),
+                is_plush: false,
+            },
+            LauncherTheme::MonsterPlush => Self {
+                // Deep midnight velvet navy canvas + rich velvet plum sidebar & topbar
+                bg: Rgba::new(16, 31, 62, 255),
+                bg_bottom: Rgba::new(9, 19, 40, 255),
+                sidebar_bg: Rgba::new(46, 20, 66, 255),
+                sidebar_bg_bottom: Rgba::new(32, 14, 48, 255),
+                topbar_bg: Rgba::new(52, 24, 74, 255),
+                // Deep midnight navy plush cards for Performance Preset / Direct Launch / subtabs
+                card_bg: Rgba::new(18, 36, 70, 255),
+                card_alt: Rgba::new(28, 50, 92, 255),
+                // Plush velvet purple for the fur-trimmed Folder Location card
+                folder_card_bg: Rgba::new(56, 28, 82, 255),
+                well_bg: theme_well_color(LauncherTheme::MonsterPlush),
+                border: Rgba::new(66, 98, 148, 185),
+                border_strong: Rgba::new(110, 174, 255, 215),
+                accent: Rgba::new(42, 118, 238, 255),
+                accent_2: Rgba::new(92, 188, 255, 255),
+                accent_3: Rgba::new(168, 92, 224, 255),
+                cta_left: Rgba::new(24, 72, 164, 255),
+                cta_mid: Rgba::new(34, 92, 196, 255),
+                cta_right: Rgba::new(22, 64, 152, 255),
+                success: Rgba::new(72, 218, 138, 255),
+                warning: Rgba::new(251, 191, 36, 255),
+                danger: Rgba::new(248, 113, 113, 255),
+                text_primary: Rgba::new(244, 247, 255, 255),
+                text_secondary: Rgba::new(196, 208, 232, 255),
+                text_muted: Rgba::new(138, 156, 188, 255),
+                // 4 jewel-toned plush stat pillows (Orchid Purple, Olive Green, Deep Plum, Royal Blue)
+                stat_gpu_bg: Rgba::new(108, 58, 148, 255),
+                stat_cpu_bg: Rgba::new(76, 122, 64, 255),
+                stat_disp_bg: Rgba::new(74, 44, 104, 255),
+                stat_status_bg: Rgba::new(30, 84, 168, 255),
+                is_plush: true,
+            },
+            LauncherTheme::ViceGlass => Self {
+                bg: theme::BASE_GLASS_SOLID,
+                bg_bottom: theme::BASE_GLASS_SOLID,
+                sidebar_bg: theme::SIDEBAR_BG,
+                sidebar_bg_bottom: theme::SIDEBAR_BG,
+                topbar_bg: Rgba::new(11, 14, 22, 255),
+                card_bg: theme::SURFACE_CARD,
+                card_alt: Rgba::new(24, 30, 46, 255),
+                folder_card_bg: theme::SURFACE_CARD,
+                well_bg: theme_well_color(LauncherTheme::ViceGlass),
+                border: theme::BORDER_MEDIUM,
+                border_strong: theme::ACCENT_CYAN,
+                accent: theme::ACCENT_CYAN,
+                accent_2: theme::ACCENT_VIOLET,
+                accent_3: theme::ACCENT_MAGENTA,
+                cta_left: theme::ACCENT_CYAN,
+                cta_mid: theme::ACCENT_VIOLET,
+                cta_right: theme::ACCENT_MAGENTA,
+                success: theme::SEMANTIC_SUCCESS,
+                warning: theme::SEMANTIC_WARNING,
+                danger: theme::SEMANTIC_DANGER,
+                text_primary: theme::TEXT_PRIMARY,
+                text_secondary: theme::TEXT_SECONDARY,
+                text_muted: theme::TEXT_MUTED,
+                stat_gpu_bg: theme::SURFACE_WELL,
+                stat_cpu_bg: theme::SURFACE_WELL,
+                stat_disp_bg: theme::SURFACE_WELL,
+                stat_status_bg: Rgba::new(12, 34, 36, 255),
+                is_plush: false,
+            },
         }
-        out
-    })
+    }
+}
+
+fn resample_badge(target_sz: usize) -> Vec<u32> {
+    let src: Vec<u32> = M0_BADGE_RAW
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let mut out = vec![0u32; target_sz * target_sz];
+    for dy in 0..target_sz {
+        let fy = (dy as f32 + 0.5) * (M0_BADGE_SRC as f32 / target_sz as f32) - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
+        let y1 = (y0 + 1).min(M0_BADGE_SRC - 1);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        for dx in 0..target_sz {
+            let fx = (dx as f32 + 0.5) * (M0_BADGE_SRC as f32 / target_sz as f32) - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
+            let x1 = (x0 + 1).min(M0_BADGE_SRC - 1);
+            let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+            let p00 = src[y0 * M0_BADGE_SRC + x0];
+            let p10 = src[y0 * M0_BADGE_SRC + x1];
+            let p01 = src[y1 * M0_BADGE_SRC + x0];
+            let p11 = src[y1 * M0_BADGE_SRC + x1];
+            let bilerp = |shift: u32| -> u32 {
+                let c00 = ((p00 >> shift) & 0xFF) as f32;
+                let c10 = ((p10 >> shift) & 0xFF) as f32;
+                let c01 = ((p01 >> shift) & 0xFF) as f32;
+                let c11 = ((p11 >> shift) & 0xFF) as f32;
+                let top = c00 + (c10 - c00) * tx;
+                let bot = c01 + (c11 - c01) * tx;
+                (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
+            };
+            out[dy * target_sz + dx] =
+                (bilerp(24) << 24) | (bilerp(16) << 16) | (bilerp(8) << 8) | bilerp(0);
+        }
+    }
+    out
+}
+
+fn m0_badge_pixels_44() -> &'static [u32] {
+    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
+    PIXELS.get_or_init(|| resample_badge(44))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,7 +220,7 @@ struct CachedText {
     alpha: Vec<u8>,
 }
 
-const SCRATCH_W: usize = 640;
+const SCRATCH_W: usize = 768;
 const SCRATCH_H: usize = 64;
 
 fn contains_cjk(s: &str) -> bool {
@@ -326,142 +467,158 @@ impl LauncherRenderer {
         }
     }
 
-    /// Renders the complete Vice Glass Desktop Setup Launcher into `self.pixels` and updates
-    /// `state.hit_rects`. When `draw_path_text` is true (used for headless PNG snapshots), also
-    /// draws the Larp folder path inside the path box where the native Win32 `EDIT` sits live.
     pub fn render(&mut self, state: &mut LauncherState, draw_path_text: bool) {
         state.hit_rects.clear();
+        let pal = ThemePalette::for_theme(state.theme);
 
-        // 1. Base Vice Glass Window Surface (#090B10) + Sidebar (#0C0F17) + Top Signature Hairline
+        // 1. Base Window Surface + World Globe/Constellation Backdrop + Full-Height Sidebar + Top Utility Bar
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rect(0, 0, BASE_W, BASE_H, theme::BASE_GLASS_SOLID);
-            // Subtle ambient top radial cyan/magenta atmospheric tint (ultra-subtle 4% glow)
-            c.fill_rounded_rect(
-                CONTENT_X + 20,
-                -40,
-                320,
-                140,
-                70,
-                Rgba::new(0, 240, 255, 9),
-            );
-            c.fill_rounded_rect(
-                BASE_W - 260,
-                -30,
-                280,
-                140,
-                70,
-                Rgba::new(168, 85, 247, 8),
-            );
-            // Sidebar rail
-            c.fill_rect(0, TOPBAR_H, SIDEBAR_W, BASE_H - TOPBAR_H, theme::SIDEBAR_BG);
-            c.fill_rect(SIDEBAR_W, TOPBAR_H, 1, BASE_H - TOPBAR_H, theme::BORDER_SUBTLE);
-            // Top bar surface & separator
-            c.fill_rect(0, 0, BASE_W, TOPBAR_H, Rgba::new(11, 14, 22, 255));
-            c.fill_rect(0, TOPBAR_H - 1, BASE_W, 1, theme::BORDER_SUBTLE);
-            // Signature 2px Cyan -> Violet -> Magenta top accent line
-            c.draw_top_accent_line(
-                0,
-                0,
-                BASE_W,
-                2,
-                0,
-                theme::ACCENT_CYAN,
-                theme::ACCENT_VIOLET,
-                theme::ACCENT_MAGENTA,
-            );
+            if pal.is_plush {
+                // Deep midnight velvet navy content canvas with subtle plush fabric weave
+                draw_velvet_backdrop(
+                    &mut c,
+                    SIDEBAR_W,
+                    TOPBAR_H,
+                    CONTENT_W,
+                    BASE_H - TOPBAR_H,
+                    pal.bg,
+                    pal.bg_bottom,
+                    17,
+                );
+                // Soft navy-cobalt ambient glow behind hero title & globe
+                c.fill_rounded_rect(
+                    CONTENT_X + 14,
+                    22,
+                    360,
+                    160,
+                    80,
+                    Rgba::new(40, 86, 178, 22),
+                );
+                // Stylized glowing Earth globe in top-right hero background (under topbar & cards)
+                draw_world_constellation(&mut c, &pal);
+
+                // Full-height velvet plum Left Sidebar
+                draw_velvet_backdrop(
+                    &mut c,
+                    0,
+                    0,
+                    SIDEBAR_W,
+                    BASE_H,
+                    pal.sidebar_bg,
+                    pal.sidebar_bg_bottom,
+                    41,
+                );
+                // Soft 3D velvet seam shadow between sidebar and content pane
+                c.fill_rect(SIDEBAR_W - 1, 0, 1, BASE_H, Rgba::new(112, 68, 152, 90));
+                c.fill_rect(SIDEBAR_W, 0, 1, BASE_H, Rgba::new(12, 6, 22, 220));
+                for sx in 1..=8 {
+                    let a = ((9 - sx) * 10) as u8;
+                    c.fill_rect(SIDEBAR_W + sx, TOPBAR_H, 1, BASE_H - TOPBAR_H, Rgba::new(6, 8, 20, a));
+                }
+
+                // Plush dark-violet Top Utility Bar with soft 3D drop shadow onto the navy canvas
+                draw_velvet_backdrop(
+                    &mut c,
+                    SIDEBAR_W + 1,
+                    0,
+                    CONTENT_W - 1,
+                    TOPBAR_H,
+                    Rgba::new(64, 30, 90, 255),
+                    Rgba::new(40, 18, 58, 255),
+                    73,
+                );
+                c.fill_rect(SIDEBAR_W + 1, TOPBAR_H - 1, CONTENT_W - 1, 1, Rgba::new(138, 86, 182, 110));
+                for sy in 0..10 {
+                    let a = ((10 - sy) * 14) as u8;
+                    c.fill_rect(SIDEBAR_W + 1, TOPBAR_H + sy, CONTENT_W - 1, 1, Rgba::new(6, 4, 16, a));
+                }
+
+                // Peeking fleshy pink/coral reptilian monster eye with vertical slit pupil & fur edge
+                draw_monster_eye(&mut c, CONTENT_X + 76, 16, state.anim_clock);
+            } else {
+                c.fill_rect(0, 0, BASE_W, BASE_H, pal.bg);
+                c.fill_rounded_rect(
+                    CONTENT_X + 18,
+                    -40,
+                    340,
+                    150,
+                    75,
+                    with_alpha(pal.accent, 10),
+                );
+                c.fill_rounded_rect(
+                    BASE_W - 280,
+                    -30,
+                    300,
+                    160,
+                    75,
+                    with_alpha(pal.accent_2, 8),
+                );
+                draw_world_constellation(&mut c, &pal);
+
+                c.fill_rect(0, 0, SIDEBAR_W, BASE_H, pal.sidebar_bg);
+                c.fill_rect(SIDEBAR_W, 0, 1, BASE_H, pal.border);
+
+                c.fill_rect(SIDEBAR_W + 1, 0, CONTENT_W - 1, TOPBAR_H, with_alpha(pal.topbar_bg, 225));
+                c.fill_rect(SIDEBAR_W + 1, TOPBAR_H - 1, CONTENT_W - 1, 1, with_alpha(pal.border, 95));
+
+                c.draw_top_accent_line(
+                    0,
+                    0,
+                    BASE_W,
+                    2,
+                    0,
+                    pal.accent,
+                    pal.accent_2,
+                    pal.accent_3,
+                );
+            }
         }
 
-        // 2. Top Bar: M0 emblem + Title + version pill + Update Pill + Min/Close buttons
-        self.draw_topbar(state);
+        // 2. Top Utility Bar (Update Pill + Min / Close)
+        self.draw_topbar(state, &pal);
 
-        // 3. Left Navigation Rail (164px)
-        self.draw_sidebar(state);
+        // 3. Full-Height Left Sidebar (Real M0 Logo + Edition + Nav + Discord + Creator + Activity Log)
+        self.draw_sidebar(state, &pal);
 
         // 4. Active Content View
         match state.active_tab {
-            NavTab::Dashboard => self.draw_dashboard(state, draw_path_text),
-            NavTab::Standalone => self.draw_standalone(state),
-            NavTab::Keybinds => self.draw_keybinds(state),
-            NavTab::Settings => self.draw_settings(state),
+            NavTab::Dashboard => self.draw_dashboard(state, &pal, draw_path_text),
+            NavTab::Standalone => self.draw_standalone(state, &pal),
+            NavTab::Keybinds => self.draw_keybinds(state, &pal),
+            NavTab::Settings => self.draw_settings(state, &pal),
         }
 
-        // 5. Collapsible Activity Log Terminal Drawer (overlays bottom of content pane cleanly)
+        // 5. Collapsible Activity Log Terminal Drawer
         if state.drawer_t > 0.02 {
-            self.draw_activity_drawer(state);
+            self.draw_activity_drawer(state, &pal);
         }
 
-        // 6. Glassmorphic Uninstall Confirmation Modal
+        // 6. Uninstall Confirmation Modal
         if state.modal_t > 0.02 {
-            self.draw_uninstall_modal(state);
+            self.draw_uninstall_modal(state, &pal);
         }
 
-        // Outer subtle 1px border around frameless window
+        // Outer subtle border around frameless window
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.stroke_rounded_rect(0, 0, BASE_W, BASE_H, 10, theme::BORDER_MEDIUM);
+            c.stroke_rounded_rect(
+                0,
+                0,
+                BASE_W,
+                BASE_H,
+                10,
+                if pal.is_plush { Rgba::new(114, 72, 158, 165) } else { pal.border },
+            );
         }
     }
 
-    fn draw_topbar(&mut self, state: &mut LauncherState) {
+    fn draw_topbar(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
-        self.blit_premul(16, 10, TOP_BADGE_SZ, TOP_BADGE_SZ, m0_badge_pixels_28());
-
-        let brand_txt = if state.standalone_only {
-            "M0 STANDALONE"
-        } else {
-            "M0 MOD MENU"
-        };
-        self.draw_text(
-            52,
-            13,
-            245,
-            FontRole::Title,
-            15,
-            brand_txt,
-            theme::TEXT_PRIMARY,
-        );
-        let title_w = self.measure(FontRole::Title, 15, brand_txt);
-        let ver_txt = format!("v{APP_VERSION}");
-        let vw = self.measure(FontRole::MonoBold, 11, &ver_txt) + 12;
-        let vx = 52 + title_w + 8;
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(vx, 15, vw, 18, 9, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(vx, 15, vw, 18, 9, theme::BORDER_MEDIUM);
-        }
-        self.draw_text(
-            vx + 6,
-            17,
-            vx + vw - 3,
-            FontRole::MonoBold,
-            11,
-            &ver_txt,
-            theme::TEXT_MUTED,
-        );
-        if state.standalone_only {
-            let ports_lbl = tr(lang, "ALL PC PORTS");
-            let pw = self.measure(FontRole::MonoBold, 10, ports_lbl) + 14;
-            let px = vx + vw + 6;
-            {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(px, 15, pw, 18, 9, with_alpha(theme::ACCENT_CYAN, 26));
-                c.stroke_rounded_rect(px, 15, pw, 18, 9, with_alpha(theme::ACCENT_CYAN, 110));
-            }
-            self.draw_text(
-                px + 7,
-                17,
-                px + pw - 4,
-                FontRole::MonoBold,
-                10,
-                ports_lbl,
-                theme::ACCENT_CYAN,
-            );
-        }
 
         // Minimize & Close window controls (rightmost 76px)
-        let close_rc = UiRect::new(BASE_W - 40, 8, 32, 32);
-        let min_rc = UiRect::new(BASE_W - 76, 8, 32, 32);
+        let close_rc = UiRect::new(BASE_W - 40, 7, 32, 30);
+        let min_rc = UiRect::new(BASE_W - 76, 7, 32, 30);
         state.hit_rects.push((min_rc, HitId::BtnMinimize));
         state.hit_rects.push((close_rc, HitId::BtnClose));
 
@@ -475,85 +632,115 @@ impl LauncherRenderer {
             if close_hov {
                 c.fill_rounded_rect(close_rc.x, close_rc.y, close_rc.w, close_rc.h, 8, Rgba::new(239, 68, 68, 210));
             }
-            // Minimize dash
+            let icon_col = if pal.is_plush {
+                Rgba::new(224, 214, 240, 230)
+            } else {
+                pal.text_muted
+            };
             c.fill_rect(
                 min_rc.x + 11,
-                min_rc.y + 16,
+                min_rc.y + 15,
                 10,
                 2,
-                if min_hov { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED },
+                if min_hov { pal.text_primary } else { icon_col },
             );
-            // Close X (crisp diagonal pixels)
-            let xcol = if close_hov { theme::TEXT_PRIMARY } else { theme::TEXT_MUTED };
+            let xcol = if close_hov { pal.text_primary } else { icon_col };
             for i in 0..9 {
-                c.fill_rect(close_rc.x + 12 + i, close_rc.y + 12 + i, 2, 2, xcol);
-                c.fill_rect(close_rc.x + 20 - i, close_rc.y + 12 + i, 2, 2, xcol);
+                c.fill_rect(close_rc.x + 12 + i, close_rc.y + 11 + i, 2, 2, xcol);
+                c.fill_rect(close_rc.x + 20 - i, close_rc.y + 11 + i, 2, 2, xcol);
             }
         }
 
         // Interactive Update Status Pill
-        let lang = state.language;
-        let (upd_txt, upd_col, upd_bg) = match &state.update_state {
+        let (upd_txt, upd_col, upd_bg, is_green_pill) = match &state.update_state {
             UpdateState::Idle => (
                 tr(lang, "Check Updates").to_owned(),
-                theme::TEXT_SECONDARY,
-                theme::SURFACE_CARD,
+                pal.text_secondary,
+                pal.card_bg,
+                false,
             ),
             UpdateState::Checking => (
                 tr(lang, "Checking GitHub...").to_owned(),
-                theme::ACCENT_CYAN,
-                with_alpha(theme::ACCENT_CYAN, 24),
+                pal.accent_2,
+                with_alpha(pal.accent_2, 28),
+                false,
             ),
             UpdateState::UpToDate { latest_tag } => (
                 i18n_setup::fmt_up_to_date(lang, latest_tag),
-                theme::SEMANTIC_SUCCESS,
-                Rgba::new(16, 185, 129, 26),
+                if pal.is_plush { Rgba::new(242, 255, 244, 255) } else { pal.success },
+                with_alpha(pal.success, 32),
+                true,
             ),
             UpdateState::UpdateAvailable { latest_tag, .. } => (
                 i18n_setup::fmt_update_to(lang, latest_tag),
-                theme::SEMANTIC_WARNING,
-                Rgba::new(245, 158, 11, 36),
+                pal.warning,
+                with_alpha(pal.warning, 38),
+                false,
             ),
             UpdateState::Downloading { latest_tag, .. } => (
                 i18n_setup::fmt_updating_tag(lang, latest_tag),
-                theme::ACCENT_CYAN,
-                with_alpha(theme::ACCENT_CYAN, 30),
+                pal.accent,
+                with_alpha(pal.accent, 34),
+                false,
             ),
             UpdateState::UpdateApplied { latest_tag, .. } => (
                 i18n_setup::fmt_updated_tag(lang, latest_tag),
-                theme::SEMANTIC_SUCCESS,
-                Rgba::new(16, 185, 129, 30),
+                if pal.is_plush { Rgba::new(242, 255, 244, 255) } else { pal.success },
+                with_alpha(pal.success, 34),
+                true,
             ),
             UpdateState::Offline(_) => (
                 tr(lang, "Offline — Retry").to_owned(),
-                theme::TEXT_MUTED,
-                theme::SURFACE_CARD,
+                pal.text_muted,
+                pal.card_bg,
+                false,
             ),
         };
-        let uw = (self.measure(FontRole::MonoBold, 11, &upd_txt) + 28).clamp(112, 214);
-        let upd_rc = UiRect::new(min_rc.x - uw - 12, 11, uw, 26);
+        let uw = (self.measure(FontRole::MonoBold, 11, &upd_txt) + 32).clamp(118, 226);
+        let upd_rc = UiRect::new(min_rc.x - uw - 12, 9, uw, 26);
         state.hit_rects.push((upd_rc, HitId::BtnUpdatePill));
         let upd_hov = state.hover_id == HitId::BtnUpdatePill;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(upd_rc.x, upd_rc.y, upd_rc.w, upd_rc.h, 13, upd_bg);
-            c.stroke_rounded_rect(
-                upd_rc.x,
-                upd_rc.y,
-                upd_rc.w,
-                upd_rc.h,
-                13,
-                with_alpha(upd_col, if upd_hov { 200 } else { 105 }),
-            );
-            c.fill_circle_aa(
-                (upd_rc.x + 11) as f32,
-                (upd_rc.y + 13) as f32,
-                3.0,
-                upd_col,
-            );
+            if pal.is_plush {
+                let (top_c, bot_c, brd_c, dot_c) = if is_green_pill {
+                    (
+                        Rgba::new(82, 168, 86, 255),
+                        Rgba::new(40, 102, 52, 255),
+                        Rgba::new(146, 224, 146, if upd_hov { 235 } else { 185 }),
+                        Rgba::new(124, 255, 138, 255),
+                    )
+                } else {
+                    (
+                        Rgba::new(76, 44, 108, 255),
+                        Rgba::new(46, 24, 68, 255),
+                        with_alpha(upd_col, if upd_hov { 220 } else { 145 }),
+                        upd_col,
+                    )
+                };
+                fill_plush_pillow(&mut c, upd_rc, 13, top_c, bot_c, brd_c, 72, false);
+                c.fill_circle_aa((upd_rc.x + 13) as f32, (upd_rc.y + 13) as f32, 5.4, with_alpha(dot_c, 65));
+                c.fill_circle_aa((upd_rc.x + 13) as f32, (upd_rc.y + 13) as f32, 3.2, dot_c);
+            } else {
+                c.fill_rounded_rect(upd_rc.x, upd_rc.y, upd_rc.w, upd_rc.h, 13, upd_bg);
+                c.stroke_rounded_rect(
+                    upd_rc.x,
+                    upd_rc.y,
+                    upd_rc.w,
+                    upd_rc.h,
+                    13,
+                    with_alpha(upd_col, if upd_hov { 215 } else { 115 }),
+                );
+                c.fill_circle_aa(
+                    (upd_rc.x + 12) as f32,
+                    (upd_rc.y + 13) as f32,
+                    3.2,
+                    upd_col,
+                );
+            }
         }
         self.draw_text(
-            upd_rc.x + 20,
+            upd_rc.x + 22,
             upd_rc.y + 6,
             upd_rc.x + upd_rc.w - 6,
             FontRole::MonoBold,
@@ -563,51 +750,165 @@ impl LauncherRenderer {
         );
     }
 
-    fn draw_sidebar(&mut self, state: &mut LauncherState) {
-        let nav_top = TOPBAR_H + 16;
-        let nav_h = 38;
-        let nav_gap = 6;
-        let nav_x = 12;
-        let nav_w = SIDEBAR_W - 24;
+    fn draw_sidebar(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
+        let lang = state.language;
 
-        // Smooth vertically damped active indicator pill
-        let pill_y = nav_top as f32 + state.nav_pill_y * (nav_h + nav_gap) as f32;
+        // Centered Real M0 Logo (44x44) + Stacked Brand Title + [v1.7.6] + Edition Badge
+        let logo_x = (SIDEBAR_W - 44) / 2;
+        self.blit_premul(logo_x, 18, 44, 44, m0_badge_pixels_44());
+
+        let (line1, line2, ed_lbl) = match state.edition {
+            AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER", tr(lang, "VODKA EDITION")),
+            AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY", tr(lang, "ALL PC PORTS")),
+            AppEdition::LarpSetup => ("M0 MOD", "MENU", tr(lang, "LARP EDITION")),
+        };
+        let w1 = self.measure(FontRole::Title, 15, line1);
+        self.draw_text(
+            ((SIDEBAR_W - w1) / 2).max(8),
+            68,
+            SIDEBAR_W - 8,
+            FontRole::Title,
+            15,
+            line1,
+            pal.text_primary,
+        );
+        let w2 = self.measure(FontRole::Title, 15, line2);
+        self.draw_text(
+            ((SIDEBAR_W - w2) / 2).max(8),
+            85,
+            SIDEBAR_W - 8,
+            FontRole::Title,
+            15,
+            line2,
+            pal.text_primary,
+        );
+
+        let ver_s = format!("[v{APP_VERSION}]");
+        let vw = self.measure(FontRole::MonoReg, 11, &ver_s);
+        self.draw_text(
+            ((SIDEBAR_W - vw) / 2).max(8),
+            106,
+            SIDEBAR_W - 8,
+            FontRole::MonoReg,
+            11,
+            &ver_s,
+            if pal.is_plush { Rgba::new(196, 174, 224, 230) } else { pal.text_muted },
+        );
+
+        let ed_w = (self.measure(FontRole::MonoBold, 9, ed_lbl) + 18).clamp(88, SIDEBAR_W - 20);
+        let ed_x = (SIDEBAR_W - ed_w) / 2;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                nav_x,
-                pill_y.round() as i32,
-                nav_w,
-                nav_h,
-                theme::RADIUS_CONTROL,
-                theme::ROW_ACTIVE_TINT,
-            );
-            c.stroke_rounded_rect(
-                nav_x,
-                pill_y.round() as i32,
-                nav_w,
-                nav_h,
-                theme::RADIUS_CONTROL,
-                Rgba::new(0, 240, 255, 76),
-            );
-            c.draw_glow_left_bar(nav_x + 1, pill_y.round() as i32, nav_h, theme::ACCENT_CYAN);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(ed_x, 122, ed_w, 19),
+                    7,
+                    Rgba::new(98, 52, 138, 255),
+                    Rgba::new(62, 30, 92, 255),
+                    Rgba::new(166, 112, 214, 195),
+                    52,
+                    false,
+                );
+            } else {
+                c.fill_rounded_rect(ed_x, 122, ed_w, 19, 6, pal.well_bg);
+                c.stroke_rounded_rect(ed_x, 122, ed_w, 19, 6, with_alpha(pal.border, 150));
+            }
         }
+        let ed_tw = self.measure(FontRole::MonoBold, 9, ed_lbl);
+        self.draw_text(
+            ed_x + ((ed_w - ed_tw) / 2).max(4),
+            126,
+            ed_x + ed_w - 3,
+            FontRole::MonoBold,
+            9,
+            ed_lbl,
+            if pal.is_plush { Rgba::new(236, 220, 255, 255) } else { pal.text_secondary },
+        );
 
-        let lang = state.language;
-        let items: Vec<(NavTab, HitId, &str)> = if state.standalone_only {
+        let nav_top = 158;
+        let nav_h = 38;
+        let nav_gap = 6;
+        let nav_x = 13;
+        let nav_w = SIDEBAR_W - 26;
+
+        let items: Vec<(NavTab, HitId, &str)> = if state.is_standalone_only() {
             vec![
-                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Injector")),
+                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Trainer Only")),
                 (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
             ]
         } else {
             vec![
                 (NavTab::Dashboard, HitId::NavDashboard, tr(lang, "Dashboard")),
-                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Standalone")),
+                (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Trainer Only")),
                 (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
             ]
         };
+
+        if pal.is_plush {
+            // Plush fur-rimmed nav frame hugging the nav items (Reference Monster Plush)
+            let group_h = items.len() as i32 * (nav_h + nav_gap) - nav_gap + 14;
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            let grp_rc = UiRect::new(nav_x - 5, nav_top - 7, nav_w + 10, group_h);
+            draw_fur_trim(
+                &mut c,
+                grp_rc,
+                Rgba::new(118, 72, 168, 225),
+                Rgba::new(224, 194, 248, 200),
+                11,
+            );
+            fill_plush_pillow(
+                &mut c,
+                grp_rc,
+                11,
+                Rgba::new(58, 28, 86, 245),
+                Rgba::new(36, 16, 56, 248),
+                Rgba::new(146, 98, 198, 185),
+                42,
+                true,
+            );
+        }
+
+        // Smooth vertically damped active indicator pill
+        let pill_y = nav_top as f32 + state.nav_pill_y * (nav_h + nav_gap) as f32;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if pal.is_plush {
+                let prc = UiRect::new(nav_x, pill_y.round() as i32, nav_w, nav_h);
+                fill_plush_pillow(
+                    &mut c,
+                    prc,
+                    theme::RADIUS_CONTROL,
+                    Rgba::new(26, 48, 94, 250),
+                    Rgba::new(14, 28, 60, 252),
+                    Rgba::new(82, 166, 255, 225),
+                    52,
+                    false,
+                );
+                c.draw_glow_left_bar(nav_x + 2, pill_y.round() as i32 + 2, nav_h - 4, pal.accent_2);
+            } else {
+                c.fill_rounded_rect(
+                    nav_x,
+                    pill_y.round() as i32,
+                    nav_w,
+                    nav_h,
+                    theme::RADIUS_CONTROL,
+                    with_alpha(pal.accent, 34),
+                );
+                c.stroke_rounded_rect(
+                    nav_x,
+                    pill_y.round() as i32,
+                    nav_w,
+                    nav_h,
+                    theme::RADIUS_CONTROL,
+                    with_alpha(pal.accent, 115),
+                );
+                c.draw_glow_left_bar(nav_x + 1, pill_y.round() as i32, nav_h, pal.accent);
+            }
+        }
+
         for (idx, (tab, hit, label)) in items.iter().enumerate() {
             let iy = nav_top + idx as i32 * (nav_h + nav_gap);
             let rc = UiRect::new(nav_x, iy, nav_w, nav_h);
@@ -622,260 +923,416 @@ impl LauncherRenderer {
                     rc.w,
                     rc.h,
                     theme::RADIUS_CONTROL,
-                    Rgba::new(255, 255, 255, 10),
+                    Rgba::new(255, 255, 255, 14),
                 );
             }
             let ic_col = if active {
-                theme::ACCENT_CYAN
+                pal.accent_2
+            } else if pal.is_plush {
+                Rgba::new(196, 178, 220, 225)
             } else {
-                theme::TEXT_MUTED
+                pal.text_muted
             };
-            self.draw_nav_icon(*tab, rc.x + 14, rc.y + 12, ic_col);
+            self.draw_nav_icon(*tab, rc.x + 13, rc.y + 12, ic_col);
             self.draw_text(
-                rc.x + 36,
+                rc.x + 35,
                 rc.y + 10,
                 rc.x + rc.w - 18,
                 if active { FontRole::UiBold } else { FontRole::UiMed },
                 14,
                 label,
                 if active {
-                    theme::TEXT_PRIMARY
+                    pal.text_primary
                 } else if hovered {
-                    theme::TEXT_SECONDARY
+                    pal.text_primary
+                } else if pal.is_plush {
+                    Rgba::new(212, 198, 232, 235)
                 } else {
-                    theme::TEXT_MUTED
+                    pal.text_muted
                 },
             );
             if *tab == NavTab::Keybinds && state.keys_dirty {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, theme::SEMANTIC_WARNING);
+                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, pal.warning);
             } else if *tab == NavTab::Standalone
                 && (state.standalone_procs.iter().any(|p| p.is_known_port)
                     || state.auto_inject_standalone)
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
                 let dot = if state.standalone_procs.iter().any(|p| p.is_known_port) {
-                    theme::SEMANTIC_SUCCESS
+                    pal.success
                 } else {
-                    theme::ACCENT_CYAN
+                    pal.accent_2
                 };
+                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 5.5, with_alpha(dot, 65));
                 c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, dot);
             }
         }
 
-        // Sidebar Discord Community Card (Issues & Custom Requests -> discord.gg/Uk9EzeqYr)
-        let disc_col = Rgba::new(88, 101, 242, 255); // Discord Blurple
+        // Bottom Sidebar Discord Card (100% live invite)
+        let disc_col = Rgba::new(88, 101, 242, 255);
         let disc_rc = UiRect::new(12, BASE_H - 186, SIDEBAR_W - 24, 54);
         state.hit_rects.push((disc_rc, HitId::BtnJoinDiscord));
         let disc_hov = state.hover_id == HitId::BtnJoinDiscord;
         let disc_prs = state.pressed_id == HitId::BtnJoinDiscord;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                disc_rc.x,
-                disc_rc.y,
-                disc_rc.w,
-                disc_rc.h,
-                theme::RADIUS_CONTROL,
-                if disc_prs {
-                    with_alpha(disc_col, 62)
+            if pal.is_plush {
+                let top_c = if disc_prs {
+                    Rgba::new(86, 46, 122, 255)
                 } else if disc_hov {
-                    with_alpha(disc_col, 42)
+                    Rgba::new(76, 40, 108, 255)
                 } else {
-                    with_alpha(disc_col, 24)
-                },
+                    Rgba::new(62, 30, 90, 255)
+                };
+                fill_plush_pillow(
+                    &mut c,
+                    disc_rc,
+                    10,
+                    top_c,
+                    Rgba::new(38, 18, 58, 255),
+                    if disc_hov || disc_prs {
+                        Rgba::new(152, 134, 255, 220)
+                    } else {
+                        Rgba::new(122, 76, 166, 165)
+                    },
+                    42,
+                    true,
+                );
+                // Crisp blurple Discord emblem
+                c.fill_rounded_rect(disc_rc.x + 9, disc_rc.y + 18, 16, 13, 4, disc_col);
+                c.fill_circle_aa((disc_rc.x + 14) as f32, (disc_rc.y + 24) as f32, 1.8, Rgba::new(255, 255, 255, 240));
+                c.fill_circle_aa((disc_rc.x + 20) as f32, (disc_rc.y + 24) as f32, 1.8, Rgba::new(255, 255, 255, 240));
+            } else {
+                c.fill_rounded_rect(
+                    disc_rc.x,
+                    disc_rc.y,
+                    disc_rc.w,
+                    disc_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if disc_prs {
+                        with_alpha(disc_col, 62)
+                    } else if disc_hov {
+                        with_alpha(disc_col, 42)
+                    } else {
+                        with_alpha(disc_col, 24)
+                    },
+                );
+                c.stroke_rounded_rect(
+                    disc_rc.x,
+                    disc_rc.y,
+                    disc_rc.w,
+                    disc_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if disc_hov || disc_prs {
+                        with_alpha(disc_col, 220)
+                    } else {
+                        with_alpha(disc_col, 115)
+                    },
+                );
+                c.fill_circle_aa(
+                    (disc_rc.x + 12) as f32,
+                    (disc_rc.y + 13) as f32,
+                    2.6,
+                    Rgba::new(138, 150, 255, 255),
+                );
+            }
+        }
+        if pal.is_plush {
+            self.draw_text(
+                disc_rc.x + 31,
+                disc_rc.y + 7,
+                disc_rc.x + disc_rc.w - 6,
+                FontRole::UiBold,
+                12,
+                tr(lang, "Discord"),
+                pal.text_primary,
             );
-            c.stroke_rounded_rect(
-                disc_rc.x,
-                disc_rc.y,
-                disc_rc.w,
-                disc_rc.h,
-                theme::RADIUS_CONTROL,
-                if disc_hov || disc_prs {
-                    with_alpha(disc_col, 220)
-                } else {
-                    with_alpha(disc_col, 115)
-                },
+            self.draw_text(
+                disc_rc.x + 31,
+                disc_rc.y + 22,
+                disc_rc.x + disc_rc.w - 6,
+                FontRole::UiReg,
+                10,
+                tr(lang, "Join Discord ↗"),
+                Rgba::new(212, 198, 236, 240),
             );
-            c.fill_circle_aa(
-                (disc_rc.x + 12) as f32,
-                (disc_rc.y + 13) as f32,
-                2.6,
-                Rgba::new(138, 150, 255, 255),
+            self.draw_text(
+                disc_rc.x + 31,
+                disc_rc.y + 36,
+                disc_rc.x + disc_rc.w - 6,
+                FontRole::UiReg,
+                9,
+                tr(lang, "Issues & Requests"),
+                Rgba::new(168, 150, 198, 225),
+            );
+        } else {
+            self.draw_text(
+                disc_rc.x + 20,
+                disc_rc.y + 7,
+                disc_rc.x + disc_rc.w - 8,
+                FontRole::MonoBold,
+                9,
+                tr(lang, "DISCORD"),
+                Rgba::new(172, 180, 255, 255),
+            );
+            self.draw_text(
+                disc_rc.x + 10,
+                disc_rc.y + 19,
+                disc_rc.x + disc_rc.w - 6,
+                FontRole::UiBold,
+                12,
+                tr(lang, "Join Discord ↗"),
+                pal.text_primary,
+            );
+            self.draw_text(
+                disc_rc.x + 10,
+                disc_rc.y + 36,
+                disc_rc.x + disc_rc.w - 6,
+                FontRole::UiReg,
+                10,
+                tr(lang, "Issues & Requests"),
+                pal.text_secondary,
             );
         }
-        self.draw_text(
-            disc_rc.x + 20,
-            disc_rc.y + 7,
-            disc_rc.x + disc_rc.w - 8,
-            FontRole::MonoBold,
-            9,
-            tr(lang, "DISCORD"),
-            Rgba::new(172, 180, 255, 255),
-        );
-        self.draw_text(
-            disc_rc.x + 10,
-            disc_rc.y + 19,
-            disc_rc.x + disc_rc.w - 6,
-            FontRole::UiBold,
-            12,
-            tr(lang, "Join Discord ↗"),
-            theme::TEXT_PRIMARY,
-        );
-        self.draw_text(
-            disc_rc.x + 10,
-            disc_rc.y + 36,
-            disc_rc.x + disc_rc.w - 6,
-            FontRole::UiReg,
-            10,
-            tr(lang, "Issues & Requests"),
-            theme::TEXT_SECONDARY,
-        );
 
-        // Sidebar Creator & Support Card (Moiz Chouhan • buymeacoffee.com/m012)
+        // Creator & Support Card (Moiz Chouhan • buymeacoffee.com/m012)
         let sup_rc = UiRect::new(12, BASE_H - 124, SIDEBAR_W - 24, 62);
         state.hit_rects.push((sup_rc, HitId::BtnSupportCreator));
         let sup_hov = state.hover_id == HitId::BtnSupportCreator;
         let sup_prs = state.pressed_id == HitId::BtnSupportCreator;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                sup_rc.x,
-                sup_rc.y,
-                sup_rc.w,
-                sup_rc.h,
-                theme::RADIUS_CONTROL,
-                if sup_prs {
-                    Rgba::new(245, 158, 11, 38)
+            if pal.is_plush {
+                let top_c = if sup_prs {
+                    Rgba::new(82, 42, 114, 255)
                 } else if sup_hov {
-                    Rgba::new(245, 158, 11, 24)
+                    Rgba::new(72, 36, 102, 255)
                 } else {
-                    theme::SURFACE_WELL
-                },
+                    Rgba::new(60, 28, 86, 255)
+                };
+                fill_plush_pillow(
+                    &mut c,
+                    sup_rc,
+                    10,
+                    top_c,
+                    Rgba::new(36, 16, 56, 255),
+                    if sup_hov || sup_prs {
+                        with_alpha(pal.warning, 215)
+                    } else {
+                        Rgba::new(122, 76, 166, 165)
+                    },
+                    42,
+                    true,
+                );
+                // Mini gold crown emblem + warm coffee cup accent
+                c.fill_circle_aa((sup_rc.x + 17) as f32, (sup_rc.y + 19) as f32, 8.5, Rgba::new(42, 22, 62, 240));
+                draw_icon_crown(&mut c, sup_rc.x + 11, sup_rc.y + 14, pal.warning);
+                draw_icon_coffee(&mut c, sup_rc.x + 12, sup_rc.y + 41, Rgba::new(238, 128, 72, 255));
+            } else {
+                c.fill_rounded_rect(
+                    sup_rc.x,
+                    sup_rc.y,
+                    sup_rc.w,
+                    sup_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if sup_prs {
+                        with_alpha(pal.warning, 40)
+                    } else if sup_hov {
+                        with_alpha(pal.warning, 26)
+                    } else {
+                        pal.well_bg
+                    },
+                );
+                c.stroke_rounded_rect(
+                    sup_rc.x,
+                    sup_rc.y,
+                    sup_rc.w,
+                    sup_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if sup_hov || sup_prs {
+                        with_alpha(pal.warning, 195)
+                    } else {
+                        with_alpha(pal.warning, 75)
+                    },
+                );
+                c.fill_circle_aa(
+                    (sup_rc.x + 12) as f32,
+                    (sup_rc.y + 14) as f32,
+                    2.5,
+                    pal.warning,
+                );
+            }
+        }
+        if pal.is_plush {
+            self.draw_text(
+                sup_rc.x + 30,
+                sup_rc.y + 8,
+                sup_rc.x + sup_rc.w - 6,
+                FontRole::UiReg,
+                10,
+                tr(lang, "Created by"),
+                Rgba::new(186, 168, 214, 230),
             );
-            c.stroke_rounded_rect(
-                sup_rc.x,
-                sup_rc.y,
-                sup_rc.w,
-                sup_rc.h,
-                theme::RADIUS_CONTROL,
-                if sup_hov || sup_prs {
-                    with_alpha(theme::SEMANTIC_WARNING, 185)
-                } else {
-                    with_alpha(theme::SEMANTIC_WARNING, 66)
-                },
+            self.draw_text(
+                sup_rc.x + 30,
+                sup_rc.y + 21,
+                sup_rc.x + sup_rc.w - 6,
+                FontRole::UiBold,
+                12,
+                m0_mod_menu::updater::CREATOR_NAME,
+                pal.text_primary,
             );
-            c.fill_circle_aa(
-                (sup_rc.x + 12) as f32,
-                (sup_rc.y + 14) as f32,
-                2.5,
-                theme::SEMANTIC_WARNING,
+            self.draw_text(
+                sup_rc.x + 30,
+                sup_rc.y + 41,
+                sup_rc.x + sup_rc.w - 6,
+                FontRole::UiBold,
+                10,
+                tr(lang, "Buy Me a Coffee ↗"),
+                Rgba::new(244, 158, 92, 255),
+            );
+        } else {
+            self.draw_text(
+                sup_rc.x + 20,
+                sup_rc.y + 8,
+                sup_rc.x + sup_rc.w - 8,
+                FontRole::MonoBold,
+                9,
+                tr(lang, "CREATED BY"),
+                pal.text_muted,
+            );
+            self.draw_text(
+                sup_rc.x + 10,
+                sup_rc.y + 22,
+                sup_rc.x + sup_rc.w - 8,
+                FontRole::UiBold,
+                13,
+                m0_mod_menu::updater::CREATOR_NAME,
+                pal.text_primary,
+            );
+            self.draw_text(
+                sup_rc.x + 10,
+                sup_rc.y + 42,
+                sup_rc.x + sup_rc.w - 6,
+                FontRole::MonoBold,
+                10,
+                tr(lang, "★ Buy Me a Coffee ↗"),
+                pal.warning,
             );
         }
-        self.draw_text(
-            sup_rc.x + 20,
-            sup_rc.y + 8,
-            sup_rc.x + sup_rc.w - 8,
-            FontRole::MonoBold,
-            9,
-            tr(lang, "CREATED BY"),
-            theme::TEXT_MUTED,
-        );
-        self.draw_text(
-            sup_rc.x + 10,
-            sup_rc.y + 22,
-            sup_rc.x + sup_rc.w - 8,
-            FontRole::UiBold,
-            13,
-            m0_mod_menu::updater::CREATOR_NAME,
-            theme::TEXT_PRIMARY,
-        );
-        self.draw_text(
-            sup_rc.x + 10,
-            sup_rc.y + 42,
-            sup_rc.x + sup_rc.w - 6,
-            FontRole::MonoBold,
-            10,
-            tr(lang, "★ Buy Me a Coffee ↗"),
-            theme::SEMANTIC_WARNING,
-        );
 
-        // Bottom Sidebar Utility: Activity Log drawer toggle button
+        // Bottom Activity Log Pill
         let log_rc = UiRect::new(12, BASE_H - 52, SIDEBAR_W - 24, 36);
         state.hit_rects.push((log_rc, HitId::BtnActivityLog));
         let log_hov = state.hover_id == HitId::BtnActivityLog;
         let log_open = state.log_drawer_open;
         let dot_col = if state.download.active {
-            theme::ACCENT_CYAN
+            pal.accent
         } else if state.log_unread_error {
-            theme::SEMANTIC_DANGER
+            pal.danger
         } else if log_open {
-            theme::SEMANTIC_SUCCESS
+            pal.success
         } else {
-            theme::TEXT_MUTED
+            pal.text_muted
         };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                log_rc.x,
-                log_rc.y,
-                log_rc.w,
-                log_rc.h,
-                theme::RADIUS_CONTROL,
-                if log_open {
-                    with_alpha(theme::ACCENT_CYAN, 26)
+            if pal.is_plush {
+                let top_c = if log_open {
+                    Rgba::new(78, 44, 118, 255)
                 } else if log_hov {
-                    Rgba::new(26, 32, 48, 255)
+                    Rgba::new(70, 36, 102, 255)
                 } else {
-                    theme::SURFACE_CARD
-                },
-            );
-            c.stroke_rounded_rect(
-                log_rc.x,
-                log_rc.y,
-                log_rc.w,
-                log_rc.h,
-                theme::RADIUS_CONTROL,
-                if log_open || log_hov {
-                    theme::BORDER_HOVER_CYAN
-                } else {
-                    theme::BORDER_SUBTLE
-                },
-            );
-            let pulse = if state.download.active || state.log_unread_error {
-                0.65 + 0.35 * (state.anim_clock * 5.0).sin()
+                    Rgba::new(58, 28, 84, 255)
+                };
+                fill_plush_pillow(
+                    &mut c,
+                    log_rc,
+                    10,
+                    top_c,
+                    Rgba::new(36, 16, 54, 255),
+                    if log_open || log_hov {
+                        Rgba::new(178, 128, 232, 210)
+                    } else {
+                        Rgba::new(122, 76, 166, 165)
+                    },
+                    38,
+                    true,
+                );
+                // Crisp clock icon on left
+                draw_icon_clock(
+                    &mut c,
+                    log_rc.x + 14,
+                    log_rc.y + 18,
+                    if state.log_unread_error { pal.danger } else { Rgba::new(206, 188, 234, 235) },
+                );
             } else {
-                1.0
-            };
-            c.fill_circle_aa(
-                (log_rc.x + 14) as f32,
-                (log_rc.y + 18) as f32,
-                3.2,
-                scale_alpha(dot_col, pulse),
-            );
+                c.fill_rounded_rect(
+                    log_rc.x,
+                    log_rc.y,
+                    log_rc.w,
+                    log_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if log_open {
+                        with_alpha(pal.accent, 28)
+                    } else if log_hov {
+                        pal.card_alt
+                    } else {
+                        pal.card_bg
+                    },
+                );
+                c.stroke_rounded_rect(
+                    log_rc.x,
+                    log_rc.y,
+                    log_rc.w,
+                    log_rc.h,
+                    theme::RADIUS_CONTROL,
+                    if log_open || log_hov { pal.border_strong } else { pal.border },
+                );
+                let pulse = if state.download.active || state.log_unread_error {
+                    0.65 + 0.35 * (state.anim_clock * 5.0).sin()
+                } else {
+                    1.0
+                };
+                c.fill_circle_aa(
+                    (log_rc.x + 14) as f32,
+                    (log_rc.y + 18) as f32,
+                    3.2,
+                    scale_alpha(dot_col, pulse),
+                );
+            }
         }
         self.draw_text(
             log_rc.x + 25,
             log_rc.y + 10,
-            log_rc.x + log_rc.w - 28,
+            log_rc.x + log_rc.w - 32,
             FontRole::UiMed,
             13,
             tr(lang, "Activity Log"),
-            if log_open {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SECONDARY
-            },
+            if log_open || pal.is_plush { pal.text_primary } else { pal.text_secondary },
         );
         let cnt_txt = format!("{}", state.logs.len().min(99));
+        let cnt_w = (self.measure(FontRole::MonoBold, 10, &cnt_txt) + 10).max(20);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                log_rc.x + log_rc.w - cnt_w - 7,
+                log_rc.y + 9,
+                cnt_w,
+                18,
+                5,
+                if pal.is_plush { Rgba::new(78, 42, 114, 240) } else { pal.well_bg },
+            );
+        }
         self.draw_text_right(
-            log_rc.x + log_rc.w - 10,
+            log_rc.x + log_rc.w - 12,
             log_rc.y + 11,
-            log_rc.x + 90,
+            log_rc.x + 80,
             FontRole::MonoBold,
-            11,
+            10,
             &cnt_txt,
-            theme::TEXT_MUTED,
+            if pal.is_plush { pal.text_primary } else { pal.text_secondary },
         );
     }
 
@@ -883,14 +1340,12 @@ impl LauncherRenderer {
         let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
         match tab {
             NavTab::Dashboard => {
-                // 2x2 crisp Bento grid icon
                 c.fill_rounded_rect(x, y, 6, 6, 2, col);
                 c.fill_rounded_rect(x + 8, y, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x, y + 8, 6, 6, 2, with_alpha(col, 150));
                 c.fill_rounded_rect(x + 8, y + 8, 6, 6, 2, col);
             }
             NavTab::Standalone => {
-                // Target reticle + live inject bolt icon
                 c.stroke_rounded_rect(x + 1, y + 1, 12, 12, 6, with_alpha(col, 155));
                 c.fill_rect(x + 6, y - 1, 2, 4, col);
                 c.fill_rect(x + 6, y + 11, 2, 4, col);
@@ -899,13 +1354,11 @@ impl LauncherRenderer {
                 c.fill_circle_aa((x + 7) as f32, (y + 7) as f32, 2.3, col);
             }
             NavTab::Keybinds => {
-                // Stylized keycap icon
                 c.stroke_rounded_rect(x, y + 1, 14, 12, 3, col);
                 c.fill_rect(x + 4, y + 5, 6, 2, col);
                 c.fill_rect(x + 3, y + 9, 8, 2, with_alpha(col, 150));
             }
             NavTab::Settings => {
-                // 2 slider rails icon
                 c.fill_rect(x, y + 3, 14, 2, with_alpha(col, 130));
                 c.fill_circle_aa((x + 10) as f32, (y + 4) as f32, 2.6, col);
                 c.fill_rect(x, y + 10, 14, 2, with_alpha(col, 130));
@@ -914,265 +1367,496 @@ impl LauncherRenderer {
         }
     }
 
-    fn draw_dashboard(&mut self, state: &mut LauncherState, draw_path_text: bool) {
+    fn draw_dashboard(&mut self, state: &mut LauncherState, pal: &ThemePalette, draw_path_text: bool) {
         let lang = state.language;
         let pad = 20;
-        let cx = CONTENT_X + pad;
-        let cw = CONTENT_W - pad * 2; // 576px
+        let cx = CONTENT_X + pad; // 196
+        let cw = CONTENT_W - pad * 2; // 684
 
         // =========================================================================
-        // 1. HARDWARE & AUTO-TUNE BENTO CARD (y = 64..204, h = 140)
+        // 1. HERO HEADER BANNER (y = 50..124)
         // =========================================================================
-        let hw_y = 64;
-        let hw_h = 140;
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, hw_y, cw, hw_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(cx, hw_y, cw, hw_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
-        }
+        let hero_title = match state.edition {
+            AppEdition::VodkaBooster => "M0 VODKA BOOSTER",
+            AppEdition::TrainerOnly => "M0 TRAINER ONLY",
+            AppEdition::LarpSetup => "M0 MOD MENU",
+        };
         self.draw_text(
-            cx + 16,
-            hw_y + 13,
-            cx + 250,
-            FontRole::MonoBold,
-            11,
-            tr(lang, "HARDWARE & AUTO-TUNE"),
-            theme::TEXT_MUTED,
+            cx,
+            56,
+            cx + 420,
+            FontRole::Title,
+            24,
+            hero_title,
+            pal.text_primary,
         );
-        let tier_badge = i18n_setup::fmt_auto_tune_tier(lang, &state.hw.tuning_tier_label());
-        let tbw = (self.measure(FontRole::MonoBold, 11, &tier_badge) + 18).min(320);
-        let tbx = cx + cw - tbw - 14;
+        self.draw_text(
+            cx,
+            87,
+            cx + 420,
+            FontRole::UiReg,
+            13,
+            tr(lang, "Boost. Optimize. Perform."),
+            pal.text_secondary,
+        );
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                tbx,
-                hw_y + 10,
-                tbw,
-                20,
-                10,
-                with_alpha(theme::ACCENT_CYAN, 26),
-            );
-            c.stroke_rounded_rect(
-                tbx,
-                hw_y + 10,
-                tbw,
-                20,
-                10,
-                with_alpha(theme::ACCENT_CYAN, 95),
-            );
+            if pal.is_plush {
+                c.fill_rounded_rect(cx, 111, 142, 5, 2, Rgba::new(10, 18, 36, 235));
+                c.stroke_rounded_rect(cx, 111, 142, 5, 2, Rgba::new(56, 86, 138, 150));
+                c.fill_rounded_h_gradient_3(
+                    cx + 1,
+                    112,
+                    66,
+                    3,
+                    1,
+                    Rgba::new(42, 132, 246, 255),
+                    Rgba::new(82, 182, 255, 255),
+                    Rgba::new(52, 148, 248, 255),
+                );
+            } else {
+                c.fill_rounded_rect(cx, 112, 138, 3, 1, pal.well_bg);
+                c.fill_rounded_rect(cx, 112, 62, 3, 1, pal.accent);
+            }
+        }
+
+        // Right-aligned Live System Status Pill (100% live from HardwareProfile + Folder validation)
+        let tier = state.hw.tuning_tier_label();
+        let sys_pill = if !state.path_valid {
+            tr(lang, "SELECT FOLDER  •  AUTO-TUNE").to_owned()
+        } else {
+            format!("{}  •  {}", tr(lang, "SYSTEM READY"), tier)
+        };
+        let sys_col = if state.path_valid { pal.accent_2 } else { pal.warning };
+        let spw = (self.measure(FontRole::MonoBold, 10, &sys_pill) + 30).min(314);
+        let spx = cx + cw - spw;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(spx, 64, spw, 24),
+                    8,
+                    Rgba::new(28, 52, 92, 240),
+                    Rgba::new(14, 28, 54, 245),
+                    with_alpha(sys_col, 165),
+                    52,
+                    false,
+                );
+                c.fill_circle_aa((spx + 13) as f32, 76.0, 5.2, with_alpha(sys_col, 55));
+                c.fill_circle_aa((spx + 13) as f32, 76.0, 3.4, sys_col);
+                // Mini white checkmark inside cyan dot
+                draw_line_aa(&mut c, (spx + 11) as f32, 76.0, (spx + 13) as f32, 78.0, 0.7, Rgba::new(10, 22, 42, 255));
+                draw_line_aa(&mut c, (spx + 13) as f32, 78.0, (spx + 15) as f32, 74.0, 0.7, Rgba::new(10, 22, 42, 255));
+            } else {
+                c.fill_rounded_rect(spx, 64, spw, 24, 6, with_alpha(pal.card_bg, 225));
+                c.stroke_rounded_rect(spx, 64, spw, 24, 6, with_alpha(sys_col, 130));
+                c.fill_circle_aa((spx + 13) as f32, 76.0, 4.2, with_alpha(sys_col, 60));
+                c.fill_circle_aa((spx + 13) as f32, 76.0, 2.5, sys_col);
+            }
         }
         self.draw_text(
-            tbx + 9,
-            hw_y + 13,
-            tbx + tbw - 6,
+            spx + 23,
+            70,
+            spx + spw - 6,
             FontRole::MonoBold,
-            11,
-            &tier_badge,
-            theme::ACCENT_CYAN,
+            10,
+            &sys_pill,
+            pal.text_primary,
         );
 
-        // 3 structured stat pills side-by-side
-        let pill_gap = 10;
-        let pill_w = (cw - 32 - pill_gap * 2) / 3;
-        let pill_y = hw_y + 38;
-        let pill_h = 52;
-        let gpu_val = format!(
-            "{} • {}GB",
-            state.hw.short_gpu_name(),
-            state.hw.vram_gb_rounded()
-        );
+        // =========================================================================
+        // 2. 4-CARD HARDWARE & STATUS ROW (y = 132..206, h = 74, 100% Live Telemetry)
+        // =========================================================================
+        let row2_y = 132;
+        let card_h = 74;
+        let card_gap = 12;
+        let card_w = (cw - card_gap * 3) / 4; // 162px
+
+        let gpu_val = format!("{} • {}GB", state.hw.short_gpu_name(), state.hw.vram_gb_rounded());
         let cpu_raw = state.hw.short_cpu_name();
         let cpu_trim = cpu_raw
             .strip_prefix("AMD ")
             .or_else(|| cpu_raw.strip_prefix("Intel "))
             .unwrap_or(&cpu_raw);
-        let cpu_val = format!(
-            "{cpu_trim} • {}GB",
-            state.hw.total_ram_gb_rounded()
-        );
-        let disp_val = format!(
-            "{}×{} @ {}Hz",
-            state.hw.display_w, state.hw.display_h, state.hw.display_hz
-        );
-        let stats = [
-            (tr(lang, "GPU"), gpu_val.as_str(), theme::ACCENT_CYAN),
-            (tr(lang, "CPU & RAM"), cpu_val.as_str(), theme::ACCENT_VIOLET),
-            (tr(lang, "DISPLAY"), disp_val.as_str(), theme::ACCENT_MAGENTA),
+        let cpu_val = format!("{cpu_trim} • {}GB", state.hw.total_ram_gb_rounded());
+        let disp_val = format!("{}×{} @ {}Hz", state.hw.display_w, state.hw.display_h, state.hw.display_hz);
+
+        let (status_val, status_col) = if !state.path_valid {
+            (tr(lang, "Select Folder"), pal.warning)
+        } else if state.optiscaler_detected.is_some() {
+            (tr(lang, "OptiScaler Safe"), pal.accent_2)
+        } else if state.mod_menu_only {
+            (tr(lang, "F4-Only Active"), pal.accent_2)
+        } else if state.already_installed {
+            (tr(lang, "Installed • Ready"), pal.success)
+        } else {
+            (tr(lang, "Ready to Install"), pal.success)
+        };
+
+        let cpu_badge = if state.hw.is_ryzen_or_amd_cpu {
+            "Ryzen CCD"
+        } else if state.hw.is_intel_hybrid_cpu {
+            "Hybrid"
+        } else {
+            tr(lang, "Optimized")
+        };
+        let disp_badge = if state.hw.display_hz >= 120 {
+            tr(lang, "High-Refresh")
+        } else {
+            tr(lang, "Standard")
+        };
+
+        let card_bgs = [pal.stat_gpu_bg, pal.stat_cpu_bg, pal.stat_disp_bg, pal.stat_status_bg];
+        let plush_card_bots = [
+            Rgba::new(70, 36, 102, 255),
+            Rgba::new(46, 82, 42, 255),
+            Rgba::new(44, 24, 68, 255),
+            Rgba::new(16, 48, 108, 255),
         ];
-        for (i, (lbl, val, dot)) in stats.iter().enumerate() {
-            let px = cx + 16 + i as i32 * (pill_w + pill_gap);
-            {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(px, pill_y, pill_w, pill_h, 8, theme::SURFACE_WELL);
-                c.stroke_rounded_rect(px, pill_y, pill_w, pill_h, 8, theme::BORDER_SUBTLE);
-                c.fill_circle_aa((px + 12) as f32, (pill_y + 14) as f32, 2.6, *dot);
-            }
-            self.draw_text(
-                px + 20,
-                pill_y + 8,
-                px + pill_w - 8,
-                FontRole::MonoBold,
-                10,
-                lbl,
-                theme::TEXT_MUTED,
-            );
-            let val_px = if self.measure(FontRole::MonoBold, 12, val) > pill_w - 18 {
-                11
+        let card_borders = if pal.is_plush {
+            [
+                Rgba::new(172, 118, 224, 220),
+                Rgba::new(124, 186, 112, 220),
+                Rgba::new(146, 102, 192, 215),
+                Rgba::new(88, 158, 246, 225),
+            ]
+        } else {
+            [
+                pal.border,
+                pal.border,
+                pal.border,
+                with_alpha(status_col, 130),
+            ]
+        };
+
+        for idx in 0..4 {
+            let x = cx + idx as i32 * (card_w + card_gap);
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(x, row2_y, card_w, card_h),
+                    theme::RADIUS_CARD,
+                    card_bgs[idx],
+                    plush_card_bots[idx],
+                    card_borders[idx],
+                    64,
+                    true,
+                );
             } else {
-                12
+                c.draw_soft_shadow(x, row2_y, card_w, card_h, theme::RADIUS_CARD, 45);
+                c.fill_rounded_rect(x, row2_y, card_w, card_h, theme::RADIUS_CARD, card_bgs[idx]);
+                c.stroke_rounded_rect(x, row2_y, card_w, card_h, theme::RADIUS_CARD, card_borders[idx]);
+                c.fill_rect(x + 12, row2_y + 1, card_w - 24, 1, Rgba::new(255, 255, 255, 28));
+            }
+            let ic_col = if pal.is_plush {
+                match idx {
+                    0 => Rgba::new(236, 218, 255, 245),
+                    1 => Rgba::new(220, 248, 212, 245),
+                    2 => Rgba::new(226, 212, 248, 245),
+                    _ => Rgba::new(108, 232, 222, 255),
+                }
+            } else if idx == 3 {
+                status_col
+            } else {
+                pal.accent_2
             };
-            self.draw_text(
-                px + 10,
-                pill_y + 26,
-                px + pill_w - 8,
-                FontRole::MonoBold,
-                val_px,
-                val,
-                theme::TEXT_PRIMARY,
-            );
+            match idx {
+                0 => {
+                    draw_icon_gpu(&mut c, x + 12, row2_y + 12, ic_col);
+                    // Mini live VRAM bar next to GPU title
+                    let vram_frac = (state.hw.vram_mb.max(4096) as f32 / 24576.0).clamp(0.18, 1.0);
+                    c.fill_rounded_rect(
+                        x + 92,
+                        row2_y + 17,
+                        56,
+                        6,
+                        3,
+                        if pal.is_plush { Rgba::new(42, 20, 62, 225) } else { pal.well_bg },
+                    );
+                    c.fill_rounded_rect(
+                        x + 92,
+                        row2_y + 17,
+                        (56.0 * vram_frac).round() as i32,
+                        6,
+                        3,
+                        if pal.is_plush { Rgba::new(236, 224, 255, 255) } else { pal.accent_2 },
+                    );
+                }
+                1 => draw_icon_cpu(&mut c, x + 12, row2_y + 12, ic_col),
+                2 => draw_icon_display(&mut c, x + 12, row2_y + 13, ic_col),
+                _ => draw_icon_shield(&mut c, x + 12, row2_y + 12, ic_col),
+            }
         }
 
-        // Highlighted Active Plan Strip
-        let plan_y = hw_y + 100;
-        let plan_h = 28;
-        let plan_up_str = if state.hw.supports_fsr4_ml() {
-            "FSR 4.1.2".to_owned()
-        } else {
-            state.hw.recommended_upscaler().to_ascii_uppercase()
-        };
-        let plan_fg_str = if state.hw.supports_ada_builtin_mfg_unlock() {
-            "4x (Ada MFG)".to_owned()
-        } else {
-            format!("{}x", state.hw.max_native_fg_mult())
-        };
-        let plan_txt = i18n_setup::fmt_active_plan(
-            lang,
-            &plan_up_str,
-            &state.hw.recommended_frame_generator().to_ascii_uppercase(),
-            &plan_fg_str,
-            state.hw.recommended_alias_share().name(),
-            state.hw.recommended_console_hint(),
+        // Card 0 text (GPU)
+        self.draw_text(cx + 34, row2_y + 13, cx + 90, FontRole::MonoBold, 11, tr(lang, "GPU"), pal.text_primary);
+        let gpx = if self.measure(FontRole::UiMed, 12, &gpu_val) > card_w - 20 { 11 } else { 12 };
+        self.draw_text(
+            cx + 12,
+            row2_y + 42,
+            cx + card_w - 8,
+            FontRole::UiMed,
+            gpx,
+            &gpu_val,
+            if pal.is_plush { Rgba::new(240, 232, 255, 245) } else { pal.text_secondary },
         );
+
+        // Card 1 text (CPU & RAM)
+        let x1 = cx + card_w + card_gap;
+        let b1_w = (self.measure(FontRole::UiReg, 8, cpu_badge) + 8).min(52);
+        let b1_x = x1 + card_w - b1_w - 6;
+        let cpu_hdr = tr(lang, "CPU & RAM");
+        let cpu_avail = b1_x - (x1 + 32) - 3;
+        let cpu_hdr_px = if self.measure(FontRole::MonoBold, 11, cpu_hdr) <= cpu_avail {
+            11
+        } else if self.measure(FontRole::MonoBold, 10, cpu_hdr) <= cpu_avail {
+            10
+        } else {
+            9
+        };
+        self.draw_text_ellipsis(x1 + 32, row2_y + 13 + (11 - cpu_hdr_px) / 2, b1_x - 3, FontRole::MonoBold, cpu_hdr_px, cpu_hdr, pal.text_primary);
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(
-                cx + 16,
-                plan_y,
-                cw - 32,
-                plan_h,
-                7,
-                Rgba::new(16, 185, 129, 24),
+                b1_x,
+                row2_y + 12,
+                b1_w,
+                16,
+                4,
+                if pal.is_plush { Rgba::new(40, 74, 38, 225) } else { with_alpha(pal.well_bg, 210) },
             );
             c.stroke_rounded_rect(
-                cx + 16,
-                plan_y,
-                cw - 32,
-                plan_h,
-                7,
-                Rgba::new(16, 185, 129, 86),
-            );
-            c.fill_circle_aa(
-                (cx + 28) as f32,
-                (plan_y + 14) as f32,
-                3.0,
-                theme::SEMANTIC_SUCCESS,
+                b1_x,
+                row2_y + 12,
+                b1_w,
+                16,
+                4,
+                if pal.is_plush { Rgba::new(132, 192, 118, 170) } else { with_alpha(pal.border, 140) },
             );
         }
         self.draw_text(
-            cx + 38,
-            plan_y + 7,
-            cx + cw - 22,
-            FontRole::MonoBold,
-            11,
-            &plan_txt,
-            theme::SEMANTIC_SUCCESS,
+            b1_x + 4,
+            row2_y + 15,
+            b1_x + b1_w - 2,
+            FontRole::UiReg,
+            8,
+            cpu_badge,
+            if pal.is_plush { Rgba::new(224, 248, 218, 245) } else { pal.text_secondary },
+        );
+        let cpx = if self.measure(FontRole::UiMed, 12, &cpu_val) > card_w - 20 { 11 } else { 12 };
+        self.draw_text(
+            x1 + 12,
+            row2_y + 42,
+            x1 + card_w - 8,
+            FontRole::UiMed,
+            cpx,
+            &cpu_val,
+            if pal.is_plush { Rgba::new(232, 248, 226, 245) } else { pal.text_secondary },
         );
 
+        // Card 2 text (DISPLAY)
+        let x2 = cx + 2 * (card_w + card_gap);
+        let b2_w = (self.measure(FontRole::UiReg, 8, disp_badge) + 8).min(60);
+        let b2_x = x2 + card_w - b2_w - 6;
+        let disp_hdr = tr(lang, "DISPLAY");
+        let disp_avail = b2_x - (x2 + 32) - 3;
+        let disp_hdr_px = if self.measure(FontRole::MonoBold, 11, disp_hdr) <= disp_avail {
+            11
+        } else if self.measure(FontRole::MonoBold, 10, disp_hdr) <= disp_avail {
+            10
+        } else {
+            9
+        };
+        self.draw_text_ellipsis(x2 + 32, row2_y + 13 + (11 - disp_hdr_px) / 2, b2_x - 3, FontRole::MonoBold, disp_hdr_px, disp_hdr, pal.text_primary);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(
+                b2_x,
+                row2_y + 12,
+                b2_w,
+                16,
+                4,
+                if pal.is_plush { Rgba::new(98, 56, 134, 225) } else { with_alpha(pal.well_bg, 210) },
+            );
+            c.stroke_rounded_rect(
+                b2_x,
+                row2_y + 12,
+                b2_w,
+                16,
+                4,
+                if pal.is_plush { Rgba::new(168, 122, 212, 175) } else { with_alpha(pal.border, 140) },
+            );
+        }
+        self.draw_text(
+            b2_x + 4,
+            row2_y + 15,
+            b2_x + b2_w - 2,
+            FontRole::UiReg,
+            8,
+            disp_badge,
+            if pal.is_plush { Rgba::new(238, 224, 255, 245) } else { pal.text_secondary },
+        );
+        let dpx = if self.measure(FontRole::UiMed, 12, &disp_val) > card_w - 20 { 11 } else { 12 };
+        self.draw_text(
+            x2 + 12,
+            row2_y + 42,
+            x2 + card_w - 8,
+            FontRole::UiMed,
+            dpx,
+            &disp_val,
+            if pal.is_plush { Rgba::new(236, 228, 252, 245) } else { pal.text_secondary },
+        );
+
+        // Card 3 text (STATUS)
+        let x3 = cx + 3 * (card_w + card_gap);
+        self.draw_text(x3 + 34, row2_y + 13, x3 + card_w - 10, FontRole::MonoBold, 11, tr(lang, "STATUS"), pal.text_primary);
+        self.draw_text(x3 + 12, row2_y + 42, x3 + card_w - 8, FontRole::UiBold, 13, status_val, status_col);
+
         // =========================================================================
-        // 2. GAME DIRECTORY DROPZONE (y = 216..312, h = 96)
+        // 3. FOLDER LOCATION CARD (y = 216..316, h = 100)
         // =========================================================================
         let dz_y = 216;
-        let dz_h = 96;
+        let dz_h = 100;
         let dz_border = if state.dropzone_hover {
-            theme::ACCENT_CYAN
+            pal.accent_2
+        } else if pal.is_plush {
+            Rgba::new(152, 102, 204, 195)
         } else if state.path_valid {
-            Rgba::new(255, 255, 255, 34)
+            pal.border
         } else {
-            with_alpha(theme::SEMANTIC_WARNING, 128)
+            with_alpha(pal.warning, 160)
         };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                cx,
-                dz_y,
-                cw,
-                dz_h,
-                theme::RADIUS_CARD,
-                if state.dropzone_hover {
-                    Rgba::new(0, 240, 255, 18)
-                } else {
-                    theme::SURFACE_CARD
-                },
+            if pal.is_plush {
+                let dz_rc = UiRect::new(cx, dz_y, cw, dz_h);
+                // Thick lush purple-lavender plush fur framing the Folder Location card
+                draw_fur_trim(
+                    &mut c,
+                    dz_rc,
+                    Rgba::new(118, 72, 168, 230),
+                    Rgba::new(224, 194, 248, 200),
+                    29,
+                );
+                fill_plush_pillow(
+                    &mut c,
+                    dz_rc,
+                    theme::RADIUS_CARD,
+                    if state.dropzone_hover {
+                        Rgba::new(76, 42, 112, 255)
+                    } else {
+                        pal.folder_card_bg
+                    },
+                    Rgba::new(34, 16, 54, 255),
+                    dz_border,
+                    50,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(
+                    cx,
+                    dz_y,
+                    cw,
+                    dz_h,
+                    theme::RADIUS_CARD,
+                    if state.dropzone_hover { with_alpha(pal.accent, 28) } else { pal.card_bg },
+                );
+                c.stroke_rounded_rect(cx, dz_y, cw, dz_h, theme::RADIUS_CARD, dz_border);
+            }
+            // Folder icon next to header
+            draw_icon_folder(
+                &mut c,
+                cx + 14,
+                dz_y + 12,
+                if pal.is_plush { Rgba::new(224, 210, 246, 235) } else { pal.text_secondary },
             );
-            c.stroke_rounded_rect_dashed(cx, dz_y, cw, dz_h, theme::RADIUS_CARD, dz_border);
-            // Input well behind native Win32 EDIT control
-            c.fill_rounded_rect(
-                PATH_EDIT_X - 6,
-                PATH_EDIT_Y - 4,
-                PATH_EDIT_W + 12,
-                PATH_EDIT_H + 8,
-                theme::RADIUS_CONTROL,
-                theme::SURFACE_WELL,
-            );
-            c.stroke_rounded_rect(
-                PATH_EDIT_X - 6,
-                PATH_EDIT_Y - 4,
-                PATH_EDIT_W + 12,
-                PATH_EDIT_H + 8,
-                theme::RADIUS_CONTROL,
-                theme::BORDER_MEDIUM,
-            );
+            // Recessed input well behind native Win32 EDIT control
+            let well_rc = UiRect::new(PATH_EDIT_X - 6, PATH_EDIT_Y - 4, PATH_EDIT_W + 12, PATH_EDIT_H + 8);
+            c.fill_rounded_rect(well_rc.x, well_rc.y, well_rc.w, well_rc.h, theme::RADIUS_CONTROL, pal.well_bg);
+            if pal.is_plush {
+                // Subtle top inner shadow for deep recessed look
+                c.fill_rect(well_rc.x + 4, well_rc.y + 1, well_rc.w - 8, 2, Rgba::new(4, 2, 12, 165));
+                c.stroke_rounded_rect(well_rc.x, well_rc.y, well_rc.w, well_rc.h, theme::RADIUS_CONTROL, Rgba::new(112, 74, 158, 160));
+            } else {
+                c.stroke_rounded_rect(well_rc.x, well_rc.y, well_rc.w, well_rc.h, theme::RADIUS_CONTROL, pal.border);
+            }
         }
         self.draw_text(
-            cx + 16,
-            dz_y + 11,
-            cx + 270,
+            cx + 36,
+            dz_y + 12,
+            cx + 340,
             FontRole::MonoBold,
             11,
-            tr(lang, "LARP FOLDER (DRAG & DROP)"),
-            theme::TEXT_MUTED,
-        );
-        let (st_txt, st_col) = if state.path_valid {
-            if state.already_installed {
-                (
-                    tr(lang, "✓ Valid Larp Folder • Ready to Update"),
-                    theme::SEMANTIC_SUCCESS,
-                )
+            if state.is_vodka() {
+                tr(lang, "VODKA FOLDER LOCATION")
             } else {
-                (
-                    tr(lang, "✓ Valid Larp Folder • Ready to Install"),
-                    theme::SEMANTIC_SUCCESS,
-                )
-            }
+                tr(lang, "LARP FOLDER LOCATION")
+            },
+            pal.text_primary,
+        );
+
+        let (vp_txt, vp_col) = if state.path_valid {
+            (
+                if state.is_vodka() {
+                    tr(lang, "Valid VODKA Folder • Verified")
+                } else {
+                    tr(lang, "Valid Larp Folder • Verified")
+                },
+                pal.success,
+            )
         } else {
             (
-                tr(lang, "Select Larp folder containing bin\\larp.exe"),
-                theme::SEMANTIC_WARNING,
+                if state.is_vodka() {
+                    tr(lang, "Select VODKA folder containing vodka.exe")
+                } else {
+                    tr(lang, "Select Larp folder containing bin\\larp.exe")
+                },
+                pal.warning,
             )
         };
-        self.draw_text_right(
-            cx + cw - 16,
-            dz_y + 11,
-            cx + 210,
+        let vpw = (self.measure(FontRole::MonoBold, 10, vp_txt) + 28).min(300);
+        let vpx = cx + cw - vpw - 14;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if pal.is_plush && state.path_valid {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(vpx, dz_y + 9, vpw, 20),
+                    10,
+                    Rgba::new(66, 148, 76, 255),
+                    Rgba::new(34, 88, 48, 255),
+                    Rgba::new(134, 218, 138, 195),
+                    64,
+                    false,
+                );
+                c.fill_circle_aa((vpx + 11) as f32, (dz_y + 19) as f32, 4.4, Rgba::new(124, 242, 140, 240));
+                draw_line_aa(&mut c, (vpx + 9) as f32, (dz_y + 19) as f32, (vpx + 11) as f32, (dz_y + 21) as f32, 0.7, Rgba::new(16, 52, 24, 255));
+                draw_line_aa(&mut c, (vpx + 11) as f32, (dz_y + 21) as f32, (vpx + 13) as f32, (dz_y + 17) as f32, 0.7, Rgba::new(16, 52, 24, 255));
+            } else {
+                c.fill_rounded_rect(vpx, dz_y + 9, vpw, 20, 10, with_alpha(vp_col, 32));
+                c.stroke_rounded_rect(vpx, dz_y + 9, vpw, 20, 10, with_alpha(vp_col, 130));
+                c.fill_circle_aa((vpx + 11) as f32, (dz_y + 19) as f32, 3.0, vp_col);
+            }
+        }
+        self.draw_text(
+            vpx + 20,
+            dz_y + 13,
+            vpx + vpw - 6,
             FontRole::MonoBold,
-            11,
-            st_txt,
-            st_col,
+            10,
+            vp_txt,
+            if pal.is_plush && state.path_valid { Rgba::new(240, 255, 242, 255) } else { vp_col },
         );
 
         if draw_path_text {
             let shown = if state.larp_path_text.is_empty() {
-                "D:\\Games\\GTA VI\\Larp"
+                if state.is_vodka() {
+                    "D:\\Games\\GTA VI\\vodka-win64"
+                } else {
+                    "D:\\Games\\GTA VI\\Larp"
+                }
             } else {
                 state.larp_path_text.as_str()
             };
@@ -1183,372 +1867,556 @@ impl LauncherRenderer {
                 FontRole::MonoReg,
                 13,
                 shown,
-                theme::TEXT_PRIMARY,
+                pal.text_primary,
             );
         }
 
-        // Sleek Browse button right of input well (aligned flush to card inner right margin)
-        let browse_w = 88;
-        let browse_x = cx + cw - 16 - browse_w;
+        let browse_x = PATH_EDIT_X + PATH_EDIT_W + 16;
+        let browse_w = (cx + cw - 14) - browse_x;
         let browse_rc = UiRect::new(browse_x, PATH_EDIT_Y - 4, browse_w, PATH_EDIT_H + 8);
         state.hit_rects.push((browse_rc, HitId::BtnBrowse));
-        self.draw_glass_button(
-            browse_rc,
-            tr(lang, "Browse"),
-            theme::ACCENT_CYAN,
-            state.hover_id == HitId::BtnBrowse,
-            state.pressed_id == HitId::BtnBrowse,
-        );
-
-        self.draw_text(
-            cx + 16,
-            dz_y + 73,
-            cx + cw - 16,
-            FontRole::UiReg,
-            11,
-            if state.optiscaler_detected.is_some() {
-                tr(
-                    lang,
-                    "OptiScaler detected — Install uses Standalone mods\\M0ModMenu.dll (zero dxgi.dll conflict, [F4] Mod Menu).",
-                )
-            } else if state.mod_menu_only {
-                tr(
-                    lang,
-                    "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched).",
-                )
-            } else {
-                tr(
-                    lang,
-                    "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp v1.2.4 options.ini.",
-                )
-            },
-            if state.optiscaler_detected.is_some() {
-                theme::ACCENT_CYAN
-            } else {
-                theme::TEXT_MUTED
-            },
-        );
-
-        // =========================================================================
-        // 3. PRESET & DIRECT LAUNCH BENTO PAIR (y = 324..426, h = 102)
-        // =========================================================================
-        let row3_y = 324;
-        let row3_h = 102;
-        let left_w = 356;
-        let right_x = cx + left_w + 12;
-        let right_w = cw - left_w - 12; // 208px
-
-        // Left: Performance Preset Selector Card
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, row3_y, left_w, row3_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(
-                cx,
-                row3_y,
-                left_w,
-                row3_h,
-                theme::RADIUS_CARD,
-                if state.mod_menu_only {
-                    with_alpha(theme::ACCENT_CYAN, 130)
-                } else if state.preset_dirty {
-                    with_alpha(theme::SEMANTIC_WARNING, 130)
+        if pal.is_plush {
+            let hov = state.hover_id == HitId::BtnBrowse;
+            let prs = state.pressed_id == HitId::BtnBrowse;
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                let top_c = if prs {
+                    Rgba::new(98, 56, 138, 255)
+                } else if hov {
+                    Rgba::new(110, 66, 152, 255)
                 } else {
-                    theme::BORDER_SUBTLE
-                },
+                    Rgba::new(88, 52, 124, 255)
+                };
+                fill_plush_pillow(
+                    &mut c,
+                    browse_rc,
+                    theme::RADIUS_CONTROL,
+                    top_c,
+                    Rgba::new(56, 30, 82, 255),
+                    if hov || prs { Rgba::new(204, 156, 248, 225) } else { Rgba::new(146, 102, 188, 195) },
+                    58,
+                    false,
+                );
+                draw_icon_folder(&mut c, browse_rc.x + 10, browse_rc.y + (browse_rc.h - 14) / 2, Rgba::new(238, 226, 255, 240));
+            }
+            let lbl = tr(lang, "Browse Folder...");
+            let mut px = 11;
+            let mut tw = self.measure(FontRole::UiBold, px, lbl);
+            while px > 9 && tw > browse_rc.w - 34 {
+                px -= 1;
+                tw = self.measure(FontRole::UiBold, px, lbl);
+            }
+            self.draw_text_ellipsis(
+                browse_rc.x + 28,
+                browse_rc.y + (browse_rc.h - px) / 2 - 2,
+                browse_rc.x + browse_rc.w - 6,
+                FontRole::UiBold,
+                px,
+                lbl,
+                pal.text_primary,
+            );
+        } else {
+            self.draw_themed_button(
+                browse_rc,
+                tr(lang, "Browse Folder..."),
+                pal.accent_2,
+                pal.card_alt,
+                pal.text_primary,
+                state.hover_id == HitId::BtnBrowse,
+                state.pressed_id == HitId::BtnBrowse,
             );
         }
-        // Compact 1-click "F4 Only" toggle pill flush-right in the card header
-        let f4_pill_rc = UiRect::new(cx + left_w - 108, row3_y + 7, 96, 22);
+
+        let info_msg = if state.optiscaler_detected.is_some() {
+            tr(
+                lang,
+                "OptiScaler / AMDNR detected — Installs Full Booster + Trainer via mods\\M0ModMenu.dll ([Home] Boost, [Insert] free!).",
+            )
+        } else if state.is_vodka() {
+            if state.mod_menu_only {
+                tr(
+                    lang,
+                    "Preserves existing dxgi.dll as dxgi_chain.dll (VODKA F4-Only — leaves VODKA config untouched).",
+                )
+            } else {
+                tr(
+                    lang,
+                    "Preserves dxgi.dll as dxgi_chain.dll • Syncs VODKA settings.ini & launcher-config.json (never writes options.ini).",
+                )
+            }
+        } else if state.mod_menu_only {
+            tr(
+                lang,
+                "Preserves any existing dxgi.dll as dxgi_chain.dll (leaves options.ini untouched).",
+            )
+        } else {
+            tr(
+                lang,
+                "Preserves any existing dxgi.dll as dxgi_chain.dll and auto-repairs Larp options.ini.",
+            )
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            draw_icon_info(
+                &mut c,
+                cx + 18,
+                dz_y + 84,
+                if pal.is_plush { Rgba::new(196, 176, 224, 210) } else { pal.text_muted },
+            );
+        }
+        self.draw_text(
+            cx + 30,
+            dz_y + 78,
+            cx + cw - 14,
+            FontRole::UiReg,
+            11,
+            info_msg,
+            if state.optiscaler_detected.is_some() {
+                pal.accent_2
+            } else if pal.is_plush {
+                Rgba::new(204, 188, 228, 225)
+            } else {
+                pal.text_muted
+            },
+        );
+
+        // =========================================================================
+        // 4. PERFORMANCE PRESET & DIRECT LAUNCH BENTO PAIR (y = 324..462, h = 138)
+        // =========================================================================
+        let row3_y = 324;
+        let row3_h = 138;
+        let left_w = 446;
+        let right_x = cx + left_w + 12;
+        let right_w = cw - left_w - 12; // 226px
+
+        // Left Card: Performance Preset (Deep Midnight Navy Plush Pillow in Monster Plush)
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            let brd = if state.mod_menu_only {
+                with_alpha(pal.accent, 165)
+            } else if state.preset_dirty {
+                with_alpha(pal.warning, 165)
+            } else {
+                pal.border
+            };
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(cx, row3_y, left_w, row3_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    brd,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(cx, row3_y, left_w, row3_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(cx, row3_y, left_w, row3_h, theme::RADIUS_CARD, brd);
+            }
+            draw_icon_gauge(&mut c, cx + 16, row3_y + 10, pal.text_secondary);
+        }
+        let preset_hdr = if state.mod_menu_only {
+            tr(lang, "MOD MENU [F4] ONLY")
+        } else {
+            tr(lang, "PERFORMANCE PRESET")
+        };
+
+        // Top-right F4 Only pill inside Preset card header
+        let f4_pill_rc = UiRect::new(cx + left_w - 94, row3_y + 7, 82, 20);
         state.hit_rects.push((f4_pill_rc, HitId::ToggleModMenuOnly));
         {
             let hov = state.hover_id == HitId::ToggleModMenuOnly;
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            let (bg, brd) = if state.mod_menu_only {
-                (
-                    with_alpha(theme::ACCENT_CYAN, if hov { 56 } else { 42 }),
-                    with_alpha(theme::ACCENT_CYAN, if hov { 235 } else { 190 }),
-                )
-            } else {
-                (
-                    if hov {
-                        Rgba::new(28, 36, 56, 255)
-                    } else {
-                        theme::SURFACE_WELL
-                    },
-                    if hov {
-                        with_alpha(theme::ACCENT_CYAN, 155)
-                    } else {
-                        theme::BORDER_MEDIUM
-                    },
-                )
-            };
-            c.fill_rounded_rect(f4_pill_rc.x, f4_pill_rc.y, f4_pill_rc.w, f4_pill_rc.h, 11, bg);
-            c.stroke_rounded_rect(f4_pill_rc.x, f4_pill_rc.y, f4_pill_rc.w, f4_pill_rc.h, 11, brd);
+            c.fill_rounded_rect(
+                f4_pill_rc.x,
+                f4_pill_rc.y,
+                f4_pill_rc.w,
+                f4_pill_rc.h,
+                10,
+                if state.mod_menu_only {
+                    with_alpha(pal.accent, 64)
+                } else if pal.is_plush {
+                    Rgba::new(12, 24, 48, 255)
+                } else {
+                    pal.well_bg
+                },
+            );
+            c.stroke_rounded_rect(
+                f4_pill_rc.x,
+                f4_pill_rc.y,
+                f4_pill_rc.w,
+                f4_pill_rc.h,
+                10,
+                if state.mod_menu_only || hov { pal.accent_2 } else { pal.border },
+            );
         }
-        let f4_pill_lbl = if state.mod_menu_only {
-            tr(lang, "✓ F4 Only")
-        } else {
-            tr(lang, "F4 Only: OFF")
-        };
-        let f4_lw = self.measure(FontRole::MonoBold, 10, f4_pill_lbl);
+        let f4_lbl = if state.mod_menu_only { tr(lang, "✓ F4 Only") } else { tr(lang, "F4 Only: OFF") };
+        let f4_w = self.measure(FontRole::MonoBold, 9, f4_lbl);
         self.draw_text(
-            f4_pill_rc.x + ((f4_pill_rc.w - f4_lw) / 2).max(4),
-            f4_pill_rc.y + 5,
-            f4_pill_rc.x + f4_pill_rc.w - 4,
+            f4_pill_rc.x + ((f4_pill_rc.w - f4_w) / 2).max(4),
+            f4_pill_rc.y + 4,
+            f4_pill_rc.x + f4_pill_rc.w - 3,
             FontRole::MonoBold,
-            10,
-            f4_pill_lbl,
-            if state.mod_menu_only {
-                theme::ACCENT_CYAN
-            } else {
-                theme::TEXT_SECONDARY
-            },
+            9,
+            f4_lbl,
+            if state.mod_menu_only { pal.accent_2 } else { pal.text_secondary },
         );
 
-        self.draw_text(
-            cx + 14,
-            row3_y + 11,
-            f4_pill_rc.x - 8,
+        let hdr_max_x = f4_pill_rc.x - 8;
+        let hdr_px = if self.measure(FontRole::MonoBold, 11, preset_hdr) > (hdr_max_x - (cx + 34)) { 10 } else { 11 };
+        self.draw_text_ellipsis(
+            cx + 34,
+            row3_y + 10,
+            hdr_max_x,
             FontRole::MonoBold,
-            11,
-            if state.mod_menu_only {
-                tr(lang, "MOD MENU [F4] ONLY")
-            } else if state.preset_dirty {
-                tr(lang, "PERFORMANCE PRESET  •  UNSAVED")
-            } else {
-                tr(lang, "PERFORMANCE PRESET")
-            },
-            if state.mod_menu_only {
-                theme::ACCENT_CYAN
-            } else if state.preset_dirty {
-                theme::SEMANTIC_WARNING
-            } else {
-                theme::TEXT_MUTED
-            },
+            hdr_px,
+            preset_hdr,
+            if state.mod_menu_only { pal.accent_2 } else { pal.text_primary },
         );
+
         if state.mod_menu_only {
-            let banner_rc = UiRect::new(cx + 14, row3_y + 34, left_w - 28, 34);
+            let banner_rc = UiRect::new(cx + 14, row3_y + 38, left_w - 28, 74);
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(
-                    banner_rc.x,
-                    banner_rc.y,
-                    banner_rc.w,
-                    banner_rc.h,
-                    theme::RADIUS_CONTROL,
-                    with_alpha(theme::ACCENT_CYAN, 20),
-                );
-                c.stroke_rounded_rect(
-                    banner_rc.x,
-                    banner_rc.y,
-                    banner_rc.w,
-                    banner_rc.h,
-                    theme::RADIUS_CONTROL,
-                    with_alpha(theme::ACCENT_CYAN, 90),
-                );
-                c.fill_circle_aa(
-                    (banner_rc.x + 14) as f32,
-                    (banner_rc.y + 17) as f32,
-                    3.2,
-                    theme::ACCENT_CYAN,
-                );
+                c.fill_rounded_rect(banner_rc.x, banner_rc.y, banner_rc.w, banner_rc.h, theme::RADIUS_CONTROL, with_alpha(pal.accent, 28));
+                c.stroke_rounded_rect(banner_rc.x, banner_rc.y, banner_rc.w, banner_rc.h, theme::RADIUS_CONTROL, with_alpha(pal.accent_2, 150));
             }
             self.draw_text(
-                banner_rc.x + 24,
-                banner_rc.y + 10,
-                banner_rc.x + banner_rc.w - 8,
+                banner_rc.x + 16,
+                banner_rc.y + 18,
+                banner_rc.x + banner_rc.w - 10,
                 FontRole::UiBold,
-                11,
+                13,
                 tr(lang, "Injects ONLY [F4] Trainer — skips Boost & INI"),
-                theme::TEXT_PRIMARY,
+                pal.text_primary,
             );
             self.draw_text(
-                cx + 14,
-                row3_y + 75,
-                cx + left_w - 12,
+                banner_rc.x + 16,
+                banner_rc.y + 40,
+                banner_rc.x + banner_rc.w - 10,
                 FontRole::UiReg,
-                10,
-                tr(
-                    lang,
-                    "Keeps [Insert] free for OptiScaler/ReShade • Click pill to switch",
-                ),
-                theme::TEXT_MUTED,
+                11,
+                tr(lang, "Keeps [Insert] free for OptiScaler/ReShade • Click pill to switch"),
+                pal.text_secondary,
             );
         } else {
-            let prev_rc = UiRect::new(cx + 14, row3_y + 34, 28, 32);
-            let name_rc = UiRect::new(cx + 46, row3_y + 34, 198, 32);
-            let next_rc = UiRect::new(cx + 248, row3_y + 34, 28, 32);
-            let apply_rc = UiRect::new(cx + 282, row3_y + 34, 60, 32);
+            // Dedicated Wide Preset Selector Row: ‹ [Preset Name — 280px wide] › + Apply
+            let prev_rc = UiRect::new(cx + 12, row3_y + 33, 28, 28);
+            let name_rc = UiRect::new(prev_rc.x + 32, row3_y + 33, 280, 28);
+            let next_rc = UiRect::new(name_rc.x + 284, row3_y + 33, 28, 28);
+            let apply_rc = UiRect::new(next_rc.x + 32, row3_y + 33, 74, 28);
             state.hit_rects.push((prev_rc, HitId::BtnPresetPrev));
             state.hit_rects.push((name_rc, HitId::BtnPresetName));
             state.hit_rects.push((next_rc, HitId::BtnPresetNext));
             state.hit_rects.push((apply_rc, HitId::BtnPresetApply));
 
-            self.draw_glass_button(
+            let ctrl_well = if pal.is_plush { Rgba::new(14, 28, 54, 255) } else { pal.well_bg };
+            self.draw_themed_button(
                 prev_rc,
                 "‹",
-                theme::ACCENT_CYAN,
+                pal.accent_2,
+                ctrl_well,
+                pal.text_primary,
                 state.hover_id == HitId::BtnPresetPrev,
                 state.pressed_id == HitId::BtnPresetPrev,
             );
-            self.draw_glass_button(
+            self.draw_themed_button(
                 name_rc,
                 i18n_setup::preset_name(lang, state.selected_preset),
-                if state.preset_dirty {
-                    theme::SEMANTIC_WARNING
-                } else {
-                    theme::TEXT_SECONDARY
-                },
+                if state.preset_dirty { pal.warning } else { pal.accent_2 },
+                ctrl_well,
+                pal.text_primary,
                 state.hover_id == HitId::BtnPresetName,
                 state.pressed_id == HitId::BtnPresetName,
             );
-            self.draw_glass_button(
+            self.draw_themed_button(
                 next_rc,
                 "›",
-                theme::ACCENT_CYAN,
+                pal.accent_2,
+                ctrl_well,
+                pal.text_primary,
                 state.hover_id == HitId::BtnPresetNext,
                 state.pressed_id == HitId::BtnPresetNext,
             );
-            self.draw_glass_button(
+            self.draw_themed_button(
                 apply_rc,
-                if state.preset_dirty {
-                    tr(lang, "Apply*")
-                } else {
-                    tr(lang, "Apply")
-                },
-                if state.preset_dirty {
-                    theme::SEMANTIC_WARNING
-                } else {
-                    theme::SEMANTIC_SUCCESS
-                },
+                if state.preset_dirty { tr(lang, "Apply*") } else { tr(lang, "Apply") },
+                if state.preset_dirty { pal.warning } else { pal.success },
+                ctrl_well,
+                pal.text_primary,
                 state.hover_id == HitId::BtnPresetApply,
                 state.pressed_id == HitId::BtnPresetApply,
             );
+
+            // 3 Visual Preset Quick-Tiles below dedicated selector bar
+            let tile_y = row3_y + 67;
+            let tile_h = 46;
+            let tile_gap = 8;
+            let tile_w = (left_w - 24 - tile_gap * 2) / 3; // 135px
+            let tiles = [
+                (
+                    HitId::PresetQuickAuto,
+                    tr(lang, "Auto-Tune"),
+                    tr(lang, "(Smart Balanced)"),
+                    state.selected_preset == crate::ops::PresetChoice::SmartBalanced,
+                    0u8,
+                ),
+                (
+                    HitId::PresetQuickBalanced,
+                    tr(lang, "Balanced"),
+                    "(Series X 2K)",
+                    state.selected_preset == crate::ops::PresetChoice::SeriesXBalanced,
+                    1u8,
+                ),
+                (
+                    HitId::PresetQuickPerf,
+                    tr(lang, "Performance"),
+                    "(Max FPS)",
+                    state.selected_preset == crate::ops::PresetChoice::MaxFpsSeriesS,
+                    2u8,
+                ),
+            ];
+            for (i, (hit, title, sub, active, icon_kind)) in tiles.iter().enumerate() {
+                let tx = cx + 12 + i as i32 * (tile_w + tile_gap);
+                let trc = UiRect::new(tx, tile_y, tile_w, tile_h);
+                state.hit_rects.push((trc, *hit));
+                let hov = state.hover_id == *hit;
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                    if pal.is_plush {
+                        if *active {
+                            fill_plush_pillow(
+                                &mut c,
+                                trc,
+                                theme::RADIUS_CONTROL,
+                                Rgba::new(34, 96, 212, 255),
+                                Rgba::new(16, 56, 146, 255),
+                                Rgba::new(112, 186, 255, 240),
+                                76,
+                                false,
+                            );
+                        } else {
+                            fill_plush_pillow(
+                                &mut c,
+                                trc,
+                                theme::RADIUS_CONTROL,
+                                if hov { Rgba::new(36, 58, 98, 255) } else { Rgba::new(28, 48, 84, 255) },
+                                Rgba::new(18, 32, 60, 255),
+                                if hov { pal.border_strong } else { Rgba::new(72, 102, 152, 190) },
+                                46,
+                                false,
+                            );
+                        }
+                    } else {
+                        c.fill_rounded_rect(
+                            trc.x,
+                            trc.y,
+                            trc.w,
+                            trc.h,
+                            theme::RADIUS_CONTROL,
+                            if *active {
+                                with_alpha(pal.cta_mid, 52)
+                            } else if hov {
+                                pal.card_alt
+                            } else {
+                                pal.well_bg
+                            },
+                        );
+                        c.stroke_rounded_rect(
+                            trc.x,
+                            trc.y,
+                            trc.w,
+                            trc.h,
+                            theme::RADIUS_CONTROL,
+                            if *active {
+                                pal.accent_2
+                            } else if hov {
+                                pal.border_strong
+                            } else {
+                                pal.border
+                            },
+                        );
+                    }
+                    let icx = trc.x + 16;
+                    let icy = trc.y + trc.h / 2;
+                    let icol = if *active { pal.text_primary } else { pal.text_secondary };
+                    match icon_kind {
+                        0 => draw_icon_bolt(&mut c, icx, icy, icol),
+                        1 => draw_icon_scales(&mut c, icx, icy, icol),
+                        _ => draw_icon_rocket(&mut c, icx, icy, icol),
+                    }
+                }
+                self.draw_text_ellipsis(
+                    trc.x + 28,
+                    trc.y + 8,
+                    trc.x + trc.w - 6,
+                    FontRole::UiBold,
+                    11,
+                    title,
+                    pal.text_primary,
+                );
+                self.draw_text_ellipsis(
+                    trc.x + 28,
+                    trc.y + 24,
+                    trc.x + trc.w - 6,
+                    FontRole::UiReg,
+                    9,
+                    sub,
+                    if *active { pal.text_primary } else { pal.text_muted },
+                );
+            }
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                draw_icon_info(&mut c, cx + 18, row3_y + 124, pal.text_muted);
+            }
             let summary = i18n_setup::preset_summary(lang, state.selected_preset);
-            let sum_px = if self.measure(FontRole::UiReg, 11, summary) > left_w - 28 {
-                10
-            } else {
-                11
-            };
-            self.draw_text(
-                cx + 14,
-                row3_y + 74,
+            self.draw_text_ellipsis(
+                cx + 28,
+                row3_y + 118,
                 cx + left_w - 12,
                 FontRole::UiReg,
-                sum_px,
+                10,
                 summary,
-                theme::TEXT_MUTED,
+                pal.text_muted,
             );
         }
 
-        // Right: Direct Game Launcher Card (Series X / Series S)
+        // Right Card: Direct Launch (Deep Midnight Navy Plush Pillow in Monster Plush)
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                right_x,
-                row3_y,
-                right_w,
-                row3_h,
-                theme::RADIUS_CARD,
-                theme::SURFACE_CARD,
-            );
-            c.stroke_rounded_rect(
-                right_x,
-                row3_y,
-                right_w,
-                row3_h,
-                theme::RADIUS_CARD,
-                theme::BORDER_SUBTLE,
-            );
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(right_x, row3_y, right_w, row3_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    pal.border,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(right_x, row3_y, right_w, row3_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(right_x, row3_y, right_w, row3_h, theme::RADIUS_CARD, pal.border);
+            }
+            draw_icon_rocket(&mut c, right_x + 18, row3_y + 16, pal.text_secondary);
         }
         self.draw_text(
-            right_x + 14,
-            row3_y + 11,
-            right_x + right_w - 14,
+            right_x + 30,
+            row3_y + 10,
+            right_x + right_w - 12,
             FontRole::MonoBold,
             11,
             tr(lang, "DIRECT LAUNCH"),
-            theme::TEXT_MUTED,
+            pal.text_primary,
         );
-        let lx_rc = UiRect::new(right_x + 12, row3_y + 34, (right_w - 30) / 2, 32);
-        let ls_rc = UiRect::new(lx_rc.x + lx_rc.w + 6, row3_y + 34, (right_w - 30) / 2, 32);
+        let lx_w = (right_w - 30) / 2;
+        let lx_rc = UiRect::new(right_x + 12, row3_y + 46, lx_w, 46);
+        let ls_rc = UiRect::new(lx_rc.x + lx_w + 6, row3_y + 46, lx_w, 46);
         state.hit_rects.push((lx_rc, HitId::BtnLaunchX));
         state.hit_rects.push((ls_rc, HitId::BtnLaunchS));
-        self.draw_glass_button(
-            lx_rc,
-            "▶ Series X",
-            if state.path_valid {
-                theme::ACCENT_CYAN
-            } else {
-                theme::TEXT_MUTED
-            },
-            state.hover_id == HitId::BtnLaunchX,
-            state.pressed_id == HitId::BtnLaunchX,
-        );
-        self.draw_glass_button(
-            ls_rc,
-            "▶ Series S",
-            if state.path_valid {
-                theme::ACCENT_MAGENTA
-            } else {
-                theme::TEXT_MUTED
-            },
-            state.hover_id == HitId::BtnLaunchS,
-            state.pressed_id == HitId::BtnLaunchS,
-        );
+        let (l_lbl, r_lbl, l_hint) = if state.is_vodka() {
+            (
+                tr(lang, "▶ VODKA App"),
+                tr(lang, "▶ Direct Play"),
+                tr(lang, "Or run vodka-launcher.exe"),
+            )
+        } else {
+            (
+                "▶ Series X",
+                "▶ Series S",
+                tr(lang, "Or use series-x / s.cmd"),
+            )
+        };
+        if pal.is_plush {
+            // Left button: Rich glossy magenta-purple pillow; Right button: Deep navy pillow
+            self.draw_plush_action_button(
+                lx_rc,
+                l_lbl,
+                Rgba::new(112, 40, 142, 255),
+                Rgba::new(66, 20, 92, 255),
+                Rgba::new(192, 114, 232, 215),
+                state.hover_id == HitId::BtnLaunchX,
+                state.pressed_id == HitId::BtnLaunchX,
+            );
+            self.draw_plush_action_button(
+                ls_rc,
+                r_lbl,
+                Rgba::new(26, 52, 102, 255),
+                Rgba::new(14, 30, 64, 255),
+                Rgba::new(82, 134, 212, 205),
+                state.hover_id == HitId::BtnLaunchS,
+                state.pressed_id == HitId::BtnLaunchS,
+            );
+        } else {
+            self.draw_themed_button(
+                lx_rc,
+                l_lbl,
+                if state.path_valid { pal.accent_2 } else { pal.text_muted },
+                pal.card_alt,
+                pal.text_primary,
+                state.hover_id == HitId::BtnLaunchX,
+                state.pressed_id == HitId::BtnLaunchX,
+            );
+            self.draw_themed_button(
+                ls_rc,
+                r_lbl,
+                if state.path_valid { pal.accent_3 } else { pal.text_muted },
+                pal.well_bg,
+                pal.text_primary,
+                state.hover_id == HitId::BtnLaunchS,
+                state.pressed_id == HitId::BtnLaunchS,
+            );
+        }
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            draw_icon_info(&mut c, right_x + 16, row3_y + 120, pal.text_muted);
+        }
         self.draw_text(
-            right_x + 14,
-            row3_y + 74,
-            right_x + right_w - 12,
+            right_x + 28,
+            row3_y + 114,
+            right_x + right_w - 10,
             FontRole::UiReg,
-            11,
-            tr(lang, "Or use series-x / s.cmd"),
-            theme::TEXT_MUTED,
+            10,
+            l_hint,
+            pal.text_muted,
         );
 
         // =========================================================================
-        // 4. PRIMARY ACTION & DEDICATED DOWNLOAD PROGRESS DOCK (y = 438..540)
+        // 5. FULL-WIDTH PRIMARY ACTION CTA & DLSS 5 / FSR SHIELD BAR (y = 472..590)
         // =========================================================================
-        let dock_y = 438;
+        let dock_y = 472;
         if state.download.active {
-            let dock_h = 84;
+            let dock_h = 90;
             let frac = state.dl_progress_t.clamp(0.0, 1.0);
             let pct = (frac * 100.0).round() as u32;
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(cx, dock_y, cw, dock_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-                c.stroke_rounded_rect(
-                    cx,
-                    dock_y,
-                    cw,
-                    dock_h,
-                    theme::RADIUS_CARD,
-                    with_alpha(theme::ACCENT_CYAN, 115),
-                );
+                if pal.is_plush {
+                    fill_plush_pillow(
+                        &mut c,
+                        UiRect::new(cx, dock_y, cw, dock_h),
+                        theme::RADIUS_CARD,
+                        Rgba::new(24, 46, 86, 255),
+                        Rgba::new(14, 28, 56, 255),
+                        pal.border_strong,
+                        50,
+                        true,
+                    );
+                } else {
+                    c.fill_rounded_rect(cx, dock_y, cw, dock_h, theme::RADIUS_CARD, pal.card_bg);
+                    c.stroke_rounded_rect(cx, dock_y, cw, dock_h, theme::RADIUS_CARD, pal.border_strong);
+                }
                 let pulse = 0.65 + 0.35 * (state.anim_clock * 5.0).sin();
-                c.fill_circle_aa(
-                    (cx + 22) as f32,
-                    (dock_y + 22) as f32,
-                    4.0,
-                    scale_alpha(theme::ACCENT_CYAN, pulse),
-                );
-                // Full-width gradient progress track (8px high)
+                c.fill_circle_aa((cx + 22) as f32, (dock_y + 22) as f32, 4.0, scale_alpha(pal.accent_2, pulse));
                 let bx = cx + 16;
-                let by = dock_y + 40;
+                let by = dock_y + 42;
                 let bw = cw - 32;
-                c.fill_rounded_rect(bx, by, bw, 8, 4, theme::SURFACE_WELL);
+                c.fill_rounded_rect(bx, by, bw, 9, 4, pal.well_bg);
                 let fill_w = ((bw as f32) * frac).round() as i32;
                 if fill_w >= 4 {
-                    c.fill_rounded_h_gradient_3(
-                        bx,
-                        by,
-                        fill_w,
-                        8,
-                        4,
-                        theme::ACCENT_CYAN,
-                        theme::ACCENT_VIOLET,
-                        theme::ACCENT_MAGENTA,
-                    );
+                    c.fill_rounded_h_gradient_3(bx, by, fill_w, 9, 4, pal.cta_left, pal.cta_mid, pal.cta_right);
                 }
             }
             let dl_kind = state.download.kind;
@@ -1556,11 +2424,7 @@ impl LauncherRenderer {
             let is_amdnr_dl = dl_kind == crate::ui_state::DownloadKind::AmdnrLauncher;
             let is_self_upd = dl_kind == crate::ui_state::DownloadKind::M0SelfUpdate;
             let stage_title: String = if is_self_upd {
-                let tag = if state.self_update_tag.is_empty() {
-                    "latest"
-                } else {
-                    state.self_update_tag.as_str()
-                };
+                let tag = if state.self_update_tag.is_empty() { "latest" } else { state.self_update_tag.as_str() };
                 i18n_setup::fmt_self_upd_stage(lang, &state.download.stage, tag)
             } else if is_amdnr_dl {
                 if state.download.stage.eq_ignore_ascii_case("Verifying") {
@@ -1581,30 +2445,14 @@ impl LauncherRenderer {
             } else {
                 tr(lang, "Downloading Official NeuralScreen v2.7.0 (DLSS 5)...").to_owned()
             };
-            self.draw_text(
-                cx + 34,
-                dock_y + 13,
-                cx + cw - 70,
-                FontRole::UiBold,
-                13,
-                &stage_title,
-                theme::TEXT_PRIMARY,
-            );
+            self.draw_text(cx + 34, dock_y + 14, cx + cw - 74, FontRole::UiBold, 13, &stage_title, pal.text_primary);
             let pct_s = format!("{pct}%");
-            self.draw_text_right(
-                cx + cw - 16,
-                dock_y + 13,
-                cx + cw - 90,
-                FontRole::MonoBold,
-                14,
-                &pct_s,
-                theme::ACCENT_CYAN,
-            );
+            self.draw_text_right(cx + cw - 16, dock_y + 14, cx + cw - 90, FontRole::MonoBold, 14, &pct_s, pal.accent_2);
             let done_mb = state.download.done_bytes as f64 / (1024.0 * 1024.0);
             let tot_mb = if state.download.total_bytes > 0 {
                 state.download.total_bytes as f64 / (1024.0 * 1024.0)
             } else if is_self_upd {
-                7.2
+                9.0
             } else if is_amdnr_dl {
                 75.7
             } else if is_fsr_dl {
@@ -1613,48 +2461,18 @@ impl LauncherRenderer {
                 218.7
             };
             let mb_txt = format!("{done_mb:.1} / {tot_mb:.1} MB");
-            self.draw_text(
-                cx + 16,
-                dock_y + 57,
-                cx + 260,
-                FontRole::MonoReg,
-                12,
-                &mb_txt,
-                theme::TEXT_SECONDARY,
-            );
-            let rate_txt = if is_self_upd && state.download.stage.eq_ignore_ascii_case("Applying") {
-                tr(lang, "Atomic Swap  •  Relaunching Updated M0 Setup...").to_owned()
-            } else if is_self_upd && state.download.stage.eq_ignore_ascii_case("Verifying") {
-                tr(lang, "Checking SHA256SUMS.txt  •  PE Marker Guard").to_owned()
-            } else if is_amdnr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
-                tr(lang, "Checking Pinned SHA-256  •  3zwr1/AMD-NR---OptiScaler").to_owned()
-            } else if is_fsr_dl && state.download.stage.eq_ignore_ascii_case("Verifying") {
-                tr(lang, "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\").to_owned()
-            } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                tr(lang, "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0").to_owned()
-            } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
-                tr(lang, "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\").to_owned()
-            } else if state.download.speed_mbps > 0.05 {
+            self.draw_text(cx + 16, dock_y + 62, cx + 260, FontRole::MonoReg, 12, &mb_txt, pal.text_secondary);
+            let rate_txt = if state.download.speed_mbps > 0.05 {
                 i18n_setup::fmt_download_speed(lang, state.download.speed_mbps, state.download.eta_secs)
             } else {
                 tr(lang, "Connecting to GitHub CDN...").to_owned()
             };
-            self.draw_text_right(
-                cx + cw - 16,
-                dock_y + 57,
-                cx + 230,
-                FontRole::MonoReg,
-                12,
-                &rate_txt,
-                theme::TEXT_MUTED,
-            );
+            self.draw_text_right(cx + cw - 16, dock_y + 62, cx + 230, FontRole::MonoReg, 12, &rate_txt, pal.text_muted);
         } else {
-            let pri_w = 368;
-            let pri_rc = UiRect::new(cx, dock_y, pri_w, 48);
-            let dl_rc = UiRect::new(cx + pri_w + 12, dock_y, cw - pri_w - 12, 48);
+            // Monster Plush CTA is slightly taller (60px) to cradle the grinning monster mouth & lower plush lip
+            let pri_h = if pal.is_plush { 60 } else { 50 };
+            let pri_rc = UiRect::new(cx, dock_y, cw, pri_h);
             state.hit_rects.push((pri_rc, HitId::BtnInstallPrimary));
-            state.hit_rects.push((dl_rc, HitId::BtnDlss5));
-
             let pri_hov = state.hover_id == HitId::BtnInstallPrimary;
             let pri_prs = state.pressed_id == HitId::BtnInstallPrimary;
             let pri_label = if state.mod_menu_only {
@@ -1663,6 +2481,12 @@ impl LauncherRenderer {
                 } else {
                     tr(lang, "INSTALL F4 MOD MENU ONLY")
                 }
+            } else if state.is_vodka() {
+                if state.already_installed {
+                    tr(lang, "UPDATE M0 FOR VODKA")
+                } else {
+                    tr(lang, "INSTALL M0 FOR VODKA")
+                }
             } else if state.already_installed {
                 tr(lang, "UPDATE M0 MOD MENU")
             } else {
@@ -1670,182 +2494,317 @@ impl LauncherRenderer {
             };
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                let bright = if pri_prs { 0.85 } else if pri_hov { 1.0 } else { 0.92 };
-                c.fill_rounded_h_gradient_3(
-                    pri_rc.x,
-                    pri_rc.y,
-                    pri_rc.w,
-                    pri_rc.h,
-                    theme::RADIUS_CONTROL,
-                    scale_alpha(theme::ACCENT_CYAN, bright),
-                    scale_alpha(theme::ACCENT_VIOLET, bright),
-                    scale_alpha(theme::ACCENT_MAGENTA, bright),
-                );
-                if pri_hov {
+                if pal.is_plush {
+                    // Lush purple-lavender fur tufts framing the entire primary CTA
+                    draw_fur_trim(
+                        &mut c,
+                        pri_rc,
+                        Rgba::new(118, 72, 168, 235),
+                        Rgba::new(224, 194, 248, 205),
+                        73,
+                    );
+                    let top_c = if pri_prs {
+                        Rgba::new(26, 70, 154, 255)
+                    } else if pri_hov {
+                        Rgba::new(42, 106, 218, 255)
+                    } else {
+                        Rgba::new(34, 90, 194, 255)
+                    };
+                    let bot_c = if pri_prs {
+                        Rgba::new(14, 40, 100, 255)
+                    } else {
+                        Rgba::new(18, 48, 118, 255)
+                    };
+                    fill_plush_pillow(
+                        &mut c,
+                        pri_rc,
+                        10,
+                        top_c,
+                        bot_c,
+                        Rgba::new(112, 178, 255, if pri_hov { 235 } else { 185 }),
+                        74,
+                        true,
+                    );
+                    // Signature Monster Mouth slit & ivory fangs integrated into the lower CTA lip!
+                    draw_monster_teeth(&mut c, pri_rc, cx + cw / 2, pri_rc.y + pri_rc.h - 14);
+                } else {
+                    c.draw_soft_shadow(pri_rc.x, pri_rc.y, pri_rc.w, pri_rc.h, theme::RADIUS_CONTROL, 65);
+                    let bright = if pri_prs { 0.86 } else if pri_hov { 1.0 } else { 0.94 };
+                    c.fill_rounded_h_gradient_3(
+                        pri_rc.x,
+                        pri_rc.y,
+                        pri_rc.w,
+                        pri_rc.h,
+                        theme::RADIUS_CONTROL,
+                        scale_alpha(pal.cta_left, bright),
+                        scale_alpha(pal.cta_mid, bright),
+                        scale_alpha(pal.cta_right, bright),
+                    );
                     c.stroke_rounded_rect(
                         pri_rc.x,
                         pri_rc.y,
                         pri_rc.w,
                         pri_rc.h,
                         theme::RADIUS_CONTROL,
-                        Rgba::new(255, 255, 255, 130),
+                        Rgba::new(255, 255, 255, if pri_hov { 145 } else { 52 }),
                     );
                 }
             }
-            let plw = self.measure(FontRole::Title, 15, pri_label);
+            let plw = self.measure(FontRole::Title, 17, pri_label);
+            let txt_x = pri_rc.x + ((pri_rc.w - plw) / 2).max(28);
+            let txt_y = if pal.is_plush { pri_rc.y + 12 } else { pri_rc.y + 15 };
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                draw_icon_download(&mut c, txt_x - 22, txt_y + 2, Rgba::new(255, 255, 255, 240));
+            }
             self.draw_text(
-                pri_rc.x + ((pri_rc.w - plw) / 2).max(8),
-                pri_rc.y + 15,
-                pri_rc.x + pri_rc.w - 8,
+                txt_x,
+                txt_y,
+                pri_rc.x + pri_rc.w - 38,
                 FontRole::Title,
-                15,
+                17,
                 pri_label,
                 Rgba::new(255, 255, 255, 255),
             );
+            self.draw_text_right(
+                pri_rc.x + pri_rc.w - 18,
+                txt_y,
+                pri_rc.x + pri_rc.w - 40,
+                FontRole::Title,
+                16,
+                "›",
+                Rgba::new(255, 255, 255, 210),
+            );
 
-            let (dl_lbl, dl_accent, foot_hint) = if state.hw.is_nvidia {
-                let (lbl, col) = if state.dlss5_ready {
-                    (tr(lang, "✓ DLSS 5 Ready"), theme::SEMANTIC_SUCCESS)
-                } else {
-                    (tr(lang, "Download DLSS 5"), theme::ACCENT_CYAN)
-                };
-                (
-                    lbl,
-                    col,
-                    tr(
-                        lang,
-                        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder.",
-                    ),
-                )
-            } else {
-                let (lbl, col) = if state.fsr_latest_ready {
-                    (tr(lang, "✓ FSR 4.1.2 Ready"), theme::SEMANTIC_SUCCESS)
-                } else {
-                    (tr(lang, "Download FSR 4.1.2"), theme::ACCENT_CYAN)
-                };
-                let hint = if state.amd_nr_backend.is_installed() {
-                    tr(
-                        lang,
-                        "AMD DLSS 5 detected! Coexists cleanly with M0. See Settings for AMDNR 0.3.5.8 / AMDLSS5 / NeuralHub.",
+            // Clear Clickable Status & Download Action Bar (DLSS 5 for NVIDIA / FSR + AMDNR for AMD)
+            let dl_y = if pal.is_plush { dock_y + 74 } else { dock_y + 62 };
+            let dl_rc = UiRect::new(cx, dl_y, cw, 34);
+            state.hit_rects.push((dl_rc, HitId::BtnDlss5));
+            let dl_hov = state.hover_id == HitId::BtnDlss5;
+
+            let (shield_txt, badge_opt, bar_col, is_ready): (&str, Option<&str>, Rgba, bool) =
+                if let Some((ref msg, ok, _)) = state.status_banner {
+                    (msg.as_str(), None, if ok { pal.success } else { pal.danger }, ok)
+                } else if state.mod_menu_only {
+                    (
+                        tr(lang, "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini)."),
+                        Some(tr(lang, "F4-Only")),
+                        pal.accent_2,
+                        false,
                     )
-                } else {
-                    tr(
-                        lang,
-                        "1-click installs FSR 4.1.2 + FG 4.0.2 (RX 9000/7000/6000). See Settings for AMDNR 0.3.5.8 & AMDLSS5.",
-                    )
-                };
-                (lbl, col, hint)
-            };
-            self.draw_glass_button(
-                dl_rc,
-                dl_lbl,
-                dl_accent,
-                state.hover_id == HitId::BtnDlss5,
-                state.pressed_id == HitId::BtnDlss5,
-            );
-            let (caption_txt, caption_col) = if let Some((ref msg, ok, _)) = state.status_banner {
-                (
-                    msg.as_str(),
-                    if ok {
-                        theme::SEMANTIC_SUCCESS
+                } else if state.hw.is_nvidia {
+                    if state.dlss5_ready {
+                        (
+                            tr(lang, "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)"),
+                            Some(tr(lang, "✓ DLSS 5 Installed")),
+                            pal.success,
+                            true,
+                        )
                     } else {
-                        theme::SEMANTIC_DANGER
-                    },
-                )
-            } else if state.mod_menu_only {
-                (
-                    tr(
-                        lang,
-                        "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini).",
-                    ),
-                    theme::ACCENT_CYAN,
-                )
-            } else {
-                (foot_hint, theme::TEXT_MUTED)
-            };
-            self.draw_text(
-                cx + 2,
-                dock_y + 58,
-                cx + cw - 2,
-                FontRole::UiReg,
+                        (
+                            tr(lang, "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)"),
+                            Some(tr(lang, "↓ Click to Download")),
+                            pal.accent_2,
+                            false,
+                        )
+                    }
+                } else if state.fsr_latest_ready && state.amd_nr_backend.is_installed() {
+                    (
+                        tr(lang, "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified"),
+                        Some(tr(lang, "✓ Installed")),
+                        pal.success,
+                        true,
+                    )
+                } else if state.fsr_latest_ready {
+                    (
+                        tr(lang, "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)  •  Ready (See Settings for AMDNR)"),
+                        Some(tr(lang, "✓ FSR Installed")),
+                        pal.success,
+                        true,
+                    )
+                } else if state.amd_nr_backend.is_installed() {
+                    (
+                        tr(lang, "AMD DLSS 5 (AMDNR) Ready  •  Optional AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)"),
+                        Some(tr(lang, "↓ Click to Install FSR")),
+                        pal.accent_2,
+                        false,
+                    )
+                } else {
+                    (
+                        tr(lang, "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  Not Installed"),
+                        Some(tr(lang, "↓ Click to Install")),
+                        pal.accent_2,
+                        false,
+                    )
+                };
+
+            let badge_w = badge_opt
+                .map(|b| (self.measure(FontRole::MonoBold, 10, b) + 22).clamp(90, 176))
+                .unwrap_or(0);
+            let badge_rc = UiRect::new(dl_rc.x + dl_rc.w - badge_w - 8, dl_rc.y + 6, badge_w, 22);
+
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                if pal.is_plush {
+                    let top_c = if is_ready {
+                        Rgba::new(16, 46, 54, 245)
+                    } else if dl_hov {
+                        Rgba::new(28, 54, 104, 248)
+                    } else {
+                        Rgba::new(18, 36, 70, 245)
+                    };
+                    let bot_c = if is_ready {
+                        Rgba::new(10, 30, 38, 248)
+                    } else {
+                        Rgba::new(12, 24, 48, 248)
+                    };
+                    fill_plush_pillow(
+                        &mut c,
+                        dl_rc,
+                        theme::RADIUS_CONTROL,
+                        top_c,
+                        bot_c,
+                        with_alpha(bar_col, if dl_hov { 225 } else { 130 }),
+                        46,
+                        false,
+                    );
+                } else {
+                    let bg = if is_ready {
+                        lerp_rgba(pal.card_bg, pal.success, if dl_hov { 0.16 } else { 0.10 })
+                    } else if dl_hov {
+                        with_alpha(bar_col, 32)
+                    } else {
+                        pal.card_bg
+                    };
+                    c.fill_rounded_rect(dl_rc.x, dl_rc.y, dl_rc.w, dl_rc.h, theme::RADIUS_CONTROL, bg);
+                    c.stroke_rounded_rect(
+                        dl_rc.x,
+                        dl_rc.y,
+                        dl_rc.w,
+                        dl_rc.h,
+                        theme::RADIUS_CONTROL,
+                        with_alpha(bar_col, if dl_hov { 215 } else if is_ready { 145 } else { 95 }),
+                    );
+                }
+                draw_icon_shield(&mut c, dl_rc.x + 12, dl_rc.y + 9, bar_col);
+                if badge_opt.is_some() {
+                    let p_bg = if is_ready {
+                        with_alpha(pal.success, 44)
+                    } else if dl_hov {
+                        with_alpha(bar_col, 72)
+                    } else {
+                        with_alpha(bar_col, 42)
+                    };
+                    c.fill_rounded_rect(badge_rc.x, badge_rc.y, badge_rc.w, badge_rc.h, 7, p_bg);
+                    c.stroke_rounded_rect(
+                        badge_rc.x,
+                        badge_rc.y,
+                        badge_rc.w,
+                        badge_rc.h,
+                        7,
+                        with_alpha(bar_col, if is_ready { 195 } else { 175 }),
+                    );
+                }
+            }
+            let text_max_x = if badge_opt.is_some() { badge_rc.x - 10 } else { dl_rc.x + dl_rc.w - 12 };
+            self.draw_text_ellipsis(
+                dl_rc.x + 34,
+                dl_rc.y + 10,
+                text_max_x,
+                FontRole::UiMed,
                 11,
-                caption_txt,
-                caption_col,
+                shield_txt,
+                if is_ready || state.status_banner.is_some() { pal.text_primary } else { pal.text_secondary },
             );
+            if let Some(b_txt) = badge_opt {
+                let btw = self.measure(FontRole::MonoBold, 10, b_txt);
+                self.draw_text(
+                    badge_rc.x + ((badge_rc.w - btw) / 2).max(5),
+                    badge_rc.y + 5,
+                    badge_rc.x + badge_rc.w - 4,
+                    FontRole::MonoBold,
+                    10,
+                    b_txt,
+                    bar_col,
+                );
+            }
         }
     }
 
-    fn draw_standalone(&mut self, state: &mut LauncherState) {
+    fn draw_standalone(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
-        let cw = CONTENT_W - pad * 2; // 576px
+        let cw = CONTENT_W - pad * 2; // 684px
 
         self.draw_text(
             cx,
-            64,
+            56,
             cx + cw,
             FontRole::Title,
-            18,
-            if state.standalone_only {
-                tr(lang, "Universal GTA VI Trainer Injector")
+            22,
+            if state.is_standalone_only() {
+                tr(lang, "M0 Trainer-Only Injector (All PC Ports)")
             } else {
-                tr(lang, "Standalone Universal Injector")
+                tr(lang, "Trainer-Only Universal Injector")
             },
-            theme::TEXT_PRIMARY,
+            pal.text_primary,
         );
         self.draw_text(
             cx,
-            89,
+            84,
             cx + cw,
             FontRole::UiReg,
             12,
             tr(
                 lang,
-                "Live-inject [F4] Mod Menu into Victory, Foxhunter, Darner, Vodka, Larp & any GTA VI PC port.",
+                "Inject [F4] Trainer & Picture Settings into Darner, Victory, Foxhunter, Vodka, Larp & any port (no Booster).",
             ),
-            theme::TEXT_MUTED,
+            pal.text_secondary,
         );
 
-        // =========================================================================
-        // 1. LIVE TARGET PROCESS SCANNER CARD (y = 112..294, h = 182)
-        // =========================================================================
-        let proc_y = 112;
-        let proc_h = 182;
+        // 1. Live Target Process Scanner Card (y = 114..310, h = 196)
+        let proc_y = 114;
+        let proc_h = 196;
         let has_target = !state.standalone_procs.is_empty();
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, proc_y, cw, proc_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(
-                cx,
-                proc_y,
-                cw,
-                proc_h,
-                theme::RADIUS_CARD,
-                if has_target {
-                    with_alpha(theme::ACCENT_CYAN, 115)
-                } else {
-                    theme::BORDER_SUBTLE
-                },
-            );
-            c.fill_rect(cx + 14, proc_y + 142, cw - 28, 1, theme::BORDER_SUBTLE);
+            let brd = if has_target { with_alpha(pal.accent_2, 150) } else { pal.border };
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(cx, proc_y, cw, proc_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    brd,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(cx, proc_y, cw, proc_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(cx, proc_y, cw, proc_h, theme::RADIUS_CARD, brd);
+            }
+            c.fill_rect(cx + 14, proc_y + 154, cw - 28, 1, with_alpha(pal.border, 120));
         }
 
         self.draw_text(
             cx + 16,
             proc_y + 12,
-            cx + 310,
+            cx + 380,
             FontRole::MonoBold,
             11,
             tr(lang, "TARGET PROCESS  •  ALL GTA VI PC PORTS"),
-            theme::TEXT_MUTED,
+            pal.text_muted,
         );
-        let scan_rc = UiRect::new(cx + cw - 86, proc_y + 7, 72, 22);
+        let scan_rc = UiRect::new(cx + cw - 92, proc_y + 7, 78, 22);
         state.hit_rects.push((scan_rc, HitId::BtnScanProcesses));
-        self.draw_glass_button(
+        self.draw_themed_button(
             scan_rc,
             tr(lang, "Refresh"),
-            theme::ACCENT_CYAN,
+            pal.accent_2,
+            pal.well_bg,
+            pal.text_primary,
             state.hover_id == HitId::BtnScanProcesses,
             state.pressed_id == HitId::BtnScanProcesses,
         );
@@ -1857,90 +2816,63 @@ impl LauncherRenderer {
         self.draw_text_right(
             scan_rc.x - 10,
             proc_y + 12,
-            cx + 270,
+            cx + 300,
             FontRole::MonoBold,
             11,
             &status_txt,
-            if has_target {
-                theme::SEMANTIC_SUCCESS
-            } else {
-                theme::SEMANTIC_WARNING
-            },
+            if has_target { pal.success } else { pal.warning },
         );
 
-        let list_y = proc_y + 36;
+        let list_y = proc_y + 38;
         if state.standalone_procs.is_empty() {
-            let empty_rc = UiRect::new(cx + 14, list_y + 6, cw - 28, 86);
+            let empty_rc = UiRect::new(cx + 14, list_y + 6, cw - 28, 96);
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(
-                    empty_rc.x,
-                    empty_rc.y,
-                    empty_rc.w,
-                    empty_rc.h,
-                    theme::RADIUS_CONTROL,
-                    theme::SURFACE_WELL,
-                );
-                c.stroke_rounded_rect(
-                    empty_rc.x,
-                    empty_rc.y,
-                    empty_rc.w,
-                    empty_rc.h,
-                    theme::RADIUS_CONTROL,
-                    theme::BORDER_SUBTLE,
-                );
+                c.fill_rounded_rect(empty_rc.x, empty_rc.y, empty_rc.w, empty_rc.h, theme::RADIUS_CONTROL, pal.well_bg);
+                c.stroke_rounded_rect(empty_rc.x, empty_rc.y, empty_rc.w, empty_rc.h, theme::RADIUS_CONTROL, pal.border);
             }
-            let l1 = tr(
-                lang,
-                "Launch Victory, Foxhunter, Darner, Vodka, Larp, or any GTA VI PC port...",
-            );
+            let l1 = tr(lang, "Launch Victory, Foxhunter, Darner, Vodka, Larp, or any GTA VI PC port...");
             let w1 = self.measure(FontRole::UiBold, 13, l1);
             self.draw_text(
                 empty_rc.x + ((empty_rc.w - w1) / 2).max(12),
-                empty_rc.y + 22,
+                empty_rc.y + 26,
                 empty_rc.x + empty_rc.w - 12,
                 FontRole::UiBold,
                 13,
                 l1,
-                theme::TEXT_SECONDARY,
+                pal.text_secondary,
             );
-            let l2 = tr(
-                lang,
-                "Auto-detects any running port every 1.5s — or turn on Show All DX12 Apps below.",
-            );
+            let l2 = tr(lang, "Auto-detects any running port every 1.5s — or turn on Show All DX12 Apps below.");
             let w2 = self.measure(FontRole::UiReg, 11, l2);
             self.draw_text(
                 empty_rc.x + ((empty_rc.w - w2) / 2).max(12),
-                empty_rc.y + 48,
+                empty_rc.y + 54,
                 empty_rc.x + empty_rc.w - 12,
                 FontRole::UiReg,
                 11,
                 l2,
-                theme::TEXT_MUTED,
+                pal.text_muted,
             );
         } else {
             let row_hits = [HitId::ProcRow0, HitId::ProcRow1, HitId::ProcRow2];
-            let sel_pid = state
-                .selected_target()
-                .map(|t| t.pid)
-                .unwrap_or(0);
+            let sel_pid = state.selected_target().map(|t| t.pid).unwrap_or(0);
             let visible: Vec<_> = state.standalone_procs.iter().take(3).cloned().collect();
             for (idx, proc_info) in visible.iter().enumerate() {
-                let ry = list_y + idx as i32 * 34;
-                let row_rc = UiRect::new(cx + 14, ry, cw - 28, 30);
+                let ry = list_y + idx as i32 * 36;
+                let row_rc = UiRect::new(cx + 14, ry, cw - 28, 32);
                 let hit = row_hits[idx];
                 state.hit_rects.push((row_rc, hit));
                 let selected = proc_info.pid == sel_pid;
                 let hovered = state.hover_id == hit;
                 let tag_col = match proc_info.port_tag {
-                    "VICTORY" => theme::SEMANTIC_WARNING,
+                    "VICTORY" => pal.warning,
                     "FOXHUNTER" => Rgba::new(251, 146, 60, 255),
-                    "DARNER" => theme::ACCENT_CYAN,
+                    "DARNER" => pal.accent_2,
                     "VODKA" => Rgba::new(56, 189, 248, 255),
-                    "LARP" => theme::ACCENT_VIOLET,
-                    "CLANCY" => theme::SEMANTIC_SUCCESS,
-                    "GTA VI" | "GTA VI PORT" => theme::ACCENT_MAGENTA,
-                    _ => theme::TEXT_SECONDARY,
+                    "LARP" => pal.accent_2,
+                    "CLANCY" => pal.success,
+                    "GTA VI" | "GTA VI PORT" => pal.accent_3,
+                    _ => pal.text_secondary,
                 };
                 {
                     let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -1951,11 +2883,11 @@ impl LauncherRenderer {
                         row_rc.h,
                         theme::RADIUS_CONTROL,
                         if selected {
-                            with_alpha(theme::ACCENT_CYAN, 24)
+                            with_alpha(pal.accent, 34)
                         } else if hovered {
-                            Rgba::new(26, 32, 48, 255)
+                            pal.card_alt
                         } else {
-                            theme::SURFACE_WELL
+                            pal.well_bg
                         },
                     );
                     c.stroke_rounded_rect(
@@ -1965,280 +2897,149 @@ impl LauncherRenderer {
                         row_rc.h,
                         theme::RADIUS_CONTROL,
                         if selected {
-                            with_alpha(theme::ACCENT_CYAN, 160)
+                            pal.accent_2
                         } else if hovered {
-                            theme::BORDER_MEDIUM
+                            pal.border_strong
                         } else {
-                            theme::BORDER_SUBTLE
+                            pal.border
                         },
                     );
                     c.fill_circle_aa(
                         (row_rc.x + 14) as f32,
-                        (row_rc.y + 15) as f32,
+                        (row_rc.y + 16) as f32,
                         3.5,
-                        if selected {
-                            theme::ACCENT_CYAN
-                        } else {
-                            theme::TEXT_MUTED
-                        },
+                        if selected { pal.accent_2 } else { pal.text_muted },
                     );
                 }
                 self.draw_text(
-                    row_rc.x + 26,
-                    row_rc.y + 7,
-                    row_rc.x + 245,
+                    row_rc.x + 28,
+                    row_rc.y + 8,
+                    row_rc.x + 280,
                     FontRole::MonoBold,
                     12,
                     &proc_info.exe_name,
-                    if selected {
-                        theme::TEXT_PRIMARY
-                    } else {
-                        theme::TEXT_SECONDARY
-                    },
+                    if selected { pal.text_primary } else { pal.text_secondary },
                 );
                 let pid_txt = format!("PID {}", proc_info.pid);
-                self.draw_text(
-                    row_rc.x + 252,
-                    row_rc.y + 8,
-                    row_rc.x + 340,
-                    FontRole::MonoReg,
-                    11,
-                    &pid_txt,
-                    theme::TEXT_MUTED,
-                );
-                // Port tag pill
-                let tag_w = (self.measure(FontRole::MonoBold, 10, proc_info.port_tag) + 14).max(52);
-                let tag_x = row_rc.x + 346;
+                self.draw_text(row_rc.x + 290, row_rc.y + 9, row_rc.x + 380, FontRole::MonoReg, 11, &pid_txt, pal.text_muted);
+                let tag_w = (self.measure(FontRole::MonoBold, 10, proc_info.port_tag) + 16).max(58);
+                let tag_x = row_rc.x + 390;
                 {
                     let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                    c.fill_rounded_rect(
-                        tag_x,
-                        row_rc.y + 6,
-                        tag_w,
-                        18,
-                        9,
-                        with_alpha(tag_col, 28),
-                    );
-                    c.stroke_rounded_rect(
-                        tag_x,
-                        row_rc.y + 6,
-                        tag_w,
-                        18,
-                        9,
-                        with_alpha(tag_col, 110),
-                    );
+                    c.fill_rounded_rect(tag_x, row_rc.y + 7, tag_w, 18, 9, with_alpha(tag_col, 30));
+                    c.stroke_rounded_rect(tag_x, row_rc.y + 7, tag_w, 18, 9, with_alpha(tag_col, 120));
                 }
-                self.draw_text(
-                    tag_x + 7,
-                    row_rc.y + 9,
-                    tag_x + tag_w - 4,
-                    FontRole::MonoBold,
-                    10,
-                    proc_info.port_tag,
-                    tag_col,
-                );
+                self.draw_text(tag_x + 8, row_rc.y + 10, tag_x + tag_w - 4, FontRole::MonoBold, 10, proc_info.port_tag, tag_col);
                 let (st_lbl, st_col) = if proc_info.already_injected {
-                    (tr(lang, "✓ INJECTED"), theme::SEMANTIC_SUCCESS)
+                    (tr(lang, "✓ INJECTED"), pal.success)
                 } else if proc_info.access_denied {
-                    (tr(lang, "ADMIN REQ"), theme::SEMANTIC_WARNING)
+                    (tr(lang, "ADMIN REQ"), pal.warning)
                 } else if !proc_info.has_dx12 {
-                    (tr(lang, "STARTING..."), theme::TEXT_MUTED)
+                    (tr(lang, "STARTING..."), pal.text_muted)
                 } else {
-                    (tr(lang, "READY"), theme::ACCENT_CYAN)
+                    (tr(lang, "READY"), pal.accent_2)
                 };
-                self.draw_text_right(
-                    row_rc.x + row_rc.w - 12,
-                    row_rc.y + 8,
-                    tag_x + tag_w + 8,
-                    FontRole::MonoBold,
-                    11,
-                    st_lbl,
-                    st_col,
-                );
+                self.draw_text_right(row_rc.x + row_rc.w - 14, row_rc.y + 9, tag_x + tag_w + 10, FontRole::MonoBold, 11, st_lbl, st_col);
             }
         }
 
-        // Bottom toggle strip inside Card 1 (y = 258..288)
-        let opt_y = proc_y + 149;
-        let auto_rc = UiRect::new(cx + 14, opt_y, 266, 26);
-        let allp_rc = UiRect::new(cx + 296, opt_y, 266, 26);
+        let opt_y = proc_y + 162;
+        let opt_w = (cw - 36) / 2;
+        let auto_rc = UiRect::new(cx + 14, opt_y, opt_w, 26);
+        let allp_rc = UiRect::new(cx + 22 + opt_w, opt_y, opt_w, 26);
         state.hit_rects.push((auto_rc, HitId::ToggleAutoInject));
         state.hit_rects.push((allp_rc, HitId::ToggleShowAllProcs));
         for (rc, hit, lbl, anim_t, on_col) in [
-            (
-                auto_rc,
-                HitId::ToggleAutoInject,
-                tr(lang, "Auto-Inject when game starts"),
-                state.toggle_auto_inj_t,
-                theme::SEMANTIC_SUCCESS,
-            ),
-            (
-                allp_rc,
-                HitId::ToggleShowAllProcs,
-                tr(lang, "Show all running DX12 apps"),
-                state.toggle_all_procs_t,
-                theme::ACCENT_CYAN,
-            ),
+            (auto_rc, HitId::ToggleAutoInject, tr(lang, "Auto-Inject when game starts"), state.toggle_auto_inj_t, pal.success),
+            (allp_rc, HitId::ToggleShowAllProcs, tr(lang, "Show all running DX12 apps"), state.toggle_all_procs_t, pal.accent_2),
         ] {
             if state.hover_id == hit {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 6, Rgba::new(255, 255, 255, 8));
+                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 6, Rgba::new(255, 255, 255, 10));
             }
-            self.draw_text(
-                rc.x + 6,
-                rc.y + 6,
-                rc.x + rc.w - 50,
-                FontRole::UiMed,
-                12,
-                lbl,
-                theme::TEXT_SECONDARY,
-            );
+            self.draw_text(rc.x + 6, rc.y + 6, rc.x + rc.w - 50, FontRole::UiMed, 12, lbl, pal.text_secondary);
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.draw_toggle_switch(rc.x + rc.w - 44, rc.y + 3, 38, 19, anim_t, on_col, 1.0);
         }
 
-        // =========================================================================
-        // 2. STANDALONE PAYLOAD & PORT MODS EXPORT CARD (y = 304..424, h = 120)
-        // =========================================================================
-        let pay_y = 304;
-        let pay_h = 120;
+        // 2. Payload & Port Mods Export Card (y = 324..450, h = 126)
+        let pay_y = 324;
+        let pay_h = 126;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(cx, pay_y, cw, pay_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    pal.border,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(cx, pay_y, cw, pay_h, theme::RADIUS_CARD, pal.border);
+            }
         }
-        self.draw_text(
-            cx + 16,
-            pay_y + 11,
-            cx + 360,
-            FontRole::MonoBold,
-            11,
-            tr(lang, "STANDALONE PAYLOAD  •  ZERO DXGI.DLL PROXY"),
-            theme::TEXT_MUTED,
-        );
+        self.draw_text(cx + 16, pay_y + 12, cx + 400, FontRole::MonoBold, 11, tr(lang, "TRAINER-ONLY PAYLOAD  •  ZERO DXGI.DLL PROXY"), pal.text_muted);
         self.draw_text_right(
             cx + cw - 16,
-            pay_y + 11,
-            cx + 360,
+            pay_y + 12,
+            cx + 400,
             FontRole::MonoBold,
             10,
-            if state.custom_dll_path.is_some() {
-                tr(lang, "CUSTOM DLL")
-            } else {
-                tr(lang, "BUILT-IN [F4] ONLY")
-            },
-            if state.custom_dll_path.is_some() {
-                theme::ACCENT_MAGENTA
-            } else {
-                theme::ACCENT_CYAN
-            },
+            if state.custom_dll_path.is_some() { tr(lang, "CUSTOM DLL") } else { tr(lang, "BUILT-IN [F4] ONLY") },
+            if state.custom_dll_path.is_some() { pal.accent_3 } else { pal.accent_2 },
         );
 
-        let well_rc = UiRect::new(cx + 14, pay_y + 34, cw - 28, 34);
+        let well_rc = UiRect::new(cx + 14, pay_y + 36, cw - 28, 36);
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                well_rc.x,
-                well_rc.y,
-                well_rc.w,
-                well_rc.h,
-                theme::RADIUS_CONTROL,
-                theme::SURFACE_WELL,
-            );
-            c.stroke_rounded_rect(
-                well_rc.x,
-                well_rc.y,
-                well_rc.w,
-                well_rc.h,
-                theme::RADIUS_CONTROL,
-                with_alpha(theme::ACCENT_CYAN, 70),
-            );
+            c.fill_rounded_rect(well_rc.x, well_rc.y, well_rc.w, well_rc.h, theme::RADIUS_CONTROL, pal.well_bg);
+            c.stroke_rounded_rect(well_rc.x, well_rc.y, well_rc.w, well_rc.h, theme::RADIUS_CONTROL, with_alpha(pal.accent_2, 85));
             c.fill_circle_aa(
                 (well_rc.x + 14) as f32,
-                (well_rc.y + 17) as f32,
+                (well_rc.y + 18) as f32,
                 3.2,
-                if state.custom_dll_path.is_some() {
-                    theme::ACCENT_MAGENTA
-                } else {
-                    theme::ACCENT_CYAN
-                },
+                if state.custom_dll_path.is_some() { pal.accent_3 } else { pal.accent_2 },
             );
         }
         let pay_desc = if let Some(ref p) = state.custom_dll_path {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("custom.dll");
             i18n_setup::fmt_custom_dll_desc(lang, name, &p.display().to_string())
         } else {
-            tr(
-                lang,
-                "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Mod Menu Only (skips Boost & INI)",
-            )
-            .to_owned()
+            tr(lang, "Built-in M0ModMenu.dll + Trainer DB  •  [F4] Trainer & Picture Settings (No Larp Booster)").to_owned()
         };
-        let well_text_max = if state.custom_dll_path.is_some() {
-            well_rc.x + well_rc.w - 94
-        } else {
-            well_rc.x + well_rc.w - 10
-        };
-        self.draw_text(
-            well_rc.x + 24,
-            well_rc.y + 10,
-            well_text_max,
-            FontRole::UiMed,
-            12,
-            &pay_desc,
-            theme::TEXT_PRIMARY,
-        );
+        let well_text_max = if state.custom_dll_path.is_some() { well_rc.x + well_rc.w - 94 } else { well_rc.x + well_rc.w - 10 };
+        self.draw_text(well_rc.x + 26, well_rc.y + 11, well_text_max, FontRole::UiMed, 12, &pay_desc, pal.text_primary);
         if state.custom_dll_path.is_some() {
-            let clr_rc = UiRect::new(well_rc.x + well_rc.w - 86, well_rc.y + 5, 80, 24);
+            let clr_rc = UiRect::new(well_rc.x + well_rc.w - 86, well_rc.y + 6, 80, 24);
             state.hit_rects.push((clr_rc, HitId::BtnClearCustomDll));
-            self.draw_glass_button(
-                clr_rc,
-                tr(lang, "Use M0"),
-                theme::ACCENT_CYAN,
-                state.hover_id == HitId::BtnClearCustomDll,
-                state.pressed_id == HitId::BtnClearCustomDll,
-            );
+            self.draw_themed_button(clr_rc, tr(lang, "Use M0"), pal.accent_2, pal.card_bg, pal.text_primary, state.hover_id == HitId::BtnClearCustomDll, state.pressed_id == HitId::BtnClearCustomDll);
         }
 
-        // Secondary buttons row inside Card 2 (y = 380..412)
-        let btn_y = pay_y + 78;
-        let btn_w = (cw - 28 - 10) / 2;
-        let custom_rc = UiRect::new(cx + 14, btn_y, btn_w, 32);
-        let export_rc = UiRect::new(cx + 14 + btn_w + 10, btn_y, btn_w, 32);
+        let btn_y = pay_y + 82;
+        let btn_w = (cw - 28 - 12) / 2;
+        let custom_rc = UiRect::new(cx + 14, btn_y, btn_w, 34);
+        let export_rc = UiRect::new(cx + 14 + btn_w + 12, btn_y, btn_w, 34);
         state.hit_rects.push((custom_rc, HitId::BtnBrowseCustomDll));
         state.hit_rects.push((export_rc, HitId::BtnExportStandalone));
-        self.draw_glass_button(
-            custom_rc,
-            tr(lang, "Pick Custom .dll / .asi Mod"),
-            theme::ACCENT_VIOLET,
-            state.hover_id == HitId::BtnBrowseCustomDll,
-            state.pressed_id == HitId::BtnBrowseCustomDll,
-        );
-        self.draw_glass_button(
-            export_rc,
-            tr(lang, "Export M0ModMenu.dll to Port mods\\"),
-            theme::ACCENT_CYAN,
-            state.hover_id == HitId::BtnExportStandalone,
-            state.pressed_id == HitId::BtnExportStandalone,
-        );
+        self.draw_themed_button(custom_rc, tr(lang, "Pick Custom .dll / .asi Mod"), pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBrowseCustomDll, state.pressed_id == HitId::BtnBrowseCustomDll);
+        self.draw_themed_button(export_rc, tr(lang, "Export M0ModMenu.dll to Port mods\\"), pal.accent_2, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnExportStandalone, state.pressed_id == HitId::BtnExportStandalone);
 
-        // =========================================================================
-        // 3. PRIMARY LIVE INJECT ACTION DOCK (y = 438..516)
-        // =========================================================================
-        let dock_y = 438;
-        let inj_rc = UiRect::new(cx, dock_y, cw, 48);
+        // 3. Full-width Inject CTA (y = 468..520 or 528 in Monster Plush)
+        let dock_y = 468;
+        let inj_h = if pal.is_plush { 60 } else { 52 };
+        let inj_rc = UiRect::new(cx, dock_y, cw, inj_h);
         state.hit_rects.push((inj_rc, HitId::BtnInjectNow));
         let inj_hov = state.hover_id == HitId::BtnInjectNow;
         let inj_prs = state.pressed_id == HitId::BtnInjectNow;
-
         let inj_label = if let Some(target) = state.selected_target() {
             let exe_up = target.exe_name.to_ascii_uppercase();
             if let Some(ref custom) = state.custom_dll_path {
-                let dname = custom
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("DLL")
-                    .to_ascii_uppercase();
+                let dname = custom.file_name().and_then(|n| n.to_str()).unwrap_or("DLL").to_ascii_uppercase();
                 i18n_setup::fmt_inject_custom(lang, &dname, &exe_up)
             } else if target.already_injected {
                 i18n_setup::fmt_already_injected(lang, &exe_up)
@@ -2248,48 +3049,57 @@ impl LauncherRenderer {
         } else {
             tr(lang, "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)").to_owned()
         };
-
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            let bright = if !has_target {
-                0.42
-            } else if inj_prs {
-                0.85
-            } else if inj_hov {
-                1.0
+            if pal.is_plush {
+                draw_fur_trim(
+                    &mut c,
+                    inj_rc,
+                    Rgba::new(118, 72, 168, if has_target { 235 } else { 155 }),
+                    Rgba::new(224, 194, 248, if has_target { 205 } else { 125 }),
+                    73,
+                );
+                let (top_c, bot_c) = if !has_target {
+                    (Rgba::new(22, 42, 86, 255), Rgba::new(14, 26, 56, 255))
+                } else if inj_prs {
+                    (Rgba::new(26, 70, 154, 255), Rgba::new(14, 40, 100, 255))
+                } else if inj_hov {
+                    (Rgba::new(42, 106, 218, 255), Rgba::new(18, 48, 118, 255))
+                } else {
+                    (Rgba::new(34, 90, 194, 255), Rgba::new(18, 48, 118, 255))
+                };
+                fill_plush_pillow(
+                    &mut c,
+                    inj_rc,
+                    10,
+                    top_c,
+                    bot_c,
+                    Rgba::new(112, 178, 255, if inj_hov { 235 } else { 185 }),
+                    if has_target { 74 } else { 40 },
+                    true,
+                );
+                draw_monster_teeth(&mut c, inj_rc, cx + cw / 2, inj_rc.y + inj_rc.h - 14);
             } else {
-                0.92
-            };
-            c.fill_rounded_h_gradient_3(
-                inj_rc.x,
-                inj_rc.y,
-                inj_rc.w,
-                inj_rc.h,
-                theme::RADIUS_CONTROL,
-                scale_alpha(theme::ACCENT_CYAN, bright),
-                scale_alpha(theme::ACCENT_VIOLET, bright),
-                scale_alpha(theme::ACCENT_MAGENTA, bright),
-            );
-            if inj_hov {
-                c.stroke_rounded_rect(
+                let bright = if !has_target { 0.45 } else if inj_prs { 0.85 } else if inj_hov { 1.0 } else { 0.94 };
+                c.fill_rounded_h_gradient_3(
                     inj_rc.x,
                     inj_rc.y,
                     inj_rc.w,
                     inj_rc.h,
                     theme::RADIUS_CONTROL,
-                    Rgba::new(255, 255, 255, 130),
+                    scale_alpha(pal.cta_left, bright),
+                    scale_alpha(pal.cta_mid, bright),
+                    scale_alpha(pal.cta_right, bright),
                 );
+                c.stroke_rounded_rect(inj_rc.x, inj_rc.y, inj_rc.w, inj_rc.h, theme::RADIUS_CONTROL, Rgba::new(255, 255, 255, if inj_hov { 145 } else { 45 }));
             }
         }
-        let lbl_px = if self.measure(FontRole::Title, 15, &inj_label) > inj_rc.w - 24 {
-            13
-        } else {
-            15
-        };
+        let lbl_px = if self.measure(FontRole::Title, 16, &inj_label) > inj_rc.w - 30 { 14 } else { 16 };
         let plw = self.measure(FontRole::Title, lbl_px, &inj_label);
+        let lbl_y = if pal.is_plush { inj_rc.y + 13 } else { inj_rc.y + (52 - lbl_px) / 2 - 1 };
         self.draw_text(
             inj_rc.x + ((inj_rc.w - plw) / 2).max(10),
-            inj_rc.y + (48 - lbl_px) / 2 - 1,
+            lbl_y,
             inj_rc.x + inj_rc.w - 10,
             FontRole::Title,
             lbl_px,
@@ -2298,84 +3108,51 @@ impl LauncherRenderer {
         );
 
         let (caption_txt, caption_col) = if let Some((ref msg, ok, _)) = state.status_banner {
-            (
-                msg.as_str(),
-                if ok {
-                    theme::SEMANTIC_SUCCESS
-                } else {
-                    theme::SEMANTIC_DANGER
-                },
-            )
+            (msg.as_str(), if ok { pal.success } else { pal.danger })
+        } else if state.is_standalone_only() {
+            (tr(lang, "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe"), pal.accent_2)
         } else {
-            (
-                tr(
-                    lang,
-                    "Works on Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits.",
-                ),
-                theme::TEXT_MUTED,
-            )
+            (tr(lang, "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits."), pal.text_muted)
         };
-        self.draw_text(
-            cx + 2,
-            dock_y + 58,
-            cx + cw - 2,
-            FontRole::UiReg,
-            11,
-            caption_txt,
-            caption_col,
-        );
+        let cap_y = if pal.is_plush { dock_y + 72 } else { dock_y + 66 };
+        self.draw_text(cx + 2, cap_y, cx + cw - 2, FontRole::UiReg, 11, caption_txt, caption_col);
     }
 
-    fn draw_keybinds(&mut self, state: &mut LauncherState) {
+    fn draw_keybinds(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
-        let cw = CONTENT_W - pad * 2;
+        let cw = CONTENT_W - pad * 2; // 684px
 
+        self.draw_text(cx, 58, cx + cw, FontRole::Title, 22, tr(lang, "Hotkey Matrix"), pal.text_primary);
         self.draw_text(
             cx,
-            66,
-            cx + cw,
-            FontRole::Title,
-            18,
-            tr(lang, "Hotkey Matrix"),
-            theme::TEXT_PRIMARY,
-        );
-        self.draw_text(
-            cx,
-            92,
+            86,
             cx + cw,
             FontRole::UiReg,
             13,
-            tr(
-                lang,
-                "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini.",
-            ),
-            theme::TEXT_MUTED,
+            tr(lang, "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini."),
+            pal.text_secondary,
         );
 
-        let gap = 12;
+        let gap = 14;
         let card_w = (cw - gap * 2) / 3;
         let card_y = 126;
-        let card_h = 166;
+        let card_h = 180;
         let slots = [
             (
                 1u8,
                 HitId::KeyCardMenu,
                 tr(lang, "M0 BOOST MENU"),
                 vk_display_name(state.open_vk),
-                if state.standalone_only {
-                    tr(lang, "Disabled (Standalone Mode)")
+                if state.is_standalone_only() {
+                    tr(lang, "Disabled (Trainer-Only Mode)")
                 } else if state.mod_menu_only {
                     tr(lang, "Disabled (F4-Only Mode)")
                 } else {
                     tr(lang, "Open / close Boost overlay")
                 },
-                if state.mod_menu_only {
-                    theme::TEXT_MUTED
-                } else {
-                    theme::ACCENT_CYAN
-                },
+                if state.mod_menu_only { pal.text_muted } else { pal.accent_2 },
             ),
             (
                 2u8,
@@ -2383,7 +3160,7 @@ impl LauncherRenderer {
                 tr(lang, "GTA VI TRAINER"),
                 vk_display_name(state.trainer_vk),
                 tr(lang, "Open Trainer & Swap"),
-                theme::ACCENT_VIOLET,
+                pal.accent,
             ),
             (
                 3u8,
@@ -2391,7 +3168,7 @@ impl LauncherRenderer {
                 tr(lang, "WAYPOINT TP"),
                 vk_display_name(state.waypoint_vk),
                 tr(lang, "Instant map teleport"),
-                theme::ACCENT_MAGENTA,
+                pal.accent_3,
             ),
         ];
 
@@ -2401,172 +3178,88 @@ impl LauncherRenderer {
             state.hit_rects.push((rc, *hit));
             let capturing = state.capturing_slot == *slot_id;
             let hovered = state.hover_id == *hit;
-            let pulse = if capturing {
-                0.55 + 0.45 * (state.anim_clock * 6.0).sin()
-            } else {
-                1.0
-            };
+            let pulse = if capturing { 0.55 + 0.45 * (state.anim_clock * 6.0).sin() } else { 1.0 };
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(
-                    rc.x,
-                    rc.y,
-                    rc.w,
-                    rc.h,
-                    theme::RADIUS_CARD,
-                    if capturing {
-                        with_alpha(theme::ACCENT_CYAN, 24)
-                    } else if hovered {
-                        Rgba::new(22, 27, 42, 255)
-                    } else {
-                        theme::SURFACE_CARD
-                    },
-                );
-                c.stroke_rounded_rect(
-                    rc.x,
-                    rc.y,
-                    rc.w,
-                    rc.h,
-                    theme::RADIUS_CARD,
-                    if capturing {
-                        scale_alpha(theme::ACCENT_CYAN, pulse)
-                    } else if hovered {
-                        with_alpha(*accent, 130)
-                    } else {
-                        theme::BORDER_SUBTLE
-                    },
-                );
-                // Top accent pill dot
+                let brd = if capturing {
+                    scale_alpha(pal.accent_2, pulse)
+                } else if hovered {
+                    with_alpha(*accent, 170)
+                } else {
+                    pal.border
+                };
+                if pal.is_plush {
+                    fill_plush_pillow(
+                        &mut c,
+                        rc,
+                        theme::RADIUS_CARD,
+                        if capturing {
+                            Rgba::new(34, 66, 122, 255)
+                        } else if hovered {
+                            Rgba::new(28, 52, 96, 255)
+                        } else {
+                            Rgba::new(22, 42, 78, 255)
+                        },
+                        Rgba::new(12, 24, 48, 255),
+                        brd,
+                        50,
+                        true,
+                    );
+                } else {
+                    c.fill_rounded_rect(
+                        rc.x,
+                        rc.y,
+                        rc.w,
+                        rc.h,
+                        theme::RADIUS_CARD,
+                        if capturing { with_alpha(pal.accent_2, 30) } else if hovered { pal.card_alt } else { pal.card_bg },
+                    );
+                    c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, brd);
+                }
                 c.fill_circle_aa((rc.x + 16) as f32, (rc.y + 20) as f32, 3.2, *accent);
 
-                // Interactive physical 3D Keycap Pill centered inside card
-                let kw = rc.w - 36;
-                let kh = 52;
-                let kx = rc.x + 18;
-                let ky = rc.y + 52;
-                c.fill_rounded_rect(kx, ky + 3, kw, kh, 10, Rgba::new(5, 7, 12, 230));
-                c.fill_rounded_rect(kx, ky, kw, kh, 10, theme::SURFACE_KEYCAP);
-                c.stroke_rounded_rect(
-                    kx,
-                    ky,
-                    kw,
-                    kh,
-                    10,
-                    if capturing {
-                        scale_alpha(theme::ACCENT_CYAN, pulse)
-                    } else {
-                        with_alpha(*accent, 118)
-                    },
-                );
-                c.fill_rect(kx + 10, ky + 1, kw - 20, 1, Rgba::new(255, 255, 255, 38));
+                let kw = rc.w - 40;
+                let kh = 56;
+                let kx = rc.x + 20;
+                let ky = rc.y + 56;
+                c.fill_rounded_rect(kx, ky + 3, kw, kh, 10, Rgba::new(5, 7, 12, 210));
+                c.fill_rounded_rect(kx, ky, kw, kh, 10, pal.well_bg);
+                c.stroke_rounded_rect(kx, ky, kw, kh, 10, if capturing { scale_alpha(pal.accent_2, pulse) } else { with_alpha(*accent, 130) });
+                c.fill_rect(kx + 12, ky + 1, kw - 24, 1, Rgba::new(255, 255, 255, 40));
             }
-            self.draw_text(
-                rc.x + 26,
-                rc.y + 13,
-                rc.x + rc.w - 10,
-                FontRole::MonoBold,
-                11,
-                title,
-                theme::TEXT_MUTED,
-            );
-            let cap_txt = if capturing {
-                tr(lang, "Press any key...")
-            } else {
-                key_name
-            };
-            let cap_px = if capturing { 13 } else { 18 };
-            let cap_role = if capturing {
-                FontRole::UiBold
-            } else {
-                FontRole::MonoBold
-            };
+            self.draw_text(rc.x + 26, rc.y + 13, rc.x + rc.w - 10, FontRole::MonoBold, 11, title, pal.text_muted);
+            let cap_txt = if capturing { tr(lang, "Press any key...") } else { key_name };
+            let cap_px = if capturing { 13 } else { 19 };
+            let cap_role = if capturing { FontRole::UiBold } else { FontRole::MonoBold };
             let tw = self.measure(cap_role, cap_px, cap_txt);
             self.draw_text(
                 rc.x + ((rc.w - tw) / 2).max(10),
-                rc.y + 52 + (52 - cap_px) / 2 - 2,
+                rc.y + 56 + (56 - cap_px) / 2 - 2,
                 rc.x + rc.w - 10,
                 cap_role,
                 cap_px,
                 cap_txt,
-                if capturing {
-                    theme::ACCENT_CYAN
-                } else {
-                    theme::TEXT_PRIMARY
-                },
+                if capturing { pal.accent_2 } else { pal.text_primary },
             );
             let sw = self.measure(FontRole::UiReg, 12, sub);
-            self.draw_text(
-                rc.x + ((rc.w - sw) / 2).max(8),
-                rc.y + 124,
-                rc.x + rc.w - 8,
-                FontRole::UiReg,
-                12,
-                sub,
-                theme::TEXT_MUTED,
-            );
+            self.draw_text(rc.x + ((rc.w - sw) / 2).max(8), rc.y + 134, rc.x + rc.w - 8, FontRole::UiReg, 12, sub, pal.text_muted);
         }
 
-        // Conflict Guard Banner
-        let guard_y = 308;
-        let guard_h = 84;
+        let guard_y = 326;
+        let guard_h = 92;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                cx,
-                guard_y,
-                cw,
-                guard_h,
-                theme::RADIUS_CARD,
-                Rgba::new(245, 158, 11, 20),
-            );
-            c.stroke_rounded_rect(
-                cx,
-                guard_y,
-                cw,
-                guard_h,
-                theme::RADIUS_CARD,
-                Rgba::new(245, 158, 11, 95),
-            );
-            c.draw_warning_icon(cx + 24, guard_y + 26, theme::SEMANTIC_WARNING);
+            c.fill_rounded_rect(cx, guard_y, cw, guard_h, theme::RADIUS_CARD, with_alpha(pal.warning, 22));
+            c.stroke_rounded_rect(cx, guard_y, cw, guard_h, theme::RADIUS_CARD, with_alpha(pal.warning, 105));
+            c.draw_warning_icon(cx + 24, guard_y + 28, pal.warning);
         }
-        self.draw_text(
-            cx + 42,
-            guard_y + 16,
-            cx + cw - 16,
-            FontRole::UiBold,
-            13,
-            tr(lang, "Built-In Hotkey Conflict Guard"),
-            Rgba::new(253, 224, 138, 255),
-        );
-        self.draw_text(
-            cx + 42,
-            guard_y + 38,
-            cx + cw - 16,
-            FontRole::UiReg,
-            12,
-            tr(
-                lang,
-                "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture.",
-            ),
-            theme::TEXT_SECONDARY,
-        );
-        self.draw_text(
-            cx + 42,
-            guard_y + 56,
-            cx + cw - 16,
-            FontRole::UiReg,
-            12,
-            tr(
-                lang,
-                "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer.",
-            ),
-            theme::TEXT_MUTED,
-        );
+        self.draw_text(cx + 44, guard_y + 18, cx + cw - 16, FontRole::UiBold, 13, tr(lang, "Built-In Hotkey Conflict Guard"), pal.warning);
+        self.draw_text(cx + 44, guard_y + 42, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture."), pal.text_secondary);
+        self.draw_text(cx + 44, guard_y + 62, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer."), pal.text_muted);
 
-        // Floating Unsaved Changes / Save Keys Bar
-        let bar_y = 468;
-        let bar_h = 54;
-        let save_rc = UiRect::new(cx + cw - 142, bar_y + 9, 130, 36);
+        let bar_y = 516;
+        let bar_h = 56;
+        let save_rc = UiRect::new(cx + cw - 150, bar_y + 10, 138, 36);
         state.hit_rects.push((save_rc, HitId::BtnSaveKeys));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -2576,11 +3269,7 @@ impl LauncherRenderer {
                 cw,
                 bar_h,
                 theme::RADIUS_CARD,
-                if state.keys_dirty {
-                    Rgba::new(16, 185, 129, 26)
-                } else {
-                    theme::SURFACE_CARD
-                },
+                if state.keys_dirty { with_alpha(pal.success, 28) } else { pal.card_bg },
             );
             c.stroke_rounded_rect(
                 cx,
@@ -2588,128 +3277,92 @@ impl LauncherRenderer {
                 cw,
                 bar_h,
                 theme::RADIUS_CARD,
-                if state.keys_dirty {
-                    Rgba::new(16, 185, 129, 120)
-                } else {
-                    theme::BORDER_SUBTLE
-                },
+                if state.keys_dirty { with_alpha(pal.success, 135) } else { pal.border },
             );
-            c.fill_circle_aa(
-                (cx + 20) as f32,
-                (bar_y + 27) as f32,
-                3.6,
-                if state.keys_dirty {
-                    theme::SEMANTIC_WARNING
-                } else {
-                    theme::SEMANTIC_SUCCESS
-                },
-            );
+            c.fill_circle_aa((cx + 20) as f32, (bar_y + 28) as f32, 3.6, if state.keys_dirty { pal.warning } else { pal.success });
         }
         self.draw_text(
-            cx + 32,
-            bar_y + 18,
+            cx + 34,
+            bar_y + 19,
             save_rc.x - 12,
             FontRole::UiBold,
             13,
             if state.keys_dirty {
                 tr(lang, "Unsaved hotkey changes — click Save Keys to apply")
-            } else if state.standalone_only {
-                tr(lang, "Hotkeys synced with Standalone M0Config.ini")
+            } else if state.is_standalone_only() {
+                tr(lang, "Hotkeys synced with Trainer-Only M0Config.ini")
             } else {
                 tr(lang, "Hotkeys synced with M0Config.ini")
             },
-            if state.keys_dirty {
-                theme::TEXT_PRIMARY
-            } else {
-                theme::TEXT_SECONDARY
-            },
+            if state.keys_dirty { pal.text_primary } else { pal.text_secondary },
         );
-        self.draw_glass_button(
+        self.draw_themed_button(
             save_rc,
-            if state.keys_dirty {
-                tr(lang, "Save Keys *")
-            } else {
-                tr(lang, "Save Keys")
-            },
-            theme::SEMANTIC_SUCCESS,
+            if state.keys_dirty { tr(lang, "Save Keys *") } else { tr(lang, "Save Keys") },
+            pal.success,
+            pal.well_bg,
+            pal.text_primary,
             state.hover_id == HitId::BtnSaveKeys,
             state.pressed_id == HitId::BtnSaveKeys,
         );
     }
 
-    fn draw_settings(&mut self, state: &mut LauncherState) {
+    fn draw_settings(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         use m0_mod_menu::config::Language;
 
         let lang = state.language;
         let pad = 20;
         let cx = CONTENT_X + pad;
-        let cw = CONTENT_W - pad * 2;
+        let cw = CONTENT_W - pad * 2; // 684px
 
+        self.draw_text(cx, 54, cx + cw, FontRole::Title, 20, tr(lang, "Settings & Maintenance"), pal.text_primary);
         self.draw_text(
             cx,
-            62,
-            cx + cw,
-            FontRole::Title,
-            18,
-            tr(lang, "Settings & Maintenance"),
-            theme::TEXT_PRIMARY,
-        );
-        self.draw_text(
-            cx,
-            86,
+            78,
             cx + cw,
             FontRole::UiReg,
             12,
-            if state.standalone_only {
-                tr(
-                    lang,
-                    "Choose injector & in-game language, GitHub auto-updates, and standalone bundle maintenance.",
-                )
+            if state.is_standalone_only() {
+                tr(lang, "Choose injector & in-game language, GitHub auto-updates, and standalone bundle maintenance.")
             } else {
-                tr(
-                    lang,
-                    "Choose launcher & in-game language, manage GitHub auto-updates, config behavior, and uninstallation.",
-                )
+                tr(lang, "Choose launcher & in-game language, theme, GitHub auto-updates, config behavior, and uninstallation.")
             },
-            theme::TEXT_MUTED,
+            pal.text_secondary,
         );
 
-        // Preferences Card: Language Selector (3 pills) + Toggle Switches
-        let pref_y = 108;
-        let pref_h = if state.standalone_only { 120 } else { 198 };
+        let pref_y = 104;
+        let pref_h = if state.is_standalone_only() { 154 } else { 226 };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 42, cw - 32, 1, theme::BORDER_SUBTLE);
-            c.fill_rect(cx + 16, pref_y + 81, cw - 32, 1, theme::BORDER_SUBTLE);
-            if !state.standalone_only {
-                c.fill_rect(cx + 16, pref_y + 120, cw - 32, 1, theme::BORDER_SUBTLE);
-                c.fill_rect(cx + 16, pref_y + 159, cw - 32, 1, theme::BORDER_SUBTLE);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(cx, pref_y, cw, pref_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    pal.border,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, pal.border);
+            }
+            c.fill_rect(cx + 16, pref_y + 40, cw - 32, 1, with_alpha(pal.border, 120));
+            c.fill_rect(cx + 16, pref_y + 80, cw - 32, 1, with_alpha(pal.border, 120));
+            c.fill_rect(cx + 16, pref_y + 117, cw - 32, 1, with_alpha(pal.border, 120));
+            if !state.is_standalone_only() {
+                c.fill_rect(cx + 16, pref_y + 153, cw - 32, 1, with_alpha(pal.border, 120));
+                c.fill_rect(cx + 16, pref_y + 189, cw - 32, 1, with_alpha(pal.border, 120));
             }
         }
 
-        // Row 0: Launcher + In-Game UI Language (English | Türkçe | 简体中文)
-        let lang_row_y = pref_y + 4;
-        self.draw_text(
-            cx + 18,
-            lang_row_y + 3,
-            cx + cw - 270,
-            FontRole::UiBold,
-            12,
-            "UI Language / Dil / 界面语言",
-            theme::TEXT_PRIMARY,
-        );
-        self.draw_text(
-            cx + 18,
-            lang_row_y + 19,
-            cx + cw - 270,
-            FontRole::UiReg,
-            11,
-            tr(lang, "Applies instantly to Launcher & in-game [F4] / [Insert]."),
-            theme::TEXT_MUTED,
-        );
-        let pill_w = 78;
+        // Row 0: UI Language
+        let lang_row_y = pref_y + 3;
+        self.draw_text(cx + 18, lang_row_y + 3, cx + cw - 290, FontRole::UiBold, 12, "UI Language / Dil / 界面语言", pal.text_primary);
+        self.draw_text(cx + 18, lang_row_y + 19, cx + cw - 290, FontRole::UiReg, 11, tr(lang, "Applies instantly to Launcher & in-game [F4] / [Insert]."), pal.text_muted);
+        let pill_w = 84;
         let pill_h = 26;
         let pill_gap = 6;
         let pill_start_x = cx + cw - 14 - (pill_w * 3 + pill_gap * 2);
@@ -2724,283 +3377,111 @@ impl LauncherRenderer {
         {
             let prc = UiRect::new(pill_start_x + idx as i32 * (pill_w + pill_gap), pill_y, pill_w, pill_h);
             state.hit_rects.push((prc, hit_id));
-            let active = state.language == lang_val;
-            let hov = state.hover_id == hit_id;
-            let pressed = state.pressed_id == hit_id;
-            let (bg, brd, txt_col) = if active {
-                (
-                    Rgba::new(0, 216, 255, 42),
-                    theme::ACCENT_CYAN,
-                    theme::TEXT_PRIMARY,
-                )
-            } else if pressed {
-                (
-                    Rgba::new(255, 255, 255, 18),
-                    theme::BORDER_MEDIUM,
-                    theme::TEXT_PRIMARY,
-                )
-            } else if hov {
-                (
-                    Rgba::new(255, 255, 255, 12),
-                    theme::BORDER_MEDIUM,
-                    theme::TEXT_PRIMARY,
-                )
-            } else {
-                (
-                    Rgba::new(14, 18, 30, 175),
-                    theme::BORDER_SUBTLE,
-                    theme::TEXT_SECONDARY,
-                )
-            };
-            {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, bg);
-                c.stroke_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, brd);
-            }
-            let lbl = if active {
-                format!("✓ {label}")
-            } else {
-                label.to_owned()
-            };
-            let tw = self.measure(FontRole::UiBold, 11, &lbl);
-            let tx = prc.x + ((prc.w - tw) / 2).max(4);
-            self.draw_text(tx, prc.y + 6, prc.x + prc.w - 3, FontRole::UiBold, 11, &lbl, txt_col);
+            self.draw_selector_pill(prc, label, state.language == lang_val, state.hover_id == hit_id, state.pressed_id == hit_id, pal);
         }
 
-        if state.standalone_only {
-            let row1_rc = UiRect::new(cx + 8, pref_y + 44, cw - 16, 36);
-            let row2_rc = UiRect::new(cx + 8, pref_y + 83, cw - 16, 35);
+        // Row 1: Launcher Theme Selector (Obsidian Blue | Monster Plush | Vice Glass)
+        let theme_row_y = pref_y + 42;
+        self.draw_text(cx + 18, theme_row_y + 3, cx + cw - 360, FontRole::UiBold, 12, tr(lang, "Launcher Theme"), pal.text_primary);
+        self.draw_text(cx + 18, theme_row_y + 19, cx + cw - 360, FontRole::UiReg, 11, tr(lang, "Switch visual style instantly across all launcher tabs."), pal.text_muted);
+        let th_w = 108;
+        let th_gap = 6;
+        let th_start_x = cx + cw - 14 - (th_w * 3 + th_gap * 2);
+        let th_y = theme_row_y + 5;
+        for (idx, (th_val, hit_id, label)) in [
+            (LauncherTheme::MonsterPlush, HitId::ThemeMonsterPlush, tr(lang, "Monster Plush")),
+            (LauncherTheme::ObsidianBlue, HitId::ThemeObsidian, tr(lang, "Obsidian Blue")),
+            (LauncherTheme::ViceGlass, HitId::ThemeViceGlass, tr(lang, "Vice Glass")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let prc = UiRect::new(th_start_x + idx as i32 * (th_w + th_gap), th_y, th_w, pill_h);
+            state.hit_rects.push((prc, hit_id));
+            self.draw_selector_pill(prc, label, state.theme == th_val, state.hover_id == hit_id, state.pressed_id == hit_id, pal);
+        }
+
+        if state.is_standalone_only() {
+            let row1_rc = UiRect::new(cx + 8, pref_y + 82, cw - 16, 34);
+            let row2_rc = UiRect::new(cx + 8, pref_y + 118, cw - 16, 34);
             state.hit_rects.push((row1_rc, HitId::ToggleAutoUpdate));
             state.hit_rects.push((row2_rc, HitId::ToggleAutoInstall));
-            for (rc, hit, title, desc, anim_t, on_col) in [
-                (
-                    row1_rc,
-                    HitId::ToggleAutoUpdate,
-                    tr(lang, "Auto-check GitHub for updates on launch"),
-                    tr(
-                        lang,
-                        "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
-                    ),
-                    state.toggle_upd_t,
-                    theme::SEMANTIC_SUCCESS,
-                ),
-                (
-                    row2_rc,
-                    HitId::ToggleAutoInstall,
-                    tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"),
-                    tr(
-                        lang,
-                        "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
-                    ),
-                    state.toggle_auto_inst_t,
-                    theme::ACCENT_CYAN,
-                ),
-            ] {
-                if state.hover_id == hit {
-                    let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                    c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 8, Rgba::new(255, 255, 255, 8));
-                }
-                self.draw_text(
-                    rc.x + 10,
-                    rc.y + 2,
-                    rc.x + rc.w - 72,
-                    FontRole::UiBold,
-                    12,
-                    title,
-                    theme::TEXT_PRIMARY,
-                );
-                self.draw_text(
-                    rc.x + 10,
-                    rc.y + 18,
-                    rc.x + rc.w - 72,
-                    FontRole::UiReg,
-                    11,
-                    desc,
-                    theme::TEXT_MUTED,
-                );
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 7, 44, 21, anim_t, on_col, 1.0);
-            }
+            self.draw_toggle_row(row1_rc, HitId::ToggleAutoUpdate, tr(lang, "Auto-check GitHub for updates on launch"), tr(lang, "Non-blocking WinHTTP check on startup in both Setup and in-game overlay."), state.toggle_upd_t, pal.success, state.hover_id, pal);
+            self.draw_toggle_row(row2_rc, HitId::ToggleAutoInstall, tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"), tr(lang, "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically."), state.toggle_auto_inst_t, pal.accent_2, state.hover_id, pal);
 
-            // Universal GTA VI PC Port Compatibility & Staged Bundle Card
-            let info_y = 240;
-            let info_h = 132;
+            let info_y = 272;
+            let info_h = 138;
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-                c.stroke_rounded_rect(
-                    cx,
-                    info_y,
-                    cw,
-                    info_h,
-                    theme::RADIUS_CARD,
-                    with_alpha(theme::ACCENT_CYAN, 90),
-                );
+                if pal.is_plush {
+                    fill_plush_pillow(
+                        &mut c,
+                        UiRect::new(cx, info_y, cw, info_h),
+                        theme::RADIUS_CARD,
+                        Rgba::new(22, 42, 78, 255),
+                        Rgba::new(12, 24, 48, 255),
+                        with_alpha(pal.accent_2, 130),
+                        48,
+                        true,
+                    );
+                } else {
+                    c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, pal.card_bg);
+                    c.stroke_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, with_alpha(pal.accent_2, 100));
+                }
             }
-            self.draw_text(
-                cx + 16,
-                info_y + 12,
-                cx + 360,
-                FontRole::MonoBold,
-                11,
-                tr(lang, "UNIVERSAL GTA VI PC PORT COMPATIBILITY"),
-                theme::TEXT_MUTED,
-            );
-            self.draw_text_right(
-                cx + cw - 16,
-                info_y + 12,
-                cx + 350,
-                FontRole::MonoBold,
-                10,
-                tr(lang, "ZERO DXGI.DLL PROXY"),
-                theme::ACCENT_CYAN,
-            );
-            self.draw_text(
-                cx + 16,
-                info_y + 34,
-                cx + cw - 16,
-                FontRole::UiMed,
-                12,
-                tr(
-                    lang,
-                    "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port.",
-                ),
-                theme::TEXT_PRIMARY,
-            );
+            self.draw_text(cx + 16, info_y + 12, cx + 400, FontRole::MonoBold, 11, tr(lang, "UNIVERSAL GTA VI PC PORT COMPATIBILITY"), pal.text_muted);
+            self.draw_text_right(cx + cw - 16, info_y + 12, cx + 400, FontRole::MonoBold, 10, tr(lang, "ZERO DXGI.DLL PROXY"), pal.accent_2);
+            self.draw_text(cx + 16, info_y + 36, cx + cw - 16, FontRole::UiMed, 12, tr(lang, "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port."), pal.text_primary);
             let stage_dir_s = crate::ops::standalone_stage_dir().display().to_string();
             let cfg_display = format!("Bundle: {stage_dir_s}");
-            self.draw_text(
-                cx + 16,
-                info_y + 58,
-                cx + cw - 16,
-                FontRole::MonoReg,
-                11,
-                &cfg_display,
-                theme::TEXT_MUTED,
-            );
-            let b_y = info_y + 84;
+            self.draw_text(cx + 16, info_y + 60, cx + cw - 16, FontRole::MonoReg, 11, &cfg_display, pal.text_muted);
+            let b_y = info_y + 88;
             let b_w = (cw - 32 - 12) / 2;
             let open_rc = UiRect::new(cx + 16, b_y, b_w, 34);
             let clean_rc = UiRect::new(cx + 16 + b_w + 12, b_y, b_w, 34);
             state.hit_rects.push((open_rc, HitId::BtnOpenStandaloneDir));
-            state
-                .hit_rects
-                .push((clean_rc, HitId::BtnCleanStandaloneCache));
-            self.draw_glass_button(
-                open_rc,
-                tr(lang, "Open Bundle Folder"),
-                theme::ACCENT_CYAN,
-                state.hover_id == HitId::BtnOpenStandaloneDir,
-                state.pressed_id == HitId::BtnOpenStandaloneDir,
-            );
-            self.draw_glass_button(
-                clean_rc,
-                tr(lang, "Clean Staged Cache"),
-                theme::SEMANTIC_WARNING,
-                state.hover_id == HitId::BtnCleanStandaloneCache,
-                state.pressed_id == HitId::BtnCleanStandaloneCache,
-            );
+            state.hit_rects.push((clean_rc, HitId::BtnCleanStandaloneCache));
+            self.draw_themed_button(open_rc, tr(lang, "Open Bundle Folder"), pal.accent_2, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenStandaloneDir, state.pressed_id == HitId::BtnOpenStandaloneDir);
+            self.draw_themed_button(clean_rc, tr(lang, "Clean Staged Cache"), pal.warning, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnCleanStandaloneCache, state.pressed_id == HitId::BtnCleanStandaloneCache);
             return;
         }
 
-        let row1_rc = UiRect::new(cx + 8, pref_y + 44, cw - 16, 36);
-        let row2_rc = UiRect::new(cx + 8, pref_y + 83, cw - 16, 36);
-        let row3_rc = UiRect::new(cx + 8, pref_y + 122, cw - 16, 36);
-        let row4_rc = UiRect::new(cx + 8, pref_y + 161, cw - 16, 35);
+        let row1_rc = UiRect::new(cx + 8, pref_y + 82, cw - 16, 34);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 118, cw - 16, 34);
+        let row3_rc = UiRect::new(cx + 8, pref_y + 154, cw - 16, 34);
+        let row4_rc = UiRect::new(cx + 8, pref_y + 190, cw - 16, 34);
         state.hit_rects.push((row1_rc, HitId::ToggleModMenuOnly));
         state.hit_rects.push((row2_rc, HitId::ToggleAutoUpdate));
         state.hit_rects.push((row3_rc, HitId::ToggleAutoInstall));
         state.hit_rects.push((row4_rc, HitId::TogglePurge));
 
-        for (rc, hit, title, desc, anim_t, on_col) in [
-            (
-                row1_rc,
-                HitId::ToggleModMenuOnly,
-                tr(lang, "Only inject [F4] Mod Menu (Trainer Only)"),
-                tr(
-                    lang,
-                    "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free.",
-                ),
-                state.toggle_mod_only_t,
-                theme::ACCENT_CYAN,
-            ),
-            (
-                row2_rc,
-                HitId::ToggleAutoUpdate,
-                tr(lang, "Auto-check GitHub for updates on launch"),
-                tr(
-                    lang,
-                    "Non-blocking WinHTTP check on startup in both Setup and in-game overlay.",
-                ),
-                state.toggle_upd_t,
-                theme::SEMANTIC_SUCCESS,
-            ),
-            (
-                row3_rc,
-                HitId::ToggleAutoInstall,
-                tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"),
-                tr(
-                    lang,
-                    "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically.",
-                ),
-                state.toggle_auto_inst_t,
-                theme::ACCENT_CYAN,
-            ),
-            (
-                row4_rc,
-                HitId::TogglePurge,
-                tr(lang, "Delete saved M0ModMenu settings when uninstalling"),
-                tr(
-                    lang,
-                    "Also removes M0Config.ini, saved slots, and Protagonist Swap settings.",
-                ),
-                state.toggle_purge_t,
-                theme::SEMANTIC_WARNING,
-            ),
-        ] {
-            if state.hover_id == hit {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 8, Rgba::new(255, 255, 255, 8));
-            }
-            self.draw_text(
-                rc.x + 10,
-                rc.y + 2,
-                rc.x + rc.w - 72,
-                FontRole::UiBold,
-                12,
-                title,
-                theme::TEXT_PRIMARY,
-            );
-            self.draw_text(
-                rc.x + 10,
-                rc.y + 18,
-                rc.x + rc.w - 72,
-                FontRole::UiReg,
-                11,
-                desc,
-                theme::TEXT_MUTED,
-            );
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 7, 44, 21, anim_t, on_col, 1.0);
-        }
+        self.draw_toggle_row(row1_rc, HitId::ToggleModMenuOnly, tr(lang, "Only inject [F4] Mod Menu (Trainer Only)"), tr(lang, "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free."), state.toggle_mod_only_t, pal.accent_2, state.hover_id, pal);
+        self.draw_toggle_row(row2_rc, HitId::ToggleAutoUpdate, tr(lang, "Auto-check GitHub for updates on launch"), tr(lang, "Non-blocking WinHTTP check on startup in both Setup and in-game overlay."), state.toggle_upd_t, pal.success, state.hover_id, pal);
+        self.draw_toggle_row(row3_rc, HitId::ToggleAutoInstall, tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"), tr(lang, "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically."), state.toggle_auto_inst_t, pal.accent_2, state.hover_id, pal);
+        self.draw_toggle_row(row4_rc, HitId::TogglePurge, tr(lang, "Delete saved M0ModMenu settings when uninstalling"), tr(lang, "Also removes M0Config.ini, saved slots, and Protagonist Swap settings."), state.toggle_purge_t, pal.warning, state.hover_id, pal);
 
-        // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card (available on every GPU!)
-        let info_y = 314;
-        let info_h = 84;
+        // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
+        let info_y = 342;
+        let info_h = 88;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::SURFACE_CARD);
-            c.stroke_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, theme::BORDER_SUBTLE);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    UiRect::new(cx, info_y, cw, info_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 42, 78, 255),
+                    Rgba::new(12, 24, 48, 255),
+                    pal.border,
+                    48,
+                    true,
+                );
+            } else {
+                c.fill_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, pal.border);
+            }
         }
-        self.draw_text(
-            cx + 16,
-            info_y + 9,
-            cx + 340,
-            FontRole::MonoBold,
-            11,
-            tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"),
-            theme::TEXT_MUTED,
-        );
+        self.draw_text(cx + 16, info_y + 10, cx + 380, FontRole::MonoBold, 11, tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"), pal.text_muted);
         let amd_badge_txt = if state.amd_nr_backend.is_installed() {
             format!("✓ {}", state.amd_nr_backend.short_badge())
         } else if state.fsr_latest_ready {
@@ -3010,38 +3491,26 @@ impl LauncherRenderer {
         };
         self.draw_text_right(
             cx + cw - 16,
-            info_y + 9,
-            cx + 290,
+            info_y + 10,
+            cx + 330,
             FontRole::MonoBold,
             10,
             &amd_badge_txt,
-            if state.fsr_latest_ready || state.amd_nr_backend.is_installed() {
-                theme::SEMANTIC_SUCCESS
-            } else {
-                theme::ACCENT_CYAN
-            },
+            if state.fsr_latest_ready || state.amd_nr_backend.is_installed() { pal.success } else { pal.accent_2 },
         );
         let cfg_display = if state.larp_path_text.is_empty() {
-            tr(lang, "Config: (Select a Larp folder on Dashboard first)").to_owned()
+            tr(lang, "Config: (Select a Larp / VODKA folder on Dashboard first)").to_owned()
         } else {
             i18n_setup::fmt_config_path(lang, &state.larp_path_text)
         };
-        self.draw_text(
-            cx + 16,
-            info_y + 26,
-            cx + cw - 16,
-            FontRole::MonoReg,
-            11,
-            &cfg_display,
-            theme::TEXT_MUTED,
-        );
-        let btn_y = info_y + 45;
+        self.draw_text(cx + 16, info_y + 28, cx + cw - 16, FontRole::MonoReg, 11, &cfg_display, pal.text_muted);
+        let btn_y = info_y + 48;
         let btn_h = 30;
-        let gap = 8;
-        let fsr_w = 138;
-        let amdnr_w = 150;
-        let amdlss_w = 112;
-        let nh_w = (cw - 32 - fsr_w - amdnr_w - amdlss_w - gap * 3).max(96);
+        let gap = 10;
+        let fsr_w = 166;
+        let amdnr_w = 176;
+        let amdlss_w = 140;
+        let nh_w = (cw - 32 - fsr_w - amdnr_w - amdlss_w - gap * 3).max(110);
         let fsr_rc = UiRect::new(cx + 16, btn_y, fsr_w, btn_h);
         let amdnr_rc = UiRect::new(fsr_rc.x + fsr_w + gap, btn_y, amdnr_w, btn_h);
         let amdlss_rc = UiRect::new(amdnr_rc.x + amdnr_w + gap, btn_y, amdlss_w, btn_h);
@@ -3050,102 +3519,27 @@ impl LauncherRenderer {
         state.hit_rects.push((amdnr_rc, HitId::BtnInstallAmdnr));
         state.hit_rects.push((amdlss_rc, HitId::BtnOpenAmdlss5));
         state.hit_rects.push((nh_rc, HitId::BtnOpenNeuralHub));
-        self.draw_glass_button(
-            fsr_rc,
-            if state.fsr_latest_ready {
-                "✓ FSR 4.1.2"
-            } else {
-                tr(lang, "Install FSR 4.1.2")
-            },
-            if state.fsr_latest_ready {
-                theme::SEMANTIC_SUCCESS
-            } else {
-                theme::ACCENT_CYAN
-            },
-            state.hover_id == HitId::BtnInstallFsr,
-            state.pressed_id == HitId::BtnInstallFsr,
-        );
-        self.draw_glass_button(
-            amdnr_rc,
-            if state.amdnr_launcher_ready {
-                tr(lang, "▶ Launch AMDNR")
-            } else {
-                tr(lang, "AMDNR 0.3.5.8 ↓")
-            },
-            if state.amd_nr_backend == m0_mod_menu::amd_support::AmdNeuralBackend::AmdnrOptiScaler
-                || state.amdnr_launcher_ready
-            {
-                theme::SEMANTIC_SUCCESS
-            } else {
-                theme::ACCENT_CYAN
-            },
-            state.hover_id == HitId::BtnInstallAmdnr,
-            state.pressed_id == HitId::BtnInstallAmdnr,
-        );
-        self.draw_glass_button(
-            amdlss_rc,
-            "AMDLSS5 ↗",
-            theme::ACCENT_VIOLET,
-            state.hover_id == HitId::BtnOpenAmdlss5,
-            state.pressed_id == HitId::BtnOpenAmdlss5,
-        );
-        self.draw_glass_button(
-            nh_rc,
-            "NeuralHub ↗",
-            theme::ACCENT_MAGENTA,
-            state.hover_id == HitId::BtnOpenNeuralHub,
-            state.pressed_id == HitId::BtnOpenNeuralHub,
-        );
+        self.draw_themed_button(fsr_rc, if state.fsr_latest_ready { "✓ FSR 4.1.2" } else { tr(lang, "Install FSR 4.1.2") }, if state.fsr_latest_ready { pal.success } else { pal.accent_2 }, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallFsr, state.pressed_id == HitId::BtnInstallFsr);
+        self.draw_themed_button(amdnr_rc, if state.amdnr_launcher_ready { tr(lang, "▶ Launch AMDNR") } else { tr(lang, "AMDNR 0.3.5.8 ↓") }, if state.amd_nr_backend == m0_mod_menu::amd_support::AmdNeuralBackend::AmdnrOptiScaler || state.amdnr_launcher_ready { pal.success } else { pal.accent_2 }, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallAmdnr, state.pressed_id == HitId::BtnInstallAmdnr);
+        self.draw_themed_button(amdlss_rc, "AMDLSS5 ↗", pal.accent, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenAmdlss5, state.pressed_id == HitId::BtnOpenAmdlss5);
+        self.draw_themed_button(nh_rc, "NeuralHub ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenNeuralHub, state.pressed_id == HitId::BtnOpenNeuralHub);
 
-        // Isolated Red-Tinted Danger Zone Card
-        let dz_y = 406;
-        let dz_h = 112;
-        let uninst_rc = UiRect::new(cx + cw - 178, dz_y + 64, 162, 36);
+        // Danger Zone Card (y = 442..556, h = 114)
+        let dz_y = 442;
+        let dz_h = 114;
+        let uninst_rc = UiRect::new(cx + cw - 184, dz_y + 66, 168, 36);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                cx,
-                dz_y,
-                cw,
-                dz_h,
-                theme::RADIUS_CARD,
-                Rgba::new(239, 68, 68, 22),
-            );
-            c.stroke_rounded_rect(
-                cx,
-                dz_y,
-                cw,
-                dz_h,
-                theme::RADIUS_CARD,
-                Rgba::new(239, 68, 68, 102),
-            );
-            c.draw_warning_icon(cx + 24, dz_y + 22, theme::SEMANTIC_DANGER);
+            c.fill_rounded_rect(cx, dz_y, cw, dz_h, theme::RADIUS_CARD, with_alpha(pal.danger, 24));
+            c.stroke_rounded_rect(cx, dz_y, cw, dz_h, theme::RADIUS_CARD, with_alpha(pal.danger, 110));
+            c.draw_warning_icon(cx + 24, dz_y + 22, pal.danger);
         }
-        self.draw_text(
-            cx + 42,
-            dz_y + 13,
-            cx + cw - 16,
-            FontRole::MonoBold,
-            12,
-            tr(lang, "DANGER ZONE"),
-            theme::SEMANTIC_DANGER,
-        );
+        self.draw_text(cx + 42, dz_y + 13, cx + cw - 16, FontRole::MonoBold, 12, tr(lang, "DANGER ZONE"), pal.danger);
+        self.draw_text(cx + 16, dz_y + 39, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Removes M0 dxgi.dll / mods\\M0ModMenu.dll and cleanly restores any chained dxgi_chain.dll."), pal.text_secondary);
         self.draw_text(
             cx + 16,
-            dz_y + 38,
-            cx + cw - 16,
-            FontRole::UiReg,
-            12,
-            tr(
-                lang,
-                "Removes M0 dxgi.dll from Larp\\bin and cleanly restores any chained dxgi_chain.dll.",
-            ),
-            theme::TEXT_SECONDARY,
-        );
-        self.draw_text(
-            cx + 16,
-            dz_y + 74,
+            dz_y + 76,
             uninst_rc.x - 12,
             FontRole::UiReg,
             11,
@@ -3154,18 +3548,81 @@ impl LauncherRenderer {
             } else {
                 tr(lang, "Purge OFF: your saved M0Config.ini & presets will be kept.")
             },
-            theme::TEXT_MUTED,
+            pal.text_muted,
         );
-        self.draw_glass_button(
-            uninst_rc,
-            tr(lang, "Uninstall M0"),
-            theme::SEMANTIC_DANGER,
-            state.hover_id == HitId::BtnDangerUninstall,
-            state.pressed_id == HitId::BtnDangerUninstall,
-        );
+        self.draw_themed_button(uninst_rc, tr(lang, "Uninstall M0"), pal.danger, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnDangerUninstall, state.pressed_id == HitId::BtnDangerUninstall);
     }
 
-    fn draw_activity_drawer(&mut self, state: &mut LauncherState) {
+    fn draw_selector_pill(
+        &mut self,
+        prc: UiRect,
+        label: &str,
+        active: bool,
+        hovered: bool,
+        pressed: bool,
+        pal: &ThemePalette,
+    ) {
+        let (bg, brd, txt_col) = if active {
+            (with_alpha(pal.accent, 52), pal.accent_2, pal.text_primary)
+        } else if pressed {
+            (Rgba::new(255, 255, 255, 22), pal.border_strong, pal.text_primary)
+        } else if hovered {
+            (Rgba::new(255, 255, 255, 14), pal.border_strong, pal.text_primary)
+        } else {
+            (pal.well_bg, pal.border, pal.text_secondary)
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            if pal.is_plush && active {
+                fill_plush_pillow(
+                    &mut c,
+                    prc,
+                    7,
+                    Rgba::new(34, 96, 210, 255),
+                    Rgba::new(18, 56, 142, 255),
+                    pal.accent_2,
+                    64,
+                    false,
+                );
+            } else {
+                c.fill_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, bg);
+                c.stroke_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, brd);
+            }
+        }
+        let lbl = if active { format!("✓ {label}") } else { label.to_owned() };
+        let mut px = 11;
+        let mut tw = self.measure(FontRole::UiBold, px, &lbl);
+        if tw > prc.w - 8 {
+            px = 10;
+            tw = self.measure(FontRole::UiBold, px, &lbl);
+        }
+        let tx = prc.x + ((prc.w - tw) / 2).max(3);
+        self.draw_text(tx, prc.y + 6, prc.x + prc.w - 3, FontRole::UiBold, px, &lbl, txt_col);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toggle_row(
+        &mut self,
+        rc: UiRect,
+        hit: HitId,
+        title: &str,
+        desc: &str,
+        anim_t: f32,
+        on_col: Rgba,
+        hover_id: HitId,
+        pal: &ThemePalette,
+    ) {
+        if hover_id == hit {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 8, Rgba::new(255, 255, 255, 10));
+        }
+        self.draw_text(rc.x + 10, rc.y + 2, rc.x + rc.w - 72, FontRole::UiBold, 12, title, pal.text_primary);
+        self.draw_text(rc.x + 10, rc.y + 18, rc.x + rc.w - 72, FontRole::UiReg, 11, desc, pal.text_muted);
+        let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+        c.draw_toggle_switch(rc.x + rc.w - 56, rc.y + 7, 44, 21, anim_t, on_col, 1.0);
+    }
+
+    fn draw_activity_drawer(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
         let t = state.drawer_t.clamp(0.0, 1.0);
         let dh = ((DRAWER_MAX_H as f32) * t).round() as i32;
@@ -3184,45 +3641,32 @@ impl LauncherRenderer {
 
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rect(dx, dy, dw, dh, theme::TERMINAL_BG);
-            c.fill_rect(dx, dy, dw, 1, with_alpha(theme::ACCENT_CYAN, 110));
-            c.fill_rect(dx, dy + 1, dw, 35, Rgba::new(11, 14, 22, 255));
-            c.fill_rect(dx, dy + 36, dw, 1, theme::BORDER_SUBTLE);
+            c.fill_rect(dx, dy, dw, dh, pal.well_bg);
+            c.fill_rect(dx, dy, dw, 1, with_alpha(pal.accent_2, 130));
+            c.fill_rect(dx, dy + 1, dw, 35, pal.topbar_bg);
+            c.fill_rect(dx, dy + 36, dw, 1, pal.border);
         }
-        self.draw_text(
-            dx + 14,
-            dy + 11,
-            dx + 220,
-            FontRole::MonoBold,
-            11,
-            tr(lang, "ACTIVITY LOG  •  CONSOLE"),
-            theme::ACCENT_CYAN,
-        );
+        self.draw_text(dx + 14, dy + 11, dx + 260, FontRole::MonoBold, 11, tr(lang, "ACTIVITY LOG  •  CONSOLE"), pal.accent_2);
         let copied = state.copied_log_until.is_some();
-        self.draw_glass_button(
+        self.draw_themed_button(
             copy_rc,
-            if copied {
-                tr(lang, "✓ Copied!")
-            } else {
-                tr(lang, "Copy Log")
-            },
-            if copied {
-                theme::SEMANTIC_SUCCESS
-            } else {
-                theme::ACCENT_CYAN
-            },
+            if copied { tr(lang, "✓ Copied!") } else { tr(lang, "Copy Log") },
+            if copied { pal.success } else { pal.accent_2 },
+            pal.well_bg,
+            pal.text_primary,
             state.hover_id == HitId::DrawerCopyLog,
             state.pressed_id == HitId::DrawerCopyLog,
         );
-        self.draw_glass_button(
+        self.draw_themed_button(
             close_rc,
             "×",
-            theme::TEXT_MUTED,
+            pal.text_muted,
+            pal.well_bg,
+            pal.text_primary,
             state.hover_id == HitId::DrawerClose,
             state.pressed_id == HitId::DrawerClose,
         );
 
-        // Render syntax-colored monospace lines
         let line_h = 18;
         let area_y = dy + 42;
         let area_h = (dh - 48).max(0);
@@ -3236,129 +3680,56 @@ impl LauncherRenderer {
         for (slot, entry) in state.logs[start..end].iter().enumerate() {
             let ly = area_y + slot as i32 * line_h;
             let (tag, col) = match entry.severity {
-                LogSeverity::Info => ("INFO", theme::ACCENT_CYAN),
-                LogSeverity::Success => ("OK  ", theme::SEMANTIC_SUCCESS),
-                LogSeverity::Warn => ("WARN", theme::SEMANTIC_WARNING),
-                LogSeverity::Error => ("ERR ", theme::SEMANTIC_DANGER),
+                LogSeverity::Info => ("INFO", pal.accent_2),
+                LogSeverity::Success => ("OK  ", pal.success),
+                LogSeverity::Warn => ("WARN", pal.warning),
+                LogSeverity::Error => ("ERR ", pal.danger),
             };
-            self.draw_text(
-                dx + 14,
-                ly,
-                dx + 58,
-                FontRole::MonoReg,
-                11,
-                &entry.stamp,
-                theme::TEXT_MUTED,
-            );
+            self.draw_text(dx + 14, ly, dx + 58, FontRole::MonoReg, 11, &entry.stamp, pal.text_muted);
             self.draw_text(dx + 60, ly, dx + 100, FontRole::MonoBold, 11, tag, col);
-            self.draw_text(
-                dx + 104,
-                ly,
-                dx + dw - 18,
-                FontRole::MonoReg,
-                11,
-                &entry.text,
-                theme::TEXT_SECONDARY,
-            );
+            self.draw_text(dx + 104, ly, dx + dw - 18, FontRole::MonoReg, 11, &entry.text, pal.text_secondary);
         }
 
-        // Custom slim scrollbar
         if total > max_lines && area_h > 20 {
             let track_x = dx + dw - 9;
-            let thumb_h = ((max_lines as f32 / total as f32) * area_h as f32)
-                .round()
-                .clamp(20.0, area_h as f32) as i32;
+            let thumb_h = ((max_lines as f32 / total as f32) * area_h as f32).round().clamp(20.0, area_h as f32) as i32;
             let frac = 1.0 - (scroll as f32 / max_scroll.max(1) as f32);
             let thumb_y = area_y + ((area_h - thumb_h) as f32 * frac).round() as i32;
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(track_x, area_y, 4, area_h, 2, Rgba::new(255, 255, 255, 18));
-            c.fill_rounded_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(theme::ACCENT_CYAN, 170));
+            c.fill_rounded_rect(track_x, thumb_y, 4, thumb_h, 2, with_alpha(pal.accent_2, 170));
         }
     }
 
-    fn draw_uninstall_modal(&mut self, state: &mut LauncherState) {
+    fn draw_uninstall_modal(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
         let a = state.modal_t.clamp(0.0, 1.0);
-        let mw = 420;
-        let mh = 200;
+        let mw = 440;
+        let mh = 204;
         let mx = (BASE_W - mw) / 2;
         let my = (BASE_H - mh) / 2 + ((1.0 - a) * 10.0).round() as i32;
 
-        let cancel_rc = UiRect::new(mx + mw - 270, my + mh - 52, 114, 36);
-        let confirm_rc = UiRect::new(mx + mw - 146, my + mh - 52, 130, 36);
-        state
-            .hit_rects
-            .push((UiRect::new(0, 0, BASE_W, BASE_H), HitId::ModalBackdrop));
+        let cancel_rc = UiRect::new(mx + mw - 274, my + mh - 52, 116, 36);
+        let confirm_rc = UiRect::new(mx + mw - 148, my + mh - 52, 132, 36);
+        state.hit_rects.push((UiRect::new(0, 0, BASE_W, BASE_H), HitId::ModalBackdrop));
         state.hit_rects.push((cancel_rc, HitId::ModalCancelUninstall));
-        state
-            .hit_rects
-            .push((confirm_rc, HitId::ModalConfirmUninstall));
+        state.hit_rects.push((confirm_rc, HitId::ModalConfirmUninstall));
 
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rect(
-                0,
-                0,
-                BASE_W,
-                BASE_H,
-                Rgba::new(4, 6, 10, (186.0 * a) as u8),
-            );
+            c.fill_rect(0, 0, BASE_W, BASE_H, Rgba::new(4, 6, 10, (186.0 * a) as u8));
             c.draw_soft_shadow(mx, my, mw, mh, 12, (150.0 * a) as u8);
-            c.fill_rounded_rect(
-                mx,
-                my,
-                mw,
-                mh,
-                12,
-                scale_alpha(theme::SURFACE_CARD, a),
-            );
-            c.fill_rect(
-                mx + 12,
-                my,
-                mw - 24,
-                2,
-                scale_alpha(theme::SEMANTIC_DANGER, a),
-            );
-            c.stroke_rounded_rect(
-                mx,
-                my,
-                mw,
-                mh,
-                12,
-                scale_alpha(Rgba::new(239, 68, 68, 135), a),
-            );
-            c.draw_warning_icon(mx + 28, my + 32, scale_alpha(theme::SEMANTIC_DANGER, a));
+            c.fill_rounded_rect(mx, my, mw, mh, 12, scale_alpha(pal.card_bg, a));
+            c.fill_rect(mx + 12, my, mw - 24, 2, scale_alpha(pal.danger, a));
+            c.stroke_rounded_rect(mx, my, mw, mh, 12, scale_alpha(with_alpha(pal.danger, 140), a));
+            c.draw_warning_icon(mx + 28, my + 32, scale_alpha(pal.danger, a));
         }
-        self.draw_text(
-            mx + 48,
-            my + 22,
-            mx + mw - 16,
-            FontRole::Title,
-            16,
-            tr(lang, "Uninstall M0 Mod Menu?"),
-            scale_alpha(theme::TEXT_PRIMARY, a),
-        );
+        self.draw_text(mx + 48, my + 22, mx + mw - 16, FontRole::Title, 16, tr(lang, "Uninstall M0 Mod Menu?"), scale_alpha(pal.text_primary, a));
+        self.draw_text(mx + 20, my + 62, mx + mw - 20, FontRole::UiReg, 13, tr(lang, "This removes M0 dxgi.dll / mods\\M0ModMenu.dll and restores any"), scale_alpha(pal.text_secondary, a));
+        self.draw_text(mx + 20, my + 82, mx + mw - 20, FontRole::UiReg, 13, tr(lang, "chained third-party overlay automatically."), scale_alpha(pal.text_secondary, a));
         self.draw_text(
             mx + 20,
-            my + 62,
-            mx + mw - 20,
-            FontRole::UiReg,
-            13,
-            tr(lang, "This removes dxgi.dll from Larp\\bin and restores any"),
-            scale_alpha(theme::TEXT_SECONDARY, a),
-        );
-        self.draw_text(
-            mx + 20,
-            my + 82,
-            mx + mw - 20,
-            FontRole::UiReg,
-            13,
-            tr(lang, "chained third-party overlay automatically."),
-            scale_alpha(theme::TEXT_SECONDARY, a),
-        );
-        self.draw_text(
-            mx + 20,
-            my + 110,
+            my + 112,
             mx + mw - 20,
             FontRole::MonoBold,
             11,
@@ -3367,69 +3738,91 @@ impl LauncherRenderer {
             } else {
                 tr(lang, "Saved M0Config.ini & presets will be preserved.")
             },
-            scale_alpha(
-                if state.purge_on_uninstall {
-                    theme::SEMANTIC_DANGER
-                } else {
-                    theme::TEXT_MUTED
-                },
-                a,
-            ),
+            scale_alpha(if state.purge_on_uninstall { pal.danger } else { pal.text_muted }, a),
         );
-        self.draw_glass_button(
-            cancel_rc,
-            tr(lang, "Cancel"),
-            theme::TEXT_SECONDARY,
-            state.hover_id == HitId::ModalCancelUninstall,
-            state.pressed_id == HitId::ModalCancelUninstall,
-        );
-        self.draw_glass_button(
-            confirm_rc,
-            tr(lang, "Yes, Uninstall"),
-            theme::SEMANTIC_DANGER,
-            state.hover_id == HitId::ModalConfirmUninstall,
-            state.pressed_id == HitId::ModalConfirmUninstall,
+        self.draw_themed_button(cancel_rc, tr(lang, "Cancel"), pal.text_secondary, pal.well_bg, pal.text_primary, state.hover_id == HitId::ModalCancelUninstall, state.pressed_id == HitId::ModalCancelUninstall);
+        self.draw_themed_button(confirm_rc, tr(lang, "Yes, Uninstall"), pal.danger, pal.well_bg, pal.text_primary, state.hover_id == HitId::ModalConfirmUninstall, state.pressed_id == HitId::ModalConfirmUninstall);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_plush_action_button(
+        &mut self,
+        rc: UiRect,
+        label: &str,
+        top_col: Rgba,
+        bot_col: Rgba,
+        border_col: Rgba,
+        hovered: bool,
+        pressed: bool,
+    ) {
+        let t_col = if pressed {
+            lerp_rgba(top_col, Rgba::new(0, 0, 0, 255), 0.16)
+        } else if hovered {
+            lerp_rgba(top_col, Rgba::new(255, 255, 255, 255), 0.12)
+        } else {
+            top_col
+        };
+        let brd = if hovered || pressed {
+            lerp_rgba(border_col, Rgba::new(255, 255, 255, 255), 0.3)
+        } else {
+            border_col
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            fill_plush_pillow(&mut c, rc, theme::RADIUS_CONTROL, t_col, bot_col, brd, 68, false);
+        }
+        let mut px = 12;
+        let mut tw = self.measure(FontRole::UiBold, px, label);
+        while px > 8 && tw > rc.w - 10 {
+            px -= 1;
+            tw = self.measure(FontRole::UiBold, px, label);
+        }
+        let draw_x = rc.x + ((rc.w - tw) / 2).max(4);
+        self.draw_text_ellipsis(
+            draw_x,
+            rc.y + (rc.h - px) / 2 - 2,
+            rc.x + rc.w - 4,
+            FontRole::UiBold,
+            px,
+            label,
+            Rgba::new(246, 248, 255, 255),
         );
     }
 
-    fn draw_glass_button(
+    #[allow(clippy::too_many_arguments)]
+    fn draw_themed_button(
         &mut self,
         rc: UiRect,
         label: &str,
         accent: Rgba,
+        well_bg: Rgba,
+        text_primary: Rgba,
         hovered: bool,
         pressed: bool,
     ) {
         let bg = if pressed {
-            with_alpha(accent, 46)
+            with_alpha(accent, 48)
         } else if hovered {
-            with_alpha(accent, 30)
+            with_alpha(accent, 32)
         } else {
-            theme::SURFACE_WELL
+            well_bg
         };
-        let border = if hovered || pressed {
-            with_alpha(accent, 195)
-        } else {
-            with_alpha(accent, 92)
-        };
-        let fg = if hovered || pressed {
-            theme::TEXT_PRIMARY
-        } else {
-            lerp_rgba(theme::TEXT_PRIMARY, accent, 0.35)
-        };
+        let border = if hovered || pressed { with_alpha(accent, 200) } else { with_alpha(accent, 105) };
+        let fg = if hovered || pressed { text_primary } else { lerp_rgba(text_primary, accent, 0.25) };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, bg);
             c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CONTROL, border);
         }
-        let mut px = if rc.h <= 26 { 11 } else { 13 };
+        let mut px = if rc.h <= 26 { 11 } else { 12 };
         let mut tw = self.measure(FontRole::UiBold, px, label);
-        while px > 10 && tw > rc.w - 10 {
+        while px > 8 && tw > rc.w - 10 {
             px -= 1;
             tw = self.measure(FontRole::UiBold, px, label);
         }
-        self.draw_text(
-            rc.x + ((rc.w - tw) / 2).max(4),
+        let draw_x = rc.x + ((rc.w - tw) / 2).max(4);
+        self.draw_text_ellipsis(
+            draw_x,
             rc.y + (rc.h - px) / 2 - 2,
             rc.x + rc.w - 4,
             FontRole::UiBold,
@@ -3495,6 +3888,42 @@ impl LauncherRenderer {
         self.draw_text(x, y, right_x + 4, role, px, text, color);
     }
 
+    fn draw_text_ellipsis(
+        &mut self,
+        x: i32,
+        y: i32,
+        max_x: i32,
+        role: FontRole,
+        px: i32,
+        text: &str,
+        color: Rgba,
+    ) {
+        let avail = (max_x - x).max(0);
+        if self.measure(role, px, text) <= avail {
+            self.draw_text(x, y, max_x, role, px, text, color);
+            return;
+        }
+        let ell_w = self.measure(role, px, "…");
+        let budget = (avail - ell_w).max(0);
+        let mut end = 0usize;
+        for (idx, _) in text.char_indices() {
+            if idx == 0 {
+                continue;
+            }
+            if self.measure(role, px, &text[..idx]) <= budget {
+                end = idx;
+            } else {
+                break;
+            }
+        }
+        let clipped = if end > 0 {
+            format!("{}…", text[..end].trim_end())
+        } else {
+            "…".to_owned()
+        };
+        self.draw_text(x, y, max_x, role, px, &clipped, color);
+    }
+
     fn draw_text(
         &mut self,
         x: i32,
@@ -3543,6 +3972,907 @@ impl LauncherRenderer {
         #[cfg(not(windows))]
         {
             let _ = (x, y, max_x, role, px, text, color);
+        }
+    }
+}
+
+/// Blends a single pixel into `CanvasBuf` with alpha clipping.
+#[inline]
+fn blend_px(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    if x < 0 || y < 0 || x >= c.w as i32 || y >= c.h as i32 || col.a == 0 {
+        return;
+    }
+    let idx = y as usize * c.w + x as usize;
+    c.pixels[idx] = blend_premul(c.pixels[idx], col.r, col.g, col.b, col.a);
+}
+
+/// Fast deterministic integer hash for subtle tactile velvet/plush fabric grain.
+#[inline]
+fn velvet_noise(x: i32, y: i32, seed: u32) -> i32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393)
+        ^ (y as u32).wrapping_mul(668_265_263)
+        ^ seed.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    ((h ^ (h >> 16)) & 7) as i32 - 3
+}
+
+/// Renders a plush velvet fabric backdrop with vertical gradient, soft sheen, and subtle nap grain.
+#[allow(clippy::too_many_arguments)]
+fn draw_velvet_backdrop(
+    c: &mut CanvasBuf<'_>,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    top_col: Rgba,
+    bot_col: Rgba,
+    seed: u32,
+) {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(c.w as i32);
+    let y1 = (y + h).min(c.h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let hf = h.max(1) as f32;
+    let wf = w.max(1) as f32;
+    for py in y0..y1 {
+        let ty = ((py - y) as f32 / hf).clamp(0.0, 1.0);
+        let row_base = lerp_rgba(top_col, bot_col, ty);
+        let row_off = py as usize * c.w;
+        for px in x0..x1 {
+            let tx = ((px - x) as f32 / wf).clamp(0.0, 1.0);
+            // Gentle diagonal velvet nap sheen + micro fabric grain
+            let wave = (((px as f32 * 0.022 + py as f32 * 0.014).sin()) * 3.0) as i32;
+            let edge_vig = ((tx - 0.5).abs() * -6.0) as i32;
+            let grain = velvet_noise(px, py, seed);
+            let delta = wave + edge_vig + grain;
+            let r = (i32::from(row_base.r) + delta).clamp(0, 255) as u8;
+            let g = (i32::from(row_base.g) + delta).clamp(0, 255) as u8;
+            let b = (i32::from(row_base.b) + delta + 1).clamp(0, 255) as u8;
+            c.pixels[row_off + px as usize] =
+                (0xFFu32 << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+        }
+    }
+}
+
+/// Renders a 3D cushioned, glossy bevelled plush pillow card/button with SDF antialiasing,
+/// top specular highlight, bottom inner shade, and optional velvet texture.
+#[allow(clippy::too_many_arguments)]
+fn fill_plush_pillow(
+    c: &mut CanvasBuf<'_>,
+    rc: UiRect,
+    radius: i32,
+    top_col: Rgba,
+    bot_col: Rgba,
+    border_col: Rgba,
+    gloss_alpha: u8,
+    velvet_grain: bool,
+) {
+    if rc.w <= 2 || rc.h <= 2 {
+        return;
+    }
+    // Soft multi-layer elevation drop shadow beneath the pillow
+    c.draw_soft_shadow(rc.x, rc.y + 2, rc.w, rc.h, radius, 82);
+
+    let r = (radius as f32).min(rc.w as f32 * 0.5).min(rc.h as f32 * 0.5);
+    let cx = rc.x as f32 + rc.w as f32 * 0.5;
+    let cy = rc.y as f32 + rc.h as f32 * 0.5;
+    let half_w = rc.w as f32 * 0.5 - r;
+    let half_h = rc.h as f32 * 0.5 - r;
+
+    let x0 = (rc.x - 1).max(0);
+    let y0 = (rc.y - 1).max(0);
+    let x1 = (rc.x + rc.w + 1).min(c.w as i32);
+    let y1 = (rc.y + rc.h + 1).min(c.h as i32);
+    let hf = rc.h.max(1) as f32;
+    let wf = rc.w.max(1) as f32;
+
+    for py in y0..y1 {
+        let ty = ((py - rc.y) as f32 / hf).clamp(0.0, 1.0);
+        let dy = (py as f32 + 0.5 - cy).abs() - half_h;
+        let row_base = lerp_rgba(top_col, bot_col, ty);
+        let row_off = py as usize * c.w;
+
+        for px in x0..x1 {
+            let dx = (px as f32 + 0.5 - cx).abs() - half_w;
+            let ox = dx.max(0.0);
+            let oy = dy.max(0.0);
+            let sdf = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - r;
+            let cov = (0.5 - sdf).clamp(0.0, 1.0);
+            if cov <= 0.005 {
+                continue;
+            }
+            let tx = ((px - rc.x) as f32 / wf).clamp(0.0, 1.0);
+            // Cushioned pillow dome shading: brighter slightly above center, darker toward sides/bottom
+            let bulge = (1.0 - ((tx - 0.5) * 1.65).powi(2) - ((ty - 0.34) * 1.45).powi(2)).clamp(0.0, 1.0);
+            let inner_bevel = (-sdf).clamp(0.0, 4.0);
+            let top_gloss = if ty < 0.24 && inner_bevel < 3.0 {
+                (1.0 - ty / 0.24) * (1.0 - inner_bevel / 3.0) * (gloss_alpha as f32 / 255.0)
+            } else {
+                0.0
+            };
+            let bot_shade = if ty > 0.78 {
+                ((ty - 0.78) / 0.22) * -18.0
+            } else {
+                0.0
+            };
+            let grain = if velvet_grain { velvet_noise(px, py, 97) } else { 0 };
+            let lift = (bulge * 14.0 + top_gloss * 56.0 + bot_shade) as i32 + grain;
+
+            let mut cr = (i32::from(row_base.r) + lift).clamp(0, 255) as u8;
+            let mut cg = (i32::from(row_base.g) + lift).clamp(0, 255) as u8;
+            let mut cb = (i32::from(row_base.b) + lift).clamp(0, 255) as u8;
+
+            // Crisp specular outer rim border
+            if sdf > -1.35 && border_col.a > 0 {
+                let rim_t = ((sdf + 1.35) / 1.35).clamp(0.0, 1.0) * (border_col.a as f32 / 255.0);
+                cr = (cr as f32 + (border_col.r as f32 - cr as f32) * rim_t).clamp(0.0, 255.0) as u8;
+                cg = (cg as f32 + (border_col.g as f32 - cg as f32) * rim_t).clamp(0.0, 255.0) as u8;
+                cb = (cb as f32 + (border_col.b as f32 - cb as f32) * rim_t).clamp(0.0, 255.0) as u8;
+            }
+
+            let out_a = ((cov * top_col.a as f32).round() as i32).clamp(0, 255) as u8;
+            let idx = row_off + px as usize;
+            c.pixels[idx] = blend_premul(c.pixels[idx], cr, cg, cb, out_a);
+        }
+    }
+}
+
+/// Anti-aliased Xiaolin-Wu style thick line primitive on `CanvasBuf`.
+fn draw_line_aa(c: &mut CanvasBuf<'_>, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, col: Rgba) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let steps = (len * 1.4).ceil() as i32;
+    let r_ceil = (radius + 1.0).ceil() as i32;
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let px = x0 + dx * t;
+        let py = y0 + dy * t;
+        let ix = px.round() as i32;
+        let iy = py.round() as i32;
+        for oy in -r_ceil..=r_ceil {
+            for ox in -r_ceil..=r_ceil {
+                let d = (((ix + ox) as f32 - px).powi(2) + ((iy + oy) as f32 - py).powi(2)).sqrt();
+                let cov = (radius + 0.65 - d).clamp(0.0, 1.0);
+                if cov > 0.01 {
+                    let a = ((cov * col.a as f32).round() as i32).clamp(0, 255) as u8;
+                    if a > 0 {
+                        blend_px(c, ix + ox, iy + oy, Rgba::new(col.r, col.g, col.b, a));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Procedural crisp vector icon: GPU chip (16x16 footprint).
+fn draw_icon_gpu(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.stroke_rounded_rect(x + 2, y + 2, 12, 12, 2, col);
+    c.stroke_rounded_rect(x + 5, y + 5, 6, 6, 1, with_alpha(col, 210));
+    for i in [4, 7, 10] {
+        c.fill_rect(x + i, y, 2, 2, col);
+        c.fill_rect(x + i, y + 14, 2, 2, col);
+        c.fill_rect(x, y + i, 2, 2, col);
+        c.fill_rect(x + 14, y + i, 2, 2, col);
+    }
+}
+
+/// Procedural crisp vector icon: CPU / RAM die (16x16 footprint).
+fn draw_icon_cpu(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.stroke_rounded_rect(x + 3, y + 3, 10, 10, 2, col);
+    c.fill_rect(x + 6, y + 6, 4, 4, with_alpha(col, 195));
+    for i in [5, 9] {
+        c.fill_rect(x + i, y + 1, 2, 2, col);
+        c.fill_rect(x + i, y + 13, 2, 2, col);
+        c.fill_rect(x + 1, y + i, 2, 2, col);
+        c.fill_rect(x + 13, y + i, 2, 2, col);
+    }
+}
+
+/// Procedural crisp vector icon: Display monitor (16x16 footprint).
+fn draw_icon_display(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.stroke_rounded_rect(x + 1, y + 1, 14, 10, 2, col);
+    c.fill_rect(x + 7, y + 11, 2, 2, col);
+    c.fill_rect(x + 4, y + 13, 8, 2, col);
+}
+
+/// Procedural crisp vector icon: Security / Status shield with check (16x16 footprint).
+fn draw_icon_shield(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    draw_line_aa(c, (x + 8) as f32, (y + 1) as f32, (x + 14) as f32, (y + 3) as f32, 0.9, col);
+    draw_line_aa(c, (x + 14) as f32, (y + 3) as f32, (x + 13) as f32, (y + 10) as f32, 0.9, col);
+    draw_line_aa(c, (x + 13) as f32, (y + 10) as f32, (x + 8) as f32, (y + 14) as f32, 0.9, col);
+    draw_line_aa(c, (x + 8) as f32, (y + 14) as f32, (x + 3) as f32, (y + 10) as f32, 0.9, col);
+    draw_line_aa(c, (x + 3) as f32, (y + 10) as f32, (x + 2) as f32, (y + 3) as f32, 0.9, col);
+    draw_line_aa(c, (x + 2) as f32, (y + 3) as f32, (x + 8) as f32, (y + 1) as f32, 0.9, col);
+    draw_line_aa(c, (x + 5) as f32, (y + 8) as f32, (x + 7) as f32, (y + 10) as f32, 0.85, col);
+    draw_line_aa(c, (x + 7) as f32, (y + 10) as f32, (x + 11) as f32, (y + 5) as f32, 0.85, col);
+}
+
+/// Procedural crisp vector icon: Folder (16x16 footprint).
+fn draw_icon_folder(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.stroke_rounded_rect(x + 1, y + 3, 14, 10, 2, col);
+    c.fill_rect(x + 2, y + 1, 5, 2, col);
+}
+
+/// Procedural crisp vector icon: Info circle `i` (12x12 footprint).
+fn draw_icon_info(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    for deg in (0..360).step_by(24) {
+        let a = (deg as f32).to_radians();
+        let px = cx as f32 + a.cos() * 5.0;
+        let py = cy as f32 + a.sin() * 5.0;
+        blend_px(c, px.round() as i32, py.round() as i32, with_alpha(col, 190));
+    }
+    c.fill_rect(cx, cy - 3, 1, 1, col);
+    c.fill_rect(cx, cy - 1, 1, 4, col);
+}
+
+/// Procedural crisp vector icon: Performance speedometer gauge (16x16 footprint).
+fn draw_icon_gauge(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    let cx = (x + 8) as f32;
+    let cy = (y + 9) as f32;
+    for deg in -205..=25 {
+        let a = (deg as f32).to_radians();
+        blend_px(
+            c,
+            (cx + a.cos() * 6.0).round() as i32,
+            (cy + a.sin() * 6.0).round() as i32,
+            col,
+        );
+    }
+    draw_line_aa(c, cx, cy, cx + 4.0, cy - 4.0, 0.85, col);
+    c.fill_circle_aa(cx, cy, 1.5, col);
+}
+
+/// Procedural crisp vector icon: Lightning bolt centered at `(cx, cy)`.
+fn draw_icon_bolt(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    draw_line_aa(c, (cx + 1) as f32, (cy - 7) as f32, (cx - 4) as f32, (cy + 1) as f32, 0.95, col);
+    draw_line_aa(c, (cx - 4) as f32, (cy + 1) as f32, (cx + 1) as f32, (cy + 1) as f32, 0.95, col);
+    draw_line_aa(c, (cx + 1) as f32, (cy + 1) as f32, (cx - 1) as f32, (cy + 7) as f32, 0.95, col);
+    draw_line_aa(c, (cx - 1) as f32, (cy + 7) as f32, (cx + 4) as f32, (cy - 1) as f32, 0.95, col);
+}
+
+/// Procedural crisp vector icon: Balance scales centered at `(cx, cy)`.
+fn draw_icon_scales(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    draw_line_aa(c, (cx - 6) as f32, (cy - 4) as f32, (cx + 6) as f32, (cy - 4) as f32, 0.85, col);
+    draw_line_aa(c, cx as f32, (cy - 6) as f32, cx as f32, (cy + 6) as f32, 0.85, col);
+    c.fill_rect(cx - 4, cy + 6, 8, 2, col);
+    draw_line_aa(c, (cx - 6) as f32, (cy - 4) as f32, (cx - 8) as f32, (cy + 2) as f32, 0.7, col);
+    draw_line_aa(c, (cx - 6) as f32, (cy - 4) as f32, (cx - 4) as f32, (cy + 2) as f32, 0.7, col);
+    c.fill_rect(cx - 8, cy + 2, 5, 1, col);
+    draw_line_aa(c, (cx + 6) as f32, (cy - 4) as f32, (cx + 4) as f32, (cy + 2) as f32, 0.7, col);
+    draw_line_aa(c, (cx + 6) as f32, (cy - 4) as f32, (cx + 8) as f32, (cy + 2) as f32, 0.7, col);
+    c.fill_rect(cx + 4, cy + 2, 5, 1, col);
+}
+
+/// Procedural crisp vector icon: Rocket centered at `(cx, cy)`.
+fn draw_icon_rocket(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    draw_line_aa(c, (cx - 4) as f32, (cy + 4) as f32, (cx + 5) as f32, (cy - 5) as f32, 1.3, col);
+    draw_line_aa(c, (cx - 5) as f32, (cy + 1) as f32, (cx - 2) as f32, (cy + 4) as f32, 0.8, col);
+    draw_line_aa(c, (cx - 1) as f32, (cy + 5) as f32, (cx - 4) as f32, (cy + 2) as f32, 0.8, col);
+    c.fill_circle_aa((cx + 1) as f32, (cy - 1) as f32, 1.4, with_alpha(col, 230));
+    draw_line_aa(c, (cx - 6) as f32, (cy + 6) as f32, (cx - 4) as f32, (cy + 4) as f32, 0.75, with_alpha(col, 175));
+}
+
+/// Procedural crisp vector icon: Download arrow into tray (16x16 footprint).
+fn draw_icon_download(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.fill_rect(x + 7, y + 1, 2, 9, col);
+    draw_line_aa(c, (x + 4) as f32, (y + 7) as f32, (x + 8) as f32, (y + 11) as f32, 0.9, col);
+    draw_line_aa(c, (x + 12) as f32, (y + 7) as f32, (x + 8) as f32, (y + 11) as f32, 0.9, col);
+    c.fill_rect(x + 2, y + 13, 12, 2, col);
+    c.fill_rect(x + 2, y + 10, 2, 4, col);
+    c.fill_rect(x + 12, y + 10, 2, 4, col);
+}
+
+/// Mini gold crown icon (12x9) for the Monster Plush creator card.
+fn draw_icon_crown(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.fill_rect(x + 1, y + 7, 10, 2, col);
+    draw_line_aa(c, (x + 1) as f32, (y + 7) as f32, (x + 1) as f32, (y + 2) as f32, 0.8, col);
+    draw_line_aa(c, (x + 1) as f32, (y + 2) as f32, (x + 4) as f32, (y + 5) as f32, 0.8, col);
+    draw_line_aa(c, (x + 4) as f32, (y + 5) as f32, (x + 6) as f32, (y + 1) as f32, 0.8, col);
+    draw_line_aa(c, (x + 6) as f32, (y + 1) as f32, (x + 8) as f32, (y + 5) as f32, 0.8, col);
+    draw_line_aa(c, (x + 8) as f32, (y + 5) as f32, (x + 11) as f32, (y + 2) as f32, 0.8, col);
+    draw_line_aa(c, (x + 11) as f32, (y + 2) as f32, (x + 11) as f32, (y + 7) as f32, 0.8, col);
+}
+
+/// Mini warm coffee cup icon (12x11) for the Monster Plush creator card.
+fn draw_icon_coffee(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
+    c.fill_rounded_rect(x + 1, y + 4, 8, 6, 2, col);
+    c.stroke_rounded_rect(x + 8, y + 5, 3, 4, 1, col);
+    c.fill_rect(x + 3, y + 1, 1, 2, with_alpha(col, 180));
+    c.fill_rect(x + 6, y + 1, 1, 2, with_alpha(col, 180));
+}
+
+/// Mini clock/history icon centered at `(cx, cy)` for the Monster Plush Activity Log pill.
+fn draw_icon_clock(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    for deg in (0..360).step_by(18) {
+        let a = (deg as f32).to_radians();
+        blend_px(
+            c,
+            (cx as f32 + a.cos() * 5.2).round() as i32,
+            (cy as f32 + a.sin() * 5.2).round() as i32,
+            col,
+        );
+    }
+    draw_line_aa(c, cx as f32, cy as f32, cx as f32, (cy - 3) as f32, 0.75, col);
+    draw_line_aa(c, cx as f32, cy as f32, (cx + 3) as f32, (cy + 1) as f32, 0.75, col);
+}
+
+/// World globe / constellation backdrop across the top-right Dashboard hero zone.
+/// In `Monster Plush`, renders a glowing stylized Earth sphere with organic continents,
+/// graticule arcs, and luminous city-light network nodes matching the shared reference.
+fn draw_world_constellation(c: &mut CanvasBuf<'_>, pal: &ThemePalette) {
+    if pal.is_plush {
+        let gcx = (CONTENT_X + 555) as f32;
+        let gcy = 152.0f32;
+        let gr = 206.0f32;
+        let min_x = (CONTENT_X + 305).max(0);
+        let max_x = BASE_W.min(c.w as i32);
+        let min_y = TOPBAR_H.max(0);
+        let max_y = 268.min(c.h as i32);
+
+        // 1. Spherical dark-cobalt ocean disk with soft atmospheric rim glow
+        for py in min_y..max_y {
+            let dy = py as f32 - gcy;
+            for px in min_x..max_x {
+                let dx = px as f32 - gcx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist <= gr {
+                    let norm = dist / gr;
+                    let fade = (1.0 - norm * 0.85).clamp(0.0, 1.0);
+                    let rim = if norm > 0.93 { ((norm - 0.93) / 0.07) * 0.55 } else { 0.0 };
+                    let a = ((fade * 0.62 + rim) * 155.0).clamp(0.0, 170.0) as u8;
+                    let col = lerp_rgba(Rgba::new(18, 40, 86, a), Rgba::new(76, 138, 218, a), rim);
+                    blend_px(c, px, py, col);
+                }
+            }
+        }
+
+        // 2. Curved spherical latitude & longitude graticule lines
+        let grid_col = Rgba::new(118, 174, 238, 42);
+        for lat_idx in -3..=3 {
+            let lat_y = gcy + lat_idx as f32 * 38.0;
+            let chord = (gr * gr - (lat_y - gcy).powi(2)).max(0.0).sqrt();
+            if chord < 8.0 {
+                continue;
+            }
+            for s in 0..84 {
+                let t = s as f32 / 84.0;
+                let px = gcx - chord + t * chord * 2.0;
+                let curve = ((t * std::f32::consts::PI).sin()) * (lat_idx as f32 * -7.5);
+                let py = lat_y + curve;
+                if py >= min_y as f32 && py < max_y as f32 && px >= min_x as f32 && px < max_x as f32 {
+                    blend_px(c, px.round() as i32, py.round() as i32, grid_col);
+                }
+            }
+        }
+        for lon_idx in -3..=3 {
+            let lon_scale = lon_idx as f32 * 0.28;
+            for s in 0..84 {
+                let t = (s as f32 / 84.0) * std::f32::consts::PI - std::f32::consts::FRAC_PI_2;
+                let py = gcy + t.sin() * gr;
+                let px = gcx + t.cos() * gr * lon_scale;
+                if py >= min_y as f32 && py < max_y as f32 && px >= min_x as f32 && px < max_x as f32 {
+                    blend_px(c, px.round() as i32, py.round() as i32, grid_col);
+                }
+            }
+        }
+
+        // 3. Organic multi-lobe continents (violet-tinted North America + warm tan Eurasia/Africa)
+        let landmasses: &[(f32, f32, f32, f32, f32, Rgba)] = &[
+            // North America
+            (gcx - 156.0, gcy - 64.0, 34.0, 18.0, 0.2, Rgba::new(142, 108, 178, 125)),
+            (gcx - 134.0, gcy - 44.0, 36.0, 20.0, -0.3, Rgba::new(166, 126, 184, 132)),
+            (gcx - 144.0, gcy - 22.0, 26.0, 15.0, 0.1, Rgba::new(188, 156, 126, 130)),
+            (gcx - 122.0, gcy - 6.0, 18.0, 12.0, 0.4, Rgba::new(176, 148, 114, 118)),
+            // South America
+            (gcx - 98.0, gcy + 26.0, 20.0, 24.0, -0.2, Rgba::new(172, 148, 110, 118)),
+            (gcx - 90.0, gcy + 52.0, 14.0, 22.0, 0.1, Rgba::new(162, 140, 106, 112)),
+            // Greenland / UK
+            (gcx - 62.0, gcy - 86.0, 22.0, 14.0, 0.3, Rgba::new(156, 144, 172, 108)),
+            (gcx - 6.0, gcy - 54.0, 10.0, 12.0, 0.0, Rgba::new(184, 162, 122, 120)),
+            // Europe
+            (gcx + 14.0, gcy - 48.0, 32.0, 18.0, -0.2, Rgba::new(192, 168, 124, 132)),
+            (gcx + 48.0, gcy - 58.0, 38.0, 20.0, 0.1, Rgba::new(176, 162, 126, 128)),
+            // Africa
+            (gcx + 8.0, gcy - 10.0, 32.0, 22.0, 0.0, Rgba::new(204, 178, 130, 138)),
+            (gcx + 26.0, gcy + 14.0, 24.0, 24.0, -0.15, Rgba::new(192, 166, 120, 134)),
+            (gcx + 24.0, gcy + 44.0, 18.0, 22.0, 0.1, Rgba::new(176, 152, 110, 122)),
+            // Middle East & Asia
+            (gcx + 56.0, gcy - 18.0, 28.0, 18.0, 0.3, Rgba::new(196, 172, 126, 134)),
+            (gcx + 92.0, gcy - 34.0, 44.0, 24.0, -0.1, Rgba::new(186, 166, 122, 132)),
+            (gcx + 126.0, gcy - 14.0, 36.0, 22.0, 0.2, Rgba::new(178, 158, 118, 124)),
+            (gcx + 104.0, gcy + 14.0, 24.0, 18.0, -0.2, Rgba::new(172, 152, 114, 118)),
+        ];
+        for &(lx, ly, rx, ry, rot, col) in landmasses {
+            let ca = rot.cos();
+            let sa = rot.sin();
+            let bound = rx.max(ry) * 1.25;
+            let x0 = ((lx - bound).floor() as i32).max(min_x);
+            let x1 = ((lx + bound).ceil() as i32).min(max_x);
+            let y0 = ((ly - bound).floor() as i32).max(min_y);
+            let y1 = ((ly + bound).ceil() as i32).min(max_y);
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let gdist = ((px as f32 - gcx).powi(2) + (py as f32 - gcy).powi(2)).sqrt();
+                    if gdist > gr - 2.0 {
+                        continue;
+                    }
+                    let dx = px as f32 - lx;
+                    let dy = py as f32 - ly;
+                    let u = (dx * ca + dy * sa) / rx;
+                    let v = (-dx * sa + dy * ca) / ry;
+                    let wobble = ((px as f32 * 0.09).sin() * (py as f32 * 0.11).cos()) * 0.26
+                        + ((px as f32 * 0.21 + py as f32 * 0.17).sin()) * 0.11;
+                    let d = u * u + v * v + wobble;
+                    if d < 1.0 {
+                        let edge = ((1.0 - d) * 1.9).clamp(0.0, 1.0);
+                        let a = ((col.a as f32) * edge).round() as u8;
+                        blend_px(c, px, py, Rgba::new(col.r, col.g, col.b, a));
+                    }
+                }
+            }
+        }
+
+        // 4. Luminous golden city-light hubs + subtle orbital connection arcs
+        let hubs: &[(f32, f32, f32)] = &[
+            (gcx - 144.0, gcy - 30.0, 2.1),
+            (gcx - 122.0, gcy - 22.0, 2.5),
+            (gcx - 102.0, gcy + 26.0, 1.9),
+            (gcx + 6.0, gcy - 46.0, 2.3),
+            (gcx + 26.0, gcy - 50.0, 2.5),
+            (gcx + 18.0, gcy - 8.0, 2.1),
+            (gcx + 56.0, gcy - 22.0, 2.4),
+            (gcx + 96.0, gcy - 20.0, 2.3),
+            (gcx + 118.0, gcy + 6.0, 2.1),
+            (gcx + 144.0, gcy - 34.0, 1.9),
+        ];
+        for i in 0..hubs.len() {
+            for j in (i + 1)..hubs.len() {
+                let (ax, ay, _) = hubs[i];
+                let (bx, by, _) = hubs[j];
+                let d2 = (ax - bx).powi(2) + (ay - by).powi(2);
+                if d2 > 600.0 && d2 < 24000.0 {
+                    draw_line_aa(c, ax, ay, bx, by, 0.5, Rgba::new(255, 224, 148, 46));
+                }
+            }
+        }
+        for &(hx, hy, rad) in hubs {
+            if hy >= min_y as f32 && hy < max_y as f32 && hx >= min_x as f32 && hx < max_x as f32 {
+                c.fill_circle_aa(hx, hy, rad * 3.8, Rgba::new(255, 214, 112, 34));
+                c.fill_circle_aa(hx, hy, rad * 1.8, Rgba::new(255, 236, 168, 96));
+                c.fill_circle_aa(hx, hy, rad * 0.85, Rgba::new(255, 252, 232, 235));
+            }
+        }
+        return;
+    }
+
+    let ox = CONTENT_X + 336;
+    let oy = TOPBAR_H + 8;
+    let arc_col = with_alpha(pal.accent, 22);
+    let node_col = with_alpha(pal.accent_2, 90);
+    let link_col = with_alpha(pal.accent, 32);
+    let pts: &[(i32, i32, f32)] = &[
+        (24, 34, 1.4), (42, 42, 1.6), (56, 30, 1.8), (68, 52, 1.5), (52, 64, 1.3),
+        (78, 72, 1.5), (84, 96, 1.7), (96, 114, 1.4), (72, 108, 1.2),
+        (158, 28, 1.6), (176, 36, 1.8), (192, 26, 1.4), (168, 48, 1.5), (186, 56, 1.9),
+        (174, 78, 1.6), (196, 86, 1.5), (182, 112, 1.4), (198, 124, 1.3), (212, 68, 1.6),
+        (228, 34, 1.5), (248, 28, 1.7), (268, 38, 1.8), (288, 32, 1.4), (312, 46, 1.7),
+        (242, 54, 1.6), (266, 64, 2.0), (294, 62, 1.5), (324, 72, 1.6), (254, 82, 1.4),
+        (286, 88, 1.7), (314, 96, 1.8), (336, 116, 1.5), (274, 112, 1.3), (344, 86, 1.4),
+    ];
+    for &(ax, ay, _) in pts {
+        for &(bx, by, _) in pts {
+            let d2 = (ax - bx).pow(2) + (ay - by).pow(2);
+            if d2 > 180 && d2 < 2400 {
+                draw_line_aa(
+                    c,
+                    (ox + ax) as f32,
+                    (oy + ay) as f32,
+                    (ox + bx) as f32,
+                    (oy + by) as f32,
+                    0.5,
+                    link_col,
+                );
+            }
+        }
+    }
+    for row in 0..3 {
+        let base_y = (oy + 36 + row * 42) as f32;
+        for s in 0..70 {
+            let t = s as f32 / 70.0;
+            let px = (ox + 10) as f32 + t * 355.0;
+            let py = base_y + (t * std::f32::consts::PI).sin() * -14.0;
+            blend_px(c, px.round() as i32, py.round() as i32, arc_col);
+        }
+    }
+    for &(px, py, rad) in pts {
+        c.fill_circle_aa((ox + px) as f32, (oy + py) as f32, rad, node_col);
+        c.fill_circle_aa((ox + px) as f32, (oy + py) as f32, rad * 2.4, with_alpha(node_col, 24));
+    }
+}
+
+/// Draws a single soft, tapered, gently curved plush hair strand whose alpha fades out
+/// smoothly toward the tip so fur looks wispy and fluffy rather than spiky.
+#[allow(clippy::too_many_arguments)]
+fn draw_fur_strand(
+    c: &mut CanvasBuf<'_>,
+    x0: f32,
+    y0: f32,
+    dx: f32,
+    dy: f32,
+    bend: f32,
+    root_col: Rgba,
+    tip_col: Rgba,
+) {
+    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+    let nx = -dy / len;
+    let ny = dx / len;
+    let steps = (len * 1.8).ceil().max(4.0) as i32;
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let curve = (t * std::f32::consts::PI).sin() * bend;
+        let px = x0 + dx * t + nx * curve;
+        let py = y0 + dy * t + ny * curve;
+        let base_col = lerp_rgba(root_col, tip_col, t);
+        let fade = (1.0 - t * t) * (base_col.a as f32 / 255.0);
+        let radius = 1.15 * (1.0 - t * 0.65);
+        let ix = px.round() as i32;
+        let iy = py.round() as i32;
+        let r_ceil = (radius + 0.8).ceil() as i32;
+        for oy in -r_ceil..=r_ceil {
+            for ox in -r_ceil..=r_ceil {
+                let d = (((ix + ox) as f32 - px).powi(2) + ((iy + oy) as f32 - py).powi(2)).sqrt();
+                let cov = (radius + 0.5 - d).clamp(0.0, 1.0) * fade;
+                if cov > 0.015 {
+                    let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        blend_px(c, ix + ox, iy + oy, Rgba::new(base_col.r, base_col.g, base_col.b, a));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Soft, dense, feathered plush fur tufts along card perimeters for `Monster Plush` theme.
+fn draw_fur_trim(c: &mut CanvasBuf<'_>, rc: UiRect, color_base: Rgba, color_tip: Rgba, seed: u32) {
+    let mut h = seed.wrapping_mul(2_654_435_761) ^ 0x9E37_79B9;
+    let mut next_u = || -> f32 {
+        h ^= h << 13;
+        h ^= h >> 17;
+        h ^= h << 5;
+        ((h & 0xFFFF) as f32) / 65535.0
+    };
+    let dark_root = Rgba::new(
+        (u16::from(color_base.r) * 48 / 100) as u8,
+        (u16::from(color_base.g) * 44 / 100) as u8,
+        (u16::from(color_base.b) * 58 / 100) as u8,
+        185,
+    );
+    let soft_tip = Rgba::new(
+        ((u16::from(color_base.r) + u16::from(color_tip.r)) / 2) as u8,
+        ((u16::from(color_base.g) + u16::from(color_tip.g)) / 2) as u8,
+        ((u16::from(color_base.b) + u16::from(color_tip.b)) / 2) as u8,
+        155,
+    );
+
+    // Top & bottom feathered plush tufts with natural clumping modulation
+    let mut x = rc.x + 4;
+    while x < rc.x + rc.w - 4 {
+        let tx = (x - rc.x) as f32 / rc.w.max(1) as f32;
+        let clump_top = 0.65 + 0.45 * (tx * 17.0 + seed as f32).sin();
+        let clump_bot = 0.65 + 0.45 * (tx * 15.0 + seed as f32 * 1.7).cos();
+
+        for _ in 0..2 {
+            let sx = x as f32 + (next_u() - 0.5) * 2.5;
+            let len = (4.0 + next_u() * 7.5) * clump_top;
+            let lean = (next_u() - 0.5) * 8.0 + (tx - 0.5) * 3.0;
+            let bend = (next_u() - 0.5) * 2.4;
+            draw_fur_strand(c, sx, (rc.y + 2) as f32, lean, -len, bend, dark_root, soft_tip);
+        }
+        for _ in 0..2 {
+            let bx = x as f32 + (next_u() - 0.5) * 2.5;
+            let len = (4.0 + next_u() * 7.5) * clump_bot;
+            let lean = (next_u() - 0.5) * 8.0 + (tx - 0.5) * 3.0;
+            let bend = (next_u() - 0.5) * 2.4;
+            draw_fur_strand(c, bx, (rc.y + rc.h - 2) as f32, lean, len, bend, dark_root, soft_tip);
+        }
+        x += 2;
+    }
+
+    // Left & right feathered plush tufts
+    let mut y = rc.y + 4;
+    while y < rc.y + rc.h - 4 {
+        let ty = (y - rc.y) as f32 / rc.h.max(1) as f32;
+        let clump = 0.65 + 0.45 * (ty * 13.0 + seed as f32).sin();
+        for _ in 0..2 {
+            let sy = y as f32 + (next_u() - 0.5) * 2.2;
+            let len_l = (3.8 + next_u() * 6.8) * clump;
+            let lean_l = (next_u() - 0.5) * 7.0;
+            draw_fur_strand(c, (rc.x + 2) as f32, sy, -len_l, lean_l, (next_u() - 0.5) * 2.0, dark_root, soft_tip);
+
+            let len_r = (3.8 + next_u() * 6.8) * clump;
+            let lean_r = (next_u() - 0.5) * 7.0;
+            draw_fur_strand(c, (rc.x + rc.w - 2) as f32, sy, len_r, lean_r, (next_u() - 0.5) * 2.0, dark_root, soft_tip);
+        }
+        y += 2;
+    }
+}
+
+/// Peeking fleshy pink/coral reptilian monster eye with soft wrinkled eyelids, vertical slit pupil,
+/// radial lime-gold iris fibers, and soft lavender fur edge along the top bezel for `Monster Plush`.
+fn draw_monster_eye(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, anim_clock: f32) {
+    let brow_w = 78;
+    let brow_h = 33;
+
+    // 1. Soft drop shadow cast beneath the peeking monster brow onto the topbar
+    for dx in -(brow_w + 6)..=(brow_w + 6) {
+        let nx = dx as f32 / (brow_w + 6) as f32;
+        let drop = (1.0 - nx * nx).max(0.0).sqrt() * (brow_h as f32 + 4.0);
+        let dy = drop.round() as i32;
+        c.fill_circle_aa((cx + dx) as f32, (cy + dy - 10) as f32, 3.5, Rgba::new(10, 4, 18, 65));
+    }
+
+    // 2. Soft feathered purple-lavender fur tufts cascading off the right edge of the pink monster brow
+    for idx in 0..28 {
+        let t = idx as f32 / 27.0;
+        let bx = cx as f32 + 46.0 + t * 32.0;
+        let by = (t * 24.0).min(24.0);
+        let len = 8.0 + ((idx * 7) % 8) as f32;
+        let angle = -0.25 + t * 0.65;
+        draw_fur_strand(
+            c,
+            bx,
+            by,
+            angle.cos() * len,
+            angle.sin() * len + 4.0,
+            1.4,
+            Rgba::new(112, 68, 158, 195),
+            Rgba::new(208, 176, 238, 150),
+        );
+    }
+
+    // 3. Fleshy pink/coral monster brow & wrinkled skin mound peeking from the top edge
+    for dx in -brow_w..=brow_w {
+        let nx = dx as f32 / brow_w as f32;
+        let curve = (1.0 - nx * nx).max(0.0).sqrt();
+        let max_y = (curve * brow_h as f32).round() as i32;
+        let px = cx + dx;
+        if px < SIDEBAR_W + 1 || px >= c.w as i32 {
+            continue;
+        }
+        for py in 0..=(cy + max_y - 10).min(c.h as i32 - 1) {
+            let rel_y = (py - cy) as f32 / brow_h as f32;
+            let dist_eye = (((px - cx) as f32 / 1.65).powi(2) + ((py - (cy + 3)) as f32).powi(2)).sqrt();
+            let wrinkle = ((dist_eye * 0.56).sin() * 0.09).clamp(-0.1, 0.1);
+            // Soft ambient occlusion at bottom edge of mound instead of hard black outline
+            let edge_dist = (cy + max_y - 10 - py) as f32;
+            let edge_fade = (edge_dist / 3.0).clamp(0.0, 1.0);
+            let shade = (0.76 + (1.0 - (rel_y + 0.45).clamp(0.0, 1.0)) * 0.28 + wrinkle).clamp(0.48, 1.06);
+            let r = (224.0 * shade).clamp(0.0, 255.0) as u8;
+            let g = (132.0 * shade).clamp(0.0, 255.0) as u8;
+            let b = (158.0 * shade).clamp(0.0, 255.0) as u8;
+            let a = (252.0 * edge_fade).round() as u8;
+            blend_px(c, px, py, Rgba::new(r, g, b, a));
+        }
+    }
+
+    // 4. Almond-shaped eye socket with soft fleshy pink-rose eyelid rim (no harsh black border)
+    let eye_cx = cx as f32;
+    let eye_cy = (cy + 4) as f32;
+    let eye_rx = 22.0f32;
+    let eye_ry = 12.2f32;
+    let gaze_x = (anim_clock * 0.75).sin() * 1.8;
+    let gaze_y = (anim_clock * 0.48).cos() * 0.6;
+
+    let min_x = (eye_cx - eye_rx - 6.0).floor() as i32;
+    let max_x = (eye_cx + eye_rx + 6.0).ceil() as i32;
+    let min_y = (eye_cy - eye_ry - 6.0).floor().max(0.0) as i32;
+    let max_y = (eye_cy + eye_ry + 6.0).ceil() as i32;
+
+    for py in min_y..=max_y {
+        for px in min_x..=max_x {
+            let dx = px as f32 - eye_cx;
+            let dy = py as f32 - eye_cy;
+            let nx = dx / eye_rx;
+            if nx.abs() >= 1.0 {
+                continue;
+            }
+            let arch = (1.0 - nx * nx).max(0.0);
+            let open_h = eye_ry * arch.powf(0.75);
+            let dist_from_lid = open_h - dy.abs();
+
+            if dist_from_lid < -3.2 {
+                continue;
+            }
+            if dist_from_lid < 0.0 {
+                // Soft shaded fleshy eyelid fold (mauve-rose outer crease -> deep plum-rose lash rim)
+                let rim_t = (1.0 + dist_from_lid / 3.2).clamp(0.0, 1.0);
+                let col = lerp_rgba(Rgba::new(178, 86, 114, 150), Rgba::new(82, 26, 46, 235), rim_t);
+                blend_px(c, px, py, col);
+                continue;
+            }
+
+            let id_x = dx - gaze_x;
+            let id_y = dy - gaze_y;
+            let iris_r = 10.6f32;
+            let r_dist = (id_x * id_x + id_y * id_y).sqrt();
+
+            let lid_shadow = if dy < -open_h * 0.38 {
+                let s = ((-dy - open_h * 0.38) / (open_h * 0.62)).clamp(0.0, 1.0);
+                1.0 - s * 0.42
+            } else {
+                1.0
+            };
+
+            let mut col = if r_dist <= iris_r {
+                let norm_r = r_dist / iris_r;
+                let angle = id_y.atan2(id_x);
+                let fibers = ((angle * 19.0).sin() * 0.5 + (angle * 31.0 + norm_r * 6.0).cos() * 0.5) * 0.14;
+                let slit_w = 2.1 * (1.0 - (id_y / (iris_r * 0.78)).powi(2)).max(0.0);
+                if id_y.abs() < iris_r * 0.78 && id_x.abs() < slit_w {
+                    Rgba::new(10, 12, 10, 255)
+                } else if norm_r > 0.84 {
+                    Rgba::new(28, 52, 22, 255)
+                } else {
+                    let base = lerp_rgba(
+                        Rgba::new(236, 226, 86, 255),
+                        Rgba::new(106, 168, 42, 255),
+                        norm_r,
+                    );
+                    let f_scale = (1.0 + fibers).clamp(0.7, 1.25);
+                    Rgba::new(
+                        (f32::from(base.r) * f_scale).clamp(0.0, 255.0) as u8,
+                        (f32::from(base.g) * f_scale).clamp(0.0, 255.0) as u8,
+                        (f32::from(base.b) * f_scale).clamp(0.0, 255.0) as u8,
+                        255,
+                    )
+                }
+            } else {
+                let corner = nx.abs().powi(2);
+                lerp_rgba(Rgba::new(236, 232, 214, 255), Rgba::new(196, 142, 150, 255), corner * 0.75)
+            };
+
+            col = Rgba::new(
+                (f32::from(col.r) * lid_shadow) as u8,
+                (f32::from(col.g) * lid_shadow) as u8,
+                (f32::from(col.b) * lid_shadow) as u8,
+                255,
+            );
+            blend_px(c, px, py, col);
+        }
+    }
+
+    // Wet specular catchlights
+    c.fill_circle_aa(eye_cx + gaze_x - 3.4, eye_cy + gaze_y - 3.2, 2.0, Rgba::new(255, 255, 255, 235));
+    c.fill_circle_aa(eye_cx + gaze_x + 3.2, eye_cy + gaze_y + 2.6, 0.9, Rgba::new(255, 255, 255, 170));
+}
+
+/// Sculpted plush-lipped monster grin & rounded ivory teeth tucked into the lower blue plush lip
+/// of the primary CTA button for `Monster Plush` theme.
+fn draw_monster_teeth(c: &mut CanvasBuf<'_>, btn_rc: UiRect, cx: i32, mouth_y: i32) {
+    let half_w = 88;
+    let mouth_h = 8.5f32;
+
+    // 1. Subtle horizontal seam crease across the blue plush button parting into the mouth
+    for px in (btn_rc.x + 10)..(btn_rc.x + btn_rc.w - 10) {
+        let dist_c = (px - cx).abs();
+        if dist_c > half_w {
+            let fade = (1.0 - ((dist_c - half_w) as f32 / (btn_rc.w as f32 * 0.4))).clamp(0.15, 1.0);
+            blend_px(c, px, mouth_y, Rgba::new(8, 18, 46, (145.0 * fade) as u8));
+            blend_px(c, px, mouth_y + 1, Rgba::new(84, 146, 240, (70.0 * fade) as u8));
+        }
+    }
+
+    // 2. Deep shadowed mouth cavity + sculpted blue plush upper/lower lip folds
+    for dx in -half_w..=half_w {
+        let nx = dx as f32 / half_w as f32;
+        let curve = (1.0 - nx * nx).max(0.0).powf(0.85);
+        let top_y = (mouth_y as f32 - curve * 2.6).round() as i32;
+        let bot_y = (mouth_y as f32 + curve * mouth_h).round() as i32;
+        let px = cx + dx;
+        for py in top_y..=bot_y {
+            let depth = ((py - top_y) as f32 / (bot_y - top_y).max(1) as f32).clamp(0.0, 1.0);
+            let col = lerp_rgba(Rgba::new(8, 4, 12, 250), Rgba::new(26, 10, 18, 250), depth * 0.45);
+            blend_px(c, px, py, col);
+        }
+        // Soft sculpted upper & lower blue plush lip ridges
+        blend_px(c, px, top_y - 2, Rgba::new(14, 34, 82, 165));
+        blend_px(c, px, top_y - 1, Rgba::new(8, 18, 44, 215));
+        blend_px(c, px, bot_y + 1, Rgba::new(78, 142, 242, (165.0 * curve + 35.0) as u8));
+        blend_px(c, px, bot_y + 2, Rgba::new(36, 84, 174, 210));
+    }
+
+    // 3. Closely-spaced rounded ivory teeth peeking from under the upper lip shadow
+    let num_upper = 17;
+    for i in 0..num_upper {
+        let t = (i as f32 + 0.5) / num_upper as f32;
+        let nx = (t - 0.5) * 2.0; // -1..1
+        let tx = cx as f32 + nx * (half_w as f32 - 8.0);
+        let arch = (1.0 - nx * nx).max(0.0).powf(0.7);
+        let corner_dim = 0.55 + 0.45 * arch;
+        let tooth_w = (3.6 * (0.65 + 0.35 * arch)).max(2.0);
+        let tooth_h = (5.4 * (0.45 + 0.55 * arch)).max(2.2);
+        let base_y = mouth_y as f32 - arch * 2.2;
+
+        let x0 = (tx - tooth_w).floor() as i32;
+        let x1 = (tx + tooth_w).ceil() as i32;
+        let y0 = base_y.floor() as i32;
+        let y1 = (base_y + tooth_h).ceil() as i32;
+        for py in y0..=y1 {
+            let v = ((py as f32 - base_y) / tooth_h).clamp(0.0, 1.0);
+            // Smooth rounded-peg profile
+            let half_span = tooth_w * (1.0 - v * v * 0.72).max(0.0).sqrt();
+            for px in x0..=x1 {
+                let d = (px as f32 - tx).abs();
+                if d <= half_span {
+                    let edge_shade = (1.0 - (d / half_span.max(0.5)).powi(2) * 0.28) * corner_dim;
+                    // Darker under upper lip shadow at v=0, brighter ivory tip at v=0.8
+                    let col = lerp_rgba(
+                        Rgba::new(148, 124, 108, 250),
+                        Rgba::new(248, 238, 224, 255),
+                        (v * 0.85 + 0.15).clamp(0.0, 1.0),
+                    );
+                    blend_px(
+                        c,
+                        px,
+                        py,
+                        Rgba::new(
+                            (f32::from(col.r) * edge_shade) as u8,
+                            (f32::from(col.g) * edge_shade) as u8,
+                            (f32::from(col.b) * edge_shade) as u8,
+                            255,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. Subtle smaller lower ivory teeth peeking along the bottom lip
+    let num_lower = 13;
+    for i in 0..num_lower {
+        let t = (i as f32 + 0.5) / num_lower as f32;
+        let nx = (t - 0.5) * 2.0;
+        let tx = cx as f32 + nx * (half_w as f32 - 16.0);
+        let arch = (1.0 - nx * nx).max(0.0).powf(0.8);
+        let corner_dim = 0.50 + 0.50 * arch;
+        let tooth_w = (3.0 * (0.65 + 0.35 * arch)).max(1.8);
+        let tooth_h = (3.4 * arch).max(1.6);
+        let base_y = mouth_y as f32 + arch * mouth_h;
+
+        let x0 = (tx - tooth_w).floor() as i32;
+        let x1 = (tx + tooth_w).ceil() as i32;
+        let y0 = (base_y - tooth_h).floor() as i32;
+        let y1 = base_y.ceil() as i32;
+        for py in y0..=y1 {
+            let v = ((base_y - py as f32) / tooth_h).clamp(0.0, 1.0);
+            let half_span = tooth_w * (1.0 - v * v * 0.72).max(0.0).sqrt();
+            for px in x0..=x1 {
+                let d = (px as f32 - tx).abs();
+                if d <= half_span {
+                    let edge_shade = (1.0 - (d / half_span.max(0.5)).powi(2) * 0.25) * corner_dim;
+                    let col = lerp_rgba(
+                        Rgba::new(142, 118, 102, 245),
+                        Rgba::new(238, 228, 214, 255),
+                        v * 0.8 + 0.2,
+                    );
+                    blend_px(
+                        c,
+                        px,
+                        py,
+                        Rgba::new(
+                            (f32::from(col.r) * edge_shade) as u8,
+                            (f32::from(col.g) * edge_shade) as u8,
+                            (f32::from(col.b) * edge_shade) as u8,
+                            255,
+                        ),
+                    );
+                }
+            }
         }
     }
 }

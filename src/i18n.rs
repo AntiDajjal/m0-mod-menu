@@ -87,6 +87,7 @@ pub fn submenu_title(sub: SubmenuId, lang: Language) -> &'static str {
         SubmenuId::TrainerTattooStudio => "DÖVME STÜDYOSU",
         SubmenuId::TrainerEquippedParts => "UYUM & PARÇALAR",
         SubmenuId::TrainerStatus => "TRAINER MOTORU",
+        SubmenuId::PictureStudio | SubmenuId::TrainerPicture => "GÖRÜNTÜ & GÖRSEL",
     }
 }
 
@@ -141,6 +142,9 @@ pub fn submenu_breadcrumb(sub: SubmenuId, lang: Language) -> &'static str {
         SubmenuId::TrainerTattooStudio => "ALAN & ALT BÖLGEYE GÖRE 1.458 DÖVME",
         SubmenuId::TrainerEquippedParts => "KIYAFET UYUMU, HIZLI TEMİZLEME & PARÇALAR",
         SubmenuId::TrainerStatus => "HOOK & MOTOR DURUMU",
+        SubmenuId::PictureStudio | SubmenuId::TrainerPicture => {
+            "BULANIKLIK GİDERME, KESKİNLEŞTİRME & RENK STÜDYOSU"
+        }
     }
 }
 
@@ -1485,6 +1489,35 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "Open AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)" => {
             "AMDNR 0.3.5.8.30 Aç (Mochi 0.1.1 + XeFG 6x)"
         }
+        // Picture & Visual Settings Studio (v1.7.6)
+        "PICTURE & VISUALS" => "GÖRÜNTÜ & GÖRSEL",
+        "NO BLUR, SHARPENING, DE-HAZE & COLOR STUDIO" => "BULANIKLIK GİDERME, KESKİNLEŞTİRME & RENK STÜDYOSU",
+        "Picture & Visual Settings" => "Görüntü & Görsel Ayarları",
+        "Picture Preset" => "Görüntü Profili",
+        "Off (Vanilla)" => "Kapalı (Orijinal)",
+        "No Blur + Sharp" => "Bulanıksız + Keskin",
+        "Vivid Leonida" => "Canlı Leonida",
+        "Cinema HDR" => "Sinema HDR",
+        "Night Clarity" => "Gece Netliği",
+        "1-Click No Blur + Sharp Look" => "Tek Tıkla Bulanıksız + Keskin",
+        "Before / After Split Compare" => "Önce / Sonra Bölünmüş Kıyasla",
+        "NO BLUR & SHARPENING" => "BULANIKLIK GİDERME & KESKİNLEŞTİRME",
+        "Camera Anti-Blur (No Motion Blur)" => "Kamera Anti-Bulanıklık (Hareket Bulanıklığı Yok)",
+        "Motion Anti-Blur Strength" => "Hareket Anti-Bulanıklık Gücü",
+        "Sharpening (Luma RCAS)" => "Keskinleştirme (Luma RCAS)",
+        "De-Blur & Micro-Clarity" => "Bulanıklık Giderme & Mikro Netlik",
+        "De-Haze (Clear Milky Fog)" => "Sis Giderme (Mat Pus Temizle)",
+        "COLOR, TONE & VIGNETTE" => "RENK, TON & VİNYET",
+        "Brightness / Exposure" => "Parlaklık / Pozlama",
+        "Contrast" => "Kontrast",
+        "Gamma" => "Gama",
+        "Vibrance (Skin-Safe)" => "Canlılık (Cilt Korumalı)",
+        "Saturation" => "Doygunluk",
+        "Color Temperature" => "Renk Sıcaklığı",
+        "Shadow Lift / Black Depth" => "Gölge Aydınlatma / Siyah Derinlik",
+        "Vignette / Anti-Vignette" => "Vinyet / Anti-Vinyet",
+        "IN-GAME VISION FX & RESET" => "OYUN İÇİ GÖRÜŞ EFEKTLERİ & SIFIRLA",
+        "Reset Picture Settings (Vanilla)" => "Görüntü Ayarlarını Sıfırla (Orijinal)",
         "Open AMDLSS5 Releases (RX 9000/7000)" => "AMDLSS5 Sürümlerini Aç (RX 9000/7000)",
         "Open NeuralHub Releases (RX 9000/7000/6000)" => "NeuralHub Sürümlerini Aç (RX 9000/7000/6000)",
         "Open AMD FidelityFX SDK v2.4.0" => "AMD FidelityFX SDK v2.4.0 Sayfasını Aç",

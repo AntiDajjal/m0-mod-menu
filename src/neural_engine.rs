@@ -2135,9 +2135,48 @@ mod win_impl {
         }
 
         pub fn close_gracefully(mut self) {
+            // Disarm live DLSS-G Frame Generation cleanly BEFORE shutting down WNDO so
+            // nvngx_dlssg.dll releases its FG swapchain presenter cleanly on RTX 50/40/30.
+            if self.capture_active
+                && self.overlay_open
+                && (FG_LIVE_MULT.load(Ordering::Relaxed) >= 2 || self.active_params.fg_mult >= 2)
+            {
+                let mut safe_params = self.active_params.clone();
+                safe_params.fg_mult = 0;
+                let flags = build_frame_flags(true, 0, 0, false, false);
+                let idx = self.frame_index;
+                self.frame_index = self.frame_index.wrapping_add(1);
+                self.pts = self.pts.wrapping_add(1);
+                let fh = VideoFrameHeader {
+                    magic: FRAME_MAGIC,
+                    index: idx,
+                    reset: 0,
+                    reserved: flags,
+                    pts: self.pts,
+                };
+                if let Some(stdin) = self.stdin.as_mut() {
+                    let _ = stdin.write_all(as_bytes(&fh));
+                    let _ = stdin.write_all(&self.zero_motion);
+                    let _ = stdin.flush();
+                }
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match self.rx.recv_timeout(rem) {
+                        Ok(WorkerReply::Out(_)) | Ok(WorkerReply::Eof) => break,
+                        Ok(WorkerReply::Ack(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+                FG_FPS_X10.store(0, Ordering::Relaxed);
+                FG_LIVE_MULT.store(0, Ordering::Relaxed);
+                let _ = safe_params;
+            }
             self.suspend_for_idle();
             drop(self.stdin.take());
-            if self.child.wait_timeout(2500) {
+            if self.child.wait_timeout(3000) {
                 return;
             }
             self.child.kill();
@@ -2210,12 +2249,14 @@ mod win_impl {
         let mut seq = 1u64;
         let mut backoff_until: Option<Instant> = None;
         let mut dda_fallback_to_wgc = false;
+        let mut wgc_fallback_to_dda = false;
         let mut verified_runtime_key: Option<(PathBuf, u64, u64)> = None;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             let desired = desired_snapshot();
             if !desired.enabled {
                 dda_fallback_to_wgc = false;
+                wgc_fallback_to_dda = false;
                 clear_live_metrics(EnginePhase::Off);
                 set_status_text("Off — toggle ON in DLSS 5 Neural Engine");
                 let (lock, cv) = ctl();
@@ -2261,11 +2302,19 @@ mod win_impl {
             let win_rect = query_window_frame_rect(hwnd);
             let win_origin = win_rect.map(|(o, _)| o);
             let win_size = win_rect.map(|(_, s)| s);
-            let effective_mode = if dda_fallback_to_wgc {
+            let is_vodka = crate::injector::is_vodka_process();
+            let effective_mode = if wgc_fallback_to_dda {
+                Dlss5CaptureMode::DdaDisplay
+            } else if dda_fallback_to_wgc {
                 Dlss5CaptureMode::WgcWindow
             } else {
                 desired.capture_mode
             };
+            if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
+                crate::config::append_boost_log(
+                    "[DLSS5] Note: WGC capture on VODKA shares DWM with Streamline — DDA 10-bit is recommended for maximum stability",
+                );
+            }
             let (origin, init_size) = match effective_mode {
                 Dlss5CaptureMode::DdaDisplay => (mon_origin, mon_size.or(win_size)),
                 Dlss5CaptureMode::WgcWindow => {
@@ -2387,6 +2436,9 @@ mod win_impl {
 
             if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
                 crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
+                if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
+                    wgc_fallback_to_dda = true;
+                }
                 sess.close_gracefully();
                 clear_live_metrics(EnginePhase::Error);
                 set_status_text(err);
@@ -2397,6 +2449,7 @@ mod win_impl {
                 dda_fallback_to_wgc = true;
             }
 
+            let sess_started_at = Instant::now();
             let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
             ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
             RUNTIME_ACTIVE_FOR_CLARITY.store(desired.pause_clarity, Ordering::Release);
@@ -2434,13 +2487,38 @@ mod win_impl {
 
                 let want_hdr = resolve_effective_hdr(cur.hdr_mode);
                 if cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr) {
-                    if cur.capture_mode != sess.active_params.capture_mode {
+                    // Debounce rapid clicks in [Insert] -> DLSS 5 for up to 450ms so we never
+                    // trigger overlapping NGX teardown/create storms on nvwgf2umx.dll.
+                    let mut last_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
+                    let debounce_end = Instant::now() + Duration::from_millis(450);
+                    while Instant::now() < debounce_end {
+                        if STOP_REQUESTED.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(75));
+                        let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(last_gen);
+                        if cur_gen != last_gen {
+                            last_gen = cur_gen;
+                        }
+                    }
+                    let settled = desired_snapshot();
+                    let settled_hdr = resolve_effective_hdr(settled.hdr_mode);
+                    if !settled.needs_worker_restart(&sess.active_params, settled_hdr != sess.effective_hdr)
+                    {
+                        sess.active_params = settled;
+                        continue;
+                    }
+                    if settled.capture_mode != sess.active_params.capture_mode {
                         dda_fallback_to_wgc = false;
+                        wgc_fallback_to_dda = false;
                     }
                     ENGINE_PHASE.store(EnginePhase::Reconfiguring as u32, Ordering::Release);
                     set_status_text("Applying Capture / HDR / Stabilizer / Interval change...");
+                    FG_FPS_X10.store(0, Ordering::Relaxed);
+                    FG_LIVE_MULT.store(0, Ordering::Relaxed);
                     sess.close_gracefully();
-                    std::thread::sleep(Duration::from_millis(600));
+                    // Allow NVIDIA nvwgf2umx.dll to flush & reclaim NGX DLSSNR/DLSSG/NVOFA allocations.
+                    std::thread::sleep(Duration::from_millis(1500));
                     break;
                 }
 
@@ -2449,6 +2527,9 @@ mod win_impl {
                     let fh = sess.full_h;
                     if let Err(err) = sess.reconfigure_rnsz(&cur, fw, fh, 10) {
                         crate::config::append_boost_log(&format!("[DLSS5] RNSZ error: {err}"));
+                        if is_vodka && !sess.using_dda && sess_started_at.elapsed() < Duration::from_secs(15) {
+                            wgc_fallback_to_dda = true;
+                        }
                         sess.close_gracefully();
                         clear_live_metrics(EnginePhase::Error);
                         set_status_text(err);
@@ -2583,6 +2664,12 @@ mod win_impl {
                     }
                     Err(err) => {
                         crate::config::append_boost_log(&format!("[DLSS5] Stream error: {err}"));
+                        if is_vodka && !sess.using_dda && sess_started_at.elapsed() < Duration::from_secs(15) {
+                            wgc_fallback_to_dda = true;
+                            crate::config::append_boost_log(
+                                "[DLSS5] WGC exited early on VODKA — falling back to DDA 10-bit automatically",
+                            );
+                        }
                         sess.close_gracefully();
                         clear_live_metrics(EnginePhase::Error);
                         set_status_text(err);

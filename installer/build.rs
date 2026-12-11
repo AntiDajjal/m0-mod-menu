@@ -21,6 +21,7 @@ fn main() {
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
 
     println!("cargo:rerun-if-changed=m0_setup.rc");
+    println!("cargo:rerun-if-changed=m0_vodka.rc");
     println!("cargo:rerun-if-changed=m0_standalone.rc");
     println!("cargo:rerun-if-changed=m0_setup.manifest");
     println!("cargo:rerun-if-changed=../assets/m0_icon.ico");
@@ -71,7 +72,8 @@ fn main() {
         let rc_exe = find_rc_exe().unwrap_or_else(|| PathBuf::from("rc.exe"));
         for (bin_name, rc_file, res_file) in [
             ("M0-Mod-Menu-Setup", "m0_setup.rc", "m0_setup.res"),
-            ("M0-Mod-Menu-Standalone", "m0_standalone.rc", "m0_standalone.res"),
+            ("M0-Vodka-Booster", "m0_vodka.rc", "m0_vodka.res"),
+            ("M0-Trainer-Only", "m0_standalone.rc", "m0_standalone.res"),
         ] {
             let rc_path = manifest_dir.join(rc_file);
             let res_path = out_dir.join(res_file);
