@@ -26,18 +26,20 @@ use crate::telemetry::{self, BottleneckSeverity};
 use crate::theme::{self, ViceGlassTheme, lerp_rgba, scale_alpha, with_alpha};
 use crate::ui_widgets::{CanvasBuf, blend_premul};
 
-const M0_BADGE_RAW: &[u8] = include_bytes!("../assets/m0_badge_52.bin");
-const M0_BADGE_SZ: usize = 52;
-const HEADER_BADGE_SZ: usize = 34;
+const M0_LOGO_RAW: &[u8] = include_bytes!("../assets/m0_logo_128x68.bin");
+const M0_LOGO_SRC_W: usize = 128;
+const M0_LOGO_SRC_H: usize = 68;
+const HEADER_LOGO_W: usize = 48;
+const HEADER_LOGO_H: usize = 26;
 
-fn m0_badge_pixels_34() -> &'static [u32] {
+fn m0_logo_pixels_header() -> &'static [u32] {
     static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
     PIXELS.get_or_init(|| {
-        let src: Vec<u32> = M0_BADGE_RAW
+        let src: Vec<u32> = M0_LOGO_RAW
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
-        downsample_premul(&src, M0_BADGE_SZ, M0_BADGE_SZ, HEADER_BADGE_SZ, HEADER_BADGE_SZ)
+        downsample_premul(&src, M0_LOGO_SRC_W, M0_LOGO_SRC_H, HEADER_LOGO_W, HEADER_LOGO_H)
     })
 }
 
@@ -647,11 +649,11 @@ impl BoostRenderer {
 
         // 2. Compact Header Bar (56px): M0 glowing emblem + Title + Version pill + BOOST|TRAINER + AUTO-TUNED chip
         self.blit_premul_image_alpha(
-            x + 12,
-            y + 11,
-            HEADER_BADGE_SZ,
-            HEADER_BADGE_SZ,
-            m0_badge_pixels_34(),
+            x + 10,
+            y + 15,
+            HEADER_LOGO_W,
+            HEADER_LOGO_H,
+            m0_logo_pixels_header(),
             alpha_mul,
         );
 
@@ -666,15 +668,15 @@ impl BoostRenderer {
         let mut title_px = 18;
         for cand in [18, 16, 15] {
             title_px = cand;
-            if self.measure_width(FontKind::Banner, cand, title_str) <= (title_max_x - (x + 54)) {
+            if self.measure_width(FontKind::Banner, cand, title_str) <= (title_max_x - (x + 64)) {
                 break;
             }
         }
         let title_w = self
             .measure_width(FontKind::Banner, title_px, title_str)
-            .min(title_max_x - (x + 54));
+            .min(title_max_x - (x + 64));
         self.draw_text_clipped(
-            x + 54,
+            x + 64,
             y + 18 + (18 - title_px) / 2,
             title_max_x,
             FontKind::Banner,
@@ -685,7 +687,7 @@ impl BoostRenderer {
         );
 
         // Subtle version pill next to title
-        let vx = (x + 54 + title_w + 6).min(TAB_SWITCH_X - ver_w - 8);
+        let vx = (x + 64 + title_w + 6).min(TAB_SWITCH_X - ver_w - 8);
         let vy = y + 19;
         if vx + ver_w <= TAB_SWITCH_X - 6 {
             let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);

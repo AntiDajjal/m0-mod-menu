@@ -266,19 +266,36 @@ impl FsrRuntimeStatus {
     }
 }
 
-/// Inspects `LARP_FSR_PATH`, `Larp\bin\fsr\`, `Larp\bin\`, and `Larp\bin\dittosr\` for
+fn amd_runtime_exe_dir(larp_root: &Path) -> PathBuf {
+    if larp_root.join("vodka.exe").is_file() {
+        larp_root.to_path_buf()
+    } else {
+        larp_root.join("bin")
+    }
+}
+
+/// Inspects `LARP_FSR_PATH`, `<Vodka>\fsr\` / `Larp\bin\fsr\`, exe dir, and `dittosr\` for
 /// AMD FidelityFX SDK DLLs and DittoSR.
 pub fn detect_fsr_runtime(larp_root: &Path) -> FsrRuntimeStatus {
-    let bin = larp_root.join("bin");
-    let mut candidates = Vec::with_capacity(3);
+    let is_vodka_root = larp_root.join("vodka.exe").is_file();
+    let bin = amd_runtime_exe_dir(larp_root);
+    let mut candidates = Vec::with_capacity(5);
     if let Ok(env_p) = std::env::var("LARP_FSR_PATH") {
         let t = env_p.trim();
         if !t.is_empty() {
             candidates.push(PathBuf::from(t));
         }
     }
-    candidates.push(bin.join("fsr"));
-    candidates.push(bin.clone());
+    if is_vodka_root {
+        candidates.push(larp_root.join("fsr"));
+        candidates.push(larp_root.to_path_buf());
+        candidates.push(larp_root.join("bin").join("fsr"));
+        candidates.push(larp_root.join("bin"));
+    } else {
+        candidates.push(bin.join("fsr"));
+        candidates.push(bin.clone());
+        candidates.push(larp_root.join("fsr"));
+    }
 
     let mut chosen: Option<PathBuf> = None;
     for dir in &candidates {
@@ -287,7 +304,13 @@ pub fn detect_fsr_runtime(larp_root: &Path) -> FsrRuntimeStatus {
             break;
         }
     }
-    let active_dir = chosen.unwrap_or_else(|| bin.join("fsr"));
+    let active_dir = chosen.unwrap_or_else(|| {
+        if is_vodka_root {
+            larp_root.join("fsr")
+        } else {
+            bin.join("fsr")
+        }
+    });
     let loader_p = active_dir.join("amd_fidelityfx_loader_dx12.dll");
     let up_p = active_dir.join("amd_fidelityfx_upscaler_dx12.dll");
     let fg_p = active_dir.join("amd_fidelityfx_framegeneration_dx12.dll");
@@ -490,7 +513,7 @@ pub fn optiscaler_ini_has_amdnr_markers(ini_path: &Path) -> bool {
 /// Inspects `Larp\bin\` (and `Larp\M0ModMenu\amdnr\`) for `AMDNR 0.3.5.8.30` runtimes,
 /// XeFG MFG, Ray Regeneration, the downloaded Launcher, and dual-proxy conflicts.
 pub fn inspect_amdnr_install(larp_root: &Path) -> AmdnrInstallDetails {
-    let bin = larp_root.join("bin");
+    let bin = amd_runtime_exe_dir(larp_root);
     let sub_opti = bin.join("OptiScaler");
     let sub_amdnr = bin.join("AMDNR");
 
@@ -576,7 +599,7 @@ pub fn inspect_amdnr_install(larp_root: &Path) -> AmdnrInstallDetails {
 /// Detects whether `AMDNR 0.3.5.8.30`, `AMDLSS5`, `DLSS-NR-on-AMD` (`NeuralHub`), or `DLSSNR-AMD`
 /// is installed inside `Larp\bin\` (or `Larp\`).
 pub fn detect_amd_neural_backend(larp_root: &Path) -> AmdNeuralBackend {
-    let bin = larp_root.join("bin");
+    let bin = amd_runtime_exe_dir(larp_root);
     // 1. 3zwr1/AMD-NR---OptiScaler (AMDNR 0.3.5.8.30 — Mochi 0.1.1 / lmxxf 0.4.6.2 / Anywhere / OptiScaler NR)
     let amdnr = inspect_amdnr_install(larp_root);
     if amdnr.installed {
@@ -908,6 +931,32 @@ mod tests {
         std::fs::remove_file(bin.join("MochizukiNrRuntime.dll")).unwrap();
         std::fs::remove_file(sub.join("LmxxfNrRuntime.dll")).unwrap();
         std::fs::write(bin.join("OptiScaler.ini"), "[NeuralHub]\nFoveatedNr=true\n").unwrap();
+        assert_eq!(
+            detect_amd_neural_backend(&tmp),
+            AmdNeuralBackend::AmdnrOptiScaler
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vodka_root_fsr_240_and_amdnr_detection_work_without_bin_subdir() {
+        let tmp = std::env::temp_dir().join(format!("m0_vodka_amd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let fsr_dir = tmp.join("fsr");
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::write(tmp.join("vodka.exe"), b"MZvodka").unwrap();
+
+        // Populate exact SDK v2.4.0 sizes into <Vodka>\fsr\ (no bin\ subdirectory)
+        for asset in FSR_SDK_240_ASSETS {
+            let p = fsr_dir.join(asset.filename);
+            std::fs::write(&p, vec![0u8; asset.expected_size as usize]).unwrap();
+        }
+        let fsr_st = detect_fsr_runtime(&tmp);
+        assert!(fsr_st.is_latest_sdk_240(), "got {fsr_st:?}");
+        assert_eq!(fsr_st.fsr_dir.as_deref(), Some(fsr_dir.as_path()));
+
+        std::fs::write(tmp.join("MochizukiNrRuntime.dll"), b"MZ").unwrap();
         assert_eq!(
             detect_amd_neural_backend(&tmp),
             AmdNeuralBackend::AmdnrOptiScaler

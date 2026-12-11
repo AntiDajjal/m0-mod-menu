@@ -169,6 +169,32 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         )
         .map_err(|e| format!("write vodka_04_settings_plush.png: {e}"))?;
 
+        // 4b. Cyber Violet (Dashboard + Settings)
+        st.theme = ui_state::LauncherTheme::CyberViolet;
+        st.active_tab = NavTab::Dashboard;
+        st.nav_pill_y = 0.0;
+        st.dlss5_ready = true;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_09_cyber_violet.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_09_cyber_violet.png: {e}"))?;
+        st.dlss5_ready = false;
+
+        st.active_tab = NavTab::Settings;
+        st.nav_pill_y = 3.0;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("vodka_10_settings_cyber.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write vodka_10_settings_cyber.png: {e}"))?;
+
         // 5. Keybinds Tab (Obsidian Blue)
         st.theme = ui_state::LauncherTheme::ObsidianBlue;
         st.active_tab = NavTab::Keybinds;
@@ -1115,6 +1141,7 @@ mod win_gui {
         brush_well_obsidian: HBRUSH,
         brush_well_plush: HBRUSH,
         brush_well_vice: HBRUSH,
+        brush_well_cyber: HBRUSH,
         font_mono: Cell<HFONT>,
         dpi_scale: Cell<f32>,
         updating_path: Cell<bool>,
@@ -2242,14 +2269,14 @@ mod win_gui {
                 let larp_path = PathBuf::from(larp_str.trim());
                 if ops::normalize_port_dir_any(&larp_path).is_none() {
                     with_app(|ctx| {
-                        ctx.ui.borrow_mut().push_log(
-                            LogSeverity::Error,
-                            if want_fsr {
-                                "Please select a valid Larp / VODKA folder before installing AMD FSR 4.1.2."
-                            } else {
-                                "Please select a valid Larp / VODKA folder before downloading DLSS 5."
-                            },
-                        );
+                        let msg = if want_fsr {
+                            "Please select a valid Larp / VODKA folder before installing AMD FSR 4.1.2."
+                        } else {
+                            "Please select a valid Larp / VODKA folder before downloading DLSS 5."
+                        };
+                        let mut st = ctx.ui.borrow_mut();
+                        st.push_log(LogSeverity::Error, msg);
+                        st.status_banner = Some((msg.to_owned(), false, Instant::now()));
                     });
                     request_repaint(hwnd);
                     return;
@@ -2522,11 +2549,15 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
-            HitId::ThemeObsidian | HitId::ThemeMonsterPlush | HitId::ThemeViceGlass => {
+            HitId::ThemeObsidian
+            | HitId::ThemeMonsterPlush
+            | HitId::ThemeViceGlass
+            | HitId::ThemeCyberViolet => {
                 use crate::ui_state::LauncherTheme;
                 let chosen = match hit {
                     HitId::ThemeMonsterPlush => LauncherTheme::MonsterPlush,
                     HitId::ThemeViceGlass => LauncherTheme::ViceGlass,
+                    HitId::ThemeCyberViolet => LauncherTheme::CyberViolet,
                     _ => LauncherTheme::ObsidianBlue,
                 };
                 ops::save_launcher_theme(chosen);
@@ -3419,8 +3450,23 @@ mod win_gui {
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
                             }
+                            let banner_msg = match dl_kind {
+                                crate::ui_state::DownloadKind::AmdFsr240 => {
+                                    "✓ AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0) installed & SHA-256 verified!"
+                                }
+                                crate::ui_state::DownloadKind::AmdnrLauncher => {
+                                    "✓ AMDNR 0.3.5.8.30 Launcher ready!"
+                                }
+                                _ => {
+                                    "✓ DLSS 5 Neural Runtime v2.7.0 installed & SHA-256 verified!"
+                                }
+                            };
+                            st.status_banner =
+                                Some((banner_msg.to_owned(), true, Instant::now()));
                         }
                         Some(Err(err)) => {
+                            st.status_banner =
+                                Some((format!("Download failed: {err}"), false, Instant::now()));
                             if dl_kind == crate::ui_state::DownloadKind::AmdnrLauncher {
                                 st.push_log(
                                     LogSeverity::Error,
@@ -3465,6 +3511,7 @@ mod win_gui {
                         crate::ui_state::LauncherTheme::ObsidianBlue => ctx.brush_well_obsidian,
                         crate::ui_state::LauncherTheme::MonsterPlush => ctx.brush_well_plush,
                         crate::ui_state::LauncherTheme::ViceGlass => ctx.brush_well_vice,
+                        crate::ui_state::LauncherTheme::CyberViolet => ctx.brush_well_cyber,
                     };
                     SetTextColor(hdc, COLORREF(theme::to_colorref(theme::TEXT_PRIMARY)));
                     SetBkColor(hdc, COLORREF(theme::to_colorref(well_col)));
@@ -3560,6 +3607,7 @@ mod win_gui {
                     let _ = DeleteObject(ctx.brush_well_obsidian.into());
                     let _ = DeleteObject(ctx.brush_well_plush.into());
                     let _ = DeleteObject(ctx.brush_well_vice.into());
+                    let _ = DeleteObject(ctx.brush_well_cyber.into());
                     let _ = DeleteObject(ctx.font_mono.get().into());
                 });
                 unsafe { PostQuitMessage(0) };
@@ -3771,6 +3819,9 @@ mod win_gui {
             let brush_well_vice = CreateSolidBrush(COLORREF(theme::to_colorref(
                 crate::ui_render::theme_well_color(ui_state::LauncherTheme::ViceGlass),
             )));
+            let brush_well_cyber = CreateSolidBrush(COLORREF(theme::to_colorref(
+                crate::ui_render::theme_well_color(ui_state::LauncherTheme::CyberViolet),
+            )));
             let font_mono = make_mono_font(dpi_scale);
 
             // Single borderless dark native EDIT control for crisp typing/copy-paste of the Larp path
@@ -3812,6 +3863,7 @@ mod win_gui {
                     brush_well_obsidian,
                     brush_well_plush,
                     brush_well_vice,
+                    brush_well_cyber,
                     font_mono: Cell::new(font_mono),
                     dpi_scale: Cell::new(dpi_scale),
                     updating_path: Cell::new(false),

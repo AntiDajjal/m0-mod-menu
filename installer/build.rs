@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=m0_setup.manifest");
     println!("cargo:rerun-if-changed=../assets/m0_icon.ico");
     println!("cargo:rerun-if-changed=../assets/m0_badge_52.bin");
+    println!("cargo:rerun-if-changed=../assets/m0_logo_128x68.bin");
     println!("cargo:rerun-if-changed=../assets/trainer/rvas.json");
     println!("cargo:rerun-if-changed=../assets/trainer/names.json");
 

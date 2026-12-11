@@ -16,8 +16,9 @@ use crate::ui_state::{
     SIDEBAR_W, TOPBAR_H, UiRect,
 };
 
-const M0_BADGE_RAW: &[u8] = include_bytes!("../../assets/m0_badge_52.bin");
-const M0_BADGE_SRC: usize = 52;
+const M0_LOGO_RAW: &[u8] = include_bytes!("../../assets/m0_logo_128x68.bin");
+const M0_LOGO_SRC_W: usize = 128;
+const M0_LOGO_SRC_H: usize = 68;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns the native Win32 `EDIT` background well color matching `theme`.
@@ -26,6 +27,7 @@ pub const fn theme_well_color(theme: LauncherTheme) -> Rgba {
         LauncherTheme::ObsidianBlue => Rgba::new(11, 15, 23, 255),
         LauncherTheme::MonsterPlush => Rgba::new(20, 12, 34, 255),
         LauncherTheme::ViceGlass => Rgba::new(10, 14, 24, 255),
+        LauncherTheme::CyberViolet => Rgba::new(7, 6, 12, 255),
     }
 }
 
@@ -59,6 +61,7 @@ struct ThemePalette {
     stat_disp_bg: Rgba,
     stat_status_bg: Rgba,
     is_plush: bool,
+    is_cyber_violet: bool,
 }
 
 impl ThemePalette {
@@ -93,6 +96,7 @@ impl ThemePalette {
                 stat_disp_bg: Rgba::new(19, 26, 38, 255),
                 stat_status_bg: Rgba::new(14, 42, 42, 255),
                 is_plush: false,
+                is_cyber_violet: false,
             },
             LauncherTheme::MonsterPlush => Self {
                 // Deep midnight velvet navy canvas + rich velvet plum sidebar & topbar
@@ -127,6 +131,7 @@ impl ThemePalette {
                 stat_disp_bg: Rgba::new(74, 44, 104, 255),
                 stat_status_bg: Rgba::new(30, 84, 168, 255),
                 is_plush: true,
+                is_cyber_violet: false,
             },
             LauncherTheme::ViceGlass => Self {
                 bg: theme::BASE_GLASS_SOLID,
@@ -157,31 +162,67 @@ impl ThemePalette {
                 stat_disp_bg: theme::SURFACE_WELL,
                 stat_status_bg: Rgba::new(12, 34, 36, 255),
                 is_plush: false,
+                is_cyber_violet: false,
+            },
+            LauncherTheme::CyberViolet => Self {
+                // Cyber Violet Obsidian Glass (M0 Neural Aurora Dashboard)
+                bg: Rgba::new(7, 6, 12, 255),
+                bg_bottom: Rgba::new(11, 8, 20, 255),
+                sidebar_bg: Rgba::new(10, 9, 16, 255),
+                sidebar_bg_bottom: Rgba::new(7, 6, 11, 255),
+                topbar_bg: Rgba::new(9, 8, 15, 255),
+                card_bg: Rgba::new(17, 15, 27, 255),
+                card_alt: Rgba::new(26, 21, 42, 255),
+                folder_card_bg: Rgba::new(16, 14, 25, 255),
+                well_bg: theme_well_color(LauncherTheme::CyberViolet),
+                border: Rgba::new(50, 40, 78, 195),
+                border_strong: Rgba::new(172, 102, 255, 240),
+                accent: Rgba::new(139, 70, 255, 255),
+                accent_2: Rgba::new(178, 122, 255, 255),
+                accent_3: Rgba::new(212, 136, 255, 255),
+                cta_left: Rgba::new(128, 62, 242, 255),
+                cta_mid: Rgba::new(108, 42, 218, 255),
+                cta_right: Rgba::new(56, 20, 118, 255),
+                success: Rgba::new(74, 222, 128, 255),
+                warning: Rgba::new(250, 204, 21, 255),
+                danger: Rgba::new(248, 113, 113, 255),
+                text_primary: Rgba::new(246, 244, 255, 255),
+                text_secondary: Rgba::new(188, 182, 212, 255),
+                text_muted: Rgba::new(124, 118, 150, 255),
+                stat_gpu_bg: Rgba::new(17, 15, 27, 255),
+                stat_cpu_bg: Rgba::new(17, 15, 27, 255),
+                stat_disp_bg: Rgba::new(17, 15, 27, 255),
+                stat_status_bg: Rgba::new(15, 16, 25, 255),
+                is_plush: false,
+                is_cyber_violet: true,
             },
         }
     }
 }
 
-fn resample_badge(target_sz: usize) -> Vec<u32> {
-    let src: Vec<u32> = M0_BADGE_RAW
+fn resample_badge(dw: usize, dh: usize) -> Vec<u32> {
+    let src: Vec<u32> = M0_LOGO_RAW
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    let mut out = vec![0u32; target_sz * target_sz];
-    for dy in 0..target_sz {
-        let fy = (dy as f32 + 0.5) * (M0_BADGE_SRC as f32 / target_sz as f32) - 0.5;
-        let y0 = (fy.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
-        let y1 = (y0 + 1).min(M0_BADGE_SRC - 1);
+    if dw == M0_LOGO_SRC_W && dh == M0_LOGO_SRC_H {
+        return src;
+    }
+    let mut out = vec![0u32; dw * dh];
+    for dy in 0..dh {
+        let fy = (dy as f32 + 0.5) * (M0_LOGO_SRC_H as f32 / dh as f32) - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, M0_LOGO_SRC_H as isize - 1) as usize;
+        let y1 = (y0 + 1).min(M0_LOGO_SRC_H - 1);
         let ty = (fy - y0 as f32).clamp(0.0, 1.0);
-        for dx in 0..target_sz {
-            let fx = (dx as f32 + 0.5) * (M0_BADGE_SRC as f32 / target_sz as f32) - 0.5;
-            let x0 = (fx.floor() as isize).clamp(0, M0_BADGE_SRC as isize - 1) as usize;
-            let x1 = (x0 + 1).min(M0_BADGE_SRC - 1);
+        for dx in 0..dw {
+            let fx = (dx as f32 + 0.5) * (M0_LOGO_SRC_W as f32 / dw as f32) - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, M0_LOGO_SRC_W as isize - 1) as usize;
+            let x1 = (x0 + 1).min(M0_LOGO_SRC_W - 1);
             let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let p00 = src[y0 * M0_BADGE_SRC + x0];
-            let p10 = src[y0 * M0_BADGE_SRC + x1];
-            let p01 = src[y1 * M0_BADGE_SRC + x0];
-            let p11 = src[y1 * M0_BADGE_SRC + x1];
+            let p00 = src[y0 * M0_LOGO_SRC_W + x0];
+            let p10 = src[y0 * M0_LOGO_SRC_W + x1];
+            let p01 = src[y1 * M0_LOGO_SRC_W + x0];
+            let p11 = src[y1 * M0_LOGO_SRC_W + x1];
             let bilerp = |shift: u32| -> u32 {
                 let c00 = ((p00 >> shift) & 0xFF) as f32;
                 let c10 = ((p10 >> shift) & 0xFF) as f32;
@@ -191,16 +232,21 @@ fn resample_badge(target_sz: usize) -> Vec<u32> {
                 let bot = c01 + (c11 - c01) * tx;
                 (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u32
             };
-            out[dy * target_sz + dx] =
+            out[dy * dw + dx] =
                 (bilerp(24) << 24) | (bilerp(16) << 16) | (bilerp(8) << 8) | bilerp(0);
         }
     }
     out
 }
 
-fn m0_badge_pixels_44() -> &'static [u32] {
+fn m0_logo_pixels_sidebar() -> &'static [u32] {
     static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
-    PIXELS.get_or_init(|| resample_badge(44))
+    PIXELS.get_or_init(|| resample_badge(88, 46))
+}
+
+fn m0_logo_pixels_watermark() -> &'static [u32] {
+    static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
+    PIXELS.get_or_init(|| resample_badge(M0_LOGO_SRC_W, M0_LOGO_SRC_H))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -536,6 +582,9 @@ impl LauncherRenderer {
 
                 // Peeking fleshy pink/coral reptilian monster eye with vertical slit pupil & fur edge
                 draw_monster_eye(&mut c, CONTENT_X + 76, 16, state.anim_clock);
+            } else if pal.is_cyber_violet {
+                // Cyber Violet Obsidian Glass backdrop (aurora + orbital hex + M0 watermark, zero bottles!)
+                draw_cyber_backdrop(&mut c, &pal);
             } else {
                 c.fill_rect(0, 0, BASE_W, BASE_H, pal.bg);
                 c.fill_rounded_rect(
@@ -574,6 +623,16 @@ impl LauncherRenderer {
                 );
             }
         }
+        if pal.is_cyber_violet {
+            self.blit_premul_alpha(
+                CONTENT_X + 522,
+                44,
+                M0_LOGO_SRC_W,
+                M0_LOGO_SRC_H,
+                m0_logo_pixels_watermark(),
+                0.24,
+            );
+        }
 
         // 2. Top Utility Bar (Update Pill + Min / Close)
         self.draw_topbar(state, &pal);
@@ -608,7 +667,13 @@ impl LauncherRenderer {
                 BASE_W,
                 BASE_H,
                 10,
-                if pal.is_plush { Rgba::new(114, 72, 158, 165) } else { pal.border },
+                if pal.is_plush {
+                    Rgba::new(114, 72, 158, 165)
+                } else if pal.is_cyber_violet {
+                    Rgba::new(72, 52, 118, 175)
+                } else {
+                    pal.border
+                },
             );
         }
     }
@@ -753,9 +818,15 @@ impl LauncherRenderer {
     fn draw_sidebar(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         let lang = state.language;
 
-        // Centered Real M0 Logo (44x44) + Stacked Brand Title + [v1.7.6] + Edition Badge
-        let logo_x = (SIDEBAR_W - 44) / 2;
-        self.blit_premul(logo_x, 18, 44, 44, m0_badge_pixels_44());
+        // Centered Real M0 Logo (88x46) + Stacked Brand Title + [v1.7.7] + Edition Badge
+        let logo_x = (SIDEBAR_W - 88) / 2;
+        if pal.is_cyber_violet {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_circle_aa((logo_x + 30) as f32, 39.0, 32.0, Rgba::new(139, 70, 255, 38));
+            c.fill_circle_aa((logo_x + 58) as f32, 39.0, 30.0, Rgba::new(0, 174, 255, 36));
+            c.fill_circle_aa((logo_x + 44) as f32, 39.0, 24.0, Rgba::new(178, 122, 255, 42));
+        }
+        self.blit_premul(logo_x, 16, 88, 46, m0_logo_pixels_sidebar());
 
         let (line1, line2, ed_lbl) = match state.edition {
             AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER", tr(lang, "VODKA EDITION")),
@@ -888,6 +959,17 @@ impl LauncherRenderer {
                     false,
                 );
                 c.draw_glow_left_bar(nav_x + 2, pill_y.round() as i32 + 2, nav_h - 4, pal.accent_2);
+            } else if pal.is_cyber_violet {
+                let prc = UiRect::new(nav_x, pill_y.round() as i32, nav_w, nav_h);
+                fill_cyber_glass_card(
+                    &mut c,
+                    prc,
+                    theme::RADIUS_CONTROL,
+                    Rgba::new(58, 28, 108, 235),
+                    Rgba::new(28, 14, 56, 240),
+                    Rgba::new(172, 108, 255, 240),
+                    Rgba::new(139, 70, 255, 72),
+                );
             } else {
                 c.fill_rounded_rect(
                     nav_x,
@@ -1381,24 +1463,52 @@ impl LauncherRenderer {
             AppEdition::TrainerOnly => "M0 TRAINER ONLY",
             AppEdition::LarpSetup => "M0 MOD MENU",
         };
-        self.draw_text(
-            cx,
-            56,
-            cx + 420,
-            FontRole::Title,
-            24,
-            hero_title,
-            pal.text_primary,
-        );
-        self.draw_text(
-            cx,
-            87,
-            cx + 420,
-            FontRole::UiReg,
-            13,
-            tr(lang, "Boost. Optimize. Perform."),
-            pal.text_secondary,
-        );
+        if pal.is_cyber_violet {
+            self.draw_text(
+                cx,
+                46,
+                cx + 420,
+                FontRole::MonoBold,
+                9,
+                "B O O S T   •   O P T I M I Z E   •   P E R F O R M",
+                pal.text_muted,
+            );
+            let (h_top, h_bot) = match state.edition {
+                AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER"),
+                AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY"),
+                AppEdition::LarpSetup => ("M0 MOD", "MENU"),
+            };
+            self.draw_text(cx, 58, cx + 380, FontRole::Title, 25, h_top, pal.text_primary);
+            self.draw_text(cx + 1, 82, cx + 380, FontRole::Title, 25, h_bot, Rgba::new(168, 102, 255, 255));
+            self.draw_text(
+                cx,
+                108,
+                cx + 420,
+                FontRole::UiReg,
+                12,
+                tr(lang, "Take Control. Get More Performance."),
+                pal.text_secondary,
+            );
+        } else {
+            self.draw_text(
+                cx,
+                56,
+                cx + 420,
+                FontRole::Title,
+                24,
+                hero_title,
+                pal.text_primary,
+            );
+            self.draw_text(
+                cx,
+                87,
+                cx + 420,
+                FontRole::UiReg,
+                13,
+                tr(lang, "Boost. Optimize. Perform."),
+                pal.text_secondary,
+            );
+        }
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             if pal.is_plush {
@@ -1414,7 +1524,7 @@ impl LauncherRenderer {
                     Rgba::new(82, 182, 255, 255),
                     Rgba::new(52, 148, 248, 255),
                 );
-            } else {
+            } else if !pal.is_cyber_violet {
                 c.fill_rounded_rect(cx, 112, 138, 3, 1, pal.well_bg);
                 c.fill_rounded_rect(cx, 112, 62, 3, 1, pal.accent);
             }
@@ -1544,6 +1654,34 @@ impl LauncherRenderer {
                     64,
                     true,
                 );
+            } else if pal.is_cyber_violet {
+                fill_cyber_glass_card(
+                    &mut c,
+                    UiRect::new(x, row2_y, card_w, card_h),
+                    theme::RADIUS_CARD,
+                    Rgba::new(22, 19, 34, 240),
+                    Rgba::new(12, 10, 20, 245),
+                    if idx == 3 { with_alpha(status_col, 110) } else { pal.border },
+                    Rgba::new(0, 0, 0, 0),
+                );
+                if idx == 0 || idx == 1 {
+                    let frac = if idx == 0 {
+                        (state.hw.vram_mb.max(4096) as f32 / 24576.0).clamp(0.25, 0.92)
+                    } else {
+                        (state.hw.total_ram_gb_rounded() as f32 / 64.0).clamp(0.25, 0.92)
+                    };
+                    c.fill_rounded_rect(x + 12, row2_y + card_h - 11, card_w - 24, 4, 2, Rgba::new(30, 25, 48, 230));
+                    c.fill_rounded_h_gradient_3(
+                        x + 12,
+                        row2_y + card_h - 11,
+                        ((card_w - 24) as f32 * frac).round() as i32,
+                        4,
+                        2,
+                        Rgba::new(146, 82, 255, 255),
+                        Rgba::new(182, 124, 255, 255),
+                        Rgba::new(134, 70, 242, 255),
+                    );
+                }
             } else {
                 c.draw_soft_shadow(x, row2_y, card_w, card_h, theme::RADIUS_CARD, 45);
                 c.fill_rounded_rect(x, row2_y, card_w, card_h, theme::RADIUS_CARD, card_bgs[idx]);
@@ -1565,24 +1703,26 @@ impl LauncherRenderer {
             match idx {
                 0 => {
                     draw_icon_gpu(&mut c, x + 12, row2_y + 12, ic_col);
-                    // Mini live VRAM bar next to GPU title
-                    let vram_frac = (state.hw.vram_mb.max(4096) as f32 / 24576.0).clamp(0.18, 1.0);
-                    c.fill_rounded_rect(
-                        x + 92,
-                        row2_y + 17,
-                        56,
-                        6,
-                        3,
-                        if pal.is_plush { Rgba::new(42, 20, 62, 225) } else { pal.well_bg },
-                    );
-                    c.fill_rounded_rect(
-                        x + 92,
-                        row2_y + 17,
-                        (56.0 * vram_frac).round() as i32,
-                        6,
-                        3,
-                        if pal.is_plush { Rgba::new(236, 224, 255, 255) } else { pal.accent_2 },
-                    );
+                    if !pal.is_cyber_violet {
+                        // Mini live VRAM bar next to GPU title
+                        let vram_frac = (state.hw.vram_mb.max(4096) as f32 / 24576.0).clamp(0.18, 1.0);
+                        c.fill_rounded_rect(
+                            x + 92,
+                            row2_y + 17,
+                            56,
+                            6,
+                            3,
+                            if pal.is_plush { Rgba::new(42, 20, 62, 225) } else { pal.well_bg },
+                        );
+                        c.fill_rounded_rect(
+                            x + 92,
+                            row2_y + 17,
+                            (56.0 * vram_frac).round() as i32,
+                            6,
+                            3,
+                            if pal.is_plush { Rgba::new(236, 224, 255, 255) } else { pal.accent_2 },
+                        );
+                    }
                 }
                 1 => draw_icon_cpu(&mut c, x + 12, row2_y + 12, ic_col),
                 2 => draw_icon_display(&mut c, x + 12, row2_y + 13, ic_col),
@@ -2208,6 +2348,31 @@ impl LauncherRenderer {
                                 false,
                             );
                         }
+                    } else if pal.is_cyber_violet {
+                        if *active {
+                            fill_cyber_glass_card(
+                                &mut c,
+                                trc,
+                                theme::RADIUS_CONTROL,
+                                Rgba::new(62, 28, 122, 245),
+                                Rgba::new(26, 12, 54, 250),
+                                Rgba::new(186, 126, 255, 250),
+                                Rgba::new(139, 70, 255, 85),
+                            );
+                            c.fill_circle_aa((trc.x + trc.w - 11) as f32, (trc.y + 10) as f32, 5.2, Rgba::new(148, 86, 255, 235));
+                            draw_line_aa(&mut c, (trc.x + trc.w - 13) as f32, (trc.y + 10) as f32, (trc.x + trc.w - 11) as f32, (trc.y + 12) as f32, 0.75, Rgba::new(255, 255, 255, 255));
+                            draw_line_aa(&mut c, (trc.x + trc.w - 11) as f32, (trc.y + 12) as f32, (trc.x + trc.w - 8) as f32, (trc.y + 8) as f32, 0.75, Rgba::new(255, 255, 255, 255));
+                        } else {
+                            fill_cyber_glass_card(
+                                &mut c,
+                                trc,
+                                theme::RADIUS_CONTROL,
+                                if hov { Rgba::new(30, 24, 50, 240) } else { Rgba::new(19, 16, 30, 240) },
+                                Rgba::new(13, 11, 22, 245),
+                                if hov { pal.border_strong } else { pal.border },
+                                Rgba::new(0, 0, 0, 0),
+                            );
+                        }
                     } else {
                         c.fill_rounded_rect(
                             trc.x,
@@ -2312,8 +2477,17 @@ impl LauncherRenderer {
             pal.text_primary,
         );
         let lx_w = (right_w - 30) / 2;
-        let lx_rc = UiRect::new(right_x + 12, row3_y + 46, lx_w, 46);
-        let ls_rc = UiRect::new(lx_rc.x + lx_w + 6, row3_y + 46, lx_w, 46);
+        let (lx_rc, ls_rc) = if pal.is_cyber_violet {
+            (
+                UiRect::new(right_x + 12, row3_y + 38, right_w - 24, 32),
+                UiRect::new(right_x + 12, row3_y + 74, right_w - 24, 30),
+            )
+        } else {
+            (
+                UiRect::new(right_x + 12, row3_y + 46, lx_w, 46),
+                UiRect::new(right_x + 12 + lx_w + 6, row3_y + 46, lx_w, 46),
+            )
+        };
         state.hit_rects.push((lx_rc, HitId::BtnLaunchX));
         state.hit_rects.push((ls_rc, HitId::BtnLaunchS));
         let (l_lbl, r_lbl, l_hint) = if state.is_vodka() {
@@ -2329,7 +2503,26 @@ impl LauncherRenderer {
                 tr(lang, "Or use series-x / s.cmd"),
             )
         };
-        if pal.is_plush {
+        if pal.is_cyber_violet {
+            self.draw_plush_action_button(
+                lx_rc,
+                l_lbl,
+                Rgba::new(146, 78, 255, 255),
+                Rgba::new(92, 34, 198, 255),
+                Rgba::new(196, 146, 255, 235),
+                state.hover_id == HitId::BtnLaunchX,
+                state.pressed_id == HitId::BtnLaunchX,
+            );
+            self.draw_themed_button(
+                ls_rc,
+                r_lbl,
+                pal.accent_2,
+                Rgba::new(18, 15, 30, 255),
+                pal.text_primary,
+                state.hover_id == HitId::BtnLaunchS,
+                state.pressed_id == HitId::BtnLaunchS,
+            );
+        } else if pal.is_plush {
             // Left button: Rich glossy magenta-purple pillow; Right button: Deep navy pillow
             self.draw_plush_action_button(
                 lx_rc,
@@ -2527,6 +2720,9 @@ impl LauncherRenderer {
                     );
                     // Signature Monster Mouth slit & ivory fangs integrated into the lower CTA lip!
                     draw_monster_teeth(&mut c, pri_rc, cx + cw / 2, pri_rc.y + pri_rc.h - 14);
+                } else if pal.is_cyber_violet {
+                    let bright = if pri_prs { 0.88 } else if pri_hov { 1.08 } else { 1.0 };
+                    fill_cyber_violet_cta(&mut c, pri_rc, theme::RADIUS_CONTROL, bright);
                 } else {
                     c.draw_soft_shadow(pri_rc.x, pri_rc.y, pri_rc.w, pri_rc.h, theme::RADIUS_CONTROL, 65);
                     let bright = if pri_prs { 0.86 } else if pri_hov { 1.0 } else { 0.94 };
@@ -2667,6 +2863,23 @@ impl LauncherRenderer {
                         with_alpha(bar_col, if dl_hov { 225 } else { 130 }),
                         46,
                         false,
+                    );
+                } else if pal.is_cyber_violet {
+                    let top_c = if is_ready {
+                        Rgba::new(16, 40, 32, 240)
+                    } else if dl_hov {
+                        Rgba::new(42, 22, 78, 245)
+                    } else {
+                        Rgba::new(18, 15, 30, 242)
+                    };
+                    fill_cyber_glass_card(
+                        &mut c,
+                        dl_rc,
+                        theme::RADIUS_CONTROL,
+                        top_c,
+                        Rgba::new(11, 10, 20, 246),
+                        with_alpha(bar_col, if dl_hov { 225 } else { 135 }),
+                        if dl_hov { with_alpha(bar_col, 48) } else { Rgba::new(0, 0, 0, 0) },
                     );
                 } else {
                     let bg = if is_ready {
@@ -3079,6 +3292,9 @@ impl LauncherRenderer {
                     true,
                 );
                 draw_monster_teeth(&mut c, inj_rc, cx + cw / 2, inj_rc.y + inj_rc.h - 14);
+            } else if pal.is_cyber_violet {
+                let bright = if !has_target { 0.45 } else if inj_prs { 0.88 } else if inj_hov { 1.08 } else { 1.0 };
+                fill_cyber_violet_cta(&mut c, inj_rc, theme::RADIUS_CONTROL, bright);
             } else {
                 let bright = if !has_target { 0.45 } else if inj_prs { 0.85 } else if inj_hov { 1.0 } else { 0.94 };
                 c.fill_rounded_h_gradient_3(
@@ -3380,18 +3596,19 @@ impl LauncherRenderer {
             self.draw_selector_pill(prc, label, state.language == lang_val, state.hover_id == hit_id, state.pressed_id == hit_id, pal);
         }
 
-        // Row 1: Launcher Theme Selector (Obsidian Blue | Monster Plush | Vice Glass)
+        // Row 1: Launcher Theme Selector (Monster Plush | Obsidian Blue | Vice Glass | Cyber Violet)
         let theme_row_y = pref_y + 42;
-        self.draw_text(cx + 18, theme_row_y + 3, cx + cw - 360, FontRole::UiBold, 12, tr(lang, "Launcher Theme"), pal.text_primary);
-        self.draw_text(cx + 18, theme_row_y + 19, cx + cw - 360, FontRole::UiReg, 11, tr(lang, "Switch visual style instantly across all launcher tabs."), pal.text_muted);
-        let th_w = 108;
+        let th_w = 104;
         let th_gap = 6;
-        let th_start_x = cx + cw - 14 - (th_w * 3 + th_gap * 2);
+        let th_start_x = cx + cw - 14 - (th_w * 4 + th_gap * 3);
+        self.draw_text(cx + 18, theme_row_y + 3, th_start_x - 10, FontRole::UiBold, 12, tr(lang, "Launcher Theme"), pal.text_primary);
+        self.draw_text_ellipsis(cx + 18, theme_row_y + 19, th_start_x - 10, FontRole::UiReg, 11, tr(lang, "Switch visual style instantly across all launcher tabs."), pal.text_muted);
         let th_y = theme_row_y + 5;
         for (idx, (th_val, hit_id, label)) in [
             (LauncherTheme::MonsterPlush, HitId::ThemeMonsterPlush, tr(lang, "Monster Plush")),
             (LauncherTheme::ObsidianBlue, HitId::ThemeObsidian, tr(lang, "Obsidian Blue")),
             (LauncherTheme::ViceGlass, HitId::ThemeViceGlass, tr(lang, "Vice Glass")),
+            (LauncherTheme::CyberViolet, HitId::ThemeCyberViolet, tr(lang, "Cyber Violet")),
         ]
         .into_iter()
         .enumerate()
@@ -3859,6 +4076,49 @@ impl LauncherRenderer {
                     let ob = ((sp & 0xFF) + ((dp & 0xFF) * inv + 127) / 255).min(255);
                     self.pixels[di] = (0xFF << 24) | (or << 16) | (og << 8) | ob;
                 }
+            }
+        }
+    }
+
+    fn blit_premul_alpha(
+        &mut self,
+        dx: i32,
+        dy: i32,
+        iw: usize,
+        ih: usize,
+        src: &[u32],
+        alpha_scale: f32,
+    ) {
+        let scale = alpha_scale.clamp(0.0, 1.0);
+        for sy in 0..ih {
+            let py = dy + sy as i32;
+            if py < 0 || py >= self.h as i32 {
+                continue;
+            }
+            for sx in 0..iw {
+                let px = dx + sx as i32;
+                if px < 0 || px >= self.w as i32 {
+                    continue;
+                }
+                let sp = src[sy * iw + sx];
+                let raw_a = (sp >> 24) & 0xFF;
+                if raw_a == 0 {
+                    continue;
+                }
+                let sa = ((raw_a as f32 * scale).round() as u32).min(255);
+                if sa == 0 {
+                    continue;
+                }
+                let sr = (((sp >> 16) & 0xFF) as f32 * scale).round() as u32;
+                let sg = (((sp >> 8) & 0xFF) as f32 * scale).round() as u32;
+                let sb = ((sp & 0xFF) as f32 * scale).round() as u32;
+                let di = py as usize * self.w + px as usize;
+                let inv = 255 - sa;
+                let dp = self.pixels[di];
+                let or = (sr + (((dp >> 16) & 0xFF) * inv + 127) / 255).min(255);
+                let og = (sg + (((dp >> 8) & 0xFF) * inv + 127) / 255).min(255);
+                let ob = (sb + ((dp & 0xFF) * inv + 127) / 255).min(255);
+                self.pixels[di] = (0xFF << 24) | (or << 16) | (og << 8) | ob;
             }
         }
     }
@@ -4875,6 +5135,206 @@ fn draw_monster_teeth(c: &mut CanvasBuf<'_>, btn_rc: UiRect, cx: i32, mouth_y: i
             }
         }
     }
+}
+
+/// Renders the Cyber Violet Obsidian Glass backdrop: smoked obsidian base, multi-layered
+/// violet aurora nebula clouds, subtle radial hexagonal tech grid, concentric luminous orbital
+/// arcs & neural constellation in the hero zone (no bottle silhouettes), and matte obsidian sidebar.
+fn draw_cyber_backdrop(c: &mut CanvasBuf<'_>, pal: &ThemePalette) {
+    // 1. Deep obsidian base gradient
+    draw_velvet_backdrop(c, 0, 0, BASE_W, BASE_H, pal.bg, pal.bg_bottom, 53);
+
+    // 2. Drifting violet / indigo / orchid aurora nebula clouds
+    let puffs: &[(f32, f32, f32, Rgba)] = &[
+        ((CONTENT_X + 586) as f32, 78.0, 210.0, Rgba::new(118, 46, 232, 46)),
+        ((CONTENT_X + 645) as f32, 128.0, 165.0, Rgba::new(164, 82, 255, 34)),
+        ((CONTENT_X + 465) as f32, 140.0, 145.0, Rgba::new(78, 32, 186, 30)),
+        ((CONTENT_X + 575) as f32, 48.0, 120.0, Rgba::new(192, 126, 255, 26)),
+        (18.0, 28.0, 125.0, Rgba::new(138, 68, 246, 28)),
+        ((CONTENT_X + 260) as f32, (BASE_H - 18) as f32, 175.0, Rgba::new(112, 48, 224, 24)),
+    ];
+    for &(px, py, rad, col) in puffs {
+        let x0 = ((px - rad).floor() as i32).max(0);
+        let x1 = ((px + rad).ceil() as i32).min(c.w as i32);
+        let y0 = ((py - rad).floor() as i32).max(0);
+        let y1 = ((py + rad).ceil() as i32).min(c.h as i32);
+        for y in y0..y1 {
+            let dy = (y as f32 - py) / rad;
+            for x in x0..x1 {
+                let dx = (x as f32 - px) / rad;
+                let d2 = dx * dx + dy * dy;
+                if d2 < 1.0 {
+                    let wisp = 0.72 + 0.28 * ((x as f32 * 0.032 + y as f32 * 0.024).sin());
+                    let falloff = (1.0 - d2).powi(2) * wisp;
+                    let a = (f32::from(col.a) * falloff).round().clamp(0.0, 255.0) as u8;
+                    if a > 0 {
+                        blend_px(c, x, y, Rgba::new(col.r, col.g, col.b, a));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Sleek hexagonal tech lattice + concentric orbital rings + neural constellation centered
+    // around our M0 emblem position in the upper-right hero background.
+    let cx0 = (CONTENT_X + 586) as f32;
+    let cy0 = 78.0f32;
+    let hex_r = 16.0f32;
+    let hex_dx = hex_r * 1.732_05;
+    let hex_dy = hex_r * 1.5;
+    for row in -4i32..=4i32 {
+        for col_i in -6i32..=4i32 {
+            let hcx = cx0 + col_i as f32 * hex_dx + if (row & 1) != 0 { hex_dx * 0.5 } else { 0.0 };
+            let hcy = cy0 + row as f32 * hex_dy;
+            let dist = ((hcx - cx0).powi(2) + (hcy - cy0).powi(2)).sqrt();
+            if dist > 168.0 || hcx < (SIDEBAR_W + 240) as f32 || hcy < 12.0 {
+                continue;
+            }
+            let fade = ((1.0 - dist / 168.0).powi(2) * 32.0).round() as u8;
+            if fade < 3 {
+                continue;
+            }
+            let hc = Rgba::new(178, 128, 255, fade);
+            for k in 0..6 {
+                let a0 = std::f32::consts::FRAC_PI_6 + k as f32 * std::f32::consts::FRAC_PI_3;
+                let a1 = a0 + std::f32::consts::FRAC_PI_3;
+                draw_line_aa(
+                    c,
+                    hcx + a0.cos() * (hex_r - 1.5),
+                    hcy + a0.sin() * (hex_r - 1.5),
+                    hcx + a1.cos() * (hex_r - 1.5),
+                    hcy + a1.sin() * (hex_r - 1.5),
+                    0.55,
+                    hc,
+                );
+            }
+        }
+    }
+
+    // Concentric orbital arcs around the M0 emblem
+    for &(r, base_a, arc_start, arc_end) in &[
+        (42.0f32, 46u8, -2.6f32, 2.5f32),
+        (60.0f32, 34u8, -2.9f32, 1.9f32),
+        (82.0f32, 24u8, -2.1f32, 2.7f32),
+    ] {
+        let steps = 48;
+        for s in 0..steps {
+            let t0 = arc_start + (arc_end - arc_start) * (s as f32 / steps as f32);
+            let t1 = arc_start + (arc_end - arc_start) * ((s + 1) as f32 / steps as f32);
+            let x0 = cx0 + t0.cos() * r;
+            let y0 = cy0 + t0.sin() * r;
+            if x0 < (SIDEBAR_W + 200) as f32 || y0 < 6.0 {
+                continue;
+            }
+            draw_line_aa(
+                c,
+                x0,
+                y0,
+                cx0 + t1.cos() * r,
+                cy0 + t1.sin() * r,
+                0.75,
+                Rgba::new(188, 138, 255, base_a),
+            );
+        }
+    }
+
+    // Glowing neural nodes & subtle hairline mesh around the hero right flank
+    let nodes: &[(f32, f32, f32)] = &[
+        (cx0 - 115.0, cy0 - 24.0, 2.4),
+        (cx0 - 82.0, cy0 + 36.0, 2.8),
+        (cx0 - 46.0, cy0 - 44.0, 2.2),
+        (cx0 + 58.0, cy0 - 38.0, 2.6),
+        (cx0 + 84.0, cy0 + 22.0, 3.0),
+        (cx0 + 38.0, cy0 + 62.0, 2.2),
+        (cx0 - 14.0, cy0 + 66.0, 2.0),
+    ];
+    let links: &[(usize, usize)] = &[(0, 1), (0, 2), (1, 6), (2, 3), (3, 4), (4, 5), (5, 6), (1, 2)];
+    for &(i, j) in links {
+        draw_line_aa(
+            c,
+            nodes[i].0,
+            nodes[i].1,
+            nodes[j].0,
+            nodes[j].1,
+            0.65,
+            Rgba::new(172, 118, 255, 42),
+        );
+    }
+    for &(nx, ny, nr) in nodes {
+        c.fill_circle_aa(nx, ny, nr * 2.5, Rgba::new(152, 86, 255, 34));
+        c.fill_circle_aa(nx, ny, nr, Rgba::new(222, 194, 255, 135));
+    }
+
+    // 4. Full-height matte obsidian Left Sidebar + crisp violet vertical hairline + L-corner accent
+    draw_velvet_backdrop(c, 0, 0, SIDEBAR_W, BASE_H, pal.sidebar_bg, pal.sidebar_bg_bottom, 89);
+    c.fill_rect(SIDEBAR_W, 0, 1, BASE_H, Rgba::new(56, 42, 92, 185));
+    draw_line_aa(c, 1.0, 2.0, 26.0, 2.0, 1.2, Rgba::new(168, 102, 255, 150));
+    draw_line_aa(c, 1.0, 2.0, 1.0, 38.0, 1.2, Rgba::new(168, 102, 255, 150));
+}
+
+/// Renders a sleek smoked obsidian-glass card/tile with subtle top reflection and optional neon glow.
+#[allow(clippy::too_many_arguments)]
+fn fill_cyber_glass_card(
+    c: &mut CanvasBuf<'_>,
+    rc: UiRect,
+    radius: i32,
+    top_col: Rgba,
+    bot_col: Rgba,
+    border_col: Rgba,
+    glow_col: Rgba,
+) {
+    if glow_col.a > 0 {
+        for pad in [4, 2] {
+            let a = (u16::from(glow_col.a) / (pad as u16)) as u8;
+            c.fill_rounded_rect(
+                rc.x - pad,
+                rc.y - pad,
+                rc.w + pad * 2,
+                rc.h + pad * 2,
+                radius + pad,
+                Rgba::new(glow_col.r, glow_col.g, glow_col.b, a),
+            );
+        }
+    }
+    fill_plush_pillow(c, rc, radius, top_col, bot_col, border_col, 42, false);
+}
+
+/// Renders the signature full-width Cyber Violet luminous neon-glass primary CTA button.
+fn fill_cyber_violet_cta(c: &mut CanvasBuf<'_>, rc: UiRect, radius: i32, bright: f32) {
+    for pad in [5, 3, 1] {
+        let a = ((36.0 / pad as f32) * bright).clamp(0.0, 90.0) as u8;
+        c.fill_rounded_rect(
+            rc.x - pad,
+            rc.y - pad,
+            rc.w + pad * 2,
+            rc.h + pad * 2,
+            radius + pad,
+            Rgba::new(139, 70, 255, a),
+        );
+    }
+    let left_c = Rgba::new(124, 58, 237, 255);
+    let mid_c = Rgba::new(104, 42, 214, 255);
+    let right_c = Rgba::new(54, 20, 114, 255);
+    c.fill_rounded_h_gradient_3(
+        rc.x,
+        rc.y,
+        rc.w,
+        rc.h,
+        radius,
+        scale_alpha(left_c, bright.min(1.0)),
+        scale_alpha(mid_c, bright.min(1.0)),
+        scale_alpha(right_c, bright.min(1.0)),
+    );
+    c.fill_rounded_rect(
+        rc.x + 36,
+        rc.y + 1,
+        (rc.w / 2).max(80),
+        14,
+        7,
+        Rgba::new(212, 166, 255, (58.0 * bright).clamp(0.0, 95.0) as u8),
+    );
+    c.fill_rect(rc.x + 14, rc.y + 1, rc.w - 28, 1, Rgba::new(224, 192, 255, 165));
+    c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, radius, Rgba::new(178, 124, 255, 225));
 }
 
 /// Writes a 32-bit BGRA software canvas as a clean PNG (for developer visual QA snapshots).

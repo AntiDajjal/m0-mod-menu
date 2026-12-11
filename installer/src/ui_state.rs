@@ -31,6 +31,7 @@ pub enum LauncherTheme {
     #[default]
     MonsterPlush = 1,
     ViceGlass = 2,
+    CyberViolet = 3,
 }
 
 impl LauncherTheme {
@@ -39,6 +40,7 @@ impl LauncherTheme {
             Self::ObsidianBlue => "obsidian",
             Self::MonsterPlush => "plush",
             Self::ViceGlass => "vice",
+            Self::CyberViolet => "cyber",
         }
     }
 
@@ -46,6 +48,7 @@ impl LauncherTheme {
         match raw.trim().to_ascii_lowercase().as_str() {
             "obsidian" | "obsidian-blue" | "obsidian_blue" | "blue" => Self::ObsidianBlue,
             "vice" | "vice-glass" | "vice_glass" | "neon" | "classic" => Self::ViceGlass,
+            "cyber" | "cyber-violet" | "cyber_violet" | "violet" | "amethyst" => Self::CyberViolet,
             _ => Self::MonsterPlush,
         }
     }
@@ -55,6 +58,7 @@ impl LauncherTheme {
             Self::ObsidianBlue => "Obsidian Blue",
             Self::MonsterPlush => "Monster Plush",
             Self::ViceGlass => "Vice Glass",
+            Self::CyberViolet => "Cyber Violet",
         }
     }
 }
@@ -163,6 +167,7 @@ pub enum HitId {
     ThemeObsidian,
     ThemeMonsterPlush,
     ThemeViceGlass,
+    ThemeCyberViolet,
     ToggleModMenuOnly,
     ToggleAutoUpdate,
     ToggleAutoInstall,
@@ -826,9 +831,12 @@ mod tests {
         assert_eq!(LauncherTheme::ObsidianBlue.ini_val(), "obsidian");
         assert_eq!(LauncherTheme::MonsterPlush.ini_val(), "plush");
         assert_eq!(LauncherTheme::ViceGlass.ini_val(), "vice");
+        assert_eq!(LauncherTheme::CyberViolet.ini_val(), "cyber");
         assert_eq!(LauncherTheme::from_name("obsidian"), LauncherTheme::ObsidianBlue);
         assert_eq!(LauncherTheme::from_name("plush"), LauncherTheme::MonsterPlush);
         assert_eq!(LauncherTheme::from_name("vice"), LauncherTheme::ViceGlass);
+        assert_eq!(LauncherTheme::from_name("cyber"), LauncherTheme::CyberViolet);
+        assert_eq!(LauncherTheme::from_name("violet"), LauncherTheme::CyberViolet);
         assert_eq!(LauncherTheme::from_name("unknown"), LauncherTheme::MonsterPlush);
         assert!(BASE_W == 900 && BASE_H == 620);
         assert!(PATH_EDIT_X > CONTENT_X && PATH_EDIT_X + PATH_EDIT_W < BASE_W);

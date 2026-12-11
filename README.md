@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/m0_icon.png" alt="M0 Mod Menu Logo" width="148" height="148">
+  <img src="assets/m0_icon.png" alt="M0 Mod Menu Logo" width="300">
 </p>
 
 <h1 align="center">M0 Mod Menu — Universal GTA 6 PC Ports</h1>
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.6</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>Full Booster + AMDNR/OptiScaler Coexistence</code> • <code>简体中文 / Türkçe / English</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v1.7.7</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>Full Booster + AMDNR/OptiScaler Coexistence</code> • <code>简体中文 / Türkçe / English</code>
 </p>
 
 > [!TIP]
@@ -110,7 +110,7 @@ Works with **Darner, Victory, Foxhunter, Vodka, Larp, Clancy, and every other GT
    - **Silent CLI:** `M0-Trainer-Only.exe --inject [exe_or_pid] [--dll "<custom.dll>"] [--trainer-key F4] [--waypoint-key F6] [--lang en|tr|zh-cn]` or `--export-standalone "C:\Path\To\Port\mods"`.
 
 ### Option 4 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v1.7.6-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v1.7.7-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 - VODKA (`skuza-oss/vodka`): `dxgi.dll` → `<Vodka>\dxgi.dll` (beside `vodka.exe`), and `rvas.json` & `names.json` → `<Vodka>\M0ModMenu\trainer\` — or simply run **`M0-Vodka-Booster.exe`**!
 - **All Other PC Ports / OptiScaler / AMDNR Users (Zero Conflict):** Do **not** overwrite `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → your port's **`mods\M0ModMenu.dll`** alongside `trainer\rvas.json` & `names.json` — or simply run **`M0-Trainer-Only.exe`** (or **`M0-Mod-Menu-Setup.exe`** / **`M0-Vodka-Booster.exe`**)!

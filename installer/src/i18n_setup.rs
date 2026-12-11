@@ -267,6 +267,7 @@ fn tr_turkish(en: &'static str) -> &'static str {
 
         // Dashboard — Hero & Hardware Bento Row
         "Boost. Optimize. Perform." => "Hızlandır. Optimize Et. Performans.",
+        "Take Control. Get More Performance." => "Kontrolü Ele Al. Daha Yüksek Performans.",
         "SYSTEM READY" => "SİSTEM HAZIR",
         "SELECT FOLDER  •  AUTO-TUNE" => "KLASÖR SEÇ  •  OTO-AYAR",
         "HARDWARE & AUTO-TUNE" => "DONANIM & OTO-AYAR",
@@ -545,6 +546,7 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Obsidian Blue" => "Obsidyen Mavi",
         "Monster Plush" => "Canavar Peluş",
         "Vice Glass" => "Vice Cam",
+        "Cyber Violet" => "Siber Mor",
         "UNIVERSAL GTA VI PC PORT COMPATIBILITY" => "EVRENSEL GTA VI PC PORT UYUMLULUĞU",
         "ZERO DXGI.DLL PROXY" => "DXGI.DLL PROXY YOK",
         "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port." => {
@@ -658,6 +660,7 @@ fn tr_chinese(en: &'static str) -> &'static str {
 
         // Dashboard — Hero & Hardware Bento Row
         "Boost. Optimize. Perform." => "极速增效 · 智能调优 · 巅峰性能",
+        "Take Control. Get More Performance." => "掌控全局 · 释放巅峰性能",
         "SYSTEM READY" => "系统就绪",
         "SELECT FOLDER  •  AUTO-TUNE" => "选择目录  •  智能调优",
         "HARDWARE & AUTO-TUNE" => "硬件检测与自动调优",
@@ -936,6 +939,7 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Obsidian Blue" => "曜石深蓝",
         "Monster Plush" => "毛绒怪兽",
         "Vice Glass" => "罪恶霓虹玻璃",
+        "Cyber Violet" => "赛博紫晶",
         "UNIVERSAL GTA VI PC PORT COMPATIBILITY" => "全平台 GTA VI PC 端口兼容性",
         "ZERO DXGI.DLL PROXY" => "无需替换 DXGI.DLL",
         "Supports Victory, Foxhunter, Darner, Vodka, Larp, Clancy & any future DX12 GTA VI PC port." => {
@@ -1044,7 +1048,9 @@ mod tests {
             "Obsidian Blue",
             "Monster Plush",
             "Vice Glass",
+            "Cyber Violet",
             "Boost. Optimize. Perform.",
+            "Take Control. Get More Performance.",
             "SYSTEM READY",
             "✓ DLSS 5 Installed",
             "↓ Click to Download",
