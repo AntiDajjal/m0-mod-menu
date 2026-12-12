@@ -1623,7 +1623,9 @@ fn input_poll_loop() {
                 let slot = m0_trainer_engine::trainer_autoload_slot();
                 if (1..=m0_trainer_engine::presets::TRAINER_PRESET_SLOTS as u8).contains(&slot) {
                     trainer_autoload_done = true;
-                    if let Some(preset) = m0_trainer_engine::load_trainer_preset_slot(slot) {
+                    if let Some(preset) = m0_trainer_engine::load_trainer_preset_slot(slot)
+                        && preset.active_toggle_count() > 0
+                    {
                         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
                         let active = trainer_ui::apply_trainer_preset(&mut rt.menu.trainer, &preset);
                         rt.menu.push_toast(

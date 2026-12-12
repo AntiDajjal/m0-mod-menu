@@ -7196,6 +7196,60 @@ mod tests {
     }
 
     #[test]
+    fn quicksave_blocks_empty_slot_and_reset_all_clears_autoload_and_persist_swap() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::trainer_ui::{TrainerAction, TrainerUiState, execute_trainer_action};
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+
+        let prev_dir = eng::config::resolve_stuff_dir();
+        let dir = std::env::temp_dir().join("m0_trainer_ui_autosave_guard_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        eng::config::set_stuff_dir(dir.clone());
+        eng::protag_swap::init(&dir);
+        eng::reset_all_to_vanilla();
+        let _ = eng::set_trainer_autoload_slot(0);
+
+        let mut tr = TrainerUiState::default();
+
+        // 1. Quick-Save with 0 active toggles MUST refuse and keep auto-load OFF (0).
+        let res = execute_trainer_action(TrainerAction::QuickSaveAutoloadSlot1, 0, &mut tr)
+            .expect("quicksave returns status message");
+        assert!(!res.1, "expected 0-toggle QuickSave to fail, got: {}", res.0);
+        assert_eq!(eng::trainer_autoload_slot(), 0);
+        assert!(eng::load_trainer_preset_slot(1).is_none());
+
+        // 2. Enabling at least 1 toggle allows Quick-Save + Auto-Load Slot #1, and ResetAllVanilla
+        //    MUST clear auto-load back to 0, disable persist_swap, and clear cutscene mask lock!
+        eng::set_loop(hook::LOOP_PLAYER_GOD, true);
+        let saved = execute_trainer_action(TrainerAction::QuickSaveAutoloadSlot1, 0, &mut tr)
+            .expect("quicksave with active toggle returns status");
+        assert!(saved.1, "expected 1-toggle QuickSave to succeed, got: {}", saved.0);
+        assert_eq!(eng::trainer_autoload_slot(), 1);
+
+        let toggled = execute_trainer_action(TrainerAction::ToggleProtagPersistSwap, 0, &mut tr)
+            .expect("toggle persist swap");
+        assert!(toggled.1);
+        assert!(eng::protag_swap::persist_swap());
+
+        let masks_on = execute_trainer_action(TrainerAction::ToggleKeepCutsceneMasks, 0, &mut tr)
+            .expect("toggle keep cutscene masks");
+        assert!(masks_on.1);
+        assert!(eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS));
+
+        let reset = execute_trainer_action(TrainerAction::ResetAllVanilla, 0, &mut tr)
+            .expect("reset all vanilla");
+        assert!(reset.1);
+        assert_eq!(eng::trainer_autoload_slot(), 0);
+        assert!(!eng::protag_swap::persist_swap());
+        assert!(!eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS));
+
+        eng::config::set_stuff_dir(prev_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn spawner_catalogs_paginate_cleanly_without_180_item_truncation() {
         use crate::trainer_ui::{SPAWNER_PAGE_SIZE, TrainerAction};
         let hw = HardwareProfile::default();

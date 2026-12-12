@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 1,7,9,0
-PRODUCTVERSION 1,7,9,0
+FILEVERSION 1,7,10,0
+PRODUCTVERSION 1,7,10,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
       VALUE "FileDescription", "M0 Trainer Only — Universal GTA VI Trainer & Picture Settings Injector (Darner, Victory, Foxhunter, Vodka, Larp & All PC Ports)"
-      VALUE "FileVersion", "1.7.9.0"
+      VALUE "FileVersion", "1.7.10.0"
       VALUE "InternalName", "M0-Trainer-Only"
       VALUE "OriginalFilename", "M0-Trainer-Only.exe"
       VALUE "ProductName", "M0 Trainer Only"
-      VALUE "ProductVersion", "1.7.9"
+      VALUE "ProductVersion", "1.7.10"
     END
   END
   BLOCK "VarFileInfo"

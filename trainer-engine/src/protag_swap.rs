@@ -274,6 +274,9 @@ pub struct SwapStatusSnapshot {
     pub external_dll_detected: bool,
     pub enabled: bool,
     pub swap_places: bool,
+    pub persist_swap: bool,
+    pub keep_masks_in_cutscenes: bool,
+    pub cutscene_mask_hooks_active: bool,
     pub lucia_char_idx: usize,
     pub lucia_look: usize,
     pub lucia_look_count: usize,
@@ -303,6 +306,10 @@ static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
+/// Opt-in flag (`persist_swap` in `protagonist-swap.ini`, default `false`):
+/// When OFF, Character Swap is strictly session-only so trying a character once NEVER silently
+/// auto-swaps Lucia/Jason on future game launches unless the user explicitly enables persistence.
+static PERSIST_SWAP: AtomicBool = AtomicBool::new(false);
 static PLACES: AtomicBool = AtomicBool::new(false);
 static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// Preserved for full Alpha 2.0 INI roundtrip compatibility (body switch stays disabled in Alpha 2.0).
@@ -620,6 +627,41 @@ fn should_allow_composed_outfit(
     should_allow_composed_outfit_ex(mode, false, pieces_available, is_lucias_body, held, worn_total)
 }
 
+/// Pure decision for whether a cold save-load composed (`kind == 3`) outfit on an unswapped
+/// protagonist should be auto-repaired to the protagonist's clean native `own_look` (head + face +
+/// skin + clean outfit).
+///
+/// Returns `(replace_now, queue_main_thread_check)`:
+/// - On a worker thread (`!pieces_available`):
+///   - If `was_swapped`: fail-closed immediately (`replace_now = true`) AND queue main-thread check.
+///   - If `!was_swapped` on Lucia (`lead_idx == 0`): do NOT block healthy saves on the worker thread,
+///     but DO queue `PENDING_REVERT_CHECK[0]` so the very next main-thread tick inspects the composed
+///     pieces and heals faceless Lucia saves even after a reset or mod reinstall!
+/// - On the main thread (`pieces_available`):
+///   - On Lucia (`lead_idx == 0`): if `pieces_nonempty && !lucia_has_own_body` (ZERO of Lucia's 28
+///     `LUCIA_BODY` head/face/skin pieces are present), ALWAYS repair immediately (`replace_now = true`,
+///     `queue_main_thread_check = true`) regardless of `was_swapped`!
+///   - On Jason (`lead_idx == 1`): if `was_swapped && jason_bodiless`, repair immediately.
+fn should_auto_repair_cold_save_outfit(
+    lead_idx: usize,
+    was_swapped: bool,
+    pieces_available: bool,
+    pieces_nonempty: bool,
+    lucia_has_own_body: bool,
+    jason_bodiless: bool,
+) -> (bool, bool) {
+    if !pieces_available {
+        return (was_swapped, was_swapped || lead_idx == 0);
+    }
+    if lead_idx == 0 {
+        if pieces_nonempty && !lucia_has_own_body {
+            return (true, true);
+        }
+        return (false, false);
+    }
+    (was_swapped && jason_bodiless, false)
+}
+
 static WEARS_REPEAT_GUARD: Mutex<RepeatGuard> = Mutex::new(RepeatGuard::new());
 
 fn reset_repeat_guard() {
@@ -709,6 +751,86 @@ pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
 }
 
+/// Verified GTA VI 1.0.2.1 MetaPed category hashes stripped by RAGE9's cutscene/vehicle headgear
+/// hider (`0x006e_8df0`) and script `metaped_remove_categories` (`0x027a_b720`).
+const PROTECTED_CUTSCENE_MASK_CATS: [u32; 9] = [
+    crate::wardrobe::CAT_MASKS,   // 0x7505_ef42 — Standard Masks
+    0xb8f8_d0ae,                  // Large / Animal / Full-Face Masks (verified at 0x6e92b4)
+    0xbf71_8b3a,                  // Bandanas / Balaclavas / Neckwear (verified at 0x6e92c6)
+    crate::wardrobe::CAT_HATS,    // 0x9925_c067 — Hats (verified at 0x93b365)
+    0x05e4_7ca6,                  // Helmets (verified at 0x93b377)
+    0xcb93_90d3,                  // Headsets / Earwear (verified at 0x6e92e2)
+    0x119f_1244,                  // Hoods / Headwear (verified at 0x93b3a6 & 0x6e92fe)
+    0x7b42_0f92,                  // Cutscene Headgear (verified at 0x6e936b)
+    crate::wardrobe::CAT_COSTUME, // 0x596d_bab8 — Animal Fursuits & Full Costumes
+];
+
+/// Returns `true` if `cat_hash` is a mask, fursuit head, hat, helmet, bandana, hood, or costume
+/// category that cutscenes/scripts normally strip off the player.
+#[inline]
+pub(crate) fn is_protected_cutscene_mask_cat(cat_hash: u32) -> bool {
+    PROTECTED_CUTSCENE_MASK_CATS.contains(&cat_hash)
+}
+
+/// Filters protected mask/hat/headgear/fursuit category hashes out of `input` into `out`,
+/// returning `(kept_count, stripped_any)` while preserving any non-headgear removals.
+pub(crate) fn filter_protected_cutscene_cats(input: &[u32], out: &mut [u32; 64]) -> (usize, bool) {
+    let mut kept = 0usize;
+    let mut stripped_any = false;
+    for &cat in input.iter().take(64) {
+        if is_protected_cutscene_mask_cat(cat) {
+            stripped_any = true;
+        } else {
+            out[kept] = cat;
+            kept += 1;
+        }
+    }
+    (kept, stripped_any)
+}
+
+/// Returns `true` for masked fursuit / costume character IDs whose signature mask/head should
+/// NEVER be stripped by cutscenes while worn.
+#[inline]
+pub(crate) fn is_fursuit_costume_id(id: &str) -> bool {
+    matches!(
+        id,
+        "chase" | "chase_alt" | "apex" | "gorilla_suit" | "swamp_monster"
+    )
+}
+
+/// Returns `true` when either Lucia or Jason is currently swapped into a masked fursuit/costume.
+pub fn has_active_fursuit_swap() -> bool {
+    !restore()
+        && (0..LEADS).any(|l| {
+            let c = character(l);
+            c.key != 0 && is_fursuit_costume_id(c.id)
+        })
+}
+
+/// Returns `true` when the user has enabled `Keep Masks & Headgear in Cutscenes` in F4.
+#[inline]
+pub fn keep_masks_in_cutscenes() -> bool {
+    (crate::hook::active_loop_mask_ex() & crate::hook::LOOP_EX_KEEP_CUTSCENE_MASKS) != 0
+}
+
+/// Pure decision for whether the cutscene mask/headgear shield should block stripping on the
+/// player/protagonist leads. Active whenever the explicit toggle is ON, OR whenever a fursuit/
+/// masked costume swap (Chase/Apex/Gorilla/Swamp Monster) or Crowd Fursuit player cover is active.
+#[inline]
+pub fn should_protect_cutscene_masks(
+    toggle_on: bool,
+    fursuit_swap: bool,
+    crowd_fursuit_player: bool,
+) -> bool {
+    toggle_on || fursuit_swap || crowd_fursuit_player
+}
+
+static CUTSCENE_MASK_HOOKS_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+pub fn persist_swap() -> bool {
+    PERSIST_SWAP.load(Relaxed)
+}
+
 fn body_text(lead: usize) -> &'static str {
     if BODY[lead.min(1)].load(Relaxed) {
         "theirs"
@@ -736,6 +858,7 @@ fn record_recent(lead: usize, id: &'static str) {
 const INI_HEAD: &str = "\
 ; Built-in Protagonist Swap settings (M0 Mod Menu [F4] -> Protagonist Swap • Alpha 2.0).
 ; mod: on, or off (both leads as the game has them).
+; persist_swap: off (session-only, recommended) or on (re-apply swaps automatically on next launch).
 ; lucia: lucia (herself), or any of 312+ story character ids (vicki, mandy, baelux, roxy, jason, mia, ...).   lucia_look: outfit index from 0.
 ; wardrobe / jason_wardrobe: off (keep chosen outfit) or on (in-game wardrobe/shops).
 ; jason: jason (himself), or any of 312+ story character ids (cal, boobie, drequan, raul, brian, lucia, ...).   jason_look: outfit index from 0.
@@ -746,16 +869,31 @@ const INI_HEAD: &str = "\
 
 fn format_ini() -> String {
     let head: String = INI_HEAD.lines().map(|l| format!("{l}\r\n")).collect();
+    let persist = persist_swap();
+    let (l_id, l_look, l_ward, j_id, j_look, j_ward, places) = if persist {
+        (
+            character(0).id,
+            look(0),
+            if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
+            character(1).id,
+            look(1),
+            if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
+            if swap_places() { "on" } else { "off" },
+        )
+    } else {
+        ("lucia", 0, "on", "jason", 0, "on", "off")
+    };
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\npersist_swap = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
-        character(0).id,
-        look(0),
-        if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
-        character(1).id,
-        look(1),
-        if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
-        if swap_places() { "on" } else { "off" },
+        if persist { "on" } else { "off" },
+        l_id,
+        l_look,
+        l_ward,
+        j_id,
+        j_look,
+        j_ward,
+        places,
         if swapped(0) { "yes" } else { "no" },
         if swapped(1) { "yes" } else { "no" },
         body_text(0),
@@ -777,6 +915,16 @@ fn save_locked() {
 }
 
 fn parse_ini_text(text: &str) {
+    let mut persist = false;
+    for line in text.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        let Some((k, v)) = line.split_once('=') else { continue };
+        if k.trim().eq_ignore_ascii_case("persist_swap") {
+            persist = matches!(v.trim().to_ascii_lowercase().as_str(), "on" | "1" | "yes" | "true");
+        }
+    }
+    PERSIST_SWAP.store(persist, Relaxed);
+
     let mut saw_look = [false; LEADS];
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or("").trim();
@@ -786,17 +934,18 @@ fn parse_ini_text(text: &str) {
         let named = |lead: usize| roster(lead).iter().position(|c| c.id == v);
         match k.as_str() {
             "mod" => RESTORE.store(matches!(v.as_str(), "off" | "0"), Relaxed),
-            "wardrobe" | "lucia_wardrobe" => WARDROBE[0].store(
+            "persist_swap" => {}
+            "wardrobe" | "lucia_wardrobe" if persist => WARDROBE[0].store(
                 match v.as_str() {
                     "on" | "1" | "auto" => 2,
                     _ => 0,
                 },
                 Relaxed,
             ),
-            "jason_wardrobe" => {
+            "jason_wardrobe" if persist => {
                 WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed);
             }
-            "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "swap_places" if persist => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
             "jason_body" => BODY[1].store(v == "theirs", Relaxed),
             "lucia_recent" | "jason_recent" => {
@@ -826,30 +975,39 @@ fn parse_ini_text(text: &str) {
                     SWAPPED[1].store(true, Relaxed);
                 }
             }
-            "look" | "lucia_look" => {
+            "look" | "lucia_look" if persist => {
                 if let Some(n) = number {
                     LOOK[0].store(n, Relaxed);
                     saw_look[0] = true;
                 }
             }
-            "jason_look" => {
+            "jason_look" if persist => {
                 if let Some(n) = number {
                     LOOK[1].store(n, Relaxed);
                     saw_look[1] = true;
                 }
             }
-            "lucia" => {
+            "lucia" if persist => {
                 if let Some(i) = named(0) {
                     CHARACTER[0].store(i, Relaxed);
                 }
             }
-            "jason" => {
+            "jason" if persist => {
                 if let Some(i) = named(1) {
                     CHARACTER[1].store(i, Relaxed);
                 }
             }
             _ => {}
         }
+    }
+    if !persist {
+        CHARACTER[0].store(0, Relaxed);
+        CHARACTER[1].store(0, Relaxed);
+        LOOK[0].store(0, Relaxed);
+        LOOK[1].store(0, Relaxed);
+        WARDROBE[0].store(2, Relaxed);
+        WARDROBE[1].store(1, Relaxed);
+        PLACES.store(false, Relaxed);
     }
     for lead in 0..LEADS {
         let ch = character(lead);
@@ -1051,6 +1209,15 @@ pub fn toggle_swap_places() -> bool {
     next
 }
 
+pub fn toggle_persist_swap() -> bool {
+    let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let next = !persist_swap();
+    PERSIST_SWAP.store(next, Relaxed);
+    save_locked();
+    log_line(&format!("ui: persist swap across launches {}", if next { "ON" } else { "OFF" }));
+    next
+}
+
 /// Returns `true` if either protagonist is currently swapped to another character.
 pub fn has_active_swap() -> bool {
     !restore() && (character(0).key != 0 || character(1).key != 0)
@@ -1062,10 +1229,13 @@ pub fn reset_both_to_default() {
     CHARACTER[1].store(0, Relaxed);
     LOOK[0].store(0, Relaxed);
     LOOK[1].store(0, Relaxed);
-    // Clear `was_swapped` so future game openings leave the user's real GTA VI story save outfit
-    // 100% untouched instead of forcibly overwriting Lucia with a generic default look on launch!
-    SWAPPED[0].store(false, Relaxed);
-    SWAPPED[1].store(false, Relaxed);
+    // If hooks aren't active (offline/unit test), clear `was_swapped` immediately; while live in-game,
+    // `take_off()` clears `SWAPPED` once `dress_player(own, "default", true)` actually commits so
+    // quitting mid-revert can never leave a corrupted save unguarded!
+    if !HOOKS_INSTALLED.load(Acquire) {
+        SWAPPED[0].store(false, Relaxed);
+        SWAPPED[1].store(false, Relaxed);
+    }
     // Restore stock wardrobe modes (`Auto` for Lucia, `On` for Jason) cleared by pinned outfits/looks.
     WARDROBE[0].store(2, Relaxed);
     WARDROBE[1].store(1, Relaxed);
@@ -1073,6 +1243,7 @@ pub fn reset_both_to_default() {
     CUSTOM_DRESSED[1].store(false, Release);
     M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
     PLACES.store(false, Relaxed);
+    PERSIST_SWAP.store(false, Relaxed);
     RESTORE.store(false, Relaxed);
     FORCE_REAPPLY[0].store(true, Relaxed);
     FORCE_REAPPLY[1].store(true, Relaxed);
@@ -1083,6 +1254,33 @@ pub fn reset_both_to_default() {
     reset_repeat_guard();
     save_locked();
     log_line("ui: reset both protagonists to default");
+}
+
+/// Unconditionally rebuilds Lucia & Jason's native `player_story000_00` / `player_story000_01`
+/// head, face, skin, eyes, hair, and clean clothed outfit via RAGE9's `DRESS(own_look)` — even if
+/// Character Swap is currently OFF (e.g. healing a previously corrupted faceless Lucia save).
+pub fn force_repair_protagonist_bodies() {
+    let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    CHARACTER[0].store(0, Relaxed);
+    CHARACTER[1].store(0, Relaxed);
+    LOOK[0].store(0, Relaxed);
+    LOOK[1].store(0, Relaxed);
+    WARDROBE[0].store(2, Relaxed);
+    WARDROBE[1].store(1, Relaxed);
+    CUSTOM_DRESSED[0].store(false, Release);
+    CUSTOM_DRESSED[1].store(false, Release);
+    M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
+    PLACES.store(false, Relaxed);
+    PERSIST_SWAP.store(false, Relaxed);
+    RESTORE.store(false, Relaxed);
+    FORCE_REAPPLY[0].store(true, Relaxed);
+    FORCE_REAPPLY[1].store(true, Relaxed);
+    LAST_UI_EDIT_MS.store(0, Relaxed);
+    LAST_LIVE_APPLY_MS.store(0, Relaxed);
+    PENDING_DEBOUNCE.store(false, Relaxed);
+    reset_repeat_guard();
+    save_locked();
+    log_line("ui: force-repair protagonist face & body (full native DRESS own_look)");
 }
 
 pub fn looks_count(lead: usize) -> usize {
@@ -1133,6 +1331,9 @@ pub fn status_snapshot() -> SwapStatusSnapshot {
         external_dll_detected: EXTERNAL_DLL_SEEN.load(Relaxed),
         enabled: !restore(),
         swap_places: swap_places(),
+        persist_swap: persist_swap(),
+        keep_masks_in_cutscenes: keep_masks_in_cutscenes(),
+        cutscene_mask_hooks_active: CUTSCENE_MASK_HOOKS_ACTIVE.load(Relaxed),
         lucia_char_idx: l_idx,
         lucia_look: look(0),
         lucia_look_count: looks_count(0),
@@ -1620,6 +1821,15 @@ mod win_impl {
     const WRAPPER_DRESS_SITE: usize = 0x019e_4ec8;
     const EVERY_FRAME_SITE: usize = 0x021f_1fe4;
     const EVERY_FRAME_TARGET: usize = 0x00c4_ce10;
+    /// Contextual cutscene / vehicle / interior hidden-category collector call inside `0x006e_80b0`:
+    /// `call 0x006e_8df0(CPed* rcx, Look12* rdx, HiddenCats* r8)` (`e8 f1 0c 00 00`).
+    const CUTSCENE_HIDE_CATS_SITE: usize = 0x006e_80fa;
+    const CUTSCENE_HIDE_CATS_TARGET: usize = 0x006e_8df0;
+    /// Script / engine `MetaPedRemoveCategories(CPed* rcx, *const MetaPedCatSlice rdx, out, reason)`.
+    const REMOVE_CATEGORIES: usize = 0x027a_b720;
+    const REMOVE_CATEGORIES_PROLOGUE: [u8; 10] = [
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30,
+    ];
     const DEFAULT_LOOK: usize = 0x05b5_6080;
     const LOOKUP_METAPED_OUTFIT: usize = 0x0075_e940;
     const LOAD_LOOK: usize = 0x05ba_fa20;
@@ -1652,6 +1862,25 @@ mod win_impl {
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static WEARS_SKIPPED: AtomicU64 = AtomicU64::new(0);
     static OUTFIT_INTERCEPTS: AtomicU64 = AtomicU64::new(0);
+    static CUTSCENE_MASKS_SAVED: AtomicU64 = AtomicU64::new(0);
+    static FILTERED_CAT_RING_IDX: AtomicUsize = AtomicUsize::new(0);
+    #[repr(C, align(16))]
+    struct FilteredCatSlot {
+        ptr: u64,
+        count: u32,
+        pad: u32,
+        items: [u32; 64],
+    }
+    static mut FILTERED_CAT_RING: [FilteredCatSlot; 8] = [
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+        FilteredCatSlot { ptr: 0, count: 0, pad: 0, items: [0; 64] },
+    ];
     type Pieces = Vec<(u32, u32)>;
     static PIECES_SEEN: Mutex<Vec<((u32, u32), Option<Pieces>)>> = Mutex::new(Vec::new());
     static GUARDED: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
@@ -3028,35 +3257,51 @@ mod win_impl {
                     return None;
                 }
                 let own = self.own_look.load(Acquire) as u64;
-                if !composed || own == 0 || !swapped(self.index) {
+                let was_swapped = swapped(self.index);
+                if !composed || own == 0 {
+                    return None;
+                }
+                if !was_swapped && self.index != 0 {
                     return None;
                 }
                 let Some(pieces) = look_pieces(appearance) else {
-                    // Worker thread (`BUILD_PED`) cannot allocate RAGE9 outfit state to inspect an
-                    // uncached composed look: hand the 12B handle to main-thread `tick()` AND
-                    // FAIL-CLOSED to `Some(own)` so a previously-swapped save NEVER spawns as a
-                    // bodiless floating T-shirt on load! (Only runs when `swapped(index) == true`.)
-                    if !is_main_thread() {
+                    let (replace_now, queue_check) = should_auto_repair_cold_save_outfit(
+                        self.index,
+                        was_swapped,
+                        false,
+                        false,
+                        false,
+                        false,
+                    );
+                    if queue_check && !is_main_thread() {
                         let mut h12 = [0u8; 12];
                         if mem_bytes(appearance as usize, &mut h12)
                             && let Ok(mut slot) = PENDING_REVERT_CHECK[self.index].try_lock()
                         {
                             *slot = Some(h12);
                         }
-                        return Some(own);
                     }
-                    return None;
+                    return replace_now.then_some(own);
                 };
-                if self.index == 0 {
-                    if lucias_body(&pieces) || part_of_hers(&pieces) {
-                        return None;
-                    }
-                    return Some(own);
+                let lucia_ok =
+                    self.index == 0 && (lucias_body(&pieces) || part_of_hers(&pieces));
+                let jason_bodiless = self.index == 1
+                    && look_pieces(own).is_some_and(|whole| {
+                        let held = whole.iter().filter(|p| pieces.contains(p)).count();
+                        !whole.is_empty() && held * 3 < whole.len() * 2
+                    });
+                let (replace_now, queue_reapply) = should_auto_repair_cold_save_outfit(
+                    self.index,
+                    was_swapped,
+                    true,
+                    !pieces.is_empty(),
+                    lucia_ok,
+                    jason_bodiless,
+                );
+                if replace_now && queue_reapply {
+                    FORCE_REAPPLY[self.index].store(true, Relaxed);
                 }
-                let whole = look_pieces(own)?;
-                let held = whole.iter().filter(|p| pieces.contains(p)).count();
-                let bodiless = !whole.is_empty() && held * 3 < whole.len() * 2;
-                return bodiless.then_some(own);
+                return replace_now.then_some(own);
             }
             // RENDERING GLITCH FIX #1 (Alpha 2.0 `wears.rs:660-665`):
             // The worn look itself asked for again (game copies ped look to cutscene/mirror/another
@@ -3204,6 +3449,97 @@ mod win_impl {
         LEAD_STATE
             .iter()
             .find(|l| l.known() && l.record.load(Acquire) as u64 == record)
+    }
+
+    /// Returns `true` if `ped` is `local_player()` OR either protagonist lead (`Lucia`/`Jason`)
+    /// so dual-protagonist cutscenes keep masks/fursuit heads on BOTH leads while leaving random NPCs vanilla.
+    fn is_protected_player_or_lead(ped: u64) -> bool {
+        if ped < 0x1_0000 {
+            return false;
+        }
+        if ped == local_player() {
+            return true;
+        }
+        mem_u64(ped as usize + 0x20).and_then(lead_of_record).is_some()
+    }
+
+    #[inline]
+    fn cutscene_mask_shield_on() -> bool {
+        let crowd_player = FURSUIT_PLAYER_PROTECT.load(Acquire)
+            && (crate::hook::active_loop_mask_ex() & crate::hook::LOOP_EX_BURKA_MODE) != 0;
+        should_protect_cutscene_masks(
+            keep_masks_in_cutscenes(),
+            has_active_fursuit_swap(),
+            crowd_player,
+        )
+    }
+
+    /// Hook #6 (`0x006e_80fa -> 0x006e_8df0`): skips RAGE9's contextual cutscene/vehicle/interior
+    /// hidden-category collector for protected leads so `[r8].len` stays `0` and masks/fursuit
+    /// heads/hats/helmets stay visible through cutscenes and vehicles.
+    unsafe extern "C" fn cutscene_hide_cats_called(regs: *mut Regs) {
+        let regs = unsafe { &mut *regs };
+        regs.rax = 0;
+        if !cutscene_mask_shield_on() || !is_protected_player_or_lead(regs.rcx) {
+            return;
+        }
+        regs.rax = 1;
+        let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n % 100 == 0 {
+            log_line(&format!(
+                "cutscene mask shield #{n}: blocked contextual headgear hide (0x6e8df0) on ped={:#x}",
+                regs.rcx
+            ));
+        }
+    }
+
+    /// Hook #7 (`0x027a_b720`, `MetaPedRemoveCategories`): filters protected mask/hat/headgear/
+    /// fursuit category hashes out of script-driven removals on protected leads while letting
+    /// M0's own Wardrobe actions (`is_m0_wardrobe_bypass_active`) and non-headgear categories pass!
+    unsafe extern "C" fn remove_categories_entered(regs: *mut Regs) {
+        let regs = unsafe { &mut *regs };
+        if !cutscene_mask_shield_on()
+            || is_m0_wardrobe_bypass_active()
+            || !is_protected_player_or_lead(regs.rcx)
+            || regs.rdx < 0x1_0000
+        {
+            return;
+        }
+        let Some(ptr) = mem_u64(regs.rdx as usize).filter(|&p| p >= 0x1_0000) else {
+            return;
+        };
+        let Some(count) = mem_u32(regs.rdx as usize + 8).filter(|&c| c > 0 && c <= 64) else {
+            return;
+        };
+        let mut raw = [0u32; 64];
+        for i in 0..count as usize {
+            let Some(h) = mem_u32(ptr as usize + i * 4) else {
+                return;
+            };
+            raw[i] = h;
+        }
+        let mut kept = [0u32; 64];
+        let (kept_len, stripped_any) = filter_protected_cutscene_cats(&raw[..count as usize], &mut kept);
+        if !stripped_any {
+            return;
+        }
+        let idx = FILTERED_CAT_RING_IDX.fetch_add(1, Relaxed) & 7;
+        let slot_ptr = unsafe {
+            let slot = &mut *std::ptr::addr_of_mut!(FILTERED_CAT_RING[idx]);
+            slot.items[..kept_len].copy_from_slice(&kept[..kept_len]);
+            slot.ptr = slot.items.as_ptr() as u64;
+            slot.count = kept_len as u32;
+            slot.pad = 0;
+            slot as *const FilteredCatSlot as u64
+        };
+        regs.rdx = slot_ptr;
+        let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n % 100 == 0 {
+            log_line(&format!(
+                "cutscene mask shield #{n}: filtered script remove_categories ({count} -> {kept_len}) on ped={:#x}",
+                regs.rcx
+            ));
+        }
     }
 
     fn swap_in(lead: &Lead, regs: &mut Regs) {
@@ -3576,22 +3912,33 @@ mod win_impl {
                 .and_then(|mut slot| slot.take());
             if let Some(h12) = deferred_h12
                 && !lead.is_ready_to_wear()
-                && swapped(i)
+                && (i == 0 || swapped(i))
                 && lead.known()
             {
                 let own = lead.own_look.load(Acquire) as u64;
                 if own != 0
                     && let Some(pieces) = look_pieces(h12.as_ptr() as u64)
+                    && !pieces.is_empty()
                 {
-                    let needs_revert = if i == 0 {
-                        !lucias_body(&pieces) && !part_of_hers(&pieces)
-                    } else {
-                        look_pieces(own).is_some_and(|whole| {
+                    let lucia_ok = i == 0 && (lucias_body(&pieces) || part_of_hers(&pieces));
+                    let jason_bodiless = i == 1
+                        && look_pieces(own).is_some_and(|whole| {
                             let held = whole.iter().filter(|p| pieces.contains(p)).count();
                             !whole.is_empty() && held * 3 < whole.len() * 2
-                        })
-                    };
+                        });
+                    let (needs_revert, _) = should_auto_repair_cold_save_outfit(
+                        i,
+                        swapped(i),
+                        true,
+                        true,
+                        lucia_ok,
+                        jason_bodiless,
+                    );
                     if needs_revert {
+                        log_line(&format!(
+                            "auto-repair: detected corrupted/faceless {} save outfit — restoring full native body",
+                            lead.name
+                        ));
                         FORCE_REAPPLY[i].store(true, Relaxed);
                     }
                 }
@@ -3705,7 +4052,7 @@ mod win_impl {
             return Err("title code not ready for protagonist swap hooks".into());
         }
         BASE.store(base, Relaxed);
-        let patches: Vec<Patch> = vec![
+        let mut patches: Vec<Patch> = vec![
             hook_entry(
                 base + APPLY_OUTFIT,
                 &APPLY_OUTFIT_PROLOGUE,
@@ -3739,13 +4086,42 @@ mod win_impl {
                 "pswap tick",
             )?,
         ];
+        // Optional additive Hook #6 & #7: Cutscene & script mask/headgear shield (never blocks core 5 hooks!).
+        let mut mask_hooks = 0usize;
+        if let Ok(p) = redirect_call(
+            base + CUTSCENE_HIDE_CATS_SITE,
+            base + CUTSCENE_HIDE_CATS_TARGET,
+            cutscene_hide_cats_called,
+            true,
+            "pswap cutscene mask shield",
+        ) {
+            patches.push(p);
+            mask_hooks += 1;
+        }
+        if let Ok(p) = hook_entry(
+            base + REMOVE_CATEGORIES,
+            &REMOVE_CATEGORIES_PROLOGUE,
+            remove_categories_entered,
+            "pswap remove_cats mask shield",
+        ) {
+            patches.push(p);
+            mask_hooks += 1;
+        }
         write_live(&patches, false)?;
         if let Ok(mut g) = ACTIVE_PATCHES.lock() {
             *g = patches;
         }
+        CUTSCENE_MASK_HOOKS_ACTIVE.store(mask_hooks > 0, Release);
         HOOKS_INSTALLED.store(true, Relaxed);
-        set_status_note("Alpha 2.0 • 5 hooks + managed StreamReq24 + anti-flicker + Base Skin");
-        log_line("installed 5 built-in protagonist swap alpha 2.0 hooks (managed StreamReq24 + anti-flicker)");
+        set_status_note(if mask_hooks > 0 {
+            "Alpha 2.0 • 7 hooks + StreamReq24 + anti-flicker + Cutscene Mask Shield"
+        } else {
+            "Alpha 2.0 • 5 hooks + managed StreamReq24 + anti-flicker + Base Skin"
+        });
+        log_line(&format!(
+            "installed {} built-in protagonist swap alpha 2.0 hooks (StreamReq24 + anti-flicker + cutscene_mask_hooks={mask_hooks})",
+            5 + mask_hooks
+        ));
         Ok(())
     }
 
@@ -3976,6 +4352,7 @@ mod win_impl {
         if !patches.is_empty() {
             let _ = write_live(&patches, true);
         }
+        CUTSCENE_MASK_HOOKS_ACTIVE.store(false, Release);
         set_status_note("Uninstalled");
     }
 }
@@ -4065,14 +4442,36 @@ mod tests {
 
         assert_eq!(summary_badge().as_deref(), Some("Mandy/Cal"));
 
+        // By default (`persist_swap = off`), swaps are session-only so trying a character once
+        // NEVER silently auto-saves/auto-applies swaps on future game launches!
+        let written_default = std::fs::read_to_string(ini_path()).expect("ini written");
+        assert!(written_default.contains("persist_swap = off"));
+        assert!(written_default.contains("lucia = lucia"));
+        assert!(written_default.contains("jason = jason"));
+        assert!(written_default.contains("swap_places = off"));
+        assert!(written_default.contains("lucia_recent = "));
+        assert!(written_default.contains("mia"));
+
+        // Legacy INIs without `persist_swap = on` also boot clean (only preserving was_swapped guard).
+        parse_ini_text("mod = on\nlucia = mandy\njason = cal\nswap_places = on\nlucia_was_swapped = yes\n");
+        assert_eq!(character(0).id, "lucia");
+        assert_eq!(character(1).id, "jason");
+        assert!(!swap_places());
+        assert!(swapped(0));
+
+        // Explicitly opting into `Save Swap Across Launches` persists swaps & round-trips cleanly!
+        assert_eq!(cycle_character(0, 2), "Mandy");
+        assert_eq!(cycle_character(1, 1), "Cal");
+        assert!(toggle_swap_places());
+        assert!(toggle_persist_swap());
         let written = std::fs::read_to_string(ini_path()).expect("ini written");
+        assert!(written.contains("persist_swap = on"));
         assert!(written.contains("lucia = mandy"));
         assert!(written.contains("jason = cal"));
         assert!(written.contains("swap_places = on"));
-        assert!(written.contains("lucia_recent = "));
-        assert!(written.contains("mia"));
 
         reset_both_to_default();
+        assert!(!persist_swap());
         assert_eq!(character(0).id, "lucia");
         assert_eq!(character(1).id, "jason");
         assert!(!swap_places());
@@ -4230,8 +4629,8 @@ mod tests {
         assert_eq!(look(1), 3);
         assert_eq!(roster(1)[monster_j].key, SWAMP_MONSTER_KEY);
 
-        // INI without explicit `jason_look` still restores Chase's pinned fursuit Look #2!
-        parse_ini_text("mod = on\njason = chase\n");
+        // Opt-in persisted INI without explicit `jason_look` still restores Chase's pinned fursuit Look #2!
+        parse_ini_text("mod = on\npersist_swap = on\njason = chase\n");
         assert_eq!(character(1).id, "chase");
         assert_eq!(look(1), 2);
         assert!(has_active_swap());
@@ -4342,6 +4741,109 @@ mod tests {
         assert!(FORCE_REAPPLY[0].load(Relaxed));
 
         reset_both_to_default();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn faceless_lucia_save_auto_repairs_even_when_was_swapped_is_false() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. Corrupted faceless Lucia save (non-empty composed outfit with ZERO LUCIA_BODY pieces)
+        //    MUST auto-repair even after a reset or mod reinstall (`was_swapped == false`)!
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(0, false, true, true, false, false),
+            (true, true)
+        );
+        // 2. Healthy vanilla Lucia save (has LUCIA_BODY pieces) is NEVER touched.
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(0, false, true, true, true, false),
+            (false, false)
+        );
+        // 3. Empty/unresolved pieces handle on main thread does NOT falsely overwrite healthy save.
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(0, false, true, false, false, false),
+            (false, false)
+        );
+        // 4. Worker thread (`!pieces_available`):
+        //    - Unswapped Lucia does NOT block blindly, but queues main-thread inspection!
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(0, false, false, false, false, false),
+            (false, true)
+        );
+        //    - Previously-swapped Lucia fails closed AND queues main-thread inspection.
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(0, true, false, false, false, false),
+            (true, true)
+        );
+        // 5. Jason only auto-repairs when `was_swapped && bodiless`.
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(1, false, true, true, false, true),
+            (false, false)
+        );
+        assert_eq!(
+            should_auto_repair_cold_save_outfit(1, true, true, true, false, true),
+            (true, false)
+        );
+
+        // 6. `force_repair_protagonist_bodies` resets both leads and arms `FORCE_REAPPLY`.
+        force_repair_protagonist_bodies();
+        assert_eq!(character_index(0), 0);
+        assert_eq!(character_index(1), 0);
+        assert!(FORCE_REAPPLY[0].load(Relaxed));
+        assert!(FORCE_REAPPLY[1].load(Relaxed));
+    }
+
+    #[test]
+    fn cutscene_mask_shield_filters_headgear_and_auto_protects_fursuits() {
+        let _guard = STATEFUL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join("larp_pswap_cutscene_mask_unit_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        init(&dir);
+        reset_both_to_default();
+
+        // 1. Filter removes masks, large/animal masks, hats, helmets, hoods, and fursuits while
+        //    leaving unrelated categories (e.g. bags/watches) untouched.
+        let input = [
+            crate::wardrobe::CAT_MASKS,
+            0xb8f8_d0ae,
+            crate::wardrobe::CAT_BACKPACK,
+            crate::wardrobe::CAT_HATS,
+            crate::wardrobe::CAT_COSTUME,
+            crate::wardrobe::CAT_WATCHES,
+        ];
+        let mut out = [0u32; 64];
+        let (kept, stripped) = filter_protected_cutscene_cats(&input, &mut out);
+        assert!(stripped);
+        assert_eq!(kept, 2);
+        assert_eq!(
+            &out[..kept],
+            &[crate::wardrobe::CAT_BACKPACK, crate::wardrobe::CAT_WATCHES]
+        );
+
+        // Mask-only slice collapses cleanly to count == 0 (`0x27ab720` fast no-op!).
+        let mask_only = [crate::wardrobe::CAT_MASKS, 0xbf71_8b3a, 0x119f_1244];
+        let (kept2, stripped2) = filter_protected_cutscene_cats(&mask_only, &mut out);
+        assert!(stripped2);
+        assert_eq!(kept2, 0);
+
+        // Non-headgear slice passes through untouched (`stripped == false`).
+        let non_mask = [crate::wardrobe::CAT_SHIRTS, crate::wardrobe::CAT_PANTS];
+        let (kept3, stripped3) = filter_protected_cutscene_cats(&non_mask, &mut out);
+        assert!(!stripped3);
+        assert_eq!(kept3, 2);
+
+        // 2. Vanilla leads default to OFF; swapping to Chase/Apex/Gorilla/Swamp auto-protects!
+        assert!(!has_active_fursuit_swap());
+        assert!(!should_protect_cutscene_masks(false, false, false));
+        assert!(should_protect_cutscene_masks(true, false, false));
+        assert!(should_protect_cutscene_masks(false, true, false));
+        assert!(should_protect_cutscene_masks(false, false, true));
+
+        let chase_idx = roster(1).iter().position(|c| c.id == "chase").expect("chase");
+        set_character(1, chase_idx);
+        assert!(has_active_fursuit_swap());
+        reset_both_to_default();
+        assert!(!has_active_fursuit_swap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

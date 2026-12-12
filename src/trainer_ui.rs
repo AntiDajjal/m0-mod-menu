@@ -662,7 +662,10 @@ pub enum TrainerAction {
     CycleProtagLook(usize),
     ToggleProtagWardrobe(usize),
     ToggleProtagSwapPlaces,
+    ToggleProtagPersistSwap,
+    ToggleKeepCutsceneMasks,
     ResetProtagSwapDefaults,
+    RepairProtagonistFaceAndBody,
     OpenProtagRoster(usize),
     CycleProtagRosterLead,
     CycleProtagRosterGroup,
@@ -4868,12 +4871,35 @@ pub fn build_trainer_items(
                     "NPC you play as appears as Lucia/Jason in story scenes",
                     "Prevents duplicate characters in cutscenes; activates next time scene loads.",
                 ),
+                MenuItem::toggle(
+                    "Save Swap Across Launches",
+                    snap.persist_swap,
+                    act(TrainerAction::ToggleProtagPersistSwap),
+                    ApplyMode::LiveInstant,
+                    "OFF (Recommended): Character Swap is session-only — boots vanilla next launch",
+                    "Keep OFF so trying a character never auto-saves or auto-swaps Lucia/Jason on your next game launch.",
+                ),
+                MenuItem::toggle(
+                    "Keep Masks & Headgear in Cutscenes",
+                    snap.keep_masks_in_cutscenes,
+                    act(TrainerAction::ToggleKeepCutsceneMasks),
+                    ApplyMode::LiveInstant,
+                    "Stops cutscenes & cars from stripping masks, hats, helmets & fursuit heads",
+                    "Chase/Apex/Gorilla/Swamp fursuits are auto-protected! Turn ON to keep ANY mask, hat, helmet, bandana, or headgear on Lucia/Jason & swapped characters during cutscenes.",
+                ),
                 MenuItem::action_btn(
                     "Reset Both to Default",
                     act(TrainerAction::ResetProtagSwapDefaults),
                     ApplyMode::Action,
                     "Restores Lucia & Jason, clears Arthur/fursuits, clothes & all 27 body morphs",
                     "Instantly reverts Protagonist Swap, Custom Characters, Animal Morphs & zeroed physique.",
+                ),
+                MenuItem::action_btn(
+                    "Repair Lucia/Jason Face & Body (Fix Save)",
+                    act(TrainerAction::RepairProtagonistFaceAndBody),
+                    ApplyMode::Action,
+                    "Fixes faceless Lucia (floating eyes/mouth) — save game once after clicking!",
+                    "Forces full native player_story000 head, face, skin & outfit rebuild. Save your game once afterward to permanently un-corrupt the save file.",
                 ),
                 MenuItem::status(
                     "Built-In Swap Engine",
@@ -5796,6 +5822,14 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
                     "Pullover hoodies always clear bulky inner layers automatically.",
+                ),
+                MenuItem::toggle(
+                    "Keep Masks & Headgear in Cutscenes",
+                    eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS),
+                    act(TrainerAction::ToggleKeepCutsceneMasks),
+                    ApplyMode::LiveInstant,
+                    "Stops cutscenes & cars from stripping masks, hats, helmets & fursuit heads",
+                    "Chase/Apex/Gorilla/Swamp fursuits are auto-protected! Turn ON to keep ANY mask, hat, helmet, bandana, or headgear on Lucia/Jason & swapped characters during cutscenes.",
                 ),
                 MenuItem::divider("CHASE & LIONESS FURSUIT MOD"),
                 MenuItem::toggle(
@@ -6764,6 +6798,7 @@ pub fn execute_trainer_action(
             | ClearZombieHorde
             | SpawnPed(_)
             | ResetProtagSwapDefaults
+            | RepairProtagonistFaceAndBody
             | OpenProtagRoster(_)
             | SelectProtagRosterChar(_, _)
             | ApplyCustomCharOutfit(_, _)
@@ -6852,6 +6887,7 @@ pub fn execute_trainer_action(
         }
         ResetAllVanilla => {
             eng::reset_all_to_vanilla();
+            let _ = eng::set_trainer_autoload_slot(0);
             tr.wanted_level = 0;
             tr.veh_power_idx = 0;
             tr.wep_dmg_idx = 0;
@@ -7872,15 +7908,51 @@ pub fn execute_trainer_action(
                 true,
             ));
         }
+        ToggleProtagPersistSwap => {
+            let on = eng::protag_swap::toggle_persist_swap();
+            return Some((
+                format!(
+                    "Save Swap Across Launches {}",
+                    if on {
+                        "ON (Will auto-apply next boot)"
+                    } else {
+                        "OFF (Session-only — clean vanilla next boot)"
+                    }
+                ),
+                true,
+            ));
+        }
+        ToggleKeepCutsceneMasks => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS);
+            eng::set_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS, on);
+            return Some((
+                if on {
+                    "Keep Masks & Headgear in Cutscenes ON — cutscenes/cars won't strip your mask, hat or fursuit head!".into()
+                } else {
+                    "Keep Masks & Headgear in Cutscenes OFF (Chase/Apex/Gorilla fursuits remain auto-protected)".into()
+                },
+                true,
+            ));
+        }
         ResetProtagSwapDefaults => {
-            let had_pswap = eng::protag_swap::has_active_swap();
-            eng::protag_swap::reset_both_to_default();
+            eng::protag_swap::force_repair_protagonist_bodies();
             eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
-                restore_default_outfit: !had_pswap,
+                restore_default_outfit: true,
             });
             reset_trainer_ui_body_fields(tr);
             return Some((
                 "Reset Lucia & Jason, custom outfits & all body morphs to default!".into(),
+                true,
+            ));
+        }
+        RepairProtagonistFaceAndBody => {
+            eng::protag_swap::force_repair_protagonist_bodies();
+            eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
+                restore_default_outfit: true,
+            });
+            reset_trainer_ui_body_fields(tr);
+            return Some((
+                "Repaired Lucia & Jason native face, head & body — save your game once to permanently fix your save!".into(),
                 true,
             ));
         }
@@ -9796,6 +9868,13 @@ pub fn execute_trainer_action(
         QuickSaveAutoloadSlot1 => {
             let snap = capture_trainer_preset(tr, "Slot #1 (Launch Default)");
             let n = snap.active_toggle_count();
+            if n == 0 {
+                return Some((
+                    "No trainer options are ON — enable toggles first before saving Launch Default!"
+                        .into(),
+                    false,
+                ));
+            }
             if let Err(e) = eng::save_trainer_preset_slot(1, &snap) {
                 return Some((e, false));
             }

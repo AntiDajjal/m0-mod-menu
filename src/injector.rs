@@ -3943,6 +3943,20 @@ fn json_patch_launch_field(json: &mut String, key: &str, raw_value: &str) -> boo
     false
 }
 
+/// Maps M0's `DlssPresetMode` to the exact uppercase string accepted by `skuza-oss/vodka`'s
+/// `launcher/src-tauri/src/config.rs::validate()` (`"default" | "M" | "L" | "K" | "J" | "E" | "D" | "C" | "B" | "A"`).
+/// Note: VODKA's validator rejects lowercase letters (e.g. `"m"`) and `"F"` with `"Choose a supported DLSS preset"`.
+pub fn vodka_launcher_dlss_preset_val(mode: crate::config::DlssPresetMode) -> &'static str {
+    match mode {
+        crate::config::DlssPresetMode::ModelM => "M",
+        crate::config::DlssPresetMode::ModelL => "L",
+        crate::config::DlssPresetMode::ModelK => "K",
+        crate::config::DlssPresetMode::ModelJ => "J",
+        crate::config::DlssPresetMode::ModelE => "E",
+        crate::config::DlssPresetMode::ModelF | crate::config::DlssPresetMode::Auto => "default",
+    }
+}
+
 /// Syncs M0's active VODKA & Boost settings into `launcher-config.json`'s `"launch"` object
 /// without touching `paths`, `theme`, `language`, `autoMinimize`, `gameLanguage`, or `resolution`
 /// when `ultrawide` is `true`. Returns the number of modified JSON fields.
@@ -3997,26 +4011,24 @@ pub fn patch_vodka_launcher_config_at(
         changed += 1;
     }
 
-    if hw.supports_dlss() {
-        let dlss_p = cfg.dlss_preset.env_val();
-        if json_patch_launch_field(&mut text, "dlssPreset", &json_escape_str_val(dlss_p)) {
-            changed += 1;
-        }
+    let dlss_p = if hw.supports_dlss() {
+        vodka_launcher_dlss_preset_val(cfg.dlss_preset)
+    } else {
+        "default"
+    };
+    if json_patch_launch_field(&mut text, "dlssPreset", &json_escape_str_val(dlss_p)) {
+        changed += 1;
     }
 
+    // `skuza-oss/vodka` `Config::validate()` enforces `(5..=8).contains(&subrender_workers)`;
+    // runtime `LARP_SUBRENDER_WORKERS` env still tunes 6C/12T cleanly without failing launcher validation.
     let workers = cfg
         .subrender_workers
         .env_val()
         .or_else(|| hw.recommended_subrender_workers().env_val())
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(if hw.logical_cpus <= 8 {
-            2
-        } else if hw.logical_cpus <= 12 {
-            3
-        } else {
-            8
-        })
-        .clamp(2, 8);
+        .unwrap_or(if hw.logical_cpus <= 12 { 5 } else { 8 })
+        .clamp(5, 8);
     if json_patch_launch_field(&mut text, "subrenderWorkers", &workers.to_string()) {
         changed += 1;
     }
@@ -4067,8 +4079,14 @@ pub fn patch_vodka_launcher_config_at(
     ) {
         changed += 1;
     }
-    if !hw.is_nvidia && json_patch_launch_field(&mut text, "dlssInt8", "false") {
-        changed += 1;
+    if !hw.is_nvidia {
+        let (ls, le) = json_launch_object_range(&text);
+        let dlss_int8_val = json_find_value_span_in_slice(&text[ls..le], "dlssInt8")
+            .and_then(|(s, _)| text.as_bytes().get(ls + s).copied())
+            .map_or("\"off\"", |b| if b == b'"' { "\"off\"" } else { "false" });
+        if json_patch_launch_field(&mut text, "dlssInt8", dlss_int8_val) {
+            changed += 1;
+        }
     }
     if json_patch_launch_field(
         &mut text,
@@ -6081,7 +6099,75 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(changed >= 2);
         let lcfg_out = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(lcfg_out.contains("\"asyncCompute\": false"), "{lcfg_out}");
-        assert!(lcfg_out.contains("\"subrenderWorkers\": 3"), "{lcfg_out}");
+        assert!(lcfg_out.contains("\"subrenderWorkers\": 5"), "{lcfg_out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vodka_launcher_config_dlss_preset_and_workers_match_vodka_validator() {
+        use crate::config::DlssPresetMode;
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelM), "M");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelL), "L");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelK), "K");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelJ), "J");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelE), "E");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::ModelF), "default");
+        assert_eq!(vodka_launcher_dlss_preset_val(DlssPresetMode::Auto), "default");
+
+        let dir = std::env::temp_dir().join(format!("m0_vodka_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("launcher-config.json");
+
+        // 1. NVIDIA RTX 5060 Ti repairs stale lowercase `"m"` and out-of-range `subrenderWorkers: 3`
+        let mut hw_nv = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_nv.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+        let cfg_nv = BoostConfig::for_hardware(&hw_nv);
+        std::fs::write(
+            &cfg_path,
+            "{\n  \"launch\": {\n    \"dlssPreset\": \"m\",\n    \"dlssInt8\": \"off\",\n    \"subrenderWorkers\": 3\n  }\n}\n",
+        )
+        .unwrap();
+        let changed = patch_vodka_launcher_config_at(&cfg_path, &cfg_nv, &hw_nv).unwrap();
+        assert!(changed >= 2);
+        let out_nv = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(out_nv.contains("\"dlssPreset\": \"M\""), "{out_nv}");
+        assert!(out_nv.contains("\"subrenderWorkers\": 5"), "{out_nv}");
+
+        // 2. AMD Radeon repairs stale `"m"` to `"default"` and keeps modern string `"dlssInt8": "off"`
+        let mut hw_amd = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_amd.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "AMD Radeon RX 7900 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x744C,
+            vram_mb: 20_480,
+        });
+        let cfg_amd = BoostConfig::for_hardware(&hw_amd);
+        std::fs::write(
+            &cfg_path,
+            "{\n  \"launch\": {\n    \"dlssPreset\": \"m\",\n    \"dlssInt8\": \"auto-precision\",\n    \"subrenderWorkers\": 3\n  }\n}\n",
+        )
+        .unwrap();
+        let changed_amd = patch_vodka_launcher_config_at(&cfg_path, &cfg_amd, &hw_amd).unwrap();
+        assert!(changed_amd >= 3);
+        let out_amd = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(out_amd.contains("\"dlssPreset\": \"default\""), "{out_amd}");
+        assert!(out_amd.contains("\"dlssInt8\": \"off\""), "{out_amd}");
+        assert!(out_amd.contains("\"subrenderWorkers\": 5"), "{out_amd}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -157,6 +157,8 @@ pub const LOOP_EX_AUTO_SOBER_GUARD: u64 = 1 << 57;
 pub const LOOP_EX_BURKA_MODE: u64 = 1 << 58;
 /// M0 v1.7.3: Locks player hairstyle, hair color, beard, mustache & stubble against GTA VI hair growth / auto haircut resets.
 pub const LOOP_EX_LOCK_GROOMING: u64 = 1 << 59;
+/// M0 v1.7.10: Keeps masks, fursuit heads, hats, helmets, bandanas & headgear ON during cutscenes, vehicles & interiors.
+pub const LOOP_EX_KEEP_CUTSCENE_MASKS: u64 = 1 << 60;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -23938,6 +23940,7 @@ fn strip_ped_clothes_dynamic(base: u64, rvas: &RvaTable, ped: u64) -> usize {
         _pad: 0,
     };
     // SAFETY: verified 4-arg `MetaPedRemoveCategories(CPed*, *const CatSlice16, out_removed=NULL, reason=0x1d)`.
+    crate::protag_swap::note_m0_wardrobe_activity();
     let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
         unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
     remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
@@ -36785,11 +36788,19 @@ fn start_clean_character_reset(
         *act = None;
     }
 
-    // 2. Revert Built-In Protagonist Swap, Appearance Swap, Scripted Dances & Burka player cache.
+    // 2. Revert Built-In Protagonist Swap (or force full native `DRESS(own_look)` body/head repair
+    //    whenever `restore_default_outfit` is requested so a corrupted faceless Lucia/Jason save is
+    //    always healed even if Character Swap was already OFF!), Appearance Swap, Scripted Dances & Burka cache.
     let had_pswap_now = crate::protag_swap::has_active_swap();
-    if had_pswap_now {
+    let did_pswap_repair = if had_pswap_now {
         crate::protag_swap::reset_both_to_default();
-    }
+        true
+    } else if restore_default_outfit && crate::protag_swap::is_installed() {
+        crate::protag_swap::force_repair_protagonist_bodies();
+        true
+    } else {
+        false
+    };
     if appearance_swap_status().armed || appearance_swap_status().state != 0 {
         revert_appearance_swap(base, rvas);
     }
@@ -36811,7 +36822,7 @@ fn start_clean_character_reset(
     // 4. Immediately zero body morphs/scale/height on the current ped too.
     apply_full_body_physique_reset(base, rvas);
 
-    let want_default_outfit = restore_default_outfit && !had_pswap_now;
+    let want_default_outfit = restore_default_outfit && !did_pswap_repair;
     let initial_phase = if HAS_PENDING_PED.load(Ordering::Relaxed) || need_skin_restore {
         CharResetPhase::WaitModelSwap {
             deadline_ms: now_ms.saturating_add(4500),
