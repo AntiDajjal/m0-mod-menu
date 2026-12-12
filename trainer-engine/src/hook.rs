@@ -2558,6 +2558,24 @@ static LOCKED_GROOMING_SLOTS: Mutex<[(u32, u32, u32); 5]> = Mutex::new([
 ]);
 static LOCKED_GROOMING_COUNT: AtomicU32 = AtomicU32::new(0);
 static LOCKED_GROOMING_MODEL_HASH64: AtomicU64 = AtomicU64::new(0);
+/// M0 v1.7.11: Automatic pre-equip grooming snapshot & post-equip anti-bald guard.
+/// Remembers the active protagonist's live `[Hair, HairColor, Beard, Mustache, Stubble]` before
+/// any non-grooming clothing or Story Outfit equip and automatically restores any slot that
+/// RAGE9's MetaPed compositor drops to `0` (stopping Jason/Lucia from turning bald on cloth changes!).
+static PRE_EQUIP_GROOMING_CACHE: Mutex<(u64, [(u32, u32, u32); 5])> = Mutex::new((
+    0,
+    [
+        (crate::wardrobe::CAT_HAIR, 0, 0),
+        (crate::wardrobe::CAT_HAIRCOLOR, 0, 0),
+        (crate::wardrobe::CAT_BEARD, 0, 0),
+        (crate::wardrobe::CAT_MUSTACHE, 0, 0),
+        (crate::wardrobe::CAT_STUBBLE, 0, 0),
+    ],
+));
+static PENDING_HAIR_GUARD_PED: AtomicU64 = AtomicU64::new(0);
+static PENDING_HAIR_GUARD_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_HAIR_GUARD_SECOND_MS: AtomicU64 = AtomicU64::new(0);
+static PENDING_HAIR_GUARD_ALLOW_HAIR: AtomicBool = AtomicBool::new(true);
 static METAPED_STACK_MODE: AtomicBool = AtomicBool::new(true);
 static METAPED_SMART_FIT: AtomicBool = AtomicBool::new(true);
 static METAPED_JACKET_LAYER_OVER_TOP: AtomicBool = AtomicBool::new(true);
@@ -2789,11 +2807,33 @@ fn record_locked_grooming_item(model_h64: u64, cat_hash: u32, item_hash: u32, va
             LOCKED_GROOMING_COUNT.store(cnt, Ordering::Relaxed);
         }
     }
+    // Keep the automatic pre-equip anti-bald cache synced with any intentional hairstyle/beard pick!
+    if let Ok(mut cache) = PRE_EQUIP_GROOMING_CACHE.try_lock() {
+        if model_h64 != 0 && cache.0 != 0 && cache.0 != model_h64 {
+            for e in cache.1.iter_mut() {
+                e.1 = 0;
+                e.2 = 0;
+            }
+        }
+        if model_h64 != 0 {
+            cache.0 = model_h64;
+        }
+        for entry in cache.1.iter_mut() {
+            if entry.0 == cat_hash {
+                entry.1 = item_hash;
+                entry.2 = var_hash;
+                break;
+            }
+        }
+    }
 }
 
 fn clear_locked_grooming_cats(cats: &[u32]) {
     if cats.is_empty() {
         LOCKED_GROOMING_MODEL_HASH64.store(0, Ordering::Relaxed);
+        PENDING_HAIR_GUARD_CHECK_MS.store(0, Ordering::Relaxed);
+        PENDING_HAIR_GUARD_SECOND_MS.store(0, Ordering::Relaxed);
+        PENDING_HAIR_GUARD_PED.store(0, Ordering::Relaxed);
     }
     if let Ok(mut slots) = LOCKED_GROOMING_SLOTS.try_lock() {
         for entry in slots.iter_mut() {
@@ -2804,6 +2844,17 @@ fn clear_locked_grooming_cats(cats: &[u32]) {
         }
         let cnt = slots.iter().filter(|e| e.1 != 0).count() as u32;
         LOCKED_GROOMING_COUNT.store(cnt, Ordering::Relaxed);
+    }
+    if let Ok(mut cache) = PRE_EQUIP_GROOMING_CACHE.try_lock() {
+        if cats.is_empty() {
+            cache.0 = 0;
+        }
+        for entry in cache.1.iter_mut() {
+            if cats.is_empty() || cats.contains(&entry.0) {
+                entry.1 = 0;
+                entry.2 = 0;
+            }
+        }
     }
 }
 
@@ -9642,6 +9693,7 @@ fn step_extra_powers_and_photo_freeze(
     step_auto_sync_active_metaped_type(base, rvas, tick);
     step_post_equip_fit_rebind(base, rvas, tick);
     step_post_equip_cleanup(base, rvas, tick);
+    step_post_equip_hair_guard(base, rvas);
     step_wardrobe_live_preview(base, rvas, menu_open);
     step_dolly_camera();
     step_goofy_systems(base, rvas, tick, loops_ex);
@@ -22603,6 +22655,19 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
+    let mut fc = 0u64;
+    if rvas.fn_get_veh_fuel_comp != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
+    {
+        let get_fc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
+        fc = get_fc(ent_id);
+    }
+    // Never invoke `veh_set_fuel_rate` on a cutscene/dummy/non-fuel vehicle whose fuel component is NULL!
+    if rvas.fn_get_veh_fuel_comp != 0 && fc <= 0x10000 {
+        DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+        return;
+    }
     if rvas.fn_veh_set_fuel_rate != 0
         && let Some(vh) = get_entity_script_handle(base, rvas, veh)
     {
@@ -22610,18 +22675,11 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_fuel_rate) as usize) };
         f(&vh, clamped);
     }
-    if rvas.fn_get_veh_fuel_comp != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-    {
-        let get_fc: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_fuel_comp) as usize) };
-        let fc = get_fc(ent_id);
-        if fc > 0x10000 {
-            DIAG_VEH_FUEL_COMP.store(fc, Ordering::Relaxed);
-            if let Some(readback) = trainer::safe_read::<f32>((fc + 0xa8) as usize) {
-                DIAG_VEH_FUEL_RATE_BITS.store(readback.to_bits(), Ordering::Relaxed);
-                return;
-            }
+    if fc > 0x10000 {
+        DIAG_VEH_FUEL_COMP.store(fc, Ordering::Relaxed);
+        if let Some(readback) = trainer::safe_read::<f32>((fc + 0xa8) as usize) {
+            DIAG_VEH_FUEL_RATE_BITS.store(readback.to_bits(), Ordering::Relaxed);
+            return;
         }
     }
     DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
@@ -23722,6 +23780,9 @@ fn apply_ped_outfit_handle_now(base: u64, rvas: &RvaTable, outfit_hash: u32, now
         now_ms.saturating_add(OUTFIT_APPLY_COOLDOWN_MS),
         Ordering::Relaxed,
     );
+    // Snapshot live hair/beard BEFORE replacing the full outfit so Story Outfits lacking `CAT_HAIR`
+    // never leave Jason/Lucia bald!
+    snapshot_pre_equip_grooming_for_ped(base, rvas, ped, true, 650, 1300);
     let (mp_comp, active_oh) = apply_metaped_outfit_for_ped(base, rvas, ped, outfit_hash);
     schedule_post_equip_fit_rebind(ped, now_tick);
     if mp_comp > 0x10000 {
@@ -24579,37 +24640,50 @@ fn apply_vehicle_extra(base: u64, rvas: &RvaTable, extra_id: u32, enable: bool) 
     DIAG_VEH_EXTRAS_APPLIED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Pure validation guard for `CVehicleEngineComponent` before calling `veh_set_gravity_float`
+/// (`0x11d9480`, which dereferences `[rcx + 0x08] & !0xF` at `+0x12`) or `veh_set_gravity_enabled`
+/// (`0x4a9d5b0`, which tail-calls `0x11d9480` WITHOUT checking if `get_veh_engine_comp` returned NULL!).
+#[inline]
+pub(crate) fn is_valid_veh_engine_comp_ptr(comp: u64, owner_tagged: Option<u64>) -> bool {
+    comp > 0x10000 && owner_tagged.is_some_and(|p| (p & !0xFu64) > 0x10000)
+}
+
+fn read_valid_veh_engine_comp(base: u64, rvas: &RvaTable, veh: u64) -> Option<u64> {
+    if veh <= 0x10000
+        || rvas.fn_get_veh_engine_comp == 0
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)?;
+    let get_eng: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
+    let comp = get_eng(ent_id);
+    if comp <= 0x10000 {
+        return None;
+    }
+    let owner_tagged = trainer::safe_read::<u64>((comp + 0x08) as usize);
+    is_valid_veh_engine_comp_ptr(comp, owner_tagged).then_some(comp)
+}
+
 /// Native Vehicle Gravity Float (`0.0` Zero-G, `2.45` Moon, `9.8` Earth, `29.4` 3x Downforce)!
+/// Strictly validates `CVehicleEngineComponent` + `[comp + 0x08]` BEFORE calling `veh_set_gravity_float`
+/// so resetting during a cutscene or on a dummy/bicycle/non-engine vehicle can NEVER crash at `0x11d9492`!
 fn apply_vehicle_gravity_float(base: u64, rvas: &RvaTable, g: f32) {
     let clamped = if g.is_finite() { g.clamp(0.0, 35.0) } else { DEFAULT_VEHICLE_GRAVITY_MS2 };
     DIAG_VEH_GRAVITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
     };
-    if (clamped - DEFAULT_VEHICLE_GRAVITY_MS2).abs() < 0.05
-        && rvas.fn_veh_set_gravity_enabled != 0
-        && let Some(h) = get_entity_script_handle(base, rvas, veh)
-    {
-        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize) };
-        f(&h, 1);
-    }
-    if rvas.fn_get_veh_engine_comp != 0
-        && rvas.fn_veh_set_gravity_float != 0
-        && let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-    {
-        let get_eng: extern "system" fn(u32) -> u64 =
-            unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-        let comp = get_eng(ent_id);
-        if comp > 0x10000 {
-            DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
-            let set_g: extern "system" fn(u64, f32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_float) as usize) };
-            set_g(comp, clamped);
-            return;
-        }
-    }
-    if rvas.fn_veh_set_gravity_enabled != 0
+    let Some(comp) = read_valid_veh_engine_comp(base, rvas, veh) else {
+        return;
+    };
+    DIAG_VEH_ENGINE_COMP.store(comp, Ordering::Relaxed);
+    if rvas.fn_veh_set_gravity_float != 0 {
+        let set_g: extern "system" fn(u64, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_float) as usize) };
+        set_g(comp, clamped);
+    } else if rvas.fn_veh_set_gravity_enabled != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
         let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
@@ -24833,22 +24907,15 @@ fn apply_vehicle_radio_mute(base: u64, rvas: &RvaTable, mute: bool) {
     let Some(h) = get_entity_script_handle(base, rvas, veh) else {
         return;
     };
-    if rvas.fn_veh_set_engine_bit_228 != 0 {
+    if rvas.fn_veh_set_engine_bit_228 != 0
+        && let Some(eng) = read_valid_veh_engine_comp(base, rvas, veh)
+    {
         let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_engine_bit_228) as usize) };
         f(&h, u8::from(mute));
-        if rvas.fn_get_veh_engine_comp != 0
-            && let Some(eid) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize)
-        {
-            let get_eng: extern "system" fn(u32) -> u64 =
-                unsafe { std::mem::transmute((base + rvas.fn_get_veh_engine_comp) as usize) };
-            let eng = get_eng(eid);
-            if eng > 0x10000 {
-                DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
-                let b = trainer::safe_read::<u32>((eng + 0x228) as usize).unwrap_or(0) & 1;
-                DIAG_VEH_RADIO_BIT.store(b, Ordering::Relaxed);
-            }
-        }
+        DIAG_VEH_ENGINE_COMP.store(eng, Ordering::Relaxed);
+        let b = trainer::safe_read::<u32>((eng + 0x228) as usize).unwrap_or(0) & 1;
+        DIAG_VEH_RADIO_BIT.store(b, Ordering::Relaxed);
     }
     // Verified vehicle audio component radio mute (`[audio_comp + 0x669] bit 0 = !mute`) + audio mode!
     if rvas.fn_veh_set_audio_flag_669 != 0 {
@@ -29667,6 +29734,9 @@ fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, near
         return;
     };
     // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, cat_or_item_hash)` (main-thread safe).
+    if !nearest_npc && read_local_ped(base, rvas) == Some(ped) {
+        clear_locked_grooming_cats(&[cat_hash]);
+    }
     let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
     rem(&ped_h, cat_hash);
@@ -29876,6 +29946,22 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
         if ped_alive && is_loaded(&act.handle12b) != 0 {
             // M0 v1.6.7 ZERO-NUDITY EQUIP:
+            // Snapshot live hair/beard BEFORE applying any non-grooming clothing item so RAGE9's
+            // MetaPed compositor can NEVER turn Jason or Lucia bald on a cloth change!
+            let is_local_pre = read_local_ped(base, rvas) == Some(act.ped);
+            let is_groom_or_head_cover = matches!(
+                act.cat_hash,
+                crate::wardrobe::CAT_HAIR
+                    | crate::wardrobe::CAT_HAIRCOLOR
+                    | crate::wardrobe::CAT_BEARD
+                    | crate::wardrobe::CAT_MUSTACHE
+                    | crate::wardrobe::CAT_STUBBLE
+                    | crate::wardrobe::CAT_MASKS
+                    | crate::wardrobe::CAT_COSTUME
+            );
+            if is_local_pre && !act.force_stack && !is_groom_or_head_cover {
+                snapshot_pre_equip_grooming_for_ped(base, rvas, act.ped, true, 480, 1050);
+            }
             // Apply the new garment FIRST so the ped is NEVER stripped nude before clothing appears;
             // ONLY trim protruding other-slot under-layers +240 ms AFTER the garment has committed!
             if invoke_apply_metaped_item_ped(
@@ -30176,6 +30262,20 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let is_loaded: extern "system" fn(*const [u8; 12]) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_is_metaped_handle_loaded) as usize) };
     if is_loaded(&handle12b) != 0 {
+        let is_groom_or_head_cover = wardrobe_entry.as_ref().is_some_and(|w| w.grooming)
+            || matches!(
+                item_cat_hash,
+                crate::wardrobe::CAT_HAIR
+                    | crate::wardrobe::CAT_HAIRCOLOR
+                    | crate::wardrobe::CAT_BEARD
+                    | crate::wardrobe::CAT_MUSTACHE
+                    | crate::wardrobe::CAT_STUBBLE
+                    | crate::wardrobe::CAT_MASKS
+                    | crate::wardrobe::CAT_COSTUME
+            );
+        if is_local_player && !item.force_stack && !is_groom_or_head_cover {
+            snapshot_pre_equip_grooming_for_ped(base, rvas, ped, true, 480, 1050);
+        }
         if invoke_apply_metaped_item_ped(
             base,
             rvas,
@@ -35929,6 +36029,189 @@ fn read_live_grooming_slots(base: u64, rvas: &RvaTable, ped: u64) -> [(u32, u32,
     out
 }
 
+/// Pure decision helper: returns the `(item_hash, var_hash)` grooming pairs that were non-zero
+/// `before` a clothing/outfit change and got wiped to `0` (`live`) by RAGE9's MetaPed compositor.
+pub(crate) fn compute_wiped_grooming_to_restore(
+    before: &[(u32, u32, u32); 5],
+    live: &[(u32, u32, u32); 5],
+    allow_hair: bool,
+) -> Vec<(u32, u32)> {
+    let mut missing = Vec::new();
+    for (idx, &(cat_hash, want_item, want_var)) in before.iter().enumerate() {
+        if want_item == 0 {
+            continue;
+        }
+        if !allow_hair && cat_hash == crate::wardrobe::CAT_HAIR {
+            continue;
+        }
+        if live[idx].1 == 0 {
+            missing.push((want_item, want_var));
+        }
+    }
+    missing
+}
+
+/// Pure helper: keeps only conflicting category hashes that are actually equipped on `ped`,
+/// eliminating redundant `metaped_remove_categories` rebuilds that trigger hair/texture flicker!
+pub(crate) fn filter_equipped_conflict_cats(
+    candidates: &[u32],
+    equipped: &[u32],
+) -> Vec<u32> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|c| *c != 0 && equipped.contains(c))
+        .collect()
+}
+
+/// Reads all currently equipped MetaPed category hashes from `ped`'s `mp_data` (O(1) read-only).
+fn read_ped_equipped_categories(base: u64, rvas: &RvaTable, ped: u64) -> Option<Vec<u32>> {
+    if ped <= 0x10000 || rvas.fn_get_ped_metaped_data == 0 || !ped_has_metaped(base, rvas, ped) {
+        return None;
+    }
+    let ent_id = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)?;
+    let get_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
+    let mp_data = get_mp(ent_id);
+    if mp_data <= 0x10000 {
+        return None;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let count = reader
+        .read::<u32>((mp_data + 0x160) as usize)?
+        .min(256);
+    let mut cats = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let Some(chunk) = reader.read::<u64>((mp_data + 0x168 + u64::from(i / 3) * 8) as usize) else {
+            break;
+        };
+        if chunk <= 0x10000 {
+            continue;
+        }
+        let entry = chunk + u64::from(i % 3) * 0x28;
+        let Some(asset_ptr) = reader.read::<u64>(entry as usize) else {
+            continue;
+        };
+        if asset_ptr <= 0x10000 {
+            continue;
+        }
+        let cat_hash = reader.read::<u32>((asset_ptr + 0x54) as usize).unwrap_or(0);
+        if cat_hash != 0 && !cats.contains(&cat_hash) {
+            cats.push(cat_hash);
+        }
+    }
+    Some(cats)
+}
+
+/// Captures the local player's live grooming (`Hair`, `HairColor`, `Beard`, `Mustache`, `Stubble`)
+/// right BEFORE a clothing/outfit change and arms a 2-pass post-equip anti-bald check so RAGE9's
+/// MetaPed compositor can never leave Jason or Lucia bald after equipping any garment or outfit!
+fn snapshot_pre_equip_grooming_for_ped(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    allow_hair: bool,
+    first_delay_ms: u64,
+    second_delay_ms: u64,
+) {
+    if ped <= 0x10000
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let model_h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    if model_h64 == 0 {
+        return;
+    }
+    let live = read_live_grooming_slots(base, rvas, ped);
+    let has_any_live = live.iter().any(|e| e.1 != 0);
+    if let Ok(mut cache) = PRE_EQUIP_GROOMING_CACHE.try_lock() {
+        if cache.0 != model_h64 {
+            cache.0 = model_h64;
+            cache.1 = live;
+        } else if has_any_live {
+            // Merge non-zero live slots so rapid multi-item clicks NEVER overwrite a healthy
+            // hairstyle with a transient `0` while an earlier item is still rebuilding!
+            for (idx, &slot) in live.iter().enumerate() {
+                if slot.1 != 0 {
+                    cache.1[idx] = slot;
+                }
+            }
+        }
+    }
+    let now_ms = mono_now_ms();
+    PENDING_HAIR_GUARD_PED.store(ped, Ordering::Relaxed);
+    PENDING_HAIR_GUARD_ALLOW_HAIR.store(allow_hair, Ordering::Relaxed);
+    PENDING_HAIR_GUARD_CHECK_MS.store(now_ms.saturating_add(first_delay_ms), Ordering::Release);
+    PENDING_HAIR_GUARD_SECOND_MS.store(now_ms.saturating_add(second_delay_ms), Ordering::Release);
+}
+
+/// Runs once after an M0 Wardrobe garment or Story Outfit settles (`~480 ms` and `~1050 ms`):
+/// if RAGE9 dropped `CAT_HAIR` (or `HairColor`/`Beard`/`Mustache`/`Stubble`) to `0`, immediately
+/// re-stacks the exact saved grooming items via `force_stack = true` (`mode = 1` MERGE).
+fn step_post_equip_hair_guard(base: u64, rvas: &RvaTable) {
+    let check_ms = PENDING_HAIR_GUARD_CHECK_MS.load(Ordering::Acquire);
+    if check_ms == 0 {
+        return;
+    }
+    let now_ms = mono_now_ms();
+    if now_ms < check_ms {
+        return;
+    }
+    if METAPED_QUEUE_LEN.load(Ordering::Relaxed) > 0
+        || HAS_POST_EQUIP_CLEANUP.load(Ordering::Relaxed)
+        || HAS_PENDING_CUSTOM_CHAR.load(Ordering::Relaxed)
+        || HAS_PENDING_CHAR_RESET.load(Ordering::Relaxed)
+        || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || ACTIVE_METAPED_STREAM.try_lock().is_ok_and(|g| g.is_some())
+    {
+        return;
+    }
+    // Advance to the second settled pass (or disarm if this was the final pass).
+    let next_ms = PENDING_HAIR_GUARD_SECOND_MS.swap(0, Ordering::AcqRel);
+    PENDING_HAIR_GUARD_CHECK_MS.store(next_ms, Ordering::Release);
+
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let expected_ped = PENDING_HAIR_GUARD_PED.load(Ordering::Relaxed);
+    if expected_ped != 0 && expected_ped != ped {
+        return;
+    }
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
+        || !ped_has_metaped(base, rvas, ped)
+    {
+        return;
+    }
+    let cur_h64 = read_ped_model_hash64(ped).unwrap_or(0);
+    let (saved_h64, saved_slots) = match PRE_EQUIP_GROOMING_CACHE.try_lock() {
+        Ok(g) => *g,
+        Err(_) => return,
+    };
+    if saved_h64 == 0 || cur_h64 == 0 || saved_h64 != cur_h64 {
+        return;
+    }
+    // Respect Chase & Lioness Fursuit Mode and active fursuit swaps (never poke hair through a fursuit!).
+    let fursuit_covers_head = ((LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_BURKA_MODE) != 0
+        && crate::wardrobe::fursuit_should_affect_ped(
+            BURKA_MODE_SCOPE.load(Ordering::Relaxed),
+            true,
+            read_ped_metaped_type(base, rvas, ped),
+        ))
+        || crate::protag_swap::has_active_fursuit_swap();
+    if fursuit_covers_head {
+        return;
+    }
+    let live = read_live_grooming_slots(base, rvas, ped);
+    let allow_hair = PENDING_HAIR_GUARD_ALLOW_HAIR.load(Ordering::Relaxed);
+    let missing = compute_wiped_grooming_to_restore(&saved_slots, &live, allow_hair);
+    for (item_hash, var_hash) in missing {
+        enqueue_metaped_item_on_main_ex(base, rvas, item_hash, var_hash, false, true);
+    }
+}
+
 /// Captures the local player's currently worn hairstyle, hair color, beard, mustache & stubble
 /// (including cuts from Kurt's Barber or M0 Grooming Salon) into the Hair/Beard Lock watchdog.
 fn apply_snapshot_locked_grooming(base: u64, rvas: &RvaTable) {
@@ -36287,7 +36570,18 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
                 }
             }
             if safe_n > 0 {
-                remove_metaped_categories_on_ped(base, rvas, job.ped, &safe_cats[..safe_n]);
+                // Only call `metaped_remove_categories` for categories ACTUALLY equipped on `job.ped`
+                // so wearing a shirt/pants/jacket never triggers a pointless second MetaPed rebuild!
+                let to_remove = if let Some(equipped) =
+                    read_ped_equipped_categories(base, rvas, job.ped)
+                {
+                    filter_equipped_conflict_cats(&safe_cats[..safe_n], &equipped)
+                } else {
+                    safe_cats[..safe_n].to_vec()
+                };
+                if !to_remove.is_empty() {
+                    remove_metaped_categories_on_ped(base, rvas, job.ped, &to_remove);
+                }
             }
             if job.chest_tuck_mode != 0 {
                 apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode, false);
@@ -37382,19 +37676,21 @@ fn apply_ghost_preview_vehicle(base: u64, rvas: &RvaTable, veh: u64, hash64: u64
             unsafe { std::mem::transmute((base + rvas.fn_phys_freeze) as usize) };
         freeze(veh);
     }
-    // 4. Disable gravity + lock doors via ScriptHandle.
-    if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_gravity_enabled != 0 {
-            let set_grav: extern "system" fn(*const trainer::ScriptHandle, u8) = unsafe {
-                std::mem::transmute((base + rvas.fn_veh_set_gravity_enabled) as usize)
-            };
-            set_grav(&vh, 0);
-        }
-        if rvas.fn_veh_set_lock_flag != 0 {
-            let set_lock: extern "system" fn(*const trainer::ScriptHandle, u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-            set_lock(&vh, u32::from(veh_lock_flag_arg(true)));
-        }
+    // 4. Disable gravity + lock doors via ScriptHandle (strictly guard `CVehicleEngineComponent`
+    //    so previewing bicycles/trailers/non-engine vehicles can NEVER crash at `0x11d9492`!).
+    if let Some(comp) = read_valid_veh_engine_comp(base, rvas, veh)
+        && rvas.fn_veh_set_gravity_float != 0
+    {
+        let set_g: extern "system" fn(u64, f32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_gravity_float) as usize) };
+        set_g(comp, 0.0);
+    }
+    if let Some(vh) = get_entity_script_handle(base, rvas, veh)
+        && rvas.fn_veh_set_lock_flag != 0
+    {
+        let set_lock: extern "system" fn(*const trainer::ScriptHandle, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        set_lock(&vh, u32::from(veh_lock_flag_arg(true)));
     }
     // 5. Crisp translucent ghost alpha (`160 / 255`).
     apply_entity_alpha_value(base, rvas, veh, 160);
@@ -48619,5 +48915,55 @@ mod tests {
         assert!(should_run_post_equip_expr_rebind(1, false));
         assert!(should_run_post_equip_expr_rebind(3, false));
         assert!(should_run_post_equip_expr_rebind(0, true));
+
+        // 7. Cutscene vehicle-gravity null-component guard prevents `0x11d9492` (`rcx=0`) crash.
+        assert!(!is_valid_veh_engine_comp_ptr(0, Some(0x2000_0000)));
+        assert!(!is_valid_veh_engine_comp_ptr(0x2000_0000, None));
+        assert!(!is_valid_veh_engine_comp_ptr(0x2000_0000, Some(0)));
+        assert!(!is_valid_veh_engine_comp_ptr(0x2000_0000, Some(0x05)));
+        assert!(is_valid_veh_engine_comp_ptr(0x2000_0000, Some(0x251f_de9f_505)));
+
+        // 8. Anti-bald post-equip hair guard restores wiped hair/beard & trims only equipped conflicts.
+        let before = [
+            (crate::wardrobe::CAT_HAIR, 0x08db_0540, 0x1111_2222),
+            (crate::wardrobe::CAT_HAIRCOLOR, 0x2222_3333, 0),
+            (crate::wardrobe::CAT_BEARD, 0x4444_5555, 0x6666_7777),
+            (crate::wardrobe::CAT_MUSTACHE, 0, 0),
+            (crate::wardrobe::CAT_STUBBLE, 0x8888_9999, 0),
+        ];
+        let wiped_bald = [
+            (crate::wardrobe::CAT_HAIR, 0, 0),
+            (crate::wardrobe::CAT_HAIRCOLOR, 0x2222_3333, 0),
+            (crate::wardrobe::CAT_BEARD, 0, 0),
+            (crate::wardrobe::CAT_MUSTACHE, 0, 0),
+            (crate::wardrobe::CAT_STUBBLE, 0x8888_9999, 0),
+        ];
+        assert_eq!(
+            compute_wiped_grooming_to_restore(&before, &wiped_bald, true),
+            vec![(0x08db_0540, 0x1111_2222), (0x4444_5555, 0x6666_7777)]
+        );
+        assert_eq!(
+            compute_wiped_grooming_to_restore(&before, &wiped_bald, false),
+            vec![(0x4444_5555, 0x6666_7777)]
+        );
+        assert!(compute_wiped_grooming_to_restore(&before, &before, true).is_empty());
+
+        let equipped = [crate::wardrobe::CAT_TSHIRTS, crate::wardrobe::CAT_PANTS];
+        assert_eq!(
+            filter_equipped_conflict_cats(
+                &[
+                    crate::wardrobe::CAT_TSHIRTS,
+                    crate::wardrobe::CAT_DRESS,
+                    crate::wardrobe::CAT_UNDERWEAR_BRA
+                ],
+                &equipped
+            ),
+            vec![crate::wardrobe::CAT_TSHIRTS]
+        );
+        assert!(filter_equipped_conflict_cats(
+            &[crate::wardrobe::CAT_DRESS, crate::wardrobe::CAT_UNDERWEAR_BRA],
+            &equipped
+        )
+        .is_empty());
     }
 }

@@ -7209,6 +7209,7 @@ mod tests {
         eng::config::set_stuff_dir(dir.clone());
         eng::protag_swap::init(&dir);
         eng::reset_all_to_vanilla();
+        let _ = eng::delete_trainer_preset_slot(1);
         let _ = eng::set_trainer_autoload_slot(0);
 
         let mut tr = TrainerUiState::default();
@@ -7245,6 +7246,7 @@ mod tests {
         assert!(!eng::protag_swap::persist_swap());
         assert!(!eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS));
 
+        let _ = eng::delete_trainer_preset_slot(1);
         eng::config::set_stuff_dir(prev_dir);
         let _ = std::fs::remove_dir_all(&dir);
     }
