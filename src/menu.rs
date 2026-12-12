@@ -3423,6 +3423,10 @@ impl BoostMenuState {
             }
             if self.last_diag_refresh.elapsed() >= Duration::from_millis(700) {
                 self.last_diag_refresh = Instant::now();
+                // Only live-status submenus need periodic 700 ms rebuilds; static catalog/wardrobe/outfit
+                // browsers (`TrainerOutfitsManager`, `TrainerClothing*`, `TrainerGroomingStudio`,
+                // `TrainerTattooStudio`) already rebuild synchronously on user navigation/actions and
+                // must never run heavy list rebuilds on the D3D12 `Present()` render thread.
                 if matches!(
                     self.submenu,
                     SubmenuId::TrainerHome
@@ -3441,16 +3445,8 @@ impl BoostMenuState {
                         | SubmenuId::TrainerGoofyHub
                         | SubmenuId::TrainerChaosRoulette
                         | SubmenuId::TrainerWardrobeHub
-                        | SubmenuId::TrainerClothingTops
-                        | SubmenuId::TrainerClothingBottoms
-                        | SubmenuId::TrainerClothingHeadwear
-                        | SubmenuId::TrainerClothingFootwear
-                        | SubmenuId::TrainerClothingBrowser
-                        | SubmenuId::TrainerGroomingStudio
-                        | SubmenuId::TrainerTattooStudio
                         | SubmenuId::TrainerEquippedParts
                         | SubmenuId::TrainerBodyStudio
-                        | SubmenuId::TrainerOutfitsManager
                 ) {
                     self.rebuild_items();
                 }
@@ -4782,8 +4778,8 @@ impl BoostMenuState {
                         c.residency_priority,
                         ItemAction::ToggleResidencyPriority,
                         ApplyMode::SyncSettings,
-                        "v1.3.1 — keeps top mips, RTs & alias heaps hot in VRAM",
-                        "Sets LARP_RESIDENCY_PRIORITY=1 + LARP_RESIDENCY_ALIAS_POOL=1 for smoother 1% lows.",
+                        "v1.3.1 — keeps top mips & RTs hot in VRAM (no forced alias eviction)",
+                        "Sets LARP_RESIDENCY_PRIORITY=1 (+ LARP_RESIDENCY_ALIAS_POOL=1 only when Shared Alias Mode is enabled).",
                     ),
                     MenuItem::toggle(
                         "Keep Graphics PSOs",

@@ -2557,58 +2557,40 @@ impl HardwareProfile {
         }
     }
 
-    /// Recommended Larp `--stream-budget <MB>` (`0` = default / uncapped for 16 GB+ NVIDIA/Intel;
-    /// explicitly bounded on AMD RDNA 2/3/4 so `amdxc64` never hits 15-min VRAM eviction faults).
+    /// Recommended Larp `--stream-budget <MB>` (`0` = `default` matching stock LarpCity on all
+    /// 8 GB+ GPUs so RAGE9 never evicts high-res textures down to low-res mips; only bounded on
+    /// sub-6 GB Entry GPUs where hardware cannot fit the console streaming pool).
     pub fn recommended_stream_budget_mb(&self) -> u32 {
-        if self.is_amd {
-            return match self.vram_tier() {
-                VramTier::Unknown => 0,
-                VramTier::Ultra20GPlus => 3500,
-                VramTier::High16G => 3000,
-                VramTier::Mid12G => 2500,
-                VramTier::Standard8G => 2000,
-                VramTier::Entry => 1500,
-            };
-        }
         match self.vram_tier() {
-            VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
-            VramTier::Mid12G => 3000,
-            VramTier::Standard8G => 2500,
-            VramTier::Entry => 1500,
+            VramTier::Entry => 2000,
+            _ => 0,
         }
     }
 
     /// Recommended Larp `LARP_ALIAS_SHARE` based on VRAM tier & vendor.
+    /// Uses `Dedicated` (`0`) on 16 GB+ NVIDIA/Intel and `Auto` (unset — stock LarpCity behavior)
+    /// on 8–12 GB NVIDIA/Intel and 12 GB+ AMD so VRAM heap aliasing never forces textures from
+    /// high quality down to low quality. Only enables `Shared` (`1`) on Entry (< 6 GB) or 8 GB AMD.
     pub fn recommended_alias_share(&self) -> AliasShareMode {
         if self.is_amd {
-            // Shared alias pool prevents RDNA 2/3/4 VRAM fragmentation & 15-min DEVICE_REMOVED crashes.
             return match self.vram_tier() {
-                VramTier::Unknown => AliasShareMode::Auto,
-                _ => AliasShareMode::Shared,
+                VramTier::Entry | VramTier::Standard8G => AliasShareMode::Shared,
+                _ => AliasShareMode::Auto,
             };
         }
         match self.vram_tier() {
-            VramTier::Unknown => AliasShareMode::Auto,
             VramTier::High16G | VramTier::Ultra20GPlus => AliasShareMode::Dedicated,
-            VramTier::Entry | VramTier::Standard8G | VramTier::Mid12G => AliasShareMode::Shared,
+            VramTier::Entry => AliasShareMode::Shared,
+            VramTier::Unknown | VramTier::Standard8G | VramTier::Mid12G => AliasShareMode::Auto,
         }
     }
 
-    /// Recommended Larp `LARP_KEPT_MIPS_MB` (`0` = Auto on 16 GB+ NVIDIA/Intel, bounded on AMD & 6-12 GB).
+    /// Recommended Larp `LARP_KEPT_MIPS_MB` (`0` = Auto / unset on all 8 GB+ GPUs so LarpCity
+    /// never caps or evicts resident high-res mipmaps; only capped on < 6 GB Entry GPUs).
     pub fn recommended_kept_mips_mb(&self) -> u32 {
-        if self.is_amd {
-            return match self.vram_tier() {
-                VramTier::Unknown => 0,
-                VramTier::Ultra20GPlus => 1536,
-                VramTier::High16G => 1024,
-                VramTier::Mid12G => 768,
-                VramTier::Standard8G | VramTier::Entry => 512,
-            };
-        }
         match self.vram_tier() {
-            VramTier::Unknown | VramTier::High16G | VramTier::Ultra20GPlus => 0,
-            VramTier::Mid12G => 768,
-            VramTier::Standard8G | VramTier::Entry => 512,
+            VramTier::Entry => 512,
+            _ => 0,
         }
     }
 
@@ -3733,13 +3715,8 @@ impl BoostConfig {
             }
             SmartPreset::MaxVisualsRt => {
                 self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
-                self.alias_share = if hw.is_amd {
-                    AliasShareMode::Shared
-                } else if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
-                    AliasShareMode::Dedicated
-                } else {
-                    AliasShareMode::Shared
-                };
+                self.stream_budget_mb = hw.recommended_stream_budget_mb();
+                self.alias_share = hw.recommended_alias_share();
                 self.kept_mips_mb = hw.recommended_kept_mips_mb();
                 self.rt_positions_mb = hw.recommended_rt_positions_mb();
                 self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
@@ -5009,9 +4986,9 @@ mod tests {
         assert_eq!(hw_3060.recommended_frame_generator(), "fsr");
         assert_eq!(hw_3060.recommended_console_tier(), "series-s");
         let cfg_3060 = BoostConfig::for_hardware(&hw_3060);
-        assert_eq!(cfg_3060.stream_budget_mb, 2500);
-        assert_eq!(cfg_3060.alias_share, AliasShareMode::Shared);
-        assert_eq!(cfg_3060.kept_mips_mb, 512);
+        assert_eq!(cfg_3060.stream_budget_mb, 0);
+        assert_eq!(cfg_3060.alias_share, AliasShareMode::Auto);
+        assert_eq!(cfg_3060.kept_mips_mb, 0);
         assert_eq!(cfg_3060.dstorage_workers, 2);
         assert_eq!(cfg_3060.subrender_workers, SubrenderWorkersMode::Two);
         assert_eq!(cfg_3060.pipeline_wait_ms, 3);
@@ -5043,9 +5020,9 @@ mod tests {
         assert_eq!(hw_amd.recommended_upscaler(), "fsr");
         assert_eq!(hw_amd.recommended_frame_generator(), "fsr");
         let cfg_amd = BoostConfig::for_hardware(&hw_amd);
-        assert_eq!(cfg_amd.stream_budget_mb, 2500);
-        assert_eq!(cfg_amd.alias_share, AliasShareMode::Shared);
-        assert_eq!(cfg_amd.kept_mips_mb, 768);
+        assert_eq!(cfg_amd.stream_budget_mb, 0);
+        assert_eq!(cfg_amd.alias_share, AliasShareMode::Auto);
+        assert_eq!(cfg_amd.kept_mips_mb, 0);
         assert_eq!(cfg_amd.rt_positions_mb, 0);
         assert_eq!(cfg_amd.neural_clarity, NeuralClarityMode::Off);
         assert_eq!(cfg_amd.nvidia_shadow_replace, ShadowReplaceMode::Off);
@@ -5055,9 +5032,9 @@ mod tests {
         assert!(!cfg_amd.vodka_ray_reconstruction);
         assert!(!cfg_amd.vodka_async_compute);
 
-        // 2b. 20 GB AMD RX 7900 XT (RDNA 3) + 16-thread Ryzen + 32 GB RAM — must stay AMD-safe
-        // (Shared alias, 3500 MB stream cap, 1536 MiB kept mips, 1024 MiB RT pool, 64 MiB staging,
-        // Clarity Off) to prevent 15-minute RDNA 3 DEVICE_REMOVED / amdxc64 page faults!
+        // 2b. 20 GB AMD RX 7900 XT (RDNA 3) + 16-thread Ryzen + 32 GB RAM — keeps stock LarpCity
+        // high-res texture streaming (`stream_budget=0`, `kept_mips_mb=0`, `alias_share=Auto`)
+        // while retaining AMD-safe sparse RT pool (1024 MiB), 64 MiB staging, and Clarity Off!
         let mut hw_7900xt = HardwareProfile {
             logical_cpus: 16,
             total_ram_mb: 32_768,
@@ -5076,18 +5053,18 @@ mod tests {
         });
         assert!(hw_7900xt.is_amd && hw_7900xt.gpu_arch == GpuArch::AmdRdna3);
         let mut cfg_7900xt = BoostConfig::for_hardware(&hw_7900xt);
-        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Shared);
-        assert_eq!(cfg_7900xt.stream_budget_mb, 3500);
-        assert_eq!(cfg_7900xt.kept_mips_mb, 1536);
+        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Auto);
+        assert_eq!(cfg_7900xt.stream_budget_mb, 0);
+        assert_eq!(cfg_7900xt.kept_mips_mb, 0);
         assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
         assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
         assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);
         assert!(!cfg_7900xt.vodka_ray_reconstruction);
         assert!(!cfg_7900xt.vodka_async_compute);
         cfg_7900xt.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900xt);
-        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Shared);
-        assert_eq!(cfg_7900xt.stream_budget_mb, 3500);
-        assert_eq!(cfg_7900xt.kept_mips_mb, 1536);
+        assert_eq!(cfg_7900xt.alias_share, AliasShareMode::Auto);
+        assert_eq!(cfg_7900xt.stream_budget_mb, 0);
+        assert_eq!(cfg_7900xt.kept_mips_mb, 0);
         assert_eq!(cfg_7900xt.rt_positions_mb, 1024);
         assert_eq!(cfg_7900xt.dstorage_staging_mb, 64);
         assert_eq!(cfg_7900xt.neural_clarity, NeuralClarityMode::Off);

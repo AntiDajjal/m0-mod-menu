@@ -506,8 +506,22 @@ impl NeuralParams {
 
 pub const WORKER_COLD_START_ACK_TIMEOUT_SECS: u64 = 60;
 pub const RNSZ_DEBOUNCE_MS: u64 = 700;
+pub const WORKER_RESTART_DEBOUNCE_MS: u64 = 450;
+pub const WORKER_RESTART_DEBOUNCE_MAX_MS: u64 = 1200;
 pub const OVERLAY_POST_OPEN_GRACE_MS: u64 = 3000;
 pub const OVERLAY_UNFOCUSED_SUSPEND_MS: u64 = 4000;
+
+/// Computes the next sliding debounce deadline when a new UI generation arrives, clamped to
+/// `ceiling` so continuous clicks never starve the restart indefinitely.
+pub fn next_sliding_debounce_end(now: Instant, ceiling: Instant) -> Instant {
+    (now + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MS)).min(ceiling)
+}
+
+/// WGC window capture only supports 8-bit BGRA8 SDR; 10-bit FP16 HDR requires DDA capture.
+#[inline]
+pub fn effective_hdr_for_capture(requested_hdr: bool, using_dda: bool) -> bool {
+    requested_hdr && using_dda
+}
 
 /// Rejects invalid zero/tiny full-frame dimensions before sending `RNSZ` to `nvngx.dll`.
 pub fn validate_rnsz_full_size(full_w: u32, full_h: u32) -> Result<(u32, u32), String> {
@@ -1980,7 +1994,9 @@ mod win_impl {
             LIVE_FULL_H.store(sess.full_h, Ordering::Relaxed);
             LIVE_WORK_W.store(sess.work_w, Ordering::Relaxed);
             LIVE_WORK_H.store(sess.work_h, Ordering::Relaxed);
-            HDR_LIVE.store(effective_hdr, Ordering::Relaxed);
+            // Defer publishing `HDR_LIVE` until `attach_capture_and_overlay()` confirms DDA 10-bit
+            // capture (WGC window capture always drops to 8-bit BGRA8 SDR).
+            HDR_LIVE.store(false, Ordering::Relaxed);
             Ok(sess)
         }
 
@@ -2098,6 +2114,16 @@ mod win_impl {
                 }
             }
 
+            if !self.using_dda && self.effective_hdr {
+                self.effective_hdr = false;
+                crate::config::append_boost_log(
+                    "[DLSS5] WGC capture uses 8-bit SDR (BGRA8); cleared HDR_LIVE (switch to DDA Display for 10-bit HDR).",
+                );
+            }
+            HDR_LIVE.store(
+                effective_hdr_for_capture(self.effective_hdr, self.using_dda),
+                Ordering::Relaxed,
+            );
             self.arm_gray_and_motion()?;
             Ok(())
         }
@@ -2461,9 +2487,18 @@ mod win_impl {
                 init_w,
                 init_h,
                 desired.work_scale_pct,
-                desired.capture_mode.ini_val().to_ascii_uppercase()
+                effective_mode.ini_val().to_ascii_uppercase()
             ));
-            let effective_hdr = resolve_effective_hdr(desired.hdr_mode);
+            let requested_hdr = resolve_effective_hdr(desired.hdr_mode);
+            let effective_hdr = effective_hdr_for_capture(
+                requested_hdr,
+                effective_mode == Dlss5CaptureMode::DdaDisplay,
+            );
+            if requested_hdr && !effective_hdr {
+                crate::config::append_boost_log(
+                    "[DLSS5] WGC window capture only supports 8-bit SDR (BGRA8); forcing HDR off (switch to DDA Display for 10-bit FP16 HDR).",
+                );
+            }
             let eff_startup_fg = effective_dlss5_fg_mult(
                 desired.fg_mult,
                 crate::injector::active_framegen_multiplier(),
@@ -2475,7 +2510,7 @@ mod win_impl {
                 init_h,
                 origin.0,
                 origin.1,
-                desired.capture_mode.ini_val(),
+                effective_mode.ini_val(),
                 desired.input_cap,
                 desired.work_scale_pct,
                 effective_hdr,
@@ -2615,12 +2650,16 @@ mod win_impl {
 
                 RUNTIME_ACTIVE_FOR_CLARITY.store(cur.pause_clarity, Ordering::Release);
 
-                let want_hdr = resolve_effective_hdr(cur.hdr_mode);
+                let want_hdr =
+                    effective_hdr_for_capture(resolve_effective_hdr(cur.hdr_mode), sess.using_dda);
                 if cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr) {
-                    // Debounce rapid clicks in [Insert] -> DLSS 5 for up to 450ms so we never
-                    // trigger overlapping NGX teardown/create storms on nvwgf2umx.dll.
+                    // Sliding debounce (450 ms quiet window, 1200 ms hard ceiling) so rapid clicks
+                    // in [Insert] -> DLSS 5 coalesce into a single NGX teardown/cold-start cycle.
                     let mut last_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
-                    let debounce_end = Instant::now() + Duration::from_millis(450);
+                    let now = Instant::now();
+                    let debounce_ceiling =
+                        now + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MAX_MS);
+                    let mut debounce_end = next_sliding_debounce_end(now, debounce_ceiling);
                     while Instant::now() < debounce_end {
                         if STOP_REQUESTED.load(Ordering::Acquire) {
                             break;
@@ -2629,11 +2668,17 @@ mod win_impl {
                         let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(last_gen);
                         if cur_gen != last_gen {
                             last_gen = cur_gen;
+                            debounce_end =
+                                next_sliding_debounce_end(Instant::now(), debounce_ceiling);
                         }
                     }
                     let settled = desired_snapshot();
-                    let settled_hdr = resolve_effective_hdr(settled.hdr_mode);
-                    if !settled.needs_worker_restart(&sess.active_params, settled_hdr != sess.effective_hdr)
+                    let settled_hdr = effective_hdr_for_capture(
+                        resolve_effective_hdr(settled.hdr_mode),
+                        sess.using_dda,
+                    );
+                    if !settled
+                        .needs_worker_restart(&sess.active_params, settled_hdr != sess.effective_hdr)
                     {
                         sess.active_params = settled;
                         continue;
@@ -2784,7 +2829,7 @@ mod win_impl {
                                         }
                                         sess.suspend_for_idle();
                                         if let Err(err) =
-                                            sess.attach_capture_and_overlay(hwnd, cur.capture_mode)
+                                            sess.attach_capture_and_overlay(hwnd, effective_mode)
                                         {
                                             crate::config::append_boost_log(&format!(
                                                 "[DLSS5] Resize reconfigure failed: {err}"
@@ -3151,5 +3196,27 @@ mod tests {
         assert_eq!(effective_dlss5_fg_pacing(3, 4, false, 16_384), (3, true));
         assert_eq!(effective_dlss5_fg_pacing(1, 0, false, 16_050), (1, false));
         assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 24_576), (1, false));
+    }
+
+    #[test]
+    fn sliding_worker_restart_debounce_extends_up_to_ceiling_and_wgc_gates_hdr() {
+        let t0 = Instant::now();
+        let ceiling = t0 + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MAX_MS);
+        let d0 = next_sliding_debounce_end(t0, ceiling);
+        assert_eq!(d0.duration_since(t0), Duration::from_millis(WORKER_RESTART_DEBOUNCE_MS));
+
+        // A click at +400ms extends the deadline to +850ms (past initial +450ms).
+        let d1 = next_sliding_debounce_end(t0 + Duration::from_millis(400), ceiling);
+        assert_eq!(d1.duration_since(t0), Duration::from_millis(850));
+
+        // A click at +1000ms clamps cleanly to the 1200ms hard ceiling.
+        let d2 = next_sliding_debounce_end(t0 + Duration::from_millis(1000), ceiling);
+        assert_eq!(d2, ceiling);
+
+        // WGC capture forces HDR off; only DDA capture allows HDR.
+        assert!(effective_hdr_for_capture(true, true));
+        assert!(!effective_hdr_for_capture(false, true));
+        assert!(!effective_hdr_for_capture(true, false));
+        assert!(!effective_hdr_for_capture(false, false));
     }
 }

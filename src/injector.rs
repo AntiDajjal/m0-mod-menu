@@ -35,14 +35,47 @@ pub fn latest_report() -> InjectionReport {
     report_lock().lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// Returns `true` when the executable filename is a launcher or M0 helper GUI (e.g.
+/// `vodka-launcher.exe`, `larp-launcher.exe`, `M0-Vodka-Booster.exe`) rather than the game runtime.
+/// `dxgi.dll` MUST act as a pure passthrough inside launcher processes so it never hooks launcher
+/// input IAT entries or leaks stale `LARP_*` env vars into child `vodka.exe` / `larp.exe` processes.
+pub fn is_launcher_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    lower.contains("launcher")
+        || lower.starts_with("m0-vodka-booster")
+        || lower.starts_with("m0-mod-menu-setup")
+        || lower.starts_with("m0-trainer-only")
+}
+
+/// Returns `true` when the current process is a launcher GUI (`*launcher*.exe`, etc.).
+pub fn is_launcher_process() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| is_launcher_exe_name(&n))
+}
+
+pub fn is_vodka_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    lower.contains("vodka") && !is_launcher_exe_name(&lower)
+}
+
+pub fn is_larp_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    !is_launcher_exe_name(&lower) && (lower.contains("larp") || lower.contains("vodka"))
+}
+
 pub fn is_vodka_process() -> bool {
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
-        .is_some_and(|n| n.contains("vodka"))
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| is_vodka_exe_name(&n))
 }
 
 pub fn is_larp_process() -> bool {
+    if is_launcher_process() {
+        return false;
+    }
     if std::env::var_os("LARP_GAME_DIR").is_some()
         || std::env::var_os("LARP_DATA_DIR").is_some()
         || std::env::var_os("LARP_CACHE_DIR").is_some()
@@ -52,8 +85,8 @@ pub fn is_larp_process() -> bool {
     }
     std::env::current_exe()
         .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
-        .is_some_and(|n| n.contains("larp") || n.contains("vodka"))
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| is_larp_exe_name(&n))
 }
 
 /// Keys owned by `vodka-launcher.exe` (`MANAGED_LARP_ENV_KEYS`). M0 preserves values already
@@ -383,9 +416,23 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     if cfg.quad_prewarm {
         plan.push(("LARP_QUAD_PREWARM", "1".into()));
     }
+    // Compute effective VRAM alias sharing first so `LARP_RESIDENCY_ALIAS_POOL` is NEVER forced
+    // unless Shared alias pooling is actually active (forcing alias pool on Auto/Dedicated causes
+    // LarpCity to evict/downgrade high-res textures down to low-res mips!).
+    let eff_alias = if cfg.dlss5_enabled
+        && (hw.is_amd || (hw.vram_mb > 0 && hw.vram_mb <= 12_288))
+    {
+        crate::config::AliasShareMode::Shared
+    } else if cfg.auto_vram_tuning {
+        hw.recommended_alias_share()
+    } else {
+        cfg.alias_share
+    };
     if cfg.residency_priority {
         plan.push(("LARP_RESIDENCY_PRIORITY", "1".into()));
-        plan.push(("LARP_RESIDENCY_ALIAS_POOL", "1".into()));
+        if eff_alias == crate::config::AliasShareMode::Shared {
+            plan.push(("LARP_RESIDENCY_ALIAS_POOL", "1".into()));
+        }
     }
     if cfg.wait_spin_us > 0 {
         let eff_wait_spin = if cfg.dlss5_enabled && hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
@@ -439,17 +486,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     }
 
     // VRAM alias pool sharing (`cardmem.rs:255`) & kept mip cap (`LARP_KEPT_MIPS_MB`).
-    // Only force Shared (`1`) under DLSS 5 on <= 12 GiB GPUs or AMD; 16 GB+ NVIDIA keeps Dedicated (`0`)
-    // so VRAM heap aliasing doesn't cause texture fluctuation!
-    let eff_alias = if cfg.dlss5_enabled
-        && (hw.is_amd || (hw.vram_mb > 0 && hw.vram_mb <= 12_288))
-    {
-        crate::config::AliasShareMode::Shared
-    } else if cfg.auto_vram_tuning {
-        hw.recommended_alias_share()
-    } else {
-        cfg.alias_share
-    };
+    // Leave unset (`Auto`) unless explicitly Shared or Dedicated so LarpCity keeps high-res mips resident.
     if let Some(v) = eff_alias.env_val() {
         plan.push(("LARP_ALIAS_SHARE", v.to_owned()));
     }
@@ -822,9 +859,23 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !cfg.quad_prewarm {
         remove_env_var("LARP_QUAD_PREWARM");
     }
+    let eff_alias_env = if cfg.dlss5_enabled
+        && (hw.is_amd || (hw.vram_mb > 0 && hw.vram_mb <= 12_288))
+    {
+        crate::config::AliasShareMode::Shared
+    } else if cfg.auto_vram_tuning {
+        hw.recommended_alias_share()
+    } else {
+        cfg.alias_share
+    };
     if !cfg.residency_priority {
         remove_env_var("LARP_RESIDENCY_PRIORITY");
         remove_env_var("LARP_RESIDENCY_ALIAS_POOL");
+    } else if eff_alias_env != crate::config::AliasShareMode::Shared {
+        remove_env_var("LARP_RESIDENCY_ALIAS_POOL");
+    }
+    if eff_alias_env.env_val().is_none() {
+        remove_env_var("LARP_ALIAS_SHARE");
     }
     if cfg.wait_spin_us == 0 {
         remove_env_var("LARP_WAIT_SPIN_US");
@@ -3166,8 +3217,13 @@ pub fn sync_f10_settings_ini_at(
     let fg_2x = if mfg_boost_on_high_hz { "3x" } else { "2x" };
     let fg_3x = if fg_max >= 3 { "3x" } else { "2x" };
     let fg_4x = if fg_max >= 4 { "4x" } else if fg_max >= 3 { "3x" } else { "2x" };
-    let is_low_vram = cfg.stream_budget_mb > 0 && cfg.stream_budget_mb <= 2500
-        || (hw.vram_mb > 0 && hw.vram_mb < 10_500);
+    let eff_stream = if cfg.auto_vram_tuning {
+        hw.recommended_stream_budget_mb()
+    } else {
+        cfg.stream_budget_mb
+    };
+    let is_low_vram = (eff_stream > 0 && eff_stream <= 2000)
+        || (hw.vram_mb > 0 && hw.vram_mb < 7_500);
     let tex_detail = if is_low_vram { "1 level down" } else { "full" };
     let reflex = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
         "off"
@@ -3381,8 +3437,11 @@ pub fn sync_f10_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "0.25");
         upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
         upsert_ini_key(&mut lines, Some("picture"), "film_grain", "off");
-        if !hw.is_amd {
+        let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
+        if allow_neg_mip_bias {
             upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+        } else {
+            upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "default");
         }
     }
 
@@ -3407,8 +3466,9 @@ pub fn sync_f10_settings_ini_at(
         for &k in SHADER_HASH_SENSITIVE_UNTESTED {
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
+        let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
         for &(k, v) in MAX_RT_CITY_SAFE_UNTESTED {
-            let eff_v = if hw.is_amd && k == "texture_level_bias" {
+            let eff_v = if !allow_neg_mip_bias && k == "texture_level_bias" {
                 "default"
             } else if hw.is_amd && k == "texture_upgrades_a_frame" {
                 "8"
@@ -3433,8 +3493,9 @@ pub fn sync_f10_settings_ini_at(
         for &k in SHADER_HASH_SENSITIVE_UNTESTED {
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
+        let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
         for &(k, _) in MAX_RT_CITY_SAFE_UNTESTED {
-            let reset_v = if k == "texture_level_bias" && cfg.rs_anti_blur && !hw.is_amd {
+            let reset_v = if k == "texture_level_bias" && cfg.rs_anti_blur && allow_neg_mip_bias {
                 "-0.5"
             } else {
                 "default"
@@ -4932,8 +4993,11 @@ mod tests {
         cfg_old_7900.dstorage_staging_mb = 128;
         cfg_old_7900.amd_crash_shield = true;
         let plan_7900 = build_switch_plan(&cfg_old_7900, &hw_7900);
-        assert!(plan_7900.contains(&("LARP_ALIAS_SHARE", "1".into())));
-        assert!(plan_7900.contains(&("LARP_KEPT_MIPS_MB", "1536".into())));
+        // 20 GB AMD RX 7900 XT preserves stock LarpCity high-res texture streaming (no forced
+        // alias share / kept mips cap / alias residency pool), while keeping AMD sparse RT & staging guards!
+        assert!(!plan_7900.iter().any(|(k, _)| *k == "LARP_ALIAS_SHARE"));
+        assert!(!plan_7900.iter().any(|(k, _)| *k == "LARP_KEPT_MIPS_MB"));
+        assert!(!plan_7900.iter().any(|(k, _)| *k == "LARP_RESIDENCY_ALIAS_POOL"));
         assert!(plan_7900.contains(&("LARP_RT_POSITIONS_MB", "1024".into())));
         assert!(plan_7900.contains(&("LARP_DSTORAGE_STAGING_MB", "64".into())));
         assert!(plan_7900.contains(&("LARP_ONE_QUEUE", "1".into())));
@@ -5129,7 +5193,7 @@ if (Test-Path $ini) {
         sync_options_ini_at(&opt_path, &cfg_amd, &hw_amd).unwrap();
         let amd_ini = std::fs::read_to_string(&opt_path).unwrap();
         assert!(amd_ini.contains("fsr_fg_version = 3.1"));
-        assert!(amd_ini.contains("stream_budget = 3000"));
+        assert!(amd_ini.contains("stream_budget = default"));
         for line in amd_ini.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with(';') || t.starts_with('#') {
@@ -5586,7 +5650,10 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let mut cfg_bw = BoostConfig::for_hardware(&hw_bw);
         let plan = build_switch_plan(&cfg_bw, &hw_bw);
         assert!(plan.contains(&("LARP_RESIDENCY_PRIORITY", "1".into())));
-        assert!(plan.contains(&("LARP_RESIDENCY_ALIAS_POOL", "1".into())));
+        assert!(
+            !plan.iter().any(|(k, _)| *k == "LARP_RESIDENCY_ALIAS_POOL"),
+            "16 GB Dedicated alias must NOT force LARP_RESIDENCY_ALIAS_POOL=1 (causes high->low texture drops!)"
+        );
         assert!(plan.contains(&("LARP_WAIT_SPIN_US", "10".into())));
         assert!(plan.contains(&("LARP_WEATHER_FIX", "1".into())));
         assert!(plan.contains(&("LARP_DLSS_PRESET", "m".into())));
@@ -6396,5 +6463,128 @@ if ($opt['hdr'] -notin 'off', 'on') {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_auto_tune_preserves_high_res_texture_streaming_defaults() {
+        let dir = std::env::temp_dir().join(format!("m0_larp_tex_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let set_path = dir.join("data").join("7952987A").join("settings.ini");
+        let opt_path = dir.join("options.ini");
+        std::fs::create_dir_all(set_path.parent().unwrap()).unwrap();
+
+        let gpus = [
+            ("NVIDIA GeForce RTX 3060 Ti", 0x10DEu32, 0x2486u32, 8_192u32),
+            ("NVIDIA GeForce RTX 4070", 0x10DE, 0x2786, 12_288),
+            ("NVIDIA GeForce RTX 5060 Ti", 0x10DE, 0x2D04, 16_300),
+            ("AMD Radeon RX 6700 XT", 0x1002, 0x73DF, 12_288),
+            ("AMD Radeon RX 9070 XT", 0x1002, 0x7550, 16_384),
+        ];
+        for (name, vid, did, vram) in gpus {
+            let mut hw = HardwareProfile {
+                logical_cpus: 12,
+                total_ram_mb: 32_768,
+                display_w: 2560,
+                display_h: 1440,
+                display_hz: 144,
+                ..HardwareProfile::default()
+            };
+            hw.update_gpu_full(crate::config::DxgiGpuInfo {
+                name: name.into(),
+                vendor_id: vid,
+                device_id: did,
+                vram_mb: vram,
+            });
+            // Simulate upgrading from an older M0Config.ini that had low stream_budget / kept_mips
+            let mut cfg = BoostConfig::for_hardware(&hw);
+            cfg.apply_preset(SmartPreset::SeriesXBalanced, &hw);
+            cfg.auto_vram_tuning = true;
+            cfg.stream_budget_mb = 2500;
+            cfg.kept_mips_mb = 512;
+            cfg.alias_share = crate::config::AliasShareMode::Shared;
+
+            // Pre-populate stale low-budget Larp options.ini
+            std::fs::write(
+                &opt_path,
+                "frame_rate = 60\r\nstream_budget = 2500\r\nkept_mips_mb = 512\r\nalias_share = 1\r\n",
+            )
+            .unwrap();
+            sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
+            let opt_out = std::fs::read_to_string(&opt_path).unwrap();
+            assert!(
+                opt_out.contains("stream_budget = default"),
+                "{name} must heal stream_budget back to default:\n{opt_out}"
+            );
+            assert!(
+                opt_out.contains("kept_mips_mb = default"),
+                "{name} must heal kept_mips_mb back to default:\n{opt_out}"
+            );
+            assert!(
+                !opt_out.contains("alias_share = 1"),
+                "{name} must NOT force alias_share = 1:\n{opt_out}"
+            );
+
+            let plan = build_switch_plan(&cfg, &hw);
+            assert!(
+                !plan.iter().any(|(k, _)| *k == "LARP_KEPT_MIPS_MB"),
+                "{name} must NOT cap LARP_KEPT_MIPS_MB"
+            );
+            assert!(
+                !plan.iter().any(|(k, v)| *k == "LARP_ALIAS_SHARE" && v == "1"),
+                "{name} must NOT force LARP_ALIAS_SHARE=1"
+            );
+            assert!(
+                !plan.iter().any(|(k, _)| *k == "LARP_RESIDENCY_ALIAS_POOL"),
+                "{name} must NOT force LARP_RESIDENCY_ALIAS_POOL=1"
+            );
+
+            sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+            let set_out = std::fs::read_to_string(&set_path).unwrap();
+            assert!(
+                set_out.contains("texture_detail = full"),
+                "{name} must keep texture_detail = full:\n{set_out}"
+            );
+            if vram < 14_500 || hw.is_amd {
+                assert!(
+                    set_out.contains("texture_level_bias = default"),
+                    "{name} must NOT force negative mip bias on <=12GB or AMD:\n{set_out}"
+                );
+            }
+        }
+
+        // Entry (< 6 GB) GPUs still receive protective low-VRAM bounds.
+        let mut hw_entry = HardwareProfile::default();
+        hw_entry.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 2060".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x1F08,
+            vram_mb: 6_144,
+        });
+        assert_eq!(hw_entry.recommended_stream_budget_mb(), 2000);
+        assert_eq!(hw_entry.recommended_kept_mips_mb(), 512);
+        assert_eq!(
+            hw_entry.recommended_alias_share(),
+            crate::config::AliasShareMode::Shared
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_processes_are_excluded_from_vodka_and_larp_detection() {
+        assert!(is_launcher_exe_name("vodka-launcher.exe"));
+        assert!(is_launcher_exe_name("VODKA-LAUNCHER.EXE"));
+        assert!(is_launcher_exe_name("larp-launcher.exe"));
+        assert!(is_launcher_exe_name("M0-Vodka-Booster.exe"));
+        assert!(!is_launcher_exe_name("vodka.exe"));
+        assert!(!is_launcher_exe_name("larp.exe"));
+        assert!(!is_launcher_exe_name("game_scarlett_master.exe"));
+
+        assert!(!is_vodka_exe_name("vodka-launcher.exe"));
+        assert!(!is_larp_exe_name("vodka-launcher.exe"));
+        assert!(!is_larp_exe_name("larp-launcher.exe"));
+        assert!(is_vodka_exe_name("vodka.exe"));
+        assert!(is_larp_exe_name("vodka.exe"));
+        assert!(is_larp_exe_name("larp.exe"));
     }
 }

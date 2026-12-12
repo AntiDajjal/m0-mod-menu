@@ -415,11 +415,16 @@ extern "system" fn init_real_dxgi_exports() {
             }
         }
 
-        // Run Phase A BEFORE publishing atomic passthrough slots (never unwind across FFI).
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            m0_mod_menu::on_dxgi_early_init(DLL_DIR.get().cloned());
-            install_input_iat_hooks();
-        }));
+        // Pure passthrough inside launcher GUIs (e.g. `vodka-launcher.exe`) so M0 NEVER hooks
+        // launcher input IAT entries or leaks stale `LARP_*` env vars into child `vodka.exe`!
+        let is_launcher = m0_mod_menu::injector::is_launcher_process();
+        if !is_launcher {
+            // Run Phase A BEFORE publishing atomic passthrough slots (never unwind across FFI).
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                m0_mod_menu::on_dxgi_early_init(DLL_DIR.get().cloned());
+                install_input_iat_hooks();
+            }));
+        }
 
         let resolve_sys = |name: &[u8]| -> usize {
             unsafe { GetProcAddress(sys_h, name.as_ptr()).map_or(0, |f| f as usize) }
@@ -457,15 +462,23 @@ extern "system" fn init_real_dxgi_exports() {
         PASSTHRU_SET_APPCOMPAT.store(resolve(b"SetAppCompatStringPointer\0"), Ordering::Release);
         PASSTHRU_UPDATE_HMD.store(resolve(b"UpdateHMDEmulationStatus\0"), Ordering::Release);
 
-        proxy_log(&format!(
-            "[M0 Mod Menu] Loaded v{} exe={} console={} chain={}",
-            env!("CARGO_PKG_VERSION"),
-            current_exe_name(),
-            m0_mod_menu::injector::current_console_tier(),
-            CHAINED_BACKEND
-                .get()
-                .map_or("System32\\dxgi.dll", String::as_str),
-        ));
+        if is_launcher {
+            proxy_log(&format!(
+                "[M0 Mod Menu] Passthrough v{} exe={} (launcher excluded — zero hooks, zero env injection)",
+                env!("CARGO_PKG_VERSION"),
+                current_exe_name(),
+            ));
+        } else {
+            proxy_log(&format!(
+                "[M0 Mod Menu] Loaded v{} exe={} console={} chain={}",
+                env!("CARGO_PKG_VERSION"),
+                current_exe_name(),
+                m0_mod_menu::injector::current_console_tier(),
+                CHAINED_BACKEND
+                    .get()
+                    .map_or("System32\\dxgi.dll", String::as_str),
+            ));
+        }
     });
 }
 
@@ -650,6 +663,9 @@ type CreateDxgiFactory2Fn =
     unsafe extern "system" fn(u32, *const GUID, *mut *mut c_void) -> HRESULT;
 
 fn on_factory_created(fac: *mut c_void) {
+    if m0_mod_menu::injector::is_launcher_process() {
+        return;
+    }
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let probed = probe_primary_gpu_from_factory(fac);
         check_phase_b_injection(probed);

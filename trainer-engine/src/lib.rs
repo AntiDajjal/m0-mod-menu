@@ -102,13 +102,74 @@ pub fn last_goofy_action() -> Option<LastGoofyAction> {
     goofy::last_goofy_action()
 }
 
-/// Lists all saved Wardrobe + Body preset JSON names in `M0ModMenu\trainer\Outfits\`.
+/// Cached list of saved Wardrobe + Body preset JSON names (`(stuff_dir, names)`).
+/// Avoids synchronous `std::fs::read_dir()` disk I/O on the D3D12 `Present()` render thread.
+static SAVED_OUTFITS_CACHE: OnceLock<Mutex<Option<(PathBuf, Vec<String>)>>> = OnceLock::new();
+
+/// Cached Trainer Settings preset summaries (`(stuff_dir, summaries)`).
+static PRESET_SUMMARIES_CACHE: OnceLock<
+    Mutex<Option<(PathBuf, [Option<presets::TrainerPresetSummary>; presets::TRAINER_PRESET_SLOTS])>>,
+> = OnceLock::new();
+
+struct LiveOutfitsCacheEntry {
+    stuff_dir: PathBuf,
+    attached: bool,
+    title_base: u64,
+    metaped_type: u8,
+    outfits: Vec<(u32, String, String)>,
+}
+
+/// Cached live + catalog outfits list keyed by `(stuff_dir, attached, title_base, metaped_type)`.
+/// Prevents `scan_live_player_outfits` (`VirtualQuery` + `CInventoryItemCatalog` + `.gxt2` main-thread
+/// roundtrip) from stalling the D3D12 `Present()` render thread while `Outfits & Saves` is open.
+static LIVE_OUTFITS_CACHE: OnceLock<Mutex<Option<LiveOutfitsCacheEntry>>> = OnceLock::new();
+
+/// Invalidates the cached saved-outfits list so the next query rescans `Outfits\`.
+pub fn invalidate_saved_outfits_cache() {
+    if let Some(lock) = SAVED_OUTFITS_CACHE.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        *g = None;
+    }
+}
+
+/// Invalidates the cached live/catalog outfits list so the next query rescans live MetaPed outfits.
+pub fn invalidate_live_outfits_cache() {
+    if let Some(lock) = LIVE_OUTFITS_CACHE.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        *g = None;
+    }
+}
+
+/// Invalidates the cached trainer preset slot summaries.
+pub fn invalidate_preset_summaries_cache() {
+    if let Some(lock) = PRESET_SUMMARIES_CACHE.get()
+        && let Ok(mut g) = lock.lock()
+    {
+        *g = None;
+    }
+}
+
+/// Lists all saved Wardrobe + Body preset JSON names in `M0ModMenu\trainer\Outfits\` (cached;
+/// invalidated automatically on save, delete, init, and reload).
 pub fn saved_outfits() -> Vec<String> {
     let dir = state_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .stuff_dir
         .clone();
+    let lock = SAVED_OUTFITS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        if let Some((ref cached_dir, ref names)) = *g
+            && *cached_dir == dir
+        {
+            return names.clone();
+        }
+        let fresh = trainer::list_saved_outfits(&dir);
+        *g = Some((dir, fresh.clone()));
+        return fresh;
+    }
     trainer::list_saved_outfits(&dir)
 }
 
@@ -159,6 +220,7 @@ pub fn save_current_look(
         granular_morphs: hook::active_custom_body_morphs(),
     };
     trainer::save_outfit(&dir, &outfit).map_err(|e| format!("Save outfit failed: {e}"))?;
+    invalidate_saved_outfits_cache();
     Ok(resolved_name)
 }
 
@@ -250,6 +312,7 @@ pub fn delete_saved_look(name: &str) -> Result<String, String> {
         .stuff_dir
         .clone();
     if trainer::delete_outfit(&dir, name) {
+        invalidate_saved_outfits_cache();
         Ok(format!("Deleted saved look '{name}'"))
     } else {
         Err(format!("Could not delete '{name}'"))
@@ -296,13 +359,25 @@ pub fn set_trainer_autoload_slot(slot: u8) -> Result<u8, String> {
     Ok(clamped)
 }
 
-/// Returns summaries for all 5 persistent Trainer Settings preset slots (`M0ModMenu\trainer\Presets\`).
+/// Returns summaries for all 5 persistent Trainer Settings preset slots (`M0ModMenu\trainer\Presets\`),
+/// cached in memory to avoid synchronous file reads on the render thread.
 pub fn trainer_preset_summaries() -> [Option<presets::TrainerPresetSummary>; presets::TRAINER_PRESET_SLOTS] {
     let dir = state_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .stuff_dir
         .clone();
+    let lock = PRESET_SUMMARIES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        if let Some((ref cached_dir, ref summaries)) = *g
+            && *cached_dir == dir
+        {
+            return summaries.clone();
+        }
+        let fresh = presets::list_trainer_preset_summaries(&dir);
+        *g = Some((dir, fresh.clone()));
+        return fresh;
+    }
     presets::list_trainer_preset_summaries(&dir)
 }
 
@@ -313,8 +388,12 @@ pub fn save_trainer_preset_slot(slot: u8, preset: &presets::TrainerPreset) -> Re
         .unwrap_or_else(|e| e.into_inner())
         .stuff_dir
         .clone();
-    presets::save_trainer_preset(&dir, slot, preset)
-        .map_err(|e| format!("Save preset slot #{slot} failed: {e}"))
+    let res = presets::save_trainer_preset(&dir, slot, preset)
+        .map_err(|e| format!("Save preset slot #{slot} failed: {e}"));
+    if res.is_ok() {
+        invalidate_preset_summaries_cache();
+    }
+    res
 }
 
 /// Loads a saved Trainer Settings preset snapshot from `M0ModMenu\trainer\Presets\slot_{slot}.json`.
@@ -335,24 +414,50 @@ pub fn delete_trainer_preset_slot(slot: u8) -> bool {
         .stuff_dir
         .clone();
     let ok = presets::delete_trainer_preset(&dir, slot);
-    if ok && TRAINER_AUTOLOAD_SLOT.load(Ordering::Acquire) == slot {
-        TRAINER_AUTOLOAD_SLOT.store(0, Ordering::Release);
+    if ok {
+        invalidate_preset_summaries_cache();
+        if TRAINER_AUTOLOAD_SLOT.load(Ordering::Acquire) == slot {
+            TRAINER_AUTOLOAD_SLOT.store(0, Ordering::Release);
+        }
     }
     ok
 }
 
 /// Returns live-scanned story MetaPed outfits when attached, merged with external `names.json` outfits.
+/// Cached by `(stuff_dir, attached, title_base, active_player_metaped_type)` so opening or scrolling
+/// `Outfits & Saves` never repeatedly scans `g_MetaPedOutfitStore` / `CInventoryItemCatalog` on `Present()`.
 pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
+    let (stuff_dir, attached, base, rvas) = {
+        let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            st.stuff_dir.clone(),
+            st.attached && hook::is_installed(),
+            st.title_base,
+            st.rvas.clone(),
+        )
+    };
+    let metaped_type = if attached {
+        hook::active_player_metaped_type()
+    } else {
+        0
+    };
+    let lock = LIVE_OUTFITS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock()
+        && let Some(ref entry) = *g
+        && entry.stuff_dir == stuff_dir
+        && entry.attached == attached
+        && entry.title_base == base
+        && entry.metaped_type == metaped_type
+    {
+        return entry.outfits.clone();
+    }
+
     let mut map = std::collections::HashMap::<u32, (String, String)>::new();
     for (h, entry) in names::outfits() {
         if h != 0 {
             map.insert(h, (entry.name, entry.gender));
         }
     }
-    let (attached, base, rvas) = {
-        let st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
-        (st.attached && hook::is_installed(), st.title_base, st.rvas.clone())
-    };
     if attached && base != 0 {
         for o in trainer::scan_live_player_outfits(base, &rvas) {
             if o.handle != 0 {
@@ -378,6 +483,16 @@ pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
             .cmp(&b.1.to_ascii_lowercase())
             .then_with(|| a.0.cmp(&b.0))
     });
+
+    if let Ok(mut g) = lock.lock() {
+        *g = Some(LiveOutfitsCacheEntry {
+            stuff_dir,
+            attached,
+            title_base: base,
+            metaped_type,
+            outfits: out.clone(),
+        });
+    }
     out
 }
 pub use trainer::{
@@ -559,6 +674,9 @@ pub fn init(trainer_dir: PathBuf) {
     config::set_stuff_dir(trainer_dir.clone());
     protag_swap::init(&trainer_dir);
     TRAINER_AUTOLOAD_SLOT.store(presets::load_autoload_slot(&trainer_dir), Ordering::Release);
+    invalidate_saved_outfits_cache();
+    invalidate_live_outfits_cache();
+    invalidate_preset_summaries_cache();
     {
         let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
         st.stuff_dir = trainer_dir.clone();
@@ -765,6 +883,9 @@ pub fn reload() -> String {
     if hook::is_installed() {
         refresh_catalogs_internal();
     }
+    invalidate_saved_outfits_cache();
+    invalidate_live_outfits_cache();
+    invalidate_preset_summaries_cache();
     let note = state_lock()
         .lock()
         .map(|st| st.status_note.clone())
@@ -1289,4 +1410,66 @@ fn diagnose_title_scan(_rvas: &RvaTable) -> Option<String> {
 #[cfg(not(windows))]
 pub fn auto_detect_title_image_base(_rvas: &RvaTable) -> Option<usize> {
     None
+}
+
+#[cfg(test)]
+mod outfit_cache_tests {
+    use super::*;
+
+    #[test]
+    fn saved_outfits_cache_serves_memory_and_invalidates_on_save_and_delete() {
+        let dir = std::env::temp_dir().join(format!(
+            "m0_outfit_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut st = state_lock().lock().unwrap_or_else(|e| e.into_inner());
+            st.stuff_dir = dir.clone();
+        }
+        invalidate_saved_outfits_cache();
+        assert!(saved_outfits().is_empty());
+
+        // Creating a file externally while cached returns the cached snapshot (no disk I/O),
+        // proving `saved_outfits()` serves from memory on the render thread.
+        let external = SavedOutfit {
+            name: "ExternalLook".into(),
+            seed: 0,
+            outfit_handle: 0,
+            metaped_type: 0,
+            items: Vec::new(),
+            body_fat: 0.0,
+            body_muscle: 0.0,
+            body_height_cm: 180,
+            player_scale: 1.0,
+            granular_morphs: Vec::new(),
+        };
+        trainer::save_outfit(&dir, &external).unwrap();
+        assert!(
+            saved_outfits().is_empty(),
+            "cached saved_outfits() must not hit disk on every render tick"
+        );
+
+        // Saving via the public API invalidates the cache immediately.
+        let created = save_current_look(Some("PlayerLook"), 0.0, 0.0, 180, 1.0).unwrap();
+        assert_eq!(created, "PlayerLook");
+        let after_save = saved_outfits();
+        assert!(after_save.iter().any(|n| n == "PlayerLook"));
+        assert!(after_save.iter().any(|n| n == "ExternalLook"));
+
+        // Deleting via the public API also invalidates the cache immediately.
+        delete_saved_look("PlayerLook").unwrap();
+        let after_del = saved_outfits();
+        assert!(!after_del.iter().any(|n| n == "PlayerLook"));
+        assert!(after_del.iter().any(|n| n == "ExternalLook"));
+
+        // Cached live_or_catalog_outfits() returns cleanly and caches without rescanning.
+        invalidate_live_outfits_cache();
+        let a = live_or_catalog_outfits();
+        let b = live_or_catalog_outfits();
+        assert_eq!(a, b);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
