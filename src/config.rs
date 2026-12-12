@@ -3061,7 +3061,7 @@ pub struct BoostConfig {
     pub nvidia_shadow_replace: ShadowReplaceMode, // v1.1.12 Blackwell -Od / Ada -O3 shadow fix
     pub keep_game_taa: bool,                      // false = v1.1.10+ auto-bypass double TAA
     pub reflex_mode: ReflexMode,                    // NVIDIA Reflex 1 / Reflex 2 (Frame Warp) / Off
-    pub reflex_sleep: bool,                       // true = default; false = LARP_REFLEX_SLEEP=0
+    pub reflex_sleep: bool,                       // false = default (LARP_REFLEX_SLEEP=0, skips #4642 pre-tick sleep); true = sleep
     pub display_mode: DisplayModeOpt,
     pub borderless_flip: BorderlessFlipMode,
     pub no_tearing: bool,                         // v1.2.4 opt-in LARP_NO_TEARING=1 (fixes borderless tear bands)
@@ -3253,14 +3253,12 @@ impl BoostConfig {
             },
             nvidia_shadow_replace: hw.recommended_shadow_replace(),
             keep_game_taa: false,
-            reflex_mode: if hw.gpu_arch == GpuArch::NvidiaBlackwell && hw.supports_reflex2() {
-                ReflexMode::Reflex2FrameWarp
-            } else if hw.is_nvidia {
+            reflex_mode: if hw.is_nvidia {
                 ReflexMode::Reflex1
             } else {
                 ReflexMode::Off
             },
-            reflex_sleep: hw.is_nvidia || hw.vram_mb == 0,
+            reflex_sleep: false,
             display_mode: DisplayModeOpt::Borderless,
             borderless_flip: BorderlessFlipMode::Auto,
             no_tearing: false,
@@ -3619,11 +3617,7 @@ impl BoostConfig {
                 cfg.picture = PictureSettings::from_preset(PicturePreset::CrispNoBlur);
                 cfg.rs_anti_blur = true;
                 cfg.rs_motion_sharpness_pct = 100;
-                cfg.reflex_mode = if hw.gpu_arch == GpuArch::NvidiaBlackwell && hw.supports_reflex2() {
-                    ReflexMode::Reflex2FrameWarp
-                } else {
-                    ReflexMode::Reflex1
-                };
+                cfg.reflex_mode = ReflexMode::Reflex1;
                 cfg.dlss5_enabled = false;
                 cfg.dlss5_fg_mult = 0;
             }
@@ -3832,7 +3826,7 @@ impl BoostConfig {
                 } else {
                     ReflexMode::Off
                 };
-                self.reflex_sleep = true;
+                self.reflex_sleep = false;
                 self.keep_drawn_pipelines = true;
                 self.keep_world_load = false;
                 self.keep_graphics_pipelines = false;
@@ -4253,6 +4247,29 @@ impl BoostConfig {
             get_u32("vodka_crowd_density_pct", cfg.vodka_crowd_density_pct);
         cfg.vodka_traffic_density_pct =
             get_u32("vodka_traffic_density_pct", cfg.vodka_traffic_density_pct);
+
+        // One-time migration for configs written before v1.7.14 where NVIDIA defaulted to
+        // reflex_sleep=1 (causing ~50 ms Streamline pre-tick sleep stalls) and Blackwell
+        // forced Reflex2FrameWarp across Frame-Gen presets.
+        let header_ver = text.lines().next().and_then(|line| {
+            let marker = "# M0 Mod Menu v";
+            let rest = line.trim_start().strip_prefix(marker)?;
+            let ver_token = rest.split_whitespace().next()?;
+            let mut parts = ver_token.split('.');
+            let maj = parts.next()?.parse::<u32>().ok()?;
+            let min = parts.next()?.parse::<u32>().ok()?;
+            let pat = parts.next()?.parse::<u32>().ok()?;
+            Some((maj, min, pat))
+        });
+        if header_ver.is_some_and(|v| v < (1, 7, 14)) {
+            cfg.reflex_sleep = false;
+            if hw.is_nvidia
+                && cfg.f10_picture_target.enables_larp_fg()
+                && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp
+            {
+                cfg.reflex_mode = ReflexMode::Reflex1;
+            }
+        }
 
         cfg.enforce_reflex2_mutual_exclusion(hw);
         cfg.sanitize_guardrails();
@@ -5102,7 +5119,8 @@ mod tests {
         assert_eq!(cfg_5060.dlss_preset, DlssPresetMode::ModelM);
         assert_eq!(cfg_5060.picture.preset, PicturePreset::CrispNoBlur);
         assert_eq!(cfg_5060.rs_motion_sharpness_pct, 100);
-        assert_eq!(cfg_5060.reflex_mode, ReflexMode::Reflex2FrameWarp);
+        assert_eq!(cfg_5060.reflex_mode, ReflexMode::Reflex1);
+        assert!(!cfg_5060.reflex_sleep);
         // Opt-in PSO/shader switches stay OFF on 32 GB RAM to prevent 26+ GB commit & nvwgf2umx crashes!
         assert!(!cfg_5060.host_float_fast);
         assert!(cfg_5060.residency_priority);
@@ -5349,11 +5367,11 @@ mod tests {
         assert_eq!(cfg_amd.reflex_mode, ReflexMode::Off);
         assert!(cfg_amd.amd_antilag2);
 
-        // StockClean resets Reflex2 back to Reflex1 + reflex_sleep=true on RTX.
+        // StockClean resets Reflex2 back to Reflex1 + reflex_sleep=false (no pre-tick stall) on RTX.
         let mut reverted = loaded.clone();
         reverted.apply_preset(SmartPreset::StockClean, &hw_rtx);
         assert_eq!(reverted.reflex_mode, ReflexMode::Reflex1);
-        assert!(reverted.reflex_sleep);
+        assert!(!reverted.reflex_sleep);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5380,14 +5398,16 @@ mod tests {
         assert_eq!(cfg_nv50.picture.preset, PicturePreset::CrispNoBlur);
         assert!(cfg_nv50.rs_anti_blur);
         assert_eq!(cfg_nv50.rs_motion_sharpness_pct, 100);
-        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex2FrameWarp);
+        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex1);
+        assert!(!cfg_nv50.reflex_sleep);
 
-        // Standard preset preserves ModelM, CrispNoBlur, and Reflex 2 on RTX 50 series
+        // Standard preset preserves ModelM, CrispNoBlur, and Reflex 1 (keeping Frame Gen unlocked!)
         cfg_nv50.apply_preset(SmartPreset::SeriesXBalanced, &hw_5060);
         assert_eq!(cfg_nv50.dlss_preset, DlssPresetMode::ModelM);
         assert_eq!(cfg_nv50.picture.preset, PicturePreset::CrispNoBlur);
         assert_eq!(cfg_nv50.rs_motion_sharpness_pct, 100);
-        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex2FrameWarp);
+        assert_eq!(cfg_nv50.reflex_mode, ReflexMode::Reflex1);
+        assert!(!cfg_nv50.reflex_sleep);
         assert!(!cfg_nv50.dlss5_enabled);
 
         // Separate DLSS 5 Neural preset enables DLSS 5 and disables F10 FG + conflicting tweaks
@@ -5447,5 +5467,20 @@ mod tests {
         cfg_arc.apply_preset(SmartPreset::Dlss5Neural, &hw_arc);
         assert_eq!(cfg_arc.active_profile, ActiveProfile::Template(SmartPreset::SmartBalanced));
         assert!(!cfg_arc.dlss5_enabled);
+
+        // Upgrading a pre-v1.7.14 M0Config.ini clears legacy reflex_sleep=1 and heals
+        // auto-forced Blackwell Reflex2FrameWarp on Frame-Gen presets.
+        let mig_dir = std::env::temp_dir().join(format!("m0_mig_1714_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&mig_dir);
+        std::fs::create_dir_all(&mig_dir).unwrap();
+        std::fs::write(
+            mig_dir.join("M0Config.ini"),
+            "# M0 Mod Menu v1.7.12 — Legacy\r\nactive_profile=series_x_balanced\r\nf10_picture_target=3\r\nreflex2_mode=reflex2\r\nreflex_sleep=1\r\n",
+        )
+        .unwrap();
+        let migrated = BoostConfig::load(&mig_dir, &hw_5060);
+        assert!(!migrated.reflex_sleep);
+        assert_eq!(migrated.reflex_mode, ReflexMode::Reflex1);
+        let _ = std::fs::remove_dir_all(&mig_dir);
     }
 }

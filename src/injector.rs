@@ -1099,7 +1099,7 @@ pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
         == 0
     {
         warnings.push(
-            "TIP: LARP_PIPELINE_WAIT_MS=0 — set to 8ms to eliminate late-shader driving hitches!"
+            "TIP: LARP_PIPELINE_WAIT_MS=0 — set to 3-4ms to eliminate late-shader driving hitches!"
                 .into(),
         );
     }
@@ -3602,11 +3602,12 @@ pub fn apply_vodka_switch_plan_adjustments(
     if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
         plan.push(("LARP_OPT_FEED_UNLOCKED", "0".into()));
         plan.push(("LARP_DEFER_LISTS", "0".into()));
+    } else if hw.logical_cpus > 12 {
+        plan.push(("LARP_SEND_AS_PREPARED", "1".into()));
     }
     if hw.total_ram_mb >= 28_000 {
         plan.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
     }
-    plan.push(("LARP_SEND_AS_PREPARED", "1".into()));
     if hw.vram_mb >= 10_500 {
         plan.push(("LARP_FILLED_LEVELS", "1".into()));
     }
@@ -4913,8 +4914,8 @@ mod tests {
         let mut cfg = BoostConfig::for_hardware(&hw);
         cfg.apply_preset(SmartPreset::SeriesXBalanced, &hw);
         assert_eq!(cfg.dlss_preset, crate::config::DlssPresetMode::ModelM);
-        assert_eq!(cfg.reflex_mode, ReflexMode::Reflex2FrameWarp);
-        cfg.reflex_mode = ReflexMode::Reflex1;
+        assert_eq!(cfg.reflex_mode, ReflexMode::Reflex1);
+        assert!(!cfg.reflex_sleep);
 
         sync_options_ini_at(&opt_path, &cfg, &hw).unwrap();
         sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
@@ -6485,13 +6486,15 @@ if ($opt['hdr'] -notin 'off', 'on') {
         });
         let mut cfg = BoostConfig::for_hardware(&hw);
 
-        // 1. Switch plan emits contention, trim, resolution, and prepared-list flags.
+        // 1. Switch plan emits contention, trim, resolution, and LARP_REFLEX_SLEEP=0 while skipping
+        //    LARP_SEND_AS_PREPARED=1 when LARP_DEFER_LISTS=0 on <=12T CPUs.
         let mut plan = build_switch_plan(&cfg, &hw);
         apply_vodka_switch_plan_adjustments(&mut plan, &cfg, &hw);
         assert!(plan.iter().any(|(k, v)| *k == "LARP_OPT_FEED_UNLOCKED" && v == "0"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "0"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
-        assert!(plan.iter().any(|(k, v)| *k == "LARP_SEND_AS_PREPARED" && v == "1"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_SEND_AS_PREPARED"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_RESOLUTION" && v == "2560x1440"));
 
         // 2. VODKA helper discovery finds dlss\nvngx_dlss.dll and launcher resolution.

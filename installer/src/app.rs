@@ -968,7 +968,8 @@ pub fn run_app(edition: ui_state::AppEdition) {
         } else {
             None
         };
-        let hw = HardwareProfile::detect_basic();
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
         match ops::apply_reflex_mode_to_port(&port_dir, mode, reflex_sleep, &hw) {
             Ok(lines) => {
                 for l in lines {

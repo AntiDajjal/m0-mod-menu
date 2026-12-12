@@ -348,7 +348,7 @@ pub fn diagnose_bottleneck_full(
             severity: BottleneckSeverity::Warn,
             badge: "SHADER / CPU SPIKES",
             detail: format!(
-                "p95 {:.1}ms vs med {:.1}ms — verify LARP_PIPELINE_WAIT_MS=8, Render +1, Compiler Lowest",
+                "p95 {:.1}ms vs med {:.1}ms — verify LARP_PIPELINE_WAIT_MS=3-4, Render +1, Compiler Lowest",
                 s.p95_ms, s.median_ms
             ),
         };

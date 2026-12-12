@@ -3563,14 +3563,34 @@ pub fn vodka_direct_launch_env(
     {
         envs.push(("LARP_XESS_PATH", xess_dir.to_string_lossy().into_owned()));
     }
+    let m0_cfg = BoostConfig::load(&vodka_dir.join("M0ModMenu"), hw);
+    if hw.is_nvidia {
+        if !m0_cfg.reflex_sleep {
+            envs.push(("LARP_REFLEX_SLEEP", "0".into()));
+        }
+        match m0_cfg.reflex_mode {
+            m0_mod_menu::config::ReflexMode::Off => {
+                envs.push(("LARP_REFLEX", "off".into()));
+            }
+            m0_mod_menu::config::ReflexMode::Reflex2FrameWarp if hw.supports_reflex2() => {
+                envs.push(("LARP_FG_BACKEND", "streamline".into()));
+                envs.push(("LARP_REFLEX2", "1".into()));
+                envs.push(("LARP_LATEWARP", "1".into()));
+                envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+                envs.push(("LARP_FRAME_GENERATION", "off".into()));
+            }
+            _ => {}
+        }
+    }
     if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
         envs.push(("LARP_OPT_FEED_UNLOCKED", "0".into()));
         envs.push(("LARP_DEFER_LISTS", "0".into()));
+    } else if hw.logical_cpus > 12 {
+        envs.push(("LARP_SEND_AS_PREPARED", "1".into()));
     }
     if hw.total_ram_mb >= 28_000 {
         envs.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
     }
-    envs.push(("LARP_SEND_AS_PREPARED", "1".into()));
     envs
 }
 
@@ -3687,7 +3707,8 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
     {
         cmd.env("LARP_SHADER_REPLACE", sr);
     }
-    let hw = HardwareProfile::detect_basic();
+    let mut hw = HardwareProfile::detect_basic();
+    hw.probe_dxgi_now();
     for (k, v) in vodka_direct_launch_env(&vodka_dir, &exe_dir, &cfg_txt, &hw) {
         cmd.env(k, v);
     }
@@ -5661,7 +5682,8 @@ mod tests {
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_OPT_FEED_UNLOCKED" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
-        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_SEND_AS_PREPARED" && v == "1"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
+        assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_SEND_AS_PREPARED"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
