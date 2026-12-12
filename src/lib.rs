@@ -284,6 +284,10 @@ fn sync_mirrors(menu: &BoostMenuState) {
     TRAINER_VK_MIRROR.store(menu.cfg.trainer_vk, Ordering::Relaxed);
     WAYPOINT_VK_MIRROR.store(menu.cfg.waypoint_vk, Ordering::Relaxed);
     FPS_CAP_MIRROR.store(if mod_only { 0 } else { menu.cfg.fps_cap }, Ordering::Relaxed);
+    neural_engine::report_host_pacing_hints(
+        menu.hw.display_hz,
+        if mod_only { 0 } else { menu.cfg.fps_cap },
+    );
 }
 
 fn resolve_trainer_data_dir() -> PathBuf {
@@ -728,7 +732,15 @@ pub fn waypoint_key_vk() -> u32 {
 
 #[inline]
 pub fn fps_cap() -> u32 {
-    FPS_CAP_MIRROR.load(Ordering::Relaxed)
+    if MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed) {
+        return 0;
+    }
+    let user_cap = FPS_CAP_MIRROR.load(Ordering::Relaxed);
+    if user_cap > 0 {
+        user_cap
+    } else {
+        neural_engine::active_auto_game_fps_cap()
+    }
 }
 
 /// Live virtual canvas map size `(map_w, map_h)` corresponding to the full client window rect

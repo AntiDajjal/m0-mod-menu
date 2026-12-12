@@ -20,7 +20,7 @@ use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HANDLE;
@@ -1425,8 +1425,88 @@ thread_local! {
     static IN_PRESENT: Cell<bool> = const { Cell::new(false) };
 }
 
-static LAST_FRAME_END: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-static LAST_FRAME_END_SET: AtomicBool = AtomicBool::new(false);
+static LAST_FRAME_QPC_NS: AtomicU64 = AtomicU64::new(0);
+static QPC_FREQ_ONCE: AtomicU64 = AtomicU64::new(0);
+
+const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryPerformanceCounter(lp_performance_count: *mut i64) -> i32;
+    fn QueryPerformanceFrequency(lp_frequency: *mut i64) -> i32;
+    fn CreateWaitableTimerExW(
+        lp_timer_attributes: *const c_void,
+        lp_timer_name: *const u16,
+        dw_flags: u32,
+        dw_desired_access: u32,
+    ) -> *mut c_void;
+    fn SetWaitableTimer(
+        h_timer: *mut c_void,
+        lp_due_time: *const i64,
+        l_period: i32,
+        pfn_completion_routine: *const c_void,
+        lp_arg_to_completion_routine: *const c_void,
+        f_resume: i32,
+    ) -> i32;
+}
+
+#[inline]
+fn qpc_now_ns() -> u64 {
+    let mut freq = QPC_FREQ_ONCE.load(Ordering::Relaxed);
+    if freq == 0 {
+        let mut f = 0i64;
+        if unsafe { QueryPerformanceFrequency(&mut f) } != 0 && f > 0 {
+            freq = f as u64;
+            QPC_FREQ_ONCE.store(freq, Ordering::Relaxed);
+        } else {
+            return 0;
+        }
+    }
+    let mut cnt = 0i64;
+    if unsafe { QueryPerformanceCounter(&mut cnt) } == 0 || cnt <= 0 {
+        return 0;
+    }
+    (((cnt as u128) * 1_000_000_000u128) / (freq as u128)) as u64
+}
+
+struct PaceTimerGuard(*mut c_void);
+impl PaceTimerGuard {
+    fn new() -> Self {
+        unsafe {
+            let h = CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            );
+            if !h.is_null() {
+                return Self(h);
+            }
+            Self(CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_MANUAL_RESET,
+                TIMER_ALL_ACCESS,
+            ))
+        }
+    }
+}
+impl Drop for PaceTimerGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+thread_local! {
+    static PACE_TIMER: PaceTimerGuard = PaceTimerGuard::new();
+}
 
 unsafe extern "system" fn hooked_create_swapchain(
     this: *mut c_void,
@@ -1751,7 +1831,7 @@ impl SwapChainOverlayCtx {
 
 #[derive(Default)]
 struct SwapChainRegistry {
-    ctxs: HashMap<usize, SwapChainOverlayCtx>,
+    ctxs: HashMap<usize, Arc<Mutex<SwapChainOverlayCtx>>>,
     aliases: HashMap<usize, usize>,
 }
 
@@ -1776,16 +1856,42 @@ impl SwapChainRegistry {
             && let Ok(sc3) = unk.cast::<IDXGISwapChain3>()
             && let Ok(sc_dev) = unsafe { sc3.GetDevice::<ID3D12Device>() }
             && let Ok(sc_dev_unk) = sc_dev.cast::<IUnknown>()
-            && let Some((&sole_key, sole_ctx)) = self.ctxs.iter().next()
+            && let Some((&sole_key, sole_ctx_arc)) = self.ctxs.iter().next()
+            && let Ok(sole_ctx) = sole_ctx_arc.lock()
             && let Ok(ctx_dev_unk) = sole_ctx.device.cast::<IUnknown>()
         {
             if canonical_native_id(&sc_dev_unk) == canonical_native_id(&ctx_dev_unk) {
+                drop(sole_ctx);
                 self.aliases.insert(ptr, sole_key);
                 return Some(sole_key);
             }
         }
         None
     }
+}
+
+fn resolve_swapchain_ctx(
+    sc_raw: *mut c_void,
+    allow_lazy_standalone: bool,
+) -> Option<Arc<Mutex<SwapChainOverlayCtx>>> {
+    let mut lazy_needed = false;
+    let found = {
+        let Ok(mut reg) = swapchains().lock() else {
+            return None;
+        };
+        if let Some(key) = reg.resolve_key(sc_raw) {
+            reg.ctxs.get(&key).cloned()
+        } else {
+            lazy_needed = allow_lazy_standalone && STANDALONE_HOOKS_ARMED.load(Ordering::Acquire);
+            None
+        }
+    };
+    if lazy_needed {
+        STANDALONE_SWAPCHAIN_ATTACHED.store(false, Ordering::Release);
+        NEED_QUEUE_CAPTURE.store(true, Ordering::Release);
+        try_lazy_attach_standalone_swapchain(sc_raw);
+    }
+    found
 }
 
 static SWAPCHAINS: OnceLock<Mutex<SwapChainRegistry>> = OnceLock::new();
@@ -1972,7 +2078,10 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
         let stale: Vec<usize> = reg
             .ctxs
             .iter()
-            .filter_map(|(&k, v)| {
+            .filter_map(|(&k, ctx_arc)| {
+                let Ok(v) = ctx_arc.lock() else {
+                    return None;
+                };
                 let same_hwnd = hwnd_key != 0 && v.hwnd == hwnd_key;
                 let dead_hwnd = v.hwnd != 0 && unsafe { IsWindow(v.hwnd as HWND) == 0 };
                 (k != canon_key && (same_hwnd || dead_hwnd)).then_some(k)
@@ -1989,7 +2098,7 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
         reg.aliases.insert(sc3_raw, canon_key);
         reg.ctxs.insert(
             canon_key,
-            SwapChainOverlayCtx {
+            Arc::new(Mutex::new(SwapChainOverlayCtx {
                 hwnd: hwnd_key,
                 device,
                 queue,
@@ -2003,7 +2112,7 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
                 fence_event: HANDLE(ev_raw),
                 frame_idx: 0,
                 mem_last_time: now - Duration::from_secs(1),
-            },
+            })),
         );
     }
 }
@@ -2056,21 +2165,13 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
 
     m0_mod_menu::telemetry::record_present_frame();
 
-    let Ok(mut reg) = swapchains().lock() else {
+    let Some(ctx_arc) = resolve_swapchain_ctx(sc_raw, true) else {
         return;
     };
-    let Some(key) = reg.resolve_key(sc_raw) else {
-        if STANDALONE_HOOKS_ARMED.load(Ordering::Acquire) {
-            drop(reg);
-            STANDALONE_SWAPCHAIN_ATTACHED.store(false, Ordering::Release);
-            NEED_QUEUE_CAPTURE.store(true, Ordering::Release);
-            try_lazy_attach_standalone_swapchain(sc_raw);
-        }
+    let Ok(mut ctx_guard) = ctx_arc.lock() else {
         return;
     };
-    let Some(ctx) = reg.ctxs.get_mut(&key) else {
-        return;
-    };
+    let ctx = &mut *ctx_guard;
     if unsafe { ctx.device.GetDeviceRemovedReason() }.is_err() {
         return;
     }
@@ -2200,41 +2301,62 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
 
 fn pace_fps_cap() {
     let cap = m0_mod_menu::fps_cap();
-    let lock = LAST_FRAME_END.get_or_init(|| Mutex::new(None));
     if cap == 0 {
-        if LAST_FRAME_END_SET.swap(false, Ordering::Relaxed)
-            && let Ok(mut g) = lock.lock()
-        {
-            *g = None;
-        }
+        LAST_FRAME_QPC_NS.store(0, Ordering::Relaxed);
         return;
     }
     let fg_mult = m0_mod_menu::injector::active_framegen_multiplier().unwrap_or(1);
     let display_cap = u64::from(cap.max(1)).saturating_mul(u64::from(fg_mult.max(1)));
-    let target = Duration::from_nanos(1_000_000_000 / display_cap);
-    let spin_margin = if m0_mod_menu::governor::is_timer_1ms_active() {
-        Duration::from_millis(2)
-    } else {
-        Duration::from_millis(16)
-    };
-    let prev = lock.lock().ok().and_then(|g| *g);
-    let now = Instant::now();
-    if let Some(prev) = prev {
-        let deadline = prev + target;
-        if deadline > now {
-            let rem = deadline - now;
-            if rem > spin_margin {
-                std::thread::sleep(rem - spin_margin);
-            }
-            while Instant::now() < deadline {
-                std::hint::spin_loop();
-            }
+    let target_ns = 1_000_000_000u64 / display_cap.max(1);
+    const SPIN_TAIL_NS: u64 = 1_500_000;
+
+    let now_ns = qpc_now_ns();
+    if now_ns == 0 {
+        return;
+    }
+    let prev_ns = LAST_FRAME_QPC_NS.load(Ordering::Relaxed);
+    if prev_ns > 0 {
+        let deadline_ns = prev_ns.saturating_add(target_ns);
+        if deadline_ns > now_ns {
+            PACE_TIMER.with(|timer| {
+                let mut cur = now_ns;
+                while cur < deadline_ns {
+                    let rem_ns = deadline_ns - cur;
+                    if rem_ns <= SPIN_TAIL_NS || timer.0.is_null() {
+                        if rem_ns > 2_000_000 && timer.0.is_null() {
+                            std::thread::sleep(Duration::from_nanos(rem_ns - 2_000_000));
+                        }
+                        while qpc_now_ns() < deadline_ns {
+                            std::hint::spin_loop();
+                        }
+                        break;
+                    }
+                    let wait_100ns = -(((rem_ns - SPIN_TAIL_NS) / 100).max(1) as i64);
+                    let ok = unsafe {
+                        SetWaitableTimer(
+                            timer.0,
+                            &wait_100ns,
+                            0,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            0,
+                        ) != 0
+                    };
+                    if ok {
+                        let ms = ((rem_ns - SPIN_TAIL_NS) / 1_000_000) as u32;
+                        unsafe {
+                            let _ = WaitForSingleObject(timer.0, ms.saturating_add(4));
+                        }
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    cur = qpc_now_ns();
+                }
+            });
         }
     }
-    if let Ok(mut g) = lock.lock() {
-        *g = Some(Instant::now());
-        LAST_FRAME_END_SET.store(true, Ordering::Relaxed);
-    }
+    let end_ns = qpc_now_ns();
+    LAST_FRAME_QPC_NS.store(if end_ns > 0 { end_ns } else { now_ns }, Ordering::Relaxed);
 }
 
 const DXGI_PRESENT_TEST_FLAG: u32 = 0x1;
@@ -2272,6 +2394,7 @@ unsafe extern "system" fn hooked_present(
     let hr = unsafe { orig(this, sync_interval, flags) };
     IN_PRESENT.with(|c| c.set(was_in));
     if !was_in && !is_test && hr.is_ok() {
+        m0_mod_menu::neural_engine::notify_host_present();
         pace_fps_cap();
     }
     hr
@@ -2311,6 +2434,7 @@ unsafe extern "system" fn hooked_present1(
     let hr = unsafe { orig(this, sync_interval, flags, present_params) };
     IN_PRESENT.with(|c| c.set(was_in));
     if !was_in && !is_test && hr.is_ok() {
+        m0_mod_menu::neural_engine::notify_host_present();
         pace_fps_cap();
     }
     hr
@@ -2318,9 +2442,8 @@ unsafe extern "system" fn hooked_present1(
 
 fn drain_swapchain_before_resize(sc_raw: *mut c_void) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Ok(mut reg) = swapchains().lock()
-            && let Some(key) = reg.resolve_key(sc_raw)
-            && let Some(ctx) = reg.ctxs.get(&key)
+        if let Some(ctx_arc) = resolve_swapchain_ctx(sc_raw, false)
+            && let Ok(ctx) = ctx_arc.lock()
         {
             ctx.wait_idle();
         }
@@ -2397,9 +2520,8 @@ unsafe extern "system" fn hooked_resize_buffers1(
         if !first_q.is_null()
             && let Some(new_q) = unwrap_queue(first_q)
             && unsafe { new_q.GetDesc().Type } == D3D12_COMMAND_LIST_TYPE_DIRECT
-            && let Ok(mut reg) = swapchains().lock()
-            && let Some(key) = reg.resolve_key(this)
-            && let Some(ctx) = reg.ctxs.get_mut(&key)
+            && let Some(ctx_arc) = resolve_swapchain_ctx(this, false)
+            && let Ok(mut ctx) = ctx_arc.lock()
         {
             ctx.queue = new_q;
         }

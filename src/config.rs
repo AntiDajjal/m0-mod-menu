@@ -3294,11 +3294,11 @@ impl BoostConfig {
             dlss5_local_tone_pct: 25,
             dlss5_local_structure_pct: 75,
             dlss5_skin_structure_pct: -100,
-            dlss5_work_scale_pct: 65,
-            dlss5_nr_interval: 2,
+            dlss5_work_scale_pct: 75,
+            dlss5_nr_interval: 1,
             dlss5_stabilizer: true,
             dlss5_fg_mult: 0,
-            dlss5_fg_lite: hw.vram_mb > 0 && hw.vram_mb <= 18_432,
+            dlss5_fg_lite: false,
             dlss5_split_pct: 0,
             dlss5_hdr_mode: Dlss5HdrMode::Auto,
             dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
@@ -3763,9 +3763,10 @@ impl BoostConfig {
                 self.dlss5_work_scale_pct = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
                     75
                 } else {
-                    67
+                    65
                 };
-                self.dlss5_nr_interval = 2;
+                self.dlss5_nr_interval = 1;
+                self.dlss5_fg_lite = false;
                 self.dlss5_stabilizer = true;
                 self.apply_dlss5_profile(Dlss5Profile::Natural);
                 self.dlss_preset = DlssPresetMode::ModelM;
@@ -5115,7 +5116,9 @@ mod tests {
         assert_eq!(cfg_5060.dstorage_workers, 2);
         assert_eq!(cfg_5060.keep_ram_gb, 8);
         assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Three);
-        assert_eq!(cfg_5060.dlss5_nr_interval, 2);
+        assert_eq!(cfg_5060.dlss5_nr_interval, 1);
+        assert_eq!(cfg_5060.dlss5_work_scale_pct, 75);
+        assert!(!cfg_5060.dlss5_fg_lite);
 
         assert_eq!(SubrenderWorkersMode::from_str("2"), SubrenderWorkersMode::Two);
         assert_eq!(SubrenderWorkersMode::from_str("3"), SubrenderWorkersMode::Three);

@@ -3046,6 +3046,7 @@ mod win_impl {
                             let mut opt = Some(pend.req);
                             release_stream_req(&mut opt);
                         }
+                        crate::invalidate_live_outfits_cache();
                         return true;
                     }
                     pend.dress_retry_wait = 15;
@@ -3193,6 +3194,7 @@ mod win_impl {
                     let mut prev = st.active_req.take();
                     retire_stream_req_later(&mut st, &mut prev);
                 }
+                crate::invalidate_live_outfits_cache();
                 return;
             }
             // Own default look was evicted from cache: stream it asynchronously via `StreamReq24`

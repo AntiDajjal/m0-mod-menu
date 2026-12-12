@@ -3511,6 +3511,7 @@ mod tests {
                 work_w: 1664,
                 work_h: 936,
                 frames_processed: 120,
+                low_base_fps_warning: false,
                 last_status: String::new(),
             }
         };

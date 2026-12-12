@@ -1873,7 +1873,32 @@ fn filtered_tattoos(tr: &TrainerUiState) -> (Vec<String>, Vec<eng::names::Tattoo
 }
 
 fn count_dept_items(tr: &TrainerUiState, dept: u8) -> usize {
+    static DEPT_COUNT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, [usize; 4]>>,
+    > = std::sync::OnceLock::new();
     let gcode = effective_wardrobe_gender_code_for_state(tr);
+    if dept < 4 {
+        let map =
+            DEPT_COUNT_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Ok(guard) = map.lock()
+            && let Some(counts) = guard.get(gcode)
+        {
+            return counts[dept as usize];
+        }
+        let items = eng::names::wardrobe_items_filtered(gcode, false);
+        let mut counts = [0usize; 4];
+        for (d, slot_count) in counts.iter_mut().enumerate() {
+            let allowed = dept_allowed_slots(d as u8);
+            *slot_count = items
+                .iter()
+                .filter(|it| !it.grooming && allowed.iter().any(|s| it.slot.eq_ignore_ascii_case(s)))
+                .count();
+        }
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(gcode.to_owned(), counts);
+        }
+        return counts[dept as usize];
+    }
     let allowed = dept_allowed_slots(dept);
     eng::names::wardrobe_items_filtered(gcode, false)
         .into_iter()

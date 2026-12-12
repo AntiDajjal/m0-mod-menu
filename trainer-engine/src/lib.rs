@@ -116,12 +116,16 @@ struct LiveOutfitsCacheEntry {
     attached: bool,
     title_base: u64,
     metaped_type: u8,
+    outfit_handle: u32,
+    skin_swap_seq: u64,
     outfits: Vec<(u32, String, String)>,
 }
 
-/// Cached live + catalog outfits list keyed by `(stuff_dir, attached, title_base, metaped_type)`.
+/// Cached live + catalog outfits list keyed by
+/// `(stuff_dir, attached, title_base, metaped_type, outfit_handle, skin_swap_seq)`.
 /// Prevents `scan_live_player_outfits` (`VirtualQuery` + `CInventoryItemCatalog` + `.gxt2` main-thread
-/// roundtrip) from stalling the D3D12 `Present()` render thread while `Outfits & Saves` is open.
+/// roundtrip) from stalling the D3D12 `Present()` render thread while `Outfits & Saves` is open,
+/// while automatically refreshing on protagonist swaps or savegame loads.
 static LIVE_OUTFITS_CACHE: OnceLock<Mutex<Option<LiveOutfitsCacheEntry>>> = OnceLock::new();
 
 /// Invalidates the cached saved-outfits list so the next query rescans `Outfits\`.
@@ -436,10 +440,14 @@ pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
             st.rvas.clone(),
         )
     };
-    let metaped_type = if attached {
-        hook::active_player_metaped_type()
+    let (metaped_type, outfit_handle, skin_swap_seq) = if attached {
+        (
+            hook::active_player_metaped_type(),
+            hook::active_outfit_handle(),
+            hook::player_skin_swap_seq(),
+        )
     } else {
-        0
+        (0, 0, 0)
     };
     let lock = LIVE_OUTFITS_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(g) = lock.lock()
@@ -448,6 +456,8 @@ pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
         && entry.attached == attached
         && entry.title_base == base
         && entry.metaped_type == metaped_type
+        && entry.outfit_handle == outfit_handle
+        && entry.skin_swap_seq == skin_swap_seq
     {
         return entry.outfits.clone();
     }
@@ -490,6 +500,8 @@ pub fn live_or_catalog_outfits() -> Vec<(u32, String, String)> {
             attached,
             title_base: base,
             metaped_type,
+            outfit_handle,
+            skin_swap_seq,
             outfits: out.clone(),
         });
     }
@@ -1464,11 +1476,20 @@ mod outfit_cache_tests {
         assert!(!after_del.iter().any(|n| n == "PlayerLook"));
         assert!(after_del.iter().any(|n| n == "ExternalLook"));
 
-        // Cached live_or_catalog_outfits() returns cleanly and caches without rescanning.
+        // Cached live_or_catalog_outfits() tracks `(outfit_handle, skin_swap_seq)` so any
+        // protagonist swap, skin change, or mid-session savegame load invalidates automatically!
         invalidate_live_outfits_cache();
         let a = live_or_catalog_outfits();
         let b = live_or_catalog_outfits();
         assert_eq!(a, b);
+        {
+            let lock = LIVE_OUTFITS_CACHE.get().unwrap().lock().unwrap();
+            let entry = lock.as_ref().expect("cache populated");
+            assert_eq!(entry.outfit_handle, 0);
+            assert_eq!(entry.skin_swap_seq, 0);
+        }
+        invalidate_live_outfits_cache();
+        assert!(LIVE_OUTFITS_CACHE.get().unwrap().lock().unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

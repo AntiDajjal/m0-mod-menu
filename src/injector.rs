@@ -367,7 +367,15 @@ pub fn set_larp_f10_framegen_off_at(path: &Path) -> Result<String, String> {
         Err(e) => return Err(format!("read settings.ini failed: {e}")),
     };
     let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
-    upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+    let target_section = if lines
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case("[picture]"))
+    {
+        Some("picture")
+    } else {
+        None
+    };
+    upsert_ini_key(&mut lines, target_section, "frame_generation", "off");
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
@@ -3225,8 +3233,18 @@ pub fn sync_f10_settings_ini_at(
     let is_low_vram = (eff_stream > 0 && eff_stream <= 2000)
         || (hw.vram_mb > 0 && hw.vram_mb < 7_500);
     let tex_detail = if is_low_vram { "1 level down" } else { "full" };
+    let reflex2_enabled = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
     let reflex = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
         "off"
+    } else if reflex2_enabled {
+        "boost"
+    } else if cfg.dlss5_enabled {
+        // External DLSS 5 worker shares GPU queues; reflex=boost causes 85-101ms Streamline stalls.
+        if cfg.dlss5_fg_mult >= 2 {
+            "off"
+        } else {
+            "on"
+        }
     } else {
         "boost"
     };
@@ -3789,11 +3807,67 @@ pub fn sync_vodka_settings_ini_at(
     }
 
     let _ = dedup_ini_sections(&mut lines);
+    flatten_vodka_ini_lines(&mut lines);
+    if cfg.dlss5_enabled && !reflex2_on {
+        if cfg.dlss5_fg_mult >= 2 {
+            upsert_ini_key(&mut lines, None, "frame_generation", "off");
+        }
+        let dlss5_reflex = if cfg.dlss5_fg_mult >= 2 || cfg.reflex_mode == ReflexMode::Off {
+            "off"
+        } else {
+            "on"
+        };
+        upsert_ini_key(&mut lines, None, "reflex", dlss5_reflex);
+    }
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write VODKA settings.ini failed: {e}"))?;
     invalidate_fg_cache();
     Ok(())
+}
+
+/// Flattens VODKA `settings.ini` to top-level `key = value` lines with zero `[section]` headers
+/// (preventing `WARN larp_hle::settings: not a key = value line, ignored`) and deduplicates keys
+/// case-insensitively keeping the most recently assigned value.
+fn flatten_vodka_ini_lines(lines: &mut Vec<String>) {
+    let mut flat: Vec<String> = Vec::with_capacity(lines.len());
+    let mut key_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut last_blank = false;
+
+    for raw in lines.iter() {
+        let t = raw.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            continue;
+        }
+        if t.is_empty() {
+            if !flat.is_empty() && !last_blank {
+                flat.push(String::new());
+                last_blank = true;
+            }
+            continue;
+        }
+        last_blank = false;
+        if !t.starts_with(';')
+            && !t.starts_with('#')
+            && let Some((k, v)) = t.split_once('=')
+        {
+            let key_clean = k.trim();
+            let norm = format!("{key_clean} = {}", v.trim());
+            let low = key_clean.to_ascii_lowercase();
+            if let Some(&idx) = key_pos.get(&low) {
+                flat[idx] = norm;
+            } else {
+                key_pos.insert(low, flat.len());
+                flat.push(norm);
+            }
+        } else {
+            flat.push(raw.clone());
+        }
+    }
+    while flat.last().is_some_and(|l| l.trim().is_empty()) {
+        flat.pop();
+    }
+    *lines = flat;
 }
 
 fn remove_empty_ini_section(lines: &mut Vec<String>, section: &str) {
@@ -3821,7 +3895,8 @@ fn remove_empty_ini_section(lines: &mut Vec<String>, section: &str) {
 }
 
 fn clamp_vodka_fg_to_2x(lines: &mut [String]) {
-    let mut in_picture = false;
+    // Support both flat VODKA settings.ini (top-level keys before any header) and legacy [picture].
+    let mut in_picture = true;
     for line in lines.iter_mut() {
         let t = line.trim();
         if t.starts_with('[') {
@@ -6586,5 +6661,75 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(is_vodka_exe_name("vodka.exe"));
         assert!(is_larp_exe_name("vodka.exe"));
         assert!(is_larp_exe_name("larp.exe"));
+    }
+
+    #[test]
+    fn vodka_flat_settings_ini_strips_section_headers_dedups_and_avoids_dlss5_reflex_boost() {
+        let dir = std::env::temp_dir().join(format!("m0_vodka_flat_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let set_path = dir.join("settings.ini");
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 300,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::Dlss5Neural, &hw);
+
+        // Pre-populate with legacy section headers + duplicate keys + reflex=boost.
+        std::fs::write(
+            &set_path,
+            "upscaler_sharpening = 0\nreflex = boost\n[picture]\nframe_generation = 4x\nupscaler_sharpening = 0.3\n[untested]\ndesired_fps = default\n[picture]\nreflex = boost\n",
+        )
+        .unwrap();
+
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let out = std::fs::read_to_string(&set_path).unwrap();
+        assert!(
+            !out.lines().any(|l| l.trim().starts_with('[')),
+            "VODKA settings.ini must contain zero [section] headers:\n{out}"
+        );
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.trim_start().to_ascii_lowercase().starts_with("reflex"))
+                .count(),
+            1,
+            "expected deduplicated single reflex line:\n{out}"
+        );
+        assert!(
+            out.contains("reflex = off"),
+            "DLSS 5 FG must avoid reflex=boost:\n{out}"
+        );
+
+        // DLSS 5 NR-only (dlss5_fg_mult = 0) demotes reflex=boost to reflex=on cleanly.
+        cfg.dlss5_fg_mult = 0;
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let nr_out = std::fs::read_to_string(&set_path).unwrap();
+        assert!(
+            nr_out.contains("reflex = on"),
+            "DLSS 5 NR-only must demote reflex=boost to reflex=on:\n{nr_out}"
+        );
+
+        // set_larp_f10_framegen_off_at must NOT inject [picture] into flat VODKA settings.ini!
+        let flat_path = dir.join("settings_flat.ini");
+        std::fs::write(&flat_path, "frame_generation = 2x\nreflex = on\n").unwrap();
+        set_larp_f10_framegen_off_at(&flat_path).unwrap();
+        let flat_out = std::fs::read_to_string(&flat_path).unwrap();
+        assert!(!flat_out.contains("[picture]"), "{flat_out}");
+        assert!(flat_out.contains("frame_generation = off"), "{flat_out}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

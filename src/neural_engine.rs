@@ -398,20 +398,84 @@ pub struct NeuralParams {
     pub pause_clarity: bool,
 }
 
-/// Returns `(nr_interval, fg_lite)` paced cleanly for DLSS 5 + DLSS-G on <= 18 GiB GPUs
-/// (such as RTX 5060 Ti 16 GB 128-bit) so Tensor cores & VRAM bandwidth don't collapse base FPS.
+/// Returns `(nr_interval, fg_lite)` paced cleanly for DLSS 5 + DLSS-G.
+/// Note: `fg_lite` is strictly opt-in (Preset C Lite trades motion clarity for GPU headroom),
+/// and `nr_interval` is preserved across FG toggles so toggling FG applies live via `FRM1`
+/// without triggering a full worker teardown & cold-start!
 #[inline]
 pub(crate) fn effective_dlss5_fg_pacing(
     nr_interval: u32,
-    fg_mult: u32,
+    _fg_mult: u32,
     fg_lite: bool,
-    vram_mb: u64,
+    _vram_mb: u64,
 ) -> (u32, bool) {
-    let clamped_interval = nr_interval.clamp(1, 3);
-    if fg_mult >= 2 && vram_mb > 0 && vram_mb <= 18_432 {
-        (clamped_interval.max(2), true)
+    (nr_interval.clamp(1, 3), fg_lite)
+}
+
+#[inline]
+pub(crate) fn is_low_base_fps_for_fg(eff_fg: u32, measured_source_fps: f32) -> bool {
+    eff_fg >= 2 && measured_source_fps >= 5.0 && measured_source_fps < 35.0
+}
+
+/// Clamps the active DLSS-G multiplier to the largest factor `2..=req` that stays within the
+/// display refresh envelope (`measured_source_fps * mult <= display_hz * 1.03`), preventing
+/// `FgPresenter` DWM VBlank stalls and 3-slot `fg-starvation` drops.
+#[inline]
+pub fn clamp_fg_mult_for_display(
+    requested_fg: u32,
+    measured_source_fps: f32,
+    display_hz: u32,
+) -> u32 {
+    if requested_fg < 2 {
+        return 0;
+    }
+    let req = requested_fg.clamp(2, 6);
+    if display_hz < 48 || measured_source_fps < 18.0 {
+        return req;
+    }
+    let limit = (display_hz as f32) * 1.03;
+    for m in (2..=req).rev() {
+        if measured_source_fps * (m as f32) <= limit {
+            return m;
+        }
+    }
+    2
+}
+
+/// Computes the automatic host-game FPS cap when DLSS 5 FG is active and the user has no explicit
+/// game FPS limit (`user_fps_cap == 0`), keeping ~10% GPU headroom for DLSS 5 NR + NVOFA + DLSS-G
+/// and preventing `source_fps * fg_mult` from exceeding the monitor refresh rate.
+#[inline]
+pub fn compute_game_headroom_fps_cap(
+    user_fps_cap: u32,
+    requested_fg: u32,
+    display_hz: u32,
+    vram_mb: u32,
+) -> u32 {
+    if user_fps_cap > 0 || requested_fg < 2 {
+        return 0;
+    }
+    let fg = requested_fg.clamp(2, 6);
+    let eff_hz = if display_hz >= 48 { display_hz } else { 144 };
+    let mut cap = eff_hz.saturating_sub(3) / fg;
+    // On <= 18 GiB GPUs (e.g. RTX 5060 Ti 16 GB 128-bit) with high-Hz panels (240-300 Hz),
+    // also bound interior/menu spikes so the game never hits 99% GPU utilization and starves NGX.
+    if vram_mb > 0 && vram_mb <= 18_432 {
+        let headroom_ceiling = if fg >= 3 { 72 } else { 90 };
+        cap = cap.min(headroom_ceiling);
+    }
+    cap.max(28)
+}
+
+/// Returns the effective `FramePacer` input cap: `0` whenever a poll was non-fresh (so stale polls
+/// NEVER sleep a full 16.67 ms cap slot) OR when DLSS-G FG >= 2x is active (letting DDA's natural
+/// frame arrival pace DWM waitable `FgPresent` directly).
+#[inline]
+pub fn effective_pacer_cap_fps(input_cap: u32, eff_fg: u32, out_fresh: bool) -> u32 {
+    if !out_fresh || eff_fg >= 2 {
+        0
     } else {
-        (clamped_interval, fg_lite)
+        input_cap
     }
 }
 
@@ -458,7 +522,6 @@ impl NeuralParams {
         self.capture_mode != other.capture_mode
             || self.nr_interval != other.nr_interval
             || self.stabilizer != other.stabilizer
-            || self.hdr_mode != other.hdr_mode
             || self.arch_spoof != other.arch_spoof
             || hdr_changed
     }
@@ -623,6 +686,7 @@ pub struct NeuralEngineSnapshot {
     pub work_w: u32,
     pub work_h: u32,
     pub frames_processed: u64,
+    pub low_base_fps_warning: bool,
     pub last_status: String,
 }
 
@@ -635,6 +699,11 @@ static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
 static GPU_NEEDS_ARCH_SPOOF: AtomicBool = AtomicBool::new(false);
 static GPU_NON_NVIDIA: AtomicBool = AtomicBool::new(false);
 static GPU_VRAM_MB: AtomicU32 = AtomicU32::new(0);
+static LIVE_DISPLAY_HZ: AtomicU32 = AtomicU32::new(0);
+static USER_FPS_CAP: AtomicU32 = AtomicU32::new(0);
+static DLSS5_AUTO_GAME_CAP: AtomicU32 = AtomicU32::new(0);
+static DLSS5_WAITING_FOR_FRAME: AtomicBool = AtomicBool::new(false);
+static HOST_PRESENT_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
@@ -648,6 +717,7 @@ static LIVE_FULL_H: AtomicU32 = AtomicU32::new(0);
 static LIVE_WORK_W: AtomicU32 = AtomicU32::new(0);
 static LIVE_WORK_H: AtomicU32 = AtomicU32::new(0);
 static FRAMES_PROCESSED: AtomicU64 = AtomicU64::new(0);
+static LOW_BASE_FPS_FOR_FG: AtomicBool = AtomicBool::new(false);
 static RUNTIME_ACTIVE_FOR_CLARITY: AtomicBool = AtomicBool::new(false);
 
 struct SharedCtl {
@@ -669,6 +739,39 @@ fn ctl() -> &'static (Mutex<SharedCtl>, Condvar) {
             Condvar::new(),
         )
     })
+}
+
+fn host_present_wake() -> &'static (Mutex<u64>, Condvar) {
+    HOST_PRESENT_WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+/// Signals `supervisor_loop` immediately after `vodka.exe` / `larp.exe` finishes `SwapChain::Present()`
+/// so DDA capture re-polls without waiting out a coarse timer interval.
+#[inline]
+pub fn notify_host_present() {
+    if !DLSS5_WAITING_FOR_FRAME.load(Ordering::Acquire) {
+        return;
+    }
+    let (lock, cv) = host_present_wake();
+    if let Ok(mut seq) = lock.lock() {
+        *seq = seq.wrapping_add(1);
+    }
+    cv.notify_all();
+}
+
+/// Records the monitor's native refresh rate (`Hz`) and user FPS cap (`0` = Uncapped) so DLSS 5 FG
+/// can compute the host headroom cap cleanly.
+pub fn report_host_pacing_hints(display_hz: u32, user_fps_cap: u32) {
+    if display_hz >= 48 {
+        LIVE_DISPLAY_HZ.store(display_hz, Ordering::Relaxed);
+    }
+    USER_FPS_CAP.store(user_fps_cap, Ordering::Relaxed);
+}
+
+/// Returns the active automatic host-game FPS headroom cap when DLSS 5 FG is running (`0` = none).
+#[inline]
+pub fn active_auto_game_fps_cap() -> u32 {
+    DLSS5_AUTO_GAME_CAP.load(Ordering::Acquire)
 }
 
 fn set_status_text(msg: impl Into<String>) {
@@ -824,6 +927,9 @@ pub fn report_gpu_arch(hw: &HardwareProfile) {
     let need = hw.needs_dlss5_arch_spoof();
     let prev = GPU_NEEDS_ARCH_SPOOF.swap(need, Ordering::AcqRel);
     let prev_vram = GPU_VRAM_MB.swap(hw.vram_mb, Ordering::AcqRel);
+    if hw.display_hz >= 48 {
+        LIVE_DISPLAY_HZ.store(hw.display_hz, Ordering::Relaxed);
+    }
     if prev != need || prev_nv != non_nv || prev_vram != hw.vram_mb {
         ctl().1.notify_all();
     }
@@ -864,6 +970,7 @@ pub fn snapshot() -> NeuralEngineSnapshot {
         work_w: LIVE_WORK_W.load(Ordering::Relaxed),
         work_h: LIVE_WORK_H.load(Ordering::Relaxed),
         frames_processed: FRAMES_PROCESSED.load(Ordering::Relaxed),
+        low_base_fps_warning: LOW_BASE_FPS_FOR_FG.load(Ordering::Relaxed),
         last_status,
     }
 }
@@ -896,6 +1003,8 @@ pub fn update_config(cfg: &BoostConfig) {
 pub fn shutdown() {
     STOP_REQUESTED.store(true, Ordering::Release);
     RUNTIME_ACTIVE_FOR_CLARITY.store(false, Ordering::Release);
+    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
+    notify_host_present();
     ctl().1.notify_all();
 }
 
@@ -936,12 +1045,16 @@ mod win_impl {
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
     const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
     const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
+    const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+    const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
@@ -1098,7 +1211,120 @@ mod win_impl {
         fn ResumeThread(h_thread: HANDLE) -> u32;
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+        fn CreateWaitableTimerExW(
+            lp_timer_attributes: *const c_void,
+            lp_timer_name: *const u16,
+            dw_flags: u32,
+            dw_desired_access: u32,
+        ) -> HANDLE;
+        fn SetWaitableTimer(
+            h_timer: HANDLE,
+            lp_due_time: *const i64,
+            l_period: i32,
+            pfn_completion_routine: *const c_void,
+            lp_arg_to_completion_routine: *const c_void,
+            f_resume: i32,
+        ) -> i32;
         fn GetLastError() -> u32;
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
+    }
+
+    struct MmTimer1msGuard(bool);
+    impl MmTimer1msGuard {
+        fn acquire() -> Self {
+            Self(unsafe { timeBeginPeriod(1) == 0 })
+        }
+    }
+    impl Drop for MmTimer1msGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
+    }
+
+    /// Reusable high-resolution Windows waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+    /// with a brief spin-tail so DLSS-G's 4–8 ms present windows never hit 15.6 ms sleep jitter.
+    pub(super) struct HiResTimer(HANDLE);
+    impl HiResTimer {
+        pub(super) fn new() -> Self {
+            unsafe {
+                let h = CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS,
+                );
+                if !h.is_null() {
+                    return Self(h);
+                }
+                let h2 = CreateWaitableTimerExW(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CREATE_WAITABLE_TIMER_MANUAL_RESET,
+                    TIMER_ALL_ACCESS,
+                );
+                Self(h2)
+            }
+        }
+
+        pub(super) fn sleep_until(&self, deadline: Instant) {
+            const SPIN_TAIL: Duration = Duration::from_micros(1_200);
+            loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    return;
+                }
+                let rem = deadline - now;
+                if rem <= SPIN_TAIL || self.0.is_null() {
+                    if rem > Duration::from_millis(2) && self.0.is_null() {
+                        std::thread::sleep(rem - Duration::from_millis(2));
+                    }
+                    while Instant::now() < deadline {
+                        std::hint::spin_loop();
+                    }
+                    return;
+                }
+                let wait_dur = rem - SPIN_TAIL;
+                // Negative 100-ns units indicate relative wait duration for SetWaitableTimer.
+                let due_100ns = -((wait_dur.as_nanos() / 100).max(1) as i64);
+                let ok = unsafe {
+                    SetWaitableTimer(
+                        self.0,
+                        &due_100ns,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    ) != 0
+                };
+                if ok {
+                    let ms = (wait_dur.as_millis() as u32).saturating_add(4);
+                    unsafe {
+                        let _ = WaitForSingleObject(self.0, ms);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+    impl Drop for HiResTimer {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
     }
 
     #[link(name = "dwmapi")]
@@ -1436,12 +1662,13 @@ mod win_impl {
         }
     }
 
-    /// Drift-resistant monotonic input frame pacer (exact port of NeuralScreen `app/pacing.py`).
-    /// Never attempts catch-up bursts after a slow frame so DLSS-G's `FgPresenter` receives a
-    /// clean, even cadence.
+    /// Drift-resistant monotonic input frame pacer backed by `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`
+    /// + spin-tail. Only runs on fresh frames (`OUT_STATUS_FRESH`) and is bypassed while DLSS-G FG is ON
+    /// so `FgPresenter` stays phase-locked to real game `Present()` arrival without sleep quantization.
     struct FramePacer {
         deadline: Option<Instant>,
         fps: u32,
+        timer: HiResTimer,
     }
 
     impl FramePacer {
@@ -1449,6 +1676,7 @@ mod win_impl {
             Self {
                 deadline: None,
                 fps: 0,
+                timer: HiResTimer::new(),
             }
         }
 
@@ -1477,13 +1705,33 @@ mod win_impl {
                     frame_started + interval
                 }
             };
-            if let Some(delay) = dl.checked_duration_since(now)
-                && !delay.is_zero()
-            {
-                std::thread::sleep(delay);
+            if dl > now {
+                self.timer.sleep_until(dl);
             }
             self.deadline = Some(dl + interval);
         }
+    }
+
+    /// Waits for a host `SwapChain::Present()` signal (up to 1.2 ms on DDA or 3 ms on WGC) when a
+    /// capture poll returned a non-fresh duplicate frame, keeping DDA phase-aligned with zero 16.7 ms stalls.
+    fn wait_non_fresh_poll(using_dda: bool, fg_active: bool) {
+        let timeout = if fg_active {
+            if using_dda {
+                Duration::from_micros(900)
+            } else {
+                Duration::from_millis(3)
+            }
+        } else if using_dda {
+            Duration::from_micros(1200)
+        } else {
+            Duration::from_millis(4)
+        };
+        DLSS5_WAITING_FOR_FRAME.store(true, Ordering::Release);
+        let (lock, cv) = host_present_wake();
+        if let Ok(g) = lock.lock() {
+            let _ = cv.wait_timeout(g, timeout);
+        }
+        DLSS5_WAITING_FOR_FRAME.store(false, Ordering::Release);
     }
 
     struct GraySection {
@@ -1721,12 +1969,13 @@ mod win_impl {
         }
     }
 
-    /// Queries the true hardware physical resolution and virtual-desktop origin of `device_name`
-    /// (or the primary display when `device_name` is null) via `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`.
+    /// Queries the true hardware physical resolution, virtual-desktop origin, and refresh rate
+    /// (`dmDisplayFrequency`) of `device_name` (or the primary display when `device_name` is null)
+    /// via `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)`.
     /// Always returns physical pixels regardless of Windows Display Scaling (125% / 150% / 175% / 200%).
     pub(super) fn query_physical_display_mode(
         device_name: *const u16,
-    ) -> Option<((i32, i32), (u32, u32))> {
+    ) -> Option<((i32, i32), (u32, u32), u32)> {
         unsafe {
             let mut dm: DEVMODEW = std::mem::zeroed();
             dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
@@ -1739,7 +1988,11 @@ mod win_impl {
                 return None;
             }
             let pos = dm.Anonymous1.Anonymous2.dmPosition;
-            Some(((pos.x, pos.y), (w, h)))
+            let hz = dm.dmDisplayFrequency;
+            if hz >= 48 {
+                LIVE_DISPLAY_HZ.store(hz, Ordering::Relaxed);
+            }
+            Some(((pos.x, pos.y), (w, h), hz))
         }
     }
 
@@ -1796,7 +2049,8 @@ mod win_impl {
 
             // Prefer EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) for true physical pixels & origin
             // (100% immune to DPI virtualization on 125% / 150% / 175% / 200% displays).
-            if let Some((phys_origin, phys_size)) = query_physical_display_mode(mi.szDevice.as_ptr())
+            if let Some((phys_origin, phys_size, _hz)) =
+                query_physical_display_mode(mi.szDevice.as_ptr())
             {
                 return (phys_origin, Some(phys_size), (!name.is_empty()).then_some(name));
             }
@@ -1886,9 +2140,16 @@ mod win_impl {
 
             // Note: Do NOT pass game HWND in NS_HUD_HWND — nvngx.dll hides the overlay below
             // NS_HUD_HWND in Z-order (it is intended only for an external control-panel window).
+            let fg_active = params.fg_mult >= 2;
             let mut env_overrides: Vec<(&str, Option<String>)> = vec![
                 ("NS_GPU", Some("0".into())),
-                ("NS_GPU_PRIORITY", Some("normal".into())),
+                // Under Windows 11 HAGS + uncapped foreground DX12, FG workers need above_normal
+                // GPU scheduling (coupled with our automatic game-side headroom cap!) so `FgPresenter`
+                // CopyResource fence waits never spike to 200-650 ms.
+                (
+                    "NS_GPU_PRIORITY",
+                    Some(if fg_active { "above_normal" } else { "normal" }.into()),
+                ),
                 ("NS_MOTION_BACKEND", Some("nvofa".into())),
                 ("NS_NR_SMALL", Some(if nr_small { "1" } else { "0" }.into())),
                 ("NS_NR_RESIDUAL", Some("1".into())),
@@ -1914,12 +2175,17 @@ mod win_impl {
 
             // Spawn with PROC_THREAD_ATTRIBUTE_HANDLE_LIST so nvngx.dll ONLY inherits our 3 pipes
             // and NEVER inherits larp.exe's redirected logs\play.log handle!
+            let spawn_flags = if fg_active {
+                CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
+            } else {
+                CREATE_NO_WINDOW
+            };
             let (mut child, mut stdin, stdout, stderr) = IsolatedChild::spawn(
                 &exe,
                 "--live",
                 runtime_dir,
                 &env_overrides,
-                CREATE_NO_WINDOW,
+                spawn_flags,
                 true,
             )
             .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
@@ -2228,14 +2494,17 @@ mod win_impl {
         pub fn step_frame(
             &mut self,
             params: &NeuralParams,
+            measured_source_fps: f32,
             reset: bool,
-        ) -> Result<VideoResultHeader, String> {
+        ) -> Result<(VideoResultHeader, u32), String> {
             // Hard live interlock: if Larp native F10 Frame Gen is ON, force DLSS 5 FG OFF (0)
             // instantaneously while keeping DLSS 5 Neural Rendering active with zero conflict!
-            let eff_fg = effective_dlss5_fg_mult(
+            let eff_fg_base = effective_dlss5_fg_mult(
                 params.fg_mult,
                 crate::injector::active_framegen_multiplier(),
             );
+            let hz = LIVE_DISPLAY_HZ.load(Ordering::Relaxed);
+            let eff_fg = clamp_fg_mult_for_display(eff_fg_base, measured_source_fps, hz);
             let flags = build_frame_flags(
                 false,
                 params.split_pct,
@@ -2278,7 +2547,7 @@ mod win_impl {
                             FG_FPS_X10.store(0, Ordering::Relaxed);
                             FG_LIVE_MULT.store(0, Ordering::Relaxed);
                         }
-                        return Ok(out);
+                        return Ok((out, eff_fg));
                     }
                     Ok(WorkerReply::Ack(_)) => continue,
                     Ok(WorkerReply::Eof) => return Err("Worker exited unexpectedly".into()),
@@ -2390,6 +2659,7 @@ mod win_impl {
         NR_FPS_X10.store(0, Ordering::Relaxed);
         FG_FPS_X10.store(0, Ordering::Relaxed);
         FG_LIVE_MULT.store(0, Ordering::Relaxed);
+        LOW_BASE_FPS_FOR_FG.store(false, Ordering::Release);
         RUNTIME_ACTIVE_FOR_CLARITY.store(false, Ordering::Release);
     }
 
@@ -2622,19 +2892,22 @@ mod win_impl {
             ));
 
             let mut pacer = FramePacer::new();
+            let _mm_timer_guard = MmTimer1msGuard::acquire();
             let mut fps_win_start = Instant::now();
             let mut fps_win_frames = 0u32;
+            let mut measured_source_fps = 0.0f32;
             let mut unfocused_since: Option<Instant> = None;
             let mut pending_resize: Option<((i32, i32), (u32, u32), Instant)> = None;
             let mut last_size_poll = Instant::now();
+            let mut last_power_reassert = Instant::now();
             let mut rnsz_debouncer = RnszDebouncer::new();
             let mut rnsz_invalid_logged = false;
             let mut force_reset = true;
-            let mut loop_iter = 0u32;
 
             // Hot loop: runs completely off Present thread with drift-resistant pacing!
             loop {
                 if STOP_REQUESTED.load(Ordering::Acquire) {
+                    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     sess.close_gracefully();
                     clear_live_metrics(EnginePhase::Off);
                     return;
@@ -2642,6 +2915,7 @@ mod win_impl {
 
                 let cur = desired_snapshot();
                 if !cur.enabled {
+                    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     sess.close_gracefully();
                     clear_live_metrics(EnginePhase::Off);
                     set_status_text("Off");
@@ -2746,6 +3020,7 @@ mod win_impl {
                     is_larp_foreground_and_visible(hwnd, sess.child.pid());
                 if is_minimized {
                     unfocused_since = None;
+                    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     if sess.overlay_open || sess.capture_active {
                         sess.suspend_for_idle();
                         pacer.reset();
@@ -2753,6 +3028,7 @@ mod win_impl {
                     ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
                     NR_FPS_X10.store(0, Ordering::Relaxed);
                     FG_FPS_X10.store(0, Ordering::Relaxed);
+                    LOW_BASE_FPS_FOR_FG.store(false, Ordering::Relaxed);
                     set_status_text("Minimized (Paused — 0% GPU, instant resume)");
                     std::thread::sleep(Duration::from_millis(60));
                     continue;
@@ -2764,6 +3040,7 @@ mod win_impl {
                     } else {
                         let since = *unfocused_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= Duration::from_millis(OVERLAY_UNFOCUSED_SUSPEND_MS) {
+                            DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                             if sess.overlay_open || sess.capture_active {
                                 sess.suspend_for_idle();
                                 pacer.reset();
@@ -2771,6 +3048,7 @@ mod win_impl {
                             ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
                             NR_FPS_X10.store(0, Ordering::Relaxed);
                             FG_FPS_X10.store(0, Ordering::Relaxed);
+                            LOW_BASE_FPS_FOR_FG.store(false, Ordering::Relaxed);
                             set_status_text("Alt-Tabbed (Paused — 0% GPU, instant resume)");
                             std::thread::sleep(Duration::from_millis(60));
                             continue;
@@ -2848,37 +3126,77 @@ mod win_impl {
                     }
                 }
 
-                // Periodically re-assert Anti-EcoQoS so Windows 11 never demotes the worker.
-                loop_iter = loop_iter.wrapping_add(1);
-                if loop_iter % 30 == 0 {
+                // Keep host-game headroom cap synchronized when DLSS 5 FG is active so an uncapped
+                // foreground DX12 game leaves ~10% GPU headroom for NR + NVOFA + DLSS-G and stays
+                // inside the monitor's refresh envelope.
+                let larp_fg_live = crate::injector::active_framegen_multiplier();
+                let requested_eff_fg = effective_dlss5_fg_mult(cur.fg_mult, larp_fg_live);
+                let auto_cap = compute_game_headroom_fps_cap(
+                    USER_FPS_CAP.load(Ordering::Relaxed),
+                    requested_eff_fg,
+                    LIVE_DISPLAY_HZ.load(Ordering::Relaxed),
+                    GPU_VRAM_MB.load(Ordering::Relaxed),
+                );
+                DLSS5_AUTO_GAME_CAP.store(auto_cap, Ordering::Release);
+
+                // Periodically re-assert Anti-EcoQoS by wall-clock elapsed time (every 10s), never
+                // by raw iteration count which spikes when polling tightly on static/paused frames.
+                if last_power_reassert.elapsed() >= Duration::from_secs(10) {
+                    last_power_reassert = Instant::now();
                     sess.reassert_worker_power();
                 }
 
                 let loop_start = Instant::now();
-                match sess.step_frame(&cur, force_reset) {
-                    Ok(out) => {
+                match sess.step_frame(&cur, measured_source_fps, force_reset) {
+                    Ok((out, eff_fg)) => {
                         force_reset = false;
                         FRAMES_PROCESSED.fetch_add(1, Ordering::Relaxed);
-                        if (out.ok & OUT_STATUS_FRESH) != 0 {
+                        let fresh = (out.ok & OUT_STATUS_FRESH) != 0;
+                        if fresh {
                             fps_win_frames += 1;
-                        } else {
-                            // Still/duplicate frame: brief yield (1ms DDA, 4ms WGC) avoids cadence jitter.
-                            let idle_ms = if sess.using_dda { 1 } else { 4 };
-                            std::thread::sleep(Duration::from_millis(idle_ms));
+                        }
+                        if eff_fg < 2 {
+                            LOW_BASE_FPS_FOR_FG.store(false, Ordering::Relaxed);
                         }
                         let dt = fps_win_start.elapsed().as_secs_f32();
                         if dt >= 0.75 {
                             let fps = (fps_win_frames as f32) / dt;
+                            measured_source_fps = fps;
                             NR_FPS_X10.store(
                                 (fps * 10.0).round().clamp(0.0, 9999.0) as u32,
                                 Ordering::Relaxed,
                             );
+                            let low_base = is_low_base_fps_for_fg(eff_fg, fps);
+                            let prev_low = LOW_BASE_FPS_FOR_FG.swap(low_base, Ordering::Release);
+                            if low_base != prev_low {
+                                let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+                                if low_base {
+                                    set_status_text(format!(
+                                        "LOW BASE FPS ({:.1} < 35) — Use Native F10 FG + NR-Only!",
+                                        fps
+                                    ));
+                                } else {
+                                    set_status_text(format!(
+                                        "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                                        sess.full_w, sess.full_h, sess.work_w, sess.work_h, tag
+                                    ));
+                                }
+                            }
                             fps_win_start = Instant::now();
                             fps_win_frames = 0;
                         }
-                        pacer.wait(cur.input_cap, loop_start);
+                        let eff_pacer_cap = effective_pacer_cap_fps(cur.input_cap, eff_fg, fresh);
+                        if eff_pacer_cap > 0 {
+                            pacer.wait(eff_pacer_cap, loop_start);
+                        } else {
+                            pacer.reset();
+                            if !fresh {
+                                wait_non_fresh_poll(sess.using_dda, eff_fg >= 2);
+                            }
+                        }
                     }
                     Err(err) => {
+                        DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                         crate::config::append_boost_log(&format!("[DLSS5] Stream error: {err}"));
                         if is_vodka && !sess.using_dda && sess_started_at.elapsed() < Duration::from_secs(15) {
                             wgc_fallback_to_dda = true;
@@ -3064,7 +3382,7 @@ mod tests {
     #[test]
     fn dpi_awareness_and_physical_monitor_mode_return_valid_pixels() {
         let _ = win_impl::enable_thread_per_monitor_dpi_v2();
-        let (_origin, (w, h)) = win_impl::query_physical_display_mode(std::ptr::null())
+        let (_origin, (w, h), _hz) = win_impl::query_physical_display_mode(std::ptr::null())
             .expect("EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS) must return primary display mode");
         assert!(w >= 640 && h >= 480, "unexpected physical display size: {w}x{h}");
     }
@@ -3191,11 +3509,48 @@ mod tests {
     }
 
     #[test]
-    fn dlss5_fg_pacing_lifts_interval_and_lite_for_16gb_gpus() {
-        assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 16_050), (2, true));
-        assert_eq!(effective_dlss5_fg_pacing(3, 4, false, 16_384), (3, true));
+    fn dlss5_fg_pacing_preserves_interval_keeps_lite_opt_in_and_avoids_restart_on_fg_toggle() {
+        // Preserves nr_interval & opts out of Preset C Lite unless explicitly requested so FG stays crisp!
+        assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 16_050), (1, false));
+        assert_eq!(effective_dlss5_fg_pacing(3, 4, false, 16_384), (3, false));
+        assert_eq!(effective_dlss5_fg_pacing(1, 2, true, 16_050), (1, true));
         assert_eq!(effective_dlss5_fg_pacing(1, 0, false, 16_050), (1, false));
         assert_eq!(effective_dlss5_fg_pacing(1, 2, false, 24_576), (1, false));
+
+        // Low base FPS guard flags DLSS 5 FG when real source cadence falls under 35 FPS.
+        assert!(!is_low_base_fps_for_fg(0, 18.0));
+        assert!(!is_low_base_fps_for_fg(2, 0.0));
+        assert!(is_low_base_fps_for_fg(2, 18.5));
+        assert!(is_low_base_fps_for_fg(3, 34.9));
+        assert!(!is_low_base_fps_for_fg(2, 35.0));
+
+        // Non-fresh polls NEVER call FramePacer; FG>=2x bypasses FramePacer so DDA drives FgPresent.
+        assert_eq!(effective_pacer_cap_fps(60, 0, true), 60);
+        assert_eq!(effective_pacer_cap_fps(60, 0, false), 0);
+        assert_eq!(effective_pacer_cap_fps(60, 2, true), 0);
+        assert_eq!(effective_pacer_cap_fps(60, 3, false), 0);
+
+        // Refresh-rate clamping keeps source_fps * mult <= display_hz * 1.03!
+        assert_eq!(clamp_fg_mult_for_display(4, 55.0, 144), 2);
+        assert_eq!(clamp_fg_mult_for_display(3, 45.0, 144), 3);
+        assert_eq!(clamp_fg_mult_for_display(4, 70.0, 300), 4);
+        assert_eq!(clamp_fg_mult_for_display(0, 60.0, 144), 0);
+
+        // Automatic game-side headroom cap when user fps_cap==0:
+        assert_eq!(compute_game_headroom_fps_cap(60, 3, 144, 16_050), 0);
+        assert_eq!(compute_game_headroom_fps_cap(0, 0, 144, 16_050), 0);
+        assert_eq!(compute_game_headroom_fps_cap(0, 2, 144, 16_050), 70);
+        assert_eq!(compute_game_headroom_fps_cap(0, 3, 144, 16_050), 47);
+        assert_eq!(compute_game_headroom_fps_cap(0, 3, 300, 16_050), 72);
+        assert_eq!(compute_game_headroom_fps_cap(0, 3, 300, 24_576), 99);
+
+        // Toggling HDR Mode under WGC (both want_hdr==false -> hdr_changed=false) must NOT trigger restart.
+        let mut a = NeuralParams::from_config(&BoostConfig::default());
+        let mut b = a.clone();
+        a.hdr_mode = Dlss5HdrMode::Auto;
+        b.hdr_mode = Dlss5HdrMode::ForceHdr10;
+        assert!(!b.needs_worker_restart(&a, false));
+        assert!(b.needs_worker_restart(&a, true));
     }
 
     #[test]

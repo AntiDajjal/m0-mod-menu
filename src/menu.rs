@@ -1886,8 +1886,19 @@ impl BoostMenuState {
                     wake_dlss5 = true;
                     save_auto = true;
                     let on = self.cfg.dlss5_enabled;
+                    if on && (self.hw.vram_mb == 0 || self.hw.vram_mb <= 18_432) {
+                        self.cfg.vodka_ray_reconstruction = false;
+                        self.cfg.vodka_async_compute = false;
+                        sync_vodka_settings = true;
+                    }
+                    let async_live = on
+                        && std::env::var("LARP_ASYNC_COMPUTE")
+                            .ok()
+                            .is_some_and(|v| v.trim() == "1");
                     self.push_toast(
-                        if on {
+                        if on && async_live {
+                            "DLSS 5 STARTING (RR/Async Compute set OFF — restart game once if stuttering!)"
+                        } else if on {
                             "DLSS 5 Neural Engine STARTING — DDA 10-bit FP16 + Anti-EcoQoS!"
                         } else {
                             "DLSS 5 Neural Engine STOPPED"
@@ -1900,14 +1911,14 @@ impl BoostMenuState {
                 if delta != 0 {
                     return DeferredIo::None;
                 }
-                // Exact 1:1 match to classic smooth external NeuralScreen (Faithful + Natural Style + Full Quality 3x FG)
+                // Exact 1:1 match to classic smooth external NeuralScreen (Faithful + Natural Style + Full Quality 2x FG)
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
-                self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 2;
+                self.cfg.dlss5_work_scale_pct = 75;
+                self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
                 let is_legacy_nv_no_dlssg = self.hw.is_nvidia
                     && matches!(
@@ -1924,6 +1935,9 @@ impl BoostMenuState {
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
+                self.cfg.vodka_ray_reconstruction = false;
+                self.cfg.vodka_async_compute = false;
+                sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
                 if is_legacy_nv_no_dlssg {
@@ -1933,11 +1947,11 @@ impl BoostMenuState {
                     );
                 } else if let Some(f10_fg) = larp_fg_lock {
                     self.push_toast(
-                        format!("Classic Smooth NR active (DLSS 5 FG locked OFF while Larp {f10_fg}x FG is ON — zero conflict!)"),
+                        format!("Classic Smooth NR active (DLSS 5 FG locked OFF while Larp {f10_fg}x FG is ON!)"),
                         true,
                     );
                 } else {
-                    self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + 60 Cap + 2nd-Frame NR + 2x FG!)", true);
+                    self.push_toast("Classic Smooth ACTIVE (DDA 10-bit + Every-Frame NR + Headroom 2x FG!)", true);
                 }
             }
             ItemAction::ApplyDlss5Balanced => {
@@ -1954,8 +1968,8 @@ impl BoostMenuState {
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Natural);
-                self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 2;
+                self.cfg.dlss5_work_scale_pct = 75;
+                self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
                     0
@@ -1966,6 +1980,9 @@ impl BoostMenuState {
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
+                self.cfg.vodka_ray_reconstruction = false;
+                self.cfg.vodka_async_compute = false;
+                sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
                 if is_legacy_nv_no_dlssg {
@@ -1979,7 +1996,7 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
-                    self.push_toast("DLSS 5 Natural + 2x FG active (DDA 10-bit + 60 Cap + 2nd-Frame NR!)", true);
+                    self.push_toast("DLSS 5 Natural + 2x FG active (DDA 10-bit + Every-Frame NR + Headroom FG!)", true);
                 }
             }
             ItemAction::ApplyDlss5MaxFps => {
@@ -1992,14 +2009,17 @@ impl BoostMenuState {
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
-                self.cfg.dlss5_work_scale_pct = 65;
-                self.cfg.dlss5_nr_interval = 2;
+                self.cfg.dlss5_work_scale_pct = 75;
+                self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = 0;
                 self.cfg.dlss5_fg_lite = false;
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
+                self.cfg.vodka_ray_reconstruction = false;
+                self.cfg.vodka_async_compute = false;
+                sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
                 self.push_toast("DLSS 5 NR-Only active (DDA 10-bit + 60 Cap — zero double-FG with F10!)", true);
@@ -2019,7 +2039,7 @@ impl BoostMenuState {
                 self.cfg.dlss5_input_cap = 60;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Cinematic);
                 self.cfg.dlss5_work_scale_pct = 75;
-                self.cfg.dlss5_nr_interval = 2;
+                self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
                 self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
                     0
@@ -2030,6 +2050,9 @@ impl BoostMenuState {
                 self.cfg.dlss5_split_pct = 0;
                 self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
                 self.cfg.dlss5_pause_clarity = true;
+                self.cfg.vodka_ray_reconstruction = false;
+                self.cfg.vodka_async_compute = false;
+                sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
                 if is_legacy_nv_no_dlssg {
@@ -2180,14 +2203,15 @@ impl BoostMenuState {
                         false,
                     );
                 } else {
+                    let prev_fg = self.cfg.dlss5_fg_mult;
                     let d = if delta == 0 { 1 } else { delta };
                     let vals = [0u32, 2, 3, 4, 5, 6];
                     let pos = vals
                         .iter()
-                        .position(|&v| v == self.cfg.dlss5_fg_mult)
+                        .position(|&v| v == prev_fg)
                         .unwrap_or(0) as i32;
-                    self.cfg.dlss5_fg_mult =
-                        vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                    let next_fg = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                    self.cfg.dlss5_fg_mult = next_fg;
                     wake_dlss5 = true;
                     save_auto = true;
                     let is_legacy_nv_no_dlssg = self.hw.is_nvidia
@@ -2195,11 +2219,32 @@ impl BoostMenuState {
                             self.hw.gpu_arch,
                             crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                         );
-                    if self.cfg.dlss5_fg_mult >= 2 && is_legacy_nv_no_dlssg {
+                    if next_fg >= 2 && is_legacy_nv_no_dlssg {
                         self.push_toast(
                             "RTX 30/20 note: DLSS-G requires RTX 40/50 OFA — keep Off & use F10 FSR FG!",
                             false,
                         );
+                    } else if prev_fg < 2 && next_fg >= 2 {
+                        let mut scaled_down = false;
+                        if self.hw.vram_mb == 0 || self.hw.vram_mb <= 18_432 {
+                            self.cfg.vodka_ray_reconstruction = false;
+                            self.cfg.vodka_async_compute = false;
+                            sync_vodka_settings = true;
+                            let target_scale = 75u32;
+                            if self.cfg.dlss5_work_scale_pct > target_scale {
+                                self.cfg.dlss5_work_scale_pct = target_scale;
+                                scaled_down = true;
+                            }
+                        }
+                        if scaled_down {
+                            self.push_toast(
+                                format!(
+                                    "DLSS 5 {next_fg}x FG ON — auto-tuned Work Scale to {}% + game headroom cap for smooth pacing!",
+                                    self.cfg.dlss5_work_scale_pct
+                                ),
+                                true,
+                            );
+                        }
                     }
                 }
             }
@@ -3444,7 +3489,6 @@ impl BoostMenuState {
                         | SubmenuId::TrainerPeds
                         | SubmenuId::TrainerGoofyHub
                         | SubmenuId::TrainerChaosRoulette
-                        | SubmenuId::TrainerWardrobeHub
                         | SubmenuId::TrainerEquippedParts
                         | SubmenuId::TrainerBodyStudio
                 ) {
@@ -4202,6 +4246,7 @@ impl BoostMenuState {
                         crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
                     );
                 let legacy_fg_warn = is_legacy_nv_no_dlssg && c.dlss5_fg_mult >= 2 && !fg_locked;
+                let low_base_fps_warn = ns.low_base_fps_warning && c.dlss5_fg_mult >= 2 && !fg_locked;
                 let status_val = if !ns.runtime_found {
                     "ADD-ON REQUIRED".to_owned()
                 } else {
@@ -4238,6 +4283,8 @@ impl BoostMenuState {
                     format!("Larp {}x FG ON (NS FG Locked)", f10_fg)
                 } else if legacy_fg_warn {
                     "RTX 30/20: Set NS FG Off".into()
+                } else if low_base_fps_warn {
+                    format!("LOW BASE {:.0} FPS (<35) — Use F10 FG!", ns.nr_fps)
                 } else if is_legacy_nv_no_dlssg {
                     "NR Ready (Use F10 FSR FG)".into()
                 } else {
@@ -4395,8 +4442,12 @@ impl BoostMenuState {
                             c.dlss5_stabilizer,
                             ItemAction::ToggleDlss5Stabilizer,
                             ApplyMode::LiveInstant,
-                            "Recommended ON — cuts shimmer by ~45%",
-                            "Stabilizes neural deltas without delaying native pixels.",
+                            if c.dlss5_fg_mult >= 2 {
+                                "ON cuts shimmer; toggle OFF if FG trails or ghosts"
+                            } else {
+                                "Recommended ON — cuts shimmer by ~45%"
+                            },
+                            "Stabilizes neural residuals via NVOFA (`NS_STAB`); disable if stacking with FG looks soft.",
                         ),
                     ],
                     // Tab 1: Boost & Frame Gen
@@ -4405,16 +4456,20 @@ impl BoostMenuState {
                         MenuItem::status(
                             "Frame Gen Sync",
                             f10_status_txt,
-                            !fg_conflict && !legacy_fg_warn,
+                            !fg_conflict && !legacy_fg_warn && !low_base_fps_warn,
                             if fg_locked {
                                 "Clean — DLSS 5 FG auto-locked OFF while Larp F10 FG is active"
                             } else if legacy_fg_warn {
                                 "Requires RTX 40/50 hardware — keep NS FG Off on RTX 30/20"
+                            } else if low_base_fps_warn {
+                                "LOW BASE FPS (<35) — Use Native Streamline F10 FG + DLSS 5 NR-Only!"
                             } else {
                                 "Clean — Larp F10 Frame Gen is OFF (DLSS 5 FG unlocked)"
                             },
                             if fg_locked {
                                 "Larp's native HUD-free F10 Frame Generation is active, so built-in DLSS 5 FG is hard-locked OFF to guarantee zero double-FG conflict or blurry pacing."
+                            } else if low_base_fps_warn {
+                                "Base framerate is below 35 FPS. Desktop-capture DLSS-G lacks real depth/motion vectors and will ghost/blur here — turn DLSS 5 FG Off (NR-Only) and use native Streamline F10 FG instead."
                             } else if is_legacy_nv_no_dlssg {
                                 "RTX 30/20 supports DLSS 5 Neural Rendering (set Work Scale 55-65% Boost) — keep NS DLSS-G Off and use Larp F10 FSR FG if needed."
                             } else {
@@ -4435,14 +4490,16 @@ impl BoostMenuState {
                             "Input Frame Cap",
                             if c.dlss5_input_cap == 0 {
                                 "Uncapped".into()
+                            } else if c.dlss5_fg_mult >= 2 {
+                                format!("{} FPS (Bypassed by FG)", c.dlss5_input_cap)
                             } else {
                                 format!("{} FPS", c.dlss5_input_cap)
                             },
                             frac_of_u32(c.dlss5_input_cap, &[0, 30, 45, 60, 90, 120]),
                             ItemAction::CycleDlss5InputCap,
                             ApplyMode::LiveInstant,
-                            "Recommended: 60 FPS for steady DLSS-G pacing",
-                            "Monotonic frame pacer prevents GPU starvation and catch-up bursts.",
+                            "NR-Only input cap (automatically bypassed when DLSS 5 FG is ON)",
+                            "When FG is active, DDA drives FgPresenter directly while M0's automatic game headroom cap preserves GPU headroom.",
                         ),
                         MenuItem::slider(
                             "Work Scale",
@@ -4454,7 +4511,7 @@ impl BoostMenuState {
                             frac_of_u32(c.dlss5_work_scale_pct, &[50, 55, 65, 75, 85, 100]),
                             ItemAction::CycleDlss5WorkScale,
                             ApplyMode::LiveInstant,
-                            "65% Boost = 2x faster NR with full 1440p sharpness",
+                            "75% Boost = crisp NR + fast cadence (65% for max FPS)",
                             "Adds the neural delta onto your native frame so UI stays 1:1 sharp.",
                         ),
                         MenuItem::segmented(
@@ -4474,6 +4531,8 @@ impl BoostMenuState {
                                 "Locked — turn Larp F10 Frame Gen OFF to unlock DLSS 5 FG"
                             } else if legacy_fg_warn {
                                 "Requires RTX 40/50 hardware — set Off on RTX 30/20 (use F10 FSR FG)"
+                            } else if low_base_fps_warn {
+                                "LOW BASE FPS (<35) — Switch to Off (NR-Only) + Native F10 FG!"
                             } else if is_legacy_nv_no_dlssg {
                                 "RTX 40/50 only — clean OFF on RTX 30/20 (pair NR with F10 FSR FG)"
                             } else {
@@ -4481,6 +4540,8 @@ impl BoostMenuState {
                             },
                             if fg_locked {
                                 "Hard-locked OFF while Larp's native F10 Frame Gen is active so double frame generation can never conflict or smear motion. Turn Larp F10 Frame Gen OFF first to unlock."
+                            } else if low_base_fps_warn {
+                                "Real FPS is under 35 FPS; external DLSS-G uses flat 0.5 depth & coarse NVOFA motion, which smears fast pans. Set this Off and use Native Streamline F10 FG for sharpest motion!"
                             } else if is_legacy_nv_no_dlssg {
                                 "DLSS-G requires RTX 40/50 Optical Flow hardware. Keep Off on RTX 30/20 (DLSS 5 NR still works with 55-65% Work Scale!)."
                             } else {
@@ -4494,10 +4555,12 @@ impl BoostMenuState {
                             ApplyMode::LiveInstant,
                             if fg_locked {
                                 "Locked while Larp F10 Frame Gen is active"
+                            } else if c.dlss5_fg_lite {
+                                "ON = Preset C Lite (trades motion clarity for GPU headroom)"
                             } else {
-                                "Recommended OFF for Full Quality DLSS-G"
+                                "Recommended OFF — Full Quality DLSS-G (sharpest motion)"
                             },
-                            "OFF gives cleaner motion; ON uses lighter Preset C blending.",
+                            "Opt-in only: Preset C Lite relaxes blending for GPU headroom at the cost of extra ghosting/blur.",
                         ),
                         ];
                         if fg_locked {
@@ -4579,14 +4642,14 @@ impl BoostMenuState {
                             ItemAction::ApplyDlss5PostNrFg,
                             ApplyMode::LiveInstant,
                             if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                                "DDA 10-bit + 60 Cap + Faithful + 2x FG (turn F10 FG OFF)"
+                                "DDA 10-bit + 75% NR + Faithful + 2x FG (turn F10 FG OFF)"
                             } else {
-                                "DDA 10-bit + 60 Cap + Faithful + 2nd-Frame NR + 2x FG"
+                                "DDA 10-bit + 75% Every-Frame NR + Faithful + 2x FG"
                             },
                             if is_legacy_nv_no_dlssg {
                                 "Applies DDA 10-bit + 60 Cap + Faithful NR (auto-keeps DLSS-G Off on RTX 30/20)."
                             } else {
-                                "Balanced NeuralScreen tuning with 2x FG & 2nd-Frame NR. Keep Larp F10 Frame Gen OFF."
+                                "Balanced NeuralScreen tuning with Every-Frame 75% NR & Full-Quality 2x FG. Keep F10 FG OFF."
                             },
                         ),
                         MenuItem::action_btn(
@@ -4594,22 +4657,22 @@ impl BoostMenuState {
                             ItemAction::ApplyDlss5Balanced,
                             ApplyMode::LiveInstant,
                             if !is_legacy_nv_no_dlssg && f10_fg >= 2 {
-                                "Stronger Natural look + DDA 10-bit + 2x FG (turn F10 FG OFF)"
+                                "Stronger Natural look + 75% NR + 2x FG (turn F10 FG OFF)"
                             } else {
-                                "Stronger Natural look + DDA 10-bit + 2x FG"
+                                "Stronger Natural look + DDA 10-bit + 75% NR + 2x FG"
                             },
                             if is_legacy_nv_no_dlssg {
-                                "Full 100% Natural relighting with 65% Boost (auto-keeps DLSS-G Off on RTX 30/20)."
+                                "Full 100% Natural relighting with 75% Boost (auto-keeps DLSS-G Off on RTX 30/20)."
                             } else {
-                                "Full 100% Natural relighting with 65% Boost & 2x FG. Keep Larp F10 Frame Gen OFF."
+                                "Full 100% Natural relighting with 75% Every-Frame NR & 2x FG. Keep F10 FG OFF."
                             },
                         ),
                         MenuItem::action_btn(
                             "NR Only (Keep F10 FG)",
                             ItemAction::ApplyDlss5MaxFps,
                             ApplyMode::LiveInstant,
-                            "Pairs cleanly with Larp v1.2.4 F10 2x-6x MFG",
-                            "DDA 10-bit + Faithful relighting with Built-In DLSS 5 FG off.",
+                            "Sharpest option: pairs DLSS 5 NR with Native Streamline F10 FG",
+                            "DDA 10-bit + 75% Every-Frame relighting with DLSS 5 FG off — uses native engine depth & motion vectors.",
                         ),
                         MenuItem::action_btn(
                             "Cinema HDR (75% + 2x)",
