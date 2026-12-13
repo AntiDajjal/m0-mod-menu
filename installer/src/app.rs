@@ -1690,11 +1690,14 @@ mod win_gui {
                 }
             });
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
+            st.dlss5_update_required = norm.as_deref().is_some_and(ops::is_dlss5_update_required);
             st.fsr_latest_ready = norm.as_deref().is_some_and(ops::is_fsr_latest_installed);
+            st.fsr_update_required = norm.as_deref().is_some_and(ops::is_fsr_update_required);
             st.amdnr_launcher_ready = norm
                 .as_deref()
                 .and_then(ops::amdnr_launcher_path)
                 .is_some();
+            st.amdnr_update_required = norm.as_deref().is_some_and(ops::is_amdnr_update_required);
             st.amd_nr_backend = norm
                 .as_deref()
                 .map(ops::detect_amd_nr_backend)
@@ -2070,19 +2073,17 @@ mod win_gui {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    let next = if !st.hw.is_nvidia && preset == ops::PresetChoice::Dlss5Neural {
-                        ops::PresetChoice::SmartBalanced
-                    } else {
-                        preset
-                    };
+                    let next = preset.clamp_for_hw(&st.hw);
                     st.selected_preset = next;
                     st.preset_dirty = true;
+                    let pname = next.display_name(&st.hw);
+                    let psum = next.display_summary(&st.hw);
                     st.push_log(
                         LogSeverity::Info,
                         format!(
                             "Preset selected: {} — {} (Recommended: {}). Click 'Apply Preset' or 'INSTALL / UPDATE'.",
-                            next.name(),
-                            next.summary(),
+                            pname,
+                            psum,
                             next.preferred_launcher_hint(),
                         ),
                     );
@@ -2100,12 +2101,14 @@ mod win_gui {
                     st.capturing_slot = 0;
                     st.selected_preset = next;
                     st.preset_dirty = true;
+                    let pname = next.display_name(&st.hw);
+                    let psum = next.display_summary(&st.hw);
                     st.push_log(
                         LogSeverity::Info,
                         format!(
                             "Preset selected: {} — {}. Click 'Apply' or 'INSTALL / UPDATE'.",
-                            next.name(),
-                            next.summary(),
+                            pname,
+                            psum,
                         ),
                     );
                 });
@@ -2119,12 +2122,14 @@ mod win_gui {
                     let next = st.selected_preset.step_for_hw(delta, &st.hw);
                     st.selected_preset = next;
                     st.preset_dirty = true;
+                    let pname = next.display_name(&st.hw);
+                    let psum = next.display_summary(&st.hw);
                     st.push_log(
                         LogSeverity::Info,
                         format!(
                             "Preset selected: {} — {} (Recommended: {}). Click 'Apply' or 'INSTALL / UPDATE'.",
-                            next.name(),
-                            next.summary(),
+                            pname,
+                            psum,
                             next.preferred_launcher_hint(),
                         ),
                     );
@@ -2148,7 +2153,10 @@ mod win_gui {
                             let mut st = ctx.ui.borrow_mut();
                             st.preset_dirty = false;
                             st.keys_dirty = false;
-                            let banner = format!("✓ Applied preset: {}", st.selected_preset.name());
+                            let banner = format!(
+                                "✓ Applied preset: {}",
+                                st.selected_preset.display_name(&st.hw)
+                            );
                             st.status_banner =
                                 Some((banner, true, Instant::now() + Duration::from_secs(5)));
                             for l in lines {
@@ -2433,13 +2441,24 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnDlss5 | HitId::BtnInstallFsr => {
-                let (busy, larp_str, is_nvidia) = with_app(|ctx| {
+                let (busy, larp_str, is_nvidia, fsr_ready, fsr_upd, amdnr_upd) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    (st.download.active, st.larp_path_text.clone(), st.hw.is_nvidia)
+                    (
+                        st.download.active,
+                        st.larp_path_text.clone(),
+                        st.hw.is_nvidia,
+                        st.fsr_latest_ready,
+                        st.fsr_update_required,
+                        st.amdnr_update_required,
+                    )
                 })
-                .unwrap_or((true, String::new(), true));
+                .unwrap_or((true, String::new(), true, false, false, false));
                 if busy {
+                    return;
+                }
+                if hit == HitId::BtnDlss5 && !is_nvidia && fsr_ready && !fsr_upd && amdnr_upd {
+                    handle_click(hwnd, HitId::BtnInstallAmdnr);
                     return;
                 }
                 let want_fsr = hit == HitId::BtnInstallFsr || !is_nvidia;
@@ -3720,7 +3739,7 @@ mod win_gui {
                                     "✓ AMDNR Launcher ready!"
                                 }
                                 _ => {
-                                    "✓ DLSS 5 Neural Runtime v2.7.0 installed & SHA-256 verified!"
+                                    "✓ DLSS 5 Neural Runtime v2.7.1 installed & SHA-256 verified!"
                                 }
                             };
                             st.status_banner =

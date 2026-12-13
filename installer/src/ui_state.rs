@@ -271,8 +271,11 @@ pub struct LauncherState {
     pub already_installed: bool,
     pub optiscaler_detected: Option<String>,
     pub dlss5_ready: bool,
+    pub dlss5_update_required: bool,
     pub fsr_latest_ready: bool,
+    pub fsr_update_required: bool,
     pub amdnr_launcher_ready: bool,
+    pub amdnr_update_required: bool,
     pub amd_nr_backend: m0_mod_menu::amd_support::AmdNeuralBackend,
     pub open_vk: u32,
     pub trainer_vk: u32,
@@ -423,15 +426,25 @@ impl LauncherState {
         };
         let dlss5_ready = !standalone_only
             && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
+        let dlss5_update_required = !standalone_only
+            && initial_dir
+                .as_deref()
+                .is_some_and(ops::is_dlss5_update_required);
         let fsr_latest_ready = !standalone_only
             && initial_dir
                 .as_deref()
                 .is_some_and(ops::is_fsr_latest_installed);
+        let fsr_update_required = !standalone_only
+            && initial_dir.as_deref().is_some_and(ops::is_fsr_update_required);
         let amdnr_launcher_ready = !standalone_only
             && initial_dir
                 .as_deref()
                 .and_then(ops::amdnr_launcher_path)
                 .is_some();
+        let amdnr_update_required = !standalone_only
+            && initial_dir
+                .as_deref()
+                .is_some_and(ops::is_amdnr_update_required);
         let amd_nr_backend = if standalone_only {
             m0_mod_menu::amd_support::AmdNeuralBackend::None
         } else {
@@ -456,8 +469,11 @@ impl LauncherState {
             already_installed,
             optiscaler_detected,
             dlss5_ready,
+            dlss5_update_required,
             fsr_latest_ready,
+            fsr_update_required,
             amdnr_launcher_ready,
+            amdnr_update_required,
             amd_nr_backend,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,

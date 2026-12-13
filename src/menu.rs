@@ -364,6 +364,7 @@ pub enum ItemAction {
     ApplyDlss5PostNrFg,
     ApplyDlss5CinemaHdr,
     ApplyDlss5LowVramSafe,
+    ApplyDlss5CascadeBalanced,
     CycleDlss5CaptureMode,
     CycleDlss5InputCap,
     CycleDlss5Profile,
@@ -387,6 +388,16 @@ pub enum ItemAction {
     CycleDlss5ColourStrength,
     ToggleDlss5SkinProtection,
     ToggleDlss5PresrSpatialComp,
+    CycleDlss5NrPreset,
+    ToggleDlss5PhaseProfiler,
+    CycleDlss5LensExposure,
+    CycleDlss5LensContrast,
+    CycleDlss5LensSaturation,
+    CycleDlss5LensWarmth,
+    CycleDlss5LensTint,
+    CycleDlss5StabStrength,
+    ToggleDlss5GpuWaitCapture,
+    ToggleDlss5FgUiProtect,
 
     // Live OS Governor
     ToggleGovernor,
@@ -923,6 +934,9 @@ impl BoostMenuState {
             self.rebuild_items();
         } else {
             self.sync_vehicle_preview();
+            if self.cfg.dlss5_enabled {
+                neural_engine::trigger_scene_reset();
+            }
         }
         self.dirty_ui = true;
     }
@@ -931,6 +945,9 @@ impl BoostMenuState {
         if self.open && self.submenu.is_trainer() {
             self.open = false;
             self.sync_vehicle_preview();
+            if self.cfg.dlss5_enabled {
+                neural_engine::trigger_scene_reset();
+            }
             self.dirty_ui = true;
             return;
         }
@@ -1420,6 +1437,54 @@ impl BoostMenuState {
                 let v = pick_u32(&[0, 25, 50, 75]);
                 if self.cfg.dlss5_split_pct != v {
                     self.cfg.dlss5_split_pct = v;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LensExposure => {
+                let v = (((f * 20.0).round() as i32) as f32 * 0.05 - 0.50).clamp(-0.50, 0.50);
+                if (self.cfg.dlss5_lens_exposure - v).abs() > 0.005 {
+                    self.cfg.dlss5_lens_exposure = (v * 100.0).round() / 100.0;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LensContrast => {
+                let v = (0.50 + ((f * 20.0).round() as i32) as f32 * 0.05).clamp(0.50, 1.50);
+                if (self.cfg.dlss5_lens_contrast - v).abs() > 0.005 {
+                    self.cfg.dlss5_lens_contrast = (v * 100.0).round() / 100.0;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LensSaturation => {
+                let v = (((f * 30.0).round() as i32) as f32 * 0.05).clamp(0.00, 1.50);
+                if (self.cfg.dlss5_lens_saturation - v).abs() > 0.005 {
+                    self.cfg.dlss5_lens_saturation = (v * 100.0).round() / 100.0;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LensWarmth => {
+                let v = (((f * 20.0).round() as i32) as f32 * 0.05 - 0.50).clamp(-0.50, 0.50);
+                if (self.cfg.dlss5_lens_warmth - v).abs() > 0.005 {
+                    self.cfg.dlss5_lens_warmth = (v * 100.0).round() / 100.0;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5LensTint => {
+                let v = (((f * 20.0).round() as i32) as f32 * 0.05 - 0.50).clamp(-0.50, 0.50);
+                if (self.cfg.dlss5_lens_tint - v).abs() > 0.005 {
+                    self.cfg.dlss5_lens_tint = (v * 100.0).round() / 100.0;
+                    wake_dlss5 = true;
+                    changed = true;
+                }
+            }
+            ItemAction::CycleDlss5StabStrength => {
+                let v = ((f * 20.0).round() as u32 * 5).min(100);
+                if self.cfg.dlss5_stab_strength_pct != v {
+                    self.cfg.dlss5_stab_strength_pct = v;
                     wake_dlss5 = true;
                     changed = true;
                 }
@@ -1937,6 +2002,11 @@ impl BoostMenuState {
                         self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
                         sync_vodka_settings = true;
                     }
+                    if self.cfg.dlss5_pause_clarity
+                        && self.cfg.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas
+                    {
+                        sync_vodka_settings = true;
+                    }
                     let restart_env_needed = on
                         && (std::env::var("LARP_ASYNC_COMPUTE")
                             .ok()
@@ -2171,6 +2241,51 @@ impl BoostMenuState {
                 save_auto = true;
                 self.push_toast(
                     "DLSS 5 Low VRAM (16 GB Safe) active: 55% + 2x Interval + 1x Pass + NS_STAB Off + FG Off",
+                    true,
+                );
+            }
+            ItemAction::ApplyDlss5CascadeBalanced => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                let is_legacy_nv_no_dlssg = self.hw.is_nvidia
+                    && matches!(
+                        self.hw.gpu_arch,
+                        crate::config::GpuArch::NvidiaAmpere | crate::config::GpuArch::NvidiaTuring
+                    );
+                let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
+                let locked_12g = self.hw.vram_mb > 0 && self.hw.vram_mb <= 12_288;
+                self.cfg.dlss5_enabled = true;
+                self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
+                self.cfg.dlss5_input_cap = 60;
+                self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::CascadeBalanced);
+                self.cfg.dlss5_nr_interval = 1;
+                self.cfg.dlss5_nr_passes = if locked_12g { 1 } else { 2 };
+                self.cfg.dlss5_stabilizer = true;
+                self.cfg.dlss5_fg_mult = if is_legacy_nv_no_dlssg || larp_fg_lock.is_some() {
+                    0
+                } else {
+                    2
+                };
+                self.cfg.dlss5_fg_lite = false;
+                self.cfg.dlss5_split_pct = 0;
+                self.cfg.dlss5_hdr_mode = crate::config::Dlss5HdrMode::Auto;
+                self.cfg.dlss5_pause_clarity = true;
+                self.cfg.vodka_ray_reconstruction = false;
+                self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
+                sync_vodka_settings = true;
+                wake_dlss5 = true;
+                save_auto = true;
+                self.push_toast(
+                    if locked_12g {
+                        "DLSS 5 Cascade Balanced active (1x Pass <=12GB Safe + Damped Structure)"
+                    } else {
+                        "DLSS 5 Cascade Balanced active (2x Pass + Damped 0.55 Structure + 1.00x Color)"
+                    },
                     true,
                 );
             }
@@ -2433,6 +2548,11 @@ impl BoostMenuState {
             }
             ItemAction::ToggleDlss5PauseClarity => {
                 self.cfg.dlss5_pause_clarity = !self.cfg.dlss5_pause_clarity;
+                if self.cfg.dlss5_enabled
+                    && self.cfg.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas
+                {
+                    sync_vodka_settings = true;
+                }
                 wake_dlss5 = true;
                 save_auto = true;
             }
@@ -2477,6 +2597,69 @@ impl BoostMenuState {
                     ),
                     true,
                 );
+            }
+            ItemAction::CycleDlss5NrPreset => {
+                let d = if delta == 0 { 1 } else { delta };
+                self.cfg.dlss5_nr_preset = self.cfg.dlss5_nr_preset.next(d);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDlss5PhaseProfiler => {
+                self.cfg.dlss5_phase_profiler = !self.cfg.dlss5_phase_profiler;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LensExposure => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = ((self.cfg.dlss5_lens_exposure + d as f32 * 0.05) * 100.0).round() / 100.0;
+                self.cfg.dlss5_lens_exposure = next.clamp(-0.50, 0.50);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LensContrast => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = ((self.cfg.dlss5_lens_contrast + d as f32 * 0.05) * 100.0).round() / 100.0;
+                self.cfg.dlss5_lens_contrast = next.clamp(0.50, 1.50);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LensSaturation => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = ((self.cfg.dlss5_lens_saturation + d as f32 * 0.05) * 100.0).round() / 100.0;
+                self.cfg.dlss5_lens_saturation = next.clamp(0.00, 1.50);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LensWarmth => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = ((self.cfg.dlss5_lens_warmth + d as f32 * 0.05) * 100.0).round() / 100.0;
+                self.cfg.dlss5_lens_warmth = next.clamp(-0.50, 0.50);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5LensTint => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = ((self.cfg.dlss5_lens_tint + d as f32 * 0.05) * 100.0).round() / 100.0;
+                self.cfg.dlss5_lens_tint = next.clamp(-0.50, 0.50);
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::CycleDlss5StabStrength => {
+                let d = if delta == 0 { 1 } else { delta };
+                let next = (self.cfg.dlss5_stab_strength_pct as i32 + d * 5).clamp(0, 100) as u32;
+                self.cfg.dlss5_stab_strength_pct = next;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDlss5GpuWaitCapture => {
+                self.cfg.dlss5_gpu_wait_capture = !self.cfg.dlss5_gpu_wait_capture;
+                wake_dlss5 = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleDlss5FgUiProtect => {
+                self.cfg.dlss5_fg_ui_protect = !self.cfg.dlss5_fg_ui_protect;
+                wake_dlss5 = true;
+                save_auto = true;
             }
 
             // --- Live OS Governor ---
@@ -4644,10 +4827,10 @@ impl BoostMenuState {
                             "Look Profile",
                             c.dlss5_profile.name(),
                             prof_idx,
-                            4,
+                            5,
                             ItemAction::CycleDlss5Profile,
                             ApplyMode::LiveInstant,
-                            "Faithful (subtle), Natural, Cinematic, Overdrive",
+                            "Faithful, Natural, Cinematic, Overdrive, Cascade Balanced",
                             "Sets calibrated Style, Intensity, Tone, Structure, and Skin live.",
                         ),
                         MenuItem::segmented(
@@ -4742,6 +4925,16 @@ impl BoostMenuState {
                                 "Single NR pass — lowest VRAM & fastest frame pacing"
                             },
                             "Controls serial NR cascade passes (1..=3). Passes 2-3 keep LocalTone=0 for strong detail with zero exposure blowout.",
+                        ),
+                        MenuItem::segmented(
+                            "NR Model Preset",
+                            c.dlss5_nr_preset.name(),
+                            c.dlss5_nr_preset as usize,
+                            3,
+                            ItemAction::CycleDlss5NrPreset,
+                            ApplyMode::LiveInstant,
+                            "Preset B (FP8) speeds up NR 310.9.16.0 cascades; Auto picks default",
+                            "Controls NS_NR_PRESET / OptiScaler ModelPreset & Pass2/Pass3Preset (A Original vs B FP8).",
                         ),
                         MenuItem::toggle(
                             "Temporal Stabilizer",
@@ -4896,6 +5089,14 @@ impl BoostMenuState {
                             },
                             "Opt-in only: Preset C Lite relaxes blending for GPU headroom at the cost of extra ghosting/blur.",
                         ),
+                        MenuItem::toggle(
+                            "FG HUD Protection",
+                            !fg_locked && c.dlss5_fg_ui_protect,
+                            ItemAction::ToggleDlss5FgUiProtect,
+                            ApplyMode::LiveInstant,
+                            "Opt-in: copies real bottom-left minimap pixels into generated FG frames",
+                            "Off by default to prevent rectangular cutout artifacts over the scene. When ON, sends the minimap UIRC region to NeuralScreen v2.7.1 without covering the center crosshair.",
+                        ),
                         ];
                         if fg_locked {
                             tab1.push(MenuItem::action_btn(
@@ -4970,19 +5171,78 @@ impl BoostMenuState {
                             c.dlss5_pause_clarity,
                             ItemAction::ToggleDlss5PauseClarity,
                             ApplyMode::LiveInstant,
-                            "Recommended ON — avoids double post-processing",
-                            "Pauses HLSL Clarity while DLSS 5 runs and restores it when off.",
+                            "Recommended ON — avoids double post-processing & pauses RCAS",
+                            "Pauses HLSL Clarity and VODKA RCAS while DLSS 5 runs and restores them when off.",
                         ),
-                        MenuItem::status(
-                            "Engine Status",
-                            status_val,
-                            status_ok && ns.runtime_found,
-                            if ns.runtime_found {
-                                "Active color space & work buffer"
-                            } else {
-                                "Optional external add-on not installed (HLSL Clarity active)"
-                            },
-                            runtime_detail,
+                        MenuItem::slider(
+                            "Stabilizer Strength",
+                            format!("{}%", c.dlss5_stab_strength_pct.min(100)),
+                            (c.dlss5_stab_strength_pct.min(100) as f32 / 100.0).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5StabStrength,
+                            ApplyMode::LiveInstant,
+                            "50-65% = crisp fast movement | 80-100% = max static de-shimmer",
+                            "Controls NS_STAB_STRENGTH inside stabilizer.inl; lower values prevent camera-pan ghosting.",
+                        ),
+                        MenuItem::toggle(
+                            "GPU Capture Wait (DDA)",
+                            c.dlss5_gpu_wait_capture,
+                            ItemAction::ToggleDlss5GpuWaitCapture,
+                            ApplyMode::LiveInstant,
+                            "Recommended ON — GPU fence sync for DDA (zero CPU capture stall)",
+                            "Sets NS_GPU_WAIT_CAPTURE=1 on DDA Display capture to reduce movement-to-photon lag under FG.",
+                        ),
+                        MenuItem::toggle(
+                            "Phase Profiler (NS_PHASE)",
+                            c.dlss5_phase_profiler,
+                            ItemAction::ToggleDlss5PhaseProfiler,
+                            ApplyMode::LiveInstant,
+                            "Enables NS_PHASE=1 GPU stage timing logs for diagnostics",
+                            "Logs per-stage NeuralScreen timings to help diagnose capture, NR, or FG stalls.",
+                        ),
+                        MenuItem::slider(
+                            "Lens Exposure",
+                            format!("{:+.2}", c.dlss5_lens_exposure),
+                            ((c.dlss5_lens_exposure + 0.50) / 1.00).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5LensExposure,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost LENS brightness offset (-0.50 to +0.50)",
+                            "Adjusts scene exposure inside NeuralScreen's post-NR pass live with 0 extra VRAM.",
+                        ),
+                        MenuItem::slider(
+                            "Lens Contrast",
+                            format!("{:.2}x", c.dlss5_lens_contrast),
+                            ((c.dlss5_lens_contrast - 0.50) / 1.00).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5LensContrast,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost LENS contrast curve (0.50x to 1.50x; 1.00x = neutral)",
+                            "Adds clean punch or softens harsh shadows via the LENS wire command.",
+                        ),
+                        MenuItem::slider(
+                            "Lens Saturation",
+                            format!("{:.2}x", c.dlss5_lens_saturation),
+                            (c.dlss5_lens_saturation / 1.50).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5LensSaturation,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost LENS color saturation (0.00x to 1.50x; 1.00x = neutral)",
+                            "Balances Leonida daylight vibrance or neon nightlife saturation live.",
+                        ),
+                        MenuItem::slider(
+                            "Lens Warmth",
+                            format!("{:+.2}", c.dlss5_lens_warmth),
+                            ((c.dlss5_lens_warmth + 0.50) / 1.00).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5LensWarmth,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost LENS temperature (-0.50 cool to +0.50 golden warm)",
+                            "Shifts white-balance warmth live without recompiling HLSL shaders.",
+                        ),
+                        MenuItem::slider(
+                            "Lens Tint",
+                            format!("{:+.2}", c.dlss5_lens_tint),
+                            ((c.dlss5_lens_tint + 0.50) / 1.00).clamp(0.0, 1.0),
+                            ItemAction::CycleDlss5LensTint,
+                            ApplyMode::LiveInstant,
+                            "Zero-cost LENS green-magenta tint (-0.50 to +0.50)",
+                            "Fine-tunes green/magenta color cast live in NeuralScreen's LENS stage.",
                         ),
                     ],
                     // Tab 3: Presets & Quick Reset
@@ -5030,6 +5290,13 @@ impl BoostMenuState {
                             ApplyMode::LiveInstant,
                             "55% Boost + 2x Interval + 1x Pass + NS_STAB Off + FG Off",
                             "Cuts NeuralScreen VRAM & GPU load while keeping Clarity sharpening active on 12-16 GB cards.",
+                        ),
+                        MenuItem::action_btn(
+                            "Cascade Balanced (2x Pass)",
+                            ItemAction::ApplyDlss5CascadeBalanced,
+                            ApplyMode::LiveInstant,
+                            "Natural + 2x Cascade + Damped 0.55 Structure (keeps your Scale)",
+                            "Calibrated 2-pass cascade preset that prevents over-sharpening while maximizing relighting punch.",
                         ),
                         MenuItem::action_btn(
                             "Cinema HDR (Auto + 2x)",
@@ -5915,10 +6182,24 @@ impl BoostMenuState {
                         ),
                         MenuItem::value(
                             "VODKA DLSS Sharpener",
-                            c.vodka_sharpener.name(),
+                            if c.dlss5_enabled
+                                && c.dlss5_pause_clarity
+                                && c.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas
+                            {
+                                "Paused (DLSS 5)"
+                            } else {
+                                c.vodka_sharpener.name()
+                            },
                             ItemAction::CycleVodkaSharpener,
                             ApplyMode::LiveInstant,
-                            "RCAS (anti-ringing denoise, default) vs CAS (micro-contrast)",
+                            if c.dlss5_enabled
+                                && c.dlss5_pause_clarity
+                                && c.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas
+                            {
+                                "RCAS paused while DLSS 5 active"
+                            } else {
+                                "RCAS (anti-ringing denoise, default) vs CAS (micro-contrast)"
+                            },
                             "Syncs VODKA upscaler_sharpener in settings.ini (rcas | cas).",
                         ),
                         MenuItem::value(
@@ -6828,7 +7109,12 @@ mod tests {
 
         // 4. Series X Max RT profile enables Larp native 4x FG on RTX 50 Blackwell -> MUST auto-zero
         //    any saved DLSS 5 FG, lock CycleDlss5FgMult + DLSS 5 presets OFF, and expose 1-click unlock!
-        let mut hw50 = HardwareProfile::default();
+        let mut hw50 = HardwareProfile {
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
         hw50.update_gpu_full(DxgiGpuInfo {
             name: "NVIDIA GeForce RTX 5060 Ti".into(),
             vendor_id: 0x10DE,
@@ -7051,6 +7337,7 @@ mod tests {
             ItemAction::ApplyDlss5Balanced,
             ItemAction::ApplyDlss5MaxFps,
             ItemAction::ApplyDlss5CinemaHdr,
+            ItemAction::ApplyDlss5CascadeBalanced,
         ] {
             let idx = menu
                 .items
@@ -7100,6 +7387,20 @@ mod tests {
         let _ = menu.activate(1);
         assert_eq!(menu.cfg.dlss5_nr_passes, 1);
 
+        // NR Model Preset cycles Auto -> Preset A -> Preset B on Tab 0.
+        let preset_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5NrPreset)
+            .expect("NR Model Preset row on Tab 0");
+        menu.cursor = preset_idx;
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.dlss5_nr_preset, crate::config::Dlss5NrPreset::OriginalA);
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.dlss5_nr_preset, crate::config::Dlss5NrPreset::OptimizedB);
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.dlss5_nr_preset, crate::config::Dlss5NrPreset::Auto);
+
         // Tab 1 exposes Transfer Strength (>100% Overdrive) & Colour Strength and stays <= 12 rows.
         menu.set_dlss5_tab(1);
         assert!(menu.items.len() <= 12, "Tab 1 must stay compact ({})", menu.items.len());
@@ -7112,11 +7413,52 @@ mod tests {
         let _ = menu.activate(1);
         assert_eq!(menu.cfg.dlss5_transfer_strength_pct, 115);
 
-        // Tab 2 exposes Skin Protection & PreSR Spatial Comp and stays <= 12 rows.
+        // Tab 2 exposes Skin Protection, PreSR Spatial Comp, Phase Profiler & 5 LENS sliders (<= 12 rows).
         menu.set_dlss5_tab(2);
         assert!(menu.items.len() <= 12, "Tab 2 must stay compact ({})", menu.items.len());
         assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleDlss5SkinProtection));
         assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleDlss5PresrSpatialComp));
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleDlss5PhaseProfiler));
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleDlss5GpuWaitCapture));
+        let stab_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5StabStrength)
+            .expect("Stabilizer Strength slider on Tab 2");
+        let _ = menu.set_slider_fraction(stab_idx, 0.50);
+        assert_eq!(menu.cfg.dlss5_stab_strength_pct, 50);
+
+        menu.set_dlss5_tab(1);
+        assert!(menu.items.len() <= 12, "Tab 1 must stay compact ({})", menu.items.len());
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleDlss5FgUiProtect));
+        menu.set_dlss5_tab(2);
+        let exp_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5LensExposure)
+            .expect("Lens Exposure slider on Tab 2");
+        let _ = menu.set_slider_fraction(exp_idx, 0.75);
+        assert!((menu.cfg.dlss5_lens_exposure - 0.25).abs() < 0.01);
+        let sat_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleDlss5LensSaturation)
+            .expect("Lens Saturation slider on Tab 2");
+        let _ = menu.set_slider_fraction(sat_idx, 1.0);
+        assert!((menu.cfg.dlss5_lens_saturation - 1.50).abs() < 0.01);
+
+        // Tab 3 Cascade Balanced sets 2x Cascade + damped 0.55 structure cleanly.
+        menu.set_dlss5_tab(3);
+        let cb_idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::ApplyDlss5CascadeBalanced)
+            .expect("Cascade Balanced button on Tab 3");
+        menu.cursor = cb_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.cfg.dlss5_profile, crate::config::Dlss5Profile::CascadeBalanced);
+        assert_eq!(menu.cfg.dlss5_nr_passes, 2);
+        assert_eq!(menu.cfg.dlss5_local_structure_pct, 55);
 
         // 12 GB GPU locks NR Passes to 1x and defaults to 55% Work Scale.
         let mut hw12 = HardwareProfile::default();

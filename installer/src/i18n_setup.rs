@@ -87,6 +87,114 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
     }
 }
 
+/// Resolution-aware localized `PresetChoice` title clamped to `hw.display_res_tier()`.
+pub fn preset_name_for_hw(
+    lang: Language,
+    preset: PresetChoice,
+    hw: &m0_mod_menu::config::HardwareProfile,
+) -> &'static str {
+    let res = preset.effective_res_tier(hw);
+    match lang {
+        Language::English => preset.display_name(hw),
+        Language::Turkish => match (preset, res) {
+            (PresetChoice::MaxFpsSeriesS, 1080) => "Maks FPS (Series S 1080p)",
+            (PresetChoice::MaxFpsSeriesS, _) => "Maks FPS (Series S 1440p)",
+            (PresetChoice::SeriesXBalanced, 1080) => "Series X Dengeli (1080p)",
+            (PresetChoice::SeriesXBalanced, 2160) => "Series X Dengeli (4K 2160p)",
+            (PresetChoice::SeriesXBalanced, _) => "Series X Dengeli (1440p)",
+            (PresetChoice::MaxRtSeriesX2k, 1080) => "Maks RT Series X — 1080p",
+            (PresetChoice::MaxRtSeriesX2k, _) => "Maks RT Series X — 2K",
+            (PresetChoice::MaxRtSeriesS2k, 1080) => "Maks RT Series S — 1080p",
+            (PresetChoice::MaxRtSeriesS2k, _) => "Maks RT Series S — 2K",
+            (PresetChoice::MaxRtSeriesX4k, 1080) => "Maks RT Series X — 1080p",
+            (PresetChoice::MaxRtSeriesX4k, 1440) => "Maks RT Series X — 1440p",
+            (PresetChoice::MaxRtSeriesS4k, 1080) => "Maks RT Series S — 1080p",
+            (PresetChoice::MaxRtSeriesS4k, 1440) => "Maks RT Series S — 1440p",
+            (PresetChoice::MaxVisualsRt, 1080) => "Maks Görsel (Series X 1080p)",
+            (PresetChoice::MaxVisualsRt, 1440) => "Maks Görsel (Series X 1440p)",
+            _ => preset_name(lang, preset),
+        },
+        Language::Chinese => match (preset, res) {
+            (PresetChoice::MaxFpsSeriesS, 1080) => "极限帧率 (Series S 1080p)",
+            (PresetChoice::MaxFpsSeriesS, _) => "极限帧率 (Series S 2K)",
+            (PresetChoice::SeriesXBalanced, 1080) => "Series X 均衡画质 (1080p)",
+            (PresetChoice::SeriesXBalanced, 2160) => "Series X 均衡画质 (4K)",
+            (PresetChoice::SeriesXBalanced, _) => "Series X 均衡画质 (2K)",
+            (PresetChoice::MaxRtSeriesX2k, 1080) => "满光追 Series X — 1080p",
+            (PresetChoice::MaxRtSeriesX2k, _) => "满光追 Series X — 2K",
+            (PresetChoice::MaxRtSeriesS2k, 1080) => "满光追 Series S — 1080p",
+            (PresetChoice::MaxRtSeriesS2k, _) => "满光追 Series S — 2K",
+            (PresetChoice::MaxRtSeriesX4k, 1080) => "满光追 Series X — 1080p",
+            (PresetChoice::MaxRtSeriesX4k, 1440) => "满光追 Series X — 2K",
+            (PresetChoice::MaxRtSeriesS4k, 1080) => "满光追 Series S — 1080p",
+            (PresetChoice::MaxRtSeriesS4k, 1440) => "满光追 Series S — 2K",
+            (PresetChoice::MaxVisualsRt, 1080) => "极致画质 (Series X 1080p)",
+            (PresetChoice::MaxVisualsRt, 1440) => "极致画质 (Series X 2K)",
+            _ => preset_name(lang, preset),
+        },
+    }
+}
+
+/// Resolution-aware localized `PresetChoice` one-line summary clamped to `hw.display_res_tier()`.
+pub fn preset_summary_for_hw(
+    lang: Language,
+    preset: PresetChoice,
+    hw: &m0_mod_menu::config::HardwareProfile,
+) -> &'static str {
+    let res = preset.effective_res_tier(hw);
+    match lang {
+        Language::English => preset.display_summary(hw),
+        Language::Turkish => match (preset, res) {
+            (PresetChoice::MaxFpsSeriesS, 1080) => {
+                "En yüksek FPS ve en düşük VRAM — Series S 1080p + Kalite + 2x FG"
+            }
+            (PresetChoice::SeriesXBalanced, 1080) => {
+                "Net 1080p Series X RT + Kalite + 2x FG + Netlik"
+            }
+            (PresetChoice::SeriesXBalanced, 2160) => {
+                "Net 4K 2160p Series X RT + Kalite + 3x FG + Netlik"
+            }
+            (PresetChoice::MaxRtSeriesX2k, 1080) => {
+                "1080p Series X Tam RT + 2x FG (Ekran çözünürlüğünüzde maks)"
+            }
+            (PresetChoice::MaxRtSeriesS2k, 1080) => {
+                "1080p Series S Maks RT + 2x FG (Daha düşük VRAM/CPU yükü)"
+            }
+            (PresetChoice::MaxVisualsRt, 1080) => {
+                "1080p Series X Ultra Görsel + 2x FG + Netlik keskinleştirme"
+            }
+            (PresetChoice::MaxVisualsRt, 1440) => {
+                "1440p Series X Ultra Görsel + 2x FG + Netlik keskinleştirme"
+            }
+            _ => preset_summary(lang, preset),
+        },
+        Language::Chinese => match (preset, res) {
+            (PresetChoice::MaxFpsSeriesS, 1080) => {
+                "最高帧率与最低显存占用 — Series S 1080p + 质量档 + 2x 帧生成"
+            }
+            (PresetChoice::SeriesXBalanced, 1080) => {
+                "清晰 1080p Series X 光追 + 质量档 + 2x 帧生成 + 锐化清晰"
+            }
+            (PresetChoice::SeriesXBalanced, 2160) => {
+                "清晰 4K Series X 光追 + 质量档 + 3x 帧生成 + 锐化清晰"
+            }
+            (PresetChoice::MaxRtSeriesX2k, 1080) => {
+                "1080p Series X 全光追 + 2x 帧生成 (匹配您的屏幕最高分辨率)"
+            }
+            (PresetChoice::MaxRtSeriesS2k, 1080) => {
+                "1080p Series S 满光追 + 2x 帧生成 (更低显存与 CPU 负载)"
+            }
+            (PresetChoice::MaxVisualsRt, 1080) => {
+                "最高画质 — 1080p Series X 全光追 + 2x 帧生成"
+            }
+            (PresetChoice::MaxVisualsRt, 1440) => {
+                "最高画质 — 2K Series X 全光追 + 2x 帧生成"
+            }
+            _ => preset_summary(lang, preset),
+        },
+    }
+}
+
 pub fn fmt_up_to_date(lang: Language, tag: &str) -> String {
     match lang {
         Language::English => format!("Up to date ({tag})"),
@@ -369,11 +477,11 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Download DLSS 5" => "DLSS 5 İndir",
         "✓ FSR 4.1.2 Ready" => "✓ FSR 4.1.2 Hazır",
         "Download FSR 4.1.2" => "FSR 4.1.2 İndir",
-        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)" => {
-            "✓ DLSS 5 Hazır  •  Resmi perseval-BLR/NeuralScreen v2.7.0 (SHA-256 doğrulandı)"
+        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.1 (SHA-256 verified)" => {
+            "✓ DLSS 5 Hazır  •  Resmi perseval-BLR/NeuralScreen v2.7.1 (SHA-256 doğrulandı)"
         }
-        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 verified (Click to Download)" => {
-            "DLSS 5  •  Resmi perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 doğrulamalı (İndirmek için tıkla)"
+        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.1  •  SHA-256 verified (Click to Download)" => {
+            "DLSS 5  •  Resmi perseval-BLR/NeuralScreen v2.7.1  •  SHA-256 doğrulamalı (İndirmek için tıkla)"
         }
         "✓ FSR 4.1.2 + FG 4.0.2 Ready  •  AMD FidelityFX SDK 2.4.0 (SHA-256 verified)" => {
             "✓ FSR 4.1.2 + FG 4.0.2 Hazır  •  AMD FidelityFX SDK 2.4.0 (SHA-256 doğrulandı)"
@@ -382,12 +490,12 @@ fn tr_turkish(en: &'static str) -> &'static str {
             "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 doğrulamalı) — Kurmak için tıkla"
         }
         "F4-Only" => "Yalnız F4",
-        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)" => {
-            "DLSS 5 Nöral Sürücü  •  Resmi NeuralScreen v2.7.0 (SHA-256 doğrulandı)"
+        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.1 (SHA-256 verified)" => {
+            "DLSS 5 Nöral Sürücü  •  Resmi NeuralScreen v2.7.1 (SHA-256 doğrulandı)"
         }
         "✓ DLSS 5 Installed" => "✓ DLSS 5 Kurulu",
-        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)" => {
-            "DLSS 5 Nöral Sürücü  •  Kurulu Değil (Resmi NeuralScreen v2.7.0, SHA-256)"
+        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.1, SHA-256)" => {
+            "DLSS 5 Nöral Sürücü  •  Kurulu Değil (Resmi NeuralScreen v2.7.1, SHA-256)"
         }
         "↓ Click to Download" => "↓ İndirmek İçin Tıkla",
         "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified" => {
@@ -406,8 +514,8 @@ fn tr_turkish(en: &'static str) -> &'static str {
             "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  Kurulu Değil"
         }
         "↓ Click to Install" => "↓ Kurmak İçin Tıkla",
-        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder." => {
-            "DLSS 5 resmi NeuralScreen v2.7.0'ı indirir (SHA-256 doğrulamalı). Yerel klasör için Shift+Tık."
+        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.1 (SHA-256 verified). Shift+Click to import local folder." => {
+            "DLSS 5 resmi NeuralScreen v2.7.1'i indirir (SHA-256 doğrulamalı). Yerel klasör için Shift+Tık."
         }
         "AMD DLSS 5 detected! Coexists cleanly with M0. See Settings for AMDNR 0.3.5.8 / AMDLSS5 / NeuralHub." => {
             "AMD DLSS 5 algılandı! M0 ile uyumlu çalışır. AMDNR 0.3.5.8 / AMDLSS5 için Ayarlar'a bakın."
@@ -432,14 +540,14 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)..." => {
             "AMD FSR 4.1.2 + FG 4.0.2 İndiriliyor (SDK 2.4.0)..."
         }
-        "Verifying SHA-256 of Official NeuralScreen v2.7.0..." => {
-            "Resmi NeuralScreen v2.7.0 SHA-256 Doğrulanıyor..."
+        "Verifying SHA-256 of Official NeuralScreen v2.7.1..." => {
+            "Resmi NeuralScreen v2.7.1 SHA-256 Doğrulanıyor..."
         }
         "SHA-256 Verified • Extracting 5 Native DLLs..." => {
             "SHA-256 Doğrulandı • 5 Yerel DLL Çıkarılıyor..."
         }
-        "Downloading Official NeuralScreen v2.7.0 (DLSS 5)..." => {
-            "Resmi NeuralScreen v2.7.0 (DLSS 5) İndiriliyor..."
+        "Downloading Official NeuralScreen v2.7.1 (DLSS 5)..." => {
+            "Resmi NeuralScreen v2.7.1 (DLSS 5) İndiriliyor..."
         }
         "Atomic Swap  •  Relaunching Updated M0 Setup..." => {
             "Atomik Değişim  •  Güncel M0 Setup Yeniden Başlatılıyor..."
@@ -453,13 +561,32 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\" => {
             "SHA-256 Doğrulandı  •  Larp\\bin\\fsr\\ içine kuruluyor"
         }
-        "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0" => {
-            "Sabit SHA-256 Kontrolü  •  perseval-BLR/NeuralScreen v2.7.0"
+        "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.1" => {
+            "Sabit SHA-256 Kontrolü  •  perseval-BLR/NeuralScreen v2.7.1"
         }
         "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\" => {
             "SHA-256 + CRC-32 Doğrulandı  •  Larp\\M0ModMenu\\neural\\ içine kuruluyor"
         }
         "Connecting to GitHub CDN..." => "GitHub CDN'e bağlanılıyor...",
+        "↑ Update Required" => "↑ Güncelleme Gerekli",
+        "UPDATE REQ" => "GÜNCELLE",
+        "↑ Update FSR 4.1.2" => "↑ FSR 4.1.2 Güncelle",
+        "↑ Update AMDNR" => "↑ AMDNR Güncelle",
+        "DLSS 5 Neural Runtime  •  Update Required (v2.7.1 available, SHA-256)" => {
+            "DLSS 5 Neural Runtime  •  Güncelleme Gerekli (v2.7.1 hazır, SHA-256)"
+        }
+        "DLSS 5 Neural • v2.7.1 update available • Click Dashboard bar" => {
+            "DLSS 5 Neural • v2.7.1 güncellemesi mevcut • Ana Panelden güncelleyin"
+        }
+        "AMD FSR 4.1.2 + AMDNR  •  Update Required (Click to Update)" => {
+            "AMD FSR 4.1.2 + AMDNR  •  Güncelleme Gerekli (Güncellemek için tıklayın)"
+        }
+        "AMD FSR < 2.4.0  •  Update Required (FSR 4.1.2 + FG 4.0.2 available)" => {
+            "AMD FSR < 2.4.0  •  Güncelleme Gerekli (FSR 4.1.2 + FG 4.0.2 mevcut)"
+        }
+        "AMDNR Launcher Update Required  •  Click to Update" => {
+            "AMDNR Başlatıcı Güncellemesi Gerekli  •  Güncellemek için tıklayın"
+        }
 
         // Standalone / Trainer-Only Tab
         "Standalone Universal Injector" => "Bağımsız Evrensel Enjektör",
@@ -774,11 +901,11 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Download DLSS 5" => "下载 DLSS 5",
         "✓ FSR 4.1.2 Ready" => "✓ FSR 4.1.2 已就绪",
         "Download FSR 4.1.2" => "下载 FSR 4.1.2",
-        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)" => {
-            "✓ DLSS 5 已就绪  •  官方 perseval-BLR/NeuralScreen v2.7.0 (SHA-256 已校验)"
+        "✓ DLSS 5 Ready  •  Official perseval-BLR/NeuralScreen v2.7.1 (SHA-256 verified)" => {
+            "✓ DLSS 5 已就绪  •  官方 perseval-BLR/NeuralScreen v2.7.1 (SHA-256 已校验)"
         }
-        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 verified (Click to Download)" => {
-            "DLSS 5  •  官方 perseval-BLR/NeuralScreen v2.7.0  •  SHA-256 校验 (点击下载)"
+        "DLSS 5  •  Official perseval-BLR/NeuralScreen v2.7.1  •  SHA-256 verified (Click to Download)" => {
+            "DLSS 5  •  官方 perseval-BLR/NeuralScreen v2.7.1  •  SHA-256 校验 (点击下载)"
         }
         "✓ FSR 4.1.2 + FG 4.0.2 Ready  •  AMD FidelityFX SDK 2.4.0 (SHA-256 verified)" => {
             "✓ FSR 4.1.2 + FG 4.0.2 已就绪  •  AMD FidelityFX SDK 2.4.0 (SHA-256 已校验)"
@@ -787,12 +914,12 @@ fn tr_chinese(en: &'static str) -> &'static str {
             "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256 校验) — 点击安装"
         }
         "F4-Only" => "仅 F4 模式",
-        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)" => {
-            "DLSS 5 神经网络运行库  •  官方 NeuralScreen v2.7.0 (SHA-256 已校验)"
+        "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.1 (SHA-256 verified)" => {
+            "DLSS 5 神经网络运行库  •  官方 NeuralScreen v2.7.1 (SHA-256 已校验)"
         }
         "✓ DLSS 5 Installed" => "✓ DLSS 5 已安装",
-        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)" => {
-            "DLSS 5 神经网络运行库  •  尚未安装 (官方 NeuralScreen v2.7.0, SHA-256)"
+        "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.1, SHA-256)" => {
+            "DLSS 5 神经网络运行库  •  尚未安装 (官方 NeuralScreen v2.7.1, SHA-256)"
         }
         "↓ Click to Download" => "↓ 点击下载",
         "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified" => {
@@ -811,8 +938,8 @@ fn tr_chinese(en: &'static str) -> &'static str {
             "AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0, SHA-256)  •  尚未安装"
         }
         "↓ Click to Install" => "↓ 点击安装",
-        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified). Shift+Click to import local folder." => {
-            "DLSS 5 直接拉取官方 NeuralScreen v2.7.0 (SHA-256 校验)。按住 Shift 点击可导入本地目录。"
+        "DLSS 5 streams official perseval-BLR/NeuralScreen v2.7.1 (SHA-256 verified). Shift+Click to import local folder." => {
+            "DLSS 5 直接拉取官方 NeuralScreen v2.7.1 (SHA-256 校验)。按住 Shift 点击可导入本地目录。"
         }
         "AMD DLSS 5 detected! Coexists cleanly with M0. See Settings for AMDNR 0.3.5.8 / AMDLSS5 / NeuralHub." => {
             "已检测到 AMD DLSS 5！可与 M0 完美共存，前往「设置」获取 AMDNR 0.3.5.8 与扩展工具。"
@@ -837,14 +964,14 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)..." => {
             "正在下载 AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)..."
         }
-        "Verifying SHA-256 of Official NeuralScreen v2.7.0..." => {
-            "正在校验官方 NeuralScreen v2.7.0 的 SHA-256..."
+        "Verifying SHA-256 of Official NeuralScreen v2.7.1..." => {
+            "正在校验官方 NeuralScreen v2.7.1 的 SHA-256..."
         }
         "SHA-256 Verified • Extracting 5 Native DLLs..." => {
             "SHA-256 校验通过 • 正在解压 5 个核心 DLL..."
         }
-        "Downloading Official NeuralScreen v2.7.0 (DLSS 5)..." => {
-            "正在下载官方 NeuralScreen v2.7.0 (DLSS 5)..."
+        "Downloading Official NeuralScreen v2.7.1 (DLSS 5)..." => {
+            "正在下载官方 NeuralScreen v2.7.1 (DLSS 5)..."
         }
         "Atomic Swap  •  Relaunching Updated M0 Setup..." => {
             "原子替换完成  •  正在重启新版 M0 启动器..."
@@ -858,13 +985,32 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "SHA-256 Verified  •  Placing into Larp\\bin\\fsr\\" => {
             "SHA-256 校验通过  •  正在部署至 Larp\\bin\\fsr\\"
         }
-        "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.0" => {
-            "核对固定 SHA-256  •  perseval-BLR/NeuralScreen v2.7.0"
+        "Checking Pinned SHA-256  •  perseval-BLR/NeuralScreen v2.7.1" => {
+            "核对固定 SHA-256  •  perseval-BLR/NeuralScreen v2.7.1"
         }
         "SHA-256 + CRC-32 Verified  •  Placing into Larp\\M0ModMenu\\neural\\" => {
             "SHA-256 + CRC-32 校验通过  •  正在部署至 Larp\\M0ModMenu\\neural\\"
         }
         "Connecting to GitHub CDN..." => "正在连接 GitHub CDN...",
+        "↑ Update Required" => "↑ 需要更新",
+        "UPDATE REQ" => "需更新",
+        "↑ Update FSR 4.1.2" => "↑ 更新 FSR 4.1.2",
+        "↑ Update AMDNR" => "↑ 更新 AMDNR",
+        "DLSS 5 Neural Runtime  •  Update Required (v2.7.1 available, SHA-256)" => {
+            "DLSS 5 神经网络运行库  •  需要更新 (v2.7.1 已就绪，SHA-256 校验)"
+        }
+        "DLSS 5 Neural • v2.7.1 update available • Click Dashboard bar" => {
+            "DLSS 5 神经网络 • 有 v2.7.1 更新可用 • 请点击主面板状态栏更新"
+        }
+        "AMD FSR 4.1.2 + AMDNR  •  Update Required (Click to Update)" => {
+            "AMD FSR 4.1.2 + AMDNR  •  需要更新 (点击立即更新)"
+        }
+        "AMD FSR < 2.4.0  •  Update Required (FSR 4.1.2 + FG 4.0.2 available)" => {
+            "AMD FSR < 2.4.0  •  需要更新 (FSR 4.1.2 + FG 4.0.2 已可用)"
+        }
+        "AMDNR Launcher Update Required  •  Click to Update" => {
+            "AMDNR 启动器需要更新  •  点击立即更新"
+        }
 
         // Standalone / Trainer-Only Tab
         "Standalone Universal Injector" => "独立通用 Mod 注入器",
@@ -1086,6 +1232,10 @@ mod tests {
             "↓ Click to Download",
             "✓ FSR Installed",
             "↓ Click to Install",
+            "↑ Update Required",
+            "UPDATE REQ",
+            "↑ Update FSR 4.1.2",
+            "↑ Update AMDNR",
         ] {
             assert_eq!(tr(Language::English, key), key);
             assert_ne!(
@@ -1099,11 +1249,25 @@ mod tests {
                 "missing Chinese Setup translation for {key:?}"
             );
         }
+        let hw_1080 = m0_mod_menu::config::HardwareProfile {
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144,
+            ..Default::default()
+        };
         for preset in PresetChoice::ALL {
             assert_ne!(preset_name(Language::Turkish, preset), preset.name());
             assert_ne!(preset_name(Language::Chinese, preset), preset.name());
             assert_ne!(preset_summary(Language::Turkish, preset), preset.summary());
             assert_ne!(preset_summary(Language::Chinese, preset), preset.summary());
+            assert_ne!(
+                preset_name_for_hw(Language::Turkish, preset, &hw_1080),
+                preset.display_name(&hw_1080)
+            );
+            assert_ne!(
+                preset_name_for_hw(Language::Chinese, preset, &hw_1080),
+                preset.display_name(&hw_1080)
+            );
         }
     }
 }

@@ -2273,7 +2273,7 @@ impl LauncherRenderer {
             );
             self.draw_themed_button(
                 name_rc,
-                i18n_setup::preset_name(lang, state.selected_preset),
+                i18n_setup::preset_name_for_hw(lang, state.selected_preset, &state.hw),
                 if state.preset_dirty { pal.warning } else { pal.accent_2 },
                 ctrl_well,
                 pal.text_primary,
@@ -2445,7 +2445,8 @@ impl LauncherRenderer {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
                 draw_icon_info(&mut c, cx + 18, row3_y + 124, pal.text_muted);
             }
-            let summary = i18n_setup::preset_summary(lang, state.selected_preset);
+            let summary =
+                i18n_setup::preset_summary_for_hw(lang, state.selected_preset, &state.hw);
             self.draw_text_ellipsis(
                 cx + 28,
                 row3_y + 118,
@@ -2642,11 +2643,11 @@ impl LauncherRenderer {
                     tr(lang, "Downloading AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0)...").to_owned()
                 }
             } else if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                tr(lang, "Verifying SHA-256 of Official NeuralScreen v2.7.0...").to_owned()
+                tr(lang, "Verifying SHA-256 of Official NeuralScreen v2.7.1...").to_owned()
             } else if state.download.stage.eq_ignore_ascii_case("Extracting") {
                 tr(lang, "SHA-256 Verified • Extracting 5 Native DLLs...").to_owned()
             } else {
-                tr(lang, "Downloading Official NeuralScreen v2.7.0 (DLSS 5)...").to_owned()
+                tr(lang, "Downloading Official NeuralScreen v2.7.1 (DLSS 5)...").to_owned()
             };
             self.draw_text(cx + 34, dock_y + 14, cx + cw - 74, FontRole::UiBold, 13, &stage_title, pal.text_primary);
             let pct_s = format!("{pct}%");
@@ -2799,21 +2800,42 @@ impl LauncherRenderer {
                         false,
                     )
                 } else if state.hw.is_nvidia {
-                    if state.dlss5_ready {
+                    if state.dlss5_ready && state.dlss5_update_required {
                         (
-                            tr(lang, "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.0 (SHA-256 verified)"),
+                            tr(lang, "DLSS 5 Neural Runtime  •  Update Required (v2.7.1 available, SHA-256)"),
+                            Some(tr(lang, "↑ Update Required")),
+                            pal.warning,
+                            false,
+                        )
+                    } else if state.dlss5_ready {
+                        (
+                            tr(lang, "DLSS 5 Neural Runtime  •  Official NeuralScreen v2.7.1 (SHA-256 verified)"),
                             Some(tr(lang, "✓ DLSS 5 Installed")),
                             pal.success,
                             true,
                         )
                     } else {
                         (
-                            tr(lang, "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.0, SHA-256)"),
+                            tr(lang, "DLSS 5 Neural Runtime  •  Not Installed (Official NeuralScreen v2.7.1, SHA-256)"),
                             Some(tr(lang, "↓ Click to Download")),
                             pal.accent_2,
                             false,
                         )
                     }
+                } else if state.fsr_update_required || state.amdnr_update_required {
+                    let msg = if state.fsr_update_required && !state.amdnr_update_required {
+                        tr(lang, "AMD FSR < 2.4.0  •  Update Required (FSR 4.1.2 + FG 4.0.2 available)")
+                    } else if state.amdnr_update_required && !state.fsr_update_required {
+                        tr(lang, "AMDNR Launcher Update Required  •  Click to Update")
+                    } else {
+                        tr(lang, "AMD FSR 4.1.2 + AMDNR  •  Update Required (Click to Update)")
+                    };
+                    (
+                        msg,
+                        Some(tr(lang, "↑ Update Required")),
+                        pal.warning,
+                        false,
+                    )
                 } else if state.fsr_latest_ready && state.amd_nr_backend.is_installed() {
                     (
                         tr(lang, "AMD FSR 4.1.2 + FG 4.0.2 & AMD DLSS 5 (AMDNR)  •  SHA-256 verified"),
@@ -3363,20 +3385,23 @@ impl LauncherRenderer {
             tr(lang, "PERFORMANCE PRESETS"),
             pal.text_primary,
         );
+        let max_res = state.hw.display_res_tier();
         let subtitle = if state.hw.is_nvidia {
             if state.hw.gpu_arch == GpuArch::NvidiaBlackwell {
                 format!(
-                    "{} • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 2 Auto",
-                    state.hw.short_gpu_name()
+                    "{} ({}p Max) • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 2 Auto",
+                    state.hw.short_gpu_name(),
+                    max_res
                 )
             } else {
                 format!(
-                    "{} • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 1",
-                    state.hw.short_gpu_name()
+                    "{} ({}p Max) • DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 1",
+                    state.hw.short_gpu_name(),
+                    max_res
                 )
             }
         } else {
-            state.hw.hardware_summary()
+            format!("{} • {}p Max", state.hw.hardware_summary(), max_res)
         };
         self.draw_text(
             cx,
@@ -3409,23 +3434,8 @@ impl LauncherRenderer {
             state.pressed_id == HitId::BtnPresetApply,
         );
 
-        // 2. 2-Column Selectable Preset Cards Grid (6 rows x 2 cols = up to 12 presets)
-        let mut presets = vec![PresetChoice::SmartBalanced];
-        if state.hw.is_nvidia {
-            presets.push(PresetChoice::Dlss5Neural);
-        }
-        presets.extend([
-            PresetChoice::SeriesXBalanced,
-            PresetChoice::MaxFpsSeriesS,
-            PresetChoice::MaxRtSeriesX2k,
-            PresetChoice::MaxRtSeriesS2k,
-            PresetChoice::MaxRtSeriesX4k,
-            PresetChoice::MaxRtSeriesS4k,
-            PresetChoice::MaxVisualsRt,
-            PresetChoice::LowVramSafe,
-            PresetChoice::StockClean,
-            PresetChoice::KeepCurrent,
-        ]);
+        // 2. 2-Column Selectable Preset Cards Grid (filtered to user's GPU & max resolution tier)
+        let presets = PresetChoice::visible_grid_for_hw(&state.hw);
 
         let grid_y = 108;
         let col_gap = 10;
@@ -3524,7 +3534,9 @@ impl LauncherRenderer {
             }
 
             // Right pill badge
-            let (badge_txt, badge_col) = if selected {
+            let (badge_txt, badge_col) = if is_dlss5 && state.dlss5_update_required {
+                (tr(lang, "UPDATE REQ"), pal.warning)
+            } else if selected {
                 (tr(lang, "ACTIVE"), pal.success)
             } else if is_dlss5 {
                 (tr(lang, "NVIDIA"), pal.accent_3)
@@ -3568,7 +3580,7 @@ impl LauncherRenderer {
                 brc.x - 6,
                 FontRole::UiBold,
                 12,
-                i18n_setup::preset_name(lang, preset),
+                i18n_setup::preset_name_for_hw(lang, preset, &state.hw),
                 pal.text_primary,
             );
             // Summary (Row 2)
@@ -3578,11 +3590,14 @@ impl LauncherRenderer {
                 rc.x + rc.w - 10,
                 FontRole::UiReg,
                 10,
-                i18n_setup::preset_summary(lang, preset),
+                i18n_setup::preset_summary_for_hw(lang, preset, &state.hw),
                 pal.text_secondary,
             );
             // Concrete hardware-aware engine detail (Row 3)
             let spec_line = match preset {
+                PresetChoice::Dlss5Neural if state.dlss5_update_required => {
+                    tr(lang, "DLSS 5 Neural • v2.7.1 update available • Click Dashboard bar")
+                }
                 PresetChoice::Dlss5Neural => "DLSS 5 Neural • F10 FG OFF • Reflex 1 • Extra Tweaks OFF",
                 PresetChoice::StockClean => "Vanilla engine defaults • Zero M0 overrides",
                 PresetChoice::KeepCurrent => "Preserves your current M0Config.ini & F10 settings",
@@ -3635,7 +3650,7 @@ impl LauncherRenderer {
         }
         let active_hdr = format!(
             "{}  •  {}",
-            i18n_setup::preset_name(lang, state.selected_preset),
+            i18n_setup::preset_name_for_hw(lang, state.selected_preset, &state.hw),
             state.selected_preset.preferred_launcher_hint()
         );
         self.draw_text(
@@ -4038,12 +4053,21 @@ impl LauncherRenderer {
             }
         }
         self.draw_text(cx + 16, info_y + 10, cx + 380, FontRole::MonoBold, 11, tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"), pal.text_muted);
-        let amd_badge_txt = if state.amd_nr_backend.is_installed() {
+        let amd_badge_txt = if state.fsr_update_required || state.amdnr_update_required {
+            tr(lang, "↑ Update Required").to_owned()
+        } else if state.amd_nr_backend.is_installed() {
             format!("✓ {}", state.amd_nr_backend.short_badge())
         } else if state.fsr_latest_ready {
             "✓ FSR 4.1.2 + FG 4.0.2".to_owned()
         } else {
             tr(lang, "SDK 2.4.0 (MIT Signed)").to_owned()
+        };
+        let amd_badge_col = if state.fsr_update_required || state.amdnr_update_required {
+            pal.warning
+        } else if state.fsr_latest_ready || state.amd_nr_backend.is_installed() {
+            pal.success
+        } else {
+            pal.accent_2
         };
         self.draw_text_right(
             cx + cw - 16,
@@ -4052,7 +4076,7 @@ impl LauncherRenderer {
             FontRole::MonoBold,
             10,
             &amd_badge_txt,
-            if state.fsr_latest_ready || state.amd_nr_backend.is_installed() { pal.success } else { pal.accent_2 },
+            amd_badge_col,
         );
         let cfg_display = if state.larp_path_text.is_empty() {
             tr(lang, "Config: (Select a Larp / VODKA folder on Dashboard first)").to_owned()
@@ -4075,8 +4099,36 @@ impl LauncherRenderer {
         state.hit_rects.push((amdnr_rc, HitId::BtnInstallAmdnr));
         state.hit_rects.push((amdlss_rc, HitId::BtnOpenAmdlss5));
         state.hit_rects.push((nh_rc, HitId::BtnOpenNeuralHub));
-        self.draw_themed_button(fsr_rc, if state.fsr_latest_ready { "✓ FSR 4.1.2" } else { tr(lang, "Install FSR 4.1.2") }, if state.fsr_latest_ready { pal.success } else { pal.accent_2 }, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallFsr, state.pressed_id == HitId::BtnInstallFsr);
-        self.draw_themed_button(amdnr_rc, if state.amdnr_launcher_ready { tr(lang, "▶ Launch AMDNR") } else { tr(lang, "AMDNR 0.3.5.8 ↓") }, if state.amd_nr_backend == m0_mod_menu::amd_support::AmdNeuralBackend::AmdnrOptiScaler || state.amdnr_launcher_ready { pal.success } else { pal.accent_2 }, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallAmdnr, state.pressed_id == HitId::BtnInstallAmdnr);
+        let fsr_btn_label = if state.fsr_update_required {
+            tr(lang, "↑ Update FSR 4.1.2")
+        } else if state.fsr_latest_ready {
+            "✓ FSR 4.1.2"
+        } else {
+            tr(lang, "Install FSR 4.1.2")
+        };
+        let fsr_btn_col = if state.fsr_update_required {
+            pal.warning
+        } else if state.fsr_latest_ready {
+            pal.success
+        } else {
+            pal.accent_2
+        };
+        self.draw_themed_button(fsr_rc, fsr_btn_label, fsr_btn_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallFsr, state.pressed_id == HitId::BtnInstallFsr);
+        let amdnr_btn_label = if state.amdnr_update_required {
+            tr(lang, "↑ Update AMDNR")
+        } else if state.amdnr_launcher_ready {
+            tr(lang, "▶ Launch AMDNR")
+        } else {
+            tr(lang, "AMDNR 0.3.5.8 ↓")
+        };
+        let amdnr_btn_col = if state.amdnr_update_required {
+            pal.warning
+        } else if state.amd_nr_backend == m0_mod_menu::amd_support::AmdNeuralBackend::AmdnrOptiScaler || state.amdnr_launcher_ready {
+            pal.success
+        } else {
+            pal.accent_2
+        };
+        self.draw_themed_button(amdnr_rc, amdnr_btn_label, amdnr_btn_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallAmdnr, state.pressed_id == HitId::BtnInstallAmdnr);
         self.draw_themed_button(amdlss_rc, "AMDLSS5 ↗", pal.accent, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenAmdlss5, state.pressed_id == HitId::BtnOpenAmdlss5);
         self.draw_themed_button(nh_rc, "NeuralHub ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenNeuralHub, state.pressed_id == HitId::BtnOpenNeuralHub);
 
@@ -5747,8 +5799,13 @@ mod tests {
     fn presets_tab_renders_dlss5_card_only_on_nvidia_within_bounds() {
         let mut renderer = LauncherRenderer::new();
 
-        // 1. NVIDIA RTX 5060 Ti -> shows DLSS 5 Neural card + all 12 cards inside window bounds
-        let mut hw_nv = HardwareProfile::default();
+        // 1. NVIDIA RTX 5060 Ti on 1440p -> shows DLSS 5 Neural card, hides 4K cards (10 cards total)
+        let mut hw_nv = HardwareProfile {
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
         hw_nv.update_gpu_full(DxgiGpuInfo {
             name: "NVIDIA GeForce RTX 5060 Ti".into(),
             vendor_id: 0x10DE,
@@ -5763,6 +5820,8 @@ mod tests {
             PresetChoice::SmartBalanced,
         );
         st_nv.active_tab = NavTab::Presets;
+        st_nv.dlss5_ready = true;
+        st_nv.dlss5_update_required = true;
         renderer.render(&mut st_nv, true);
 
         let nv_cards: Vec<(UiRect, PresetChoice)> = st_nv
@@ -5773,15 +5832,56 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(nv_cards.len(), 12);
+        assert_eq!(nv_cards.len(), 10);
         assert!(nv_cards.iter().any(|(_, p)| *p == PresetChoice::Dlss5Neural));
+        assert!(!nv_cards.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesX4k));
+        assert!(!nv_cards.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesS4k));
         for (rc, _) in &nv_cards {
             assert!(rc.x >= CONTENT_X && rc.x + rc.w <= BASE_W);
             assert!(rc.y >= TOPBAR_H && rc.y + rc.h <= BASE_H);
         }
 
-        // 2. AMD Radeon RX 7900 XT -> hides DLSS 5 Neural card (11 cards)
-        let mut hw_amd = HardwareProfile::default();
+        // 1b. NVIDIA RTX 4090 on 4K (2160p) -> shows all 12 cards including 4K RT cards
+        let mut hw_4k = HardwareProfile {
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_4k.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let mut st_4k = LauncherState::new_with_edition(
+            AppEdition::VodkaBooster,
+            hw_4k,
+            None,
+            HotkeySettings::default(),
+            PresetChoice::SmartBalanced,
+        );
+        st_4k.active_tab = NavTab::Presets;
+        renderer.render(&mut st_4k, true);
+        let cards_4k: Vec<(UiRect, PresetChoice)> = st_4k
+            .hit_rects
+            .iter()
+            .filter_map(|(rc, h)| match *h {
+                HitId::PresetCard(p) => Some((*rc, p)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cards_4k.len(), 12);
+        assert!(cards_4k.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesX4k));
+        assert!(cards_4k.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesS4k));
+
+        // 2. AMD Radeon RX 7900 XT -> hides DLSS 5 Neural card; also renders Update Required cleanly on Dashboard/Settings
+        let mut hw_amd = HardwareProfile {
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
         hw_amd.update_gpu_full(DxgiGpuInfo {
             name: "AMD Radeon RX 7900 XT".into(),
             vendor_id: 0x1002,
@@ -5801,6 +5901,15 @@ mod tests {
             .hit_rects
             .iter()
             .any(|(_, h)| *h == HitId::PresetCard(PresetChoice::Dlss5Neural)));
+
+        st_amd.fsr_update_required = true;
+        st_amd.amdnr_update_required = true;
+        st_amd.active_tab = NavTab::Dashboard;
+        renderer.render(&mut st_amd, true);
+        st_amd.active_tab = NavTab::Settings;
+        renderer.render(&mut st_amd, true);
+        st_nv.active_tab = NavTab::Dashboard;
+        renderer.render(&mut st_nv, true);
 
         // 3. Intel Arc A770 -> hides DLSS 5 Neural card (11 cards)
         let mut hw_intel = HardwareProfile::default();

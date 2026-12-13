@@ -1462,6 +1462,7 @@ pub enum Dlss5Profile {
     Natural = 1,
     Cinematic = 2,
     Overdrive = 3,
+    CascadeBalanced = 4,
 }
 
 impl Dlss5Profile {
@@ -1471,6 +1472,7 @@ impl Dlss5Profile {
             Self::Natural => "Natural",
             Self::Cinematic => "Cinematic",
             Self::Overdrive => "Overdrive",
+            Self::CascadeBalanced => "Cascade Balanced",
         }
     }
 
@@ -1479,15 +1481,19 @@ impl Dlss5Profile {
             "0" | "faithful" => Self::Faithful,
             "2" | "cinematic" | "strong" => Self::Cinematic,
             "3" | "overdrive" | "extreme" => Self::Overdrive,
+            "4" | "cascade" | "cascadebalanced" | "cascade balanced" | "cascade bal." => {
+                Self::CascadeBalanced
+            }
             _ => Self::Natural,
         }
     }
 
     pub fn next(self, delta: i32) -> Self {
-        match (self as i32 + delta).rem_euclid(4) {
+        match (self as i32 + delta).rem_euclid(5) {
             0 => Self::Faithful,
             2 => Self::Cinematic,
             3 => Self::Overdrive,
+            4 => Self::CascadeBalanced,
             _ => Self::Natural,
         }
     }
@@ -1499,6 +1505,52 @@ impl Dlss5Profile {
             Self::Natural => (Dlss5Style::Natural, 100, 70, 120, 50),
             Self::Cinematic => (Dlss5Style::Cinematic, 100, 115, 155, 100),
             Self::Overdrive => (Dlss5Style::Cinematic, 100, 150, 150, 150),
+            Self::CascadeBalanced => (Dlss5Style::Natural, 100, 75, 55, 50),
+        }
+    }
+}
+
+/// DLSS 5 Neural Rendering model preset (`NS_NR_PRESET` / OptiScaler `ModelPreset`).
+///
+/// `Auto` (0) lets NeuralScreen/NR decide; `OriginalA` (1) forces Preset A; `OptimizedB` (2)
+/// forces NR 310.9.16.0 Preset B (FP8 faster model for 2x/3x cascades & Ada/Blackwell).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dlss5NrPreset {
+    Auto = 0,
+    OriginalA = 1,
+    OptimizedB = 2,
+}
+
+impl Dlss5NrPreset {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::OriginalA => "Preset A (Orig)",
+            Self::OptimizedB => "Preset B (FP8)",
+        }
+    }
+
+    pub fn ini_val(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::OriginalA => "a",
+            Self::OptimizedB => "b",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "a" | "originala" | "preset a" | "preset a (orig)" => Self::OriginalA,
+            "2" | "b" | "optimizedb" | "fp8" | "preset b" | "preset b (fp8)" => Self::OptimizedB,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn next(self, delta: i32) -> Self {
+        match (self as i32 + delta).rem_euclid(3) {
+            1 => Self::OriginalA,
+            2 => Self::OptimizedB,
+            _ => Self::Auto,
         }
     }
 }
@@ -3408,6 +3460,16 @@ pub struct BoostConfig {
     pub dlss5_colour_strength_pct: u32,   // 0..=150 (OptiScaler PreSR [DlssNr] ColourStrength)
     pub dlss5_skin_protection: bool,      // OptiScaler PreSR [DlssNr] SkinProtection
     pub dlss5_presr_spatial_comp: bool,   // OptiScaler PreSR [DlssNr] SpatialCompression (80/90 foveated)
+    pub dlss5_nr_preset: Dlss5NrPreset,   // NR model preset (`NS_NR_PRESET` / OptiScaler `ModelPreset`)
+    pub dlss5_phase_profiler: bool,       // `NS_PHASE=1` GPU phase telemetry logging
+    pub dlss5_lens_exposure: f32,         // VideoLensCmd `-0.50..=0.50`
+    pub dlss5_lens_contrast: f32,         // VideoLensCmd `0.50..=1.50` (1.0 = neutral)
+    pub dlss5_lens_saturation: f32,       // VideoLensCmd `0.00..=1.50` (1.0 = neutral)
+    pub dlss5_lens_warmth: f32,           // VideoLensCmd `-0.50..=0.50`
+    pub dlss5_lens_tint: f32,             // VideoLensCmd `-0.50..=0.50`
+    pub dlss5_stab_strength_pct: u32,     // `NS_STAB_STRENGTH` `0..=100` (60 default = crisp fast movement)
+    pub dlss5_gpu_wait_capture: bool,     // `NS_GPU_WAIT_CAPTURE=1` (GPU fence wait vs CPU DDA stall)
+    pub dlss5_fg_ui_protect: bool,        // `UIRC` static HUD protection rects during DLSS-G FG
 
     // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
     pub vodka_ray_reconstruction: bool,
@@ -3613,6 +3675,16 @@ impl BoostConfig {
             dlss5_colour_strength_pct: 100,
             dlss5_skin_protection: true,
             dlss5_presr_spatial_comp: true,
+            dlss5_nr_preset: Dlss5NrPreset::Auto,
+            dlss5_phase_profiler: false,
+            dlss5_lens_exposure: 0.0,
+            dlss5_lens_contrast: 1.0,
+            dlss5_lens_saturation: 1.0,
+            dlss5_lens_warmth: 0.0,
+            dlss5_lens_tint: 0.0,
+            dlss5_stab_strength_pct: 60,
+            dlss5_gpu_wait_capture: true,
+            dlss5_fg_ui_protect: false,
 
             vodka_ray_reconstruction: hw.is_nvidia,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
@@ -3865,6 +3937,16 @@ impl BoostConfig {
         let keep_dlss5_col = self.dlss5_colour_strength_pct;
         let keep_dlss5_skin_prot = self.dlss5_skin_protection;
         let keep_dlss5_spatial = self.dlss5_presr_spatial_comp;
+        let keep_dlss5_nr_preset = self.dlss5_nr_preset;
+        let keep_dlss5_phase_prof = self.dlss5_phase_profiler;
+        let keep_dlss5_lens_exp = self.dlss5_lens_exposure;
+        let keep_dlss5_lens_con = self.dlss5_lens_contrast;
+        let keep_dlss5_lens_sat = self.dlss5_lens_saturation;
+        let keep_dlss5_lens_wrm = self.dlss5_lens_warmth;
+        let keep_dlss5_lens_tnt = self.dlss5_lens_tint;
+        let keep_dlss5_stab_str = self.dlss5_stab_strength_pct;
+        let keep_dlss5_gpu_wait = self.dlss5_gpu_wait_capture;
+        let keep_dlss5_ui_prot = self.dlss5_fg_ui_protect;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -3944,6 +4026,16 @@ impl BoostConfig {
         self.dlss5_colour_strength_pct = keep_dlss5_col;
         self.dlss5_skin_protection = keep_dlss5_skin_prot;
         self.dlss5_presr_spatial_comp = keep_dlss5_spatial;
+        self.dlss5_nr_preset = keep_dlss5_nr_preset;
+        self.dlss5_phase_profiler = keep_dlss5_phase_prof;
+        self.dlss5_lens_exposure = keep_dlss5_lens_exp;
+        self.dlss5_lens_contrast = keep_dlss5_lens_con;
+        self.dlss5_lens_saturation = keep_dlss5_lens_sat;
+        self.dlss5_lens_warmth = keep_dlss5_lens_wrm;
+        self.dlss5_lens_tint = keep_dlss5_lens_tnt;
+        self.dlss5_stab_strength_pct = keep_dlss5_stab_str;
+        self.dlss5_gpu_wait_capture = keep_dlss5_gpu_wait;
+        self.dlss5_fg_ui_protect = keep_dlss5_ui_prot;
 
         let preset = if preset == SmartPreset::Dlss5Neural && !hw.is_nvidia {
             SmartPreset::SmartBalanced
@@ -4035,12 +4127,31 @@ impl BoostConfig {
             | SmartPreset::MaxRtSeriesS2k
             | SmartPreset::MaxRtSeriesX4k
             | SmartPreset::MaxRtSeriesS4k => {
-                self.f10_picture_target = match preset {
-                    SmartPreset::MaxRtDlss5CitySafe => F10PictureTarget::SeriesX1440MaxRtDlss5,
-                    SmartPreset::MaxRtSeriesS2k => F10PictureTarget::SeriesS1440MaxRtDlss5,
-                    SmartPreset::MaxRtSeriesX4k => F10PictureTarget::SeriesX4kMaxRtDlss5,
-                    SmartPreset::MaxRtSeriesS4k => F10PictureTarget::SeriesS4kMaxRtDlss5,
-                    _ => F10PictureTarget::SeriesX1440MaxRtDlss5,
+                let res = hw.display_res_tier();
+                let low_hz = hw.is_low_refresh_panel();
+                let use_series_s =
+                    matches!(preset, SmartPreset::MaxRtSeriesS2k | SmartPreset::MaxRtSeriesS4k);
+                let want_4k =
+                    matches!(preset, SmartPreset::MaxRtSeriesX4k | SmartPreset::MaxRtSeriesS4k);
+                self.f10_picture_target = match (use_series_s, res, want_4k) {
+                    (false, 1080, _) => {
+                        if low_hz {
+                            F10PictureTarget::SeriesX1080NoFg
+                        } else {
+                            F10PictureTarget::SeriesX1080Quality2xFg
+                        }
+                    }
+                    (true, 1080, _) => {
+                        if low_hz {
+                            F10PictureTarget::SeriesS1080NoFg
+                        } else {
+                            F10PictureTarget::SeriesS1080Quality2xFg
+                        }
+                    }
+                    (false, 2160, true) => F10PictureTarget::SeriesX4kMaxRtDlss5,
+                    (true, 2160, true) => F10PictureTarget::SeriesS4kMaxRtDlss5,
+                    (false, _, _) => F10PictureTarget::SeriesX1440MaxRtDlss5,
+                    (true, _, _) => F10PictureTarget::SeriesS1440MaxRtDlss5,
                 };
                 self.compiler_throttle = hw.recommended_compiler_throttle();
                 self.keep_ram_gb = hw.recommended_keep_ram_gb();
@@ -4358,6 +4469,27 @@ impl BoostConfig {
             self.dlss5_fg_mult = self.dlss5_fg_mult.clamp(2, 6);
         }
         self.dlss5_split_pct = self.dlss5_split_pct.min(90);
+        self.dlss5_stab_strength_pct = self.dlss5_stab_strength_pct.min(100);
+        if !self.dlss5_lens_exposure.is_finite() {
+            self.dlss5_lens_exposure = 0.0;
+        }
+        self.dlss5_lens_exposure = self.dlss5_lens_exposure.clamp(-0.5, 0.5);
+        if !self.dlss5_lens_contrast.is_finite() {
+            self.dlss5_lens_contrast = 1.0;
+        }
+        self.dlss5_lens_contrast = self.dlss5_lens_contrast.clamp(0.5, 1.5);
+        if !self.dlss5_lens_saturation.is_finite() {
+            self.dlss5_lens_saturation = 1.0;
+        }
+        self.dlss5_lens_saturation = self.dlss5_lens_saturation.clamp(0.0, 1.5);
+        if !self.dlss5_lens_warmth.is_finite() {
+            self.dlss5_lens_warmth = 0.0;
+        }
+        self.dlss5_lens_warmth = self.dlss5_lens_warmth.clamp(-0.5, 0.5);
+        if !self.dlss5_lens_tint.is_finite() {
+            self.dlss5_lens_tint = 0.0;
+        }
+        self.dlss5_lens_tint = self.dlss5_lens_tint.clamp(-0.5, 0.5);
         self.vodka_draw_scale_pct = self.vodka_draw_scale_pct.clamp(50, 100);
         self.vodka_crowd_density_pct = self.vodka_crowd_density_pct.clamp(50, 100);
         self.vodka_traffic_density_pct = self.vodka_traffic_density_pct.clamp(50, 100);
@@ -4415,6 +4547,9 @@ impl BoostConfig {
         };
         let get_i32 = |key: &str, def: i32| -> i32 {
             map.get(key).and_then(|v| v.parse::<i32>().ok()).unwrap_or(def)
+        };
+        let get_f32 = |key: &str, def: f32| -> f32 {
+            map.get(key).and_then(|v| v.parse::<f32>().ok()).unwrap_or(def)
         };
 
         if let Some(ap) = map.get("active_profile") {
@@ -4615,6 +4750,20 @@ impl BoostConfig {
             get_bool("dlss5_skin_protection", cfg.dlss5_skin_protection);
         cfg.dlss5_presr_spatial_comp =
             get_bool("dlss5_presr_spatial_comp", cfg.dlss5_presr_spatial_comp);
+        if let Some(v) = map.get("dlss5_nr_preset") {
+            cfg.dlss5_nr_preset = Dlss5NrPreset::from_str(v);
+        }
+        cfg.dlss5_phase_profiler = get_bool("dlss5_phase_profiler", cfg.dlss5_phase_profiler);
+        cfg.dlss5_lens_exposure = get_f32("dlss5_lens_exposure", cfg.dlss5_lens_exposure);
+        cfg.dlss5_lens_contrast = get_f32("dlss5_lens_contrast", cfg.dlss5_lens_contrast);
+        cfg.dlss5_lens_saturation = get_f32("dlss5_lens_saturation", cfg.dlss5_lens_saturation);
+        cfg.dlss5_lens_warmth = get_f32("dlss5_lens_warmth", cfg.dlss5_lens_warmth);
+        cfg.dlss5_lens_tint = get_f32("dlss5_lens_tint", cfg.dlss5_lens_tint);
+        cfg.dlss5_stab_strength_pct =
+            get_u32("dlss5_stab_strength_pct", cfg.dlss5_stab_strength_pct);
+        cfg.dlss5_gpu_wait_capture =
+            get_bool("dlss5_gpu_wait_capture", cfg.dlss5_gpu_wait_capture);
+        cfg.dlss5_fg_ui_protect = get_bool("dlss5_fg_ui_protect", cfg.dlss5_fg_ui_protect);
 
         if let Some(v) = map.get("pic_preset") {
             cfg.picture.apply_preset(PicturePreset::from_str(v));
@@ -4834,6 +4983,16 @@ impl BoostConfig {
              dlss5_colour_strength_pct={}\r\n\
              dlss5_skin_protection={}\r\n\
              dlss5_presr_spatial_comp={}\r\n\
+             dlss5_nr_preset={}\r\n\
+             dlss5_phase_profiler={}\r\n\
+             dlss5_lens_exposure={:.2}\r\n\
+             dlss5_lens_contrast={:.2}\r\n\
+             dlss5_lens_saturation={:.2}\r\n\
+             dlss5_lens_warmth={:.2}\r\n\
+             dlss5_lens_tint={:.2}\r\n\
+             dlss5_stab_strength_pct={}\r\n\
+             dlss5_gpu_wait_capture={}\r\n\
+             dlss5_fg_ui_protect={}\r\n\
              \r\n\
              [PictureSettings]\r\n\
              pic_preset={}\r\n\
@@ -4976,6 +5135,16 @@ impl BoostConfig {
             self.dlss5_colour_strength_pct,
             b_u8(self.dlss5_skin_protection),
             b_u8(self.dlss5_presr_spatial_comp),
+            self.dlss5_nr_preset.ini_val(),
+            b_u8(self.dlss5_phase_profiler),
+            self.dlss5_lens_exposure,
+            self.dlss5_lens_contrast,
+            self.dlss5_lens_saturation,
+            self.dlss5_lens_warmth,
+            self.dlss5_lens_tint,
+            self.dlss5_stab_strength_pct,
+            b_u8(self.dlss5_gpu_wait_capture),
+            b_u8(self.dlss5_fg_ui_protect),
             self.picture.preset as u8,
             self.picture.sharpen_pct,
             self.picture.clarity_pct,
@@ -5365,6 +5534,16 @@ mod tests {
         cfg.dlss5_colour_strength_pct = 80;
         cfg.dlss5_skin_protection = false;
         cfg.dlss5_presr_spatial_comp = false;
+        cfg.dlss5_nr_preset = Dlss5NrPreset::OptimizedB;
+        cfg.dlss5_phase_profiler = true;
+        cfg.dlss5_lens_exposure = 0.15;
+        cfg.dlss5_lens_contrast = 1.20;
+        cfg.dlss5_lens_saturation = 1.10;
+        cfg.dlss5_lens_warmth = -0.10;
+        cfg.dlss5_lens_tint = 0.05;
+        cfg.dlss5_stab_strength_pct = 55;
+        cfg.dlss5_gpu_wait_capture = false;
+        cfg.dlss5_fg_ui_protect = true;
         cfg.input_hooks = false;
         cfg.dlss5_fg_mult = 3;
         cfg.dlss5_hdr_mode = Dlss5HdrMode::ForceHdr10;
@@ -5419,6 +5598,24 @@ mod tests {
         assert_eq!(slot2.dlss5_colour_strength_pct, 80);
         assert!(!slot2.dlss5_skin_protection);
         assert!(!slot2.dlss5_presr_spatial_comp);
+        assert_eq!(slot2.dlss5_nr_preset, Dlss5NrPreset::OptimizedB);
+        assert!(slot2.dlss5_phase_profiler);
+        assert!((slot2.dlss5_lens_exposure - 0.15).abs() < 0.001);
+        assert!((slot2.dlss5_lens_contrast - 1.20).abs() < 0.001);
+        assert!((slot2.dlss5_lens_saturation - 1.10).abs() < 0.001);
+        assert!((slot2.dlss5_lens_warmth - (-0.10)).abs() < 0.001);
+        assert!((slot2.dlss5_lens_tint - 0.05).abs() < 0.001);
+        assert_eq!(slot2.dlss5_stab_strength_pct, 55);
+        assert!(!slot2.dlss5_gpu_wait_capture);
+        assert!(slot2.dlss5_fg_ui_protect);
+
+        let mut cascade_cfg = BoostConfig::for_hardware(&hw);
+        cascade_cfg.apply_dlss5_profile(Dlss5Profile::CascadeBalanced);
+        assert_eq!(cascade_cfg.dlss5_style, Dlss5Style::Natural);
+        assert_eq!(cascade_cfg.dlss5_intensity_pct, 100);
+        assert_eq!(cascade_cfg.dlss5_local_tone_pct, 75);
+        assert_eq!(cascade_cfg.dlss5_local_structure_pct, 55);
+        assert_eq!(cascade_cfg.dlss5_skin_structure_pct, 50);
         assert!(!slot2.input_hooks);
         assert_eq!(slot2.dlss5_fg_mult, 3);
         assert_eq!(slot2.dlss5_hdr_mode, Dlss5HdrMode::ForceHdr10);
@@ -6031,5 +6228,56 @@ mod tests {
         assert_eq!(c60.f10_picture_target, F10PictureTarget::SeriesS1440NoFg);
         c60.apply_preset(SmartPreset::MaxVisualsRt, &hw_1440_60);
         assert_eq!(c60.f10_picture_target, F10PictureTarget::SeriesX1440NoFg);
+    }
+
+    #[test]
+    fn max_rt_presets_clamp_to_max_user_display_resolution() {
+        let make_hw = |w: u32, h: u32, hz: u32| {
+            let mut hw = HardwareProfile {
+                logical_cpus: 16,
+                total_ram_mb: 32_768,
+                display_w: w,
+                display_h: h,
+                display_hz: hz,
+                ..HardwareProfile::default()
+            };
+            hw.update_gpu_full(DxgiGpuInfo {
+                name: "NVIDIA GeForce RTX 5060 Ti".into(),
+                vendor_id: 0x10DE,
+                device_id: 0x2D04,
+                vram_mb: 16_384,
+            });
+            hw
+        };
+
+        // 1080p display clamps all 2K/4K Max RT presets down to 1080p:
+        let hw_1080 = make_hw(1920, 1080, 144);
+        let mut c1080 = BoostConfig::for_hardware(&hw_1080);
+        c1080.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesX1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesS1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesX1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::MaxRtSeriesS2k, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesS1080Quality2xFg);
+
+        // 1440p display clamps 4K Max RT presets down to 1440p:
+        let hw_1440 = make_hw(2560, 1440, 165);
+        let mut c1440 = BoostConfig::for_hardware(&hw_1440);
+        c1440.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_1440);
+        assert_eq!(c1440.f10_picture_target, F10PictureTarget::SeriesX1440MaxRtDlss5);
+        c1440.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw_1440);
+        assert_eq!(c1440.f10_picture_target, F10PictureTarget::SeriesS1440MaxRtDlss5);
+
+        // 2160p display unlocks 4K Max RT while keeping 2K presets at 1440p:
+        let hw_4k = make_hw(3840, 2160, 144);
+        let mut c4k = BoostConfig::for_hardware(&hw_4k);
+        c4k.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_4k);
+        assert_eq!(c4k.f10_picture_target, F10PictureTarget::SeriesX4kMaxRtDlss5);
+        c4k.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw_4k);
+        assert_eq!(c4k.f10_picture_target, F10PictureTarget::SeriesS4kMaxRtDlss5);
+        c4k.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_4k);
+        assert_eq!(c4k.f10_picture_target, F10PictureTarget::SeriesX1440MaxRtDlss5);
     }
 }

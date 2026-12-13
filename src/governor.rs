@@ -248,7 +248,9 @@ fn apply_governor_pass(cfg: &BoostConfig, tr: &mut GovernorTracker) -> GovernorS
     };
 
     // 1. High-Res 1ms Timer (huge pacing win for `larp-frame-pacer` & Hybrid FPS Limiter!)
-    let want_timer = (cfg.governor_enabled && cfg.high_res_timer_1ms) || cfg.fps_cap > 0;
+    let want_timer = (cfg.governor_enabled && cfg.high_res_timer_1ms)
+        || cfg.fps_cap > 0
+        || crate::neural_engine::active_auto_game_fps_cap() > 0;
     if want_timer != tr.timer_active {
         if set_timer_period_1ms(want_timer) {
             tr.timer_active = want_timer;

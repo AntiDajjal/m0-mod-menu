@@ -1168,6 +1168,7 @@ pub fn trainer_quick_waypoint() -> (String, bool) {
         );
     }
     if eng::enqueue(MainThreadCmd::TeleportToWaypointSafe) {
+        crate::neural_engine::trigger_scene_reset();
         ("Teleported to Map Waypoint [F6]".to_owned(), true)
     } else {
         ("Failed to queue Waypoint Teleport".to_owned(), false)
@@ -7225,6 +7226,7 @@ pub fn execute_trainer_action(
                 warp_inside: tr.veh_warp_in,
                 disable_alarm: tr.veh_disable_alarm,
             });
+            crate::neural_engine::trigger_scene_reset();
             return Some((
                 if tr.veh_disable_alarm {
                     "Spawning vehicle (alarm disabled)...".into()
@@ -7268,6 +7270,7 @@ pub fn execute_trainer_action(
                 return Some(w);
             }
             eng::enqueue(MainThreadCmd::TeleportIntoNearestVehicle);
+            crate::neural_engine::trigger_scene_reset();
             return Some(("Warped into nearest vehicle".into(), true));
         }
         WarpLastSpawnedVeh => {
@@ -7275,6 +7278,7 @@ pub fn execute_trainer_action(
                 return Some(w);
             }
             eng::enqueue(MainThreadCmd::WarpIntoLastSpawnedVehicle);
+            crate::neural_engine::trigger_scene_reset();
             return Some(("Warped into last spawned vehicle".into(), true));
         }
         DeleteCurrentVeh => {
@@ -7570,6 +7574,7 @@ pub fn execute_trainer_action(
                 return Some(w);
             }
             eng::enqueue(MainThreadCmd::ForcePlayerSkyfall);
+            crate::neural_engine::trigger_scene_reset();
             return Some(("Skyfall launched!".into(), true));
         }
         SaveCurrentSpot => {
@@ -7585,6 +7590,7 @@ pub fn execute_trainer_action(
             let list = eng::bookmarks();
             if let Some(b) = list.get(idx) {
                 eng::enqueue(MainThreadCmd::TeleportSafe(b.coords));
+                crate::neural_engine::trigger_scene_reset();
                 return Some((format!("Warped -> {}", b.name), true));
             }
         }
@@ -7616,6 +7622,7 @@ pub fn execute_trainer_action(
             let locs = eng::locations();
             if let Some(loc) = locs.get(idx) {
                 eng::enqueue(MainThreadCmd::TeleportSafe([loc.x, loc.y, loc.z]));
+                crate::neural_engine::trigger_scene_reset();
                 return Some((format!("Warped -> {}", loc.name), true));
             }
         }
@@ -7891,6 +7898,7 @@ pub fn execute_trainer_action(
         ToggleProtagSwapMod => {
             let now_on = eng::protag_swap::restore();
             eng::protag_swap::set_enabled(now_on);
+            crate::neural_engine::trigger_scene_reset();
             return Some((
                 format!("Protagonist Swap {}", if now_on { "ON" } else { "OFF (Vanilla)" }),
                 true,
@@ -7898,6 +7906,7 @@ pub fn execute_trainer_action(
         }
         CycleProtagChar(lead) => {
             let who = eng::protag_swap::cycle_character(lead, delta);
+            crate::neural_engine::trigger_scene_reset();
             let lead_name = if lead == 0 { "Lucia" } else { "Jason" };
             return Some((format!("{lead_name} -> {who} (applying in 0.5s)"), true));
         }
@@ -7928,6 +7937,7 @@ pub fn execute_trainer_action(
         }
         ToggleProtagSwapPlaces => {
             let on = eng::protag_swap::toggle_swap_places();
+            crate::neural_engine::trigger_scene_reset();
             return Some((
                 format!("Swap Places {}", if on { "ON (No Doubles)" } else { "OFF" }),
                 true,
@@ -7981,6 +7991,7 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
                 restore_default_outfit: true,
             });
+            crate::neural_engine::trigger_scene_reset();
             reset_trainer_ui_body_fields(tr);
             return Some((
                 "Reset Lucia & Jason, custom outfits & all body morphs to default!".into(),

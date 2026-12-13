@@ -305,24 +305,21 @@ fn is_optiscaler_file(path: &std::path::Path) -> bool {
         || contains_subslice(&bytes, UTF16_OPTISCALER)
 }
 
-/// Returns true if OptiScaler is currently loaded in the host process (via `OptiScaler.dll`,
-/// `dxgi.dll`, `winmm.dll`, `version.dll`, `d3d12.dll`, `dbghelp.dll`, or its sidecar DLLs).
+/// Returns true if OptiScaler / AMDNR is currently loaded in the host process (via
+/// `OptiScaler.dll`, `dxgi.dll`, `winmm.dll`, `version.dll`, `d3d12.dll`, `dbghelp.dll`,
+/// or its runtime/FG sidecar DLLs). Never triggers on a bare `OptiScaler.ini` without a DLL.
 fn is_optiscaler_loaded_in_process() -> bool {
     for dll in [
         "OptiScaler.dll\0",
         "dlssg_to_fsr3_amd_is_better.dll\0",
         "libxess_fg.dll\0",
+        "MochizukiNrRuntime.dll\0",
+        "LmxxfNrRuntime.dll\0",
     ] {
         let w: Vec<u16> = dll.encode_utf16().collect();
         if unsafe { !GetModuleHandleW(w.as_ptr()).is_null() } {
             return true;
         }
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-        && (dir.join("OptiScaler.ini").is_file() || dir.join("OptiScaler").is_dir())
-    {
-        return true;
     }
     let dxgi_w: Vec<u16> = "dxgi.dll\0".encode_utf16().collect();
     let h = unsafe { GetModuleHandleW(dxgi_w.as_ptr()) };
@@ -332,11 +329,7 @@ fn is_optiscaler_loaded_in_process() -> bool {
         if len > 0 && len < buf.len() {
             let p = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
             let low = p.to_string_lossy().to_ascii_lowercase();
-            if !low.contains("\\system32\\")
-                && (p.parent()
-                    .is_some_and(|d| d.join("OptiScaler.ini").is_file() || d.join("OptiScaler").is_dir())
-                    || is_optiscaler_file(&p))
-            {
+            if !low.contains("\\system32\\") && is_optiscaler_file(&p) {
                 return true;
             }
         }
@@ -1447,7 +1440,8 @@ thread_local! {
     static IN_PRESENT: Cell<bool> = const { Cell::new(false) };
 }
 
-static LAST_FRAME_QPC_NS: AtomicU64 = AtomicU64::new(0);
+static NEXT_DEADLINE_QPC_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_CAP_TARGET_NS: AtomicU64 = AtomicU64::new(0);
 static QPC_FREQ_ONCE: AtomicU64 = AtomicU64::new(0);
 
 const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 0x0000_0001;
@@ -2337,10 +2331,31 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
     }
 }
 
+/// Computes `(sleep_until_ns, next_deadline_ns)` for a monotonic, drift-free frame pacer.
+/// Clamps the deadline back to `now_ns` only when a hitch causes `now_ns > prev_deadline + target_ns`.
+fn compute_monotonic_deadline_ns(
+    prev_deadline_ns: u64,
+    prev_target_ns: u64,
+    now_ns: u64,
+    target_ns: u64,
+) -> (u64, u64) {
+    let dl = if prev_deadline_ns > 0 && prev_target_ns == target_ns {
+        if now_ns > prev_deadline_ns.saturating_add(target_ns) {
+            now_ns
+        } else {
+            prev_deadline_ns
+        }
+    } else {
+        now_ns
+    };
+    (dl, dl.saturating_add(target_ns))
+}
+
 fn pace_fps_cap() {
     let cap = m0_mod_menu::fps_cap();
     if cap == 0 {
-        LAST_FRAME_QPC_NS.store(0, Ordering::Relaxed);
+        NEXT_DEADLINE_QPC_NS.store(0, Ordering::Relaxed);
+        LAST_CAP_TARGET_NS.store(0, Ordering::Relaxed);
         return;
     }
     let fg_mult = m0_mod_menu::injector::active_framegen_multiplier().unwrap_or(1);
@@ -2352,49 +2367,49 @@ fn pace_fps_cap() {
     if now_ns == 0 {
         return;
     }
-    let prev_ns = LAST_FRAME_QPC_NS.load(Ordering::Relaxed);
-    if prev_ns > 0 {
-        let deadline_ns = prev_ns.saturating_add(target_ns);
-        if deadline_ns > now_ns {
-            PACE_TIMER.with(|timer| {
-                let mut cur = now_ns;
-                while cur < deadline_ns {
-                    let rem_ns = deadline_ns - cur;
-                    if rem_ns <= SPIN_TAIL_NS || timer.0.is_null() {
-                        if rem_ns > 2_000_000 && timer.0.is_null() {
-                            std::thread::sleep(Duration::from_nanos(rem_ns - 2_000_000));
-                        }
-                        while qpc_now_ns() < deadline_ns {
-                            std::hint::spin_loop();
-                        }
-                        break;
+    let prev_deadline = NEXT_DEADLINE_QPC_NS.load(Ordering::Relaxed);
+    let prev_target = LAST_CAP_TARGET_NS.load(Ordering::Relaxed);
+    let (deadline_ns, next_deadline_ns) =
+        compute_monotonic_deadline_ns(prev_deadline, prev_target, now_ns, target_ns);
+    if deadline_ns > now_ns {
+        PACE_TIMER.with(|timer| {
+            let mut cur = now_ns;
+            while cur < deadline_ns {
+                let rem_ns = deadline_ns - cur;
+                if rem_ns <= SPIN_TAIL_NS || timer.0.is_null() {
+                    if rem_ns > 2_000_000 && timer.0.is_null() {
+                        std::thread::sleep(Duration::from_nanos(rem_ns - 2_000_000));
                     }
-                    let wait_100ns = -(((rem_ns - SPIN_TAIL_NS) / 100).max(1) as i64);
-                    let ok = unsafe {
-                        SetWaitableTimer(
-                            timer.0,
-                            &wait_100ns,
-                            0,
-                            std::ptr::null(),
-                            std::ptr::null(),
-                            0,
-                        ) != 0
-                    };
-                    if ok {
-                        let ms = ((rem_ns - SPIN_TAIL_NS) / 1_000_000) as u32;
-                        unsafe {
-                            let _ = WaitForSingleObject(timer.0, ms.saturating_add(4));
-                        }
-                    } else {
-                        std::thread::sleep(Duration::from_millis(1));
+                    while qpc_now_ns() < deadline_ns {
+                        std::hint::spin_loop();
                     }
-                    cur = qpc_now_ns();
+                    break;
                 }
-            });
-        }
+                let wait_100ns = -(((rem_ns - SPIN_TAIL_NS) / 100).max(1) as i64);
+                let ok = unsafe {
+                    SetWaitableTimer(
+                        timer.0,
+                        &wait_100ns,
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                    ) != 0
+                };
+                if ok {
+                    let ms = ((rem_ns - SPIN_TAIL_NS) / 1_000_000) as u32;
+                    unsafe {
+                        let _ = WaitForSingleObject(timer.0, ms.saturating_add(4));
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                cur = qpc_now_ns();
+            }
+        });
     }
-    let end_ns = qpc_now_ns();
-    LAST_FRAME_QPC_NS.store(if end_ns > 0 { end_ns } else { now_ns }, Ordering::Relaxed);
+    NEXT_DEADLINE_QPC_NS.store(next_deadline_ns, Ordering::Relaxed);
+    LAST_CAP_TARGET_NS.store(target_ns, Ordering::Relaxed);
 }
 
 const DXGI_PRESENT_TEST_FLAG: u32 = 0x1;
@@ -3388,4 +3403,31 @@ fn install_input_iat_hooks() {
             ));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_monotonic_deadline_ns;
+
+    #[test]
+    fn monotonic_fps_cap_deadline_avoids_drift_and_clamps_on_hitch() {
+        let target = 16_666_667u64;
+        // Cold first frame sets deadline = now + target without sleeping.
+        let (dl0, next0) = compute_monotonic_deadline_ns(0, 0, 1_000_000_000, target);
+        assert_eq!(dl0, 1_000_000_000);
+        assert_eq!(next0, 1_000_000_000 + target);
+
+        // Simulated WaitForSingleObject overshoot (+400us late on Frame 1): next deadline still
+        // stays locked to previous exact deadline + target (zero cumulative drift!).
+        let (dl1, next1) =
+            compute_monotonic_deadline_ns(next0, target, next0 - 1_000_000, target);
+        assert_eq!(dl1, next0);
+        assert_eq!(next1, next0 + target);
+
+        // Long hitch (> 1 full interval past deadline): clamps back to `now` so no burst catch-up.
+        let hitch_now = next1 + target + 5_000_000;
+        let (dl2, next2) = compute_monotonic_deadline_ns(next1, target, hitch_now, target);
+        assert_eq!(dl2, hitch_now);
+        assert_eq!(next2, hitch_now + target);
+    }
 }

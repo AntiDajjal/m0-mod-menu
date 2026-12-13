@@ -90,10 +90,28 @@ pub fn is_dlss5_installed(larp_dir: &Path) -> bool {
     neural_engine::is_valid_runtime_dir(&larp_dir.join("M0ModMenu").join("neural"))
 }
 
+/// True when DLSS 5 Neural runtime is already installed, but its native DLL hashes do not
+/// match the latest pinned upstream release (`NeuralScreen v2.7.1`, e.g., `v2.7.0` on disk).
+pub fn is_dlss5_update_required(larp_dir: &Path) -> bool {
+    if !is_dlss5_installed(larp_dir) {
+        return false;
+    }
+    let neural_dir = larp_dir.join("M0ModMenu").join("neural");
+    neural_engine::verify_runtime_dir_hashes(&neural_dir)
+        .map(|r| !r.all_match_pinned)
+        .unwrap_or(false)
+}
+
 /// Returns true if `Larp\bin\fsr\` already contains official AMD FidelityFX SDK v2.4.0+
 /// (`FSR 4.1.2` + `FSR-FG 4.0.2`).
 pub fn is_fsr_latest_installed(larp_dir: &Path) -> bool {
     m0_mod_menu::amd_support::detect_fsr_runtime(larp_dir).is_latest_sdk_240()
+}
+
+/// True when older FidelityFX FSR files are present in the install folder (`< SDK 2.4.0`).
+pub fn is_fsr_update_required(larp_dir: &Path) -> bool {
+    let fsr = m0_mod_menu::amd_support::detect_fsr_runtime(larp_dir);
+    (fsr.loader_present || fsr.upscaler_present || fsr.fg_present) && !fsr.is_latest_sdk_240()
 }
 
 /// Returns the per-user fallback file storing the Setup launcher's selected UI language
@@ -156,6 +174,22 @@ pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNe
 /// `Larp\M0ModMenu\amdnr\` or the port root (so dynamically resolved and self-updated builds match).
 pub fn amdnr_launcher_path(larp_dir: &Path) -> Option<PathBuf> {
     m0_mod_menu::amd_support::find_newest_amdnr_launcher_exe(larp_dir)
+}
+
+/// True when an installed `AMDNR-Launcher-*.exe` is older than the pinned/latest fallback
+/// (`AMDNR_LAUNCHER_VERSION`, e.g. `0.3.5.141` < `0.3.5.143`).
+pub fn is_amdnr_update_required(larp_dir: &Path) -> bool {
+    let Some(exe) = amdnr_launcher_path(larp_dir) else {
+        return false;
+    };
+    let Some(file_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let inst = m0_mod_menu::amd_support::parse_amdnr_launcher_version_parts(file_name);
+    let latest = m0_mod_menu::amd_support::parse_amdnr_launcher_version_parts(
+        m0_mod_menu::amd_support::AMDNR_LAUNCHER_VERSION,
+    );
+    !inst.is_empty() && !latest.is_empty() && inst < latest
 }
 
 /// Launches a SHA-256-verified local executable cleanly via Windows `ShellExecuteW`.
@@ -497,8 +531,8 @@ pub fn extract_dlss5_zip_verified(
     Ok(extracted)
 }
 
-/// Downloads the official upstream `perseval-BLR/NeuralScreen v2.7.0` archive
-/// (`neuralscreen-v2.7.0-full.zip`) directly from GitHub via native `winhttp.dll` (streaming to
+/// Downloads the official upstream `perseval-BLR/NeuralScreen v2.7.1` archive
+/// (`neuralscreen-v2.7.1-full.zip`) directly from GitHub via native `winhttp.dll` (streaming to
 /// disk with live byte progress), verifies exact archive size & NIST FIPS 180-4 SHA-256, and
 /// extracts ONLY the 5 pinned, SHA-256-verified native DLLs directly into `Larp\M0ModMenu\neural\`.
 #[cfg(windows)]
@@ -528,7 +562,7 @@ where
     let dst_neural = larp_dir.join("M0ModMenu").join("neural");
     std::fs::create_dir_all(&dst_neural)
         .map_err(|e| format!("Failed to create {}: {e}", dst_neural.display()))?;
-    let tmp_zip = dst_neural.join(".neuralscreen_v270.zip.part");
+    let tmp_zip = dst_neural.join(".neuralscreen_v271.zip.part");
 
     type HInternet = *mut c_void;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -1752,13 +1786,157 @@ impl PresetChoice {
         Self::ALL[next]
     }
 
+    pub fn is_visible_for_hw(self, hw: &HardwareProfile) -> bool {
+        match self {
+            Self::Dlss5Neural => hw.is_nvidia,
+            Self::MaxRtSeriesX4k | Self::MaxRtSeriesS4k => hw.display_res_tier() >= 2160,
+            _ => true,
+        }
+    }
+
+    pub fn clamp_for_hw(self, hw: &HardwareProfile) -> Self {
+        if !hw.is_nvidia && self == Self::Dlss5Neural {
+            Self::SmartBalanced
+        } else if hw.display_res_tier() < 2160 && self == Self::MaxRtSeriesX4k {
+            Self::MaxRtSeriesX2k
+        } else if hw.display_res_tier() < 2160 && self == Self::MaxRtSeriesS4k {
+            Self::MaxRtSeriesS2k
+        } else {
+            self
+        }
+    }
+
+    /// Ordered preset cards for the Presets UI grid, filtered to the user's GPU & monitor tier.
+    pub fn visible_grid_for_hw(hw: &HardwareProfile) -> Vec<PresetChoice> {
+        let mut presets = vec![PresetChoice::SmartBalanced];
+        if hw.is_nvidia {
+            presets.push(PresetChoice::Dlss5Neural);
+        }
+        presets.push(PresetChoice::SeriesXBalanced);
+        presets.push(PresetChoice::MaxFpsSeriesS);
+        presets.push(PresetChoice::MaxRtSeriesX2k);
+        presets.push(PresetChoice::MaxRtSeriesS2k);
+        if hw.display_res_tier() >= 2160 {
+            presets.push(PresetChoice::MaxRtSeriesX4k);
+            presets.push(PresetChoice::MaxRtSeriesS4k);
+        }
+        presets.extend([
+            PresetChoice::MaxVisualsRt,
+            PresetChoice::LowVramSafe,
+            PresetChoice::StockClean,
+            PresetChoice::KeepCurrent,
+        ]);
+        presets
+    }
+
+    /// Effective F10 target resolution tier (`1080`, `1440`, or `2160`) applied for `hw`.
+    pub fn effective_res_tier(self, hw: &HardwareProfile) -> u32 {
+        let r = hw.display_res_tier();
+        match self {
+            Self::SeriesXBalanced => {
+                if r == 1080 || (hw.vram_mb > 0 && hw.vram_mb < 10_500) {
+                    1080
+                } else if r == 2160 && (hw.vram_mb == 0 || hw.vram_mb >= 14_500) {
+                    2160
+                } else {
+                    1440
+                }
+            }
+            Self::MaxFpsSeriesS => {
+                if r == 1080 || (hw.vram_mb > 0 && hw.vram_mb < 11_500) {
+                    1080
+                } else {
+                    1440
+                }
+            }
+            Self::MaxRtSeriesX2k | Self::MaxRtSeriesS2k => {
+                if r == 1080 {
+                    1080
+                } else {
+                    1440
+                }
+            }
+            Self::MaxVisualsRt => {
+                if hw.vram_mb > 0 && hw.vram_mb < 10_500 {
+                    1080
+                } else if r == 1080 {
+                    1080
+                } else if r == 2160 && (hw.vram_mb == 0 || hw.vram_mb >= 14_500) {
+                    2160
+                } else {
+                    1440
+                }
+            }
+            Self::LowVramSafe => 1080,
+            Self::Dlss5Neural => {
+                if r == 2160 && hw.vram_mb > 0 && hw.vram_mb < 20_000 {
+                    1440
+                } else {
+                    r
+                }
+            }
+            Self::SmartBalanced
+            | Self::MaxRtSeriesX4k
+            | Self::MaxRtSeriesS4k
+            | Self::StockClean
+            | Self::KeepCurrent => r,
+        }
+    }
+
+    pub fn display_name(self, hw: &HardwareProfile) -> &'static str {
+        let res = self.effective_res_tier(hw);
+        match (self, res) {
+            (Self::MaxFpsSeriesS, 1080) => "Max FPS (Series S 1080p)",
+            (Self::MaxFpsSeriesS, _) => "Max FPS (Series S 1440p)",
+            (Self::SeriesXBalanced, 1080) => "Series X Balanced (1080p)",
+            (Self::SeriesXBalanced, 2160) => "Series X Balanced (4K 2160p)",
+            (Self::SeriesXBalanced, _) => "Series X Balanced (1440p)",
+            (Self::MaxRtSeriesX2k, 1080) => "Max RT Series X — Max (1080p)",
+            (Self::MaxRtSeriesX2k, _) => "Max RT Series X — 2K (1440p)",
+            (Self::MaxRtSeriesS2k, 1080) => "Max RT Series S — Max (1080p)",
+            (Self::MaxRtSeriesS2k, _) => "Max RT Series S — 2K (1440p)",
+            (Self::MaxRtSeriesX4k, 1080) => "Max RT Series X — Max (1080p)",
+            (Self::MaxRtSeriesX4k, 1440) => "Max RT Series X — Max (1440p)",
+            (Self::MaxRtSeriesX4k, _) => "Max RT Series X — 4K (2160p)",
+            (Self::MaxRtSeriesS4k, 1080) => "Max RT Series S — Max (1080p)",
+            (Self::MaxRtSeriesS4k, 1440) => "Max RT Series S — Max (1440p)",
+            (Self::MaxRtSeriesS4k, _) => "Max RT Series S — 4K (2160p)",
+            (Self::MaxVisualsRt, 1080) => "Max Visuals (Series X 1080p)",
+            (Self::MaxVisualsRt, 1440) => "Max Visuals (Series X 1440p)",
+            (Self::MaxVisualsRt, _) => "Max Visuals (Series X 4K + 3x)",
+            _ => self.name(),
+        }
+    }
+
+    pub fn display_summary(self, hw: &HardwareProfile) -> &'static str {
+        let res = self.effective_res_tier(hw);
+        match (self, res) {
+            (Self::MaxFpsSeriesS, 1080) => "Highest FPS & lowest VRAM — Series S 1080p + Quality + 2x FG",
+            (Self::MaxFpsSeriesS, _) => "Highest FPS & lowest VRAM — Series S 1440p + Quality + 2x FG",
+            (Self::SeriesXBalanced, 1080) => "Crisp 1080p Series X RT + Quality + 2x FG + Neural Clarity",
+            (Self::SeriesXBalanced, 2160) => "Crisp 4K 2160p Series X RT + Quality + 3x FG + Neural Clarity",
+            (Self::SeriesXBalanced, _) => "Crisp 1440p Series X RT + Quality + 2x FG + Neural Clarity",
+            (Self::MaxRtSeriesX2k, 1080) => "1080p Series X Full RT + 2x FG (Max quality at your display res)",
+            (Self::MaxRtSeriesX2k, _) => "1440p Series X Full RT + 4x FG (Shader-hash-safe City RT)",
+            (Self::MaxRtSeriesS2k, 1080) => "1080p Series S Max RT + 2x FG (Lower VRAM & CPU draw calls)",
+            (Self::MaxRtSeriesS2k, _) => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
+            (Self::MaxVisualsRt, 1080) => "1080p Series X Ultra Visuals + 2x FG + Neural Clarity sharpening",
+            (Self::MaxVisualsRt, 1440) => "1440p Series X Ultra Visuals + 2x FG + Neural Clarity sharpening",
+            (Self::MaxVisualsRt, _) => "4K Series X Ultra Visuals + 3x FG + Neural Clarity sharpening",
+            _ => self.summary(),
+        }
+    }
+
     pub fn step_for_hw(self, delta: i32, hw: &HardwareProfile) -> Self {
         let mut next = self.step(delta);
-        if !hw.is_nvidia && next == Self::Dlss5Neural {
+        for _ in 0..Self::ALL.len() {
+            if next.is_visible_for_hw(hw) {
+                return next;
+            }
             let dir = if delta >= 0 { 1 } else { -1 };
             next = next.step(dir);
         }
-        next
+        next.clamp_for_hw(hw)
     }
 
     pub fn to_smart_preset(self) -> Option<SmartPreset> {
@@ -1872,11 +2050,7 @@ pub fn load_preset_from_larp(larp_dir: &Path, hw: &HardwareProfile) -> PresetCho
     }
     let cfg = BoostConfig::load_from_file(&ini, hw);
     let choice = PresetChoice::from_active_profile(cfg.active_profile);
-    if !hw.is_nvidia && choice == PresetChoice::Dlss5Neural {
-        PresetChoice::SmartBalanced
-    } else {
-        choice
-    }
+    choice.clamp_for_hw(hw)
 }
 
 /// Applies the chosen preset to `M0Config.ini`, syncs `Larp\options.ini` (strict `options.ps1`-safe)
@@ -2475,10 +2649,11 @@ pub fn is_optiscaler_dll(path: &Path) -> bool {
 /// returning a short label describing what was found (e.g. `"AMDNR OptiScaler (bin\\dxgi.dll)"`,
 /// `"bin\\dxgi.dll"`, `"bin\\OptiScaler.ini"`).
 pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
-    let has_amdnr = bin_dir.join("MochizukiNrRuntime.dll").is_file()
+    let has_amdnr_dll = bin_dir.join("MochizukiNrRuntime.dll").is_file()
         || bin_dir.join("LmxxfNrRuntime.dll").is_file()
         || bin_dir.join("OptiScaler").join("MochizukiNrRuntime.dll").is_file()
-        || bin_dir.join("OptiScaler").join("LmxxfNrRuntime.dll").is_file()
+        || bin_dir.join("OptiScaler").join("LmxxfNrRuntime.dll").is_file();
+    let has_amdnr = has_amdnr_dll
         || bin_dir.join("AMDNR_backup").is_dir()
         || bin_dir.join("amdnr.log").is_file()
         || m0_mod_menu::amd_support::optiscaler_ini_has_amdnr_markers(&bin_dir.join("OptiScaler.ini"));
@@ -2525,13 +2700,11 @@ pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
             return Some(tag(format!("bin\\{name}")));
         }
     }
-    if bin_dir.join("OptiScaler.ini").is_file() {
-        return Some(tag("bin\\OptiScaler.ini".into()));
+    let nested_opti = bin_dir.join("OptiScaler").join("OptiScaler.dll");
+    if nested_opti.is_file() && is_optiscaler_dll(&nested_opti) {
+        return Some(tag("bin\\OptiScaler\\OptiScaler.dll".into()));
     }
-    if bin_dir.join("OptiScaler").is_dir() {
-        return Some(tag("bin\\OptiScaler\\".into()));
-    }
-    if has_amdnr {
+    if has_amdnr_dll {
         return Some("AMDNR 0.3.5.8 (bin\\)".into());
     }
     None
@@ -2951,6 +3124,10 @@ pub fn install_m0(
         if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
             let _ = remove_or_retire_locked_file(&mods_m0_dll, "mods\\M0ModMenu.dll");
             log.push("Cleaned previous standalone mods\\M0ModMenu.dll (switching to bin\\dxgi.dll)".into());
+            if !hk.mod_menu_only && hk.open_vk == 0x24 && hk.trainer_vk != 0x2D && hk.waypoint_vk != 0x2D {
+                hk.open_vk = 0x2D; // VK_INSERT
+                log.push("Restored M0 Booster key to [Insert] (standard dxgi.dll mode).".into());
+            }
         }
         // Preserve any third-party dxgi.dll (ReShade / SpecialK / etc.) as dxgi_chain.dll
         if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
@@ -3012,7 +3189,7 @@ pub fn install_m0(
                     found_src.display()
                 ));
             } else {
-                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to stream official perseval-BLR/NeuralScreen v2.7.0 (~219 MB, SHA-256 verified) directly from upstream GitHub!".into());
+                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to stream official perseval-BLR/NeuralScreen v2.7.1 (~219 MB, SHA-256 verified) directly from upstream GitHub!".into());
             }
         } else {
             log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
@@ -3661,6 +3838,10 @@ pub fn install_m0_vodka(
         if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
             let _ = remove_or_retire_locked_file(&mods_m0_dll, "mods\\M0ModMenu.dll");
             log.push("Cleaned previous mods\\M0ModMenu.dll (switching to VODKA dxgi.dll proxy)".into());
+            if !hk.mod_menu_only && hk.open_vk == 0x24 && hk.trainer_vk != 0x2D && hk.waypoint_vk != 0x2D {
+                hk.open_vk = 0x2D; // VK_INSERT
+                log.push("Restored M0 Booster key to [Insert] (standard dxgi.dll mode).".into());
+            }
         }
         if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
             std::fs::rename(&dst_dll, &chain_dll).map_err(|e| {
@@ -3718,7 +3899,7 @@ pub fn install_m0_vodka(
                     "Auto-imported {copied} DLSS 5 Neural runtime file(s) -> M0ModMenu\\neural\\"
                 ));
             } else {
-                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to install official perseval-BLR/NeuralScreen v2.7.0 (SHA-256 verified)!".into());
+                log.push("Tip: Click 'DOWNLOAD DLSS 5' above to install official perseval-BLR/NeuralScreen v2.7.1 (SHA-256 verified)!".into());
             }
         } else {
             log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
@@ -5583,11 +5764,15 @@ mod tests {
         assert_eq!(lx, LarpLauncher::BatchScript(larp.join("series-x.cmd")));
         assert_eq!(ls, LarpLauncher::BatchScript(larp.join("series-s.cmd")));
 
-        let plog = apply_preset_to_larp(&larp, &hw, updated_hk, PresetChoice::MaxRtSeriesX4k)
+        let mut hw_4k = hw.clone();
+        hw_4k.display_w = 3840;
+        hw_4k.display_h = 2160;
+        hw_4k.display_hz = 144;
+        let plog = apply_preset_to_larp(&larp, &hw_4k, updated_hk, PresetChoice::MaxRtSeriesX4k)
             .expect("apply MaxRtSeriesX4k preset");
         assert!(!plog.is_empty());
         assert_eq!(
-            load_preset_from_larp(&larp, &hw),
+            load_preset_from_larp(&larp, &hw_4k),
             PresetChoice::MaxRtSeriesX4k
         );
         let f10_txt = std::fs::read_to_string(
@@ -5973,10 +6158,10 @@ mod tests {
     fn dlss5_upstream_url_sha256_and_verified_extractor_reject_tampered_dlls() {
         assert_eq!(
             DLSS5_RUNTIME_URL,
-            "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip"
+            "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.1/neuralscreen-v2.7.1-full.zip"
         );
         assert_eq!(DLSS5_RUNTIME_SHA256.len(), 64);
-        assert_eq!(DLSS5_RUNTIME_SIZE_BYTES, 229_280_083);
+        assert_eq!(DLSS5_RUNTIME_SIZE_BYTES, 229_282_925);
 
         let tmp = std::env::temp_dir().join(format!("m0_dlss5_zip_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -6513,6 +6698,133 @@ mod tests {
         assert_eq!(reloaded.trainer_vk, 0x60);
         assert_eq!(reloaded.open_vk, 0x24, "Full Boost open_vk preserved");
         assert!(!reloaded.mod_menu_only, "Full Boost mode preserved");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn runtime_update_required_detection_for_dlss5_fsr_and_amdnr() {
+        let tmp = std::env::temp_dir().join(format!("m0_upd_req_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let neural = tmp.join("M0ModMenu").join("neural");
+        let amdnr_dir = tmp.join("M0ModMenu").join("amdnr");
+        std::fs::create_dir_all(&neural).unwrap();
+        std::fs::create_dir_all(&amdnr_dir).unwrap();
+
+        // Not installed -> Update Required must be false across all 3 runtimes.
+        assert!(!is_dlss5_installed(&tmp));
+        assert!(!is_dlss5_update_required(&tmp));
+        assert!(!is_fsr_update_required(&tmp));
+        assert!(!is_amdnr_update_required(&tmp));
+
+        // Simulate older DLSS 5 (e.g. v2.7.0 bytes -> hash != v2.7.1 pinned SHA-256).
+        std::fs::write(neural.join("nvngx.dll"), b"old_v270_nvngx").unwrap();
+        std::fs::write(neural.join("nvngx_dlssnr.dll"), b"old_v270_nr").unwrap();
+        assert!(is_dlss5_installed(&tmp));
+        assert!(is_dlss5_update_required(&tmp));
+
+        // Simulate older FSR SDK (< 2.4.0) DLLs present inside bin\fsr\.
+        let fsr_dir = tmp.join("bin").join("fsr");
+        std::fs::create_dir_all(&fsr_dir).unwrap();
+        std::fs::write(fsr_dir.join("amd_fidelityfx_loader_dx12.dll"), b"old_fsr_loader").unwrap();
+        assert!(!is_fsr_latest_installed(&tmp));
+        assert!(is_fsr_update_required(&tmp));
+
+        // Simulate older AMDNR Launcher (0.3.5.141 < 0.3.5.143) vs latest (0.3.5.143).
+        let old_amdnr = amdnr_dir.join("AMDNR-Launcher-0.3.5.141.exe");
+        std::fs::File::create(&old_amdnr)
+            .unwrap()
+            .set_len(11 * 1024 * 1024)
+            .unwrap();
+        assert!(is_amdnr_update_required(&tmp));
+
+        let latest_amdnr = amdnr_dir.join(m0_mod_menu::amd_support::AMDNR_LAUNCHER_FILENAME);
+        std::fs::File::create(&latest_amdnr)
+            .unwrap()
+            .set_len(11 * 1024 * 1024)
+            .unwrap();
+        assert!(!is_amdnr_update_required(&tmp));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn visible_grid_hides_4k_cards_below_2160p_and_clamps_preset_labels() {
+        let mut hw_1080 = HardwareProfile {
+            display_w: 1920,
+            display_h: 1080,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw_1080.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+        let grid_1080 = PresetChoice::visible_grid_for_hw(&hw_1080);
+        assert_eq!(grid_1080.len(), 10);
+        assert!(!grid_1080.contains(&PresetChoice::MaxRtSeriesX4k));
+        assert!(!grid_1080.contains(&PresetChoice::MaxRtSeriesS4k));
+        assert_eq!(
+            PresetChoice::MaxVisualsRt.display_name(&hw_1080),
+            "Max Visuals (Series X 1080p)"
+        );
+        assert_eq!(
+            PresetChoice::MaxRtSeriesX2k.display_name(&hw_1080),
+            "Max RT Series X — Max (1080p)"
+        );
+
+        let mut hw_4k = hw_1080.clone();
+        hw_4k.display_w = 3840;
+        hw_4k.display_h = 2160;
+        let grid_4k = PresetChoice::visible_grid_for_hw(&hw_4k);
+        assert_eq!(grid_4k.len(), 12);
+        assert!(grid_4k.contains(&PresetChoice::MaxRtSeriesX4k));
+        assert!(grid_4k.contains(&PresetChoice::MaxRtSeriesS4k));
+        assert_eq!(
+            PresetChoice::MaxVisualsRt.display_name(&hw_4k),
+            "Max Visuals (Series X 4K + 3x)"
+        );
+    }
+
+    #[test]
+    fn bare_optiscaler_ini_does_not_trigger_safe_mode_and_migrates_back_to_dxgi_insert() {
+        let tmp = std::env::temp_dir().join(format!("m0_bare_opti_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mods_dir = tmp.join("mods");
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::write(tmp.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(
+            tmp.join("OptiScaler.ini"),
+            "[Sharpness]\r\nOverrideSharpness=true\r\n",
+        )
+        .unwrap();
+
+        // Bare OptiScaler.ini with zero OptiScaler/AMDNR DLLs must NOT trigger OptiScaler Safe mode!
+        assert!(detect_optiscaler_in_vodka(&tmp).is_none());
+        assert!(detect_optiscaler_in_larp(&tmp).is_none());
+
+        // Simulate prior accidental OptiScaler-Safe install (`mods\M0ModMenu.dll` + `[Home]` 0x24)
+        std::fs::write(
+            mods_dir.join("M0ModMenu.dll"),
+            b"MZ...M0ModMenuProxyMarker",
+        )
+        .unwrap();
+        let hw = HardwareProfile::default();
+        let old_hk = HotkeySettings {
+            open_vk: 0x24, // Home
+            ..HotkeySettings::default()
+        };
+        let log = install_m0_vodka(&tmp, &hw, old_hk).expect("migrate back to VODKA dxgi.dll");
+        assert!(log.iter().any(|l| l.contains("Restored M0 Booster key to [Insert]")));
+        assert!(tmp.join("dxgi.dll").is_file());
+        assert!(!mods_dir.join("M0ModMenu.dll").exists());
+        assert_eq!(load_hotkeys_from_larp(&tmp, &hw).open_vk, 0x2D);
+
+        // With actual OptiScaler.dll present, detection MUST still activate cleanly!
+        std::fs::write(tmp.join("OptiScaler.dll"), b"MZ...OptiScaler.dll...").unwrap();
+        assert!(detect_optiscaler_in_vodka(&tmp).is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

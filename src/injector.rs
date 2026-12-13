@@ -3954,8 +3954,22 @@ pub fn sync_vodka_settings_ini_at(
         }
     }
 
-    // 2. upscaler_sharpener: only touch on preset/full sync OR explicit SHARPENER toggle.
-    if full_sync || mask.contains(VodkaSyncMask::SHARPENER) {
+    // 2. upscaler_sharpener: pause RCAS (`off`) while DLSS 5 is active to prevent double-sharpening,
+    //    and restore `cfg.vodka_sharpener` on full/explicit sync or after an M0 DLSS 5 pause.
+    let pause_rcas_for_dlss5 = cfg.dlss5_enabled
+        && cfg.dlss5_pause_clarity
+        && cfg.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas;
+    if pause_rcas_for_dlss5 {
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpener", "off");
+    } else if full_sync
+        || mask.contains(VodkaSyncMask::SHARPENER)
+        || lines.iter().any(|l| {
+            l.trim().split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upscaler_sharpener")
+                    && v.trim().eq_ignore_ascii_case("off")
+            })
+        })
+    {
         upsert_ini_key(
             &mut lines,
             Some("picture"),
@@ -4921,6 +4935,7 @@ pub fn sync_optiscaler_live_nr_ini_at(
     colour_strength_pct: u32,
     skin_protection: bool,
     presr_spatial_comp: bool,
+    nr_preset: crate::config::Dlss5NrPreset,
     include_boot_keys: bool,
 ) -> Result<bool, String> {
     let existing = match std::fs::read_to_string(path) {
@@ -4932,13 +4947,6 @@ pub fn sync_optiscaler_live_nr_ini_at(
 
     if include_boot_keys {
         upsert_ini_key_styled(&mut lines, Some("DlssNr"), "RunBeforeSR", "true", true);
-        upsert_ini_key_styled(
-            &mut lines,
-            Some("DlssNr"),
-            "SpatialCompression",
-            if presr_spatial_comp { "true" } else { "false" },
-            true,
-        );
         upsert_ini_key_styled(&mut lines, Some("DlssNr"), "MatchGuides", "true", true);
         upsert_ini_key_styled(
             &mut lines,
@@ -4948,6 +4956,21 @@ pub fn sync_optiscaler_live_nr_ini_at(
             true,
         );
     }
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "SpatialCompression",
+        if presr_spatial_comp { "true" } else { "false" },
+        true,
+    );
+    let preset_val = match nr_preset {
+        crate::config::Dlss5NrPreset::Auto => "auto",
+        crate::config::Dlss5NrPreset::OriginalA => "A",
+        crate::config::Dlss5NrPreset::OptimizedB => "B",
+    };
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "ModelPreset", preset_val, true);
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "Pass2Preset", preset_val, true);
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "Pass3Preset", preset_val, true);
 
     upsert_ini_key_styled(
         &mut lines,
@@ -5201,6 +5224,7 @@ pub fn optimize_optiscaler_v10_ini_at(
             cfg.dlss5_colour_strength_pct,
             cfg.dlss5_skin_protection,
             cfg.dlss5_presr_spatial_comp,
+            cfg.dlss5_nr_preset,
             true,
         );
     }
@@ -5661,28 +5685,32 @@ mod tests {
         assert!(!set_rt.contains("global_illumination_quality = ultra"));
 
         // Verify Max RT Series S 2K + Series X 4K + Series S 4K targets!
-        cfg.apply_preset(SmartPreset::MaxRtSeriesS2k, &hw);
+        let mut hw_4k = hw.clone();
+        hw_4k.display_w = 3840;
+        hw_4k.display_h = 2160;
+        hw_4k.display_hz = 144;
+        cfg.apply_preset(SmartPreset::MaxRtSeriesS2k, &hw_4k);
         cfg.reflex_mode = ReflexMode::Reflex1;
         assert_eq!(cfg.f10_picture_target.target_console(), Some("series-s"));
-        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw_4k).unwrap();
         let set_s2k = std::fs::read_to_string(&set_path).unwrap();
         assert!(set_s2k.contains("resolution = 2560x1440"));
         assert!(set_s2k.contains("frame_generation = 3x"));
         assert!(set_s2k.contains("small_cull_threshold = 2"));
 
-        cfg.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw);
+        cfg.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_4k);
         cfg.reflex_mode = ReflexMode::Reflex1;
         assert_eq!(cfg.f10_picture_target.target_console(), Some("series-x"));
-        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw_4k).unwrap();
         let set_x4k = std::fs::read_to_string(&set_path).unwrap();
         assert!(set_x4k.contains("resolution = 3840x2160"));
         assert!(set_x4k.contains("frame_generation = 4x"));
         assert!(set_x4k.contains("small_cull_threshold = 2"));
 
-        cfg.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw);
+        cfg.apply_preset(SmartPreset::MaxRtSeriesS4k, &hw_4k);
         cfg.reflex_mode = ReflexMode::Reflex1;
         assert_eq!(cfg.f10_picture_target.target_console(), Some("series-s"));
-        sync_f10_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        sync_f10_settings_ini_at(&set_path, &cfg, &hw_4k).unwrap();
         let set_s4k = std::fs::read_to_string(&set_path).unwrap();
         assert!(set_s4k.contains("resolution = 3840x2160"));
         assert!(set_s4k.contains("frame_generation = 3x"));
@@ -5759,6 +5787,9 @@ mod tests {
         assert!(!detect_env_traps(&hw_7900).iter().any(|w| w.contains("LARP_ONE_QUEUE")));
         remove_env_var("LARP_ONE_QUEUE");
 
+        hw_7900.display_w = 3840;
+        hw_7900.display_h = 2160;
+        hw_7900.display_hz = 144;
         cfg_old_7900.apply_preset(SmartPreset::MaxRtSeriesX4k, &hw_7900);
         sync_f10_settings_ini_at(&set_path, &cfg_old_7900, &hw_7900).unwrap();
         let set_7900 = std::fs::read_to_string(&set_path).unwrap();
@@ -6606,6 +6637,7 @@ if ($opt['hdr'] -notin 'off', 'on') {
             90,
             true,
             true,
+            crate::config::Dlss5NrPreset::OptimizedB,
             true,
         )
         .unwrap();
@@ -6613,6 +6645,9 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let written = std::fs::read_to_string(&opti_ini).unwrap();
         assert!(written.contains("RunBeforeSR=true"));
         assert!(written.contains("SpatialCompression=true"));
+        assert!(written.contains("ModelPreset=B"));
+        assert!(written.contains("Pass2Preset=B"));
+        assert!(written.contains("Pass3Preset=B"));
         assert!(written.contains("Passes=3"));
         assert!(written.contains("WorkingScale=0.60"));
         assert!(written.contains("TransferStrength=1.25"));
@@ -6635,10 +6670,37 @@ if ($opt['hdr'] -notin 'off', 'on') {
                 90,
                 true,
                 true,
+                crate::config::Dlss5NrPreset::OptimizedB,
                 true,
             )
             .unwrap()
         );
+        // Live SpatialCompression toggle works even when `include_boot_keys == false`.
+        assert!(
+            sync_optiscaler_live_nr_ini_at(
+                &opti_ini,
+                true,
+                2,
+                100,
+                115,
+                155,
+                100,
+                3,
+                60,
+                125,
+                90,
+                true,
+                false,
+                crate::config::Dlss5NrPreset::OriginalA,
+                false,
+            )
+            .unwrap()
+        );
+        let updated = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(updated.contains("SpatialCompression=false"));
+        assert!(updated.contains("ModelPreset=A"));
+        assert!(updated.contains("Pass2Preset=A"));
+        assert!(updated.contains("Pass3Preset=A"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6711,6 +6773,20 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(txt2.contains("draw_scale = 80%"));
         assert!(txt2.contains("crowd_density = 65%"));
         assert!(txt2.contains("traffic_density = 75%"));
+
+        // DLSS 5 + Pause Clarity pauses VODKA RCAS (`upscaler_sharpener = off`) to prevent
+        // double-sharpening, and restores `rcas` once DLSS 5 turns off.
+        cfg.vodka_sharpener = crate::config::VodkaSharpenerMode::Rcas;
+        cfg.dlss5_enabled = true;
+        cfg.dlss5_pause_clarity = true;
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let txt_paused = std::fs::read_to_string(&set_path).unwrap();
+        assert!(txt_paused.contains("upscaler_sharpener = off"));
+
+        cfg.dlss5_enabled = false;
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let txt_restored = std::fs::read_to_string(&set_path).unwrap();
+        assert!(txt_restored.contains("upscaler_sharpener = rcas"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

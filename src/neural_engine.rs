@@ -19,36 +19,41 @@ use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    BoostConfig, Dlss5ArchSpoofMode, Dlss5CaptureMode, Dlss5HdrMode, HardwareProfile,
-    resolve_larp_root, resolve_stuff_dir,
+    BoostConfig, Dlss5ArchSpoofMode, Dlss5CaptureMode, Dlss5HdrMode, Dlss5NrPreset,
+    HardwareProfile, resolve_larp_root, resolve_stuff_dir,
 };
 
 // ---------------------------------------------------------------------------
-// Upstream Provenance & Pinned SHA-256 Checksums (perseval-BLR/NeuralScreen v2.7.0)
+// Upstream Provenance & Pinned SHA-256 Checksums (perseval-BLR/NeuralScreen v2.7.1)
 // ---------------------------------------------------------------------------
 
 /// Official upstream repository providing the open-source `nvngx.dll` C++ worker host
 /// (`native/dlss5-feed-host64.cpp`, PolyForm Strict 1.0.0) and NVIDIA NGX DLSS 5 binaries.
 pub const NEURALSCREEN_UPSTREAM_REPO: &str = "https://github.com/perseval-BLR/NeuralScreen";
 pub const NEURALSCREEN_HOST_SOURCE_URL: &str =
-    "https://github.com/perseval-BLR/NeuralScreen/blob/v2.7.0/native/dlss5-feed-host64.cpp";
-pub const NEURALSCREEN_RELEASE_VERSION: &str = "v2.7.0";
-pub const NEURALSCREEN_ARCHIVE_NAME: &str = "neuralscreen-v2.7.0-full.zip";
+    "https://github.com/perseval-BLR/NeuralScreen/blob/v2.7.1/native/dlss5-feed-host64.cpp";
+pub const NEURALSCREEN_RELEASE_VERSION: &str = "v2.7.1";
+pub const NEURALSCREEN_ARCHIVE_NAME: &str = "neuralscreen-v2.7.1-full.zip";
 pub const NEURALSCREEN_ARCHIVE_HOST: &str = "github.com";
 pub const NEURALSCREEN_ARCHIVE_PATH: &str =
-    "/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip";
+    "/perseval-BLR/NeuralScreen/releases/download/v2.7.1/neuralscreen-v2.7.1-full.zip";
 pub const NEURALSCREEN_ARCHIVE_URL: &str =
-    "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip";
-pub const NEURALSCREEN_ARCHIVE_SIZE_BYTES: u64 = 229_280_083;
+    "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.1/neuralscreen-v2.7.1-full.zip";
+pub const NEURALSCREEN_ARCHIVE_SIZE_BYTES: u64 = 229_282_925;
 pub const NEURALSCREEN_ARCHIVE_SHA256: &str =
-    "84b7adc1de71fc0f16ac8dd58be033bd7df91b81b752f066a1de7f63ac7d33c7";
+    "b9e2eb4f80d99d2d61f19e284fdfce5cfdcf48e2d028ad2dd75235ee7cab9816";
+
+/// Prior `v2.7.0` `nvngx.dll` host hash preserved for backwards-compatible runtime verification
+/// on installs that have not re-downloaded `v2.7.1` yet.
+pub const NEURALSCREEN_V270_NVNGX_SHA256: &str =
+    "eca29836b809edb072f9bb001c854bb9e02a13d0935d3810c330e0fc208112cd";
 
 /// Exact NIST FIPS 180-4 SHA-256 checksums for all 5 native DLLs inside `native/` of
-/// `perseval-BLR/NeuralScreen v2.7.0` (`neuralscreen-v2.7.0-full.zip`).
+/// `perseval-BLR/NeuralScreen v2.7.1` (`neuralscreen-v2.7.1-full.zip`).
 pub const NEURALSCREEN_PINNED_DLLS: &[(&str, &str)] = &[
     (
         "nvngx.dll",
-        "eca29836b809edb072f9bb001c854bb9e02a13d0935d3810c330e0fc208112cd",
+        "02ff93a6b0ca39723e977a69f74aee9b210f5d669d1a50a1845d4ebe940cd657",
     ),
     (
         "nvngx_dlssnr.dll",
@@ -105,7 +110,9 @@ pub fn verify_runtime_dir_hashes(dir: &Path) -> Result<RuntimeHashReport, String
         }
         let actual = crate::amd_support::sha256_file(&p)
             .map_err(|e| format!("Failed to hash {}: {e}", p.display()))?;
-        let ok = actual.eq_ignore_ascii_case(expected);
+        let ok = actual.eq_ignore_ascii_case(expected)
+            || (name.eq_ignore_ascii_case("nvngx.dll")
+                && actual.eq_ignore_ascii_case(NEURALSCREEN_V270_NVNGX_SHA256));
         if !ok {
             all_match = false;
         }
@@ -158,6 +165,8 @@ pub const GRAY_MAGIC: u32 = 0x5941_5247; // "GRAY"
 pub const GRAY_ACK_MAGIC: u32 = 0x4B43_4147; // "GAK\0"
 pub const LENS_MAGIC: u32 = 0x534E_454C; // "LENS"
 pub const LENS_ACK_MAGIC: u32 = 0x4B41_4E4C; // "LNAK"
+pub const UI_RECTS_MAGIC: u32 = 0x4352_4955; // "UIRC"
+pub const UI_RECTS_MAX: usize = 32;
 pub const SHM_ACK_MAGIC: u32 = 0x4B43_4153; // "SACK"
 pub const DDA_MAGIC: u32 = 0x3141_4444; // "DDA1"
 pub const DDA_ACK_MAGIC: u32 = 0x4B43_4144; // "DACK"
@@ -280,6 +289,17 @@ pub struct VideoLensCmd {
     pub reserved: f32,
 }
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct VideoUiRectsCmd {
+    pub magic: u32,
+    pub count: u32,
+    pub reserved0: u32,
+    pub reserved1: u32,
+    pub pts: i64,
+    pub rects: [[u16; 4]; UI_RECTS_MAX],
+}
+
 // Compile-time protocol layout pinning against native/dlss5-feed-host64.cpp!
 const _: () = {
     assert!(std::mem::size_of::<VideoHeader>() == 64);
@@ -289,18 +309,61 @@ const _: () = {
     assert!(std::mem::size_of::<VideoWgcCmd>() == 32);
     assert!(std::mem::size_of::<VideoGrayCmd>() == 88);
     assert!(std::mem::size_of::<VideoLensCmd>() == 48);
+    assert!(std::mem::size_of::<VideoUiRectsCmd>() == 280);
 };
+
+#[inline]
+fn norm_ui_u16(frac: f32) -> u16 {
+    (frac.clamp(0.0, 1.0) * 65535.0).round() as u16
+}
+
+/// Builds a 280-byte `UIRC` wire packet shielding GTA 6's bottom-left minimap region
+/// from DLSS-G interpolation smears when `enabled == true` (or `count = 0` off).
+/// Center-screen reticle rects are intentionally omitted so FG never creates a center cutout box.
+pub fn build_gta6_ui_rects_cmd(enabled: bool, pts: i64) -> VideoUiRectsCmd {
+    let mut rects = [[0u16; 4]; UI_RECTS_MAX];
+    let count = if enabled {
+        // Bottom-left minimap only (1/65535ths of frame)
+        rects[0] = [
+            norm_ui_u16(0.015),
+            norm_ui_u16(0.750),
+            norm_ui_u16(0.190),
+            norm_ui_u16(0.225),
+        ];
+        1
+    } else {
+        0
+    };
+    VideoUiRectsCmd {
+        magic: UI_RECTS_MAGIC,
+        count,
+        reserved0: 0,
+        reserved1: 0,
+        pts,
+        rects,
+    }
+}
 
 fn as_bytes<T: Copy>(val: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
 }
 
-/// Exact work-size math matching NeuralScreen `settings_io._work_size()`.
-pub fn compute_work_size(full_w: u32, full_h: u32, scale_pct: u32) -> (u32, u32) {
+/// Exact work-size math matching NeuralScreen `settings_io._work_size()`, optionally stepping
+/// 100% native scale down by 2 px/axis (`2558x1438` on 1440p) when `force_residual_boost` is set
+/// so `NS_NR_SMALL=1`, `NS_NR_RESIDUAL=1`, and `stabilizer.inl` remain active at 100% scale.
+pub fn compute_work_size_for_boost(
+    full_w: u32,
+    full_h: u32,
+    scale_pct: u32,
+    force_residual_boost: bool,
+) -> (u32, u32) {
     let fw = full_w.max(64);
     let fh = full_h.max(64);
     let pct = scale_pct.clamp(40, 100);
     if pct >= 100 && fw <= WORK_MAX_W && fh <= WORK_MAX_H {
+        if force_residual_boost && fw > 66 && fh > 66 {
+            return ((fw - 2) & !1, (fh - 2) & !1);
+        }
         return (fw, fh);
     }
     let scale = (pct as f64) / 100.0;
@@ -314,11 +377,16 @@ pub fn compute_work_size(full_w: u32, full_h: u32, scale_pct: u32) -> (u32, u32)
     // Round down to even and enforce NeuralScreen's SafeProcessingSize floor (256x144).
     w = (w & !1).clamp(256.min(fw), fw);
     h = (h & !1).clamp(144.min(fh), fh);
-    if w == fw && h == fh && pct < 100 && fw > 66 && fh > 66 {
+    if w == fw && h == fh && (pct < 100 || force_residual_boost) && fw > 66 && fh > 66 {
         w = (fw - 2) & !1;
         h = (fh - 2) & !1;
     }
     (w.max(64), h.max(64))
+}
+
+/// Exact work-size math matching NeuralScreen `settings_io._work_size()`.
+pub fn compute_work_size(full_w: u32, full_h: u32, scale_pct: u32) -> (u32, u32) {
+    compute_work_size_for_boost(full_w, full_h, scale_pct, false)
 }
 
 /// Hard runtime safety interlock: whenever Larp's native F10 Frame Generation (`2x`..`6x`) is
@@ -401,6 +469,16 @@ pub struct NeuralParams {
     pub colour_strength_pct: u32,
     pub skin_protection: bool,
     pub presr_spatial_comp: bool,
+    pub nr_preset: Dlss5NrPreset,
+    pub phase_profiler: bool,
+    pub lens_exposure_pct: i32,
+    pub lens_contrast_pct: i32,
+    pub lens_saturation_pct: i32,
+    pub lens_warmth_pct: i32,
+    pub lens_tint_pct: i32,
+    pub stab_strength_pct: u32,
+    pub gpu_wait_capture: bool,
+    pub fg_ui_protect: bool,
 }
 
 /// Returns `(nr_interval, fg_lite)` paced cleanly for DLSS 5 + DLSS-G.
@@ -435,6 +513,9 @@ pub(crate) fn is_low_base_fps_for_fg(eff_fg: u32, measured_source_fps: f32) -> b
     eff_fg >= 2 && measured_source_fps >= 5.0 && measured_source_fps < 35.0
 }
 
+pub const FG_MULT_COOLDOWN_MS: u64 = 4_500;
+pub const LENS_DEBOUNCE_MS: u64 = 150;
+
 /// Clamps the active DLSS-G multiplier to the largest factor `2..=req` that stays within the
 /// display refresh envelope (`measured_source_fps * mult <= display_hz * 1.03`), preventing
 /// `FgPresenter` DWM VBlank stalls and 3-slot `fg-starvation` drops.
@@ -458,6 +539,151 @@ pub fn clamp_fg_mult_for_display(
         }
     }
     2
+}
+
+/// Stateful EMA-smoothed (`alpha = 0.25`) + hysteresis (`>1.04x` down, `<=0.92x` up) +
+/// `4_500 ms` cooldown DLSS-G multiplier clamper so minor FPS jitter never thrashes DLSS-G.
+#[derive(Clone, Debug, Default)]
+pub struct FgMultClamper {
+    ema_fps: Option<f32>,
+    active_mult: u32,
+    last_change_at: Option<Instant>,
+}
+
+impl FgMultClamper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update_window(&mut self, window_fps: f32) {
+        if !window_fps.is_finite() || window_fps < 1.0 {
+            return;
+        }
+        const ALPHA: f32 = 0.25;
+        self.ema_fps = Some(match self.ema_fps {
+            Some(prev) => prev * (1.0 - ALPHA) + window_fps * ALPHA,
+            None => window_fps,
+        });
+    }
+
+    fn enter_mult_ceiling(ema_fps: f32) -> u32 {
+        if ema_fps >= 68.0 {
+            6
+        } else if ema_fps >= 58.0 {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn stay_mult_allowed(mult: u32, ema_fps: f32) -> bool {
+        if mult >= 4 {
+            ema_fps >= 62.0
+        } else if mult == 3 {
+            ema_fps >= 52.0
+        } else {
+            true
+        }
+    }
+
+    pub fn resolve(&mut self, requested_fg: u32, display_hz: u32, now: Instant) -> u32 {
+        if requested_fg < 2 {
+            self.active_mult = 0;
+            self.last_change_at = None;
+            return 0;
+        }
+        let req = requested_fg.clamp(2, 6);
+        let Some(ema) = self.ema_fps.filter(|&f| f >= 18.0) else {
+            self.active_mult = req;
+            return req;
+        };
+        let eff_hz = if display_hz >= 48 {
+            display_hz
+        } else {
+            // Even when display_hz is unknown/sub-48Hz, enforce base-FPS optical-flow floors.
+            let allowed_cap = Self::enter_mult_ceiling(ema).min(req);
+            if self.active_mult < 2 || self.active_mult > req {
+                self.active_mult = allowed_cap;
+                self.last_change_at = Some(now);
+            } else {
+                let cur = self.active_mult;
+                let cooldown_ok = self.last_change_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(FG_MULT_COOLDOWN_MS)
+                });
+                if cooldown_ok && !Self::stay_mult_allowed(cur, ema) {
+                    self.active_mult = if ema >= 52.0 { 3.min(req) } else { 2 };
+                    self.last_change_at = Some(now);
+                } else if cooldown_ok && cur < allowed_cap {
+                    self.active_mult = allowed_cap;
+                    self.last_change_at = Some(now);
+                }
+            }
+            return self.active_mult;
+        };
+        let hz = eff_hz as f32;
+        if self.active_mult < 2 || self.active_mult > req {
+            let capped_req = req.min(Self::enter_mult_ceiling(ema));
+            let init = clamp_fg_mult_for_display(capped_req, ema, eff_hz);
+            self.active_mult = init;
+            self.last_change_at = Some(now);
+            return init;
+        }
+
+        let cur = self.active_mult;
+        let cooldown_ok = self.last_change_at.is_none_or(|t| {
+            now.saturating_duration_since(t) >= Duration::from_millis(FG_MULT_COOLDOWN_MS)
+        });
+
+        let hz_exceeded = ema * (cur as f32) > hz * 1.04;
+        let base_fps_violated = !Self::stay_mult_allowed(cur, ema);
+        if (hz_exceeded || base_fps_violated) && cur > 2 {
+            if !cooldown_ok {
+                return cur;
+            }
+            let down_limit = hz * 1.04;
+            let mut next = 2;
+            for m in (2..cur).rev() {
+                if ema * (m as f32) <= down_limit && Self::stay_mult_allowed(m, ema) {
+                    next = m;
+                    break;
+                }
+            }
+            if next != cur {
+                self.active_mult = next;
+                self.last_change_at = Some(now);
+            }
+            return self.active_mult;
+        }
+
+        let enter_ceil = Self::enter_mult_ceiling(ema).min(req);
+        if cur < enter_ceil && cooldown_ok {
+            let up_limit = hz * 0.92;
+            let mut best = cur;
+            for m in ((cur + 1)..=enter_ceil).rev() {
+                if ema * (m as f32) <= up_limit {
+                    best = m;
+                    break;
+                }
+            }
+            if best > cur {
+                self.active_mult = best;
+                self.last_change_at = Some(now);
+            }
+        }
+        self.active_mult
+    }
+}
+
+/// Applies temporary stderr pressure backoff (`step_down_pct`, 36 FPS floor) onto the automatic
+/// game-side headroom cap.
+#[inline]
+pub fn apply_pressure_backoff_to_cap(base_cap: u32, reduction_pct: u32) -> u32 {
+    if base_cap == 0 || reduction_pct == 0 {
+        return base_cap;
+    }
+    let keep = 100u32.saturating_sub(reduction_pct.min(50));
+    let scaled = (base_cap.saturating_mul(keep)) / 100;
+    scaled.max(36).min(base_cap)
 }
 
 /// Computes the automatic host-game FPS cap when DLSS 5 FG is active and the user has no explicit
@@ -540,6 +766,46 @@ impl NeuralParams {
             colour_strength_pct: cfg.dlss5_colour_strength_pct.clamp(0, 150),
             skin_protection: cfg.dlss5_skin_protection,
             presr_spatial_comp: cfg.dlss5_presr_spatial_comp,
+            nr_preset: cfg.dlss5_nr_preset,
+            phase_profiler: cfg.dlss5_phase_profiler,
+            lens_exposure_pct: (cfg.dlss5_lens_exposure.clamp(-0.5, 0.5) * 100.0).round() as i32,
+            lens_contrast_pct: (cfg.dlss5_lens_contrast.clamp(0.5, 1.5) * 100.0).round() as i32,
+            lens_saturation_pct: (cfg.dlss5_lens_saturation.clamp(0.0, 1.5) * 100.0).round() as i32,
+            lens_warmth_pct: (cfg.dlss5_lens_warmth.clamp(-0.5, 0.5) * 100.0).round() as i32,
+            lens_tint_pct: (cfg.dlss5_lens_tint.clamp(-0.5, 0.5) * 100.0).round() as i32,
+            stab_strength_pct: cfg.dlss5_stab_strength_pct.min(100),
+            gpu_wait_capture: cfg.dlss5_gpu_wait_capture,
+            fg_ui_protect: cfg.dlss5_fg_ui_protect,
+        }
+    }
+
+    fn lens_tuple(&self) -> (i32, i32, i32, i32, i32) {
+        (
+            self.lens_exposure_pct,
+            self.lens_contrast_pct,
+            self.lens_saturation_pct,
+            self.lens_warmth_pct,
+            self.lens_tint_pct,
+        )
+    }
+
+    fn has_non_neutral_lens(&self) -> bool {
+        self.lens_tuple() != (0, 100, 100, 0, 0)
+    }
+
+    pub fn build_lens_cmd(&self, pts: i64) -> VideoLensCmd {
+        VideoLensCmd {
+            magic: LENS_MAGIC,
+            flags: 0,
+            fov: 0.0,
+            noise: 0.0,
+            pts,
+            saturation: (self.lens_saturation_pct.clamp(0, 150) as f32) / 100.0,
+            exposure: (self.lens_exposure_pct.clamp(-50, 50) as f32) / 100.0,
+            contrast: (self.lens_contrast_pct.clamp(50, 150) as f32) / 100.0,
+            warmth: (self.lens_warmth_pct.clamp(-50, 50) as f32) / 100.0,
+            tint: (self.lens_tint_pct.clamp(-50, 50) as f32) / 100.0,
+            reserved: 0.0,
         }
     }
 
@@ -547,9 +813,12 @@ impl NeuralParams {
         self.capture_mode != other.capture_mode
             || self.nr_interval != other.nr_interval
             || self.stabilizer != other.stabilizer
+            || self.stab_strength_pct != other.stab_strength_pct
+            || self.gpu_wait_capture != other.gpu_wait_capture
             || self.arch_spoof != other.arch_spoof
             || self.transfer_strength_pct != other.transfer_strength_pct
-            || (self.fg_mult >= 2) != (other.fg_mult >= 2)
+            || self.nr_preset != other.nr_preset
+            || self.phase_profiler != other.phase_profiler
             || hdr_changed
     }
 
@@ -847,7 +1116,74 @@ static LIVE_DISPLAY_HZ: AtomicU32 = AtomicU32::new(0);
 static USER_FPS_CAP: AtomicU32 = AtomicU32::new(0);
 static DLSS5_AUTO_GAME_CAP: AtomicU32 = AtomicU32::new(0);
 static DLSS5_WAITING_FOR_FRAME: AtomicBool = AtomicBool::new(false);
+static HOST_PRESENT_SEQ: AtomicU64 = AtomicU64::new(0);
 static HOST_PRESENT_WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+static PRESSURE_BACKOFF: OnceLock<Mutex<PressureBackoffState>> = OnceLock::new();
+
+#[derive(Default)]
+struct PressureBackoffState {
+    hits: Vec<Instant>,
+    backoff_until: Option<Instant>,
+    step_pct: u32,
+}
+
+impl PressureBackoffState {
+    fn record_hit(&mut self, now: Instant) -> Option<u32> {
+        self.hits
+            .retain(|&t| now.saturating_duration_since(t) <= Duration::from_secs(5));
+        self.hits.push(now);
+        if self.hits.len() >= 2 {
+            self.hits.clear();
+            self.step_pct = (self.step_pct + 5).min(30);
+            self.backoff_until = Some(now + Duration::from_secs(30));
+            return Some(self.step_pct);
+        }
+        None
+    }
+
+    fn active_reduction_pct(&mut self, now: Instant) -> u32 {
+        if let Some(until) = self.backoff_until {
+            if now < until {
+                return self.step_pct;
+            }
+            self.backoff_until = None;
+            self.step_pct = 0;
+        }
+        0
+    }
+
+    fn clear(&mut self) {
+        self.hits.clear();
+        self.backoff_until = None;
+        self.step_pct = 0;
+    }
+}
+
+fn pressure_backoff_state() -> &'static Mutex<PressureBackoffState> {
+    PRESSURE_BACKOFF.get_or_init(|| Mutex::new(PressureBackoffState::default()))
+}
+
+fn record_stderr_pressure_hit(now: Instant) -> Option<u32> {
+    pressure_backoff_state().lock().ok()?.record_hit(now)
+}
+
+fn active_pressure_reduction_pct(now: Instant) -> u32 {
+    pressure_backoff_state()
+        .lock()
+        .map(|mut s| s.active_reduction_pct(now))
+        .unwrap_or(0)
+}
+
+fn clear_pressure_backoff() {
+    if let Ok(mut s) = pressure_backoff_state().lock() {
+        s.clear();
+    }
+}
+
+#[inline]
+pub fn current_host_present_seq() -> u64 {
+    HOST_PRESENT_SEQ.load(Ordering::SeqCst)
+}
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 static ENGINE_PHASE: AtomicU32 = AtomicU32::new(EnginePhase::Off as u32);
@@ -866,6 +1202,19 @@ static RUNTIME_ACTIVE_FOR_CLARITY: AtomicBool = AtomicBool::new(false);
 static MENU_DLSS5_BROWSE_OPEN: AtomicBool = AtomicBool::new(false);
 static PENDING_RESTART_WAITING: AtomicBool = AtomicBool::new(false);
 static FORCE_COMMIT_RESTART_SEQ: AtomicU64 = AtomicU64::new(0);
+static SCENE_RESET_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Requests an immediate `reset = 1` flush on the next `FRM1` frame so camera cuts, teleports,
+/// protagonist swaps, vehicle spawns, and menu close never leave stale NGX/stabilizer history.
+#[inline]
+pub fn trigger_scene_reset() {
+    SCENE_RESET_REQUESTED.store(true, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn consume_scene_reset() -> bool {
+    SCENE_RESET_REQUESTED.swap(false, Ordering::AcqRel)
+}
 
 struct SharedCtl {
     desired: NeuralParams,
@@ -894,16 +1243,35 @@ fn host_present_wake() -> &'static (Mutex<u64>, Condvar) {
 
 /// Signals `supervisor_loop` immediately after `vodka.exe` / `larp.exe` finishes `SwapChain::Present()`
 /// so DDA capture re-polls without waiting out a coarse timer interval.
+/// Unconditionally advances `HOST_PRESENT_SEQ` so a Present firing right before
+/// `wait_host_present_since()` can never suffer a lost wakeup.
 #[inline]
 pub fn notify_host_present() {
-    if !DLSS5_WAITING_FOR_FRAME.load(Ordering::Acquire) {
+    let seq_val = HOST_PRESENT_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    if !DLSS5_WAITING_FOR_FRAME.load(Ordering::SeqCst) {
         return;
     }
     let (lock, cv) = host_present_wake();
     if let Ok(mut seq) = lock.lock() {
-        *seq = seq.wrapping_add(1);
+        *seq = seq_val;
     }
     cv.notify_all();
+}
+
+pub(crate) fn wait_host_present_since(seen_seq: u64, timeout: Duration) {
+    if HOST_PRESENT_SEQ.load(Ordering::SeqCst) != seen_seq {
+        return;
+    }
+    DLSS5_WAITING_FOR_FRAME.store(true, Ordering::SeqCst);
+    if HOST_PRESENT_SEQ.load(Ordering::SeqCst) == seen_seq {
+        let (lock, cv) = host_present_wake();
+        if let Ok(g) = lock.lock() {
+            let _ = cv.wait_timeout_while(g, timeout, |_| {
+                HOST_PRESENT_SEQ.load(Ordering::SeqCst) == seen_seq
+            });
+        }
+    }
+    DLSS5_WAITING_FOR_FRAME.store(false, Ordering::Release);
 }
 
 /// Records the monitor's native refresh rate (`Hz`) and user FPS cap (`0` = Uncapped) so DLSS 5 FG
@@ -1347,6 +1715,7 @@ mod win_impl {
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
     const D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL: i32 = 2;
+    const D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL: i32 = 3;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
@@ -1870,12 +2239,22 @@ mod win_impl {
         clear_active_child_if_pid(dead_pid);
     }
 
-    fn lower_child_priority_to_normal(handle: HANDLE, pid: u32) {
+    fn set_child_priority(handle: HANDLE, pid: u32, above_normal: bool, msg: &str) {
         if handle.is_null() {
             return;
         }
+        let cpu_prio = if above_normal {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        let gpu_prio = if above_normal {
+            D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL
+        } else {
+            D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL
+        };
         unsafe {
-            let _ = SetPriorityClass(handle, NORMAL_PRIORITY_CLASS);
+            let _ = SetPriorityClass(handle, cpu_prio);
             let name = b"gdi32.dll\0";
             let hmod = GetModuleHandleA(name.as_ptr());
             if !hmod.is_null() {
@@ -1883,13 +2262,29 @@ mod win_impl {
                 if let Some(addr) = GetProcAddress(hmod, proc_name.as_ptr()) {
                     type FnSetGpuPrio = unsafe extern "system" fn(HANDLE, i32) -> i32;
                     let func: FnSetGpuPrio = std::mem::transmute(addr);
-                    let _ = func(handle, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL);
+                    let _ = func(handle, gpu_prio);
                 }
             }
         }
-        crate::config::append_boost_log(&format!(
-            "[DLSS5] NGX init settled for pid={pid} — lowered NR-only priority from above_normal to normal"
-        ));
+        crate::config::append_boost_log(&format!("[DLSS5] {msg} (pid={pid})"));
+    }
+
+    fn raise_child_priority_to_above_normal(handle: HANDLE, pid: u32) {
+        set_child_priority(
+            handle,
+            pid,
+            true,
+            "Live FG >= 2x active — raised worker CPU/GPU priority to above_normal",
+        );
+    }
+
+    fn lower_child_priority_to_normal(handle: HANDLE, pid: u32) {
+        set_child_priority(
+            handle,
+            pid,
+            false,
+            "NR-only active — lowered worker CPU/GPU priority to normal",
+        );
     }
 
     /// Child process spawned with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY its 3 private
@@ -2156,7 +2551,7 @@ mod win_impl {
 
     /// Waits for a host `SwapChain::Present()` signal (up to 1.2 ms on DDA or 3 ms on WGC) when a
     /// capture poll returned a non-fresh duplicate frame, keeping DDA phase-aligned with zero 16.7 ms stalls.
-    fn wait_non_fresh_poll(using_dda: bool, fg_active: bool) {
+    fn wait_non_fresh_poll(seen_present_seq: u64, using_dda: bool, fg_active: bool) {
         let timeout = if fg_active {
             if using_dda {
                 Duration::from_micros(900)
@@ -2168,12 +2563,7 @@ mod win_impl {
         } else {
             Duration::from_millis(4)
         };
-        DLSS5_WAITING_FOR_FRAME.store(true, Ordering::Release);
-        let (lock, cv) = host_present_wake();
-        if let Ok(g) = lock.lock() {
-            let _ = cv.wait_timeout(g, timeout);
-        }
-        DLSS5_WAITING_FOR_FRAME.store(false, Ordering::Release);
+        wait_host_present_since(seen_present_seq, timeout);
     }
 
     struct GraySection {
@@ -2361,6 +2751,13 @@ mod win_impl {
                             line.contains("capture=HDR") || line.contains("scRGB"),
                             Ordering::Relaxed,
                         );
+                    }
+                    if line.contains("[main] NR cannot keep up") || line.contains("fg-starvation") {
+                        if let Some(pct) = record_stderr_pressure_hit(Instant::now()) {
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] Worker pressure detected — stepping game headroom cap down -{pct}% for 30s"
+                            ));
+                        }
                     }
                     if line.contains("[pure]")
                         || line.contains("[failure]")
@@ -2563,6 +2960,8 @@ mod win_impl {
         frame_index: u32,
         pts: i64,
         zero_motion: Vec<u8>,
+        pub fg_clamper: FgMultClamper,
+        pub last_ui_rects_active: bool,
     }
 
     impl WorkerSession {
@@ -2582,7 +2981,13 @@ mod win_impl {
             ENGINE_PHASE.store(EnginePhase::Starting as u32, Ordering::Release);
 
             let exe = runtime_dir.join("nvngx.dll");
-            let (work_w, work_h) = compute_work_size(init_w, init_h, params.work_scale_pct);
+            let force_residual_boost = params.stabilizer || params.nr_passes > 1;
+            let (work_w, work_h) = compute_work_size_for_boost(
+                init_w,
+                init_h,
+                params.work_scale_pct,
+                force_residual_boost,
+            );
             let nr_small = work_w < init_w || work_h < init_h;
 
             // Always start initialization with `NS_GPU_PRIORITY=above_normal` (class 3) +
@@ -2596,6 +3001,19 @@ mod win_impl {
                 ("NS_NR_SMALL", Some(if nr_small { "1" } else { "0" }.into())),
                 ("NS_NR_RESIDUAL", Some("1".into())),
                 ("NS_STAB", Some(if params.stabilizer { "1" } else { "0" }.into())),
+                (
+                    "NS_GPU_WAIT_CAPTURE",
+                    Some(
+                        if params.gpu_wait_capture
+                            && params.capture_mode == Dlss5CaptureMode::DdaDisplay
+                        {
+                            "1"
+                        } else {
+                            "0"
+                        }
+                        .into(),
+                    ),
+                ),
                 ("NS_HDR", Some(if effective_hdr { "1" } else { "0" }.into())),
                 ("NS_ARCH_SPOOF", Some(if params.arch_spoof { "1" } else { "0" }.into())),
                 ("NS_DRED", Some("0".into())),
@@ -2606,6 +3024,12 @@ mod win_impl {
                     Some(format!("{},{}", mon_origin.0, mon_origin.1)),
                 ),
             ];
+            if params.stabilizer {
+                let st = format!("{:.2}", (params.stab_strength_pct.min(100) as f32) / 100.0);
+                env_overrides.push(("NS_STAB_STRENGTH", Some(st)));
+            } else {
+                env_overrides.push(("NS_STAB_STRENGTH", None));
+            }
             if params.nr_interval > 1 {
                 env_overrides.push(("NS_NR_INTERVAL", Some(params.nr_interval.to_string())));
             } else {
@@ -2620,6 +3044,22 @@ mod win_impl {
             if let Some(m) = mon_name {
                 env_overrides.push(("NS_OUTPUT", Some(m.to_owned())));
             }
+            if params.nr_preset != Dlss5NrPreset::Auto {
+                env_overrides.push(("NS_NR_PRESET", Some(params.nr_preset.ini_val().to_owned())));
+            } else {
+                env_overrides.push(("NS_NR_PRESET", None));
+            }
+            if params.fg_mult >= 2 {
+                env_overrides.push(("NS_GPU_QUEUE_PRIORITY", Some("high".into())));
+            } else {
+                env_overrides.push(("NS_GPU_QUEUE_PRIORITY", None));
+            }
+            if params.phase_profiler {
+                env_overrides.push(("NS_PHASE", Some("1".into())));
+            } else {
+                env_overrides.push(("NS_PHASE", None));
+            }
+            clear_pressure_backoff();
 
             // Always spawn with ABOVE_NORMAL_PRIORITY_CLASS during NGX cold start so CACK succeeds cleanly.
             let spawn_flags = CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
@@ -2702,6 +3142,8 @@ mod win_impl {
                 frame_index: 0,
                 pts: 0,
                 zero_motion: vec![0u8; SMALL_MOTION_BYTES],
+                fg_clamper: FgMultClamper::new(),
+                last_ui_rects_active: false,
             };
 
             LIVE_FULL_W.store(sess.full_w, Ordering::Relaxed);
@@ -2877,6 +3319,30 @@ mod win_impl {
             }
         }
 
+        pub fn apply_ui_rects(&mut self, active: bool) -> Result<(), String> {
+            let cmd = build_gta6_ui_rects_cmd(active, self.pts);
+            self.write_all(as_bytes(&cmd))?;
+            self.last_ui_rects_active = active;
+            Ok(())
+        }
+
+        pub fn apply_lens(&mut self, params: &NeuralParams) -> Result<(), String> {
+            let cmd = params.build_lens_cmd(self.pts);
+            self.write_all(as_bytes(&cmd))?;
+            let lak = wait_ack(&self.rx, LENS_ACK_MAGIC, Duration::from_secs(5))?;
+            self.active_params.lens_exposure_pct = params.lens_exposure_pct;
+            self.active_params.lens_contrast_pct = params.lens_contrast_pct;
+            self.active_params.lens_saturation_pct = params.lens_saturation_pct;
+            self.active_params.lens_warmth_pct = params.lens_warmth_pct;
+            self.active_params.lens_tint_pct = params.lens_tint_pct;
+            if lak.field1 == 0 {
+                crate::config::append_boost_log(
+                    "[DLSS5] Worker LENS command returned 0 (using pass-through)",
+                );
+            }
+            Ok(())
+        }
+
         pub fn reconfigure_rnsz(
             &mut self,
             params: &NeuralParams,
@@ -2885,7 +3351,13 @@ mod win_impl {
             warmup: u32,
         ) -> Result<(), String> {
             let (full_w, full_h) = validate_rnsz_full_size(full_w, full_h)?;
-            let (work_w, work_h) = compute_work_size(full_w, full_h, params.work_scale_pct);
+            let force_residual_boost = params.stabilizer || params.nr_passes > 1;
+            let (work_w, work_h) = compute_work_size_for_boost(
+                full_w,
+                full_h,
+                params.work_scale_pct,
+                force_residual_boost,
+            );
             let cmd = params.build_header(RESIZE_MAGIC, work_w, work_h, full_w, full_h, warmup);
             self.write_all(as_bytes(&cmd))?;
             let rack = wait_ack(&self.rx, RESIZE_ACK_MAGIC, Duration::from_secs(20))?;
@@ -2942,7 +3414,6 @@ mod win_impl {
         pub fn step_frame(
             &mut self,
             params: &NeuralParams,
-            measured_source_fps: f32,
             reset: bool,
         ) -> Result<(VideoResultHeader, u32), String> {
             // Hard live interlock: if Larp native F10 Frame Gen is ON, force DLSS 5 FG OFF (0)
@@ -2952,7 +3423,9 @@ mod win_impl {
                 crate::injector::active_framegen_multiplier(),
             );
             let hz = LIVE_DISPLAY_HZ.load(Ordering::Relaxed);
-            let eff_fg = clamp_fg_mult_for_display(eff_fg_base, measured_source_fps, hz);
+            let eff_fg = self
+                .fg_clamper
+                .resolve(eff_fg_base, hz, Instant::now());
             let flags = build_frame_flags(
                 false,
                 params.split_pct,
@@ -3115,8 +3588,7 @@ mod win_impl {
         let mut dda_fallback_to_wgc = false;
         let mut wgc_fallback_to_dda = false;
         let mut verified_runtime_key: Option<(PathBuf, u64, u64)> = None;
-        let mut opti_last_sig: Option<(bool, u32, u32, u32, u32, i32, u32, u32, u32, u32, bool, bool)> =
-            None;
+        let mut opti_last_sig = None;
         let mut opti_last_write: Option<Instant> = None;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
@@ -3128,18 +3600,23 @@ mod win_impl {
                 && let Some(opti_ini) = crate::injector::active_optiscaler_live_nr_ini()
             {
                 let cur_sig = (
-                    desired.enabled,
-                    desired.style,
-                    desired.intensity_pct,
-                    desired.local_tone_pct,
-                    desired.local_structure_pct,
-                    desired.skin_structure_pct,
-                    desired.nr_passes,
-                    desired.work_scale_pct,
-                    desired.transfer_strength_pct,
-                    desired.colour_strength_pct,
-                    desired.skin_protection,
-                    desired.presr_spatial_comp,
+                    (
+                        desired.enabled,
+                        desired.style,
+                        desired.intensity_pct,
+                        desired.local_tone_pct,
+                        desired.local_structure_pct,
+                        desired.skin_structure_pct,
+                    ),
+                    (
+                        desired.nr_passes,
+                        desired.work_scale_pct,
+                        desired.transfer_strength_pct,
+                        desired.colour_strength_pct,
+                        desired.skin_protection,
+                        desired.presr_spatial_comp,
+                        desired.nr_preset,
+                    ),
                 );
                 let first_sync = opti_last_sig.is_none();
                 if opti_last_sig != Some(cur_sig) {
@@ -3163,6 +3640,7 @@ mod win_impl {
                         desired.colour_strength_pct,
                         desired.skin_protection,
                         desired.presr_spatial_comp,
+                        desired.nr_preset,
                         first_sync,
                     ) {
                         Ok(changed) => {
@@ -3400,6 +3878,28 @@ mod win_impl {
                 }
             };
 
+            // Configure 2x/3x Cascade immediately after D5V3 -> CACK (before WNDO opens) so the
+            // user never hits a multi-second RNSZ hitch right as the overlay appears!
+            if desired.nr_passes > 1
+                && let Err(err) = sess.reconfigure_rnsz(&desired, init_w, init_h, 10)
+            {
+                crate::config::append_boost_log(&format!(
+                    "[DLSS5] Initial {}x cascade RNSZ error: {err}",
+                    desired.nr_passes
+                ));
+                sess.close_gracefully();
+                clear_live_metrics(EnginePhase::Error);
+                set_status_text(err);
+                backoff_until = Some(Instant::now() + Duration::from_secs(4));
+                continue;
+            }
+            if desired.has_non_neutral_lens() {
+                let _ = sess.apply_lens(&desired);
+            }
+            if desired.fg_ui_protect && desired.fg_mult >= 2 {
+                let _ = sess.apply_ui_rects(true);
+            }
+
             let (init_fg_ok, init_minimized) =
                 is_larp_foreground_and_visible(hwnd, sess.child.pid());
             if init_fg_ok && !init_minimized {
@@ -3440,13 +3940,13 @@ mod win_impl {
             let _mm_timer_guard = MmTimer1msGuard::acquire();
             let mut fps_win_start = Instant::now();
             let mut fps_win_frames = 0u32;
-            let mut measured_source_fps = 0.0f32;
             let mut unfocused_since: Option<Instant> = None;
             let mut pending_resize: Option<((i32, i32), (u32, u32), Instant)> = None;
             let mut last_size_poll = Instant::now();
             let mut last_power_reassert = Instant::now();
             let mut rnsz_debouncer = RnszDebouncer::new();
             let mut fg_debouncer = SettleDebouncer::with_delay_ms(LIVE_FG_DEBOUNCE_MS);
+            let mut lens_debouncer = SettleDebouncer::with_delay_ms(LENS_DEBOUNCE_MS);
             let mut restart_gate = RestartGate::new();
             let mut committed_fg_mult = sess.active_params.fg_mult;
             let mut committed_fg_lite = sess.active_params.fg_lite;
@@ -3519,12 +4019,43 @@ mod win_impl {
                     || cur.fg_lite != committed_fg_lite
                     || cur.split_pct != committed_split_pct;
                 if fg_debouncer.should_apply(live_fg_dirty, cur_gen, now_loop) {
+                    let prev_fg_mult = committed_fg_mult;
                     committed_fg_mult = cur.fg_mult;
                     committed_fg_lite = cur.fg_lite;
                     committed_split_pct = cur.split_pct;
                     sess.active_params.fg_mult = cur.fg_mult;
                     sess.active_params.fg_lite = cur.fg_lite;
                     sess.active_params.split_pct = cur.split_pct;
+                    if prev_fg_mult < 2 && committed_fg_mult >= 2 {
+                        sess.init_priority_lowered = false;
+                        raise_child_priority_to_above_normal(
+                            sess.child.raw_handle(),
+                            sess.child.pid(),
+                        );
+                    } else if prev_fg_mult >= 2
+                        && committed_fg_mult < 2
+                        && sess.capture_active
+                        && sess.frame_index >= 16
+                    {
+                        sess.init_priority_lowered = true;
+                        lower_child_priority_to_normal(
+                            sess.child.raw_handle(),
+                            sess.child.pid(),
+                        );
+                    }
+                }
+
+                let lens_dirty = cur.lens_tuple() != sess.active_params.lens_tuple();
+                if lens_debouncer.should_apply(lens_dirty, cur_gen, now_loop)
+                    && let Err(err) = sess.apply_lens(&cur)
+                {
+                    crate::config::append_boost_log(&format!("[DLSS5] LENS error: {err}"));
+                }
+                let want_ui_protect = cur.fg_ui_protect && committed_fg_mult >= 2;
+                if want_ui_protect != sess.last_ui_rects_active
+                    && let Err(err) = sess.apply_ui_rects(want_ui_protect)
+                {
+                    crate::config::append_boost_log(&format!("[DLSS5] UIRC error: {err}"));
                 }
 
                 if cur.needs_rnsz(&sess.active_params) {
@@ -3708,11 +4239,15 @@ mod win_impl {
                 // uncapped foreground DX12 game leaves ~10% GPU headroom for NR + NVOFA + DLSS-G.
                 let larp_fg_live = crate::injector::active_framegen_multiplier();
                 let requested_eff_fg = effective_dlss5_fg_mult(committed_fg_mult, larp_fg_live);
-                let auto_cap = compute_game_headroom_fps_cap(
+                let base_auto_cap = compute_game_headroom_fps_cap(
                     USER_FPS_CAP.load(Ordering::Relaxed),
                     requested_eff_fg,
                     LIVE_DISPLAY_HZ.load(Ordering::Relaxed),
                     GPU_VRAM_MB.load(Ordering::Relaxed),
+                );
+                let auto_cap = apply_pressure_backoff_to_cap(
+                    base_auto_cap,
+                    active_pressure_reduction_pct(now_loop),
                 );
                 DLSS5_AUTO_GAME_CAP.store(auto_cap, Ordering::Release);
 
@@ -3728,8 +4263,10 @@ mod win_impl {
                 step_params.fg_lite = committed_fg_lite;
                 step_params.split_pct = committed_split_pct;
 
+                let seen_present_seq = current_host_present_seq();
+                force_reset |= consume_scene_reset();
                 let loop_start = Instant::now();
-                match sess.step_frame(&step_params, measured_source_fps, force_reset) {
+                match sess.step_frame(&step_params, force_reset) {
                     Ok((out, eff_fg)) => {
                         force_reset = false;
                         FRAMES_PROCESSED.fetch_add(1, Ordering::Relaxed);
@@ -3743,7 +4280,7 @@ mod win_impl {
                         let dt = fps_win_start.elapsed().as_secs_f32();
                         if dt >= 0.75 {
                             let fps = (fps_win_frames as f32) / dt;
-                            measured_source_fps = fps;
+                            sess.fg_clamper.update_window(fps);
                             NR_FPS_X10.store(
                                 (fps * 10.0).round().clamp(0.0, 9999.0) as u32,
                                 Ordering::Relaxed,
@@ -3773,7 +4310,7 @@ mod win_impl {
                         } else {
                             pacer.reset();
                             if !fresh {
-                                wait_non_fresh_poll(sess.using_dda, eff_fg >= 2);
+                                wait_non_fresh_poll(seen_present_seq, sess.using_dda, eff_fg >= 2);
                             }
                         }
                     }
@@ -3835,6 +4372,14 @@ mod tests {
         // 1440p @ 65% -> 1664x936 (exact even work size for Boost Matched Residual Composite!)
         assert_eq!(compute_work_size(2560, 1440, 65), (1664, 936));
         assert_eq!(compute_work_size(2560, 1440, 100), (2560, 1440));
+        assert_eq!(
+            compute_work_size_for_boost(2560, 1440, 100, true),
+            (2558, 1438)
+        );
+        assert_eq!(
+            compute_work_size_for_boost(2560, 1440, 100, false),
+            (2560, 1440)
+        );
         // 4K is always capped to <= 2560x1440 (NGX feature 18 ceiling).
         let (w4k, h4k) = compute_work_size(3840, 2160, 100);
         assert!(w4k <= WORK_MAX_W && h4k <= WORK_MAX_H);
@@ -4021,7 +4566,11 @@ mod tests {
     #[test]
     fn neuralscreen_v270_pinned_hashes_and_dir_verifier_detect_tampering() {
         assert_eq!(NEURALSCREEN_ARCHIVE_SHA256.len(), 64);
-        assert!(NEURALSCREEN_ARCHIVE_URL.starts_with("https://github.com/perseval-BLR/NeuralScreen/"));
+        assert_eq!(
+            NEURALSCREEN_ARCHIVE_URL,
+            "https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.1/neuralscreen-v2.7.1-full.zip"
+        );
+        assert_eq!(NEURALSCREEN_ARCHIVE_SIZE_BYTES, 229_282_925);
         assert!(NEURALSCREEN_HOST_SOURCE_URL.ends_with("/native/dlss5-feed-host64.cpp"));
         assert_eq!(NEURALSCREEN_PINNED_DLLS.len(), 5);
         for &(name, sha) in NEURALSCREEN_PINNED_DLLS {
@@ -4030,6 +4579,7 @@ mod tests {
             assert_eq!(pinned_dll_sha256(&name.to_ascii_uppercase()), Some(sha));
         }
         assert_eq!(pinned_dll_sha256("unknown.dll"), None);
+        assert_eq!(NEURALSCREEN_V270_NVNGX_SHA256.len(), 64);
 
         let tmp = std::env::temp_dir().join(format!("m0_ns_hash_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -4134,15 +4684,22 @@ mod tests {
         assert!(!b.needs_worker_restart(&a, false));
         assert!(b.needs_worker_restart(&a, true));
 
-        // Crossing 0x <-> >=2x FG restarts worker so NS_GPU_PRIORITY=above_normal + ABOVE_NORMAL_PRIORITY_CLASS
-        // take effect; stepping 2x <-> 4x stays live via FRM1!
+        // Toggling FG 0x <-> >=2x or stepping 2x <-> 4x updates live via FRM1 & priority helpers
+        // WITHOUT forcing a cold worker restart; changing NR model preset or phase profiler DOES restart.
         let mut fg2 = a.clone();
         fg2.fg_mult = 2;
-        assert!(fg2.needs_worker_restart(&a, false));
-        assert!(a.needs_worker_restart(&fg2, false));
+        assert!(!fg2.needs_worker_restart(&a, false));
+        assert!(!a.needs_worker_restart(&fg2, false));
         let mut fg4 = fg2.clone();
         fg4.fg_mult = 4;
         assert!(!fg4.needs_worker_restart(&fg2, false));
+
+        let mut preset_b = a.clone();
+        preset_b.nr_preset = Dlss5NrPreset::OptimizedB;
+        assert!(preset_b.needs_worker_restart(&a, false));
+        let mut prof = a.clone();
+        prof.phase_profiler = true;
+        assert!(prof.needs_worker_restart(&a, false));
     }
 
     #[test]
@@ -4282,5 +4839,178 @@ mod tests {
             gate.evaluate(true, false, 1, 5, t1 + Duration::from_millis(750)),
             RestartDecision::ExecuteNow
         );
+    }
+
+    #[test]
+    fn host_present_seq_prevents_lost_wakeup_race() {
+        let seen = current_host_present_seq();
+        // Simulate Present finishing between step_frame() and wait_non_fresh_poll().
+        notify_host_present();
+        let t0 = Instant::now();
+        wait_host_present_since(seen, Duration::from_millis(500));
+        assert!(
+            t0.elapsed() < Duration::from_millis(30),
+            "notify_host_present before wait_host_present_since must not sleep out timeout"
+        );
+    }
+
+    #[test]
+    fn fg_mult_clamper_smooths_jitter_enforces_hysteresis_and_cooldown() {
+        let t0 = Instant::now();
+        // 1. Display-refresh envelope test at 240 Hz with base FPS ~78 (passes >= 68 FPS 4x+ floor):
+        //    78 * 3 = 234 <= 240 * 1.04 (249.6) holds 3x across +-3 FPS jitter.
+        let mut clamper = FgMultClamper::new();
+        clamper.update_window(78.0);
+        assert_eq!(clamper.resolve(3, 240, t0), 3);
+
+        for (i, fps) in [81.0, 75.0, 82.0, 76.0, 81.0, 77.0].iter().enumerate() {
+            clamper.update_window(*fps);
+            let now = t0 + Duration::from_millis(((i + 1) as u64) * 500);
+            assert_eq!(
+                clamper.resolve(3, 240, now),
+                3,
+                "minor +-3 FPS jitter around 240/3 must not oscillate multiplier at step {i}"
+            );
+        }
+
+        // Sustained jump to 92 FPS past 4500ms cooldown (92 * 3 = 276 > 240 * 1.04 = 249.6) steps 3x -> 2x.
+        for _ in 0..8 {
+            clamper.update_window(92.0);
+        }
+        let t_down = t0 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(clamper.resolve(3, 240, t_down), 2);
+
+        // Dropping back to 70 FPS (70 * 3 = 210 <= 240 * 0.92 = 220.8, and >= 58 FPS) waits for cooldown.
+        for _ in 0..8 {
+            clamper.update_window(70.0);
+        }
+        assert_eq!(clamper.resolve(3, 240, t_down + Duration::from_millis(1000)), 2);
+        assert_eq!(
+            clamper.resolve(3, 240, t_down + Duration::from_millis(FG_MULT_COOLDOWN_MS + 50)),
+            3
+        );
+
+        // 2. Phase 4.2 Base-FPS optical-flow floors across 50 / 60 / 72 FPS on a 360 Hz panel (req = 4x):
+        let mut base_clamper = FgMultClamper::new();
+        // Enter at 72 FPS (>= 68 FPS floor) -> 4x allowed.
+        for _ in 0..8 {
+            base_clamper.update_window(72.0);
+        }
+        assert_eq!(base_clamper.resolve(4, 360, t0), 4);
+
+        // Dip to 64 FPS (inside [62, 68) hysteresis band) -> holds 4x without thrashing!
+        for _ in 0..16 {
+            base_clamper.update_window(64.0);
+        }
+        let t1 = t0 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(base_clamper.resolve(4, 360, t1), 4);
+
+        // Drop below 62 FPS (60.0 FPS) -> steps down 4x -> 3x.
+        for _ in 0..16 {
+            base_clamper.update_window(60.0);
+        }
+        assert_eq!(base_clamper.resolve(4, 360, t1), 3);
+
+        // Dip to 54 FPS (inside [52, 58) hysteresis band) past cooldown -> holds 3x!
+        for _ in 0..16 {
+            base_clamper.update_window(54.0);
+        }
+        let t2 = t1 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(base_clamper.resolve(4, 360, t2), 3);
+
+        // Drop below 52 FPS (50.0 FPS) past cooldown -> steps down 3x -> 2x.
+        for _ in 0..16 {
+            base_clamper.update_window(50.0);
+        }
+        let t3 = t2 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(base_clamper.resolve(4, 360, t3), 2);
+
+        // Recover to 60 FPS (>= 58 FPS enter floor for 3x) -> steps up 2x -> 3x after cooldown.
+        for _ in 0..16 {
+            base_clamper.update_window(60.0);
+        }
+        let t4 = t3 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(base_clamper.resolve(4, 360, t4), 3);
+
+        // Recover to 72 FPS (>= 68 FPS enter floor for 4x) -> steps up 3x -> 4x after cooldown.
+        for _ in 0..16 {
+            base_clamper.update_window(72.0);
+        }
+        let t5 = t4 + Duration::from_millis(FG_MULT_COOLDOWN_MS + 100);
+        assert_eq!(base_clamper.resolve(4, 360, t5), 4);
+    }
+
+    #[test]
+    fn stderr_pressure_backoff_steps_cap_down_and_respects_floor() {
+        let t0 = Instant::now();
+        let mut st = PressureBackoffState::default();
+        assert_eq!(st.record_hit(t0), None);
+        // Second pressure line within 5s triggers -5% backoff for 30s.
+        assert_eq!(st.record_hit(t0 + Duration::from_secs(2)), Some(5));
+        assert_eq!(st.active_reduction_pct(t0 + Duration::from_secs(3)), 5);
+        assert_eq!(apply_pressure_backoff_to_cap(70, 5), 66);
+        assert_eq!(apply_pressure_backoff_to_cap(37, 20), 36);
+        // After 30s expires back to 0%.
+        assert_eq!(st.active_reduction_pct(t0 + Duration::from_secs(33)), 0);
+    }
+
+    #[test]
+    fn video_lens_cmd_wire_layout_and_48_byte_serialization() {
+        assert_eq!(std::mem::size_of::<VideoLensCmd>(), 48);
+        let mut cfg = BoostConfig::default();
+        cfg.dlss5_lens_exposure = 0.25;
+        cfg.dlss5_lens_contrast = 1.20;
+        cfg.dlss5_lens_saturation = 1.15;
+        cfg.dlss5_lens_warmth = -0.10;
+        cfg.dlss5_lens_tint = 0.05;
+        let p = NeuralParams::from_config(&cfg);
+        assert!(p.has_non_neutral_lens());
+        let cmd = p.build_lens_cmd(77);
+        let bytes = as_bytes(&cmd);
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), LENS_MAGIC);
+        assert_eq!(i64::from_le_bytes(bytes[16..24].try_into().unwrap()), 77);
+        assert!((f32::from_le_bytes(bytes[24..28].try_into().unwrap()) - 1.15).abs() < 0.001);
+        assert!((f32::from_le_bytes(bytes[28..32].try_into().unwrap()) - 0.25).abs() < 0.001);
+        assert!((f32::from_le_bytes(bytes[32..36].try_into().unwrap()) - 1.20).abs() < 0.001);
+        assert!((f32::from_le_bytes(bytes[36..40].try_into().unwrap()) - (-0.10)).abs() < 0.001);
+        assert!((f32::from_le_bytes(bytes[40..44].try_into().unwrap()) - 0.05).abs() < 0.001);
+    }
+
+    #[test]
+    fn phase4_scene_reset_consumes_once_and_ui_rects_wire_layout_is_280_bytes() {
+        let _ = consume_scene_reset();
+        assert!(!consume_scene_reset());
+        trigger_scene_reset();
+        assert!(consume_scene_reset());
+        assert!(!consume_scene_reset());
+
+        assert_eq!(std::mem::size_of::<VideoUiRectsCmd>(), 280);
+        let on_cmd = build_gta6_ui_rects_cmd(true, 123);
+        let bytes = as_bytes(&on_cmd);
+        assert_eq!(bytes.len(), 280);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), UI_RECTS_MAGIC);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1);
+        let rects = on_cmd.rects;
+        assert_eq!(rects[1], [0u16; 4], "center reticle cutout rect must stay zeroed");
+        assert_eq!(i64::from_le_bytes(bytes[16..24].try_into().unwrap()), 123);
+
+        let off_cmd = build_gta6_ui_rects_cmd(false, 124);
+        assert_eq!({ off_cmd.count }, 0);
+
+        // NS_STAB_STRENGTH / NS_GPU_WAIT_CAPTURE trigger restart; fg_ui_protect is opt-in and stays live.
+        let p1 = NeuralParams::from_config(&BoostConfig::default());
+        assert_eq!(p1.stab_strength_pct, 60);
+        assert!(p1.gpu_wait_capture);
+        assert!(!p1.fg_ui_protect);
+        let mut p2 = p1.clone();
+        p2.stab_strength_pct = 75;
+        assert!(p2.needs_worker_restart(&p1, false));
+        p2.stab_strength_pct = 60;
+        p2.gpu_wait_capture = false;
+        assert!(p2.needs_worker_restart(&p1, false));
+        p2.gpu_wait_capture = true;
+        p2.fg_ui_protect = true;
+        assert!(!p2.needs_worker_restart(&p1, false));
     }
 }
