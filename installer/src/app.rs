@@ -881,12 +881,12 @@ pub fn run_app(edition: ui_state::AppEdition) {
             if total > 0 {
                 let pct = ((done as f64 / total as f64) * 100.0).min(100.0);
                 println!(
-                    "[M0 AMDNR 0.3.5.8.30] {stage}: {pct:.0}% ({:.1} / {:.1} MB)",
+                    "[M0 AMDNR Launcher] {stage}: {pct:.0}% ({:.1} / {:.1} MB)",
                     done as f64 / (1024.0 * 1024.0),
                     total as f64 / (1024.0 * 1024.0)
                 );
             } else {
-                println!("[M0 AMDNR 0.3.5.8.30] {stage}");
+                println!("[M0 AMDNR Launcher] {stage}");
             }
         }) {
             Ok(lines) => {
@@ -2347,7 +2347,7 @@ mod win_gui {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            "Please select a valid Larp / VODKA folder before downloading AMDNR 0.3.5.8.30.",
+                            "Please select a valid Larp / VODKA folder before downloading AMDNR Launcher.",
                         );
                     });
                     request_repaint(hwnd);
@@ -2365,11 +2365,7 @@ mod win_gui {
                     st.dl_progress_t = 0.0;
                     st.push_log(
                         LogSeverity::Info,
-                        format!(
-                            "Downloading & SHA-256 verifying official AMDNR {} ({}, ~75.7 MB, GPL-3.0) from 3zwr1/AMD-NR---OptiScaler...",
-                            m0_mod_menu::amd_support::AMDNR_VERSION,
-                            m0_mod_menu::amd_support::AMDNR_LAUNCHER_FILENAME
-                        ),
+                        "Resolving & SHA-256 verifying latest official AMDNR Launcher (GPL-3.0) from 3zwr1/AMD-NR---OptiScaler...",
                     );
                 });
                 request_repaint(hwnd);
@@ -3721,7 +3717,7 @@ mod win_gui {
                                     "✓ AMD FSR 4.1.2 + FG 4.0.2 (SDK 2.4.0) installed & SHA-256 verified!"
                                 }
                                 crate::ui_state::DownloadKind::AmdnrLauncher => {
-                                    "✓ AMDNR 0.3.5.8.30 Launcher ready!"
+                                    "✓ AMDNR Launcher ready!"
                                 }
                                 _ => {
                                     "✓ DLSS 5 Neural Runtime v2.7.0 installed & SHA-256 verified!"
@@ -3736,7 +3732,7 @@ mod win_gui {
                             if dl_kind == crate::ui_state::DownloadKind::AmdnrLauncher {
                                 st.push_log(
                                     LogSeverity::Error,
-                                    format!("AMDNR 0.3.5.8.30 Download Error: {err}"),
+                                    format!("AMDNR Launcher Download Error: {err}"),
                                 );
                                 st.push_log(
                                     LogSeverity::Info,

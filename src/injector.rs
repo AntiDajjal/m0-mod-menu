@@ -167,6 +167,12 @@ pub fn resolve_larp_settings_ini_path() -> PathBuf {
         .join("7952987A")
         .join("settings.ini");
     if is_vodka_process() && !portable.is_file() {
+        if let Some(cfg_data_ini) = resolve_vodka_data_dir_from_launcher_config(&root)
+            .map(|d| d.join("7952987A").join("settings.ini"))
+            .filter(|p| p.is_file())
+        {
+            return cfg_data_ini;
+        }
         if let Some(sibling) = root.parent().map(|p| {
             p.join("app.skuza.vodka")
                 .join("data")
@@ -398,6 +404,21 @@ pub fn set_larp_f10_framegen_off() -> Result<String, String> {
     set_larp_f10_framegen_off_at(&path)
 }
 
+/// Immediately enforces game-side Streamline FG & Reflex exclusion in the live process
+/// environment whenever `[DLSS5]` Frame Generation is enabled (`dlss5_enabled && dlss5_fg_mult >= 2`).
+pub fn enforce_live_dlss5_fg_exclusion(cfg: &BoostConfig, hw: &HardwareProfile) {
+    if !is_larp_process() || !hw.is_nvidia {
+        return;
+    }
+    if cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2 {
+        set_env_var("LARP_FRAME_GENERATION", "off");
+        set_env_var("LARP_REFLEX", "0");
+        set_env_var("LARP_REFLEX_SLEEP", "0");
+        set_env_var("LARP_MFG_UNLOCKER", "0");
+        invalidate_fg_cache();
+    }
+}
+
 /// Builds the real `LARP_*` environment switch plan for Phase B pre-device injection.
 pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'static str, String)> {
     let mut plan: Vec<(&'static str, String)> = Vec::with_capacity(20);
@@ -539,6 +560,8 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         plan.push(("LARP_DLSS_PRESET", preset.to_owned()));
     }
     let dlss5_no_f10_fg = hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg();
+    let dlss5_fg_active = hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
+    let dlss5_excludes_larp_fg = dlss5_no_f10_fg || dlss5_fg_active;
     if hw.is_nvidia {
         // Larp v1.3.1 opt-in native NVIDIA float forms (FMax/FMin, med3 clamp, legacy_mul)
         if cfg.host_float_fast {
@@ -551,7 +574,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         if let Some(v) = cfg.nvidia_shadow_replace.env_val() {
             plan.push(("LARP_NVIDIA_SHADOW_REPLACE", v.to_owned()));
         }
-        if !cfg.reflex_sleep {
+        if !cfg.reflex_sleep || dlss5_fg_active {
             plan.push(("LARP_REFLEX_SLEEP", "0".into()));
         }
         if reflex2_on {
@@ -570,11 +593,12 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
                 }
             }
         } else {
-            if cfg.reflex_mode == ReflexMode::Off {
+            if cfg.reflex_mode == ReflexMode::Off || dlss5_fg_active {
                 plan.push(("LARP_REFLEX", "0".into()));
             }
-            if dlss5_no_f10_fg {
-                // Separate DLSS 5 Neural preset: force Larp/VODKA F10 Frame Gen & MFG Unlocker OFF.
+            if dlss5_excludes_larp_fg {
+                // Separate DLSS 5 Neural preset or active DLSS 5 FG: force Larp/VODKA Streamline
+                // Frame Gen & MFG Unlocker OFF so Streamline and NeuralScreen never contend.
                 plan.push(("LARP_MFG_UNLOCKER", "0".into()));
                 plan.push(("LARP_FRAME_GENERATION", "off".into()));
             } else if cfg.mfg_unlocker && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell {
@@ -591,7 +615,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         }
     }
     if !reflex2_on
-        && !dlss5_no_f10_fg
+        && !dlss5_excludes_larp_fg
         && let Some(v) = cfg.frame_generator_choice.env_val()
     {
         if v != "dlss" || hw.supports_dlss_fg() {
@@ -1103,12 +1127,13 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
     crate::telemetry::set_reflex2_active(reflex2_on);
 
+    let dlss5_fg_active = hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
     if !vodka {
         remove_env_var("LARP_WAIT_PIPELINES");
         remove_env_var("LARP_PIPELINE_WORKERS");
         remove_env_var("LARP_IN_WORLD_PIPELINE_WORKERS");
         remove_env_var("LARP_DLSS_INT8");
-        if !(hw.is_nvidia && cfg.reflex_mode == ReflexMode::Off) {
+        if !(hw.is_nvidia && (cfg.reflex_mode == ReflexMode::Off || dlss5_fg_active)) {
             remove_env_var("LARP_REFLEX");
         }
     }
@@ -1118,7 +1143,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !cfg.keep_game_taa {
         remove_env_var("LARP_KEEP_GAME_TAA");
     }
-    if cfg.reflex_sleep {
+    if cfg.reflex_sleep && !dlss5_fg_active {
         remove_env_var("LARP_REFLEX_SLEEP");
     }
     if !reflex2_on {
@@ -1127,6 +1152,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         remove_env_var("LARP_FG_BACKEND");
     }
     if !vodka
+        && !dlss5_fg_active
         && cfg.f10_picture_target != F10PictureTarget::SeriesX1440Dlss5NoFg
         && (reflex2_on
             || !cfg.mfg_unlocker
@@ -1203,8 +1229,12 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
                     k,
                     "LARP_MFG_UNLOCKER" | "LARP_VSYNC" | "LARP_STREAMLINE_DIR" | "LARP_NO_TEARING"
                 );
+            let force_dlss5_fg_override = (dlss5_fg_active
+                || (hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg()))
+                && k == "LARP_MFG_UNLOCKER";
             if !((hw.is_amd || cfg.dlss5_enabled) && k == "LARP_ASYNC_COMPUTE")
                 && !force_reflex2_override
+                && !force_dlss5_fg_override
                 && let Some(ref cur) = existing
                 && !cur.trim().is_empty()
             {
@@ -3455,29 +3485,33 @@ fn sync_f10_settings_ini_at_impl(
         } else {
             "quality"
         };
-        let dlss5_no_fg = cfg.f10_picture_target.is_dlss5_no_fg();
+        let dlss5_no_fg = cfg.f10_picture_target.is_dlss5_no_fg()
+            || (hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2);
         let sharp_val = if dlss5_no_fg { "off" } else { sharp };
-        let fg_val = match cfg.f10_picture_target {
-            F10PictureTarget::SeriesS1080NoFg
-            | F10PictureTarget::SeriesS1440NoFg
-            | F10PictureTarget::SeriesX1080NoFg
-            | F10PictureTarget::SeriesX1440NoFg
-            | F10PictureTarget::SeriesX4kNoFg
-            | F10PictureTarget::SeriesX1080Dlss5NoFg
-            | F10PictureTarget::SeriesX1440Dlss5NoFg
-            | F10PictureTarget::SeriesX4kDlss5NoFg => "off",
-            F10PictureTarget::SeriesS1080Quality2xFg
-            | F10PictureTarget::SeriesS1440Quality2xFg
-            | F10PictureTarget::SeriesX1080Quality2xFg
-            | F10PictureTarget::SeriesX1440Quality2xFg => fg_2x,
-            F10PictureTarget::SeriesX1440Balanced3xFg
-            | F10PictureTarget::SeriesS1440MaxRtDlss5
-            | F10PictureTarget::SeriesS4kMaxRtDlss5
-            | F10PictureTarget::SeriesX4kQuality3xFg => fg_3x,
-            F10PictureTarget::SeriesX1440MaxRtDlss5 | F10PictureTarget::SeriesX4kMaxRtDlss5 => {
-                fg_4x
+        let fg_val = if dlss5_no_fg {
+            "off"
+        } else {
+            match cfg.f10_picture_target {
+                F10PictureTarget::SeriesS1080NoFg
+                | F10PictureTarget::SeriesS1440NoFg
+                | F10PictureTarget::SeriesX1080NoFg
+                | F10PictureTarget::SeriesX1440NoFg
+                | F10PictureTarget::SeriesX4kNoFg
+                | F10PictureTarget::SeriesX1080Dlss5NoFg
+                | F10PictureTarget::SeriesX1440Dlss5NoFg
+                | F10PictureTarget::SeriesX4kDlss5NoFg => "off",
+                F10PictureTarget::SeriesS1080Quality2xFg
+                | F10PictureTarget::SeriesS1440Quality2xFg
+                | F10PictureTarget::SeriesX1080Quality2xFg
+                | F10PictureTarget::SeriesX1440Quality2xFg => fg_2x,
+                F10PictureTarget::SeriesX1440Balanced3xFg
+                | F10PictureTarget::SeriesS1440MaxRtDlss5
+                | F10PictureTarget::SeriesS4kMaxRtDlss5
+                | F10PictureTarget::SeriesX4kQuality3xFg => fg_3x,
+                F10PictureTarget::SeriesX1440MaxRtDlss5
+                | F10PictureTarget::SeriesX4kMaxRtDlss5 => fg_4x,
+                F10PictureTarget::KeepUserCurrent => "off",
             }
-            F10PictureTarget::KeepUserCurrent => "off",
         };
         let mut v = vec![
             ("resolution", res),
@@ -3816,6 +3850,22 @@ pub fn apply_vodka_switch_plan_adjustments(
                 }
             }
         }
+    }
+    if hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2 && !reflex2_on {
+        plan.retain(|(k, _)| {
+            !matches!(
+                *k,
+                "LARP_FRAME_GENERATOR"
+                    | "LARP_FRAME_GENERATION"
+                    | "LARP_REFLEX"
+                    | "LARP_REFLEX_SLEEP"
+                    | "LARP_MFG_UNLOCKER"
+            )
+        });
+        plan.push(("LARP_FRAME_GENERATION", "off".into()));
+        plan.push(("LARP_REFLEX", "0".into()));
+        plan.push(("LARP_REFLEX_SLEEP", "0".into()));
+        plan.push(("LARP_MFG_UNLOCKER", "0".into()));
     }
 }
 
@@ -4180,6 +4230,34 @@ pub fn find_vodka_launcher_config_for_root(vodka_root: &Path) -> Option<PathBuf>
     candidates.into_iter().find(|p| p.is_file())
 }
 
+fn resolve_vodka_data_dir_from_launcher_config(vodka_root: &Path) -> Option<PathBuf> {
+    let cfg_path = find_vodka_launcher_config_for_root(vodka_root)?;
+    let text = std::fs::read_to_string(cfg_path).ok()?;
+    let (s, e) = json_find_value_span_in_slice(&text, "dataDir")?;
+    let raw = text[s..e].trim();
+    let unquoted = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut unescaped = String::with_capacity(unquoted.len());
+    let mut chars = unquoted.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => unescaped.push('\\'),
+                Some('/') => unescaped.push('/'),
+                Some('"') => unescaped.push('"'),
+                Some(other) => {
+                    unescaped.push('\\');
+                    unescaped.push(other);
+                }
+                None => {}
+            }
+        } else {
+            unescaped.push(c);
+        }
+    }
+    let trimmed = unescaped.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
 fn json_escape_str_val(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -4538,7 +4616,9 @@ pub fn patch_vodka_launcher_config_at(
         changed += 1;
     }
 
-    let dlss5_no_f10_fg = hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg();
+    let dlss5_no_f10_fg = hw.is_nvidia
+        && (cfg.f10_picture_target.is_dlss5_no_fg()
+            || (cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2));
     let use_mfg = hw.is_nvidia
         && cfg.mfg_unlocker
         && !reflex2_on
@@ -7154,6 +7234,42 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(txt.contains("ray_reconstruction = off"), "{txt}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dlss5_fg_enforces_game_side_streamline_fg_and_reflex_exclusion() {
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_050,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.reflex_mode = ReflexMode::Reflex1;
+        cfg.dlss5_enabled = true;
+        cfg.dlss5_fg_mult = 2;
+        cfg.mfg_unlocker = true;
+        cfg.frame_generator_choice = crate::config::FrameGeneratorChoiceMode::Dlss;
+        cfg.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+
+        let mut plan = build_switch_plan(&cfg, &hw);
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_GENERATION" && v == "off"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_REFLEX" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATOR"));
+
+        apply_vodka_switch_plan_adjustments(&mut plan, &cfg, &hw);
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_GENERATION" && v == "off"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_REFLEX" && v == "0"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATOR"));
     }
 
     #[test]

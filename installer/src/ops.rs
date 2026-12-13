@@ -152,22 +152,10 @@ pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNe
     m0_mod_menu::amd_support::detect_amd_neural_backend(larp_dir)
 }
 
-/// Returns the path to a downloaded `AMDNR-Launcher-0.3.5.141.exe` inside `Larp\M0ModMenu\amdnr\`
-/// (or `Larp\`) when its file size matches the official release size.
+/// Returns the newest portable `AMDNR-Launcher-*.exe` (`> 10 MB`) inside
+/// `Larp\M0ModMenu\amdnr\` or the port root (so dynamically resolved and self-updated builds match).
 pub fn amdnr_launcher_path(larp_dir: &Path) -> Option<PathBuf> {
-    use m0_mod_menu::amd_support::{AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_SIZE};
-    let managed = larp_dir
-        .join("M0ModMenu")
-        .join("amdnr")
-        .join(AMDNR_LAUNCHER_FILENAME);
-    if std::fs::metadata(&managed).is_ok_and(|m| m.is_file() && m.len() == AMDNR_LAUNCHER_SIZE) {
-        return Some(managed);
-    }
-    let root = larp_dir.join(AMDNR_LAUNCHER_FILENAME);
-    if std::fs::metadata(&root).is_ok_and(|m| m.is_file() && m.len() == AMDNR_LAUNCHER_SIZE) {
-        return Some(root);
-    }
-    None
+    m0_mod_menu::amd_support::find_newest_amdnr_launcher_exe(larp_dir)
 }
 
 /// Launches a SHA-256-verified local executable cleanly via Windows `ShellExecuteW`.
@@ -1172,9 +1160,419 @@ where
     Err("Direct download supported on Windows only.".into())
 }
 
-/// Downloads the official GPL-3.0, Authenticode-signed `AMDNR-Launcher-0.3.5.141.exe`
-/// (`3zwr1/AMD-NR---OptiScaler` release `Alpha0.3.5.8.30`) directly from GitHub via native
-/// `winhttp.dll`, verifies its exact pinned FIPS 180-4 SHA-256 BEFORE atomic placement into
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedGitHubAsset {
+    name: String,
+    browser_download_url: String,
+    digest: Option<String>,
+    size: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedAmdnrRelease {
+    version_label: String,
+    filename: String,
+    download_url: String,
+    expected_size: u64,
+    expected_sha256: Option<String>,
+    sha256sums_url: Option<String>,
+    from_fallback: bool,
+}
+
+impl ResolvedAmdnrRelease {
+    fn pinned_fallback() -> Self {
+        use m0_mod_menu::amd_support::{
+            AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_SHA256, AMDNR_LAUNCHER_SIZE,
+            AMDNR_LAUNCHER_URL, AMDNR_VERSION,
+        };
+        Self {
+            version_label: AMDNR_VERSION.to_owned(),
+            filename: AMDNR_LAUNCHER_FILENAME.to_owned(),
+            download_url: AMDNR_LAUNCHER_URL.to_owned(),
+            expected_size: AMDNR_LAUNCHER_SIZE,
+            expected_sha256: Some(AMDNR_LAUNCHER_SHA256.to_owned()),
+            sha256sums_url: None,
+            from_fallback: true,
+        }
+    }
+}
+
+fn parse_json_string_literal(s: &str, start_quote: usize) -> Option<(String, usize)> {
+    if !s.as_bytes().get(start_quote).is_some_and(|&b| b == b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut iter = s[start_quote + 1..].char_indices();
+    while let Some((rel, c)) = iter.next() {
+        if c == '\\' {
+            let (_, esc) = iter.next()?;
+            match esc {
+                '"' | '\\' | '/' => out.push(esc),
+                'b' => out.push('\x08'),
+                'f' => out.push('\x0c'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        hex.push(iter.next()?.1);
+                    }
+                    if let Ok(code) = u32::from_str_radix(&hex, 16)
+                        && let Some(ch) = char::from_u32(code)
+                    {
+                        out.push(ch);
+                    }
+                }
+                other => out.push(other),
+            }
+        } else if c == '"' {
+            return Some((out, start_quote + 1 + rel + c.len_utf8()));
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+fn skip_ascii_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn extract_root_json_string(json: &str, wanted_key: &str) -> Option<String> {
+    let b = json.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let (s, next_i) = parse_json_string_literal(json, i)?;
+                i = skip_ascii_ws(b, next_i);
+                if brace_depth == 1 && bracket_depth == 0 && b.get(i) == Some(&b':') {
+                    i = skip_ascii_ws(b, i + 1);
+                    if b.get(i) == Some(&b'"') {
+                        let (val, val_next) = parse_json_string_literal(json, i)?;
+                        if s == wanted_key {
+                            return Some(val);
+                        }
+                        i = val_next;
+                        continue;
+                    }
+                }
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_json_assets_array(json: &str) -> Vec<&str> {
+    let b = json.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let Some((key, next_i)) = parse_json_string_literal(json, i) else {
+                    break;
+                };
+                i = skip_ascii_ws(b, next_i);
+                if brace_depth == 1
+                    && bracket_depth == 0
+                    && key == "assets"
+                    && b.get(i) == Some(&b':')
+                {
+                    let arr_start = skip_ascii_ws(b, i + 1);
+                    if b.get(arr_start) == Some(&b'[') {
+                        let mut out = Vec::new();
+                        let mut j = arr_start + 1;
+                        let mut arr_depth = 1i32;
+                        let mut elem_brace = 0i32;
+                        let mut elem_start = None;
+                        while j < b.len() && arr_depth > 0 {
+                            match b[j] {
+                                b'"' => {
+                                    let Some((_, next_j)) = parse_json_string_literal(json, j) else {
+                                        break;
+                                    };
+                                    j = next_j;
+                                    continue;
+                                }
+                                b'[' if elem_brace == 0 => arr_depth += 1,
+                                b']' if elem_brace == 0 => arr_depth -= 1,
+                                b'{' => {
+                                    if elem_brace == 0 {
+                                        elem_start = Some(j);
+                                    }
+                                    elem_brace += 1;
+                                }
+                                b'}' => {
+                                    elem_brace -= 1;
+                                    if elem_brace == 0
+                                        && let Some(start) = elem_start.take()
+                                    {
+                                        out.push(&json[start..=j]);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        return out;
+                    }
+                }
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    Vec::new()
+}
+
+fn parse_github_asset_object(obj: &str) -> ParsedGitHubAsset {
+    let b = obj.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut asset = ParsedGitHubAsset {
+        name: String::new(),
+        browser_download_url: String::new(),
+        digest: None,
+        size: 0,
+    };
+
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let Some((key, next_i)) = parse_json_string_literal(obj, i) else {
+                    break;
+                };
+                i = skip_ascii_ws(b, next_i);
+                if brace_depth == 1 && bracket_depth == 0 && b.get(i) == Some(&b':') {
+                    let val_i = skip_ascii_ws(b, i + 1);
+                    if b.get(val_i) == Some(&b'"') {
+                        if let Some((val, val_next)) = parse_json_string_literal(obj, val_i) {
+                            match key.as_str() {
+                                "name" => asset.name = val,
+                                "browser_download_url" => asset.browser_download_url = val,
+                                "digest" => asset.digest = Some(val),
+                                _ => {}
+                            }
+                            i = val_next;
+                            continue;
+                        }
+                    } else if key == "size" {
+                        let mut end = val_i;
+                        while end < b.len() && b[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        if end > val_i
+                            && let Ok(parsed) = obj[val_i..end].parse::<u64>()
+                        {
+                            asset.size = parsed;
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                continue;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth -= 1,
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    asset
+}
+
+fn parse_github_asset_sha256_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("sha256:")
+        .or_else(|| trimmed.strip_prefix("SHA256:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn format_amdnr_tag_label(tag_name: &str) -> String {
+    let trimmed = tag_name.trim();
+    let stripped = trimmed
+        .strip_prefix("Alpha")
+        .or_else(|| trimmed.strip_prefix("alpha"))
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty() {
+        trimmed.to_owned()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn validate_amdnr_release_download_url(url: &str) -> Result<(), String> {
+    use m0_mod_menu::amd_support::{
+        AMDNR_DOWNLOAD_PREFIX, AMDNR_GITHUB_OWNER, AMDNR_GITHUB_REPO,
+    };
+    if !url.starts_with(AMDNR_DOWNLOAD_PREFIX) {
+        return Err(format!(
+            "Refusing untrusted AMDNR release asset URL (expected {AMDNR_DOWNLOAD_PREFIX}*): {url}"
+        ));
+    }
+    m0_mod_menu::updater::parse_trusted_github_repo_https_url(
+        url,
+        AMDNR_GITHUB_OWNER,
+        AMDNR_GITHUB_REPO,
+    )?;
+    Ok(())
+}
+
+fn resolve_amdnr_from_release_json(json: &str) -> Result<ResolvedAmdnrRelease, String> {
+    let tag_name = extract_root_json_string(json, "tag_name")
+        .ok_or_else(|| "GitHub Releases API response did not contain tag_name.".to_owned())?;
+    let assets: Vec<ParsedGitHubAsset> = split_json_assets_array(json)
+        .into_iter()
+        .map(parse_github_asset_object)
+        .collect();
+
+    let mut sha256sums_url = None;
+    for asset in &assets {
+        if asset.name.eq_ignore_ascii_case("SHA256SUMS.txt")
+            && validate_amdnr_release_download_url(&asset.browser_download_url).is_ok()
+        {
+            sha256sums_url = Some(asset.browser_download_url.clone());
+            break;
+        }
+    }
+
+    let best_launcher = assets
+        .into_iter()
+        .filter(|a| m0_mod_menu::amd_support::is_amdnr_windows_launcher_name(&a.name))
+        .max_by_key(|a| {
+            (
+                m0_mod_menu::amd_support::parse_amdnr_launcher_version_parts(&a.name),
+                a.name.clone(),
+            )
+        })
+        .ok_or_else(|| {
+            format!(
+                "Latest AMDNR release ({tag_name}) had no Windows AMDNR-Launcher-*.exe asset."
+            )
+        })?;
+
+    validate_amdnr_release_download_url(&best_launcher.browser_download_url)?;
+    let expected_sha256 = best_launcher
+        .digest
+        .as_deref()
+        .and_then(parse_github_asset_sha256_digest);
+    if expected_sha256.is_none() && sha256sums_url.is_none() {
+        return Err(format!(
+            "Latest AMDNR release ({tag_name}) provided neither asset digest nor SHA256SUMS.txt for {}.",
+            best_launcher.name
+        ));
+    }
+
+    Ok(ResolvedAmdnrRelease {
+        version_label: format_amdnr_tag_label(&tag_name),
+        filename: best_launcher.name,
+        download_url: best_launcher.browser_download_url,
+        expected_size: best_launcher.size,
+        expected_sha256,
+        sha256sums_url,
+        from_fallback: false,
+    })
+}
+
+fn is_github_api_fallback_error(err: &str) -> bool {
+    err.contains("HTTP 403") || err.contains("HTTP 429") || !err.contains("HTTP ")
+}
+
+#[cfg(windows)]
+fn resolve_latest_amdnr_release(log: &mut Vec<String>) -> Result<ResolvedAmdnrRelease, String> {
+    use m0_mod_menu::amd_support::{
+        AMDNR_GITHUB_OWNER, AMDNR_GITHUB_REPO, AMDNR_LAUNCHER_FILENAME, AMDNR_RELEASES_API_URL,
+        AMDNR_VERSION,
+    };
+
+    match m0_mod_menu::updater::fetch_github_repo_https_text(
+        AMDNR_RELEASES_API_URL,
+        AMDNR_GITHUB_OWNER,
+        AMDNR_GITHUB_REPO,
+        true,
+        1024 * 1024,
+    ) {
+        Ok(json) => {
+            let mut resolved = resolve_amdnr_from_release_json(&json)?;
+            if resolved.expected_sha256.is_none()
+                && let Some(ref sums_url) = resolved.sha256sums_url
+            {
+                let sums_txt = m0_mod_menu::updater::fetch_github_repo_https_text(
+                    sums_url,
+                    AMDNR_GITHUB_OWNER,
+                    AMDNR_GITHUB_REPO,
+                    false,
+                    128 * 1024,
+                )
+                .map_err(|e| format!("Failed downloading AMDNR SHA256SUMS.txt: {e}"))?;
+                let parsed =
+                    m0_mod_menu::updater::parse_sha256_for_asset(&sums_txt, &resolved.filename)
+                        .ok_or_else(|| {
+                            format!(
+                                "AMDNR SHA256SUMS.txt did not contain an entry for {}.",
+                                resolved.filename
+                            )
+                        })?;
+                resolved.expected_sha256 = Some(parsed);
+            }
+            if resolved.expected_sha256.is_none() {
+                return Err(format!(
+                    "No valid SHA-256 digest found for {} in AMDNR release {}.",
+                    resolved.filename, resolved.version_label
+                ));
+            }
+            Ok(resolved)
+        }
+        Err(err) if is_github_api_fallback_error(&err) => {
+            log.push(format!(
+                "GitHub Releases API unavailable ({err}) — falling back to pinned AMDNR {AMDNR_VERSION} ({AMDNR_LAUNCHER_FILENAME})."
+            ));
+            Ok(ResolvedAmdnrRelease::pinned_fallback())
+        }
+        Err(err) => Err(format!(
+            "Failed resolving latest AMDNR release from GitHub API: {err}"
+        )),
+    }
+}
+
+/// Resolves the latest official Windows `AMDNR-Launcher-*.exe` from
+/// `3zwr1/AMD-NR---OptiScaler` (`releases/latest`), falling back to pinned constants in
+/// `src/amd_support.rs` (`Alpha0.3.5.8.31` / `0.3.5.143`) only if `api.github.com` is
+/// unreachable or rate-limited (`403`/`429`). Verifies SHA-256 via GitHub's native
+/// asset `"digest"` (or same-release `SHA256SUMS.txt` backup) BEFORE atomic placement into
 /// `Larp\M0ModMenu\amdnr\`, and optionally launches it when `auto_launch` is true.
 #[cfg(windows)]
 pub fn download_and_verify_amdnr_launcher<F>(
@@ -1185,13 +1583,12 @@ pub fn download_and_verify_amdnr_launcher<F>(
 where
     F: FnMut(u64, u64, &str),
 {
-    use std::ffi::c_void;
-    use std::io::{BufWriter, Write};
-
     use m0_mod_menu::amd_support::{
-        AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_HOST, AMDNR_LAUNCHER_PATH, AMDNR_LAUNCHER_SHA256,
-        AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_URL, AMDNR_VERSION, sha256_file,
+        AMDNR_GITHUB_OWNER, AMDNR_GITHUB_REPO, AMDNR_LAUNCHER_MIN_BYTES, AMDNR_LAUNCHER_SIZE,
+        sha256_file,
     };
+
+    const MAX_AMDNR_LAUNCHER_BYTES: u64 = 256 * 1024 * 1024;
 
     let larp_dir = normalize_port_dir_any(larp_raw).ok_or_else(|| {
         format!(
@@ -1203,17 +1600,31 @@ where
     let dst_dir = larp_dir.join("M0ModMenu").join("amdnr");
     std::fs::create_dir_all(&dst_dir)
         .map_err(|e| format!("Failed to create {}: {e}", dst_dir.display()))?;
-    let dst_exe = dst_dir.join(AMDNR_LAUNCHER_FILENAME);
 
     let mut log = Vec::new();
-    // Fast path: already downloaded AND passes exact SHA-256 check!
+    on_progress(0, AMDNR_LAUNCHER_SIZE, "Connecting");
+    let resolved = resolve_latest_amdnr_release(&mut log)?;
+    let expected_sha = resolved
+        .expected_sha256
+        .as_deref()
+        .ok_or_else(|| "Missing expected SHA-256 checksum for AMDNR Launcher.".to_owned())?;
+    let expected_size_hint = if resolved.expected_size > AMDNR_LAUNCHER_MIN_BYTES {
+        resolved.expected_size
+    } else {
+        AMDNR_LAUNCHER_SIZE
+    };
+    let dst_exe = dst_dir.join(&resolved.filename);
+
+    // Fast path: latest version already downloaded AND passes SHA-256 verification!
     if dst_exe.is_file() {
-        on_progress(AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_SIZE, "Verifying");
+        on_progress(expected_size_hint, expected_size_hint, "Verifying");
         if let Ok(actual) = sha256_file(&dst_exe)
-            && actual.eq_ignore_ascii_case(AMDNR_LAUNCHER_SHA256)
+            && actual.eq_ignore_ascii_case(expected_sha)
         {
             log.push(format!(
-                "Verified existing {AMDNR_LAUNCHER_FILENAME} (SHA-256 {}... OK).",
+                "Verified existing {} (AMDNR {}, SHA-256 {}... OK).",
+                resolved.filename,
+                resolved.version_label,
                 &actual[..12]
             ));
             if auto_launch {
@@ -1227,231 +1638,31 @@ where
         }
     }
 
-    type HInternet = *mut c_void;
-    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
-    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-    const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
-    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    let tmp_part = dst_dir.join(format!(".{}.part", resolved.filename));
+    let _ = std::fs::remove_file(&tmp_part);
+    on_progress(0, expected_size_hint, "Downloading");
+    let downloaded = m0_mod_menu::updater::download_github_repo_https_file(
+        &resolved.download_url,
+        AMDNR_GITHUB_OWNER,
+        AMDNR_GITHUB_REPO,
+        &tmp_part,
+        MAX_AMDNR_LAUNCHER_BYTES,
+        |done, total| on_progress(done, total.max(expected_size_hint), "Downloading"),
+    )
+    .map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_part);
+        format!("{e} for {}.", resolved.download_url)
+    })?;
 
-    #[link(name = "winhttp")]
-    unsafe extern "system" {
-        fn WinHttpOpen(
-            psz_agent_w: *const u16,
-            dw_access_type: u32,
-            psz_proxy_w: *const u16,
-            psz_proxy_bypass_w: *const u16,
-            dw_flags: u32,
-        ) -> HInternet;
-        fn WinHttpSetTimeouts(
-            h_internet: HInternet,
-            n_resolve_timeout: i32,
-            n_connect_timeout: i32,
-            n_send_timeout: i32,
-            n_receive_timeout: i32,
-        ) -> i32;
-        fn WinHttpConnect(
-            h_session: HInternet,
-            pswz_server_name: *const u16,
-            n_server_port: u16,
-            dw_reserved: u32,
-        ) -> HInternet;
-        fn WinHttpOpenRequest(
-            h_connect: HInternet,
-            pwsz_verb: *const u16,
-            pwsz_object_name: *const u16,
-            pwsz_version: *const u16,
-            pwsz_referrer: *const u16,
-            ppwsz_accept_types: *const *const u16,
-            dw_flags: u32,
-        ) -> HInternet;
-        fn WinHttpSendRequest(
-            h_request: HInternet,
-            lpsz_headers: *const u16,
-            dw_headers_length: u32,
-            lp_optional: *mut c_void,
-            dw_optional_length: u32,
-            dw_total_length: u32,
-            dw_context: usize,
-        ) -> i32;
-        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
-        fn WinHttpQueryHeaders(
-            h_request: HInternet,
-            dw_info_level: u32,
-            pwsz_name: *const u16,
-            lp_buffer: *mut c_void,
-            lpdw_buffer_length: *mut u32,
-            lpdw_index: *mut u32,
-        ) -> i32;
-        fn WinHttpQueryDataAvailable(h_request: HInternet, lpdw_number_of_bytes: *mut u32) -> i32;
-        fn WinHttpReadData(
-            h_request: HInternet,
-            lp_buffer: *mut c_void,
-            dw_number_of_bytes_to_read: u32,
-            lpdw_number_of_bytes_read: *mut u32,
-        ) -> i32;
-        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
-    }
-
-    struct HandleGuard(HInternet);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe {
-                    let _ = WinHttpCloseHandle(self.0);
-                }
-            }
-        }
-    }
-
-    on_progress(0, AMDNR_LAUNCHER_SIZE, "Connecting");
-    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let agent = w(&format!("M0-Mod-Menu-Setup/{}", env!("CARGO_PKG_VERSION")));
-    let session = HandleGuard(unsafe {
-        WinHttpOpen(
-            agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        )
-    });
-    if session.0.is_null() {
-        return Err("WinHttpOpen failed — check Windows network settings.".into());
-    }
-    unsafe {
-        let _ = WinHttpSetTimeouts(session.0, 10_000, 15_000, 15_000, 60_000);
-    }
-
-    let host = w(AMDNR_LAUNCHER_HOST);
-    let conn = HandleGuard(unsafe {
-        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
-    });
-    if conn.0.is_null() {
-        return Err("Could not connect to github.com for AMDNR Launcher.".into());
-    }
-
-    let verb = w("GET");
-    let path = w(AMDNR_LAUNCHER_PATH);
-    let req = HandleGuard(unsafe {
-        WinHttpOpenRequest(
-            conn.0,
-            verb.as_ptr(),
-            path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        )
-    });
-    if req.0.is_null() {
-        return Err("WinHttpOpenRequest failed for AMDNR Launcher.".into());
-    }
-
-    unsafe {
-        if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0 {
-            return Err("Could not reach GitHub — check internet connection or firewall.".into());
-        }
-        if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
-            return Err("No response received from GitHub CDN for AMDNR Launcher.".into());
-        }
-    }
-
-    let mut status_code: u32 = 0;
-    let mut status_len: u32 = 4;
-    unsafe {
-        let _ = WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            std::ptr::null(),
-            (&mut status_code as *mut u32).cast(),
-            &mut status_len,
-            std::ptr::null_mut(),
-        );
-    }
-    if status_code != 200 {
+    if resolved.expected_size > 0 && downloaded != resolved.expected_size {
+        let _ = std::fs::remove_file(&tmp_part);
         return Err(format!(
-            "GitHub returned HTTP {status_code} for {AMDNR_LAUNCHER_URL}."
+            "Size mismatch for {} (expected {} bytes, got {downloaded}) — aborted!",
+            resolved.filename, resolved.expected_size
         ));
     }
 
-    let mut cl_buf = [0u16; 64];
-    let mut cl_bytes = (cl_buf.len() * 2) as u32;
-    let total_bytes: u64 = unsafe {
-        if WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_CONTENT_LENGTH,
-            std::ptr::null(),
-            cl_buf.as_mut_ptr().cast(),
-            &mut cl_bytes,
-            std::ptr::null_mut(),
-        ) != 0
-        {
-            let chars = (cl_bytes as usize / 2).min(cl_buf.len());
-            String::from_utf16_lossy(&cl_buf[..chars])
-                .trim_matches('\0')
-                .trim()
-                .parse::<u64>()
-                .unwrap_or(AMDNR_LAUNCHER_SIZE)
-        } else {
-            AMDNR_LAUNCHER_SIZE
-        }
-    };
-
-    let tmp_part = dst_dir.join(format!(".{AMDNR_LAUNCHER_FILENAME}.part"));
-    let _ = std::fs::remove_file(&tmp_part);
-    let dl_res: Result<u64, String> = (|| {
-        let file = std::fs::File::create(&tmp_part)
-            .map_err(|e| format!("Failed to create temp download file: {e}"))?;
-        let mut writer = BufWriter::with_capacity(256 * 1024, file);
-        let mut buf = vec![0u8; 65_536];
-        let mut downloaded = 0u64;
-        let mut last_reported = 0u64;
-        on_progress(0, total_bytes, "Downloading");
-
-        loop {
-            let mut avail = 0u32;
-            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
-                return Err("Network connection interrupted while downloading AMDNR Launcher.".into());
-            }
-            if avail == 0 {
-                break;
-            }
-            let want = (avail as usize).min(buf.len()) as u32;
-            let mut read = 0u32;
-            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
-                return Err("Failed reading AMDNR Launcher stream from GitHub.".into());
-            }
-            if read == 0 {
-                break;
-            }
-            writer
-                .write_all(&buf[..read as usize])
-                .map_err(|e| format!("Disk write error: {e}"))?;
-            downloaded += u64::from(read);
-            if downloaded.saturating_sub(last_reported) >= 262_144
-                || (total_bytes > 0 && downloaded >= total_bytes)
-            {
-                last_reported = downloaded;
-                on_progress(downloaded, total_bytes, "Downloading");
-            }
-        }
-        writer
-            .flush()
-            .map_err(|e| format!("Failed flushing AMDNR Launcher: {e}"))?;
-        Ok(downloaded)
-    })();
-
-    let downloaded = match dl_res {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_part);
-            return Err(e);
-        }
-    };
-
-    on_progress(downloaded, total_bytes.max(downloaded), "Verifying");
+    on_progress(downloaded, downloaded.max(expected_size_hint), "Verifying");
     let actual_sha = match sha256_file(&tmp_part) {
         Ok(h) => h,
         Err(e) => {
@@ -1459,11 +1670,11 @@ where
             return Err(format!("Failed hashing AMDNR Launcher: {e}"));
         }
     };
-    if !actual_sha.eq_ignore_ascii_case(AMDNR_LAUNCHER_SHA256) {
+    if !actual_sha.eq_ignore_ascii_case(expected_sha) {
         let _ = std::fs::remove_file(&tmp_part);
         return Err(format!(
-            "SHA-256 mismatch for {AMDNR_LAUNCHER_FILENAME} (expected {}, got {actual_sha}) — aborted!",
-            AMDNR_LAUNCHER_SHA256
+            "SHA-256 mismatch for {} (expected {expected_sha}, got {actual_sha}) — aborted!",
+            resolved.filename
         ));
     }
 
@@ -1474,7 +1685,9 @@ where
     }
 
     log.push(format!(
-        "Downloaded & verified official AMDNR {AMDNR_VERSION} ({AMDNR_LAUNCHER_FILENAME}, {:.1} MB, SHA-256 {}... OK).",
+        "Downloaded & verified official AMDNR {} ({}, {:.1} MB, SHA-256 {}... OK).",
+        resolved.version_label,
+        resolved.filename,
         downloaded as f64 / (1024.0 * 1024.0),
         &actual_sha[..12]
     ));
@@ -3754,22 +3967,32 @@ pub fn vodka_direct_launch_env(
             envs.push(("LARP_DSP_REVERB", "0".into()));
         }
     }
+    let dlss5_fg_active = hw.is_nvidia && m0_cfg.dlss5_enabled && m0_cfg.dlss5_fg_mult >= 2;
     if hw.is_nvidia {
-        if !m0_cfg.reflex_sleep {
+        if !m0_cfg.reflex_sleep || dlss5_fg_active {
             envs.push(("LARP_REFLEX_SLEEP", "0".into()));
         }
+        let reflex2_on = hw.supports_reflex2()
+            && m0_cfg.reflex_mode == m0_mod_menu::config::ReflexMode::Reflex2FrameWarp;
         match m0_cfg.reflex_mode {
             m0_mod_menu::config::ReflexMode::Off => {
                 envs.push(("LARP_REFLEX", "off".into()));
             }
-            m0_mod_menu::config::ReflexMode::Reflex2FrameWarp if hw.supports_reflex2() => {
+            m0_mod_menu::config::ReflexMode::Reflex2FrameWarp if reflex2_on => {
                 envs.push(("LARP_FG_BACKEND", "streamline".into()));
                 envs.push(("LARP_REFLEX2", "1".into()));
                 envs.push(("LARP_LATEWARP", "1".into()));
                 envs.push(("LARP_MFG_UNLOCKER", "0".into()));
                 envs.push(("LARP_FRAME_GENERATION", "off".into()));
             }
+            _ if dlss5_fg_active => {
+                envs.push(("LARP_REFLEX", "0".into()));
+            }
             _ => {}
+        }
+        if dlss5_fg_active && !reflex2_on {
+            envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+            envs.push(("LARP_FRAME_GENERATION", "off".into()));
         }
     }
     if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
@@ -5795,21 +6018,49 @@ mod tests {
     #[test]
     fn amdnr_launcher_constants_and_optiscaler_coexistence_detection() {
         use m0_mod_menu::amd_support::{
-            AMDNR_LAUNCHER_SHA256, AMDNR_LAUNCHER_SIZE, AMDNR_LAUNCHER_URL,
+            AMDNR_LAUNCHER_FILENAME, AMDNR_LAUNCHER_SHA256, AMDNR_LAUNCHER_SIZE,
+            AMDNR_LAUNCHER_URL, AMDNR_VERSION,
         };
+        assert_eq!(AMDNR_VERSION, "0.3.5.8.31");
+        assert_eq!(AMDNR_LAUNCHER_FILENAME, "AMDNR-Launcher-0.3.5.143.exe");
         assert_eq!(
             AMDNR_LAUNCHER_URL,
-            "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe"
+            "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/AMDNR-Launcher-0.3.5.143.exe"
         );
-        assert_eq!(AMDNR_LAUNCHER_SHA256.len(), 64);
-        assert_eq!(AMDNR_LAUNCHER_SIZE, 79_340_408);
+        assert_eq!(
+            AMDNR_LAUNCHER_SHA256,
+            "97831422d2ad41efab5c5a1e608f92fb0e0d808821ae067fd172ceffd897d207"
+        );
+        assert_eq!(AMDNR_LAUNCHER_SIZE, 79_364_512);
 
         let tmp = std::env::temp_dir().join(format!("m0_amdnr_ops_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let bin = tmp.join("bin");
+        let amdnr_dir = tmp.join("M0ModMenu").join("amdnr");
         std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&amdnr_dir).unwrap();
         assert!(detect_optiscaler_in_larp(&tmp).is_none());
         assert!(amdnr_launcher_path(&tmp).is_none());
+
+        // Ignore Linux builds, tiny/truncated files, and detect newest self-updated Windows .exe > 10 MB
+        let small = amdnr_dir.join("AMDNR-Launcher-0.3.5.999.exe");
+        std::fs::write(&small, b"MZ-too-small").unwrap();
+        assert!(amdnr_launcher_path(&tmp).is_none());
+
+        let linux_f = amdnr_dir.join("AMDNR-Launcher-0.3.5.999-Linux.exe");
+        let f_linux = std::fs::File::create(&linux_f).unwrap();
+        f_linux.set_len(11_000_000).unwrap();
+        assert!(amdnr_launcher_path(&tmp).is_none());
+
+        let old_exe = amdnr_dir.join("AMDNR-Launcher-0.3.5.141.exe");
+        let f_old = std::fs::File::create(&old_exe).unwrap();
+        f_old.set_len(11_000_000).unwrap();
+        assert_eq!(amdnr_launcher_path(&tmp), Some(old_exe));
+
+        let newer_exe = amdnr_dir.join("AMDNR-Launcher-0.3.5.143.exe");
+        let f_new = std::fs::File::create(&newer_exe).unwrap();
+        f_new.set_len(11_000_000).unwrap();
+        assert_eq!(amdnr_launcher_path(&tmp), Some(newer_exe));
 
         // AMDNR Mochi + OptiScaler proxy triggers AMDNR-specific standalone coexistence tag
         std::fs::write(bin.join("MochizukiNrRuntime.dll"), b"MZ").unwrap();
@@ -5818,6 +6069,95 @@ mod tests {
         assert!(hit.contains("AMDNR OptiScaler"), "unexpected tag: {hit}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn amdnr_dynamic_release_json_resolver_validates_assets_and_digests() {
+        let sample_with_digest = r#"{
+          "tag_name": "Alpha0.3.5.8.31",
+          "name": "AMDNR Alpha 0.3.5.8.31 Final — Launcher 0.3.5.143",
+          "assets": [
+            {
+              "name": "AMDNR-Launcher-0.3.5.143-Linux.tar.gz",
+              "uploader": { "login": "3zwr1" },
+              "size": 70000000,
+              "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/AMDNR-Launcher-0.3.5.143-Linux.tar.gz"
+            },
+            {
+              "name": "AMDNR-Launcher-0.3.5.143.exe",
+              "uploader": { "login": "3zwr1" },
+              "size": 79364512,
+              "digest": "sha256:97831422D2AD41EFAB5C5A1E608F92FB0E0D808821AE067FD172CEFFD897D207",
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/AMDNR-Launcher-0.3.5.143.exe"
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "size": 281,
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/SHA256SUMS.txt"
+            }
+          ]
+        }"#;
+        let r = resolve_amdnr_from_release_json(sample_with_digest).unwrap();
+        assert_eq!(r.version_label, "0.3.5.8.31");
+        assert_eq!(r.filename, "AMDNR-Launcher-0.3.5.143.exe");
+        assert_eq!(r.expected_size, 79_364_512);
+        assert_eq!(
+            r.expected_sha256.as_deref(),
+            Some("97831422d2ad41efab5c5a1e608f92fb0e0d808821ae067fd172ceffd897d207")
+        );
+        assert_eq!(
+            r.sha256sums_url.as_deref(),
+            Some("https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/SHA256SUMS.txt")
+        );
+
+        // Fallback to SHA256SUMS.txt when native asset digest is absent
+        let sample_sums_backup = r#"{
+          "tag_name": "Alpha0.3.5.9",
+          "assets": [
+            {
+              "name": "AMDNR-Launcher-0.3.5.150.exe",
+              "size": 80100200,
+              "digest": null,
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.9/AMDNR-Launcher-0.3.5.150.exe"
+            },
+            {
+              "name": "SHA256SUMS.txt",
+              "size": 120,
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.9/SHA256SUMS.txt"
+            }
+          ]
+        }"#;
+        let r2 = resolve_amdnr_from_release_json(sample_sums_backup).unwrap();
+        assert_eq!(r2.filename, "AMDNR-Launcher-0.3.5.150.exe");
+        assert!(r2.expected_sha256.is_none());
+        assert!(r2.sha256sums_url.is_some());
+
+        // Must reject Linux .exe variant and untrusted third-party download host
+        let sample_untrusted = r#"{
+          "tag_name": "Alpha0.3.5.9",
+          "assets": [
+            {
+              "name": "AMDNR-Launcher-0.3.5.150-Linux.exe",
+              "size": 80000000,
+              "digest": "sha256:97831422d2ad41efab5c5a1e608f92fb0e0d808821ae067fd172ceffd897d207",
+              "browser_download_url": "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.9/AMDNR-Launcher-0.3.5.150-Linux.exe"
+            },
+            {
+              "name": "AMDNR-Launcher-0.3.5.150.exe",
+              "size": 80000000,
+              "digest": "sha256:97831422d2ad41efab5c5a1e608f92fb0e0d808821ae067fd172ceffd897d207",
+              "browser_download_url": "https://evil.example.com/AMDNR-Launcher-0.3.5.150.exe"
+            }
+          ]
+        }"#;
+        assert!(resolve_amdnr_from_release_json(sample_untrusted).is_err());
+
+        // Fallback gate matches only 403/429 or transport failures
+        assert!(is_github_api_fallback_error("Offline or GitHub unreachable"));
+        assert!(is_github_api_fallback_error("GitHub returned HTTP 403"));
+        assert!(is_github_api_fallback_error("GitHub returned HTTP 429"));
+        assert!(!is_github_api_fallback_error("GitHub returned HTTP 404"));
     }
 
     #[test]

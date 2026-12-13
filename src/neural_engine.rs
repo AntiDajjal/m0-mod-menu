@@ -598,7 +598,8 @@ impl NeuralParams {
 }
 
 pub const WORKER_COLD_START_ACK_TIMEOUT_SECS: u64 = 60;
-pub const RNSZ_DEBOUNCE_MS: u64 = 700;
+pub const RNSZ_DEBOUNCE_MS: u64 = 550;
+pub const LIVE_FG_DEBOUNCE_MS: u64 = 500;
 pub const WORKER_RESTART_DEBOUNCE_MS: u64 = 450;
 pub const WORKER_RESTART_DEBOUNCE_MAX_MS: u64 = 1200;
 pub const OVERLAY_POST_OPEN_GRACE_MS: u64 = 3000;
@@ -624,29 +625,33 @@ pub fn validate_rnsz_full_size(full_w: u32, full_h: u32) -> Result<(u32, u32), S
     Ok((full_w, full_h))
 }
 
-/// Non-blocking settle debouncer so rapid slider steps trigger a single `RNSZ` rebuild.
-#[derive(Clone, Debug, Default)]
-pub struct RnszDebouncer {
+/// Reusable non-blocking quiet-window settle debouncer shared by `RNSZ` and live `FG` cycling.
+#[derive(Clone, Debug)]
+pub struct SettleDebouncer {
+    delay_ms: u64,
     pending: Option<(u64, Instant)>,
 }
 
-impl RnszDebouncer {
-    pub fn new() -> Self {
-        Self { pending: None }
+impl SettleDebouncer {
+    pub fn with_delay_ms(delay_ms: u64) -> Self {
+        Self {
+            delay_ms,
+            pending: None,
+        }
     }
 
     pub fn reset(&mut self) {
         self.pending = None;
     }
 
-    pub fn should_apply(&mut self, needs_rnsz: bool, generation: u64, now: Instant) -> bool {
-        if !needs_rnsz {
+    pub fn should_apply(&mut self, dirty: bool, generation: u64, now: Instant) -> bool {
+        if !dirty {
             self.pending = None;
             return false;
         }
         match self.pending {
             Some((g, t0)) if g == generation => {
-                if now.duration_since(t0) >= Duration::from_millis(RNSZ_DEBOUNCE_MS) {
+                if now.duration_since(t0) >= Duration::from_millis(self.delay_ms) {
                     self.pending = None;
                     true
                 } else {
@@ -656,6 +661,108 @@ impl RnszDebouncer {
             _ => {
                 self.pending = Some((generation, now));
                 false
+            }
+        }
+    }
+}
+
+/// Non-blocking settle debouncer so rapid slider steps trigger a single `RNSZ` rebuild.
+#[derive(Clone, Debug)]
+pub struct RnszDebouncer(SettleDebouncer);
+
+impl Default for RnszDebouncer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RnszDebouncer {
+    pub fn new() -> Self {
+        Self(SettleDebouncer::with_delay_ms(RNSZ_DEBOUNCE_MS))
+    }
+
+    pub fn reset(&mut self) {
+        self.0.reset();
+    }
+
+    pub fn should_apply(&mut self, needs_rnsz: bool, generation: u64, now: Instant) -> bool {
+        self.0.should_apply(needs_rnsz, generation, now)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestartDecision {
+    None,
+    HeldWaitingApply,
+    WaitSettle,
+    ExecuteNow,
+}
+
+/// Non-blocking sliding-window gate for cold worker restarts (`hdr`, `cap`, `interval`,
+/// `stabilizer`, `arch_spoof`, `transfer_strength`, `0x <-> >=2x fg`).
+/// Coalesces rapid clicks while keeping `step_frame()` running, and holds cold restarts behind an
+/// explicit Apply / menu-exit commit while the user is browsing the `[Insert] -> DLSS 5` menu.
+#[derive(Clone, Debug, Default)]
+pub struct RestartGate {
+    pending: Option<(u64, Instant, Instant)>,
+    last_commit_seq: u64,
+}
+
+impl RestartGate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        needs_restart: bool,
+        menu_open: bool,
+        commit_seq: u64,
+        generation: u64,
+        now: Instant,
+    ) -> RestartDecision {
+        let committed = commit_seq != self.last_commit_seq;
+        if !needs_restart {
+            self.pending = None;
+            if committed {
+                self.last_commit_seq = commit_seq;
+            }
+            return RestartDecision::None;
+        }
+        if committed {
+            self.last_commit_seq = commit_seq;
+            self.pending = None;
+            return RestartDecision::ExecuteNow;
+        }
+        if menu_open {
+            // Reset sliding deadline while user browses menu so closing menu still gives a crisp transition.
+            let ceiling = now + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MAX_MS);
+            self.pending = Some((generation, next_sliding_debounce_end(now, ceiling), ceiling));
+            return RestartDecision::HeldWaitingApply;
+        }
+        match self.pending {
+            Some((last_gen, deadline, ceiling)) => {
+                let next_deadline = if generation != last_gen {
+                    next_sliding_debounce_end(now, ceiling)
+                } else {
+                    deadline
+                };
+                if now >= next_deadline {
+                    self.pending = None;
+                    RestartDecision::ExecuteNow
+                } else {
+                    self.pending = Some((generation, next_deadline, ceiling));
+                    RestartDecision::WaitSettle
+                }
+            }
+            None => {
+                let ceiling = now + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MAX_MS);
+                self.pending = Some((generation, next_sliding_debounce_end(now, ceiling), ceiling));
+                RestartDecision::WaitSettle
             }
         }
     }
@@ -671,6 +778,7 @@ pub enum EnginePhase {
     Reconfiguring = 5,
     Unavailable = 6,
     Error = 7,
+    Stopping = 8,
 }
 
 impl EnginePhase {
@@ -683,6 +791,7 @@ impl EnginePhase {
             5 => Self::Reconfiguring,
             6 => Self::Unavailable,
             7 => Self::Error,
+            8 => Self::Stopping,
             _ => Self::Off,
         }
     }
@@ -697,6 +806,7 @@ impl EnginePhase {
             Self::Reconfiguring => "UPDATING...",
             Self::Unavailable => "ADD-ON REQUIRED",
             Self::Error => "ERROR (SEE LOG)",
+            Self::Stopping => "STOPPING...",
         }
     }
 }
@@ -753,6 +863,9 @@ static LIVE_WORK_H: AtomicU32 = AtomicU32::new(0);
 static FRAMES_PROCESSED: AtomicU64 = AtomicU64::new(0);
 static LOW_BASE_FPS_FOR_FG: AtomicBool = AtomicBool::new(false);
 static RUNTIME_ACTIVE_FOR_CLARITY: AtomicBool = AtomicBool::new(false);
+static MENU_DLSS5_BROWSE_OPEN: AtomicBool = AtomicBool::new(false);
+static PENDING_RESTART_WAITING: AtomicBool = AtomicBool::new(false);
+static FORCE_COMMIT_RESTART_SEQ: AtomicU64 = AtomicU64::new(0);
 
 struct SharedCtl {
     desired: NeuralParams,
@@ -979,8 +1092,35 @@ pub fn should_pause_clarity_shader() -> bool {
 pub fn is_active() -> bool {
     matches!(
         EnginePhase::from_u32(ENGINE_PHASE.load(Ordering::Relaxed)),
-        EnginePhase::Active | EnginePhase::Starting | EnginePhase::Reconfiguring
+        EnginePhase::Active
+            | EnginePhase::Starting
+            | EnginePhase::Reconfiguring
+            | EnginePhase::Stopping
     )
+}
+
+/// Notifies the supervisor whether the user is currently browsing `[Insert] -> DLSS 5`.
+/// While open, cold worker restarts (`interval`, `hdr`, `cap`, etc.) are batched instead of
+/// tearing down NGX on every intermediate click; closing the DLSS 5 menu commits once.
+pub fn sync_menu_open(open_in_dlss5: bool) {
+    let prev = MENU_DLSS5_BROWSE_OPEN.swap(open_in_dlss5, Ordering::AcqRel);
+    if prev && !open_in_dlss5 && PENDING_RESTART_WAITING.load(Ordering::Acquire) {
+        commit_pending_restarts();
+    }
+}
+
+/// Returns `true` when cold-restart DLSS 5 settings (`NR Interval`, `HDR`, `Capture`, etc.)
+/// have been modified while browsing and are waiting for Apply or menu close.
+#[inline]
+pub fn has_pending_restart() -> bool {
+    PENDING_RESTART_WAITING.load(Ordering::Acquire)
+}
+
+/// Immediately commits any batched cold-restart DLSS 5 changes in a single worker reload.
+pub fn commit_pending_restarts() {
+    FORCE_COMMIT_RESTART_SEQ.fetch_add(1, Ordering::AcqRel);
+    PENDING_RESTART_WAITING.store(false, Ordering::Release);
+    ctl().1.notify_all();
 }
 
 pub fn snapshot() -> NeuralEngineSnapshot {
@@ -1203,7 +1343,10 @@ mod win_impl {
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+    const D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL: i32 = 2;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
@@ -1367,6 +1510,17 @@ mod win_impl {
             lp_process_information: *mut ProcessInformation,
         ) -> i32;
         fn ResumeThread(h_thread: HANDLE) -> u32;
+        fn GetCurrentProcess() -> HANDLE;
+        fn DuplicateHandle(
+            h_source_process_handle: HANDLE,
+            h_source_handle: HANDLE,
+            h_target_process_handle: HANDLE,
+            lp_target_handle: *mut HANDLE,
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_options: u32,
+        ) -> i32;
+        fn SetPriorityClass(h_process: HANDLE, dw_priority_class: u32) -> i32;
         fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> i32;
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
         fn CreateWaitableTimerExW(
@@ -1606,6 +1760,136 @@ mod win_impl {
         }
         block.push(0);
         block
+    }
+
+    /// Strict single-flight slot tracking any active or terminating `nvngx.dll` child process.
+    /// Ensures a new worker is NEVER spawned until the previous process handle is signaled dead.
+    static ACTIVE_CHILD_HANDLE: OnceLock<Mutex<Option<(usize, u32)>>> = OnceLock::new();
+    static SINGLE_FLIGHT_LIFECYCLE: OnceLock<Mutex<()>> = OnceLock::new();
+
+    fn active_child_slot() -> &'static Mutex<Option<(usize, u32)>> {
+        ACTIVE_CHILD_HANDLE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn single_flight_lock() -> &'static Mutex<()> {
+        SINGLE_FLIGHT_LIFECYCLE.get_or_init(|| Mutex::new(()))
+    }
+
+    fn register_active_child(handle: HANDLE, pid: u32) {
+        if handle.is_null() {
+            return;
+        }
+        unsafe {
+            let mut dup: HANDLE = std::ptr::null_mut();
+            let cur = GetCurrentProcess();
+            if DuplicateHandle(cur, handle, cur, &mut dup, 0, 0, DUPLICATE_SAME_ACCESS) != 0
+                && !dup.is_null()
+            {
+                if let Ok(mut slot) = active_child_slot().lock() {
+                    if let Some((old_h, old_pid)) = slot.take() {
+                        let oh = old_h as HANDLE;
+                        if WaitForSingleObject(oh, 0) != WAIT_OBJECT_0 {
+                            let _ = TerminateProcess(oh, 1);
+                            let _ = WaitForSingleObject(oh, 5000);
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] Reaped leftover handle pid={old_pid} before registering pid={pid}"
+                            ));
+                        }
+                        let _ = CloseHandle(oh);
+                    }
+                    *slot = Some((dup as usize, pid));
+                } else {
+                    let _ = CloseHandle(dup);
+                }
+            }
+        }
+    }
+
+    fn clear_active_child_if_pid(pid: u32) {
+        if let Ok(mut slot) = active_child_slot().lock()
+            && slot.is_some_and(|(_, p)| p == pid)
+            && let Some((h, _)) = slot.take()
+        {
+            unsafe {
+                let _ = CloseHandle(h as HANDLE);
+            }
+        }
+    }
+
+    /// Blocks until any previously spawned `nvngx.dll` child process handle is signaled dead
+    /// (`WAIT_OBJECT_0`), terminating it cleanly if it did not exit gracefully within 3 seconds.
+    fn ensure_previous_worker_dead(context: &str) {
+        let taken = active_child_slot().lock().ok().and_then(|mut g| g.take());
+        let Some((h_raw, old_pid)) = taken else {
+            return;
+        };
+        let h = h_raw as HANDLE;
+        unsafe {
+            if WaitForSingleObject(h, 0) != WAIT_OBJECT_0 {
+                ENGINE_PHASE.store(EnginePhase::Stopping as u32, Ordering::Release);
+                set_status_text("Stopping previous DLSS 5 worker...");
+                if WaitForSingleObject(h, 3000) != WAIT_OBJECT_0 {
+                    let _ = TerminateProcess(h, 1);
+                    let mut reaped = false;
+                    for _ in 0..4 {
+                        if WaitForSingleObject(h, 4000) == WAIT_OBJECT_0 {
+                            reaped = true;
+                            break;
+                        }
+                        let _ = TerminateProcess(h, 1);
+                    }
+                    crate::config::append_boost_log(&format!(
+                        "[DLSS5] Single-flight reap pid={old_pid} ({context}): {}",
+                        if reaped { "dead (WAIT_OBJECT_0)" } else { "kernel handle timeout" }
+                    ));
+                }
+            }
+            let _ = CloseHandle(h);
+        }
+    }
+
+    fn reap_child_until_dead(child: &mut IsolatedChild, context: &str, try_graceful_first: bool) {
+        let dead_pid = child.pid();
+        if !child.has_exited() {
+            if !try_graceful_first || !child.wait_timeout(3000) {
+                child.kill();
+                let mut reaped = false;
+                for _ in 0..4 {
+                    if child.wait_timeout(4000) {
+                        reaped = true;
+                        break;
+                    }
+                    child.kill();
+                }
+                crate::config::append_boost_log(&format!(
+                    "[DLSS5] Reaped worker pid={dead_pid} ({context}): {}",
+                    if reaped { "dead" } else { "timeout" }
+                ));
+            }
+        }
+        clear_active_child_if_pid(dead_pid);
+    }
+
+    fn lower_child_priority_to_normal(handle: HANDLE, pid: u32) {
+        if handle.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = SetPriorityClass(handle, NORMAL_PRIORITY_CLASS);
+            let name = b"gdi32.dll\0";
+            let hmod = GetModuleHandleA(name.as_ptr());
+            if !hmod.is_null() {
+                let proc_name = b"D3DKMTSetProcessSchedulingPriorityClass\0";
+                if let Some(addr) = GetProcAddress(hmod, proc_name.as_ptr()) {
+                    type FnSetGpuPrio = unsafe extern "system" fn(HANDLE, i32) -> i32;
+                    let func: FnSetGpuPrio = std::mem::transmute(addr);
+                    let _ = func(handle, D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL);
+                }
+            }
+        }
+        crate::config::append_boost_log(&format!(
+            "[DLSS5] NGX init settled for pid={pid} — lowered NR-only priority from above_normal to normal"
+        ));
     }
 
     /// Child process spawned with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY its 3 private
@@ -2273,8 +2557,9 @@ mod win_impl {
         pub overlay_open: bool,
         pub capture_active: bool,
         pub using_dda: bool,
-        pub active_params: NeuralParams,
+        active_params: NeuralParams,
         pub effective_hdr: bool,
+        init_priority_lowered: bool,
         frame_index: u32,
         pts: i64,
         zero_motion: Vec<u8>,
@@ -2292,22 +2577,21 @@ mod win_impl {
             warmup: u32,
             seq: u64,
         ) -> Result<Self, String> {
+            let _sf_guard = single_flight_lock().lock();
+            ensure_previous_worker_dead("before spawn_headless");
+            ENGINE_PHASE.store(EnginePhase::Starting as u32, Ordering::Release);
+
             let exe = runtime_dir.join("nvngx.dll");
             let (work_w, work_h) = compute_work_size(init_w, init_h, params.work_scale_pct);
             let nr_small = work_w < init_w || work_h < init_h;
 
-            // Note: Do NOT pass game HWND in NS_HUD_HWND — nvngx.dll hides the overlay below
-            // NS_HUD_HWND in Z-order (it is intended only for an external control-panel window).
-            let fg_active = params.fg_mult >= 2;
+            // Always start initialization with `NS_GPU_PRIORITY=above_normal` (class 3) +
+            // `ABOVE_NORMAL_PRIORITY_CLASS` so loading the 165 MB `nvngx_dlssnr.dll` + feature 18
+            // completes promptly even while `vodka.exe` pushes 8,000-11,800 draws/frame.
+            // Steady-state NR-only (`fg < 2`) lowers cleanly back to normal after warmup settles.
             let mut env_overrides: Vec<(&str, Option<String>)> = vec![
                 ("NS_GPU", Some("0".into())),
-                // Under Windows 11 HAGS + uncapped foreground DX12, FG workers need above_normal
-                // GPU scheduling (coupled with our automatic game-side headroom cap!) so `FgPresenter`
-                // CopyResource fence waits never spike to 200-650 ms.
-                (
-                    "NS_GPU_PRIORITY",
-                    Some(if fg_active { "above_normal" } else { "normal" }.into()),
-                ),
+                ("NS_GPU_PRIORITY", Some("above_normal".into())),
                 ("NS_MOTION_BACKEND", Some("nvofa".into())),
                 ("NS_NR_SMALL", Some(if nr_small { "1" } else { "0" }.into())),
                 ("NS_NR_RESIDUAL", Some("1".into())),
@@ -2337,13 +2621,8 @@ mod win_impl {
                 env_overrides.push(("NS_OUTPUT", Some(m.to_owned())));
             }
 
-            // Spawn with PROC_THREAD_ATTRIBUTE_HANDLE_LIST so nvngx.dll ONLY inherits our 3 pipes
-            // and NEVER inherits larp.exe's redirected logs\play.log handle!
-            let spawn_flags = if fg_active {
-                CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS
-            } else {
-                CREATE_NO_WINDOW
-            };
+            // Always spawn with ABOVE_NORMAL_PRIORITY_CLASS during NGX cold start so CACK succeeds cleanly.
+            let spawn_flags = CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
             let (mut child, mut stdin, stdout, stderr) = IsolatedChild::spawn(
                 &exe,
                 "--live",
@@ -2353,17 +2632,14 @@ mod win_impl {
                 true,
             )
             .map_err(|e| format!("Failed to launch native DLSS 5 worker: {e}"))?;
+            register_active_child(child.raw_handle(), child.pid());
 
             let rx = spawn_stdout_reader(stdout);
             spawn_stderr_drain(stderr);
 
-            let terminate_failed_child = |c: &mut IsolatedChild| {
-                let dead_pid = c.pid();
-                c.kill();
-                let _ = c.wait_timeout(2000);
-                crate::config::append_boost_log(&format!(
-                    "[DLSS5] Terminated failed/timed-out worker pid={dead_pid} before retry"
-                ));
+            let terminate_failed_child = |c: &mut IsolatedChild, reason: &str| {
+                ENGINE_PHASE.store(EnginePhase::Stopping as u32, Ordering::Release);
+                reap_child_until_dead(c, reason, false);
             };
 
             let hdr = params.build_header(VIDEO_MAGIC_EXT, work_w, work_h, init_w, init_h, warmup);
@@ -2372,11 +2648,12 @@ mod win_impl {
                 .and_then(|_| stdin.flush())
             {
                 drop(stdin);
-                terminate_failed_child(&mut child);
+                terminate_failed_child(&mut child, "D5V3 header send failed");
                 return Err(format!("Failed sending D5V3 header: {e}"));
             }
 
-            // Wait up to 60s for NGX init + CreateFeature(18) -> CACK, killing timed-out children.
+            // Wait up to 60s for NGX init + CreateFeature(18) -> CACK, reaping timed-out children
+            // until OS signals handle dead before any retry can spawn.
             let cack = match wait_ack(
                 &rx,
                 CREATE_ACK_MAGIC,
@@ -2385,7 +2662,7 @@ mod win_impl {
                 Ok(ack) => ack,
                 Err(err) => {
                     drop(stdin);
-                    terminate_failed_child(&mut child);
+                    terminate_failed_child(&mut child, "CACK ack timeout/EOF");
                     return Err(err);
                 }
             };
@@ -2393,7 +2670,7 @@ mod win_impl {
                 let code = cack.field2;
                 let cat = cack.field3;
                 drop(stdin);
-                terminate_failed_child(&mut child);
+                terminate_failed_child(&mut child, "CACK refused");
                 return Err(format!(
                     "NGX DLSS 5 CreateFeature refused (0x{code:08X}, cat={cat})"
                 ));
@@ -2421,6 +2698,7 @@ mod win_impl {
                 using_dda: false,
                 active_params,
                 effective_hdr,
+                init_priority_lowered: false,
                 frame_index: 0,
                 pts: 0,
                 zero_motion: vec![0u8; SMALL_MOTION_BYTES],
@@ -2727,14 +3005,15 @@ mod win_impl {
         }
 
         pub fn close_gracefully(mut self) {
+            let _sf_guard = single_flight_lock().lock();
+            ENGINE_PHASE.store(EnginePhase::Stopping as u32, Ordering::Release);
+            set_status_text("Stopping DLSS 5 worker...");
             // Disarm live DLSS-G Frame Generation cleanly BEFORE shutting down WNDO so
             // nvngx_dlssg.dll releases its FG swapchain presenter cleanly on RTX 50/40/30.
             if self.capture_active
                 && self.overlay_open
                 && (FG_LIVE_MULT.load(Ordering::Relaxed) >= 2 || self.active_params.fg_mult >= 2)
             {
-                let mut safe_params = self.active_params.clone();
-                safe_params.fg_mult = 0;
                 let flags = build_frame_flags(true, 0, 0, false, false);
                 let idx = self.frame_index;
                 self.frame_index = self.frame_index.wrapping_add(1);
@@ -2764,25 +3043,17 @@ mod win_impl {
                 }
                 FG_FPS_X10.store(0, Ordering::Relaxed);
                 FG_LIVE_MULT.store(0, Ordering::Relaxed);
-                let _ = safe_params;
             }
             self.suspend_for_idle();
             drop(self.stdin.take());
-            if self.child.wait_timeout(3000) {
-                return;
-            }
-            self.child.kill();
-            let _ = self.child.wait_timeout(1500);
+            reap_child_until_dead(&mut self.child, "close_gracefully", true);
         }
     }
 
     impl Drop for WorkerSession {
         fn drop(&mut self) {
             drop(self.stdin.take());
-            if !self.child.has_exited() {
-                self.child.kill();
-                let _ = self.child.wait_timeout(1500);
-            }
+            reap_child_until_dead(&mut self.child, "session_drop", false);
         }
     }
 
@@ -3175,12 +3446,18 @@ mod win_impl {
             let mut last_size_poll = Instant::now();
             let mut last_power_reassert = Instant::now();
             let mut rnsz_debouncer = RnszDebouncer::new();
+            let mut fg_debouncer = SettleDebouncer::with_delay_ms(LIVE_FG_DEBOUNCE_MS);
+            let mut restart_gate = RestartGate::new();
+            let mut committed_fg_mult = sess.active_params.fg_mult;
+            let mut committed_fg_lite = sess.active_params.fg_lite;
+            let mut committed_split_pct = sess.active_params.split_pct;
             let mut rnsz_invalid_logged = false;
             let mut force_reset = true;
 
             // Hot loop: runs completely off Present thread with drift-resistant pacing!
             loop {
                 if STOP_REQUESTED.load(Ordering::Acquire) {
+                    PENDING_RESTART_WAITING.store(false, Ordering::Release);
                     DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     sess.close_gracefully();
                     clear_live_metrics(EnginePhase::Off);
@@ -3189,6 +3466,7 @@ mod win_impl {
 
                 let cur = desired_snapshot();
                 if !cur.enabled {
+                    PENDING_RESTART_WAITING.store(false, Ordering::Release);
                     DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     sess.close_gracefully();
                     clear_live_metrics(EnginePhase::Off);
@@ -3197,57 +3475,60 @@ mod win_impl {
                 }
 
                 RUNTIME_ACTIVE_FOR_CLARITY.store(cur.pause_clarity, Ordering::Release);
+                let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
+                let now_loop = Instant::now();
 
+                // Non-blocking restart gate: keeps rendering smoothly during debounce AND holds
+                // cold-restart toggles (interval/hdr/cap) behind Apply/menu-close while browsing UI.
                 let want_hdr =
                     effective_hdr_for_capture(resolve_effective_hdr(cur.hdr_mode), sess.using_dda);
-                if cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr) {
-                    // Sliding debounce (450 ms quiet window, 1200 ms hard ceiling) so rapid clicks
-                    // in [Insert] -> DLSS 5 coalesce into a single NGX teardown/cold-start cycle.
-                    let mut last_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
-                    let now = Instant::now();
-                    let debounce_ceiling =
-                        now + Duration::from_millis(WORKER_RESTART_DEBOUNCE_MAX_MS);
-                    let mut debounce_end = next_sliding_debounce_end(now, debounce_ceiling);
-                    while Instant::now() < debounce_end {
-                        if STOP_REQUESTED.load(Ordering::Acquire) {
-                            break;
+                let restart_decision = restart_gate.evaluate(
+                    cur.needs_worker_restart(&sess.active_params, want_hdr != sess.effective_hdr),
+                    MENU_DLSS5_BROWSE_OPEN.load(Ordering::Acquire),
+                    FORCE_COMMIT_RESTART_SEQ.load(Ordering::Acquire),
+                    cur_gen,
+                    now_loop,
+                );
+                match restart_decision {
+                    RestartDecision::HeldWaitingApply => {
+                        PENDING_RESTART_WAITING.store(true, Ordering::Release);
+                    }
+                    RestartDecision::WaitSettle | RestartDecision::None => {
+                        PENDING_RESTART_WAITING.store(false, Ordering::Release);
+                    }
+                    RestartDecision::ExecuteNow => {
+                        PENDING_RESTART_WAITING.store(false, Ordering::Release);
+                        if cur.capture_mode != sess.active_params.capture_mode {
+                            dda_fallback_to_wgc = false;
+                            wgc_fallback_to_dda = false;
                         }
-                        std::thread::sleep(Duration::from_millis(75));
-                        let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(last_gen);
-                        if cur_gen != last_gen {
-                            last_gen = cur_gen;
-                            debounce_end =
-                                next_sliding_debounce_end(Instant::now(), debounce_ceiling);
-                        }
+                        ENGINE_PHASE.store(EnginePhase::Stopping as u32, Ordering::Release);
+                        set_status_text("Applying Capture / HDR / Stabilizer / Interval change...");
+                        FG_FPS_X10.store(0, Ordering::Relaxed);
+                        FG_LIVE_MULT.store(0, Ordering::Relaxed);
+                        sess.close_gracefully();
+                        // Short settle after confirmed WAIT_OBJECT_0 so driver releases NGX mappings.
+                        std::thread::sleep(Duration::from_millis(150));
+                        break;
                     }
-                    let settled = desired_snapshot();
-                    let settled_hdr = effective_hdr_for_capture(
-                        resolve_effective_hdr(settled.hdr_mode),
-                        sess.using_dda,
-                    );
-                    if !settled
-                        .needs_worker_restart(&sess.active_params, settled_hdr != sess.effective_hdr)
-                    {
-                        sess.active_params = settled;
-                        continue;
-                    }
-                    if settled.capture_mode != sess.active_params.capture_mode {
-                        dda_fallback_to_wgc = false;
-                        wgc_fallback_to_dda = false;
-                    }
-                    ENGINE_PHASE.store(EnginePhase::Reconfiguring as u32, Ordering::Release);
-                    set_status_text("Applying Capture / HDR / Stabilizer / Interval change...");
-                    FG_FPS_X10.store(0, Ordering::Relaxed);
-                    FG_LIVE_MULT.store(0, Ordering::Relaxed);
-                    sess.close_gracefully();
-                    // Allow NVIDIA nvwgf2umx.dll to flush & reclaim NGX DLSSNR/DLSSG/NVOFA allocations.
-                    std::thread::sleep(Duration::from_millis(1500));
-                    break;
                 }
 
-                let cur_gen = ctl().0.lock().map(|g| g.generation).unwrap_or(0);
+                // Debounced live Frame-Gen / Lite / Split changes (500ms) so cycling 2x..6x never
+                // triggers intermediate ~1.1s compositor FG teardowns.
+                let live_fg_dirty = cur.fg_mult != committed_fg_mult
+                    || cur.fg_lite != committed_fg_lite
+                    || cur.split_pct != committed_split_pct;
+                if fg_debouncer.should_apply(live_fg_dirty, cur_gen, now_loop) {
+                    committed_fg_mult = cur.fg_mult;
+                    committed_fg_lite = cur.fg_lite;
+                    committed_split_pct = cur.split_pct;
+                    sess.active_params.fg_mult = cur.fg_mult;
+                    sess.active_params.fg_lite = cur.fg_lite;
+                    sess.active_params.split_pct = cur.split_pct;
+                }
+
                 if cur.needs_rnsz(&sess.active_params) {
-                    if rnsz_debouncer.should_apply(true, cur_gen, Instant::now()) {
+                    if rnsz_debouncer.should_apply(true, cur_gen, now_loop) {
                         let fw = sess.full_w;
                         let fh = sess.full_h;
                         if let Err(size_err) = validate_rnsz_full_size(fw, fh) {
@@ -3275,6 +3556,10 @@ mod win_impl {
                                 backoff_until = Some(Instant::now() + Duration::from_secs(4));
                                 break;
                             }
+                            // Preserve committed (debounced) FG fields in case RNSZ ran earlier.
+                            sess.active_params.fg_mult = committed_fg_mult;
+                            sess.active_params.fg_lite = committed_fg_lite;
+                            sess.active_params.split_pct = committed_split_pct;
                             let tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
                             set_status_text(format!(
                                 "Active {}x{} -> work {}x{} ({} + NVOFA)",
@@ -3285,7 +3570,8 @@ mod win_impl {
                 } else {
                     rnsz_debouncer.reset();
                     rnsz_invalid_logged = false;
-                    sess.active_params = cur.clone();
+                    sess.active_params.input_cap = cur.input_cap;
+                    sess.active_params.pause_clarity = cur.pause_clarity;
                 }
 
                 // Automatic Alt-Tab / Minimize guard (3s post-open grace + 4s unfocused debounce):
@@ -3408,11 +3694,20 @@ mod win_impl {
                     }
                 }
 
-                // Keep host-game headroom cap synchronized when DLSS 5 FG is active so an uncapped
-                // foreground DX12 game leaves ~10% GPU headroom for NR + NVOFA + DLSS-G and stays
-                // inside the monitor's refresh envelope.
+                // Once NR-only init + initial frames complete, drop above_normal init boost back to normal.
+                if !sess.init_priority_lowered
+                    && committed_fg_mult < 2
+                    && sess.capture_active
+                    && sess.frame_index >= 16
+                {
+                    sess.init_priority_lowered = true;
+                    lower_child_priority_to_normal(sess.child.raw_handle(), sess.child.pid());
+                }
+
+                // Keep host-game headroom cap synchronized when committed DLSS 5 FG is active so an
+                // uncapped foreground DX12 game leaves ~10% GPU headroom for NR + NVOFA + DLSS-G.
                 let larp_fg_live = crate::injector::active_framegen_multiplier();
-                let requested_eff_fg = effective_dlss5_fg_mult(cur.fg_mult, larp_fg_live);
+                let requested_eff_fg = effective_dlss5_fg_mult(committed_fg_mult, larp_fg_live);
                 let auto_cap = compute_game_headroom_fps_cap(
                     USER_FPS_CAP.load(Ordering::Relaxed),
                     requested_eff_fg,
@@ -3428,8 +3723,13 @@ mod win_impl {
                     sess.reassert_worker_power();
                 }
 
+                let mut step_params = cur.clone();
+                step_params.fg_mult = committed_fg_mult;
+                step_params.fg_lite = committed_fg_lite;
+                step_params.split_pct = committed_split_pct;
+
                 let loop_start = Instant::now();
-                match sess.step_frame(&cur, measured_source_fps, force_reset) {
+                match sess.step_frame(&step_params, measured_source_fps, force_reset) {
                     Ok((out, eff_fg)) => {
                         force_reset = false;
                         FRAMES_PROCESSED.fetch_add(1, Ordering::Relaxed);
@@ -3940,5 +4240,47 @@ mod tests {
         // Opening M0 menu unlocks immediately when the user interacts live.
         let mut menu_gate = BootRenderGate::new();
         assert!(menu_gate.observe_present(500, false, true));
+    }
+
+    #[test]
+    fn live_fg_settle_and_menu_batched_restart_gate_prevent_intermediate_rebuilds() {
+        let t0 = Instant::now();
+        // 1. Live FG debouncer suppresses 2x -> 3x -> 4x -> 5x -> 6x intermediate clicks for 500ms.
+        let mut fg_debouncer = SettleDebouncer::with_delay_ms(LIVE_FG_DEBOUNCE_MS);
+        for step in 1u64..=5 {
+            let t = t0 + Duration::from_millis(step * 60);
+            assert!(!fg_debouncer.should_apply(true, step, t));
+        }
+        assert!(!fg_debouncer.should_apply(true, 5, t0 + Duration::from_millis(300 + LIVE_FG_DEBOUNCE_MS - 1)));
+        assert!(fg_debouncer.should_apply(true, 5, t0 + Duration::from_millis(300 + LIVE_FG_DEBOUNCE_MS)));
+
+        // 2. Cold-restart gate holds while DLSS 5 menu is open, and commits immediately on Apply / menu close.
+        let mut gate = RestartGate::new();
+        assert_eq!(gate.evaluate(true, true, 0, 1, t0), RestartDecision::HeldWaitingApply);
+        assert_eq!(
+            gate.evaluate(true, true, 0, 3, t0 + Duration::from_millis(1500)),
+            RestartDecision::HeldWaitingApply
+        );
+        // Explicit Apply (`commit_seq = 1`) fires once immediately even while menu stays open.
+        assert_eq!(
+            gate.evaluate(true, true, 1, 3, t0 + Duration::from_millis(1600)),
+            RestartDecision::ExecuteNow
+        );
+
+        // When menu closes (`menu_open = false`), gate runs sliding 450ms settle window (max 1200ms).
+        let t1 = t0 + Duration::from_millis(2000);
+        assert_eq!(gate.evaluate(true, false, 1, 4, t1), RestartDecision::WaitSettle);
+        assert_eq!(
+            gate.evaluate(true, false, 1, 5, t1 + Duration::from_millis(300)),
+            RestartDecision::WaitSettle
+        );
+        assert_eq!(
+            gate.evaluate(true, false, 1, 5, t1 + Duration::from_millis(749)),
+            RestartDecision::WaitSettle
+        );
+        assert_eq!(
+            gate.evaluate(true, false, 1, 5, t1 + Duration::from_millis(750)),
+            RestartDecision::ExecuteNow
+        );
     }
 }

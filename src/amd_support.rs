@@ -23,24 +23,34 @@ pub const FSR_FALLBACK_VERSION: &str = "3.1.6";
 pub const FSR_FG_LATEST: &str = "4.0.2";
 
 // ---------------------------------------------------------------------------
-// Official Upstream AMDNR 0.3.5.8.30 (`3zwr1/AMD-NR---OptiScaler`, GPL-3.0)
+// Official Upstream AMDNR (`3zwr1/AMD-NR---OptiScaler`, GPL-3.0) Fallback Constants
 // ---------------------------------------------------------------------------
+// Primary installer path queries GitHub Releases API (`releases/latest`) dynamically
+// and only falls back to these pinned constants if `api.github.com` is unreachable
+// or rate-limited (HTTP 403 / 429).
 
-pub const AMDNR_VERSION: &str = "0.3.5.8.30";
-pub const AMDNR_LAUNCHER_VERSION: &str = "0.3.5.141";
+pub const AMDNR_GITHUB_OWNER: &str = "3zwr1";
+pub const AMDNR_GITHUB_REPO: &str = "AMD-NR---OptiScaler";
+pub const AMDNR_VERSION: &str = "0.3.5.8.31";
+pub const AMDNR_LAUNCHER_VERSION: &str = "0.3.5.143";
 pub const AMDNR_RELEASES_URL: &str =
     "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/latest";
+pub const AMDNR_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/3zwr1/AMD-NR---OptiScaler/releases/latest";
 pub const AMDNR_RELEASE_TAG_URL: &str =
-    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.30";
-pub const AMDNR_LAUNCHER_FILENAME: &str = "AMDNR-Launcher-0.3.5.141.exe";
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/tag/Alpha0.3.5.8.31";
+pub const AMDNR_DOWNLOAD_PREFIX: &str =
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/";
+pub const AMDNR_LAUNCHER_FILENAME: &str = "AMDNR-Launcher-0.3.5.143.exe";
 pub const AMDNR_LAUNCHER_HOST: &str = "github.com";
 pub const AMDNR_LAUNCHER_PATH: &str =
-    "/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe";
+    "/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/AMDNR-Launcher-0.3.5.143.exe";
 pub const AMDNR_LAUNCHER_URL: &str =
-    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.30/AMDNR-Launcher-0.3.5.141.exe";
-pub const AMDNR_LAUNCHER_SIZE: u64 = 79_340_408;
+    "https://github.com/3zwr1/AMD-NR---OptiScaler/releases/download/Alpha0.3.5.8.31/AMDNR-Launcher-0.3.5.143.exe";
+pub const AMDNR_LAUNCHER_SIZE: u64 = 79_364_512;
 pub const AMDNR_LAUNCHER_SHA256: &str =
-    "4fe09e9bd16a02a7c5fbb51d5567b088b2a24b7c86b56a4d0b2a9e161edb7789";
+    "97831422d2ad41efab5c5a1e608f92fb0e0d808821ae067fd172ceffd897d207";
+pub const AMDNR_LAUNCHER_MIN_BYTES: u64 = 10_000_000;
 
 pub const AMDLSS5_RELEASES_URL: &str = "https://github.com/Wehaveall/AMDLSS5/releases/latest";
 pub const NEURALHUB_RELEASES_URL: &str =
@@ -510,7 +520,70 @@ pub fn optiscaler_ini_has_amdnr_markers(ini_path: &Path) -> bool {
         || lower.contains("mochi")
 }
 
-/// Inspects `Larp\bin\` (and `Larp\M0ModMenu\amdnr\`) for `AMDNR 0.3.5.8.30` runtimes,
+/// Returns true if `name` matches an official Windows `AMDNR-Launcher-*.exe` release asset
+/// (single basename, starts with `AMDNR-Launcher-`, ends with `.exe`, excludes Linux builds).
+pub fn is_amdnr_windows_launcher_name(name: &str) -> bool {
+    !name.contains(['/', '\\'])
+        && name != ".."
+        && name.starts_with("AMDNR-Launcher-")
+        && name.ends_with(".exe")
+        && !name.to_ascii_lowercase().contains("linux")
+}
+
+/// Extracts numeric version components from `AMDNR-Launcher-<ver>.exe` for version ordering.
+pub fn parse_amdnr_launcher_version_parts(name: &str) -> Vec<u32> {
+    let trimmed = name
+        .strip_prefix("AMDNR-Launcher-")
+        .unwrap_or(name)
+        .strip_suffix(".exe")
+        .unwrap_or(name);
+    trimmed
+        .split(['.', '-', '_'])
+        .filter_map(|part| part.parse::<u32>().ok())
+        .collect()
+}
+
+/// Scans `Larp\M0ModMenu\amdnr\` and `Larp\` (or `<Vodka>\`) for the newest portable
+/// Windows `AMDNR-Launcher-*.exe` (> 10 MB, so self-updated or newly downloaded releases match).
+pub fn find_newest_amdnr_launcher_exe(larp_root: &Path) -> Option<PathBuf> {
+    let managed_dir = larp_root.join("M0ModMenu").join("amdnr");
+    let dirs = [(managed_dir, 1u8), (larp_root.to_path_buf(), 0u8)];
+    let mut best: Option<(u128, Vec<u32>, u8, String, PathBuf)> = None;
+
+    for (dir, dir_prio) in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if !is_amdnr_windows_launcher_name(&file_name) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() <= AMDNR_LAUNCHER_MIN_BYTES {
+                continue;
+            }
+            let modified_nanos = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let ver_parts = parse_amdnr_launcher_version_parts(&file_name);
+            let key = (modified_nanos, ver_parts, dir_prio, file_name);
+            if best.as_ref().is_none_or(|cur| key > (cur.0, cur.1.clone(), cur.2, cur.3.clone())) {
+                best = Some((key.0, key.1, key.2, key.3, path));
+            }
+        }
+    }
+
+    best.map(|(_, _, _, _, p)| p)
+}
+
+/// Inspects `Larp\bin\` (and `Larp\M0ModMenu\amdnr\`) for AMDNR runtimes,
 /// XeFG MFG, Ray Regeneration, the downloaded Launcher, and dual-proxy conflicts.
 pub fn inspect_amdnr_install(larp_root: &Path) -> AmdnrInstallDetails {
     let bin = amd_runtime_exe_dir(larp_root);
@@ -546,17 +619,8 @@ pub fn inspect_amdnr_install(larp_root: &Path) -> AmdnrInstallDetails {
 
     let installed = has_mochi || has_lmxxf || has_anywhere || ini_markers || has_amdnr_aux;
 
-    // Locate portable AMDNR Launcher if downloaded via M0 Setup or placed next to Larp.
-    let managed_launcher = larp_root
-        .join("M0ModMenu")
-        .join("amdnr")
-        .join(AMDNR_LAUNCHER_FILENAME);
-    let launcher_path = if managed_launcher.is_file() {
-        Some(managed_launcher)
-    } else {
-        let root_launcher = larp_root.join(AMDNR_LAUNCHER_FILENAME);
-        root_launcher.is_file().then_some(root_launcher)
-    };
+    // Locate newest portable AMDNR Launcher if downloaded via M0 Setup (or self-updated) or placed next to port.
+    let launcher_path = find_newest_amdnr_launcher_exe(larp_root);
 
     // Dual-proxy conflict guard (AMDNR FAQ rule: never keep two OptiScaler proxies simultaneously,
     // e.g. both `dxgi.dll` and `d3d12.dll` / `version.dll` / `winmm.dll` / `winhttp.dll`).

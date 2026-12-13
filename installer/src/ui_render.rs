@@ -2631,9 +2631,9 @@ impl LauncherRenderer {
                 i18n_setup::fmt_self_upd_stage(lang, &state.download.stage, tag)
             } else if is_amdnr_dl {
                 if state.download.stage.eq_ignore_ascii_case("Verifying") {
-                    tr(lang, "Verifying SHA-256 of Official AMDNR 0.3.5.8.30 Launcher...").to_owned()
+                    tr(lang, "Verifying SHA-256 of Official AMDNR Launcher...").to_owned()
                 } else {
-                    tr(lang, "Downloading Official AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)...").to_owned()
+                    tr(lang, "Downloading Official AMDNR Launcher (Mochi + XeFG 6x)...").to_owned()
                 }
             } else if is_fsr_dl {
                 if state.download.stage.eq_ignore_ascii_case("Verifying") {
@@ -2657,7 +2657,7 @@ impl LauncherRenderer {
             } else if is_self_upd {
                 9.0
             } else if is_amdnr_dl {
-                75.7
+                (m0_mod_menu::amd_support::AMDNR_LAUNCHER_SIZE as f64) / (1024.0 * 1024.0)
             } else if is_fsr_dl {
                 83.3
             } else {

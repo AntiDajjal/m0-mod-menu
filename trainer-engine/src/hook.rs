@@ -2100,7 +2100,8 @@ static PENDING_ALARM_DISARMS: Mutex<Vec<(u64, u16)>> = Mutex::new(Vec::new());
 static HAS_PENDING_ALARM_DISARMS: AtomicBool = AtomicBool::new(false);
 static HAS_DISARMED_ALARM_VEHS: AtomicBool = AtomicBool::new(false);
 static STRIPPED_WORLD_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
-static BURKA_DRESSED_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(512));
+static BURKA_DRESSED_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(1024));
+static BURKA_NEARBY_BURST_PENDING: AtomicBool = AtomicBool::new(false);
 static NO_WITNESS_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
 static NO_OPEN_CARRY_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
 static ONE_SHOT_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256));
@@ -11417,7 +11418,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_strip_nearby_npcs(base, rvas, 80.0, 64);
         }
         MainThreadCmd::ApplyBurkaModeNow => {
-            apply_burka_nearby_now(base, rvas, 90.0, 16);
+            apply_burka_nearby_now(base, rvas, 90.0, 48);
         }
         MainThreadCmd::ApplyBurkaToPlayerNow => {
             let _ = crate::protag_swap::prepare_crowd_fursuits();
@@ -11425,7 +11426,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
             {
                 let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
-                if apply_burka_to_ped(base, rvas, ped, style, true) {
+                let (_, eff_mp) = effective_ped_metaped_type(base, rvas, ped);
+                if apply_burka_to_ped(base, rvas, ped, style, true, eff_mp) {
                     BURKA_LAST_PLAYER_PED.store(ped, Ordering::Relaxed);
                 }
             }
@@ -24184,18 +24186,211 @@ pub fn reset_burka_mode_cache() {
         cache.clear();
     }
     BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+    BURKA_NEARBY_BURST_PENDING.store(false, Ordering::Relaxed);
+    crate::protag_swap::clear_crowd_fursuit_npcs();
+}
+
+#[inline]
+pub(crate) fn fursuit_npc_cache_key(ped: u64, ent_id: u32, model_h64: u64) -> u64 {
+    (u64::from(ent_id) << 32) ^ ((ped >> 4) & 0xFFFF_FFFF) ^ model_h64.rotate_left(17)
+}
+
+#[inline]
+pub(crate) fn resolve_effective_fursuit_mp_type(raw_mp: u8, name_gender_hint: Option<u8>) -> u8 {
+    if raw_mp == 1 || name_gender_hint == Some(1) {
+        1
+    } else if raw_mp > 1 && name_gender_hint == Some(0) {
+        0
+    } else {
+        raw_mp
+    }
+}
+
+fn read_fursuit_ped_metaped_type(base: u64, rvas: &RvaTable, ped: u64) -> u8 {
+    let raw_mp = read_ped_metaped_type(base, rvas, ped);
+    let hint = read_ped_model_hash64(ped).and_then(crate::names::lookup_ped_gender_hint);
+    resolve_effective_fursuit_mp_type(raw_mp, hint)
+}
+
+/// Permissive human MetaPed validator for cosmetic world NPC fursuit swaps.
+/// Unlike `is_safe_human_npc` (used by armed weapon/zombie/bodyguard loops), this does NOT
+/// reject unarmed strippers, dancers, beachgoers, or civilians lacking a `CPedInventory`, and
+/// does NOT drop human MetaPeds whose `fn_get_metaped_type` returns `2` (`Other`).
+fn is_eligible_fursuit_npc(base: u64, rvas: &RvaTable, ped: u64, local_ped: u64) -> bool {
+    if ped <= 0x10000 || ped == local_ped || ped == SAVED_ORIG_HUMAN_PED.load(Ordering::Acquire) {
+        return false;
+    }
+    if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped) {
+        return false;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return false;
+    };
+    if ent_id == 0 {
+        return false;
+    }
+    if rvas.fn_is_ped_dead != 0 {
+        let is_dead: extern "system" fn(u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_is_ped_dead) as usize) };
+        if is_dead(ent_id) != 0 {
+            return false;
+        }
+    }
+    if !ped_has_metaped(base, rvas, ped) {
+        return false;
+    }
+    if let Some(h64) = read_ped_model_hash64(ped) {
+        if is_story_protagonist_hash(rvas, h64) {
+            return false;
+        }
+        if crate::names::lookup_ped(h64)
+            .is_some_and(|e| e.category == crate::names::PedCatalogCategory::Animal)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Applies modular Player Wardrobe Chase/Apex fursuit items (`packs.rpf@0x11ccb2000`) directly onto
+/// a MetaPed NPC if its native MetaPed catalog supports `body_hash`, stripping outer street clothes
+/// cleanly afterwards. Used ONLY when `FURVERTS_KEY` `DRESS()` returned `0` for an NPC.
+fn apply_wardrobe_fursuit_fallback(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    npc_mp: u8,
+    is_lioness: bool,
+) -> bool {
+    if rvas.fn_metaped_lookup_item == 0
+        || rvas.fn_build_metaped_item_handle_12b == 0
+        || (rvas.fn_apply_metaped_item_direct == 0 && rvas.fn_apply_metaped_outfit_direct == 0)
+    {
+        return false;
+    }
+    let (body_h, head_h, feet_h) = if is_lioness {
+        (0xfb1e_baceu32, 0xf253_ef95u32, 0x7c92_e429u32)
+    } else {
+        (0xf8d3_6144u32, 0xc698_79c5u32, 0x37d1_4207u32)
+    };
+    let gloves_h = 0xb993_6c3bu32;
+    let lookup: extern "system" fn(u8, u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_metaped_lookup_item) as usize) };
+    let catalog_mp = if npc_mp <= 1 && lookup(npc_mp, body_h) > 0x10000 {
+        npc_mp
+    } else {
+        return false;
+    };
+
+    let build_h: extern "system" fn(*mut [u8; 12], u32, u8, u32) -> *mut [u8; 12] =
+        unsafe { std::mem::transmute((base + rvas.fn_build_metaped_item_handle_12b) as usize) };
+    let validate: Option<extern "system" fn(u8, u32, u32) -> u8> =
+        (rvas.fn_metaped_validate_item_var != 0)
+            .then(|| unsafe { std::mem::transmute((base + rvas.fn_metaped_validate_item_var) as usize) });
+
+    let mut comp_and_lod: Option<(u32, u64)> = None;
+    if rvas.fn_get_ped_metaped_comp != 0
+        && rvas.fn_metaped_set_handle_lod_mask != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let get_comp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_comp) as usize) };
+        let comp = get_comp(ent_id);
+        if comp > 0x10000
+            && let (Some(lod_cnt), Some(lod_arr)) = (
+                trainer::safe_read::<u32>((comp + 0x154) as usize),
+                trainer::safe_read::<u64>((comp + 0x300) as usize),
+            )
+            && lod_arr > 0x10000
+        {
+            comp_and_lod = Some((lod_cnt, lod_arr));
+        }
+    }
+
+    let mut applied_any = false;
+    for (idx, item_hash) in [body_h, head_h, gloves_h, feet_h].into_iter().enumerate() {
+        if lookup(catalog_mp, item_hash) <= 0x10000 {
+            continue;
+        }
+        let mut var_hash = 0u32;
+        if let Some(val_fn) = validate {
+            if val_fn(catalog_mp, item_hash, 0) == 0 {
+                let vars = query_metaped_variations_native(base, rvas, catalog_mp, item_hash);
+                if let Some(&v) = vars.iter().find(|&&vh| val_fn(catalog_mp, item_hash, vh) != 0) {
+                    var_hash = v;
+                } else if rvas.metaped_default_var_hash != 0
+                    && val_fn(catalog_mp, item_hash, rvas.metaped_default_var_hash) != 0
+                {
+                    var_hash = rvas.metaped_default_var_hash;
+                } else {
+                    continue;
+                }
+            }
+        }
+        let mut h12 = [0u8; 12];
+        let _ = build_h(&mut h12, item_hash, catalog_mp, var_hash);
+        if u32::from_le_bytes([h12[0], h12[1], h12[2], h12[3]]) == 0 {
+            continue;
+        }
+        if let Some((lod_cnt, lod_arr)) = comp_and_lod {
+            let set_lod: extern "system" fn(u32, u64, *mut [u8; 12]) = unsafe {
+                std::mem::transmute((base + rvas.fn_metaped_set_handle_lod_mask) as usize)
+            };
+            set_lod(lod_cnt, lod_arr, &mut h12);
+        }
+        if h12[0x0a] == 0 {
+            h12[0x0a] = 0x03;
+        }
+        if invoke_apply_metaped_item_ped(base, rvas, ped, &h12, idx > 0, Some(false)) {
+            applied_any = true;
+        }
+    }
+    if applied_any && rvas.fn_metaped_remove_categories != 0 {
+        const STRIP_CLOTHES: [u32; 15] = [
+            crate::wardrobe::CAT_SHIRTS,
+            crate::wardrobe::CAT_TSHIRTS,
+            crate::wardrobe::CAT_TANKTOPS,
+            crate::wardrobe::CAT_SWEATSHIRTS,
+            crate::wardrobe::CAT_JACKETS,
+            crate::wardrobe::CAT_HOODIES,
+            crate::wardrobe::CAT_VESTS,
+            crate::wardrobe::CAT_DRESS,
+            crate::wardrobe::CAT_PANTS,
+            crate::wardrobe::CAT_SHORTS,
+            crate::wardrobe::CAT_SKIRTS,
+            crate::wardrobe::CAT_HATS,
+            crate::wardrobe::CAT_SHADES,
+            crate::wardrobe::CAT_UNDERWEAR_BRA,
+            crate::wardrobe::CAT_HAIR,
+        ];
+        #[repr(C)]
+        struct CatSlice16 {
+            ptr: *const u32,
+            count: u32,
+            _pad: u32,
+        }
+        let slice = CatSlice16 {
+            ptr: STRIP_CLOTHES.as_ptr(),
+            count: STRIP_CLOTHES.len() as u32,
+            _pad: 0,
+        };
+        let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
+        remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
+    }
+    applied_any
 }
 
 /// Swaps any live MetaPed (`ped`: Lucia, stripper, dancer, story NPC, or pedestrian) into
-/// **Chase (Fox Fursuit)** or **Apex (Lioness Fursuit)** via native RAGE9 `DRESS` (`0x019e_4e60`).
-/// Uses pre-streamed `FURVERTS_KEY` Look #2 & Look #3 (`StreamReq24`), so there are zero
-/// `g_MetaPedQueueA` floods, zero nudity frames, zero chest clipping, and zero worker-thread hazards.
+/// **Chase (Fox Fursuit)** or **Apex (Lioness Fursuit)** via native RAGE9 `DRESS` (`0x019e_4e60`),
+/// falling back to modular MetaPed fursuit items when `DRESS` rejects an NPC record.
 fn apply_burka_to_ped(
     base: u64,
     rvas: &RvaTable,
     ped: u64,
     style: u8,
     is_player: bool,
+    npc_mp: u8,
 ) -> bool {
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return false;
@@ -24205,7 +24400,9 @@ fn apply_burka_to_ped(
         .map(u64::from)
         .unwrap_or(ped);
     let is_lioness = crate::wardrobe::pick_fursuit_is_lioness(style, ped_seed, is_player);
-    if crate::protag_swap::dress_ped_as_fursuit(ped, is_lioness, is_player) {
+    let ok = crate::protag_swap::dress_ped_as_fursuit(ped, is_lioness, is_player)
+        || (!is_player && apply_wardrobe_fursuit_fallback(base, rvas, ped, npc_mp, is_lioness));
+    if ok {
         BURKA_DRESSED_COUNT.fetch_add(1, Ordering::Relaxed);
         true
     } else {
@@ -24213,23 +24410,34 @@ fn apply_burka_to_ped(
     }
 }
 
-/// 1-click burst: pre-streams Chase & Lioness fursuits and swaps eligible local player + up to
-/// `max_npcs` nearby live human NPCs (strippers, dancers, pedestrians, female story NPCs) within
-/// `radius` meters!
+/// 1-click burst: pre-streams Chase & Lioness fursuits and swaps eligible local player + nearby
+/// live human NPCs (strippers, dancers, pedestrians, female story NPCs) within `radius` meters!
+/// If the fursuit archetypes are still streaming asynchronously, sets `BURKA_NEARBY_BURST_PENDING`
+/// so `step_burka_world_mode` automatically completes the burst as soon as streaming lands.
 fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usize) {
-    let _ = crate::protag_swap::prepare_crowd_fursuits();
+    let (chase_ready, lioness_ready) = crate::protag_swap::prepare_crowd_fursuits();
+    if !chase_ready || !lioness_ready {
+        BURKA_NEARBY_BURST_PENDING.store(true, Ordering::Release);
+    }
     let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
     let scope = BURKA_MODE_SCOPE.load(Ordering::Relaxed);
     let Some(player) = read_local_ped(base, rvas) else {
         return;
     };
     if !IS_ANIMAL_PLAYER.load(Ordering::Relaxed) && ped_has_metaped(base, rvas, player) {
-        let p_mp = read_ped_metaped_type(base, rvas, player);
+        let (_, eff_mp) = effective_ped_metaped_type(base, rvas, player);
+        let p_mp = resolve_effective_fursuit_mp_type(
+            eff_mp,
+            read_ped_model_hash64(player).and_then(crate::names::lookup_ped_gender_hint),
+        );
         if crate::wardrobe::fursuit_should_affect_ped(scope, true, p_mp)
-            && apply_burka_to_ped(base, rvas, player, style, true)
+            && apply_burka_to_ped(base, rvas, player, style, true, p_mp)
         {
             BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
         }
+    }
+    if !chase_ready && !lioness_ready {
+        return;
     }
     let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
         return;
@@ -24241,27 +24449,34 @@ fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usi
         ppos,
         radius,
         &[player],
-        48,
+        96,
     );
-    let cap = max_npcs.min(12);
+    let cap = max_npcs.min(48);
     let mut dressed = 0usize;
     for &(_, npc) in &nearby {
         if dressed >= cap {
             break;
         }
-        if is_story_protagonist_ped(base, rvas, npc) {
+        if !is_eligible_fursuit_npc(base, rvas, npc, player) {
             continue;
         }
-        if !is_safe_human_npc(base, rvas, npc, player) {
-            continue;
-        }
-        let npc_mp = read_ped_metaped_type(base, rvas, npc);
+        let npc_mp = read_fursuit_ped_metaped_type(base, rvas, npc);
         if !crate::wardrobe::fursuit_should_affect_ped(scope, false, npc_mp) {
             continue;
         }
-        if apply_burka_to_ped(base, rvas, npc, style, false) {
+        let ent_id = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize).unwrap_or(0);
+        let model_h64 = read_ped_model_hash64(npc).unwrap_or(0);
+        let cache_key = fursuit_npc_cache_key(npc, ent_id, model_h64);
+        let already = BURKA_DRESSED_NPCS
+            .try_lock()
+            .map(|c| c.contains(cache_key))
+            .unwrap_or(false);
+        if already {
+            continue;
+        }
+        if apply_burka_to_ped(base, rvas, npc, style, false, npc_mp) {
             if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
-                let _ = cache.insert(npc);
+                let _ = cache.insert(cache_key);
             }
             dressed += 1;
         }
@@ -24270,10 +24485,14 @@ fn apply_burka_nearby_now(base: u64, rvas: &RvaTable, radius: f32, max_npcs: usi
 
 /// Continuous world loop (`LOOP_EX_BURKA_MODE`): pre-streams Chase & Lioness, swaps the player
 /// when eligible, and smoothly swaps every newly spawned female/eligible NPC within 90 m without
-/// permanently skipping NPCs while fursuits are still streaming.
+/// permanently skipping recycled pool slots or falling behind dense crowds.
 fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
     let (chase_ready, lioness_ready) = crate::protag_swap::prepare_crowd_fursuits();
     if !chase_ready && !lioness_ready {
+        return;
+    }
+    if BURKA_NEARBY_BURST_PENDING.swap(false, Ordering::AcqRel) {
+        apply_burka_nearby_now(base, rvas, 90.0, 48);
         return;
     }
     let style = BURKA_MODE_STYLE.load(Ordering::Relaxed);
@@ -24285,9 +24504,13 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
         && BURKA_LAST_PLAYER_PED.load(Ordering::Relaxed) != player
         && ped_has_metaped(base, rvas, player)
     {
-        let p_mp = read_ped_metaped_type(base, rvas, player);
+        let (_, eff_mp) = effective_ped_metaped_type(base, rvas, player);
+        let p_mp = resolve_effective_fursuit_mp_type(
+            eff_mp,
+            read_ped_model_hash64(player).and_then(crate::names::lookup_ped_gender_hint),
+        );
         if crate::wardrobe::fursuit_should_affect_ped(scope, true, p_mp) {
-            if apply_burka_to_ped(base, rvas, player, style, true) {
+            if apply_burka_to_ped(base, rvas, player, style, true, p_mp) {
                 BURKA_LAST_PLAYER_PED.store(player, Ordering::Relaxed);
             }
         } else {
@@ -24295,7 +24518,7 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
         }
     }
 
-    if tick % 10 != 5 {
+    if tick % 4 != 1 {
         return;
     }
     let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(player, rvas) else {
@@ -24308,35 +24531,35 @@ fn step_burka_world_mode(base: u64, rvas: &RvaTable, tick: u64) {
         ppos,
         90.0,
         &[player],
-        16,
+        32,
         &POOL_CUR_BURKA,
-        96,
+        192,
     );
     let mut queued_peds = 0usize;
     for &(_, npc) in &nearby {
-        if queued_peds >= 4 {
+        if queued_peds >= 10 {
             break;
         }
-        if is_story_protagonist_ped(base, rvas, npc) {
+        if !is_eligible_fursuit_npc(base, rvas, npc, player) {
             continue;
         }
-        if !is_safe_human_npc(base, rvas, npc, player) {
-            continue;
-        }
-        let npc_mp = read_ped_metaped_type(base, rvas, npc);
+        let npc_mp = read_fursuit_ped_metaped_type(base, rvas, npc);
         if !crate::wardrobe::fursuit_should_affect_ped(scope, false, npc_mp) {
             continue;
         }
+        let ent_id = trainer::safe_read::<u32>((npc + rvas.ped_entity_id) as usize).unwrap_or(0);
+        let model_h64 = read_ped_model_hash64(npc).unwrap_or(0);
+        let cache_key = fursuit_npc_cache_key(npc, ent_id, model_h64);
         let already = BURKA_DRESSED_NPCS
             .try_lock()
-            .map(|c| c.contains(npc))
+            .map(|c| c.contains(cache_key))
             .unwrap_or(false);
         if already {
             continue;
         }
-        if apply_burka_to_ped(base, rvas, npc, style, false) {
+        if apply_burka_to_ped(base, rvas, npc, style, false, npc_mp) {
             if let Ok(mut cache) = BURKA_DRESSED_NPCS.try_lock() {
-                let _ = cache.insert(npc);
+                let _ = cache.insert(cache_key);
             }
             queued_peds += 1;
         }
@@ -49101,5 +49324,14 @@ mod tests {
             &equipped
         )
         .is_empty());
+
+        // 9. Crowd Fursuit NPC helpers: avoid pool-slot collisions and resolve female hints cleanly.
+        let k1 = fursuit_npc_cache_key(0x2000_1230, 1001, 0xAAAA_BBBB);
+        let k2 = fursuit_npc_cache_key(0x2000_1230, 1002, 0xAAAA_BBBB);
+        assert_ne!(k1, k2, "recycled ped_pool slot with new ent_id must invalidate cache");
+        assert_eq!(resolve_effective_fursuit_mp_type(0, Some(1)), 1);
+        assert_eq!(resolve_effective_fursuit_mp_type(2, Some(1)), 1);
+        assert_eq!(resolve_effective_fursuit_mp_type(2, Some(0)), 0);
+        assert_eq!(resolve_effective_fursuit_mp_type(1, Some(0)), 1);
     }
 }

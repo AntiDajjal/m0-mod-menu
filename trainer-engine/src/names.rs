@@ -278,6 +278,46 @@ pub fn lookup_ped(hash64: u64) -> Option<PedNameEntry> {
     guard.peds.get(&hash64).cloned()
 }
 
+/// Infers normalized gender (`Some(1)` = Female, `Some(0)` = Male, `None` = Unknown) from a
+/// `PedNameEntry`'s display name `(F)`/`(M)` tag or canonical RAGE model naming convention.
+pub fn ped_entry_gender_hint(entry: &PedNameEntry) -> Option<u8> {
+    let n = entry.name.trim();
+    if n.contains("(F)") || n.ends_with(" (f)") || n.eq_ignore_ascii_case("female") {
+        return Some(1);
+    }
+    if n.contains("(M)") || n.ends_with(" (m)") || n.eq_ignore_ascii_case("male") {
+        return Some(0);
+    }
+    let m = entry.model.trim().to_ascii_lowercase();
+    if m.starts_with("a_f_")
+        || m.starts_with("s_f_")
+        || m.starts_with("u_f_")
+        || m.starts_with("g_f_")
+        || m.starts_with("cs_f_")
+        || m.starts_with("csb_f_")
+        || m.contains("_f_")
+    {
+        return Some(1);
+    }
+    if m.starts_with("a_m_")
+        || m.starts_with("s_m_")
+        || m.starts_with("u_m_")
+        || m.starts_with("g_m_")
+        || m.starts_with("cs_m_")
+        || m.starts_with("csb_m_")
+        || m.contains("_m_")
+    {
+        return Some(0);
+    }
+    None
+}
+
+/// Looks up normalized gender hint (`Some(1)` = Female, `Some(0)` = Male) for a ped `hash64`
+/// from the loaded `names.json` ped catalog.
+pub fn lookup_ped_gender_hint(hash64: u64) -> Option<u8> {
+    lookup_ped(hash64).and_then(|e| ped_entry_gender_hint(&e))
+}
+
 /// Returns all loaded ped catalog entries `(hash64, PedNameEntry)` sorted deterministically
 /// by `hash64`.
 pub fn peds() -> Vec<(u64, PedNameEntry)> {
@@ -3006,5 +3046,33 @@ mod tests {
         assert_eq!(legacy_count, 1);
         assert_eq!(mod_item_count(), 0);
         assert_eq!(lookup_mod_item(0x1122_3344), None);
+    }
+
+    #[test]
+    fn ped_entry_gender_hint_recognizes_female_and_male_npc_tags() {
+        let fem_tag = PedNameEntry {
+            model: String::new(),
+            name: "Leonida Civilian (F) #7993".into(),
+            category: PedCatalogCategory::Npc,
+        };
+        let fem_model = PedNameEntry {
+            model: "a_f_x_aa_beachpop_swim_mixed_mid_00".into(),
+            name: "Beach Pop Swim".into(),
+            category: PedCatalogCategory::Npc,
+        };
+        let male_tag = PedNameEntry {
+            model: "a_m_m_tourist_00".into(),
+            name: "Tourist (M)".into(),
+            category: PedCatalogCategory::Npc,
+        };
+        let unknown = PedNameEntry {
+            model: "ig_custom_npc".into(),
+            name: "Custom Ped".into(),
+            category: PedCatalogCategory::Npc,
+        };
+        assert_eq!(ped_entry_gender_hint(&fem_tag), Some(1));
+        assert_eq!(ped_entry_gender_hint(&fem_model), Some(1));
+        assert_eq!(ped_entry_gender_hint(&male_tag), Some(0));
+        assert_eq!(ped_entry_gender_hint(&unknown), None);
     }
 }

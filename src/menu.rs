@@ -358,6 +358,7 @@ pub enum ItemAction {
 
     // Built-In DLSS 5 Neural Rendering & FG Engine (v3.1.0)
     ToggleDlss5Enabled,
+    CommitDlss5Restart,
     ApplyDlss5Balanced,
     ApplyDlss5MaxFps,
     ApplyDlss5PostNrFg,
@@ -1586,6 +1587,7 @@ impl BoostMenuState {
             governor::update_config(&self.cfg);
         }
         if wake_dlss5 {
+            injector::enforce_live_dlss5_fg_exclusion(&self.cfg, &self.hw);
             if self.cfg.dlss5_enabled {
                 neural_engine::mark_boot_ready_and_start(&self.cfg);
             } else {
@@ -1931,6 +1933,10 @@ impl BoostMenuState {
                         );
                         sync_vodka_settings = true;
                     }
+                    if on && self.cfg.dlss5_fg_mult >= 2 {
+                        self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                        sync_vodka_settings = true;
+                    }
                     let restart_env_needed = on
                         && (std::env::var("LARP_ASYNC_COMPUTE")
                             .ok()
@@ -1949,6 +1955,16 @@ impl BoostMenuState {
                         true,
                     );
                 }
+            }
+            ItemAction::CommitDlss5Restart => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                neural_engine::commit_pending_restarts();
+                self.push_toast(
+                    "Applying batched DLSS 5 worker changes (single reload)...",
+                    true,
+                );
             }
             ItemAction::ApplyDlss5PostNrFg => {
                 if delta != 0 {
@@ -2334,6 +2350,8 @@ impl BoostMenuState {
                             false,
                         );
                     } else if prev_fg < 2 && next_fg >= 2 {
+                        self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                        sync_vodka_settings = true;
                         let mut scaled_down = false;
                         if self.hw.vram_mb == 0 || self.hw.vram_mb <= 18_432 {
                             self.cfg.vodka_ray_reconstruction = false;
@@ -2342,7 +2360,6 @@ impl BoostMenuState {
                                 crate::config::VodkaSyncMask::RAY_RECON
                                     .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
                             );
-                            sync_vodka_settings = true;
                             let target_scale = self.hw.recommended_dlss5_work_scale_pct().min(75);
                             if self.cfg.dlss5_work_scale_pct > target_scale {
                                 self.cfg.dlss5_work_scale_pct = target_scale;
@@ -3624,6 +3641,7 @@ impl BoostMenuState {
             governor::update_config(&self.cfg);
         }
         if wake_dlss5 {
+            injector::enforce_live_dlss5_fg_exclusion(&self.cfg, &self.hw);
             if self.cfg.dlss5_enabled {
                 neural_engine::mark_boot_ready_and_start(&self.cfg);
             } else {
@@ -3719,7 +3737,12 @@ impl BoostMenuState {
             }
         } else if self.open
             && matches!(self.submenu, SubmenuId::Diagnostics | SubmenuId::Dlss5Engine)
-            && self.last_diag_refresh.elapsed() >= Duration::from_secs(1)
+            && self.last_diag_refresh.elapsed()
+                >= if self.submenu == SubmenuId::Dlss5Engine {
+                    Duration::from_millis(350)
+                } else {
+                    Duration::from_secs(1)
+                }
         {
             self.last_diag_refresh = Instant::now();
             self.rebuild_items();
@@ -4518,6 +4541,7 @@ impl BoostMenuState {
                         | neural_engine::EnginePhase::PausedAltTab
                         | neural_engine::EnginePhase::Starting
                         | neural_engine::EnginePhase::Reconfiguring
+                        | neural_engine::EnginePhase::Stopping
                 );
                 let f10_status_txt = if fg_locked {
                     format!("Larp {}x FG ON (NS FG Locked)", f10_fg)
@@ -4587,8 +4611,8 @@ impl BoostMenuState {
                 let prof_idx = c.dlss5_profile as usize;
                 let style_idx = c.dlss5_style as usize;
                 let hdr_idx = c.dlss5_hdr_mode as usize;
-
-                match self.dlss5_tab {
+                let pending_reload = !ns.optiscaler_presr_live && neural_engine::has_pending_restart();
+                let mut dlss5_rows = match self.dlss5_tab {
                     // Tab 0: Neural Engine (Relighting, Strength, Cadence & Stabilizer)
                     0 => vec![
                         MenuItem::toggle(
@@ -5035,7 +5059,20 @@ impl BoostMenuState {
                             ),
                         ),
                     ],
+                };
+                if pending_reload && dlss5_rows.len() < MAX_VISIBLE_ROWS {
+                    dlss5_rows.insert(
+                        0,
+                        MenuItem::action_btn(
+                            "Apply Pending Worker Reload",
+                            ItemAction::CommitDlss5Restart,
+                            ApplyMode::LiveInstant,
+                            "Commits batched Interval / HDR / Capture changes in 1 reload",
+                            "Cold-restart settings are batched while browsing this menu so cycling options never stalls NGX.",
+                        ),
+                    );
                 }
+                dlss5_rows
             }
 
             SubmenuId::LiveGovernor => vec![

@@ -328,6 +328,7 @@ fn sync_mirrors(menu: &BoostMenuState) {
         wake_window_loop();
     }
     m0_trainer_engine::sync_menu_open(menu.open);
+    neural_engine::sync_menu_open(menu.open && menu.submenu == menu::SubmenuId::Dlss5Engine);
     let mod_only = menu.cfg.mod_menu_only;
     MOD_MENU_ONLY_MIRROR.store(mod_only, Ordering::Release);
     MOUSE_NAV_MIRROR.store(menu.cfg.mouse_nav, Ordering::Relaxed);
@@ -1966,6 +1967,11 @@ fn input_poll_loop() {
                     if on && (rt.menu.hw.vram_mb == 0 || rt.menu.hw.vram_mb <= 18_432) {
                         rt.menu.cfg.vodka_ray_reconstruction = false;
                         rt.menu.cfg.vodka_async_compute = false;
+                        sync_ini = true;
+                    }
+                    if on && rt.menu.cfg.dlss5_fg_mult >= 2 {
+                        rt.menu.cfg.mark_vodka_sync(config::VodkaSyncMask::REFLEX);
+                        injector::enforce_live_dlss5_fg_exclusion(&rt.menu.cfg, &rt.menu.hw);
                         sync_ini = true;
                     }
                     neural_engine::update_config(&rt.menu.cfg);

@@ -1538,6 +1538,10 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "AMD NR-Safe (For AMDLSS5 / NeuralHub)" => "AMD 安全重光照 (适配 AMDLSS5 / NeuralHub)",
         "Pure FSR 4.1.2 Quality + 2x FSR FG" => "纯净 FSR 4.1.2 质量 + 2x FSR 补帧",
         "OFFICIAL AMD DLSS 5 & FSR DOWNLOADS" => "官方 AMD DLSS 5 与 FSR 下载链接",
+        "Apply Pending Worker Reload" => "立即应用待处理的引擎重载",
+        "Commits batched Interval / HDR / Capture changes in 1 reload" => {
+            "将批处理的间隔 / HDR / 捕获模式更改合并为单次重载"
+        }
         "NOT INSTALLED" => "尚未安装",
         "AMDNR 0.3.5.8" => "AMDNR 0.3.5.8 已就绪",
         "AMDNR 0.3.5.8 Detected" => "已检测到 AMDNR 0.3.5.8",

@@ -441,9 +441,13 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
-/// Strictly validates that a download URL points over HTTPS to our official GitHub repository
-/// release assets (or GitHub CDN hosts). Rejects HTTP, arbitrary hosts, and control characters.
-pub fn parse_trusted_github_https_url(url: &str) -> Result<(&str, &str), String> {
+/// Strictly validates that a download URL points over HTTPS to an allowed `owner/repo`
+/// GitHub Releases asset or GitHub CDN host. Rejects HTTP, arbitrary hosts, and control chars.
+pub fn parse_trusted_github_repo_https_url<'a>(
+    url: &'a str,
+    owner: &str,
+    repo: &str,
+) -> Result<(&'a str, &'a str), String> {
     if url.bytes().any(|b| b < 0x20 || b == 0x7F || b == b' ') {
         return Err("URL contains invalid whitespace or control characters.".into());
     }
@@ -463,13 +467,13 @@ pub fn parse_trusted_github_https_url(url: &str) -> Result<(&str, &str), String>
     let path_low = path.to_ascii_lowercase();
     let repo_prefix = format!(
         "/{}/{}/",
-        GITHUB_REPO_OWNER.to_ascii_lowercase(),
-        GITHUB_REPO_NAME.to_ascii_lowercase()
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
     );
     let api_prefix = format!(
         "/repos/{}/{}/",
-        GITHUB_REPO_OWNER.to_ascii_lowercase(),
-        GITHUB_REPO_NAME.to_ascii_lowercase()
+        owner.to_ascii_lowercase(),
+        repo.to_ascii_lowercase()
     );
 
     let trusted = match host_low.as_str() {
@@ -483,6 +487,12 @@ pub fn parse_trusted_github_https_url(url: &str) -> Result<(&str, &str), String>
         return Err(format!("Refusing untrusted update URL host/path: {host}"));
     }
     Ok((host, path))
+}
+
+/// Strictly validates that a download URL points over HTTPS to our official GitHub repository
+/// release assets (or GitHub CDN hosts). Rejects HTTP, arbitrary hosts, and control characters.
+pub fn parse_trusted_github_https_url(url: &str) -> Result<(&str, &str), String> {
+    parse_trusted_github_repo_https_url(url, GITHUB_REPO_OWNER, GITHUB_REPO_NAME)
 }
 
 /// Parses a standard `SHA256SUMS.txt` file and returns the lowercase 64-hex SHA-256 digest
@@ -1230,7 +1240,7 @@ mod winhttp_io {
     use std::io::{BufWriter, Write};
     use std::path::Path;
 
-    use super::parse_trusted_github_https_url;
+    use super::parse_trusted_github_repo_https_url;
 
     type HInternet = *mut c_void;
     const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
@@ -1323,10 +1333,12 @@ mod winhttp_io {
 
     fn open_https_request(
         url: &str,
+        owner: &str,
+        repo: &str,
         accept_github_json: bool,
         receive_timeout_ms: i32,
     ) -> Result<(HandleGuard, HandleGuard, HandleGuard, u64), String> {
-        let (host_str, path_str) = parse_trusted_github_https_url(url)?;
+        let (host_str, path_str) = parse_trusted_github_repo_https_url(url, owner, repo)?;
         let agent = w(&format!("M0-Mod-Menu/{}", env!("CARGO_PKG_VERSION")));
         let session = HandleGuard(unsafe {
             WinHttpOpen(
@@ -1435,10 +1447,13 @@ mod winhttp_io {
 
     pub fn fetch_https_text(
         url: &str,
+        owner: &str,
+        repo: &str,
         accept_github_json: bool,
         max_bytes: usize,
     ) -> Result<String, String> {
-        let (_s, _c, req, _total) = open_https_request(url, accept_github_json, 8_000)?;
+        let (_s, _c, req, _total) =
+            open_https_request(url, owner, repo, accept_github_json, 10_000)?;
         let mut body = Vec::with_capacity(8192);
         loop {
             let mut avail = 0u32;
@@ -1470,6 +1485,8 @@ mod winhttp_io {
 
     pub fn download_https_file<F>(
         url: &str,
+        owner: &str,
+        repo: &str,
         dst_path: &Path,
         max_bytes: u64,
         mut on_progress: F,
@@ -1477,7 +1494,7 @@ mod winhttp_io {
     where
         F: FnMut(u64, u64),
     {
-        let (_s, _c, req, total_bytes) = open_https_request(url, false, 45_000)?;
+        let (_s, _c, req, total_bytes) = open_https_request(url, owner, repo, false, 60_000)?;
         if total_bytes > max_bytes {
             return Err(format!(
                 "Update file ({total_bytes} bytes) exceeds safety limit ({max_bytes} bytes)."
@@ -1537,13 +1554,73 @@ mod winhttp_io {
     }
 }
 
+/// Downloads UTF-8 text (e.g. GitHub Releases API JSON or `SHA256SUMS.txt`) from a trusted `owner/repo` HTTPS URL.
+#[cfg(windows)]
+pub fn fetch_github_repo_https_text(
+    url: &str,
+    owner: &str,
+    repo: &str,
+    accept_github_json: bool,
+    max_bytes: usize,
+) -> Result<String, String> {
+    winhttp_io::fetch_https_text(url, owner, repo, accept_github_json, max_bytes)
+}
+
+#[cfg(not(windows))]
+pub fn fetch_github_repo_https_text(
+    _url: &str,
+    _owner: &str,
+    _repo: &str,
+    _accept_github_json: bool,
+    _max_bytes: usize,
+) -> Result<String, String> {
+    Err("Unsupported platform".into())
+}
+
+/// Downloads a binary asset from a trusted `owner/repo` GitHub release HTTPS URL via native `winhttp.dll`.
+#[cfg(windows)]
+pub fn download_github_repo_https_file<F>(
+    url: &str,
+    owner: &str,
+    repo: &str,
+    dst_path: &Path,
+    max_bytes: u64,
+    on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    winhttp_io::download_https_file(url, owner, repo, dst_path, max_bytes, on_progress)
+}
+
+#[cfg(not(windows))]
+pub fn download_github_repo_https_file<F>(
+    _url: &str,
+    _owner: &str,
+    _repo: &str,
+    _dst_path: &Path,
+    _max_bytes: u64,
+    _on_progress: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64, u64),
+{
+    Err("Unsupported platform".into())
+}
+
 #[cfg(windows)]
 fn fetch_https_text(
     url: &str,
     accept_github_json: bool,
     max_bytes: usize,
 ) -> Result<String, String> {
-    winhttp_io::fetch_https_text(url, accept_github_json, max_bytes)
+    winhttp_io::fetch_https_text(
+        url,
+        GITHUB_REPO_OWNER,
+        GITHUB_REPO_NAME,
+        accept_github_json,
+        max_bytes,
+    )
 }
 
 #[cfg(not(windows))]
@@ -1565,7 +1642,14 @@ fn download_https_file<F>(
 where
     F: FnMut(u64, u64),
 {
-    winhttp_io::download_https_file(url, dst_path, max_bytes, on_progress)
+    winhttp_io::download_https_file(
+        url,
+        GITHUB_REPO_OWNER,
+        GITHUB_REPO_NAME,
+        dst_path,
+        max_bytes,
+        on_progress,
+    )
 }
 
 #[cfg(not(windows))]

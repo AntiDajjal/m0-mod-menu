@@ -420,11 +420,11 @@ fn tr_turkish(en: &'static str) -> &'static str {
         }
 
         // Download telemetry stages
-        "Verifying SHA-256 of Official AMDNR 0.3.5.8.30 Launcher..." => {
-            "Resmi AMDNR 0.3.5.8.30 Başlatıcı SHA-256 Doğrulanıyor..."
+        "Verifying SHA-256 of Official AMDNR Launcher..." => {
+            "Resmi AMDNR Başlatıcı SHA-256 Doğrulanıyor..."
         }
-        "Downloading Official AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)..." => {
-            "Resmi AMDNR 0.3.5.8.30 İndiriliyor (Mochi 0.1.1 + XeFG 6x)..."
+        "Downloading Official AMDNR Launcher (Mochi + XeFG 6x)..." => {
+            "Resmi AMDNR Başlatıcı İndiriliyor (Mochi + XeFG 6x)..."
         }
         "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)..." => {
             "SHA-256 Doğrulanıyor ve AMD FSR 4.1.2 (SDK 2.4.0) Kuruluyor..."
@@ -825,11 +825,11 @@ fn tr_chinese(en: &'static str) -> &'static str {
         }
 
         // Download telemetry stages
-        "Verifying SHA-256 of Official AMDNR 0.3.5.8.30 Launcher..." => {
-            "正在校验官方 AMDNR 0.3.5.8.30 启动器 SHA-256..."
+        "Verifying SHA-256 of Official AMDNR Launcher..." => {
+            "正在校验官方 AMDNR 启动器 SHA-256..."
         }
-        "Downloading Official AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)..." => {
-            "正在下载官方 AMDNR 0.3.5.8.30 (Mochi 0.1.1 + XeFG 6x)..."
+        "Downloading Official AMDNR Launcher (Mochi + XeFG 6x)..." => {
+            "正在下载官方 AMDNR 启动器 (Mochi + XeFG 6x)..."
         }
         "Verifying SHA-256 & Installing AMD FSR 4.1.2 (SDK 2.4.0)..." => {
             "正在校验 SHA-256 并安装 AMD FSR 4.1.2 (SDK 2.4.0)..."

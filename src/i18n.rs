@@ -1576,6 +1576,10 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "AMD NR-Safe (For AMDLSS5 / NeuralHub)" => "AMD NR-Güvenli (AMDLSS5 / NeuralHub)",
         "Pure FSR 4.1.2 Quality + 2x FSR FG" => "Saf FSR 4.1.2 Kalite + 2x FSR FG",
         "OFFICIAL AMD DLSS 5 & FSR DOWNLOADS" => "RESMİ AMD DLSS 5 & FSR İNDİRMELERİ",
+        "Apply Pending Worker Reload" => "Bekleyen Motor Yeniden Yüklemesini Uygula",
+        "Commits batched Interval / HDR / Capture changes in 1 reload" => {
+            "Bekleyen Aralık / HDR / Yakalama değişikliklerini tek seferde uygular"
+        }
         "NOT INSTALLED" => "YÜKLÜ DEĞİL",
         "AMDNR 0.3.5.8" => "AMDNR 0.3.5.8 HAZIR",
         "AMDNR 0.3.5.8 Detected" => "AMDNR 0.3.5.8 Algılandı",

@@ -1836,6 +1836,14 @@ pub fn dress_ped_as_fursuit(ped: u64, is_lioness: bool, is_player: bool) -> bool
     }
 }
 
+/// Clears tracked protected world-NPC fursuit entries when resetting/toggling Crowd Fursuit Mode.
+pub fn clear_crowd_fursuit_npcs() {
+    #[cfg(windows)]
+    {
+        win_impl::clear_crowd_fursuit_npcs_impl();
+    }
+}
+
 /// Releases pinned Chase & Lioness crowd `StreamReq24` handles when the mod turns OFF or resets,
 /// and optionally restores Lucia's clean outfit if no manual Protagonist Swap is active.
 pub fn release_crowd_fursuits(restore_player: bool) {
@@ -2356,6 +2364,35 @@ mod win_impl {
     static FURSUIT_PLAYER_PROTECT: AtomicBool = AtomicBool::new(false);
     static FURSUIT_PLAYER_IS_LIONESS: AtomicBool = AtomicBool::new(false);
     static FURSUIT_PLAYER_LEAD_IDX: AtomicU8 = AtomicU8::new(0);
+    static FURSUIT_CROWD_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static FURSUIT_CROWD_NPCS: Mutex<Vec<(u64, u64, bool)>> = Mutex::new(Vec::new());
+    static FURSUIT_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    fn register_crowd_fursuit_npc(ped: u64, model_h64: u64, is_lioness: bool) {
+        if ped < 0x1_0000 || model_h64 == 0 {
+            return;
+        }
+        if let Ok(mut list) = FURSUIT_CROWD_NPCS.try_lock() {
+            if let Some(entry) = list.iter_mut().find(|e| e.0 == ped) {
+                entry.1 = model_h64;
+                entry.2 = is_lioness;
+            } else {
+                if list.len() >= 384 {
+                    let drop_n = list.len() - 255;
+                    list.drain(..drop_n);
+                }
+                list.push((ped, model_h64, is_lioness));
+            }
+            FURSUIT_CROWD_ACTIVE.store(!list.is_empty(), Release);
+        }
+    }
+
+    pub fn clear_crowd_fursuit_npcs_impl() {
+        FURSUIT_CROWD_ACTIVE.store(false, Release);
+        if let Ok(mut list) = FURSUIT_CROWD_NPCS.try_lock() {
+            list.clear();
+        }
+    }
 
     struct FursuitStreamEntry {
         req: Option<Box<StreamReq24>>,
@@ -4861,6 +4898,31 @@ mod win_impl {
             }) {
                 record_protected_ped_tag(regs.rcx, Some(lead.index));
                 swap_in(lead, regs);
+                return;
+            }
+            // Protect swapped Chase & Lioness world NPCs against ambient re-dress overwrites
+            // while Crowd Fursuit Mode stays active (matching `model_h64` prevents stale pool-slot hits).
+            if FURSUIT_CROWD_ACTIVE.load(Acquire)
+                && (crate::hook::active_loop_mask_ex() & crate::hook::LOOP_EX_BURKA_MODE) != 0
+                && let Some(rec) = record.filter(|&r| r >= 0x1_0000)
+                && let Some(model_h64) = mem_u64(rec as usize + 0x60).filter(|&h| h != 0)
+                && mem_u32(regs.rdx as usize + 8).is_some_and(|k| (k & 0x0f) != 1)
+                && let Ok(list) = FURSUIT_CROWD_NPCS.try_lock()
+                && let Some(&(_, _, is_lioness)) =
+                    list.iter().find(|&&(p, h, _)| p == regs.rcx && h == model_h64)
+            {
+                let slot = if is_lioness {
+                    FURSUIT_LIONESS_SLOT.load(Acquire)
+                } else {
+                    FURSUIT_CHASE_SLOT.load(Acquire)
+                };
+                if slot >= 0x1_0000
+                    && let (Some(in_id), Some(sl_id)) =
+                        (mem_u32(regs.rdx as usize), mem_u32(slot))
+                    && in_id != sl_id
+                {
+                    regs.rdx = slot as u64;
+                }
             }
             return;
         };
@@ -5566,14 +5628,29 @@ mod win_impl {
                 FURSUIT_PLAYER_PROTECT.store(true, Release);
                 FURSUIT_PLAYER_IS_LIONESS.store(is_lioness, Release);
                 crate::hook::schedule_external_fit_rebind(ped);
+            } else if let Some(ped_rec) = mem_u64(ped as usize + 0x20).filter(|&r| r >= 0x1_0000)
+                && let Some(model_h64) = mem_u64(ped_rec as usize + 0x60).filter(|&h| h != 0)
+            {
+                register_crowd_fursuit_npc(ped, model_h64, is_lioness);
             }
             true
         } else {
+            let n = FURSUIT_DIAG_COUNT.fetch_add(1, Relaxed) + 1;
+            if !is_player && (n <= 8 || n % 100 == 0) {
+                let model_h64 = mem_u64(ped as usize + 0x20)
+                    .filter(|&r| r >= 0x1_0000)
+                    .and_then(|r| mem_u64(r as usize + 0x60))
+                    .unwrap_or(0);
+                log_line(&format!(
+                    "fursuit crowd dress #{n} returned 0 (ped={ped:#x}, model={model_h64:#018x}, lioness={is_lioness})"
+                ));
+            }
             false
         }
     }
 
     pub fn release_crowd_fursuits_impl(restore_player: bool) {
+        clear_crowd_fursuit_npcs_impl();
         FURSUIT_PLAYER_PROTECT.store(false, Release);
         FURSUIT_PLAYER_IS_LIONESS.store(false, Release);
         FURSUIT_PLAYER_LEAD_IDX.store(0, Release);
