@@ -79,6 +79,12 @@ pub fn cached_windows_hdr_status() -> WindowsHdrStatus {
     query_primary_display_hdr_status()
 }
 
+/// Returns `true` when Windows Display HDR is currently active on the primary monitor (cached 2s).
+#[inline]
+pub fn is_windows_hdr_enabled() -> bool {
+    cached_windows_hdr_status().hdr_active
+}
+
 pub fn invalidate_status_cache() {
     if let Some(lock) = STATUS_CACHE.get()
         && let Ok(mut g) = lock.lock()

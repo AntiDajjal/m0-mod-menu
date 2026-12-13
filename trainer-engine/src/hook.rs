@@ -23632,6 +23632,7 @@ fn apply_metaped_outfit_for_ped(
     // from stalling mid-teardown on outfits that only carry LOD0 (`rec_lod == 0x01`)!
     if is_local_player {
         crate::protag_swap::note_m0_wardrobe_activity();
+        crate::protag_swap::invalidate_unswapped_headgear_cats(&[]);
         let want_lod = (((oh.flags >> 16) & 0xFF) as u8) | 0x01;
         let mut safe_lod = want_lod;
         if rvas.fn_lookup_outfit_record != 0 && rvas.outfit_record_lod_off != 0 {
@@ -29736,6 +29737,8 @@ fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, near
     // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, cat_or_item_hash)` (main-thread safe).
     if !nearest_npc && read_local_ped(base, rvas) == Some(ped) {
         clear_locked_grooming_cats(&[cat_hash]);
+        crate::protag_swap::note_m0_wardrobe_activity();
+        crate::protag_swap::invalidate_unswapped_headgear_cats(&[cat_hash]);
     }
     let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
@@ -36959,6 +36962,10 @@ enum CharResetPhase {
         deadline_ms: u64,
         settle_until_ms: u64,
     },
+    WaitRepairCommit {
+        ready_at_ms: u64,
+        deadline_ms: u64,
+    },
     ApplyDefaultOutfit,
     WaitFinalCleanup {
         ready_at_ms: u64,
@@ -37116,11 +37123,18 @@ fn start_clean_character_reset(
     // 4. Immediately zero body morphs/scale/height on the current ped too.
     apply_full_body_physique_reset(base, rvas);
 
-    let want_default_outfit = restore_default_outfit && !did_pswap_repair;
+    let want_default_outfit = restore_default_outfit;
     let initial_phase = if HAS_PENDING_PED.load(Ordering::Relaxed) || need_skin_restore {
         CharResetPhase::WaitModelSwap {
             deadline_ms: now_ms.saturating_add(4500),
             settle_until_ms: 0,
+        }
+    } else if want_default_outfit && did_pswap_repair {
+        // Wait for Protagonist Swap `take_off()` -> `DRESS(own_look)` (and any evicted stream)
+        // to settle, then commit `clean_default_outfit_hash_for_ped` into MetaPed save state!
+        CharResetPhase::WaitRepairCommit {
+            ready_at_ms: now_ms.saturating_add(650),
+            deadline_ms: now_ms.saturating_add(4000),
         }
     } else if want_default_outfit {
         CharResetPhase::ApplyDefaultOutfit
@@ -37187,6 +37201,19 @@ fn step_pending_char_reset(base: u64, rvas: &RvaTable, tick: u64) {
             } else {
                 true
             }
+        }
+        CharResetPhase::WaitRepairCommit {
+            ready_at_ms,
+            deadline_ms,
+        } => {
+            let settled = now_ms >= ready_at_ms
+                && (!crate::protag_swap::has_pending_revert_stream() || now_ms >= deadline_ms);
+            if settled {
+                crate::protag_swap::note_m0_wardrobe_activity();
+                crate::protag_swap::invalidate_unswapped_headgear_cats(&[]);
+                job.phase = CharResetPhase::ApplyDefaultOutfit;
+            }
+            true
         }
         CharResetPhase::ApplyDefaultOutfit => {
             let outfit_hash = if let Some(ped) = read_local_ped(base, rvas) {
@@ -42656,6 +42683,9 @@ fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: 
     }
     if n == 0 {
         return;
+    }
+    if read_local_ped(base, rvas) == Some(ped) {
+        crate::protag_swap::invalidate_unswapped_headgear_cats(&buf[..n]);
     }
     if rvas.fn_metaped_remove_categories != 0 {
         let slice = trainer::MetaPedCatSlice {

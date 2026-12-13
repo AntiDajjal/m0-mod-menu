@@ -4923,7 +4923,7 @@ pub fn build_trainer_items(
                     "Repair Lucia/Jason Face & Body (Fix Save)",
                     act(TrainerAction::RepairProtagonistFaceAndBody),
                     ApplyMode::Action,
-                    "Fixes faceless Lucia (floating eyes/mouth) — save game once after clicking!",
+                    "Fixes faceless Lucia/Jason (floating eyes/mouth) — save game once after clicking!",
                     "Forces full native player_story000 head, face, skin & outfit rebuild. Save your game once afterward to permanently un-corrupt the save file.",
                 ),
                 MenuItem::status(
@@ -7950,9 +7950,24 @@ pub fn execute_trainer_action(
         ToggleKeepCutsceneMasks => {
             let on = !eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS);
             eng::set_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS, on);
+            if !on {
+                eng::protag_swap::invalidate_unswapped_headgear_cats(&[]);
+            }
+            let snap = eng::protag_swap::status_snapshot();
+            let bits = eng::protag_swap::cutscene_mask_hooks_detail();
             return Some((
                 if on {
-                    "Keep Masks & Headgear in Cutscenes ON — cutscenes/cars won't strip your mask, hat or fursuit head!".into()
+                    if !snap.cutscene_mask_hooks_active {
+                        format!(
+                            "Keep Masks & Headgear in Cutscenes ON — warning: native mask hooks inactive (bits={bits:#x}, check protagonist-swap.log)!"
+                        )
+                    } else if bits != 0b111 {
+                        format!(
+                            "Keep Masks & Headgear in Cutscenes ON (partial native hooks bits={bits:#x} — see protagonist-swap.log)"
+                        )
+                    } else {
+                        "Keep Masks & Headgear in Cutscenes ON — cutscenes/cars won't strip your mask, hat or fursuit head!".into()
+                    }
                 } else {
                     "Keep Masks & Headgear in Cutscenes OFF (Chase/Apex/Gorilla fursuits remain auto-protected)".into()
                 },

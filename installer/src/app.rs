@@ -2855,12 +2855,20 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnDangerUninstall => {
-                let valid = with_app(|ctx| ctx.ui.borrow().path_valid).unwrap_or(false);
+                let (valid, is_vodka) = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    (st.path_valid, st.is_vodka())
+                })
+                .unwrap_or((false, false));
                 if !valid {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            "Select a valid Larp folder on the Dashboard before uninstalling.",
+                            if is_vodka {
+                                "Select a valid VODKA folder on the Dashboard before uninstalling."
+                            } else {
+                                "Select a valid Larp folder on the Dashboard before uninstalling."
+                            },
                         );
                     });
                     request_repaint(hwnd);
@@ -2893,17 +2901,31 @@ mod win_gui {
                     Some(Ok(lines)) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
-                            for l in lines {
-                                st.push_log(LogSeverity::Success, l);
+                            for l in &lines {
+                                st.push_log(LogSeverity::Success, l.as_str());
                             }
+                            let done_msg = lines
+                                .last()
+                                .cloned()
+                                .unwrap_or_else(|| "Uninstalled M0 Mod Menu cleanly.".into());
+                            st.status_banner = Some((
+                                format!("✓ {done_msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
                         });
                         refresh_path_status(hwnd, None);
+                        request_repaint(hwnd);
                     }
                     Some(Err(err)) => {
                         with_app(|ctx| {
-                            ctx.ui
-                                .borrow_mut()
-                                .push_log(LogSeverity::Error, format!("Uninstall Error: {err}"));
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(LogSeverity::Error, format!("Uninstall Error: {err}"));
+                            st.status_banner = Some((
+                                format!("✗ Uninstall failed: {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
                         });
                         request_repaint(hwnd);
                     }

@@ -685,6 +685,32 @@ float4 PSMainClarityScRgb(VSOut i) : SV_Target {
 #[cfg(windows)]
 static CLARITY_PIPELINES: Mutex<Vec<QuadPipeline>> = Mutex::new(Vec::new());
 
+/// Frame-based retry cooldown (matches OptiScaler v0.8.93's 600-frame failed-pass backoff) so a
+/// transient PSO/descriptor-heap creation failure never leaks or thrashes on every Present call.
+#[cfg(windows)]
+static PIPELINE_PRESENT_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static QUAD_RETRY_AT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static CLARITY_RETRY_AT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+const FAILED_PIPELINE_RETRY_FRAMES: u64 = 600;
+
+/// Follows the command list's `ID3D12Device` rather than an externally wrapped texture/caller
+/// identity (fixes OptiScaler / ReShade proxy wrapper device mismatches during Present).
+#[cfg(windows)]
+fn resolve_cmd_list_device(fallback: &ID3D12Device, list: &ID3D12GraphicsCommandList) -> ID3D12Device {
+    let mut dev: Option<ID3D12Device> = None;
+    if unsafe { list.GetDevice(&mut dev) }.is_ok()
+        && let Some(d) = dev
+    {
+        d
+    } else {
+        fallback.clone()
+    }
+}
+
 #[cfg(windows)]
 pub fn is_supported_clarity_format(fmt: DXGI_FORMAT) -> bool {
     matches!(
@@ -858,6 +884,8 @@ pub fn record_neural_clarity(
     tex_format: DXGI_FORMAT,
     params: [f32; 12],
 ) -> bool {
+    let device = resolve_cmd_list_device(device, list);
+    let device = &device;
     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
         return false;
     }
@@ -868,6 +896,7 @@ pub fn record_neural_clarity(
         return false;
     }
 
+    let frame_tick = PIPELINE_PRESENT_TICK.load(std::sync::atomic::Ordering::Relaxed);
     let mut guard = CLARITY_PIPELINES.lock().unwrap_or_else(|e| e.into_inner());
     let idx = if let Some(i) = guard
         .iter()
@@ -875,9 +904,18 @@ pub fn record_neural_clarity(
     {
         i
     } else {
+        let retry_at = CLARITY_RETRY_AT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        if frame_tick < retry_at {
+            return false;
+        }
         let Some(p) = create_clarity_pipeline(device, rtv_fmt) else {
+            CLARITY_RETRY_AT_FRAME.store(
+                frame_tick.saturating_add(FAILED_PIPELINE_RETRY_FRAMES),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return false;
         };
+        CLARITY_RETRY_AT_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         guard.push(p);
         guard.len() - 1
     };
@@ -963,6 +1001,11 @@ pub fn record_overlay_quads(
     regions: &[OverlayRegion],
     scale_mode: UiScaleMode,
 ) -> (bool, f32, f32) {
+    let device = resolve_cmd_list_device(device, list);
+    let device = &device;
+    let frame_tick = PIPELINE_PRESENT_TICK
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .wrapping_add(1);
     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
         return (false, CANVAS_W as f32, CANVAS_H as f32);
     }
@@ -978,9 +1021,18 @@ pub fn record_overlay_quads(
     {
         i
     } else {
+        let retry_at = QUAD_RETRY_AT_FRAME.load(std::sync::atomic::Ordering::Relaxed);
+        if frame_tick < retry_at {
+            return (false, layout.canvas_map_w, layout.canvas_map_h);
+        }
         let Some(p) = create_pipeline(device, rtv_fmt) else {
+            QUAD_RETRY_AT_FRAME.store(
+                frame_tick.saturating_add(FAILED_PIPELINE_RETRY_FRAMES),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             return (false, layout.canvas_map_w, layout.canvas_map_h);
         };
+        QUAD_RETRY_AT_FRAME.store(0, std::sync::atomic::Ordering::Relaxed);
         guard.push(p);
         guard.len() - 1
     };

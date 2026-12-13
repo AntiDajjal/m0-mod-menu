@@ -2269,9 +2269,29 @@ pub fn detect_optiscaler_in_bin(bin_dir: &Path) -> Option<String> {
         || bin_dir.join("AMDNR_backup").is_dir()
         || bin_dir.join("amdnr.log").is_file()
         || m0_mod_menu::amd_support::optiscaler_ini_has_amdnr_markers(&bin_dir.join("OptiScaler.ini"));
+    let has_dlssnr_live = [
+        "OptiScaler.dll",
+        "dxgi.dll",
+        "dxgi_chain.dll",
+        "version.dll",
+        "winmm.dll",
+        "d3d12.dll",
+        "dbghelp.dll",
+    ]
+    .iter()
+    .any(|name| {
+        let p = bin_dir.join(name);
+        p.is_file()
+            && !is_m0_proxy_dll(&p)
+            && std::fs::read(&p)
+                .map(|b| contains_bytes(&b, b"DLSS-NR live settings"))
+                .unwrap_or(false)
+    });
     let tag = |base: String| {
         if has_amdnr {
             format!("AMDNR OptiScaler ({base})")
+        } else if has_dlssnr_live {
+            format!("OptiScaler PreSR v0.8.93 ({base})")
         } else {
             base
         }
@@ -2383,9 +2403,48 @@ pub fn auto_detect_larp_dir() -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `larp.exe` is currently running (so we can warn cleanly before overwriting `dxgi.dll`).
+enum RemoveFileOutcome {
+    Removed,
+    Retired(PathBuf),
+}
+
+fn clear_readonly_attr(path: &Path) {
+    if let Ok(md) = std::fs::metadata(path) {
+        let mut perm = md.permissions();
+        if perm.readonly() {
+            perm.set_readonly(false);
+            let _ = std::fs::set_permissions(path, perm);
+        }
+    }
+}
+
+fn schedule_hide_and_delete_on_reboot(path: &Path) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_HIDDEN, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW, SetFileAttributesW,
+        };
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe {
+            let _ = SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_HIDDEN);
+            let _ = MoveFileExW(
+                wide.as_ptr(),
+                std::ptr::null(),
+                MOVEFILE_DELAY_UNTIL_REBOOT,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+}
+
 #[cfg(all(windows, not(test)))]
-pub fn is_larp_running() -> bool {
+fn find_running_process(names: &[&str]) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -2393,13 +2452,13 @@ pub fn is_larp_running() -> bool {
     };
     let h = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if h == INVALID_HANDLE_VALUE || h.is_null() {
-        return false;
+        return None;
     }
     let mut pe = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..unsafe { std::mem::zeroed() }
     };
-    let mut found = false;
+    let mut matched = None;
     let mut ok = unsafe { Process32FirstW(h, &mut pe) != 0 };
     while ok {
         let len = pe
@@ -2407,9 +2466,9 @@ pub fn is_larp_running() -> bool {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(pe.szExeFile.len());
-        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
-        if name.eq_ignore_ascii_case("larp.exe") {
-            found = true;
+        let proc_name = String::from_utf16_lossy(&pe.szExeFile[..len]);
+        if names.iter().any(|target| proc_name.eq_ignore_ascii_case(target)) {
+            matched = Some(proc_name);
             break;
         }
         pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -2418,12 +2477,164 @@ pub fn is_larp_running() -> bool {
     unsafe {
         let _ = CloseHandle(h);
     }
-    found
+    matched
 }
 
 #[cfg(any(not(windows), test))]
+fn find_running_process(_names: &[&str]) -> Option<String> {
+    None
+}
+
+fn lock_blocker_hint() -> String {
+    if let Some(proc_name) = find_running_process(&[
+        "vodka-launcher.exe",
+        "vodka.exe",
+        "larp.exe",
+        "game_scarlett_master.exe",
+        "OneDrive.exe",
+    ]) {
+        format!(
+            " ({proc_name} is open or locking this folder — close it, pause OneDrive sync, or run M0 as Administrator and try again)"
+        )
+    } else {
+        " (close VODKA / Larp Launcher, pause OneDrive sync, or run M0 as Administrator and try again)"
+            .to_owned()
+    }
+}
+
+/// Deletes `path` cleanly, clearing any ReadOnly attribute and retrying briefly across transient
+/// AV/OneDrive locks. If Windows denies in-place deletion because another process (e.g.
+/// `vodka-launcher.exe`) still holds the DLL mapped via `LoadLibrary`, moves the file aside to a
+/// hidden sibling `.old*` name on the same volume (which NTFS allows even on loaded DLLs!) and
+/// schedules delayed OS cleanup — freeing the active path immediately.
+fn remove_or_retire_locked_file(path: &Path, label: &str) -> Result<RemoveFileOutcome, String> {
+    if !path.is_file() {
+        return Ok(RemoveFileOutcome::Removed);
+    }
+    clear_readonly_attr(path);
+    remove_zone_identifier(path);
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..4 {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(RemoveFileOutcome::Removed),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+            }
+        }
+    }
+
+    let err = last_err.expect("at least one attempt recorded");
+    if (err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5 | 32)))
+        && let Some(parent) = path.parent()
+    {
+        let base_name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_owned();
+        let pid = std::process::id();
+        for idx in 0..8usize {
+            let cand = if idx == 0 {
+                parent.join(format!("{base_name}.old"))
+            } else {
+                parent.join(format!("{base_name}.old.{pid}.{idx}"))
+            };
+            if cand.exists() {
+                clear_readonly_attr(&cand);
+                if std::fs::remove_file(&cand).is_err() {
+                    continue;
+                }
+            }
+            if std::fs::rename(path, &cand).is_ok() {
+                clear_readonly_attr(&cand);
+                if std::fs::remove_file(&cand).is_ok() {
+                    return Ok(RemoveFileOutcome::Removed);
+                }
+                schedule_hide_and_delete_on_reboot(&cand);
+                return Ok(RemoveFileOutcome::Retired(cand));
+            }
+        }
+    }
+
+    Err(format!(
+        "Failed to remove {label}: {err}{}",
+        lock_blocker_hint()
+    ))
+}
+
+fn write_file_replacing_locked(path: &Path, bytes: &[u8], label: &str) -> Result<(), String> {
+    if path.exists() {
+        clear_readonly_attr(path);
+    }
+    match std::fs::write(path, bytes) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if path.is_file()
+                && (err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32))) =>
+        {
+            let _ = remove_or_retire_locked_file(path, label)?;
+            std::fs::write(path, bytes)
+                .map_err(|e| format!("Failed to write {}: {e}", path.display()))
+        }
+        Err(err) => Err(format!("Failed to write {}: {err}", path.display())),
+    }
+}
+
+fn clear_readonly_recursive(dir: &Path) {
+    clear_readonly_attr(dir);
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        clear_readonly_attr(&p);
+        if p.is_dir() {
+            clear_readonly_recursive(&p);
+        }
+    }
+}
+
+fn remove_dir_all_safe(dir: &Path, label: &str) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    clear_readonly_recursive(dir);
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(5 | 32)) =>
+        {
+            if let Some(parent) = dir.parent()
+                && let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned())
+            {
+                let pid = std::process::id();
+                for idx in 0..8usize {
+                    let retired = parent.join(format!(".{name}.old.{pid}.{idx}"));
+                    if !retired.exists() && std::fs::rename(dir, &retired).is_ok() {
+                        schedule_hide_and_delete_on_reboot(&retired);
+                        return Ok(());
+                    }
+                }
+            }
+            Err(format!(
+                "Failed to remove {label}: {err}{}",
+                lock_blocker_hint()
+            ))
+        }
+        Err(err) => Err(format!("Failed to remove {label}: {err}")),
+    }
+}
+
+/// Returns true if `larp.exe` or `game_scarlett_master.exe` is currently running.
 pub fn is_larp_running() -> bool {
-    false
+    find_running_process(&["larp.exe", "game_scarlett_master.exe"]).is_some()
 }
 
 /// Checks if M0 Mod Menu is already installed in `larp_dir` (either as `bin\dxgi.dll` proxy or
@@ -2483,7 +2694,7 @@ pub fn install_m0(
         // Auto-repair any previous install that renamed OptiScaler's dxgi.dll -> dxgi_chain.dll
         if chain_dll.is_file() && is_optiscaler_dll(&chain_dll) {
             if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
-                let _ = std::fs::remove_file(&dst_dll);
+                let _ = remove_or_retire_locked_file(&dst_dll, "bin\\dxgi.dll");
             }
             if !dst_dll.is_file() {
                 std::fs::rename(&chain_dll, &dst_dll).map_err(|e| {
@@ -2492,19 +2703,16 @@ pub fn install_m0(
                 log.push("Auto-repaired OptiScaler: restored bin\\dxgi_chain.dll -> bin\\dxgi.dll".into());
             }
         } else if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
-            std::fs::remove_file(&dst_dll).map_err(|e| {
-                format!("Failed to remove conflicting M0 bin\\dxgi.dll next to OptiScaler: {e}")
-            })?;
+            let _ = remove_or_retire_locked_file(&dst_dll, "conflicting M0 bin\\dxgi.dll")?;
             log.push("Removed conflicting M0 bin\\dxgi.dll (OptiScaler / AMDNR owns DXGI hook)".into());
         }
         let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
 
         std::fs::create_dir_all(&mods_dir)
             .map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
-        std::fs::write(&mods_m0_dll, &dxgi_bytes).map_err(|e| {
+        write_file_replacing_locked(&mods_m0_dll, &dxgi_bytes, "mods\\M0ModMenu.dll").map_err(|e| {
             format!(
-                "Failed to write {}: {e} (make sure larp.exe is closed and folder is writable)",
-                mods_m0_dll.display()
+                "{e} (make sure larp.exe is closed and folder is writable)"
             )
         })?;
         // Keep FULL Booster + AMD Hub + Picture Settings enabled (do NOT force Trainer-Only!),
@@ -2528,7 +2736,7 @@ pub fn install_m0(
     } else {
         // Standard proxy install: clean any old Standalone mods\M0ModMenu.dll so M0 never double-loads!
         if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
-            let _ = std::fs::remove_file(&mods_m0_dll);
+            let _ = remove_or_retire_locked_file(&mods_m0_dll, "mods\\M0ModMenu.dll");
             log.push("Cleaned previous standalone mods\\M0ModMenu.dll (switching to bin\\dxgi.dll)".into());
         }
         // Preserve any third-party dxgi.dll (ReShade / SpecialK / etc.) as dxgi_chain.dll
@@ -2539,10 +2747,9 @@ pub fn install_m0(
             log.push("Preserved existing third-party dxgi.dll -> bin\\dxgi_chain.dll".into());
         }
 
-        std::fs::write(&dst_dll, &dxgi_bytes).map_err(|e| {
+        write_file_replacing_locked(&dst_dll, &dxgi_bytes, "bin\\dxgi.dll").map_err(|e| {
             format!(
-                "Failed to write {}: {e} (make sure larp.exe is closed and folder is writable)",
-                dst_dll.display()
+                "{e} (make sure larp.exe is closed and folder is writable)"
             )
         })?;
         let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
@@ -2662,6 +2869,98 @@ pub fn install_m0(
     Ok(log)
 }
 
+fn uninstall_m0_common(
+    root_dir: &Path,
+    exe_dir: &Path,
+    is_vodka: bool,
+    purge_config: bool,
+) -> Result<Vec<String>, String> {
+    let mut log = Vec::new();
+    let mods_dir = root_dir.join("mods");
+    let m0_dir = root_dir.join("M0ModMenu");
+
+    let dst_dll = exe_dir.join("dxgi.dll");
+    let chain_dll = exe_dir.join("dxgi_chain.dll");
+    let proxy_label = if is_vodka {
+        "VODKA dxgi.dll"
+    } else {
+        "bin\\dxgi.dll"
+    };
+
+    if dst_dll.is_file() {
+        if is_m0_proxy_dll(&dst_dll) {
+            match remove_or_retire_locked_file(&dst_dll, "dxgi.dll")? {
+                RemoveFileOutcome::Removed => {
+                    log.push(format!("Removed M0 Mod Menu proxy ({proxy_label})"));
+                }
+                RemoveFileOutcome::Retired(old) => {
+                    log.push(format!(
+                        "Removed active M0 Mod Menu proxy ({proxy_label} — moved locked handle to {} for cleanup)",
+                        old.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                }
+            }
+        } else {
+            log.push(format!(
+                "Skipped {proxy_label} (belongs to another overlay, not M0)"
+            ));
+        }
+    } else {
+        log.push(format!("{proxy_label} was already absent"));
+    }
+
+    if is_vodka && root_dir != exe_dir {
+        let root_dll = root_dir.join("dxgi.dll");
+        if root_dll.is_file() && is_m0_proxy_dll(&root_dll) {
+            let _ = remove_or_retire_locked_file(&root_dll, "root dxgi.dll")?;
+            log.push("Removed duplicate M0 proxy (root dxgi.dll)".into());
+        }
+    }
+
+    let _ = m0_mod_menu::updater::cleanup_stale_old_files(exe_dir, "dxgi.dll");
+    if mods_dir.is_dir() {
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&mods_dir, "M0ModMenu.dll");
+    }
+
+    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
+        let _ = remove_or_retire_locked_file(&mods_m0_dll, "mods\\M0ModMenu.dll")?;
+        log.push("Removed OptiScaler-safe M0 Mod Menu (mods\\M0ModMenu.dll)".into());
+    }
+
+    if chain_dll.is_file() && !dst_dll.is_file() {
+        clear_readonly_attr(&chain_dll);
+        std::fs::rename(&chain_dll, &dst_dll)
+            .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
+        log.push("Restored previous third-party overlay: dxgi_chain.dll -> dxgi.dll".into());
+    }
+
+    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
+    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
+    if disabled_ps_dll.is_file() && !old_ps_dll.is_file() {
+        clear_readonly_attr(&disabled_ps_dll);
+        let _ = std::fs::rename(&disabled_ps_dll, &old_ps_dll);
+        log.push("Restored standalone mods\\protagonist-swap.dll".into());
+    }
+
+    let root_name = if is_vodka { "VODKA" } else { "Larp" };
+    if purge_config && m0_dir.is_dir() {
+        remove_dir_all_safe(&m0_dir, "M0ModMenu folder")?;
+        log.push("Deleted saved M0ModMenu settings & cache folder".into());
+    } else if m0_dir.is_dir() {
+        log.push(format!(
+            "Kept your saved settings in {root_name}\\M0ModMenu (safe for reinstall)"
+        ));
+    }
+
+    log.push(if is_vodka {
+        "VODKA uninstall complete.".into()
+    } else {
+        "Uninstall complete.".into()
+    });
+    Ok(log)
+}
+
 /// Cleanly uninstalls M0 Mod Menu and restores any chained overlay or standalone mod DLL.
 pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
     let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
@@ -2673,61 +2972,13 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
 
     if is_larp_running() {
         return Err(
-            "larp.exe is currently running! Close Larp first, then click Uninstall again.".into(),
+            "Larp / game_scarlett_master.exe is currently running! Close the game first, then click Uninstall again."
+                .into(),
         );
     }
 
-    let mut log = Vec::new();
     let bin_dir = larp_dir.join("bin");
-    let mods_dir = larp_dir.join("mods");
-    let m0_dir = larp_dir.join("M0ModMenu");
-
-    let dst_dll = bin_dir.join("dxgi.dll");
-    let chain_dll = bin_dir.join("dxgi_chain.dll");
-    if dst_dll.is_file() {
-        if is_m0_proxy_dll(&dst_dll) {
-            std::fs::remove_file(&dst_dll)
-                .map_err(|e| format!("Failed to remove dxgi.dll: {e}"))?;
-            log.push("Removed M0 Mod Menu proxy (bin\\dxgi.dll)".into());
-        } else {
-            log.push("Skipped bin\\dxgi.dll (belongs to another overlay, not M0)".into());
-        }
-    } else {
-        log.push("bin\\dxgi.dll was already absent".into());
-    }
-
-    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
-
-    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
-    if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
-        std::fs::remove_file(&mods_m0_dll)
-            .map_err(|e| format!("Failed to remove mods\\M0ModMenu.dll: {e}"))?;
-        log.push("Removed OptiScaler-safe Standalone Mod Menu (mods\\M0ModMenu.dll)".into());
-    }
-
-    if chain_dll.is_file() && !dst_dll.is_file() {
-        std::fs::rename(&chain_dll, &dst_dll)
-            .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
-        log.push("Restored previous third-party overlay: dxgi_chain.dll -> dxgi.dll".into());
-    }
-
-    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
-    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
-    if disabled_ps_dll.is_file() && !old_ps_dll.is_file() {
-        let _ = std::fs::rename(&disabled_ps_dll, &old_ps_dll);
-        log.push("Restored standalone mods\\protagonist-swap.dll".into());
-    }
-
-    if purge_config && m0_dir.is_dir() {
-        std::fs::remove_dir_all(&m0_dir)
-            .map_err(|e| format!("Failed to remove M0ModMenu folder: {e}"))?;
-        log.push("Deleted saved M0ModMenu settings & cache folder".into());
-    } else if m0_dir.is_dir() {
-        log.push("Kept your saved settings in Larp\\M0ModMenu (safe for reinstall)".into());
-    }
-
-    log.push("Uninstall complete.".into());
-    Ok(log)
+    uninstall_m0_common(&larp_dir, &bin_dir, false, purge_config)
 }
 
 // ============================================================================
@@ -3033,47 +3284,9 @@ pub fn auto_detect_vodka_dir() -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `vodka.exe` is currently running.
-#[cfg(all(windows, not(test)))]
+/// Returns true if `vodka.exe` or `game_scarlett_master.exe` is currently running.
 pub fn is_vodka_running() -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-        TH32CS_SNAPPROCESS,
-    };
-    let h = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if h == INVALID_HANDLE_VALUE || h.is_null() {
-        return false;
-    }
-    let mut pe = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..unsafe { std::mem::zeroed() }
-    };
-    let mut found = false;
-    let mut ok = unsafe { Process32FirstW(h, &mut pe) != 0 };
-    while ok {
-        let len = pe
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(pe.szExeFile.len());
-        let name = String::from_utf16_lossy(&pe.szExeFile[..len]);
-        if name.eq_ignore_ascii_case("vodka.exe") {
-            found = true;
-            break;
-        }
-        pe.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        ok = unsafe { Process32NextW(h, &mut pe) != 0 };
-    }
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    found
-}
-
-#[cfg(any(not(windows), test))]
-pub fn is_vodka_running() -> bool {
-    false
+    find_running_process(&["vodka.exe", "game_scarlett_master.exe"]).is_some()
 }
 
 /// Checks if M0 Mod Menu is already installed in `vodka_dir` (either as `<exe_dir>\dxgi.dll`
@@ -3194,7 +3407,7 @@ pub fn install_m0_vodka(
         ));
         if chain_dll.is_file() && is_optiscaler_dll(&chain_dll) {
             if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
-                let _ = std::fs::remove_file(&dst_dll);
+                let _ = remove_or_retire_locked_file(&dst_dll, "dxgi.dll");
             }
             if !dst_dll.is_file() {
                 std::fs::rename(&chain_dll, &dst_dll).map_err(|e| {
@@ -3203,19 +3416,16 @@ pub fn install_m0_vodka(
                 log.push("Auto-repaired OptiScaler: restored dxgi_chain.dll -> dxgi.dll".into());
             }
         } else if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
-            std::fs::remove_file(&dst_dll).map_err(|e| {
-                format!("Failed to remove conflicting M0 dxgi.dll next to OptiScaler: {e}")
-            })?;
+            let _ = remove_or_retire_locked_file(&dst_dll, "conflicting M0 dxgi.dll")?;
             log.push("Removed conflicting M0 dxgi.dll (OptiScaler / AMDNR owns DXGI hook)".into());
         }
         let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
 
         std::fs::create_dir_all(&mods_dir)
             .map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
-        std::fs::write(&mods_m0_dll, &dxgi_bytes).map_err(|e| {
+        write_file_replacing_locked(&mods_m0_dll, &dxgi_bytes, "mods\\M0ModMenu.dll").map_err(|e| {
             format!(
-                "Failed to write {}: {e} (make sure vodka.exe is closed and folder is writable)",
-                mods_m0_dll.display()
+                "{e} (make sure vodka.exe is closed and folder is writable)"
             )
         })?;
         if !hk.mod_menu_only && hk.open_vk == 0x2D {
@@ -3236,7 +3446,7 @@ pub fn install_m0_vodka(
         ));
     } else {
         if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
-            let _ = std::fs::remove_file(&mods_m0_dll);
+            let _ = remove_or_retire_locked_file(&mods_m0_dll, "mods\\M0ModMenu.dll");
             log.push("Cleaned previous mods\\M0ModMenu.dll (switching to VODKA dxgi.dll proxy)".into());
         }
         if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) && !chain_dll.is_file() {
@@ -3246,10 +3456,9 @@ pub fn install_m0_vodka(
             log.push("Preserved existing third-party dxgi.dll -> dxgi_chain.dll".into());
         }
 
-        std::fs::write(&dst_dll, &dxgi_bytes).map_err(|e| {
+        write_file_replacing_locked(&dst_dll, &dxgi_bytes, "dxgi.dll").map_err(|e| {
             format!(
-                "Failed to write {}: {e} (make sure vodka.exe is closed and folder is writable)",
-                dst_dll.display()
+                "{e} (make sure vodka.exe is closed and folder is writable)"
             )
         })?;
         let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
@@ -3458,61 +3667,13 @@ pub fn uninstall_m0_vodka(raw_path: &Path, purge_config: bool) -> Result<Vec<Str
 
     if is_vodka_running() {
         return Err(
-            "vodka.exe is currently running! Close VODKA first, then click Uninstall again.".into(),
+            "VODKA / game_scarlett_master.exe is currently running! Close the game first, then click Uninstall again."
+                .into(),
         );
     }
 
-    let mut log = Vec::new();
     let exe_dir = vodka_exe_dir(&vodka_dir);
-    let mods_dir = vodka_dir.join("mods");
-    let m0_dir = vodka_dir.join("M0ModMenu");
-
-    let dst_dll = exe_dir.join("dxgi.dll");
-    let chain_dll = exe_dir.join("dxgi_chain.dll");
-    if dst_dll.is_file() {
-        if is_m0_proxy_dll(&dst_dll) {
-            std::fs::remove_file(&dst_dll)
-                .map_err(|e| format!("Failed to remove dxgi.dll: {e}"))?;
-            log.push("Removed M0 Mod Menu proxy (VODKA dxgi.dll)".into());
-        } else {
-            log.push("Skipped dxgi.dll (belongs to another overlay, not M0)".into());
-        }
-    } else {
-        log.push("VODKA dxgi.dll was already absent".into());
-    }
-
-    let _ = m0_mod_menu::updater::cleanup_stale_old_files(&exe_dir, "dxgi.dll");
-
-    let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
-    if mods_m0_dll.is_file() && is_m0_proxy_dll(&mods_m0_dll) {
-        std::fs::remove_file(&mods_m0_dll)
-            .map_err(|e| format!("Failed to remove mods\\M0ModMenu.dll: {e}"))?;
-        log.push("Removed OptiScaler-safe M0 Mod Menu (mods\\M0ModMenu.dll)".into());
-    }
-
-    if chain_dll.is_file() && !dst_dll.is_file() {
-        std::fs::rename(&chain_dll, &dst_dll)
-            .map_err(|e| format!("Failed to restore dxgi_chain.dll: {e}"))?;
-        log.push("Restored previous third-party overlay: dxgi_chain.dll -> dxgi.dll".into());
-    }
-
-    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
-    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
-    if disabled_ps_dll.is_file() && !old_ps_dll.is_file() {
-        let _ = std::fs::rename(&disabled_ps_dll, &old_ps_dll);
-        log.push("Restored standalone mods\\protagonist-swap.dll".into());
-    }
-
-    if purge_config && m0_dir.is_dir() {
-        std::fs::remove_dir_all(&m0_dir)
-            .map_err(|e| format!("Failed to remove M0ModMenu folder: {e}"))?;
-        log.push("Deleted saved M0ModMenu settings & cache folder".into());
-    } else if m0_dir.is_dir() {
-        log.push("Kept your saved settings in VODKA\\M0ModMenu (safe for reinstall)".into());
-    }
-
-    log.push("VODKA uninstall complete.".into());
-    Ok(log)
+    uninstall_m0_common(&vodka_dir, &exe_dir, true, purge_config)
 }
 
 /// Builds VODKA Direct Play runtime env overrides (`LARP_RESOLUTION`, `LARP_DLSS_PATH`,
@@ -5521,6 +5682,61 @@ mod tests {
         let _ = uninstall_m0_vodka(&vodka, true).expect("uninstall VODKA");
         assert!(!is_m0_installed_vodka(&vodka));
         assert_eq!(std::fs::read(vodka.join("dxgi.dll")).unwrap(), b"MZthirdparty-reshade");
+
+        // 4b. Uninstall MUST STILL SUCCEED when dxgi.dll, mods\M0ModMenu.dll & M0ModMenu\* are
+        //     ReadOnly AND even while dxgi.dll is locked in-process (simulating vodka-launcher.exe /
+        //     OneDrive holding dxgi.dll so raw DeleteFile returns `Access is denied. (os error 5)`)!
+        let _ = install_m0_vodka(&vodka, &hw, hk).expect("reinstall VODKA for lock test");
+        let locked_dll = vodka.join("dxgi.dll");
+        let mods_dll = vodka.join("mods").join("M0ModMenu.dll");
+        std::fs::create_dir_all(mods_dll.parent().unwrap()).unwrap();
+        std::fs::copy(&locked_dll, &mods_dll).unwrap();
+        for p in [
+            &locked_dll,
+            &mods_dll,
+            &vodka.join("M0ModMenu").join("trainer").join("rvas.json"),
+        ] {
+            if let Ok(md) = std::fs::metadata(p) {
+                let mut perm = md.permissions();
+                perm.set_readonly(true);
+                std::fs::set_permissions(p, perm).unwrap();
+            }
+        }
+        #[cfg(windows)]
+        let mapped_handle = {
+            use windows_sys::Win32::System::LibraryLoader::{
+                LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW,
+            };
+            let wpath: Vec<u16> = locked_dll
+                .as_os_str()
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let h = unsafe {
+                LoadLibraryExW(
+                    wpath.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_AS_IMAGE_RESOURCE | LOAD_LIBRARY_AS_DATAFILE,
+                )
+            };
+            assert!(!h.is_null(), "LoadLibraryExW should map dxgi.dll to lock DeleteFile");
+            h
+        };
+        let ulog_locked = uninstall_m0_vodka(&vodka, true)
+            .expect("uninstall MUST succeed even with ReadOnly + mapped os error 5 lock");
+        assert!(!ulog_locked.is_empty());
+        assert!(!is_m0_installed_vodka(&vodka));
+        assert_eq!(std::fs::read(vodka.join("dxgi.dll")).unwrap(), b"MZthirdparty-reshade");
+        assert!(!mods_dll.exists());
+        assert!(!vodka.join("M0ModMenu").exists());
+        #[cfg(windows)]
+        {
+            unsafe {
+                let _ = windows_sys::Win32::Foundation::FreeLibrary(mapped_handle);
+            }
+            let _ = m0_mod_menu::updater::cleanup_stale_old_files(&vodka, "dxgi.dll");
+        }
 
         // 5. OptiScaler coexistence in VODKA root installs mods\M0ModMenu.dll with Full Booster on [Home]!
         let fake_opti = b"MZfake-optiscaler-OptiScaler.dll-OptiScaler.ini";

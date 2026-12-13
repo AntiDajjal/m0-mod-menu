@@ -64,14 +64,15 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateThread, ResetEvent, WaitForSingleObject,
+    CreateEventW, CreateThread, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, ClipCursor, CreateWindowExW, DestroyWindow, GWLP_WNDPROC, GetClientRect,
-    IsWindow, IsWindowVisible, SetWindowLongPtrW, ShowCursor, WM_CHAR, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_OVERLAPPEDWINDOW,
+    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowLongPtrW, ShowCursor, WM_CHAR,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WS_OVERLAPPEDWINDOW,
 };
 
 const WM_INPUT: u32 = 0x00FF;
@@ -1956,6 +1957,16 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
 
     let (adapter3, gpu_info) = query_adapter3_and_info(&device);
     check_phase_b_injection(gpu_info.clone());
+    // Seed initial swapchain HDR state before spawning the DLSS 5 worker thread so `Dlss5HdrMode::Auto`
+    // avoids a 15-20s NS_HDR=0 -> NS_HDR=1 teardown/rebuild race on the first Present frame.
+    if let Ok(back) = unsafe { swapchain3.GetBuffer::<ID3D12Resource>(0) } {
+        let bdesc = unsafe { back.GetDesc() };
+        let init_hdr = matches!(
+            bdesc.Format,
+            DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
+        ) && m0_mod_menu::is_windows_hdr_enabled();
+        m0_mod_menu::report_swapchain_hdr(init_hdr);
+    }
     m0_mod_menu::boot_overlay_runtime(gpu_info.clone());
     install_input_iat_hooks();
     proxy_log(&format!(
@@ -2008,6 +2019,9 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
     } else {
         std::ptr::null_mut()
     };
+    if !hwnd.is_null() && !window_belongs_to_current_process(hwnd) {
+        return;
+    }
     if !hwnd.is_null() {
         install_hwnd_subclass(hwnd);
     }
@@ -2233,7 +2247,7 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
     let is_hdr = matches!(
         desc.Format,
         DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
-    );
+    ) && m0_mod_menu::is_windows_hdr_enabled();
     m0_mod_menu::report_swapchain_hdr(is_hdr);
 
     let clarity_params = m0_mod_menu::neural_clarity_params();
@@ -2541,7 +2555,21 @@ fn orig_wndprocs() -> &'static Mutex<HashMap<usize, isize>> {
     ORIG_WNDPROCS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn window_belongs_to_current_process(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid != 0 && pid == GetCurrentProcessId()
+    }
+}
+
 fn install_hwnd_subclass(hwnd: HWND) {
+    if !window_belongs_to_current_process(hwnd) {
+        return;
+    }
     let key = hwnd as usize;
     m0_mod_menu::register_window_hwnd(key);
     let Ok(mut map) = orig_wndprocs().lock() else {
@@ -3154,6 +3182,10 @@ unsafe fn patch_iat_slot(slot: *mut usize, orig_store: &AtomicUsize, replacement
 fn install_input_iat_hooks() {
     IAT_INPUT_HOOKED.call_once(|| {
         pin_self_module();
+        if !m0_mod_menu::input_hooks_enabled() {
+            proxy_log("[M0 Mod Menu] Input isolation IAT hooks disabled via M0Config.ini (input_hooks=0) — using polled input fallback.");
+            return;
+        }
         let hmod = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
         if hmod == 0 {
             return;

@@ -1496,8 +1496,8 @@ impl Dlss5Profile {
     pub fn defaults(self) -> (Dlss5Style, u32, u32, u32, i32) {
         match self {
             Self::Faithful => (Dlss5Style::Default, 70, 25, 75, -100),
-            Self::Natural => (Dlss5Style::Natural, 100, 50, 100, -100),
-            Self::Cinematic => (Dlss5Style::Cinematic, 100, 90, 150, 100),
+            Self::Natural => (Dlss5Style::Natural, 100, 70, 120, 50),
+            Self::Cinematic => (Dlss5Style::Cinematic, 100, 115, 155, 100),
             Self::Overdrive => (Dlss5Style::Cinematic, 100, 150, 150, 150),
         }
     }
@@ -2736,6 +2736,23 @@ impl HardwareProfile {
         if self.logical_cpus <= 12 { 3 } else { 4 }
     }
 
+    /// VRAM-aware default DLSS 5 Neural Rendering work scale (%).
+    /// Because `NS_NR_RESIDUAL=1` composites only the downscaled neural delta back onto the
+    /// native backbuffer, 55-60% keeps text/HUD 1:1 sharp while cutting NR activation VRAM ~35-45%.
+    pub fn recommended_dlss5_work_scale_pct(&self) -> u32 {
+        match self.vram_tier() {
+            VramTier::Entry | VramTier::Standard8G | VramTier::Mid12G => 55,
+            VramTier::High16G => 60,
+            VramTier::Ultra20GPlus | VramTier::Unknown => 75,
+        }
+    }
+
+    /// Recommended DLSS 5 NR cascade passes (`1 = Low VRAM/Fast`, `2 = Strong Relighting Cascade`).
+    /// Auto-gated to `1` on <= 12 GiB GPUs inside `NeuralParams::from_config()`.
+    pub fn recommended_dlss5_nr_passes(&self) -> u32 {
+        1
+    }
+
     /// Recommended F10 resolution + console tier when user chooses Auto-Tune F10 Sync.
     pub fn recommended_f10_target(&self) -> F10PictureTarget {
         match self.vram_tier() {
@@ -2990,6 +3007,10 @@ pub struct BoostConfig {
     pub mod_menu_only: bool,
     pub quick_hotkeys: bool,
     pub mouse_nav: bool,
+    /// Win32 IAT input hooks (`GetAsyncKeyState` / `GetKeyState` / `GetRawInputData`).
+    /// Default `true` (isolates GTA VI phone/camera). Set `input_hooks=0` in `M0Config.ini`
+    /// as a zero-detour polled-input fallback if a third-party overlay conflicts.
+    pub input_hooks: bool,
     pub language: Language,
     pub theme: ThemeId,
     pub hud_enabled: bool,
@@ -3098,6 +3119,7 @@ pub struct BoostConfig {
     pub dlss5_skin_structure_pct: i32, // -100 = Off (-1.0)
     pub dlss5_work_scale_pct: u32,     // 50..=100 (Boost Matched Residual Composite when <100)
     pub dlss5_nr_interval: u32,        // 1..=3 (2/3 = reproject between NR frames!)
+    pub dlss5_nr_passes: u32,          // 1..=3 (1 = Low VRAM/Fast, 2 = Cascade, 3 = Deep Multipass)
     pub dlss5_stabilizer: bool,        // Temporal Edit Stabilizer
     pub dlss5_fg_mult: u32,            // 0 = Off, 2..=6 = Built-in DLSS-G post-NR FG
     pub dlss5_fg_lite: bool,           // false = Full Quality DLSS-G (default!); true = Preset C Lite
@@ -3105,6 +3127,10 @@ pub struct BoostConfig {
     pub dlss5_hdr_mode: Dlss5HdrMode,  // Auto-Match Larp SwapChain HDR10/SDR
     pub dlss5_arch_spoof: Dlss5ArchSpoofMode, // Auto = NS_ARCH_SPOOF=1 on RTX 40/30, 0 on RTX 50 Blackwell
     pub dlss5_pause_clarity: bool,     // Auto-pause HLSL Clarity while real DLSS 5 NR runs
+    pub dlss5_transfer_strength_pct: u32, // 50..=150 (100 = 1.0x; >100 = Overdrive light/detail transfer)
+    pub dlss5_colour_strength_pct: u32,   // 0..=150 (OptiScaler PreSR [DlssNr] ColourStrength)
+    pub dlss5_skin_protection: bool,      // OptiScaler PreSR [DlssNr] SkinProtection
+    pub dlss5_presr_spatial_comp: bool,   // OptiScaler PreSR [DlssNr] SpatialCompression (80/90 foveated)
 
     // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
     pub vodka_ray_reconstruction: bool,
@@ -3181,6 +3207,7 @@ impl BoostConfig {
             mod_menu_only: false,
             quick_hotkeys: true,
             mouse_nav: true,
+            input_hooks: true,
             language: Language::English,
             theme: ThemeId::M0Neon,
             hud_enabled: false,
@@ -3286,14 +3313,15 @@ impl BoostConfig {
             dlss5_enabled: false,
             dlss5_capture_mode: Dlss5CaptureMode::DdaDisplay,
             dlss5_input_cap: 60,
-            dlss5_profile: Dlss5Profile::Faithful,
+            dlss5_profile: Dlss5Profile::Natural,
             dlss5_style: Dlss5Style::Natural,
-            dlss5_intensity_pct: 70,
-            dlss5_local_tone_pct: 25,
-            dlss5_local_structure_pct: 75,
-            dlss5_skin_structure_pct: -100,
-            dlss5_work_scale_pct: 75,
+            dlss5_intensity_pct: 100,
+            dlss5_local_tone_pct: 70,
+            dlss5_local_structure_pct: 120,
+            dlss5_skin_structure_pct: 50,
+            dlss5_work_scale_pct: hw.recommended_dlss5_work_scale_pct(),
             dlss5_nr_interval: 1,
+            dlss5_nr_passes: hw.recommended_dlss5_nr_passes(),
             dlss5_stabilizer: true,
             dlss5_fg_mult: 0,
             dlss5_fg_lite: false,
@@ -3301,6 +3329,10 @@ impl BoostConfig {
             dlss5_hdr_mode: Dlss5HdrMode::Auto,
             dlss5_arch_spoof: Dlss5ArchSpoofMode::Auto,
             dlss5_pause_clarity: true,
+            dlss5_transfer_strength_pct: 100,
+            dlss5_colour_strength_pct: 100,
+            dlss5_skin_protection: true,
+            dlss5_presr_spatial_comp: true,
 
             vodka_ray_reconstruction: hw.is_nvidia,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
@@ -3373,6 +3405,7 @@ impl BoostConfig {
         let keep_impact = self.show_impact_card;
         let keep_quick = self.quick_hotkeys;
         let keep_mouse = self.mouse_nav;
+        let keep_input_hooks = self.input_hooks;
         let keep_hdr = self.hdr_enabled;
         let keep_prompts = self.prompts_mode;
         let keep_mouse_cam = self.mouse_camera;
@@ -3413,6 +3446,7 @@ impl BoostConfig {
         self.show_impact_card = keep_impact;
         self.quick_hotkeys = keep_quick;
         self.mouse_nav = keep_mouse;
+        self.input_hooks = keep_input_hooks;
         self.hdr_enabled = keep_hdr;
         self.prompts_mode = keep_prompts;
         self.mouse_camera = keep_mouse_cam;
@@ -3477,6 +3511,7 @@ impl BoostConfig {
         let keep_impact = self.show_impact_card;
         let keep_quick = self.quick_hotkeys;
         let keep_mouse = self.mouse_nav;
+        let keep_input_hooks = self.input_hooks;
         let keep_hdr = self.hdr_enabled;
         let keep_flip = self.borderless_flip;
         let keep_no_tearing = self.no_tearing;
@@ -3525,12 +3560,17 @@ impl BoostConfig {
         let keep_dlss5_skin = self.dlss5_skin_structure_pct;
         let keep_dlss5_scale = self.dlss5_work_scale_pct;
         let keep_dlss5_intv = self.dlss5_nr_interval;
+        let keep_dlss5_passes = self.dlss5_nr_passes;
         let keep_dlss5_stab = self.dlss5_stabilizer;
         let keep_dlss5_fg = self.dlss5_fg_mult;
         let keep_dlss5_lite = self.dlss5_fg_lite;
         let keep_dlss5_hdr = self.dlss5_hdr_mode;
         let keep_dlss5_spoof = self.dlss5_arch_spoof;
         let keep_dlss5_pause = self.dlss5_pause_clarity;
+        let keep_dlss5_xform = self.dlss5_transfer_strength_pct;
+        let keep_dlss5_col = self.dlss5_colour_strength_pct;
+        let keep_dlss5_skin_prot = self.dlss5_skin_protection;
+        let keep_dlss5_spatial = self.dlss5_presr_spatial_comp;
 
         *self = Self::for_hardware(hw);
         self.open_vk = keep_vk;
@@ -3548,6 +3588,7 @@ impl BoostConfig {
         self.show_impact_card = keep_impact;
         self.quick_hotkeys = keep_quick;
         self.mouse_nav = keep_mouse;
+        self.input_hooks = keep_input_hooks;
         self.hdr_enabled = keep_hdr;
         self.borderless_flip = keep_flip;
         self.no_tearing = keep_no_tearing;
@@ -3598,12 +3639,17 @@ impl BoostConfig {
         self.dlss5_skin_structure_pct = keep_dlss5_skin;
         self.dlss5_work_scale_pct = keep_dlss5_scale;
         self.dlss5_nr_interval = keep_dlss5_intv;
+        self.dlss5_nr_passes = keep_dlss5_passes;
         self.dlss5_stabilizer = keep_dlss5_stab;
         self.dlss5_fg_mult = keep_dlss5_fg;
         self.dlss5_fg_lite = keep_dlss5_lite;
         self.dlss5_hdr_mode = keep_dlss5_hdr;
         self.dlss5_arch_spoof = keep_dlss5_spoof;
         self.dlss5_pause_clarity = keep_dlss5_pause;
+        self.dlss5_transfer_strength_pct = keep_dlss5_xform;
+        self.dlss5_colour_strength_pct = keep_dlss5_col;
+        self.dlss5_skin_protection = keep_dlss5_skin_prot;
+        self.dlss5_presr_spatial_comp = keep_dlss5_spatial;
 
         let preset = if preset == SmartPreset::Dlss5Neural && !hw.is_nvidia {
             SmartPreset::SmartBalanced
@@ -3754,14 +3800,15 @@ impl BoostConfig {
                 } else {
                     0
                 };
-                self.dlss5_work_scale_pct = if hw.vram_mb == 0 || hw.vram_mb >= 14_500 {
-                    75
-                } else {
-                    65
-                };
+                self.dlss5_work_scale_pct = hw.recommended_dlss5_work_scale_pct();
                 self.dlss5_nr_interval = 1;
+                self.dlss5_nr_passes = hw.recommended_dlss5_nr_passes();
                 self.dlss5_fg_lite = false;
                 self.dlss5_stabilizer = true;
+                self.dlss5_transfer_strength_pct = 100;
+                self.dlss5_colour_strength_pct = 100;
+                self.dlss5_skin_protection = true;
+                self.dlss5_presr_spatial_comp = true;
                 self.apply_dlss5_profile(Dlss5Profile::Natural);
                 self.dlss_preset = DlssPresetMode::ModelM;
                 self.reflex_mode = ReflexMode::Reflex1;
@@ -3943,6 +3990,9 @@ impl BoostConfig {
         self.dlss5_skin_structure_pct = self.dlss5_skin_structure_pct.clamp(-100, 250);
         self.dlss5_work_scale_pct = self.dlss5_work_scale_pct.clamp(50, 100);
         self.dlss5_nr_interval = self.dlss5_nr_interval.clamp(1, 3);
+        self.dlss5_nr_passes = self.dlss5_nr_passes.clamp(1, 3);
+        self.dlss5_transfer_strength_pct = self.dlss5_transfer_strength_pct.clamp(50, 150);
+        self.dlss5_colour_strength_pct = self.dlss5_colour_strength_pct.clamp(0, 150);
         if self.dlss5_fg_mult < 2 {
             self.dlss5_fg_mult = 0;
         } else {
@@ -4026,6 +4076,7 @@ impl BoostConfig {
         cfg.mod_menu_only = get_bool("mod_menu_only", cfg.mod_menu_only);
         cfg.quick_hotkeys = get_bool("quick_hotkeys", cfg.quick_hotkeys);
         cfg.mouse_nav = get_bool("mouse_nav", cfg.mouse_nav);
+        cfg.input_hooks = get_bool("input_hooks", cfg.input_hooks);
         if let Some(l) = map.get("language") {
             cfg.language = Language::from_name(l);
         }
@@ -4183,6 +4234,7 @@ impl BoostConfig {
             get_i32("dlss5_skin_structure_pct", cfg.dlss5_skin_structure_pct);
         cfg.dlss5_work_scale_pct = get_u32("dlss5_work_scale_pct", cfg.dlss5_work_scale_pct);
         cfg.dlss5_nr_interval = get_u32("dlss5_nr_interval", cfg.dlss5_nr_interval);
+        cfg.dlss5_nr_passes = get_u32("dlss5_nr_passes", cfg.dlss5_nr_passes);
         cfg.dlss5_stabilizer = get_bool("dlss5_stabilizer", cfg.dlss5_stabilizer);
         cfg.dlss5_fg_mult = get_u32("dlss5_fg_mult", cfg.dlss5_fg_mult);
         cfg.dlss5_fg_lite = get_bool("dlss5_fg_lite", cfg.dlss5_fg_lite);
@@ -4194,6 +4246,16 @@ impl BoostConfig {
             cfg.dlss5_arch_spoof = Dlss5ArchSpoofMode::from_str(v);
         }
         cfg.dlss5_pause_clarity = get_bool("dlss5_pause_clarity", cfg.dlss5_pause_clarity);
+        cfg.dlss5_transfer_strength_pct = get_u32(
+            "dlss5_transfer_strength_pct",
+            cfg.dlss5_transfer_strength_pct,
+        );
+        cfg.dlss5_colour_strength_pct =
+            get_u32("dlss5_colour_strength_pct", cfg.dlss5_colour_strength_pct);
+        cfg.dlss5_skin_protection =
+            get_bool("dlss5_skin_protection", cfg.dlss5_skin_protection);
+        cfg.dlss5_presr_spatial_comp =
+            get_bool("dlss5_presr_spatial_comp", cfg.dlss5_presr_spatial_comp);
 
         if let Some(v) = map.get("pic_preset") {
             cfg.picture.apply_preset(PicturePreset::from_str(v));
@@ -4298,6 +4360,7 @@ impl BoostConfig {
              mod_menu_only={}\r\n\
              quick_hotkeys={}\r\n\
              mouse_nav={}\r\n\
+             input_hooks={}\r\n\
              language={}\r\n\
              theme={}\r\n\
              hud_enabled={}\r\n\
@@ -4399,6 +4462,7 @@ impl BoostConfig {
              dlss5_skin_structure_pct={}\r\n\
              dlss5_work_scale_pct={}\r\n\
              dlss5_nr_interval={}\r\n\
+             dlss5_nr_passes={}\r\n\
              dlss5_stabilizer={}\r\n\
              dlss5_fg_mult={}\r\n\
              dlss5_fg_lite={}\r\n\
@@ -4406,6 +4470,10 @@ impl BoostConfig {
              dlss5_hdr_mode={}\r\n\
              dlss5_arch_spoof={}\r\n\
              dlss5_pause_clarity={}\r\n\
+             dlss5_transfer_strength_pct={}\r\n\
+             dlss5_colour_strength_pct={}\r\n\
+             dlss5_skin_protection={}\r\n\
+             dlss5_presr_spatial_comp={}\r\n\
              \r\n\
              [PictureSettings]\r\n\
              pic_preset={}\r\n\
@@ -4444,6 +4512,7 @@ impl BoostConfig {
             b_u8(self.mod_menu_only),
             b_u8(self.quick_hotkeys),
             b_u8(self.mouse_nav),
+            b_u8(self.input_hooks),
             self.language.ini_val(),
             self.theme.name(),
             b_u8(self.hud_enabled),
@@ -4535,6 +4604,7 @@ impl BoostConfig {
             self.dlss5_skin_structure_pct,
             self.dlss5_work_scale_pct,
             self.dlss5_nr_interval,
+            self.dlss5_nr_passes,
             b_u8(self.dlss5_stabilizer),
             self.dlss5_fg_mult,
             b_u8(self.dlss5_fg_lite),
@@ -4542,6 +4612,10 @@ impl BoostConfig {
             self.dlss5_hdr_mode.ini_val(),
             self.dlss5_arch_spoof.ini_val(),
             b_u8(self.dlss5_pause_clarity),
+            self.dlss5_transfer_strength_pct,
+            self.dlss5_colour_strength_pct,
+            b_u8(self.dlss5_skin_protection),
+            b_u8(self.dlss5_presr_spatial_comp),
             self.picture.preset as u8,
             self.picture.sharpen_pct,
             self.picture.clarity_pct,
@@ -4926,6 +5000,12 @@ mod tests {
         cfg.dlss5_enabled = true;
         cfg.dlss5_work_scale_pct = 55;
         cfg.dlss5_nr_interval = 2;
+        cfg.dlss5_nr_passes = 3;
+        cfg.dlss5_transfer_strength_pct = 125;
+        cfg.dlss5_colour_strength_pct = 80;
+        cfg.dlss5_skin_protection = false;
+        cfg.dlss5_presr_spatial_comp = false;
+        cfg.input_hooks = false;
         cfg.dlss5_fg_mult = 3;
         cfg.dlss5_hdr_mode = Dlss5HdrMode::ForceHdr10;
 
@@ -4974,6 +5054,12 @@ mod tests {
         assert!(slot2.dlss5_enabled);
         assert_eq!(slot2.dlss5_work_scale_pct, 55);
         assert_eq!(slot2.dlss5_nr_interval, 2);
+        assert_eq!(slot2.dlss5_nr_passes, 3);
+        assert_eq!(slot2.dlss5_transfer_strength_pct, 125);
+        assert_eq!(slot2.dlss5_colour_strength_pct, 80);
+        assert!(!slot2.dlss5_skin_protection);
+        assert!(!slot2.dlss5_presr_spatial_comp);
+        assert!(!slot2.input_hooks);
         assert_eq!(slot2.dlss5_fg_mult, 3);
         assert_eq!(slot2.dlss5_hdr_mode, Dlss5HdrMode::ForceHdr10);
 
@@ -5135,7 +5221,8 @@ mod tests {
         assert_eq!(cfg_5060.keep_ram_gb, 8);
         assert_eq!(cfg_5060.subrender_workers, SubrenderWorkersMode::Three);
         assert_eq!(cfg_5060.dlss5_nr_interval, 1);
-        assert_eq!(cfg_5060.dlss5_work_scale_pct, 75);
+        assert_eq!(cfg_5060.dlss5_nr_passes, 1);
+        assert_eq!(cfg_5060.dlss5_work_scale_pct, 60);
         assert!(!cfg_5060.dlss5_fg_lite);
 
         assert_eq!(SubrenderWorkersMode::from_str("2"), SubrenderWorkersMode::Two);

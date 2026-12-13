@@ -389,6 +389,7 @@ pub struct NeuralParams {
     pub skin_structure_pct: i32,
     pub work_scale_pct: u32,
     pub nr_interval: u32,
+    pub nr_passes: u32,
     pub stabilizer: bool,
     pub fg_mult: u32,
     pub fg_lite: bool,
@@ -396,6 +397,10 @@ pub struct NeuralParams {
     pub hdr_mode: Dlss5HdrMode,
     pub arch_spoof: bool,
     pub pause_clarity: bool,
+    pub transfer_strength_pct: u32,
+    pub colour_strength_pct: u32,
+    pub skin_protection: bool,
+    pub presr_spatial_comp: bool,
 }
 
 /// Returns `(nr_interval, fg_lite)` paced cleanly for DLSS 5 + DLSS-G.
@@ -410,6 +415,19 @@ pub(crate) fn effective_dlss5_fg_pacing(
     _vram_mb: u64,
 ) -> (u32, bool) {
     (nr_interval.clamp(1, 3), fg_lite)
+}
+
+/// Gates DLSS 5 NR Cascade passes to `1` on <= 12 GiB GPUs (multipass cascade multiplies NR
+/// activation VRAM), while allowing `1..=3` passes (`1x Fast` / `2x Cascade` / `3x Deep`) on 16 GB+ GPUs.
+/// Both NeuralScreen `v2.7.0` and OptiScaler PreSR automatically zero `LocalTone` on passes 2+
+/// so multi-pass relighting strengthens detail without compounding exposure/color shift.
+#[inline]
+pub(crate) fn effective_dlss5_nr_passes(requested_passes: u32, vram_mb: u64) -> u32 {
+    if vram_mb > 0 && vram_mb <= 12_288 {
+        1
+    } else {
+        requested_passes.clamp(1, 3)
+    }
 }
 
 #[inline]
@@ -491,12 +509,14 @@ impl NeuralParams {
         } else {
             0
         };
+        let vram_mb = u64::from(GPU_VRAM_MB.load(Ordering::Acquire));
         let (nr_interval, fg_lite) = effective_dlss5_fg_pacing(
             cfg.dlss5_nr_interval,
             fg_mult,
             cfg.dlss5_fg_lite,
-            u64::from(GPU_VRAM_MB.load(Ordering::Acquire)),
+            vram_mb,
         );
+        let nr_passes = effective_dlss5_nr_passes(cfg.dlss5_nr_passes, vram_mb);
         Self {
             enabled: cfg.dlss5_enabled,
             capture_mode: cfg.dlss5_capture_mode,
@@ -508,6 +528,7 @@ impl NeuralParams {
             skin_structure_pct: cfg.dlss5_skin_structure_pct.clamp(-100, 250),
             work_scale_pct: cfg.dlss5_work_scale_pct.clamp(50, 100),
             nr_interval,
+            nr_passes,
             stabilizer: cfg.dlss5_stabilizer,
             fg_mult,
             fg_lite,
@@ -515,6 +536,10 @@ impl NeuralParams {
             hdr_mode: cfg.dlss5_hdr_mode,
             arch_spoof,
             pause_clarity: cfg.dlss5_pause_clarity,
+            transfer_strength_pct: cfg.dlss5_transfer_strength_pct.clamp(50, 150),
+            colour_strength_pct: cfg.dlss5_colour_strength_pct.clamp(0, 150),
+            skin_protection: cfg.dlss5_skin_protection,
+            presr_spatial_comp: cfg.dlss5_presr_spatial_comp,
         }
     }
 
@@ -523,6 +548,8 @@ impl NeuralParams {
             || self.nr_interval != other.nr_interval
             || self.stabilizer != other.stabilizer
             || self.arch_spoof != other.arch_spoof
+            || self.transfer_strength_pct != other.transfer_strength_pct
+            || (self.fg_mult >= 2) != (other.fg_mult >= 2)
             || hdr_changed
     }
 
@@ -533,12 +560,15 @@ impl NeuralParams {
             || self.local_structure_pct != other.local_structure_pct
             || self.skin_structure_pct != other.skin_structure_pct
             || self.work_scale_pct != other.work_scale_pct
+            || self.nr_passes != other.nr_passes
     }
 
     fn build_header(&self, magic: u32, work_w: u32, work_h: u32, full_w: u32, full_h: u32, warmup: u32) -> VideoHeader {
         let nr_small = work_w < full_w || work_h < full_h;
+        let nr_passes = self.nr_passes.clamp(1, 3);
         let flags_or_count = if magic == RESIZE_MAGIC {
-            (if nr_small { RESIZE_FLAG_NR_SMALL } else { 0 }) | (1u32 << RESIZE_FLAG_NR_PASSES_SHIFT)
+            (if nr_small { RESIZE_FLAG_NR_SMALL } else { 0 })
+                | ((nr_passes & 0x7) << RESIZE_FLAG_NR_PASSES_SHIFT)
         } else {
             0
         };
@@ -687,6 +717,7 @@ pub struct NeuralEngineSnapshot {
     pub work_h: u32,
     pub frames_processed: u64,
     pub low_base_fps_warning: bool,
+    pub optiscaler_presr_live: bool,
     pub last_status: String,
 }
 
@@ -951,6 +982,10 @@ pub fn is_active() -> bool {
 
 pub fn snapshot() -> NeuralEngineSnapshot {
     let dir = resolve_runtime_dir();
+    let opti_live_ini = (!GPU_NON_NVIDIA.load(Ordering::Acquire))
+        .then(crate::injector::active_optiscaler_live_nr_ini)
+        .flatten();
+    let optiscaler_presr_live = opti_live_ini.is_some();
     let last_status = ctl()
         .0
         .lock()
@@ -958,8 +993,12 @@ pub fn snapshot() -> NeuralEngineSnapshot {
         .unwrap_or_default();
     NeuralEngineSnapshot {
         phase: EnginePhase::from_u32(ENGINE_PHASE.load(Ordering::Acquire)),
-        runtime_found: dir.is_some(),
-        runtime_dir: dir,
+        runtime_found: dir.is_some() || optiscaler_presr_live,
+        runtime_dir: if optiscaler_presr_live {
+            opti_live_ini
+        } else {
+            dir
+        },
         nr_fps: (NR_FPS_X10.load(Ordering::Relaxed) as f32) / 10.0,
         fg_fps: (FG_FPS_X10.load(Ordering::Relaxed) as f32) / 10.0,
         fg_live_mult: FG_LIVE_MULT.load(Ordering::Relaxed),
@@ -971,6 +1010,7 @@ pub fn snapshot() -> NeuralEngineSnapshot {
         work_h: LIVE_WORK_H.load(Ordering::Relaxed),
         frames_processed: FRAMES_PROCESSED.load(Ordering::Relaxed),
         low_base_fps_warning: LOW_BASE_FPS_FOR_FG.load(Ordering::Relaxed),
+        optiscaler_presr_live,
         last_status,
     }
 }
@@ -2169,6 +2209,12 @@ mod win_impl {
             } else {
                 env_overrides.push(("NS_NR_INTERVAL", None));
             }
+            if params.transfer_strength_pct != 100 {
+                let s = format!("{:.2}", (params.transfer_strength_pct.clamp(50, 150) as f32) / 100.0);
+                env_overrides.push(("NS_NR_RESIDUAL_STRENGTH", Some(s)));
+            } else {
+                env_overrides.push(("NS_NR_RESIDUAL_STRENGTH", None));
+            }
             if let Some(m) = mon_name {
                 env_overrides.push(("NS_OUTPUT", Some(m.to_owned())));
             }
@@ -2235,6 +2281,12 @@ mod win_impl {
                 ));
             }
 
+            // `D5V3` cold-starts at 1 NR pass; record `nr_passes = 1` on `active_params` so if
+            // the user requested `2x Cascade` (`params.nr_passes == 2`), `needs_rnsz()` emits an
+            // immediate `RNSZ` packet with `2 << RESIZE_FLAG_NR_PASSES_SHIFT` right after startup.
+            let mut active_params = params.clone();
+            active_params.nr_passes = 1;
+
             let sess = Self {
                 child,
                 stdin: Some(stdin),
@@ -2249,7 +2301,7 @@ mod win_impl {
                 overlay_open: false,
                 capture_active: false,
                 using_dda: false,
-                active_params: params.clone(),
+                active_params,
                 effective_hdr,
                 frame_index: 0,
                 pts: 0,
@@ -2674,9 +2726,102 @@ mod win_impl {
         let mut dda_fallback_to_wgc = false;
         let mut wgc_fallback_to_dda = false;
         let mut verified_runtime_key: Option<(PathBuf, u64, u64)> = None;
+        let mut opti_last_sig: Option<(bool, u32, u32, u32, u32, i32, u32, u32, u32, u32, bool, bool)> =
+            None;
+        let mut opti_last_write: Option<Instant> = None;
 
         while !STOP_REQUESTED.load(Ordering::Acquire) {
             let desired = desired_snapshot();
+            // Backend A (`OptiScaler-NR v0.8.93+`): auto-suspend standalone `nvngx.dll --live`
+            // so the user never pays double D3D12/VRAM cost, and live-sync `[DlssNr]` into
+            // `OptiScaler.ini` (OptiScaler polls file mtime every 200 ms with zero restart!).
+            if !GPU_NON_NVIDIA.load(Ordering::Acquire)
+                && let Some(opti_ini) = crate::injector::active_optiscaler_live_nr_ini()
+            {
+                let cur_sig = (
+                    desired.enabled,
+                    desired.style,
+                    desired.intensity_pct,
+                    desired.local_tone_pct,
+                    desired.local_structure_pct,
+                    desired.skin_structure_pct,
+                    desired.nr_passes,
+                    desired.work_scale_pct,
+                    desired.transfer_strength_pct,
+                    desired.colour_strength_pct,
+                    desired.skin_protection,
+                    desired.presr_spatial_comp,
+                );
+                let first_sync = opti_last_sig.is_none();
+                if opti_last_sig != Some(cur_sig) {
+                    let wait_ms = opti_last_write
+                        .map(|t| 220u64.saturating_sub(t.elapsed().as_millis() as u64))
+                        .unwrap_or(0);
+                    if wait_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(wait_ms));
+                    }
+                    match crate::injector::sync_optiscaler_live_nr_ini_at(
+                        &opti_ini,
+                        desired.enabled,
+                        desired.style,
+                        desired.intensity_pct,
+                        desired.local_tone_pct,
+                        desired.local_structure_pct,
+                        desired.skin_structure_pct,
+                        desired.nr_passes,
+                        desired.work_scale_pct,
+                        desired.transfer_strength_pct,
+                        desired.colour_strength_pct,
+                        desired.skin_protection,
+                        desired.presr_spatial_comp,
+                        first_sync,
+                    ) {
+                        Ok(changed) => {
+                            opti_last_sig = Some(cur_sig);
+                            if changed {
+                                opti_last_write = Some(Instant::now());
+                            }
+                            if first_sync {
+                                crate::config::append_boost_log(&format!(
+                                    "[DLSS5] OptiScaler-NR v0.8.93 PreSR Live Bridge ACTIVE ({}) — standalone worker suspended (zero double VRAM!)",
+                                    opti_ini.display()
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            crate::config::append_boost_log(&format!(
+                                "[DLSS5] OptiScaler live INI sync warning: {e}"
+                            ));
+                        }
+                    }
+                }
+                DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
+                clear_live_metrics(if desired.enabled {
+                    EnginePhase::Active
+                } else {
+                    EnginePhase::Off
+                });
+                RUNTIME_ACTIVE_FOR_CLARITY.store(
+                    desired.enabled && desired.pause_clarity,
+                    Ordering::Release,
+                );
+                set_status_text(if desired.enabled {
+                    format!(
+                        "OptiScaler PreSR Live ({}x Pass @ {}%, {:.2}x Strength)",
+                        desired.nr_passes,
+                        desired.work_scale_pct,
+                        (desired.transfer_strength_pct as f32) / 100.0
+                    )
+                } else {
+                    "OptiScaler PreSR Live Ready (Off)".into()
+                });
+                let (lock, cv) = ctl();
+                if let Ok(g) = lock.lock() {
+                    let _ = cv.wait_timeout(g, Duration::from_millis(250));
+                }
+                continue;
+            }
+
             if !desired.enabled {
                 dda_fallback_to_wgc = false;
                 wgc_fallback_to_dda = false;
@@ -3551,6 +3696,16 @@ mod tests {
         b.hdr_mode = Dlss5HdrMode::ForceHdr10;
         assert!(!b.needs_worker_restart(&a, false));
         assert!(b.needs_worker_restart(&a, true));
+
+        // Crossing 0x <-> >=2x FG restarts worker so NS_GPU_PRIORITY=above_normal + ABOVE_NORMAL_PRIORITY_CLASS
+        // take effect; stepping 2x <-> 4x stays live via FRM1!
+        let mut fg2 = a.clone();
+        fg2.fg_mult = 2;
+        assert!(fg2.needs_worker_restart(&a, false));
+        assert!(a.needs_worker_restart(&fg2, false));
+        let mut fg4 = fg2.clone();
+        fg4.fg_mult = 4;
+        assert!(!fg4.needs_worker_restart(&fg2, false));
     }
 
     #[test]
@@ -3573,5 +3728,43 @@ mod tests {
         assert!(!effective_hdr_for_capture(false, true));
         assert!(!effective_hdr_for_capture(true, false));
         assert!(!effective_hdr_for_capture(false, false));
+    }
+
+    #[test]
+    fn dlss5_nr_passes_gates_12gb_bitpacks_rnsz_and_triggers_rebuild() {
+        // <= 12 GiB VRAM cards stay gated to 1 pass; 16 GB+ cards permit 1..=3 passes.
+        assert_eq!(effective_dlss5_nr_passes(2, 12_000), 1);
+        assert_eq!(effective_dlss5_nr_passes(3, 12_288), 1);
+        assert_eq!(effective_dlss5_nr_passes(2, 16_050), 2);
+        assert_eq!(effective_dlss5_nr_passes(3, 16_050), 3);
+        assert_eq!(effective_dlss5_nr_passes(5, 24_576), 3);
+        assert_eq!(effective_dlss5_nr_passes(0, 16_050), 1);
+
+        let p1 = NeuralParams::from_config(&BoostConfig::default());
+        assert_eq!(p1.nr_passes, 1);
+
+        let mut p2 = p1.clone();
+        p2.nr_passes = 2;
+        assert!(p2.needs_rnsz(&p1));
+
+        let mut p3 = p1.clone();
+        p3.nr_passes = 3;
+        assert!(p3.needs_rnsz(&p2));
+
+        let mut p_xform = p1.clone();
+        p_xform.transfer_strength_pct = 125;
+        assert!(p_xform.needs_worker_restart(&p1, false));
+
+        let hdr1 = p1.build_header(RESIZE_MAGIC, 1536, 864, 2560, 1440, 10);
+        let hdr2 = p2.build_header(RESIZE_MAGIC, 1536, 864, 2560, 1440, 10);
+        let hdr3 = p3.build_header(RESIZE_MAGIC, 1536, 864, 2560, 1440, 10);
+        assert_eq!(({ hdr1.frame_count } >> RESIZE_FLAG_NR_PASSES_SHIFT) & 0x7, 1);
+        assert_eq!(({ hdr2.frame_count } >> RESIZE_FLAG_NR_PASSES_SHIFT) & 0x7, 2);
+        assert_eq!(({ hdr3.frame_count } >> RESIZE_FLAG_NR_PASSES_SHIFT) & 0x7, 3);
+        assert_ne!({ hdr1.frame_count } & RESIZE_FLAG_NR_SMALL, 0);
+        assert_ne!({ hdr3.frame_count } & RESIZE_FLAG_NR_SMALL, 0);
+
+        let hdr_boot = p3.build_header(VIDEO_MAGIC_EXT, 1536, 864, 2560, 1440, 10);
+        assert_eq!({ hdr_boot.frame_count }, 0);
     }
 }

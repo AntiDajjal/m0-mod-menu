@@ -431,6 +431,10 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         && (hw.is_amd || (hw.vram_mb > 0 && hw.vram_mb <= 12_288))
     {
         crate::config::AliasShareMode::Shared
+    } else if cfg.dlss5_enabled && hw.vram_mb <= 18_432 {
+        // Leave unset (Auto) on <=18 GiB GPUs with external DLSS 5 so the separate 2-3.5 GB worker
+        // device stays under the ~15 GB WDDM budget without triggering LARP_RESIDENCY_ALIAS_POOL=1.
+        crate::config::AliasShareMode::Auto
     } else if cfg.auto_vram_tuning {
         hw.recommended_alias_share()
     } else {
@@ -1023,6 +1027,9 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
     if cfg.pipeline_hold_prio.env_val().is_none() {
         remove_env_var("LARP_PIPELINE_HOLD_PRIORITY");
+    }
+    if vodka && (hw.vram_mb < 10_500 || (cfg.dlss5_enabled && hw.vram_mb <= 18_432)) {
+        remove_env_var("LARP_FILLED_LEVELS");
     }
     if !cfg.memory_orphans {
         remove_env_var("LARP_MEMORY_ORPHANS");
@@ -2649,6 +2656,10 @@ pub fn sync_options_ini_at(
         && (hw.is_amd || (hw.vram_mb > 0 && hw.vram_mb <= 12_288))
     {
         crate::config::AliasShareMode::Shared
+    } else if cfg.dlss5_enabled && hw.vram_mb <= 18_432 {
+        // Leave unset (Auto) on <=18 GiB GPUs with external DLSS 5 so the separate 2-3.5 GB worker
+        // device stays under the ~15 GB WDDM budget without triggering LARP_RESIDENCY_ALIAS_POOL=1.
+        crate::config::AliasShareMode::Auto
     } else if cfg.auto_vram_tuning {
         hw.recommended_alias_share()
     } else {
@@ -3608,7 +3619,7 @@ pub fn apply_vodka_switch_plan_adjustments(
     if hw.total_ram_mb >= 28_000 {
         plan.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
     }
-    if hw.vram_mb >= 10_500 {
+    if hw.vram_mb >= 10_500 && !(cfg.dlss5_enabled && hw.vram_mb <= 18_432) {
         plan.push(("LARP_FILLED_LEVELS", "1".into()));
     }
     plan.push((
@@ -3728,6 +3739,17 @@ pub fn sync_vodka_settings_ini_at(
             upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
             upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
         }
+    } else {
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "default");
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "default");
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "default");
+        if !hw.is_amd {
+            upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "vignette", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "default");
+        }
     }
 
     upsert_ini_key(
@@ -3738,6 +3760,15 @@ pub fn sync_vodka_settings_ini_at(
     );
     if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
         upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", "0");
+    } else if cfg.f10_picture_target == F10PictureTarget::KeepUserCurrent {
+        let stuck_zero = lines.iter().any(|l| {
+            l.trim().split_once('=').is_some_and(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("upscaler_sharpening") && v.trim() == "0"
+            })
+        });
+        if stuck_zero {
+            upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", "default");
+        }
     }
     upsert_ini_key(
         &mut lines,
@@ -4336,7 +4367,8 @@ pub fn apply_amd_f10_profile(disable_f10_fg: bool) -> Result<String, String> {
     apply_amd_f10_profile_at(&set_path, disable_f10_fg)
 }
 
-/// Status of an optional OptiScaler v10+ or `AMDNR 0.3.5.8.30` installation inside `Larp\bin\`.
+/// Status of an optional OptiScaler v10+, PreSR-Multipass v0.8.93+, or `AMDNR 0.3.5.8.30`
+/// installation inside `Larp\bin\` (or `Vodka\`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OptiScalerStatus {
     pub ini_present: bool,
@@ -4344,17 +4376,25 @@ pub struct OptiScalerStatus {
     pub xefg_present: bool,
     pub fsr4_loader_present: bool,
     pub is_amdnr: bool,
+    /// OptiScaler DLL contains `"DLSS-NR live settings"` (OptiScaler-NR v0.8.93+ live INI reload).
+    pub is_dlssnr_live: bool,
+    /// OptiScaler DLL or `OptiScaler.ini` carries `[DlssNr]` PreSR-Multipass keys.
+    pub is_dlssnr_presr: bool,
     pub ini_path: PathBuf,
 }
 
 impl OptiScalerStatus {
     pub fn is_installed(&self) -> bool {
-        self.ini_present || self.dll_present || self.is_amdnr
+        self.ini_present || self.dll_present || self.is_amdnr || self.is_dlssnr_live
     }
 
     pub fn short_badge(&self) -> &'static str {
         if self.is_amdnr {
             "AMDNR 0.3.5.8 Detected"
+        } else if self.is_dlssnr_live {
+            "OptiScaler PreSR v0.8.93 (Live)"
+        } else if self.is_dlssnr_presr {
+            "OptiScaler PreSR-NR Detected"
         } else if self.dll_present && self.ini_present {
             "OptiScaler v10 Detected"
         } else if self.ini_present {
@@ -4365,35 +4405,304 @@ impl OptiScalerStatus {
     }
 }
 
-/// Detects OptiScaler v10 (`OptiScaler.ini`, `OptiScaler.dll` / `dxgi_chain.dll`, `OptiScaler\` DLLs)
-/// and `AMDNR 0.3.5.8.30` (`MochizukiNrRuntime.dll` / `LmxxfNrRuntime.dll` / `AMDNR`) inside `Larp\bin\`.
-pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
-    let bin = larp_root.join("bin");
-    let ini_path = bin.join("OptiScaler.ini");
-    let sub = bin.join("OptiScaler");
+fn bytes_contain_ascii(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Scans OptiScaler candidate DLLs inside `exe_dir` (`Larp\bin\` or `Vodka\`) for:
+/// - `b"DLSS-NR live settings"` (`OptiScaler-DLSSNR-PreSR-Multipass v0.8.93+`)
+/// - `b"RunBeforeSR"` / `b"TransferStrength"` / `b"[DlssNr]"` (PreSR-Multipass builds)
+fn scan_optiscaler_nr_dll_markers(exe_dir: &Path) -> (bool, bool, bool) {
+    let sub = exe_dir.join("OptiScaler");
+    let mut found_dll = false;
+    let mut found_live = false;
+    let mut found_presr = false;
+    for dir in [exe_dir, sub.as_path()] {
+        for name in [
+            "OptiScaler.dll",
+            "dxgi.dll",
+            "dxgi_chain.dll",
+            "version.dll",
+            "winmm.dll",
+            "d3d12.dll",
+            "dbghelp.dll",
+            "wininet.dll",
+            "winhttp.dll",
+        ] {
+            let p = dir.join(name);
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > 64 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&p) else {
+                continue;
+            };
+            if bytes_contain_ascii(&bytes, b"M0ModMenu") || bytes_contain_ascii(&bytes, b"m0_mod_menu") {
+                continue;
+            }
+            if !bytes_contain_ascii(&bytes, b"OptiScaler") {
+                continue;
+            }
+            found_dll = true;
+            if bytes_contain_ascii(&bytes, b"DLSS-NR live settings") {
+                found_live = true;
+                found_presr = true;
+            } else if bytes_contain_ascii(&bytes, b"RunBeforeSR")
+                || bytes_contain_ascii(&bytes, b"TransferStrength")
+            {
+                found_presr = true;
+            }
+            if found_live {
+                return (true, true, true);
+            }
+        }
+    }
+    (found_dll, found_live, found_presr)
+}
+
+/// Inspects an executable folder (`Larp\bin\` or `Vodka\`) for OptiScaler v10+ and
+/// `OptiScaler-DLSSNR-PreSR-Multipass v0.8.93+`.
+pub fn detect_optiscaler_v10_in_exe_dir(exe_dir: &Path, larp_root: &Path) -> OptiScalerStatus {
+    let ini_path = exe_dir.join("OptiScaler.ini");
+    let sub = exe_dir.join("OptiScaler");
     let amdnr_st = crate::amd_support::inspect_amdnr_install(larp_root);
-    let dll_present = bin.join("OptiScaler.dll").is_file()
-        || bin.join("dxgi_chain.dll").is_file()
-        || bin.join("version.dll").is_file()
-        || bin.join("winmm.dll").is_file()
+    let (marker_dll, is_dlssnr_live, dll_presr) = scan_optiscaler_live_markers_cached_or_scan(exe_dir);
+    let dll_present = marker_dll
+        || exe_dir.join("OptiScaler.dll").is_file()
+        || exe_dir.join("dxgi_chain.dll").is_file()
+        || exe_dir.join("version.dll").is_file()
+        || exe_dir.join("winmm.dll").is_file()
         || sub.is_dir()
         || amdnr_st.installed;
     let xefg_present = amdnr_st.has_xefg
-        || bin.join("libxell.dll").is_file()
+        || exe_dir.join("libxell.dll").is_file()
         || sub.join("libxefg.dll").is_file()
         || sub.join("libxess_fg.dll").is_file()
-        || bin.join("libxess_fg.dll").is_file();
-    let fsr4_loader_present = bin.join("amd_fidelityfx_loader_dx12.dll").is_file()
+        || exe_dir.join("libxess_fg.dll").is_file();
+    let fsr4_loader_present = exe_dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
         || sub.join("amd_fidelityfx_loader_dx12.dll").is_file()
-        || bin.join("fsr").join("amd_fidelityfx_loader_dx12.dll").is_file();
+        || exe_dir
+            .join("fsr")
+            .join("amd_fidelityfx_loader_dx12.dll")
+            .is_file();
+    let ini_presr = ini_path.is_file()
+        && std::fs::read_to_string(&ini_path)
+            .map(|s| {
+                let low = s.to_ascii_lowercase();
+                low.contains("[dlssnr]")
+                    || low.contains("runbeforesr")
+                    || low.contains("transferstrength")
+            })
+            .unwrap_or(false);
     OptiScalerStatus {
         ini_present: ini_path.is_file(),
         dll_present,
         xefg_present,
         fsr4_loader_present,
         is_amdnr: amdnr_st.installed,
+        is_dlssnr_live,
+        is_dlssnr_presr: dll_presr || ini_presr,
         ini_path,
     }
+}
+
+fn scan_optiscaler_live_markers_cached_or_scan(exe_dir: &Path) -> (bool, bool, bool) {
+    scan_optiscaler_nr_dll_markers(exe_dir)
+}
+
+/// Detects OptiScaler v10 (`OptiScaler.ini`, `OptiScaler.dll` / `dxgi_chain.dll`, `OptiScaler\` DLLs),
+/// `OptiScaler-DLSSNR-PreSR-Multipass v0.8.93+`, and `AMDNR 0.3.5.8.30` in `Larp\bin\` (or `Vodka\`).
+pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
+    let bin = larp_root.join("bin");
+    let exe_dir = if !bin.is_dir()
+        && (larp_root.join("vodka.exe").is_file() || larp_root.join("OptiScaler.ini").is_file())
+    {
+        larp_root.to_path_buf()
+    } else {
+        bin
+    };
+    detect_optiscaler_v10_in_exe_dir(&exe_dir, larp_root)
+}
+
+/// Returns the live `OptiScaler.ini` path inside `dir` when an OptiScaler DLL with the
+/// `"DLSS-NR live settings"` v0.8.93+ marker is present alongside it.
+pub fn detect_dlssnr_live_settings_in_dir(dir: &Path) -> Option<PathBuf> {
+    let (_, is_live, _) = scan_optiscaler_nr_dll_markers(dir);
+    if is_live {
+        Some(dir.join("OptiScaler.ini"))
+    } else {
+        None
+    }
+}
+
+static LIVE_OPTISCALER_INI_CACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// Cached runtime check for `OptiScaler-NR v0.8.93+` (`"DLSS-NR live settings"`) inside the
+/// active game directory (`Larp\bin\` or `Vodka\`). Runs disk scan once per process so the
+/// supervisor loop incurs zero per-frame filesystem or binary scanning overhead.
+pub fn active_optiscaler_live_nr_ini() -> Option<PathBuf> {
+    if !is_larp_process() {
+        return None;
+    }
+    LIVE_OPTISCALER_INI_CACHE
+        .get_or_init(|| {
+            let root = resolve_larp_root();
+            for cand in [root.join("bin"), root.clone()] {
+                if let Some(ini) = detect_dlssnr_live_settings_in_dir(&cand) {
+                    return Some(ini);
+                }
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(exe_dir) = exe.parent()
+                && let Some(ini) = detect_dlssnr_live_settings_in_dir(exe_dir)
+            {
+                return Some(ini);
+            }
+            None
+        })
+        .clone()
+}
+
+/// Live-syncs `[DlssNr]` keys inside `OptiScaler.ini` (`OptiScaler-NR v0.8.93+` polls mtime every
+/// 200 ms and hot-reloads without restarting). Preserves any unrelated `[DlssNr]` / other sections.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_optiscaler_live_nr_ini_at(
+    path: &Path,
+    enabled: bool,
+    style: u32,
+    intensity_pct: u32,
+    local_tone_pct: u32,
+    local_structure_pct: u32,
+    skin_structure_pct: i32,
+    nr_passes: u32,
+    work_scale_pct: u32,
+    transfer_strength_pct: u32,
+    colour_strength_pct: u32,
+    skin_protection: bool,
+    presr_spatial_comp: bool,
+    include_boot_keys: bool,
+) -> Result<bool, String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read OptiScaler.ini failed: {e}")),
+    };
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+
+    if include_boot_keys {
+        upsert_ini_key_styled(&mut lines, Some("DlssNr"), "RunBeforeSR", "true", true);
+        upsert_ini_key_styled(
+            &mut lines,
+            Some("DlssNr"),
+            "SpatialCompression",
+            if presr_spatial_comp { "true" } else { "false" },
+            true,
+        );
+        upsert_ini_key_styled(&mut lines, Some("DlssNr"), "MatchGuides", "true", true);
+        upsert_ini_key_styled(
+            &mut lines,
+            Some("DlssNr"),
+            "RenderMotionScale",
+            "true",
+            true,
+        );
+    }
+
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "Enabled",
+        if enabled { "true" } else { "false" },
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "Style",
+        &style.min(2).to_string(),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "Intensity",
+        &format!("{:.2}", (intensity_pct.min(100) as f32) / 100.0),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "LocalStructure",
+        &format!("{:.2}", (local_structure_pct.min(200) as f32) / 100.0),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "LocalTone",
+        &format!("{:.2}", (local_tone_pct.min(200) as f32) / 100.0),
+        true,
+    );
+    let skin_str = if skin_structure_pct < 0 {
+        "-1.00".to_owned()
+    } else {
+        format!("{:.2}", (skin_structure_pct.clamp(-100, 250) as f32) / 100.0)
+    };
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "SkinStructure", &skin_str, true);
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "AutoMask", "true", true);
+    upsert_ini_key_styled(&mut lines, Some("DlssNr"), "UnlockPasses", "true", true);
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "Passes",
+        &nr_passes.clamp(1, 3).to_string(),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "WorkingScale",
+        &format!("{:.2}", (work_scale_pct.clamp(50, 100) as f32) / 100.0),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "TransferStrength",
+        &format!(
+            "{:.2}",
+            (transfer_strength_pct.clamp(50, 150) as f32) / 100.0
+        ),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "ColourStrength",
+        &format!("{:.2}", (colour_strength_pct.clamp(0, 150) as f32) / 100.0),
+        true,
+    );
+    upsert_ini_key_styled(
+        &mut lines,
+        Some("DlssNr"),
+        "SkinProtection",
+        if skin_protection { "true" } else { "false" },
+        true,
+    );
+
+    let mut out = lines.join("\r\n");
+    out.push_str("\r\n");
+    let normalized_existing = existing.replace("\r\n", "\n");
+    let normalized_new = out.replace("\r\n", "\n");
+    if normalized_existing == normalized_new {
+        return Ok(false);
+    }
+    atomic_write_text(path, &out).map_err(|e| format!("write OptiScaler.ini failed: {e}"))?;
+    Ok(true)
 }
 
 /// Tunes an `OptiScaler.ini` (v10.0.0-pre1+ or `AMDNR 0.3.5.8.30`) specifically for Larp v1.3.1:
@@ -4434,18 +4743,26 @@ pub fn optimize_optiscaler_v10_ini_at(
     };
 
     let larp_root = path.parent().and_then(|b| b.parent());
-    let opti_status = larp_root.map(detect_optiscaler_v10).unwrap_or_default();
+    let opti_status = path
+        .parent()
+        .map(|exe_dir| {
+            detect_optiscaler_v10_in_exe_dir(exe_dir, larp_root.unwrap_or(exe_dir))
+        })
+        .unwrap_or_default();
     let has_xefg = opti_status.xefg_present;
     let is_amdnr = opti_status.is_amdnr || crate::amd_support::optiscaler_ini_has_amdnr_markers(path);
     let is_amdnr_on_amd = hw.is_amd && is_amdnr;
+    let is_presr_on_nv = hw.is_nvidia && !is_amdnr && (opti_status.is_dlssnr_live || opti_status.is_dlssnr_presr);
 
-    if is_amdnr_on_amd {
-        // AMDNR 0.3.5.8.30 NR-Safe rule: disable double sharpening over Mochi 0.1.1 / lmxxf / NeuralHub
-        // so neural rendering stays artifact-free with zero edge halos, and keep Dxgi spoofing safe.
+    if is_amdnr_on_amd || (is_presr_on_nv && cfg.dlss5_enabled && cfg.dlss5_pause_clarity) {
+        // NR-Safe rule: disable double post-sharpening when Mochi / NeuralHub / OptiScaler-NR
+        // is actively driving neural relighting so edges/faces stay clean with zero halos.
         upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "false", true);
         upsert_ini_key_styled(&mut lines, Some("CAS"), "Enabled", "false", true);
         upsert_ini_key_styled(&mut lines, Some("CAS"), "MotionSharpnessEnabled", "false", true);
-        upsert_ini_key_styled(&mut lines, Some("Spoofing"), "Dxgi", "auto", true);
+        if is_amdnr_on_amd {
+            upsert_ini_key_styled(&mut lines, Some("Spoofing"), "Dxgi", "auto", true);
+        }
     } else {
         // Sharpness + OptiScaler v10 Motion-Adaptive OptiSharpen (eliminates RS pan blur!)
         upsert_ini_key_styled(&mut lines, Some("Sharpness"), "OverrideSharpness", "true", true);
@@ -4532,6 +4849,24 @@ pub fn optimize_optiscaler_v10_ini_at(
     let mut out = lines.join("\r\n");
     out.push_str("\r\n");
     atomic_write_text(path, &out).map_err(|e| format!("write OptiScaler.ini failed: {e}"))?;
+    if is_presr_on_nv {
+        let _ = sync_optiscaler_live_nr_ini_at(
+            path,
+            cfg.dlss5_enabled,
+            cfg.dlss5_style as u32,
+            cfg.dlss5_intensity_pct,
+            cfg.dlss5_local_tone_pct,
+            cfg.dlss5_local_structure_pct,
+            cfg.dlss5_skin_structure_pct,
+            cfg.dlss5_nr_passes,
+            cfg.dlss5_work_scale_pct,
+            cfg.dlss5_transfer_strength_pct,
+            cfg.dlss5_colour_strength_pct,
+            cfg.dlss5_skin_protection,
+            cfg.dlss5_presr_spatial_comp,
+            true,
+        );
+    }
     if is_amdnr_on_amd {
         let fg_label = if amd_fg_output == "xefg" {
             "XeFG 6x MFG"
@@ -5902,6 +6237,67 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let ini_rdna2 = std::fs::read_to_string(&opti_ini).unwrap();
         assert!(ini_rdna2.contains("FGOutput=fsrfg"));
 
+        // 5. OptiScaler-NR v0.8.93 PreSR-Multipass live INI detection & 200ms hot-reload bridge
+        let opti_dll = bin_dir.join("OptiScaler.dll");
+        std::fs::write(&opti_dll, b"MZ...OptiScaler...DLSS-NR live settings...RunBeforeSR...").unwrap();
+        std::fs::write(
+            &opti_ini,
+            "[CAS]\r\nEnabled=true\r\n[DlssNr]\r\nEnvironmentDetail=1.25\r\n",
+        )
+        .unwrap();
+        let st_live = detect_optiscaler_v10(&dir);
+        assert!(st_live.is_dlssnr_live);
+        assert!(st_live.is_dlssnr_presr);
+        assert!(detect_dlssnr_live_settings_in_dir(&bin_dir).is_some());
+
+        let wrote = sync_optiscaler_live_nr_ini_at(
+            &opti_ini,
+            true,
+            2,
+            100,
+            115,
+            155,
+            100,
+            3,
+            60,
+            125,
+            90,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(wrote);
+        let written = std::fs::read_to_string(&opti_ini).unwrap();
+        assert!(written.contains("RunBeforeSR=true"));
+        assert!(written.contains("SpatialCompression=true"));
+        assert!(written.contains("Passes=3"));
+        assert!(written.contains("WorkingScale=0.60"));
+        assert!(written.contains("TransferStrength=1.25"));
+        assert!(written.contains("ColourStrength=0.90"));
+        assert!(written.contains("SkinProtection=true"));
+        assert!(written.contains("EnvironmentDetail=1.25"));
+        // Idempotent second write returns false so file mtime isn't spammed every 200ms!
+        assert!(
+            !sync_optiscaler_live_nr_ini_at(
+                &opti_ini,
+                true,
+                2,
+                100,
+                115,
+                155,
+                100,
+                3,
+                60,
+                125,
+                90,
+                true,
+                true,
+                true,
+            )
+            .unwrap()
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6221,7 +6617,8 @@ if ($opt['hdr'] -notin 'off', 'on') {
         apply_vodka_switch_plan_adjustments(&mut plan, &cfg, &hw);
 
         assert!(plan.iter().any(|(k, v)| *k == "LARP_ASYNC_COMPUTE" && v == "0"));
-        assert!(plan.iter().any(|(k, v)| *k == "LARP_ALIAS_SHARE" && v == "0"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_ALIAS_SHARE"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_FILLED_LEVELS"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_RT_POSITIONS_MB" && v == "1024"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_DSTORAGE_STAGING_MB" && v == "64"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_DSTORAGE_WORKERS" && v == "2"));
@@ -6453,7 +6850,7 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let plan = build_switch_plan(&cfg, &hw);
         assert!(plan.iter().any(|(k, v)| *k == "LARP_WAIT_SPIN_US" && v == "10"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_DSTORAGE_STAGING_MB" && v == "64"));
-        assert!(plan.iter().any(|(k, v)| *k == "LARP_ALIAS_SHARE" && v == "0"));
+        assert!(!plan.iter().any(|(k, _)| *k == "LARP_ALIAS_SHARE"));
 
         let dir = std::env::temp_dir().join(format!("m0_vodka_dlss5_rr_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -6732,6 +7129,34 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let flat_out = std::fs::read_to_string(&flat_path).unwrap();
         assert!(!flat_out.contains("[picture]"), "{flat_out}");
         assert!(flat_out.contains("frame_generation = off"), "{flat_out}");
+
+        // Turning rs_anti_blur=false & neural_clarity=Off clears sticky screen effects and
+        // sticky upscaler_sharpening = 0 cleanly back to default!
+        cfg.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+        cfg.rs_anti_blur = false;
+        cfg.neural_clarity = crate::config::NeuralClarityMode::Off;
+        cfg.dlss5_fg_mult = 0;
+        let sticky_path = dir.join("settings_sticky.ini");
+        std::fs::write(
+            &sticky_path,
+            "upscaler_sharpening = 0\nmotion_blur = off\nmotion_blur_limit = 4\nmotion_blur_scale = 0.25\ndepth_of_field = off\nvignette = off\naim_vignette = off\ndark_edges = off\nheat_haze = off\n",
+        )
+        .unwrap();
+        sync_vodka_settings_ini_at(&sticky_path, &cfg, &hw).unwrap();
+        let unstick = std::fs::read_to_string(&sticky_path).unwrap();
+        for key in [
+            "upscaler_sharpening = default",
+            "motion_blur = default",
+            "motion_blur_limit = default",
+            "motion_blur_scale = default",
+            "depth_of_field = default",
+            "vignette = default",
+            "aim_vignette = default",
+            "dark_edges = default",
+            "heat_haze = default",
+        ] {
+            assert!(unstick.contains(key), "missing {key} in:\n{unstick}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

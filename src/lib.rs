@@ -51,6 +51,7 @@ static STOP_INPUT: AtomicBool = AtomicBool::new(false);
 static MENU_OPEN_MIRROR: AtomicBool = AtomicBool::new(false);
 static ANIMATING_MIRROR: AtomicBool = AtomicBool::new(false);
 static MOUSE_NAV_MIRROR: AtomicBool = AtomicBool::new(true);
+static INPUT_HOOKS_MIRROR: AtomicBool = AtomicBool::new(true);
 static HUD_ENABLED_MIRROR: AtomicBool = AtomicBool::new(false);
 static MOD_MENU_ONLY_MIRROR: AtomicBool = AtomicBool::new(false);
 static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
@@ -185,6 +186,14 @@ pub fn xinput_suppress_mask() -> u16 {
     }
 }
 
+/// Returns whether Win32 IAT input hooks are enabled (`true` by default; `input_hooks=0` in
+/// `M0Config.ini` disables detours and falls back cleanly to polled input).
+#[inline]
+pub fn input_hooks_enabled() -> bool {
+    INPUT_HOOKS_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub fn register_window_hwnd(hwnd: usize) {
     ACTIVE_HWND.store(hwnd, Ordering::Release);
     neural_engine::register_target_hwnd(hwnd);
@@ -192,6 +201,11 @@ pub fn register_window_hwnd(hwnd: usize) {
 
 pub fn report_swapchain_hdr(is_hdr: bool) {
     neural_engine::report_swapchain_hdr(is_hdr);
+}
+
+#[inline]
+pub fn is_windows_hdr_enabled() -> bool {
+    hdr_ctl::is_windows_hdr_enabled()
 }
 
 pub fn on_game_window_destroyed(hwnd: usize) {
@@ -249,6 +263,7 @@ fn sync_mirrors(menu: &BoostMenuState) {
     let mod_only = menu.cfg.mod_menu_only;
     MOD_MENU_ONLY_MIRROR.store(mod_only, Ordering::Release);
     MOUSE_NAV_MIRROR.store(menu.cfg.mouse_nav, Ordering::Relaxed);
+    INPUT_HOOKS_MIRROR.store(menu.cfg.input_hooks, Ordering::Relaxed);
     HUD_ENABLED_MIRROR.store(menu.cfg.hud_enabled && !mod_only, Ordering::Release);
     TOAST_ACTIVE_MIRROR.store(menu.toast.is_some(), Ordering::Release);
     telemetry::set_reflex2_active(
@@ -1746,17 +1761,39 @@ fn input_poll_loop() {
                 } else if quick && shift && !ctrl && !alt {
                     rt.menu.cfg.dlss5_enabled = !rt.menu.cfg.dlss5_enabled;
                     let on = rt.menu.cfg.dlss5_enabled;
+                    let mut sync_ini = false;
+                    if on && (rt.menu.hw.vram_mb == 0 || rt.menu.hw.vram_mb <= 18_432) {
+                        rt.menu.cfg.vodka_ray_reconstruction = false;
+                        rt.menu.cfg.vodka_async_compute = false;
+                        sync_ini = true;
+                    }
                     neural_engine::update_config(&rt.menu.cfg);
                     rt.menu.rebuild_items();
+                    let needs_restart = on
+                        && (std::env::var("LARP_ASYNC_COMPUTE")
+                            .ok()
+                            .is_some_and(|v| v.trim() == "1")
+                            || std::env::var("LARP_FILLED_LEVELS")
+                                .ok()
+                                .is_some_and(|v| v.trim() == "1"));
                     rt.menu.push_toast(
-                        if on {
+                        if on && needs_restart {
+                            "DLSS 5 ON (restart game once to apply Async Compute / VRAM guards!)"
+                        } else if on {
                             "DLSS 5 Neural Engine ON"
                         } else {
                             "DLSS 5 Neural Engine OFF"
                         },
                         true,
                     );
-                    DeferredIo::SaveIniSilent(rt.menu.cfg.clone())
+                    if sync_ini {
+                        DeferredIo::SaveAndSyncOptionsSilent(
+                            rt.menu.cfg.clone(),
+                            rt.menu.hw.clone(),
+                        )
+                    } else {
+                        DeferredIo::SaveIniSilent(rt.menu.cfg.clone())
+                    }
                 } else if !ctrl && !alt && !shift {
                     rt.menu.toggle_open();
                     DeferredIo::None
