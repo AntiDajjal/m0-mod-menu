@@ -1903,77 +1903,131 @@ pub enum F10PictureTarget {
     SeriesS4kMaxRtDlss5 = 9,
     SeriesX1080Quality2xFg = 10,
     SeriesX1440Dlss5NoFg = 11,
+    SeriesS1080NoFg = 12,
+    SeriesS1440NoFg = 13,
+    SeriesX1080NoFg = 14,
+    SeriesX1440NoFg = 15,
+    SeriesX4kNoFg = 16,
+    SeriesX1080Dlss5NoFg = 17,
+    SeriesX4kDlss5NoFg = 18,
 }
 
 impl F10PictureTarget {
-    pub const CYCLE_ORDER: [F10PictureTarget; 12] = [
+    pub const CYCLE_ORDER: [F10PictureTarget; 19] = [
         F10PictureTarget::KeepUserCurrent,
         F10PictureTarget::SeriesS1080Quality2xFg,
+        F10PictureTarget::SeriesS1080NoFg,
         F10PictureTarget::SeriesS1440Quality2xFg,
+        F10PictureTarget::SeriesS1440NoFg,
         F10PictureTarget::SeriesS1440MaxRtDlss5,
         F10PictureTarget::SeriesS4kMaxRtDlss5,
         F10PictureTarget::SeriesX1080Quality2xFg,
+        F10PictureTarget::SeriesX1080NoFg,
         F10PictureTarget::SeriesX1440Quality2xFg,
+        F10PictureTarget::SeriesX1440NoFg,
         F10PictureTarget::SeriesX1440Balanced3xFg,
         F10PictureTarget::SeriesX1440MaxRtDlss5,
-        F10PictureTarget::SeriesX4kMaxRtDlss5,
         F10PictureTarget::SeriesX4kQuality3xFg,
+        F10PictureTarget::SeriesX4kNoFg,
+        F10PictureTarget::SeriesX4kMaxRtDlss5,
+        F10PictureTarget::SeriesX1080Dlss5NoFg,
         F10PictureTarget::SeriesX1440Dlss5NoFg,
+        F10PictureTarget::SeriesX4kDlss5NoFg,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::KeepUserCurrent => "Keep Current F10",
+            Self::SeriesS1080NoFg => "Series S 1080p (No FG)",
             Self::SeriesS1080Quality2xFg => "Series S 1080p + 2x FG",
+            Self::SeriesS1440NoFg => "Series S 2K (No FG)",
             Self::SeriesS1440Quality2xFg => "Series S 2K + 2x FG",
+            Self::SeriesX1080NoFg => "Series X 1080p (No FG)",
             Self::SeriesX1080Quality2xFg => "Series X 1080p + 2x FG",
+            Self::SeriesX1440NoFg => "Series X 2K (No FG)",
             Self::SeriesX1440Quality2xFg => "Series X 2K + 2x FG",
+            Self::SeriesX4kNoFg => "Series X 4K (No FG)",
             Self::SeriesX4kQuality3xFg => "Series X 4K + 3x FG",
             Self::SeriesX1440Balanced3xFg => "Series X 2K Bal 3x",
             Self::SeriesX1440MaxRtDlss5 => "Series X 2K MaxRT",
             Self::SeriesS1440MaxRtDlss5 => "Series S 2K MaxRT",
             Self::SeriesX4kMaxRtDlss5 => "Series X 4K MaxRT",
             Self::SeriesS4kMaxRtDlss5 => "Series S 4K MaxRT",
+            Self::SeriesX1080Dlss5NoFg => "Series X 1080p DLSS5 (No FG)",
             Self::SeriesX1440Dlss5NoFg => "Series X 2K DLSS5 (No FG)",
+            Self::SeriesX4kDlss5NoFg => "Series X 4K DLSS5 (No FG)",
         }
     }
 
     pub fn target_console(self) -> Option<&'static str> {
         match self {
             Self::KeepUserCurrent => None,
-            Self::SeriesS1080Quality2xFg
+            Self::SeriesS1080NoFg
+            | Self::SeriesS1080Quality2xFg
+            | Self::SeriesS1440NoFg
             | Self::SeriesS1440Quality2xFg
             | Self::SeriesS1440MaxRtDlss5
             | Self::SeriesS4kMaxRtDlss5 => Some("series-s"),
-            Self::SeriesX1080Quality2xFg
+            Self::SeriesX1080NoFg
+            | Self::SeriesX1080Quality2xFg
+            | Self::SeriesX1440NoFg
             | Self::SeriesX1440Quality2xFg
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
             | Self::SeriesX4kMaxRtDlss5
+            | Self::SeriesX4kNoFg
             | Self::SeriesX4kQuality3xFg
-            | Self::SeriesX1440Dlss5NoFg => Some("series-x"),
+            | Self::SeriesX1080Dlss5NoFg
+            | Self::SeriesX1440Dlss5NoFg
+            | Self::SeriesX4kDlss5NoFg => Some("series-x"),
         }
     }
 
     pub fn target_resolution(self) -> Option<&'static str> {
         match self {
             Self::KeepUserCurrent => None,
-            Self::SeriesS1080Quality2xFg | Self::SeriesX1080Quality2xFg => Some("1920x1080"),
-            Self::SeriesS1440Quality2xFg
+            Self::SeriesS1080NoFg
+            | Self::SeriesS1080Quality2xFg
+            | Self::SeriesX1080NoFg
+            | Self::SeriesX1080Quality2xFg
+            | Self::SeriesX1080Dlss5NoFg => Some("1920x1080"),
+            Self::SeriesS1440NoFg
+            | Self::SeriesS1440Quality2xFg
+            | Self::SeriesX1440NoFg
             | Self::SeriesX1440Quality2xFg
             | Self::SeriesX1440Balanced3xFg
             | Self::SeriesX1440MaxRtDlss5
             | Self::SeriesS1440MaxRtDlss5
             | Self::SeriesX1440Dlss5NoFg => Some("2560x1440"),
-            Self::SeriesX4kQuality3xFg
+            Self::SeriesX4kNoFg
+            | Self::SeriesX4kQuality3xFg
             | Self::SeriesX4kMaxRtDlss5
-            | Self::SeriesS4kMaxRtDlss5 => Some("3840x2160"),
+            | Self::SeriesS4kMaxRtDlss5
+            | Self::SeriesX4kDlss5NoFg => Some("3840x2160"),
         }
+    }
+
+    pub fn is_dlss5_no_fg(self) -> bool {
+        matches!(
+            self,
+            Self::SeriesX1080Dlss5NoFg | Self::SeriesX1440Dlss5NoFg | Self::SeriesX4kDlss5NoFg
+        )
     }
 
     /// True whenever this F10 picture profile enables Larp's native F10 Frame Generation (`2x`..`4x`).
     pub fn enables_larp_fg(self) -> bool {
-        !matches!(self, Self::KeepUserCurrent | Self::SeriesX1440Dlss5NoFg)
+        !matches!(
+            self,
+            Self::KeepUserCurrent
+                | Self::SeriesS1080NoFg
+                | Self::SeriesS1440NoFg
+                | Self::SeriesX1080NoFg
+                | Self::SeriesX1440NoFg
+                | Self::SeriesX4kNoFg
+                | Self::SeriesX1080Dlss5NoFg
+                | Self::SeriesX1440Dlss5NoFg
+                | Self::SeriesX4kDlss5NoFg
+        )
     }
 
     /// Expected Larp native F10 Frame Generation multiplier (`2`, `3`, or `4`) for this target on `hw`.
@@ -1995,7 +2049,15 @@ impl F10PictureTarget {
         let m3 = if fg_max >= 3 { 3 } else { 2 };
         let m4 = if fg_max >= 4 { 4 } else if fg_max >= 3 { 3 } else { 2 };
         Some(match self {
-            Self::KeepUserCurrent => return None,
+            Self::KeepUserCurrent
+            | Self::SeriesS1080NoFg
+            | Self::SeriesS1440NoFg
+            | Self::SeriesX1080NoFg
+            | Self::SeriesX1440NoFg
+            | Self::SeriesX4kNoFg
+            | Self::SeriesX1080Dlss5NoFg
+            | Self::SeriesX1440Dlss5NoFg
+            | Self::SeriesX4kDlss5NoFg => return None,
             Self::SeriesS1080Quality2xFg
             | Self::SeriesS1440Quality2xFg
             | Self::SeriesX1080Quality2xFg
@@ -2005,7 +2067,6 @@ impl F10PictureTarget {
             | Self::SeriesS4kMaxRtDlss5
             | Self::SeriesX4kQuality3xFg => m3,
             Self::SeriesX1440MaxRtDlss5 | Self::SeriesX4kMaxRtDlss5 => m4,
-            Self::SeriesX1440Dlss5NoFg => return None,
         })
     }
 
@@ -2022,6 +2083,13 @@ impl F10PictureTarget {
             9 => Self::SeriesS4kMaxRtDlss5,
             10 => Self::SeriesX1080Quality2xFg,
             11 => Self::SeriesX1440Dlss5NoFg,
+            12 => Self::SeriesS1080NoFg,
+            13 => Self::SeriesS1440NoFg,
+            14 => Self::SeriesX1080NoFg,
+            15 => Self::SeriesX1440NoFg,
+            16 => Self::SeriesX4kNoFg,
+            17 => Self::SeriesX1080Dlss5NoFg,
+            18 => Self::SeriesX4kDlss5NoFg,
             _ => Self::KeepUserCurrent,
         }
     }
@@ -2135,6 +2203,8 @@ pub struct HardwareProfile {
     pub display_w: u32,
     pub display_h: u32,
     pub display_hz: u32,
+    pub windows_hdr_active: bool,
+    pub hdr_supported: bool,
 }
 
 impl Default for HardwareProfile {
@@ -2157,6 +2227,8 @@ impl Default for HardwareProfile {
             display_w: 1920,
             display_h: 1080,
             display_hz: 60,
+            windows_hdr_active: false,
+            hdr_supported: false,
         }
     }
 }
@@ -2268,6 +2340,7 @@ impl HardwareProfile {
         let is_ryzen_or_amd_cpu = detect_amd_cpu();
         let is_intel_hybrid_cpu = !is_ryzen_or_amd_cpu && detect_intel_hybrid_cpu();
         let (display_w, display_h, display_hz) = query_primary_display_mode();
+        let win_hdr = crate::hdr_ctl::cached_windows_hdr_status();
 
         Self {
             logical_cpus,
@@ -2287,6 +2360,8 @@ impl HardwareProfile {
             display_w,
             display_h,
             display_hz,
+            windows_hdr_active: win_hdr.hdr_active,
+            hdr_supported: win_hdr.hdr_supported,
         }
     }
 
@@ -2753,31 +2828,140 @@ impl HardwareProfile {
         1
     }
 
+    /// Normalized monitor resolution height tier (`1080`, `1440`, or `2160`).
+    pub fn display_res_tier(&self) -> u32 {
+        if self.display_h > 0 && self.display_h <= 1250 {
+            1080
+        } else if self.display_h >= 2000 {
+            2160
+        } else {
+            1440
+        }
+    }
+
+    /// True when the active display refreshes at `<= 75 Hz`, where Frame Generation adds
+    /// latency and GPU cost without meaningful headroom over native 60 FPS.
+    pub fn is_low_refresh_panel(&self) -> bool {
+        self.display_hz > 0 && self.display_hz <= 75
+    }
+
+    /// Updates `(display_w, display_h, display_hz, windows_hdr_active, hdr_supported)` for the
+    /// monitor actually hosting `hwnd` (multi-monitor aware). Returns `true` when any field changed.
+    pub fn update_display_for_hwnd(&mut self, hwnd: usize) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        crate::hdr_ctl::set_active_hwnd(hwnd);
+        let mut changed = false;
+        if let Some((w, h, hz)) = query_display_mode_for_hwnd(hwnd)
+            && (self.display_w != w || self.display_h != h || self.display_hz != hz)
+        {
+            self.display_w = w;
+            self.display_h = h;
+            self.display_hz = hz;
+            changed = true;
+        }
+        let hdr = crate::hdr_ctl::query_display_hdr_status_for_hwnd(hwnd);
+        if hdr.queried
+            && (self.windows_hdr_active != hdr.hdr_active
+                || self.hdr_supported != hdr.hdr_supported)
+        {
+            self.windows_hdr_active = hdr.hdr_active;
+            self.hdr_supported = hdr.hdr_supported;
+            changed = true;
+        }
+        changed
+    }
+
     /// Recommended F10 resolution + console tier when user chooses Auto-Tune F10 Sync.
     pub fn recommended_f10_target(&self) -> F10PictureTarget {
+        let res = self.display_res_tier();
+        let low_hz = self.is_low_refresh_panel();
         match self.vram_tier() {
-            VramTier::Ultra20GPlus => {
-                if self.display_h >= 2000 {
-                    F10PictureTarget::SeriesX4kQuality3xFg
-                } else {
-                    F10PictureTarget::SeriesX1440Quality2xFg
+            VramTier::Ultra20GPlus => match res {
+                2160 => {
+                    if low_hz {
+                        F10PictureTarget::SeriesX4kNoFg
+                    } else {
+                        F10PictureTarget::SeriesX4kQuality3xFg
+                    }
                 }
-            }
-            VramTier::High16G => {
-                if self.logical_cpus <= 8 {
-                    F10PictureTarget::SeriesS1440Quality2xFg
-                } else {
-                    F10PictureTarget::SeriesX1440Quality2xFg
+                1080 => {
+                    if low_hz {
+                        F10PictureTarget::SeriesX1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1080Quality2xFg
+                    }
                 }
-            }
+                _ => {
+                    if low_hz {
+                        F10PictureTarget::SeriesX1440NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1440Quality2xFg
+                    }
+                }
+            },
+            VramTier::High16G => match res {
+                2160 => {
+                    if low_hz {
+                        if self.logical_cpus <= 8 {
+                            F10PictureTarget::SeriesS1440NoFg
+                        } else {
+                            F10PictureTarget::SeriesX4kNoFg
+                        }
+                    } else if self.logical_cpus <= 8 {
+                        F10PictureTarget::SeriesS1440Quality2xFg
+                    } else {
+                        F10PictureTarget::SeriesX4kQuality3xFg
+                    }
+                }
+                1080 => {
+                    if self.logical_cpus <= 8 {
+                        if low_hz {
+                            F10PictureTarget::SeriesS1080NoFg
+                        } else {
+                            F10PictureTarget::SeriesS1080Quality2xFg
+                        }
+                    } else if low_hz {
+                        F10PictureTarget::SeriesX1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1080Quality2xFg
+                    }
+                }
+                _ => {
+                    if self.logical_cpus <= 8 {
+                        if low_hz {
+                            F10PictureTarget::SeriesS1440NoFg
+                        } else {
+                            F10PictureTarget::SeriesS1440Quality2xFg
+                        }
+                    } else if low_hz {
+                        F10PictureTarget::SeriesX1440NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1440Quality2xFg
+                    }
+                }
+            },
             VramTier::Mid12G => {
-                if self.display_h >= 1300 {
+                if res == 1080 {
+                    if low_hz {
+                        F10PictureTarget::SeriesS1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesS1080Quality2xFg
+                    }
+                } else if low_hz {
+                    F10PictureTarget::SeriesS1440NoFg
+                } else {
                     F10PictureTarget::SeriesS1440Quality2xFg
+                }
+            }
+            VramTier::Standard8G | VramTier::Entry => {
+                if low_hz {
+                    F10PictureTarget::SeriesS1080NoFg
                 } else {
                     F10PictureTarget::SeriesS1080Quality2xFg
                 }
             }
-            VramTier::Standard8G | VramTier::Entry => F10PictureTarget::SeriesS1080Quality2xFg,
             VramTier::Unknown => F10PictureTarget::KeepUserCurrent,
         }
     }
@@ -2792,26 +2976,41 @@ impl HardwareProfile {
         active_console: &str,
     ) -> F10PictureTarget {
         let prefer_series_s = active_console.eq_ignore_ascii_case("series-s");
+        let low_hz = self.is_low_refresh_panel();
+        let res = self.display_res_tier();
         let base = match self.recommended_f10_target() {
-            F10PictureTarget::SeriesX1440Quality2xFg if cfg.effective_max_fg_mult(self) >= 3 => {
+            F10PictureTarget::SeriesX1440Quality2xFg
+                if !low_hz && cfg.effective_max_fg_mult(self) >= 3 =>
+            {
                 F10PictureTarget::SeriesX1440Balanced3xFg
             }
             F10PictureTarget::KeepUserCurrent => {
                 if prefer_series_s {
-                    F10PictureTarget::SeriesS1440Quality2xFg
+                    match (res, low_hz) {
+                        (1080, true) => F10PictureTarget::SeriesS1080NoFg,
+                        (1080, false) => F10PictureTarget::SeriesS1080Quality2xFg,
+                        (_, true) => F10PictureTarget::SeriesS1440NoFg,
+                        (_, false) => F10PictureTarget::SeriesS1440Quality2xFg,
+                    }
                 } else {
-                    F10PictureTarget::SeriesX1440Quality2xFg
+                    match (res, low_hz) {
+                        (1080, true) => F10PictureTarget::SeriesX1080NoFg,
+                        (1080, false) => F10PictureTarget::SeriesX1080Quality2xFg,
+                        (_, true) => F10PictureTarget::SeriesX1440NoFg,
+                        (_, false) => F10PictureTarget::SeriesX1440Quality2xFg,
+                    }
                 }
             }
             other => other,
         };
         if !prefer_series_s {
-            // Keep Series X users on Series X (1080p on <=8-10 GB or 1080p monitors, 1440p on 12 GB+)
-            // so Auto-Optimize never silently switches them to Series S and triggers Focus green blocks.
+            // Keep Series X users on Series X so Auto-Optimize never silently switches them to Series S.
             match base {
+                F10PictureTarget::SeriesS1080NoFg => F10PictureTarget::SeriesX1080NoFg,
+                F10PictureTarget::SeriesS1440NoFg => F10PictureTarget::SeriesX1440NoFg,
                 F10PictureTarget::SeriesS1080Quality2xFg => F10PictureTarget::SeriesX1080Quality2xFg,
                 F10PictureTarget::SeriesS1440Quality2xFg => {
-                    if cfg.effective_max_fg_mult(self) >= 3 {
+                    if !low_hz && cfg.effective_max_fg_mult(self) >= 3 {
                         F10PictureTarget::SeriesX1440Balanced3xFg
                     } else {
                         F10PictureTarget::SeriesX1440Quality2xFg
@@ -2820,7 +3019,19 @@ impl HardwareProfile {
                 other => other,
             }
         } else {
-            base
+            match base {
+                F10PictureTarget::SeriesX1080NoFg => F10PictureTarget::SeriesS1080NoFg,
+                F10PictureTarget::SeriesX1440NoFg | F10PictureTarget::SeriesX4kNoFg => {
+                    F10PictureTarget::SeriesS1440NoFg
+                }
+                F10PictureTarget::SeriesX1080Quality2xFg => F10PictureTarget::SeriesS1080Quality2xFg,
+                F10PictureTarget::SeriesX1440Quality2xFg
+                | F10PictureTarget::SeriesX1440Balanced3xFg
+                | F10PictureTarget::SeriesX4kQuality3xFg => {
+                    F10PictureTarget::SeriesS1440Quality2xFg
+                }
+                other => other,
+            }
         }
     }
 
@@ -2830,13 +3041,13 @@ impl HardwareProfile {
 }
 
 #[cfg(windows)]
-fn query_primary_display_mode() -> (u32, u32, u32) {
+fn query_display_mode_for_device(device_ptr: *const u16) -> Option<(u32, u32, u32)> {
     use windows_sys::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
     };
     let mut dm: DEVMODEW = unsafe { std::mem::zeroed() };
     dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
-    if unsafe { EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, &mut dm) } != 0
+    if unsafe { EnumDisplaySettingsW(device_ptr, ENUM_CURRENT_SETTINGS, &mut dm) } != 0
         && dm.dmPelsWidth >= 640
         && dm.dmPelsHeight >= 480
     {
@@ -2845,9 +3056,25 @@ fn query_primary_display_mode() -> (u32, u32, u32) {
         } else {
             60
         };
-        return (dm.dmPelsWidth, dm.dmPelsHeight, hz);
+        return Some((dm.dmPelsWidth, dm.dmPelsHeight, hz));
     }
-    (1920, 1080, 60)
+    None
+}
+
+#[cfg(windows)]
+fn query_display_mode_for_hwnd(hwnd: usize) -> Option<(u32, u32, u32)> {
+    let dev = crate::hdr_ctl::monitor_gdi_device_for_hwnd(hwnd)?;
+    query_display_mode_for_device(dev.as_ptr())
+}
+
+#[cfg(not(windows))]
+fn query_display_mode_for_hwnd(_hwnd: usize) -> Option<(u32, u32, u32)> {
+    None
+}
+
+#[cfg(windows)]
+fn query_primary_display_mode() -> (u32, u32, u32) {
+    query_display_mode_for_device(std::ptr::null()).unwrap_or((1920, 1080, 60))
 }
 
 #[cfg(not(windows))]
@@ -2985,6 +3212,56 @@ pub fn atomic_write_text(path: &Path, content: &str) -> std::io::Result<()> {
     #[cfg(not(windows))]
     {
         std::fs::rename(&tmp, path)
+    }
+}
+
+/// Runtime dirty-bitmask of VODKA `settings.ini` / `launcher-config.json` groups
+/// explicitly modified by a user toggle, preset apply, or first-boot auto-tune so
+/// `KeepUserCurrent` never silently clobbers untouched F10 / VODKA Launcher preferences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VodkaSyncMask(pub u32);
+
+impl VodkaSyncMask {
+    pub const NONE: Self = Self(0);
+    pub const ANTI_BLUR: Self = Self(1 << 0);
+    pub const SHARPENING: Self = Self(1 << 1);
+    pub const SHARPENER: Self = Self(1 << 2);
+    pub const RAY_RECON: Self = Self(1 << 3);
+    pub const DENSITY_SCALE: Self = Self(1 << 4);
+    pub const REFLEX: Self = Self(1 << 5);
+    pub const FIRST_BOOT_OR_PRESET: Self = Self(1 << 6);
+    pub const LAUNCHER_BUDGETS: Self = Self(1 << 7);
+    pub const LAUNCHER_DLSS_PRESET: Self = Self(1 << 8);
+    pub const LAUNCHER_SUBRENDER: Self = Self(1 << 9);
+    pub const LAUNCHER_VSYNC: Self = Self(1 << 10);
+    pub const LAUNCHER_TEARING: Self = Self(1 << 11);
+    pub const LAUNCHER_ASYNC: Self = Self(1 << 12);
+    pub const LAUNCHER_BANNER: Self = Self(1 << 13);
+    pub const LAUNCHER_WEATHER: Self = Self(1 << 14);
+    pub const LAUNCHER_DS_TRIGGERS: Self = Self(1 << 15);
+    pub const LAUNCHER_PERF: Self = Self(1 << 16);
+    pub const LAUNCHER_MFG: Self = Self(1 << 17);
+    pub const CULL_HAIR_FUR_DEFAULTS: Self = Self(1 << 18);
+    pub const ALL: Self = Self(0x0007_FFFF);
+
+    #[inline]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.0 = 0;
     }
 }
 
@@ -3141,6 +3418,9 @@ pub struct BoostConfig {
     pub vodka_draw_scale_pct: u32,
     pub vodka_crowd_density_pct: u32,
     pub vodka_traffic_density_pct: u32,
+    /// Runtime-only dirty bitmask of VODKA groups explicitly changed in M0.
+    /// Never serialized to `M0Config.ini`.
+    pub vodka_sync_mask: VodkaSyncMask,
 }
 
 /// VODKA `upscaler_sharpener` selection (`rcas` clean anti-ringing vs `cas` micro-contrast).
@@ -3289,7 +3569,7 @@ impl BoostConfig {
             display_mode: DisplayModeOpt::Borderless,
             borderless_flip: BorderlessFlipMode::Auto,
             no_tearing: false,
-            hdr_enabled: false,
+            hdr_enabled: hw.windows_hdr_active,
             stretch_aspect: false,
             prompts_mode: PromptsModeOpt::Auto,
             mouse_camera: MouseCameraMode::AutoDirect,
@@ -3342,9 +3622,11 @@ impl BoostConfig {
             vodka_draw_scale_pct: 100,
             vodka_crowd_density_pct: 100,
             vodka_traffic_density_pct: 100,
+            vodka_sync_mask: VodkaSyncMask::NONE,
         };
         cfg.enforce_reflex2_mutual_exclusion(hw);
         cfg.sanitize_guardrails();
+        cfg.vodka_sync_mask = VodkaSyncMask::NONE;
         cfg
     }
 
@@ -3471,6 +3753,7 @@ impl BoostConfig {
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
         self.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
+        self.vodka_sync_mask = VodkaSyncMask::FIRST_BOOT_OR_PRESET;
         self.enforce_reflex2_mutual_exclusion(hw);
         self.sanitize_guardrails();
     }
@@ -3484,11 +3767,22 @@ impl BoostConfig {
             self.mfg_unlocker = true;
         }
         self.f10_picture_target = hw.recommended_f10_target_for_cfg(self);
+        self.vodka_sync_mask = VodkaSyncMask::ALL;
         // Never allow built-in DLSS 5 FG to stack on top of Larp native F10 Frame Gen!
         if self.f10_picture_target.enables_larp_fg() {
             self.dlss5_fg_mult = 0;
         }
         self.sanitize_guardrails();
+    }
+
+    #[inline]
+    pub fn mark_vodka_sync(&mut self, mask: VodkaSyncMask) {
+        self.vodka_sync_mask.insert(mask);
+    }
+
+    #[inline]
+    pub fn clear_vodka_sync(&mut self) {
+        self.vodka_sync_mask.clear();
     }
 
     pub fn mark_custom_tweak(&mut self) {
@@ -3681,16 +3975,24 @@ impl BoostConfig {
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxFpsSeriesS => {
-                self.f10_picture_target = if hw.vram_mb == 0 || hw.vram_mb >= 12_000 {
-                    F10PictureTarget::SeriesS1440Quality2xFg
+                let res = hw.display_res_tier();
+                let low_hz = hw.is_low_refresh_panel();
+                self.f10_picture_target = if res == 1080 || (hw.vram_mb > 0 && hw.vram_mb < 11_500)
+                {
+                    if low_hz {
+                        F10PictureTarget::SeriesS1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesS1080Quality2xFg
+                    }
+                } else if low_hz {
+                    F10PictureTarget::SeriesS1440NoFg
                 } else {
-                    F10PictureTarget::SeriesS1080Quality2xFg
+                    F10PictureTarget::SeriesS1440Quality2xFg
                 };
                 self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 // Zero-copy native upscaler sharpening + RS Motion-Adaptive RCAS gives maximum FPS!
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
-                self.dlss_preset = DlssPresetMode::ModelK;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 85;
@@ -3699,11 +4001,29 @@ impl BoostConfig {
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::SeriesXBalanced => {
-                self.f10_picture_target = F10PictureTarget::SeriesX1440Quality2xFg;
+                let res = hw.display_res_tier();
+                let low_hz = hw.is_low_refresh_panel();
+                self.f10_picture_target = if res == 1080 || (hw.vram_mb > 0 && hw.vram_mb < 10_500)
+                {
+                    if low_hz {
+                        F10PictureTarget::SeriesX1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1080Quality2xFg
+                    }
+                } else if res == 2160 && (hw.vram_mb == 0 || hw.vram_mb >= 14_500) {
+                    if low_hz {
+                        F10PictureTarget::SeriesX4kNoFg
+                    } else {
+                        F10PictureTarget::SeriesX4kQuality3xFg
+                    }
+                } else if low_hz {
+                    F10PictureTarget::SeriesX1440NoFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                };
                 self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
-                self.dlss_preset = DlssPresetMode::ModelK;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
@@ -3745,7 +4065,6 @@ impl BoostConfig {
                 // RS Motion-Adaptive RCAS + DLSS Preset M deliver max FPS and crisp pans!
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
-                self.dlss_preset = DlssPresetMode::ModelK;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
@@ -3754,7 +4073,31 @@ impl BoostConfig {
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxVisualsRt => {
-                self.f10_picture_target = F10PictureTarget::SeriesX4kQuality3xFg;
+                let res = hw.display_res_tier();
+                let low_hz = hw.is_low_refresh_panel();
+                self.f10_picture_target = if hw.vram_mb > 0 && hw.vram_mb < 10_500 {
+                    if low_hz {
+                        F10PictureTarget::SeriesS1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesS1080Quality2xFg
+                    }
+                } else if res == 1080 {
+                    if low_hz {
+                        F10PictureTarget::SeriesX1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1080Quality2xFg
+                    }
+                } else if res == 2160 && (hw.vram_mb == 0 || hw.vram_mb >= 14_500) {
+                    if low_hz {
+                        F10PictureTarget::SeriesX4kNoFg
+                    } else {
+                        F10PictureTarget::SeriesX4kQuality3xFg
+                    }
+                } else if low_hz {
+                    F10PictureTarget::SeriesX1440NoFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                };
                 self.stream_budget_mb = hw.recommended_stream_budget_mb();
                 self.alias_share = hw.recommended_alias_share();
                 self.kept_mips_mb = hw.recommended_kept_mips_mb();
@@ -3766,7 +4109,6 @@ impl BoostConfig {
                     NeuralClarityMode::Cinematic
                 };
                 self.rs_anti_blur = true;
-                self.dlss_preset = DlssPresetMode::ModelK;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
@@ -3775,7 +4117,11 @@ impl BoostConfig {
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::LowVramSafe => {
-                self.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
+                self.f10_picture_target = if hw.is_low_refresh_panel() {
+                    F10PictureTarget::SeriesS1080NoFg
+                } else {
+                    F10PictureTarget::SeriesS1080Quality2xFg
+                };
                 self.auto_vram_tuning = false;
                 self.stream_budget_mb = 2500;
                 self.alias_share = AliasShareMode::Shared;
@@ -3792,7 +4138,15 @@ impl BoostConfig {
             SmartPreset::Dlss5Neural => {
                 // NVIDIA-only NeuralScreen DLSS 5 preset: disables F10 Frame Gen, Reflex 2,
                 // MFG Unlocker, and extra post-processing/compute tweaks so DLSS 5 runs cleanly.
-                self.f10_picture_target = F10PictureTarget::SeriesX1440Dlss5NoFg;
+                let res = hw.display_res_tier();
+                self.f10_picture_target = if res == 1080 || (hw.vram_mb > 0 && hw.vram_mb < 10_500)
+                {
+                    F10PictureTarget::SeriesX1080Dlss5NoFg
+                } else if res == 2160 && (hw.vram_mb == 0 || hw.vram_mb >= 19_500) {
+                    F10PictureTarget::SeriesX4kDlss5NoFg
+                } else {
+                    F10PictureTarget::SeriesX1440Dlss5NoFg
+                };
                 self.dlss5_enabled = true;
                 self.dlss5_capture_mode = Dlss5CaptureMode::DdaDisplay;
                 self.dlss5_fg_mult = if hw.supports_dlss_fg() && (hw.vram_mb == 0 || hw.vram_mb >= 12_000) {
@@ -3925,6 +4279,11 @@ impl BoostConfig {
         }
         self.enforce_reflex2_mutual_exclusion(hw);
         self.active_profile = ActiveProfile::Template(preset);
+        self.vodka_sync_mask = if preset == SmartPreset::SmartBalanced {
+            VodkaSyncMask::FIRST_BOOT_OR_PRESET
+        } else {
+            VodkaSyncMask::ALL
+        };
         self.sanitize_guardrails();
     }
 
@@ -4335,6 +4694,7 @@ impl BoostConfig {
 
         cfg.enforce_reflex2_mutual_exclusion(hw);
         cfg.sanitize_guardrails();
+        cfg.vodka_sync_mask = VodkaSyncMask::NONE;
         cfg
     }
 
@@ -5568,6 +5928,108 @@ mod tests {
         let migrated = BoostConfig::load(&mig_dir, &hw_5060);
         assert!(!migrated.reflex_sleep);
         assert_eq!(migrated.reflex_mode, ReflexMode::Reflex1);
+        assert_eq!(migrated.vodka_sync_mask, VodkaSyncMask::NONE);
+
+        // VodkaSyncMask transitions: for_hardware/load -> NONE; apply_hardware_auto_tune / SmartBalanced -> FIRST_BOOT_OR_PRESET; concrete preset -> ALL.
+        let mut mask_cfg = BoostConfig::for_hardware(&hw_5060);
+        assert_eq!(mask_cfg.vodka_sync_mask, VodkaSyncMask::NONE);
+        mask_cfg.apply_hardware_auto_tune(&hw_5060);
+        assert_eq!(mask_cfg.vodka_sync_mask, VodkaSyncMask::FIRST_BOOT_OR_PRESET);
+        assert!(!mask_cfg.vodka_sync_mask.contains(VodkaSyncMask::ALL));
+        mask_cfg.clear_vodka_sync();
+        mask_cfg.mark_vodka_sync(VodkaSyncMask::SHARPENING.union(VodkaSyncMask::REFLEX));
+        assert!(mask_cfg.vodka_sync_mask.contains(VodkaSyncMask::SHARPENING));
+        assert!(mask_cfg.vodka_sync_mask.contains(VodkaSyncMask::REFLEX));
+        assert!(!mask_cfg.vodka_sync_mask.contains(VodkaSyncMask::ALL));
+        assert!(!mask_cfg.vodka_sync_mask.contains(VodkaSyncMask::ANTI_BLUR));
+        mask_cfg.apply_preset(SmartPreset::Dlss5Neural, &hw_5060);
+        assert_eq!(mask_cfg.vodka_sync_mask, VodkaSyncMask::ALL);
+        mask_cfg.apply_preset(SmartPreset::SmartBalanced, &hw_5060);
+        assert_eq!(mask_cfg.vodka_sync_mask, VodkaSyncMask::FIRST_BOOT_OR_PRESET);
+        mask_cfg.clear_vodka_sync();
+        assert_eq!(mask_cfg.vodka_sync_mask, VodkaSyncMask::NONE);
         let _ = std::fs::remove_dir_all(&mig_dir);
+    }
+
+    #[test]
+    fn monitor_resolution_hz_and_hdr_drive_f10_presets_and_config() {
+        let make_hw = |w: u32, h: u32, hz: u32, vram: u32, hdr_on: bool| -> HardwareProfile {
+            let mut hw = HardwareProfile {
+                logical_cpus: 16,
+                total_ram_mb: 32_768,
+                display_w: w,
+                display_h: h,
+                display_hz: hz,
+                windows_hdr_active: hdr_on,
+                hdr_supported: hdr_on,
+                ..HardwareProfile::default()
+            };
+            hw.update_gpu_full(DxgiGpuInfo {
+                name: "NVIDIA GeForce RTX 5060 Ti".into(),
+                vendor_id: 0x10DE,
+                device_id: 0x2D04,
+                vram_mb: vram,
+            });
+            hw
+        };
+
+        // 1. High16G (RTX 5060 Ti 16 GB) scales across 1080p, 1440p, and 4K displays:
+        let hw_1080 = make_hw(1920, 1080, 144, 16_384, false);
+        let hw_1200 = make_hw(1920, 1200, 165, 16_384, false);
+        let hw_1440 = make_hw(2560, 1440, 144, 16_384, false);
+        let hw_4k = make_hw(3840, 2160, 144, 16_384, false);
+        assert_eq!(hw_1080.recommended_f10_target(), F10PictureTarget::SeriesX1080Quality2xFg);
+        assert_eq!(hw_1200.recommended_f10_target(), F10PictureTarget::SeriesX1080Quality2xFg);
+        assert_eq!(hw_1440.recommended_f10_target(), F10PictureTarget::SeriesX1440Quality2xFg);
+        assert_eq!(hw_4k.recommended_f10_target(), F10PictureTarget::SeriesX4kQuality3xFg);
+
+        // Named presets scale with monitor resolution instead of hardcoding 1440p/4K:
+        let mut c1080 = BoostConfig::for_hardware(&hw_1080);
+        c1080.apply_preset(SmartPreset::SeriesXBalanced, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesX1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::MaxFpsSeriesS, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesS1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::MaxVisualsRt, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesX1080Quality2xFg);
+        c1080.apply_preset(SmartPreset::Dlss5Neural, &hw_1080);
+        assert_eq!(c1080.f10_picture_target, F10PictureTarget::SeriesX1080Dlss5NoFg);
+
+        let mut c4k_16g = BoostConfig::for_hardware(&hw_4k);
+        c4k_16g.apply_preset(SmartPreset::SeriesXBalanced, &hw_4k);
+        assert_eq!(c4k_16g.f10_picture_target, F10PictureTarget::SeriesX4kQuality3xFg);
+        c4k_16g.apply_preset(SmartPreset::MaxVisualsRt, &hw_4k);
+        assert_eq!(c4k_16g.f10_picture_target, F10PictureTarget::SeriesX4kQuality3xFg);
+        // On 16 GB cards, Dlss5Neural holds 1440p for headroom rather than overflowing at 4K:
+        c4k_16g.apply_preset(SmartPreset::Dlss5Neural, &hw_4k);
+        assert_eq!(c4k_16g.f10_picture_target, F10PictureTarget::SeriesX1440Dlss5NoFg);
+
+        // 2. Ultra20GPlus (RTX 4090 / 24 GB) clamps 1080p down to 1080p and unlocks 4K DLSS5:
+        let hw_4090_1080 = make_hw(1920, 1080, 144, 24_576, false);
+        let hw_4090_4k = make_hw(3840, 2160, 144, 24_576, true);
+        assert_eq!(
+            hw_4090_1080.recommended_f10_target(),
+            F10PictureTarget::SeriesX1080Quality2xFg
+        );
+        let mut c4090 = BoostConfig::for_hardware(&hw_4090_4k);
+        assert!(c4090.hdr_enabled, "Windows HDR active must auto-enable Native HDR10");
+        c4090.apply_preset(SmartPreset::Dlss5Neural, &hw_4090_4k);
+        assert_eq!(c4090.f10_picture_target, F10PictureTarget::SeriesX4kDlss5NoFg);
+
+        // 3. Low refresh rate panel (<= 75 Hz) disables pointless Frame Gen on Auto-Optimize & Presets:
+        let hw_1440_60 = make_hw(2560, 1440, 60, 16_384, false);
+        let cfg_60 = BoostConfig::for_hardware(&hw_1440_60);
+        assert!(!cfg_60.hdr_enabled);
+        let rec_60 = hw_1440_60.recommended_f10_target_for_console(&cfg_60, "series-x");
+        assert_eq!(rec_60, F10PictureTarget::SeriesX1440NoFg);
+        assert!(!rec_60.enables_larp_fg());
+        assert_eq!(rec_60.expected_larp_fg_mult(&cfg_60, &hw_1440_60), None);
+
+        let mut c60 = BoostConfig::for_hardware(&hw_1440_60);
+        c60.apply_preset(SmartPreset::SeriesXBalanced, &hw_1440_60);
+        assert_eq!(c60.f10_picture_target, F10PictureTarget::SeriesX1440NoFg);
+        c60.apply_preset(SmartPreset::MaxFpsSeriesS, &hw_1440_60);
+        assert_eq!(c60.f10_picture_target, F10PictureTarget::SeriesS1440NoFg);
+        c60.apply_preset(SmartPreset::MaxVisualsRt, &hw_1440_60);
+        assert_eq!(c60.f10_picture_target, F10PictureTarget::SeriesX1440NoFg);
     }
 }

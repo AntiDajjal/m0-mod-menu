@@ -7950,7 +7950,9 @@ pub fn execute_trainer_action(
         ToggleKeepCutsceneMasks => {
             let on = !eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS);
             eng::set_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS, on);
-            if !on {
+            if on {
+                eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc: false });
+            } else {
                 eng::protag_swap::invalidate_unswapped_headgear_cats(&[]);
             }
             let snap = eng::protag_swap::status_snapshot();

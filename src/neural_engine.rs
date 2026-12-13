@@ -726,6 +726,9 @@ pub struct NeuralEngineSnapshot {
 // ---------------------------------------------------------------------------
 
 static TARGET_HWND: AtomicUsize = AtomicUsize::new(0);
+static BOOT_RENDER_READY: AtomicBool = AtomicBool::new(false);
+static DEFERRED_START_ARMED: AtomicBool = AtomicBool::new(false);
+static BOOT_RENDER_GATE: OnceLock<Mutex<BootRenderGate>> = OnceLock::new();
 static SWAPCHAIN_IS_HDR: AtomicBool = AtomicBool::new(false);
 static GPU_NEEDS_ARCH_SPOOF: AtomicBool = AtomicBool::new(false);
 static GPU_NON_NVIDIA: AtomicBool = AtomicBool::new(false);
@@ -1015,8 +1018,77 @@ pub fn snapshot() -> NeuralEngineSnapshot {
     }
 }
 
-pub fn start(cfg: &BoostConfig) {
-    update_config(cfg);
+/// Gates external DLSS 5 worker startup until `SwapChain::Present()` passes any cold PSO warmup
+/// stalls and the focused `Americas` window renders steady frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BootRenderGate {
+    first_present_ms: u64,
+    last_present_ms: u64,
+    last_stall_ms: u64,
+    steady_frames: u32,
+    ready: bool,
+}
+
+impl BootRenderGate {
+    pub const MIN_ELAPSED_MS: u64 = 4_000;
+    pub const STALL_GAP_MS: u64 = 400;
+    pub const STALL_COOLDOWN_MS: u64 = 2_000;
+    pub const MIN_STEADY_FRAMES: u32 = 60;
+
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.ready
+    }
+
+    pub fn observe_present(
+        &mut self,
+        now_ms: u64,
+        hwnd_visible_and_focused: bool,
+        menu_open: bool,
+    ) -> bool {
+        if self.ready {
+            return true;
+        }
+        if menu_open {
+            self.ready = true;
+            return true;
+        }
+        if self.first_present_ms == 0 {
+            self.first_present_ms = now_ms;
+            self.last_present_ms = now_ms;
+            self.last_stall_ms = now_ms;
+            return false;
+        }
+        let dt = now_ms.saturating_sub(self.last_present_ms);
+        self.last_present_ms = now_ms;
+        if dt > Self::STALL_GAP_MS {
+            self.last_stall_ms = now_ms;
+            self.steady_frames = 0;
+            return false;
+        }
+        if !hwnd_visible_and_focused {
+            self.steady_frames = self.steady_frames.min(10);
+            return false;
+        }
+        self.steady_frames = self.steady_frames.saturating_add(1);
+        let elapsed_ok = now_ms.saturating_sub(self.first_present_ms) >= Self::MIN_ELAPSED_MS;
+        let cooldown_ok = now_ms.saturating_sub(self.last_stall_ms) >= Self::STALL_COOLDOWN_MS;
+        if elapsed_ok && cooldown_ok && self.steady_frames >= Self::MIN_STEADY_FRAMES {
+            self.ready = true;
+        }
+        self.ready
+    }
+}
+
+#[inline]
+pub fn is_boot_render_ready() -> bool {
+    BOOT_RENDER_READY.load(Ordering::Acquire)
+}
+
+fn ensure_supervisor_started() {
     #[cfg(windows)]
     {
         if !crate::injector::is_larp_process() {
@@ -1029,6 +1101,52 @@ pub fn start(cfg: &BoostConfig) {
                 .spawn(supervisor_loop);
         }
     }
+}
+
+/// Defers spawning `nvngx.dll --live` until `Present` sees steady focused rendering past the
+/// initial cold-boot pipeline hold so DLSS 5 never overlays a blank startup boot window.
+pub fn arm_deferred_start(cfg: &BoostConfig) {
+    update_config(cfg);
+    if !crate::injector::is_larp_process() {
+        return;
+    }
+    DEFERRED_START_ARMED.store(true, Ordering::Release);
+    if BOOT_RENDER_READY.load(Ordering::Acquire) {
+        ensure_supervisor_started();
+    } else if cfg.dlss5_enabled {
+        ENGINE_PHASE.store(EnginePhase::WaitingWindow as u32, Ordering::Release);
+        set_status_text("Waiting for game boot & Americas focus...");
+    }
+}
+
+pub fn step_boot_render_gate(now_ms: u64, hwnd_visible_and_focused: bool, menu_open: bool) {
+    if BOOT_RENDER_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let gate = BOOT_RENDER_GATE.get_or_init(|| Mutex::new(BootRenderGate::new()));
+    let became_ready = if let Ok(mut g) = gate.lock() {
+        g.observe_present(now_ms, hwnd_visible_and_focused, menu_open)
+    } else {
+        false
+    };
+    if became_ready {
+        BOOT_RENDER_READY.store(true, Ordering::Release);
+        if DEFERRED_START_ARMED.load(Ordering::Acquire) {
+            ensure_supervisor_started();
+        }
+    }
+}
+
+pub fn mark_boot_ready_and_start(cfg: &BoostConfig) {
+    BOOT_RENDER_READY.store(true, Ordering::Release);
+    start(cfg);
+}
+
+pub fn start(cfg: &BoostConfig) {
+    update_config(cfg);
+    BOOT_RENDER_READY.store(true, Ordering::Release);
+    DEFERRED_START_ARMED.store(true, Ordering::Release);
+    ensure_supervisor_started();
 }
 
 pub fn update_config(cfg: &BoostConfig) {
@@ -3011,30 +3129,41 @@ mod win_impl {
                 }
             };
 
-            if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
-                crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
-                if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
-                    wgc_fallback_to_dda = true;
+            let (init_fg_ok, init_minimized) =
+                is_larp_foreground_and_visible(hwnd, sess.child.pid());
+            if init_fg_ok && !init_minimized {
+                if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
+                    crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
+                    if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
+                        wgc_fallback_to_dda = true;
+                    }
+                    sess.close_gracefully();
+                    clear_live_metrics(EnginePhase::Error);
+                    set_status_text(err);
+                    backoff_until = Some(Instant::now() + Duration::from_secs(5));
+                    continue;
                 }
-                sess.close_gracefully();
-                clear_live_metrics(EnginePhase::Error);
-                set_status_text(err);
-                backoff_until = Some(Instant::now() + Duration::from_secs(5));
-                continue;
-            }
-            if desired.capture_mode == Dlss5CaptureMode::DdaDisplay && !sess.using_dda {
-                dda_fallback_to_wgc = true;
+                if desired.capture_mode == Dlss5CaptureMode::DdaDisplay && !sess.using_dda {
+                    dda_fallback_to_wgc = true;
+                }
+                let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
+                ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
+                RUNTIME_ACTIVE_FOR_CLARITY.store(desired.pause_clarity, Ordering::Release);
+                set_status_text(format!(
+                    "Active {}x{} -> work {}x{} ({} + NVOFA)",
+                    sess.full_w, sess.full_h, sess.work_w, sess.work_h, cap_tag
+                ));
+            } else {
+                crate::config::append_boost_log(
+                    "[DLSS5] Worker initialized; waiting for focused Americas window before opening overlay/capture",
+                );
+                ENGINE_PHASE.store(EnginePhase::PausedAltTab as u32, Ordering::Release);
+                RUNTIME_ACTIVE_FOR_CLARITY.store(false, Ordering::Release);
+                set_status_text("Waiting for Americas window focus...");
             }
 
             let sess_started_at = Instant::now();
             let mut last_overlay_opened_at = Instant::now();
-            let cap_tag = if sess.using_dda { "DDA 10-bit" } else { "WGC" };
-            ENGINE_PHASE.store(EnginePhase::Active as u32, Ordering::Release);
-            RUNTIME_ACTIVE_FOR_CLARITY.store(desired.pause_clarity, Ordering::Release);
-            set_status_text(format!(
-                "Active {}x{} -> work {}x{} ({} + NVOFA)",
-                sess.full_w, sess.full_h, sess.work_w, sess.work_h, cap_tag
-            ));
 
             let mut pacer = FramePacer::new();
             let _mm_timer_guard = MmTimer1msGuard::acquire();
@@ -3178,13 +3307,17 @@ mod win_impl {
                     std::thread::sleep(Duration::from_millis(60));
                     continue;
                 } else if !fg_ok {
-                    if last_overlay_opened_at.elapsed()
-                        < Duration::from_millis(OVERLAY_POST_OPEN_GRACE_MS)
+                    let hold_unopened = !sess.overlay_open && !sess.capture_active;
+                    if !hold_unopened
+                        && last_overlay_opened_at.elapsed()
+                            < Duration::from_millis(OVERLAY_POST_OPEN_GRACE_MS)
                     {
                         unfocused_since = None;
                     } else {
                         let since = *unfocused_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_millis(OVERLAY_UNFOCUSED_SUSPEND_MS) {
+                        if hold_unopened
+                            || since.elapsed() >= Duration::from_millis(OVERLAY_UNFOCUSED_SUSPEND_MS)
+                        {
                             DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                             if sess.overlay_open || sess.capture_active {
                                 sess.suspend_for_idle();
@@ -3194,7 +3327,11 @@ mod win_impl {
                             NR_FPS_X10.store(0, Ordering::Relaxed);
                             FG_FPS_X10.store(0, Ordering::Relaxed);
                             LOW_BASE_FPS_FOR_FG.store(false, Ordering::Relaxed);
-                            set_status_text("Alt-Tabbed (Paused — 0% GPU, instant resume)");
+                            set_status_text(if hold_unopened {
+                                "Waiting for Americas window focus..."
+                            } else {
+                                "Alt-Tabbed (Paused — 0% GPU, instant resume)"
+                            });
                             std::thread::sleep(Duration::from_millis(60));
                             continue;
                         }
@@ -3766,5 +3903,42 @@ mod tests {
 
         let hdr_boot = p3.build_header(VIDEO_MAGIC_EXT, 1536, 864, 2560, 1440, 10);
         assert_eq!({ hdr_boot.frame_count }, 0);
+    }
+
+    #[test]
+    fn boot_render_gate_waits_for_cold_pso_stalls_and_window_focus() {
+        let mut gate = BootRenderGate::new();
+        assert!(!gate.observe_present(1_000, true, false));
+
+        // Simulate 42s cold PSO warmup with multi-second stalls (`dt = 1200ms`).
+        for i in 1..=20u64 {
+            assert!(!gate.observe_present(1_000 + i * 1_200, false, false));
+        }
+
+        // Terminal holds focus even after stalls stop: must stay gated (`!ready`).
+        let mut t = 30_000u64;
+        for _ in 0..90 {
+            t += 33;
+            assert!(!gate.observe_present(t, false, false));
+        }
+
+        // Once Americas gains focus cleanly for 60 consecutive steady frames (>2s stall-free), unlock!
+        let mut unlocked_at = None;
+        for frame in 1..=70u32 {
+            t += 16;
+            if gate.observe_present(t, true, false) {
+                unlocked_at = Some(frame);
+                break;
+            }
+        }
+        assert!(
+            unlocked_at.is_some_and(|f| f >= 50),
+            "expected steady focused frames to unlock gate after cooldown, got {unlocked_at:?}"
+        );
+        assert!(gate.is_ready());
+
+        // Opening M0 menu unlocks immediately when the user interacts live.
+        let mut menu_gate = BootRenderGate::new();
+        assert!(menu_gate.observe_present(500, false, true));
     }
 }

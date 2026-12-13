@@ -1,4 +1,4 @@
-//! Menyoo-DX12-inspired menu state machine for `larp-boost-dx12` (`v2.0.0`).
+//! Menyoo-DX12-inspired menu state machine for `larp-boost-dx12` (`v2.0.1`).
 //!
 //! 100% tailored to Larp (`larp.exe`, `options.ini`, `data\7952987A\settings.ini`,
 //! `series-x.cmd` / `series-s.cmd`, `fix-nvidia-heap.cmd`, `larp zip-logs`, and live F10 sync).
@@ -845,9 +845,13 @@ impl BoostMenuState {
         if !self.pending_first_boot_tune && !gpu_changed {
             return false;
         }
+        let was_first_boot = self.pending_first_boot_tune;
         self.pending_first_boot_tune = false;
         let hw_clone = self.hw.clone();
         self.cfg.apply_hardware_auto_tune(&hw_clone);
+        if was_first_boot && self.hw.windows_hdr_active {
+            self.cfg.hdr_enabled = true;
+        }
         let open_name = vk_display_name(self.cfg.open_vk);
         let trainer_name = vk_display_name(self.cfg.trainer_vk);
         if self.cfg.auto_open_banner_toast {
@@ -1582,7 +1586,11 @@ impl BoostMenuState {
             governor::update_config(&self.cfg);
         }
         if wake_dlss5 {
-            neural_engine::update_config(&self.cfg);
+            if self.cfg.dlss5_enabled {
+                neural_engine::mark_boot_ready_and_start(&self.cfg);
+            } else {
+                neural_engine::update_config(&self.cfg);
+            }
         }
         self.rebuild_items();
         self.dirty_ui = true;
@@ -1744,7 +1752,11 @@ impl BoostMenuState {
         self.cfg.apply_preset(next_preset, &self.hw);
         self.restart_needed = true;
         governor::update_config(&self.cfg);
-        neural_engine::update_config(&self.cfg);
+        if self.cfg.dlss5_enabled {
+            neural_engine::mark_boot_ready_and_start(&self.cfg);
+        } else {
+            neural_engine::update_config(&self.cfg);
+        }
         self.rebuild_items();
         self.push_toast(
             format!(
@@ -1753,7 +1765,9 @@ impl BoostMenuState {
             ),
             true,
         );
-        DeferredIo::SaveAndSyncOptionsSilent(self.cfg.clone(), self.hw.clone())
+        let io = DeferredIo::SaveAndSyncOptionsSilent(self.cfg.clone(), self.hw.clone());
+        self.cfg.clear_vodka_sync();
+        io
     }
 
     pub fn activate(&mut self, delta: i32) -> DeferredIo {
@@ -1911,6 +1925,10 @@ impl BoostMenuState {
                     if on && (self.hw.vram_mb == 0 || self.hw.vram_mb <= 18_432) {
                         self.cfg.vodka_ray_reconstruction = false;
                         self.cfg.vodka_async_compute = false;
+                        self.cfg.mark_vodka_sync(
+                            crate::config::VodkaSyncMask::RAY_RECON
+                                .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                        );
                         sync_vodka_settings = true;
                     }
                     let restart_env_needed = on
@@ -1961,6 +1979,10 @@ impl BoostMenuState {
                 self.cfg.dlss5_pause_clarity = true;
                 self.cfg.vodka_ray_reconstruction = false;
                 self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
                 sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
@@ -2005,6 +2027,10 @@ impl BoostMenuState {
                 self.cfg.dlss5_pause_clarity = true;
                 self.cfg.vodka_ray_reconstruction = false;
                 self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
                 sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
@@ -2041,6 +2067,10 @@ impl BoostMenuState {
                 self.cfg.dlss5_pause_clarity = true;
                 self.cfg.vodka_ray_reconstruction = false;
                 self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
                 sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
@@ -2073,6 +2103,10 @@ impl BoostMenuState {
                 self.cfg.dlss5_pause_clarity = true;
                 self.cfg.vodka_ray_reconstruction = false;
                 self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
                 sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
@@ -2112,6 +2146,10 @@ impl BoostMenuState {
                 self.cfg.dlss5_skin_protection = true;
                 self.cfg.vodka_ray_reconstruction = false;
                 self.cfg.vodka_async_compute = false;
+                self.cfg.mark_vodka_sync(
+                    crate::config::VodkaSyncMask::RAY_RECON
+                        .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                );
                 wake_dlss5 = true;
                 sync_vodka_settings = true;
                 save_auto = true;
@@ -2300,6 +2338,10 @@ impl BoostMenuState {
                         if self.hw.vram_mb == 0 || self.hw.vram_mb <= 18_432 {
                             self.cfg.vodka_ray_reconstruction = false;
                             self.cfg.vodka_async_compute = false;
+                            self.cfg.mark_vodka_sync(
+                                crate::config::VodkaSyncMask::RAY_RECON
+                                    .union(crate::config::VodkaSyncMask::LAUNCHER_ASYNC),
+                            );
                             sync_vodka_settings = true;
                             let target_scale = self.hw.recommended_dlss5_work_scale_pct().min(75);
                             if self.cfg.dlss5_work_scale_pct > target_scale {
@@ -2586,6 +2628,8 @@ impl BoostMenuState {
             }
             ItemAction::ToggleWeatherFix => {
                 self.cfg.weather_fix = !self.cfg.weather_fix;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_WEATHER);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2620,6 +2664,8 @@ impl BoostMenuState {
             ItemAction::CycleSubrenderWorkers => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.subrender_workers = self.cfg.subrender_workers.next(d);
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_SUBRENDER);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2661,6 +2707,8 @@ impl BoostMenuState {
                     .unwrap_or(1) as i32;
                 self.cfg.dstorage_cache_gb =
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BUDGETS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2668,6 +2716,8 @@ impl BoostMenuState {
             // --- VRAM & RT ---
             ItemAction::ToggleAutoVram => {
                 self.cfg.auto_vram_tuning = !self.cfg.auto_vram_tuning;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BUDGETS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2680,6 +2730,8 @@ impl BoostMenuState {
                     .unwrap_or(0) as i32;
                 self.cfg.stream_budget_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
                 self.cfg.auto_vram_tuning = false;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BUDGETS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2691,6 +2743,8 @@ impl BoostMenuState {
                     .position(|&v| v == self.cfg.card_budget_mb)
                     .unwrap_or(0) as i32;
                 self.cfg.card_budget_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BUDGETS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2710,6 +2764,8 @@ impl BoostMenuState {
                     .unwrap_or(0) as i32;
                 self.cfg.kept_mips_mb = vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
                 self.cfg.auto_vram_tuning = false;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BUDGETS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2749,11 +2805,15 @@ impl BoostMenuState {
             ItemAction::CycleNeuralClarity => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.neural_clarity = self.cfg.neural_clarity.next(d);
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::SHARPENING);
                 custom_tweaked = true;
                 save_auto = true;
             }
             ItemAction::ToggleRsAntiBlur => {
                 self.cfg.rs_anti_blur = !self.cfg.rs_anti_blur;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::ANTI_BLUR);
                 custom_tweaked = true;
                 save_auto = true;
                 let on = self.cfg.rs_anti_blur;
@@ -2784,6 +2844,8 @@ impl BoostMenuState {
                 self.cfg.picture.apply_preset(next);
                 if next == crate::config::PicturePreset::CrispNoBlur {
                     self.cfg.rs_anti_blur = true;
+                    self.cfg
+                        .mark_vodka_sync(crate::config::VodkaSyncMask::ANTI_BLUR);
                 }
                 self.push_toast(format!("Picture Preset: {}", next.name()), true);
                 save_auto = true;
@@ -2797,6 +2859,8 @@ impl BoostMenuState {
                     .apply_preset(crate::config::PicturePreset::CrispNoBlur);
                 self.cfg.rs_anti_blur = true;
                 self.cfg.rs_motion_sharpness_pct = 55;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::ANTI_BLUR);
                 self.push_toast(
                     "No Blur + Sharp APPLIED (RCAS 60% + Clarity 45% + De-Haze 20% + Anti-Vignette)!",
                     true,
@@ -2943,6 +3007,8 @@ impl BoostMenuState {
                 }
                 self.cfg.picture = crate::config::PictureSettings::default();
                 self.cfg.neural_clarity = crate::config::NeuralClarityMode::Off;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::SHARPENING);
                 self.push_toast("Picture Settings reset to Vanilla (0.00ms GPU overhead)", true);
                 save_auto = true;
             }
@@ -2952,6 +3018,8 @@ impl BoostMenuState {
             ItemAction::CycleDlssPreset => {
                 let d = if delta == 0 { 1 } else { delta };
                 self.cfg.dlss_preset = self.cfg.dlss_preset.next(d);
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_DLSS_PRESET);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -2985,6 +3053,7 @@ impl BoostMenuState {
                         && self.cfg.reflex_mode
                             == crate::config::ReflexMode::Reflex2FrameWarp,
                 );
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
@@ -3004,30 +3073,40 @@ impl BoostMenuState {
             }
             ItemAction::ToggleVodkaRayReconstruction => {
                 self.cfg.vodka_ray_reconstruction = !self.cfg.vodka_ray_reconstruction;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::RAY_RECON);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
             }
             ItemAction::CycleVodkaSharpener => {
                 self.cfg.vodka_sharpener = self.cfg.vodka_sharpener.next();
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::SHARPENER);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
             }
             ItemAction::ToggleVodkaAsyncCompute => {
                 self.cfg.vodka_async_compute = !self.cfg.vodka_async_compute;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_ASYNC);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
             }
             ItemAction::ToggleVodkaVsync => {
                 self.cfg.vodka_vsync = !self.cfg.vodka_vsync;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_VSYNC);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
             }
             ItemAction::ToggleVodkaHidePipelineBanner => {
                 self.cfg.vodka_hide_pipeline_banner = !self.cfg.vodka_hide_pipeline_banner;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_BANNER);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
@@ -3043,6 +3122,8 @@ impl BoostMenuState {
                     .unwrap_or(vals.len() - 1) as i32;
                 self.cfg.vodka_draw_scale_pct =
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::DENSITY_SCALE);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
@@ -3058,6 +3139,8 @@ impl BoostMenuState {
                     .unwrap_or(vals.len() - 1) as i32;
                 self.cfg.vodka_crowd_density_pct =
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::DENSITY_SCALE);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
@@ -3073,6 +3156,8 @@ impl BoostMenuState {
                     .unwrap_or(vals.len() - 1) as i32;
                 self.cfg.vodka_traffic_density_pct =
                     vals[(pos + d).rem_euclid(vals.len() as i32) as usize];
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::DENSITY_SCALE);
                 custom_tweaked = true;
                 save_auto = true;
                 sync_vodka_settings = true;
@@ -3091,6 +3176,8 @@ impl BoostMenuState {
             }
             ItemAction::ToggleNoTearing => {
                 self.cfg.no_tearing = !self.cfg.no_tearing;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_TEARING);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -3141,10 +3228,13 @@ impl BoostMenuState {
             }
             ItemAction::ToggleMfgUnlocker => {
                 self.cfg.mfg_unlocker = !self.cfg.mfg_unlocker;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_MFG);
                 let stepped_back_reflex2 = self.cfg.mfg_unlocker
                     && self.cfg.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp;
                 if stepped_back_reflex2 {
                     self.cfg.reflex_mode = crate::config::ReflexMode::Reflex1;
+                    self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
                     crate::telemetry::set_reflex2_active(false);
                     sync_vodka_settings = true;
                 }
@@ -3218,6 +3308,7 @@ impl BoostMenuState {
                 self.cfg.upscaler_choice = crate::config::UpscalerChoiceMode::Fsr;
                 self.cfg.amd_antilag2 = true;
                 self.cfg.neural_clarity = crate::config::NeuralClarityMode::Off;
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
                 self.restart_needed = true;
                 io = DeferredIo::ApplyAmdF10Profile(true);
             }
@@ -3228,6 +3319,7 @@ impl BoostMenuState {
                 self.cfg.upscaler_choice = crate::config::UpscalerChoiceMode::Fsr;
                 self.cfg.frame_generator_choice = crate::config::FrameGeneratorChoiceMode::Fsr;
                 self.cfg.amd_antilag2 = true;
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
                 self.restart_needed = true;
                 io = DeferredIo::ApplyAmdF10Profile(false);
             }
@@ -3283,6 +3375,8 @@ impl BoostMenuState {
             }
             ItemAction::ToggleDsTriggers => {
                 self.cfg.ds_triggers = !self.cfg.ds_triggers;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_DS_TRIGGERS);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -3297,6 +3391,8 @@ impl BoostMenuState {
             }
             ItemAction::ToggleLarpPerfBoot => {
                 self.cfg.larp_perf_overlay_boot = !self.cfg.larp_perf_overlay_boot;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_PERF);
                 custom_tweaked = true;
                 save_auto = true;
             }
@@ -3528,7 +3624,11 @@ impl BoostMenuState {
             governor::update_config(&self.cfg);
         }
         if wake_dlss5 {
-            neural_engine::update_config(&self.cfg);
+            if self.cfg.dlss5_enabled {
+                neural_engine::mark_boot_ready_and_start(&self.cfg);
+            } else {
+                neural_engine::update_config(&self.cfg);
+            }
         }
         if save_auto && matches!(io, DeferredIo::None) {
             if sync_vodka_settings
@@ -3542,6 +3642,14 @@ impl BoostMenuState {
             } else {
                 io = DeferredIo::SaveIniSilent(self.cfg.clone());
             }
+        }
+        if matches!(
+            io,
+            DeferredIo::SaveAndSyncOptionsSilent(..)
+                | DeferredIo::SyncLarpFiles(..)
+                | DeferredIo::SyncAndRestartLarp(..)
+        ) {
+            self.cfg.clear_vodka_sync();
         }
         self.rebuild_items();
         self.dirty_ui = true;
@@ -3808,6 +3916,16 @@ impl BoostMenuState {
                     hw.recommended_upscaler().to_ascii_uppercase()
                 };
                 let rec_f10 = hw.recommended_f10_target_for_cfg(c);
+                let rec_fg_label = if let Some(m) = rec_f10.expected_larp_fg_mult(c, hw) {
+                    format!("{}x {} FG", m, hw.recommended_frame_generator().to_ascii_uppercase())
+                } else {
+                    "No FG (60Hz Panel)".to_owned()
+                };
+                let rec_res_label = match hw.display_res_tier() {
+                    1080 => "1080p",
+                    2160 => "4K",
+                    _ => "1440p",
+                };
                 let mut preset_items = vec![
                 MenuItem::status(
                     "Detected PC",
@@ -3827,11 +3945,10 @@ impl BoostMenuState {
                     ApplyMode::SyncSettings,
                     "1-click Auto-Tune for BOTH options.ini AND Larp F10 settings.ini!",
                     format!(
-                        "Sets optimal F10 ({}, {}, {}x {} FG, Reflex/Anti-Lag) + VRAM/CPU tuning & backs up settings.ini.",
+                        "Sets optimal F10 ({}, {}, {}, Reflex/Anti-Lag) + VRAM/CPU tuning & backs up settings.ini.",
                         rec_f10.name(),
                         runtime_tag,
-                        c.effective_max_fg_mult(hw).min(3),
-                        hw.recommended_frame_generator().to_ascii_uppercase(),
+                        rec_fg_label,
                     ),
                 ),
                 MenuItem::action_btn(
@@ -3880,20 +3997,21 @@ impl BoostMenuState {
                     ApplyMode::Action,
                     "Highest base FPS — ideal for 6-8 core CPUs & 8-12 GB GPUs",
                     format!(
-                        "Series S {} Quality + 2x {} FG + Crisp clarity.",
-                        if hw.vram_mb > 0 && hw.vram_mb < 10_500 { "1080p" } else { "1440p" },
-                        hw.recommended_frame_generator().to_ascii_uppercase()
+                        "Series S {} Quality + {} + Crisp clarity.",
+                        if rec_res_label == "1080p" || (hw.vram_mb > 0 && hw.vram_mb < 11_500) { "1080p" } else { "1440p" },
+                        if hw.is_low_refresh_panel() { "No FG (60Hz)".to_owned() } else { format!("2x {} FG", hw.recommended_frame_generator().to_ascii_uppercase()) },
                     ),
                 ),
                 MenuItem::action_btn(
                     "Series X Balanced (1440p)",
                     ItemAction::ApplyPreset(SmartPreset::SeriesXBalanced),
                     ApplyMode::Action,
-                    "Full Series X RT world at 1440p Quality",
+                    "Monitor-scaled Series X RT Quality",
                     format!(
-                        "Recommended for 12-16 GB+ GPUs: {} Quality, 2x {} FG, Natural clarity.",
+                        "Scales to your display ({}) & VRAM: {} Quality, {}, Natural clarity.",
+                        if hw.vram_mb > 0 && hw.vram_mb < 10_500 { "1080p" } else if rec_res_label == "4K" && hw.vram_mb >= 14_500 { "4K" } else { rec_res_label },
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        hw.recommended_frame_generator().to_ascii_uppercase()
+                        if hw.is_low_refresh_panel() { "No FG (60Hz)".to_owned() } else { format!("2x {} FG", hw.recommended_frame_generator().to_ascii_uppercase()) },
                     ),
                 ),
                 MenuItem::divider("MAX RT — SERIES X & S (2K & 4K)"),
@@ -3952,10 +4070,9 @@ impl BoostMenuState {
                     ApplyMode::Action,
                     "Series X 4K output for 16-24 GB+ GPUs (clean stock culling)",
                     format!(
-                        "4K {} Quality, {}x {} FG, dedicated VRAM pools & Cinematic clarity.",
+                        "Monitor/VRAM-scaled {} Quality, {}, dedicated VRAM pools & Cinematic clarity.",
                         hw.recommended_upscaler().to_ascii_uppercase(),
-                        c.effective_max_fg_mult(hw).min(3),
-                        hw.recommended_frame_generator().to_ascii_uppercase()
+                        if hw.is_low_refresh_panel() { "No FG (60Hz)".to_owned() } else { format!("{}x {} FG", c.effective_max_fg_mult(hw).min(3), hw.recommended_frame_generator().to_ascii_uppercase()) },
                     ),
                 ),
                 MenuItem::action_btn(
@@ -3972,7 +4089,7 @@ impl BoostMenuState {
                         ItemAction::ApplyPreset(SmartPreset::Dlss5Neural),
                         ApplyMode::Action,
                         "NVIDIA-only DLSS 5 NeuralScreen (disables F10 FG & tweaks)",
-                        "Enables DLSS 5 Neural at 2K Series X with F10 Frame Gen, Reflex 2, and extra post-processing off.",
+                        "Enables DLSS 5 Neural scaled to your display (1080p/2K/4K) with F10 Frame Gen, Reflex 2, and extra post-processing off.",
                     ));
                 }
                 preset_items.extend([

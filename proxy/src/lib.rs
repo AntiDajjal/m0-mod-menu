@@ -51,7 +51,9 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, ClientToScreen, FillRect, GetDC, GetStockObject, HDC, ReleaseDC,
+};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER, SetUnhandledExceptionFilter,
 };
@@ -67,12 +69,12 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateThread, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, ClipCursor, CreateWindowExW, DestroyWindow, GWLP_WNDPROC, GetClientRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowLongPtrW, ShowCursor, WM_CHAR,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WS_OVERLAPPEDWINDOW,
+    CallWindowProcW, ClipCursor, CreateWindowExW, DestroyWindow, GCLP_HBRBACKGROUND,
+    GWLP_WNDPROC, GetClientRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
+    SetClassLongPtrW, SetWindowLongPtrW, ShowCursor, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_OVERLAPPEDWINDOW,
 };
 
 const WM_INPUT: u32 = 0x00FF;
@@ -628,6 +630,19 @@ fn is_standalone_dll_module(hinst: *mut c_void) -> bool {
     !(eq_ascii(b"dxgi.dll") || eq_ascii(b"dxgi_chain.dll") || eq_ascii(b"dxgi.dll.bak"))
 }
 
+/// Stack-only extraction of `hinst`'s parent directory for loader-lock-safe `DllMain` env setup.
+fn module_parent_dir_in_attach(hinst: *mut c_void) -> Option<PathBuf> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetModuleFileNameW(hinst, buf.as_mut_ptr(), buf.len() as u32) as usize };
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    let last_sep = buf[..len]
+        .iter()
+        .rposition(|&cu| cu == b'\\' as u16 || cu == b'/' as u16)?;
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..last_sep])))
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, _reserved: *mut c_void) -> i32 {
     if reason == 1 {
@@ -635,6 +650,12 @@ pub extern "system" fn DllMain(hinst: *mut c_void, reason: u32, _reserved: *mut 
         unsafe {
             let _ = DisableThreadLibraryCalls(hinst);
         }
+        // Apply loader-lock-safe Phase A display/boot switches (e.g. `LARP_DISPLAY_MODE=borderless`)
+        // BEFORE the host creates the `Americas` HWND via `CreateWindowExW` on Launch #1.
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let dll_dir = module_parent_dir_in_attach(hinst);
+            m0_mod_menu::injector::apply_phase_a_loader_safe_in_dll_attach(dll_dir.as_deref());
+        }));
         if is_standalone_dll_module(hinst) {
             STANDALONE_MODE.store(true, Ordering::Release);
             unsafe {
@@ -1572,6 +1593,9 @@ unsafe extern "system" fn hooked_create_swapchain_for_hwnd(
         return HRESULT(-2147467259i32);
     }
     let orig: CreateSwapChainForHwndFn = unsafe { std::mem::transmute(orig_ptr) };
+    if !hwnd.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| paint_hwnd_black_background(hwnd)));
+    }
     let was_in = IN_CREATE_SC.with(|c| c.replace(true));
     let hr = unsafe { orig(this, p_device, hwnd, p_desc, p_fs_desc, p_restrict, pp_swapchain) };
     IN_CREATE_SC.with(|c| c.set(was_in));
@@ -2408,7 +2432,7 @@ unsafe extern "system" fn hooked_present(
     let hr = unsafe { orig(this, sync_interval, flags) };
     IN_PRESENT.with(|c| c.set(was_in));
     if !was_in && !is_test && hr.is_ok() {
-        m0_mod_menu::neural_engine::notify_host_present();
+        m0_mod_menu::on_host_present_completed();
         pace_fps_cap();
     }
     hr
@@ -2448,7 +2472,7 @@ unsafe extern "system" fn hooked_present1(
     let hr = unsafe { orig(this, sync_interval, flags, present_params) };
     IN_PRESENT.with(|c| c.set(was_in));
     if !was_in && !is_test && hr.is_ok() {
-        m0_mod_menu::neural_engine::notify_host_present();
+        m0_mod_menu::on_host_present_completed();
         pace_fps_cap();
     }
     hr
@@ -2566,10 +2590,45 @@ fn window_belongs_to_current_process(hwnd: HWND) -> bool {
     }
 }
 
+static INITIAL_BLACK_PAINTED_HWND: AtomicUsize = AtomicUsize::new(0);
+
+/// Switches the `Americas` window class background brush to `BLACK_BRUSH` and fills its client
+/// rect black once on attach so DWM/GDI never shows a solid `#FFFFFF` window while cold-building
+/// tens of thousands of startup PSOs.
+fn paint_hwnd_black_background(hwnd: HWND) {
+    if !window_belongs_to_current_process(hwnd) {
+        return;
+    }
+    unsafe {
+        let black = GetStockObject(BLACK_BRUSH);
+        if black.is_null() {
+            return;
+        }
+        let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, black as isize);
+        let key = hwnd as usize;
+        if INITIAL_BLACK_PAINTED_HWND.swap(key, Ordering::AcqRel) != key {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) != 0 {
+                let hdc = GetDC(hwnd);
+                if !hdc.is_null() {
+                    let _ = FillRect(hdc, &rc, black as _);
+                    let _ = ReleaseDC(hwnd, hdc);
+                }
+            }
+        }
+    }
+}
+
 fn install_hwnd_subclass(hwnd: HWND) {
     if !window_belongs_to_current_process(hwnd) {
         return;
     }
+    paint_hwnd_black_background(hwnd);
     let key = hwnd as usize;
     m0_mod_menu::register_window_hwnd(key);
     let Ok(mut map) = orig_wndprocs().lock() else {
@@ -2779,6 +2838,26 @@ fn subclassed_wndproc_intercept(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Option<LRESULT> {
+    if msg == WM_ERASEBKGND {
+        let hdc = wparam as HDC;
+        if !hdc.is_null() {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if unsafe { GetClientRect(hwnd, &mut rc) } != 0 {
+                let black = unsafe { GetStockObject(BLACK_BRUSH) };
+                if !black.is_null() {
+                    unsafe {
+                        let _ = FillRect(hdc, &rc, black as _);
+                    }
+                }
+            }
+        }
+        return Some(1);
+    }
     if msg == WM_DESTROY {
         m0_mod_menu::on_game_window_destroyed(hwnd as usize);
     }

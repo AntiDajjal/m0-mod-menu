@@ -1587,6 +1587,78 @@ mod win_gui {
             });
     }
 
+    fn sync_gui_hotkeys_from_disk(hwnd: HWND) {
+        let repainted = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            if st.keys_dirty || st.capturing_slot != 0 {
+                return false;
+            }
+            let ini_path = if st.is_standalone_only() {
+                ops::standalone_stage_dir().join("M0Config.ini")
+            } else if let Some(ref d) = st.last_loaded_dir {
+                d.join("M0ModMenu").join("M0Config.ini")
+            } else {
+                return false;
+            };
+            let Ok(meta) = std::fs::metadata(&ini_path) else {
+                return false;
+            };
+            let Ok(mtime) = meta.modified() else {
+                return false;
+            };
+            if st.last_loaded_cfg_mtime == Some(mtime) {
+                return false;
+            }
+            st.last_loaded_cfg_mtime = Some(mtime);
+
+            let hk = if st.is_standalone_only() {
+                ops::load_standalone_settings(&st.hw)
+            } else if let Some(ref d) = st.last_loaded_dir {
+                ops::load_hotkeys_from_larp(d, &st.hw)
+            } else {
+                return false;
+            };
+
+            let keys_changed = st.open_vk != hk.open_vk
+                || st.trainer_vk != hk.trainer_vk
+                || st.waypoint_vk != hk.waypoint_vk
+                || st.mod_menu_only != hk.mod_menu_only;
+            let other_changed = st.auto_check_updates != hk.auto_check_updates
+                || st.auto_install_updates != hk.auto_install_updates
+                || st.language != hk.language;
+            if !keys_changed && !other_changed {
+                return false;
+            }
+
+            st.open_vk = hk.open_vk;
+            st.trainer_vk = hk.trainer_vk;
+            st.waypoint_vk = hk.waypoint_vk;
+            st.mod_menu_only = hk.mod_menu_only;
+            st.auto_check_updates = hk.auto_check_updates;
+            st.auto_install_updates = hk.auto_install_updates;
+            st.language = hk.language;
+            st.toggle_mod_only_t = if hk.mod_menu_only { 1.0 } else { 0.0 };
+            st.toggle_upd_t = if hk.auto_check_updates { 1.0 } else { 0.0 };
+            st.toggle_auto_inst_t = if hk.auto_install_updates { 1.0 } else { 0.0 };
+            if keys_changed {
+                st.push_log(
+                    LogSeverity::Info,
+                    format!(
+                        "Synced hotkeys from M0Config.ini: Boost [{}], Trainer [{}], Waypoint [{}].",
+                        vk_display_name(hk.open_vk),
+                        vk_display_name(hk.trainer_vk),
+                        vk_display_name(hk.waypoint_vk),
+                    ),
+                );
+            }
+            true
+        })
+        .unwrap_or(false);
+        if repainted {
+            request_repaint(hwnd);
+        }
+    }
+
     fn refresh_path_status(hwnd: HWND, raw_override: Option<String>) {
         let raw = match raw_override {
             Some(s) => s,
@@ -1905,6 +1977,9 @@ mod win_gui {
                         st.refresh_standalone_procs();
                     }
                 });
+                if next_tab == NavTab::Keybinds {
+                    sync_gui_hotkeys_from_disk(hwnd);
+                }
                 request_repaint(hwnd);
             }
             HitId::BtnJoinDiscord => {
@@ -2072,6 +2147,7 @@ mod win_gui {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             st.preset_dirty = false;
+                            st.keys_dirty = false;
                             let banner = format!("✓ Applied preset: {}", st.selected_preset.name());
                             st.status_banner =
                                 Some((banner, true, Instant::now() + Duration::from_secs(5)));
@@ -2122,6 +2198,24 @@ mod win_gui {
                             Ok(lines) => {
                                 st.preset_dirty = false;
                                 pre_lines.extend(lines);
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    } else if st.keys_dirty && !st.is_standalone_only() && st.path_valid {
+                        let hk = st.current_hotkeys();
+                        let save_res = if st.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        };
+                        match save_res {
+                            Ok((saved, msg)) => {
+                                st.open_vk = saved.open_vk;
+                                st.trainer_vk = saved.trainer_vk;
+                                st.waypoint_vk = saved.waypoint_vk;
+                                st.mod_menu_only = saved.mod_menu_only;
+                                st.keys_dirty = false;
+                                pre_lines.push(msg);
                             }
                             Err(e) => return Err(e),
                         }
@@ -2550,6 +2644,11 @@ mod win_gui {
                 });
                 match res {
                     Some(Ok((saved, msg))) => {
+                        let live_sync_lines = with_app(|ctx| {
+                            let st = ctx.ui.borrow();
+                            ops::sync_hotkeys_to_all_running_m0(&st.hw, saved)
+                        })
+                        .unwrap_or_default();
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             st.open_vk = saved.open_vk;
@@ -2561,6 +2660,29 @@ mod win_gui {
                             st.language = saved.language;
                             st.keys_dirty = false;
                             st.push_log(LogSeverity::Success, msg);
+                            if !live_sync_lines.is_empty() {
+                                for line in &live_sync_lines {
+                                    st.push_log(LogSeverity::Success, line.clone());
+                                }
+                                st.status_banner = Some((
+                                    format!(
+                                        "✓ Keys saved & live-synced to running game [{}]",
+                                        vk_display_name(saved.trainer_vk),
+                                    ),
+                                    true,
+                                    Instant::now() + Duration::from_secs(6),
+                                ));
+                            } else {
+                                st.status_banner = Some((
+                                    format!(
+                                        "✓ Hotkeys saved (Boost [{}] | Trainer [{}])",
+                                        vk_display_name(saved.open_vk),
+                                        vk_display_name(saved.trainer_vk),
+                                    ),
+                                    true,
+                                    Instant::now() + Duration::from_secs(5),
+                                ));
+                            }
                         });
                     }
                     Some(Err(err)) => {
@@ -2633,6 +2755,12 @@ mod win_gui {
                             ),
                         );
                     }
+                    let hw_clone = st.hw.clone();
+                    let hk_sync = st.current_hotkeys();
+                    let live = ops::sync_hotkeys_to_all_running_m0(&hw_clone, hk_sync);
+                    for l in live {
+                        st.push_log(LogSeverity::Success, l);
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -2690,17 +2818,23 @@ mod win_gui {
                         };
                         match save_res {
                             Ok(_) => {
+                                let op = vk_display_name(hk.open_vk);
+                                let tr = vk_display_name(hk.trainer_vk);
                                 let msg = if enabled {
-                                    "F4 Mod Menu Only ON (saved to M0Config.ini — skips Boost, HUD, Governor, DLSS 5 & options.ini; [Insert] stays free)."
+                                    format!(
+                                        "{tr} Mod Menu Only ON (saved to M0Config.ini — skips Boost, HUD, Governor, DLSS 5 & options.ini; [{op}] stays free)."
+                                    )
                                 } else {
-                                    "Full M0 Mod Menu mode restored (saved to M0Config.ini — [Insert] Boost + [F4] Trainer enabled)."
+                                    format!(
+                                        "Full M0 Mod Menu mode restored (saved to M0Config.ini — [{op}] Boost + [{tr}] Trainer enabled)."
+                                    )
                                 };
                                 st.push_log(LogSeverity::Success, msg);
                                 st.status_banner = Some((
                                     if enabled {
-                                        "✓ F4 Mod Menu Only ON (saved to M0Config.ini)".to_owned()
+                                        format!("✓ {tr} Mod Menu Only ON (saved to M0Config.ini)")
                                     } else {
-                                        "✓ Full Mode ON ([Insert] Boost + [F4] Trainer)".to_owned()
+                                        format!("✓ Full Mode ON ([{op}] Boost + [{tr}] Trainer)")
                                     },
                                     true,
                                     Instant::now() + Duration::from_secs(6),
@@ -2712,12 +2846,16 @@ mod win_gui {
                             ),
                         }
                     } else {
+                        let op = vk_display_name(st.open_vk);
+                        let tr = vk_display_name(st.trainer_vk);
                         st.push_log(
                             LogSeverity::Info,
                             if enabled {
-                                "F4 Mod Menu Only ON — click INSTALL F4 MOD MENU ONLY to inject only the [F4] Trainer (zero Boost/options.ini edits)."
+                                format!(
+                                    "{tr} Mod Menu Only ON — click INSTALL {tr} MOD MENU ONLY to inject only the [{tr}] Trainer (zero Boost/options.ini edits)."
+                                )
                             } else {
-                                "Full M0 Mod Menu mode selected ([Insert] Boost + [F4] Trainer)."
+                                format!("Full M0 Mod Menu mode selected ([{op}] Boost + [{tr}] Trainer).")
                             },
                         );
                     }
@@ -3029,9 +3167,10 @@ mod win_gui {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.custom_dll_path = None;
+                    let tr = vk_display_name(st.trainer_vk);
                     st.push_log(
                         LogSeverity::Info,
-                        "Switched payload back to built-in M0 [F4] Mod Menu (M0ModMenu.dll).",
+                        format!("Switched payload back to built-in M0 [{tr}] Mod Menu (M0ModMenu.dll)."),
                     );
                 });
                 request_repaint(hwnd);
@@ -3120,13 +3259,24 @@ mod win_gui {
                     Some(Ok(lines)) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
+                            let live_synced = lines.iter().any(|l| l.contains("already loaded inside"));
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
+                            }
+                            if st.is_standalone_only() && st.custom_dll_path.is_none() {
+                                st.keys_dirty = false;
                             }
                             let banner = if st.custom_dll_path.is_some() {
                                 format!(
                                     "✓ Injected custom DLL into {} (PID {})!",
                                     target.exe_name, target.pid
+                                )
+                            } else if live_synced {
+                                format!(
+                                    "✓ Synced M0 [{}] into running {} (PID {})!",
+                                    vk_display_name(st.trainer_vk),
+                                    target.exe_name,
+                                    target.pid
                                 )
                             } else {
                                 format!(
@@ -3392,6 +3542,13 @@ mod win_gui {
                     }
                 } else if wparam.0 == SCAN_TIMER_ID {
                     run_standalone_scan_tick(hwnd);
+                    sync_gui_hotkeys_from_disk(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                if (wparam.0 & 0xFFFF) != 0 {
+                    sync_gui_hotkeys_from_disk(hwnd);
                 }
                 LRESULT(0)
             }

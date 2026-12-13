@@ -538,8 +538,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     {
         plan.push(("LARP_DLSS_PRESET", preset.to_owned()));
     }
-    let dlss5_no_f10_fg =
-        hw.is_nvidia && cfg.f10_picture_target == F10PictureTarget::SeriesX1440Dlss5NoFg;
+    let dlss5_no_f10_fg = hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg();
     if hw.is_nvidia {
         // Larp v1.3.1 opt-in native NVIDIA float forms (FMax/FMin, med3 clamp, legacy_mul)
         if cfg.host_float_fast {
@@ -681,9 +680,100 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     plan
 }
 
-/// Scrubs presence-checked debug flags (e.g. `LARP_D3D12_DEBUG=0`, which STILL enables
-/// the D3D12 debug layer in `larp.exe` because it uses `var_os(...).is_some()`!).
-pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
+/// Stack/loader-lock-safe Phase A env subset parsed directly from `M0Config.ini` without
+/// touching `OnceLock`s, `Mutex`es, DXGI, or user32 display APIs.
+#[derive(Clone, Copy, Debug)]
+struct PhaseABootFlags {
+    mod_menu_only: bool,
+    inject_enabled: bool,
+    hdr_enabled: bool,
+    display_mode: crate::config::DisplayModeOpt,
+    stretch_aspect: bool,
+    borderless_flip: crate::config::BorderlessFlipMode,
+    no_tearing: bool,
+    prompts_mode: crate::config::PromptsModeOpt,
+    cores_mode: Option<crate::config::CoresMode>,
+    ds_triggers: bool,
+    trainer_compat: bool,
+    dsp_reverb_bypass: bool,
+}
+
+impl Default for PhaseABootFlags {
+    fn default() -> Self {
+        Self {
+            mod_menu_only: false,
+            inject_enabled: true,
+            hdr_enabled: false,
+            display_mode: crate::config::DisplayModeOpt::Borderless,
+            stretch_aspect: false,
+            borderless_flip: crate::config::BorderlessFlipMode::Auto,
+            no_tearing: false,
+            prompts_mode: crate::config::PromptsModeOpt::Auto,
+            cores_mode: None,
+            ds_triggers: false,
+            trainer_compat: false,
+            dsp_reverb_bypass: false,
+        }
+    }
+}
+
+impl PhaseABootFlags {
+    fn from_config(cfg: &BoostConfig) -> Self {
+        Self {
+            mod_menu_only: cfg.mod_menu_only,
+            inject_enabled: cfg.inject_enabled,
+            hdr_enabled: cfg.hdr_enabled,
+            display_mode: cfg.display_mode,
+            stretch_aspect: cfg.stretch_aspect,
+            borderless_flip: cfg.borderless_flip,
+            no_tearing: cfg.no_tearing,
+            prompts_mode: cfg.prompts_mode,
+            cores_mode: Some(cfg.cores_mode),
+            ds_triggers: cfg.ds_triggers,
+            trainer_compat: cfg.trainer_compat,
+            dsp_reverb_bypass: cfg.dsp_reverb_bypass,
+        }
+    }
+
+    fn parse_ini(text: &str) -> Self {
+        let mut flags = Self::default();
+        let parse_bool = |v: &str| -> bool {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        };
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('[') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let val = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "mod_menu_only" => flags.mod_menu_only = parse_bool(val),
+                "inject_enabled" => flags.inject_enabled = parse_bool(val),
+                "hdr_enabled" => flags.hdr_enabled = parse_bool(val),
+                "display_mode" => flags.display_mode = crate::config::DisplayModeOpt::from_str(val),
+                "stretch_aspect" => flags.stretch_aspect = parse_bool(val),
+                "borderless_flip" => {
+                    flags.borderless_flip = crate::config::BorderlessFlipMode::from_str(val);
+                }
+                "no_tearing" => flags.no_tearing = parse_bool(val),
+                "prompts_mode" => flags.prompts_mode = crate::config::PromptsModeOpt::from_str(val),
+                "cores_mode" => {
+                    flags.cores_mode = Some(crate::config::CoresMode::from_str(val));
+                }
+                "ds_triggers" => flags.ds_triggers = parse_bool(val),
+                "trainer_compat" => flags.trainer_compat = parse_bool(val),
+                "dsp_reverb_bypass" => flags.dsp_reverb_bypass = parse_bool(val),
+                _ => {}
+            }
+        }
+        flags
+    }
+}
+
+fn scrub_false_positive_debug_vars_with(mut on_scrub: impl FnMut(&str)) {
     for k in ["LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"] {
         if let Ok(val) = std::env::var(k) {
             let trimmed = val.trim().to_ascii_lowercase();
@@ -692,9 +782,89 @@ pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
                 "" | "0" | "off" | "false" | "no" | "default"
             ) {
                 remove_env_var(k);
-                rep.injected.push((k.to_owned(), "<scrubbed 0>".into()));
+                on_scrub(k);
             }
         }
+    }
+}
+
+/// Scrubs presence-checked debug flags (e.g. `LARP_D3D12_DEBUG=0`, which STILL enables
+/// the D3D12 debug layer in `larp.exe` because it uses `var_os(...).is_some()`!).
+pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
+    scrub_false_positive_debug_vars_with(|k| {
+        rep.injected.push((k.to_owned(), "<scrubbed 0>".into()));
+    });
+}
+
+fn apply_phase_a_flags_env(
+    flags: PhaseABootFlags,
+    vodka: bool,
+    mut on_set: impl FnMut(&str, &str),
+) {
+    if !flags.inject_enabled {
+        return;
+    }
+    let mut set_early = |k: &str, v: &str| {
+        let existing = std::env::var(k).ok();
+        let need = existing
+            .as_deref()
+            .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(v));
+        if need {
+            set_env_var(k, v);
+            on_set(k, v);
+        }
+    };
+
+    if flags.hdr_enabled {
+        set_early("LARP_HDR", "1");
+        set_early("DARNER_HDR", "1");
+    } else {
+        remove_env_var("LARP_HDR");
+        remove_env_var("DARNER_HDR");
+    }
+    set_early("LARP_DISPLAY_MODE", flags.display_mode.env_val());
+    if flags.stretch_aspect {
+        set_early("LARP_STRETCH", "1");
+    } else {
+        remove_env_var("LARP_STRETCH");
+    }
+    match flags.borderless_flip {
+        crate::config::BorderlessFlipMode::Auto => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+            remove_env_var("LARP_BORDERLESS_EXACT");
+        }
+        crate::config::BorderlessFlipMode::ComposedDsc => {
+            remove_env_var("LARP_BORDERLESS_EXACT");
+            set_early("LARP_BORDERLESS_COMPOSED", "1");
+        }
+        crate::config::BorderlessFlipMode::ExactVrr => {
+            remove_env_var("LARP_BORDERLESS_COMPOSED");
+            set_early("LARP_BORDERLESS_EXACT", "1");
+        }
+    }
+    if !vodka || std::env::var_os("LARP_NO_TEARING").is_none() {
+        if flags.no_tearing {
+            set_early("LARP_NO_TEARING", "1");
+        } else if !vodka {
+            remove_env_var("LARP_NO_TEARING");
+        }
+    }
+    if flags.prompts_mode != crate::config::PromptsModeOpt::Auto {
+        set_early("LARP_PROMPTS", flags.prompts_mode.env_val());
+    }
+    if let Some(cores) = flags.cores_mode {
+        set_early("LARP_CORES", cores.env_val());
+    }
+    if !vodka || std::env::var_os("LARP_DS_TRIGGERS").is_none() {
+        set_early("LARP_DS_TRIGGERS", if flags.ds_triggers { "1" } else { "0" });
+    }
+    if flags.trainer_compat {
+        set_early("LARP_TRAINER", "1");
+    }
+    if flags.dsp_reverb_bypass {
+        set_early("LARP_DSP_REVERB", "0");
+    } else {
+        remove_env_var("LARP_DSP_REVERB");
     }
 }
 
@@ -702,70 +872,50 @@ pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
 /// (before `CreateDXGIFactory` executes) so `larp.exe` always sees `LARP_HDR=1` and display
 /// mode flags even on strict `options.ps1` Larp builds (`2026.12.05+`).
 pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionReport) {
-    if !cfg.inject_enabled {
+    apply_phase_a_flags_env(
+        PhaseABootFlags::from_config(cfg),
+        is_vodka_process(),
+        |k, v| rep.injected.push((k.to_owned(), v.to_owned())),
+    );
+}
+
+fn resolve_stuff_dir_for_dll_dir(dll_dir: Option<&Path>) -> Option<PathBuf> {
+    let bin = if let Some(d) = dll_dir {
+        d.to_path_buf()
+    } else {
+        std::env::current_exe().ok()?.parent()?.to_path_buf()
+    };
+    if bin.join("trainer").join("rvas.json").is_file() || bin.join("M0Config.ini").is_file() {
+        return Some(bin);
+    }
+    let root = if bin.file_name().is_some_and(|n| {
+        let s = n.to_string_lossy();
+        s.eq_ignore_ascii_case("bin") || s.eq_ignore_ascii_case("mods")
+    }) {
+        bin.parent().map(Path::to_path_buf).unwrap_or(bin)
+    } else {
+        bin
+    };
+    Some(root.join("M0ModMenu"))
+}
+
+/// Loader-lock-safe Phase A env pre-injection executed inside `DllMain(DLL_PROCESS_ATTACH)`
+/// BEFORE the host creates its `Americas` window (`CreateWindowExW`) so `LARP_DISPLAY_MODE`
+/// and display boot switches take effect on a fresh build's 1st launch.
+/// Uses ONLY `kernel32` file I/O + env APIs (never touches `OnceLock`, `Mutex`, DXGI, or CCD).
+pub fn apply_phase_a_loader_safe_in_dll_attach(dll_dir: Option<&Path>) {
+    if is_launcher_process() || !is_larp_process() {
         return;
     }
-    let set_early = |k: &str, v: &str, rep: &mut InjectionReport| {
-        let existing = std::env::var(k).ok();
-        let need = existing
-            .as_deref()
-            .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(v));
-        if need {
-            set_env_var(k, v);
-            rep.injected.push((k.to_owned(), v.to_owned()));
-        }
-    };
-
-    if cfg.hdr_enabled {
-        set_early("LARP_HDR", "1", rep);
-        set_early("DARNER_HDR", "1", rep);
-    } else {
-        remove_env_var("LARP_HDR");
-        remove_env_var("DARNER_HDR");
+    let flags = resolve_stuff_dir_for_dll_dir(dll_dir)
+        .and_then(|dir| std::fs::read_to_string(dir.join("M0Config.ini")).ok())
+        .map(|txt| PhaseABootFlags::parse_ini(&txt))
+        .unwrap_or_default();
+    if flags.mod_menu_only {
+        return;
     }
-    set_early("LARP_DISPLAY_MODE", cfg.display_mode.env_val(), rep);
-    if cfg.stretch_aspect {
-        set_early("LARP_STRETCH", "1", rep);
-    } else {
-        remove_env_var("LARP_STRETCH");
-    }
-    match cfg.borderless_flip {
-        crate::config::BorderlessFlipMode::Auto => {
-            remove_env_var("LARP_BORDERLESS_COMPOSED");
-            remove_env_var("LARP_BORDERLESS_EXACT");
-        }
-        crate::config::BorderlessFlipMode::ComposedDsc => {
-            remove_env_var("LARP_BORDERLESS_EXACT");
-            set_early("LARP_BORDERLESS_COMPOSED", "1", rep);
-        }
-        crate::config::BorderlessFlipMode::ExactVrr => {
-            remove_env_var("LARP_BORDERLESS_COMPOSED");
-            set_early("LARP_BORDERLESS_EXACT", "1", rep);
-        }
-    }
-    let vodka = is_vodka_process();
-    if !vodka || std::env::var_os("LARP_NO_TEARING").is_none() {
-        if cfg.no_tearing {
-            set_early("LARP_NO_TEARING", "1", rep);
-        } else if !vodka {
-            remove_env_var("LARP_NO_TEARING");
-        }
-    }
-    if cfg.prompts_mode != crate::config::PromptsModeOpt::Auto {
-        set_early("LARP_PROMPTS", cfg.prompts_mode.env_val(), rep);
-    }
-    set_early("LARP_CORES", cfg.cores_mode.env_val(), rep);
-    if !vodka || std::env::var_os("LARP_DS_TRIGGERS").is_none() {
-        set_early("LARP_DS_TRIGGERS", &u8::from(cfg.ds_triggers).to_string(), rep);
-    }
-    if cfg.trainer_compat {
-        set_early("LARP_TRAINER", "1", rep);
-    }
-    if cfg.dsp_reverb_bypass {
-        set_early("LARP_DSP_REVERB", "0", rep);
-    } else {
-        remove_env_var("LARP_DSP_REVERB");
-    }
+    scrub_false_positive_debug_vars_with(|_| {});
+    apply_phase_a_flags_env(flags, is_vodka_process(), |_, _| {});
 }
 
 /// Phase A: runs on the very first DXGI call in `larp.exe` (before `CreateDXGIFactory` executes).
@@ -3150,17 +3300,39 @@ pub fn sync_f10_settings_ini_at(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<(), String> {
+    sync_f10_settings_ini_at_impl(path, cfg, hw, false)
+}
+
+fn sync_f10_settings_ini_at_impl(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+    for_vodka: bool,
+) -> Result<(), String> {
     let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
+    let reflex_dirty = cfg
+        .vodka_sync_mask
+        .contains(crate::config::VodkaSyncMask::REFLEX);
     if cfg.f10_picture_target == F10PictureTarget::KeepUserCurrent {
-        if !reflex2_on || !path.is_file() {
+        if (!reflex2_on && !reflex_dirty) || !path.is_file() {
             return Ok(());
         }
         let existing = std::fs::read_to_string(path)
             .map_err(|e| format!("read settings.ini failed: {e}"))?;
         let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
-        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "reflex", "boost");
-        upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
+        if reflex2_on {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+            upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
+        } else if reflex_dirty {
+            let r_val = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
+                "off"
+            } else if cfg.dlss5_enabled {
+                "on"
+            } else {
+                "boost"
+            };
+            upsert_ini_key(&mut lines, Some("picture"), "reflex", r_val);
+        }
         let _ = dedup_ini_sections(&mut lines);
         let mut out = lines.join("\n");
         out.push('\n');
@@ -3248,7 +3420,8 @@ pub fn sync_f10_settings_ini_at(
     let reflex = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
         "off"
     } else if reflex2_enabled {
-        "boost"
+        // Leave existing settings.ini `reflex` untouched for Reflex 2 (`LARP_REFLEX2=1` drives Latewarp).
+        "__KEEP__"
     } else if cfg.dlss5_enabled {
         // External DLSS 5 worker shares GPU queues; reflex=boost causes 85-101ms Streamline stalls.
         if cfg.dlss5_fg_mult >= 2 {
@@ -3276,148 +3449,69 @@ pub fn sync_f10_settings_ini_at(
         "0.2"
     };
 
-    let entries: Vec<(&str, &str)> = match cfg.f10_picture_target {
-        F10PictureTarget::KeepUserCurrent => Vec::new(),
-        F10PictureTarget::SeriesS1080Quality2xFg => vec![
-            ("resolution", "1920x1080"),
+    let entries: Vec<(&str, &str)> = if let Some(res) = cfg.f10_picture_target.target_resolution() {
+        let up_mode = if cfg.f10_picture_target == F10PictureTarget::SeriesX1440Balanced3xFg {
+            "balanced"
+        } else {
+            "quality"
+        };
+        let dlss5_no_fg = cfg.f10_picture_target.is_dlss5_no_fg();
+        let sharp_val = if dlss5_no_fg { "off" } else { sharp };
+        let fg_val = match cfg.f10_picture_target {
+            F10PictureTarget::SeriesS1080NoFg
+            | F10PictureTarget::SeriesS1440NoFg
+            | F10PictureTarget::SeriesX1080NoFg
+            | F10PictureTarget::SeriesX1440NoFg
+            | F10PictureTarget::SeriesX4kNoFg
+            | F10PictureTarget::SeriesX1080Dlss5NoFg
+            | F10PictureTarget::SeriesX1440Dlss5NoFg
+            | F10PictureTarget::SeriesX4kDlss5NoFg => "off",
+            F10PictureTarget::SeriesS1080Quality2xFg
+            | F10PictureTarget::SeriesS1440Quality2xFg
+            | F10PictureTarget::SeriesX1080Quality2xFg
+            | F10PictureTarget::SeriesX1440Quality2xFg => fg_2x,
+            F10PictureTarget::SeriesX1440Balanced3xFg
+            | F10PictureTarget::SeriesS1440MaxRtDlss5
+            | F10PictureTarget::SeriesS4kMaxRtDlss5
+            | F10PictureTarget::SeriesX4kQuality3xFg => fg_3x,
+            F10PictureTarget::SeriesX1440MaxRtDlss5 | F10PictureTarget::SeriesX4kMaxRtDlss5 => {
+                fg_4x
+            }
+            F10PictureTarget::KeepUserCurrent => "off",
+        };
+        let mut v = vec![
+            ("resolution", res),
             ("frame_rate", "60"),
             ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_2x),
-            ("frame_generator", frame_gen_backend),
+            ("upscaler_mode", up_mode),
+            ("upscaler_sharpening", sharp_val),
+            ("frame_generation", fg_val),
+        ];
+        if !dlss5_no_fg {
+            v.push(("frame_generator", frame_gen_backend));
+        }
+        v.extend([
             ("reflex", reflex),
             ("texture_detail", tex_detail),
             ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesS1440Quality2xFg => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_2x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX1080Quality2xFg => vec![
-            ("resolution", "1920x1080"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_2x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX1440Quality2xFg => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_2x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX1440Balanced3xFg => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "balanced"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_3x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX1440MaxRtDlss5 => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_4x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesS1440MaxRtDlss5 => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_3x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX4kMaxRtDlss5 => vec![
-            ("resolution", "3840x2160"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_4x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesS4kMaxRtDlss5 => vec![
-            ("resolution", "3840x2160"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_3x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX4kQuality3xFg => vec![
-            ("resolution", "3840x2160"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", sharp),
-            ("frame_generation", fg_3x),
-            ("frame_generator", frame_gen_backend),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
-        F10PictureTarget::SeriesX1440Dlss5NoFg => vec![
-            ("resolution", "2560x1440"),
-            ("frame_rate", "60"),
-            ("upscaler", upscaler),
-            ("upscaler_mode", "quality"),
-            ("upscaler_sharpening", "off"),
-            ("frame_generation", "off"),
-            ("reflex", reflex),
-            ("texture_detail", tex_detail),
-            ("motion_blur", "off"),
-        ],
+        ]);
+        v
+    } else {
+        Vec::new()
     };
 
     let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
     for (k, v) in entries {
+        if k == "reflex" && v == "__KEEP__" {
+            continue;
+        }
+        if for_vodka && k == "resolution" {
+            continue;
+        }
         upsert_ini_key(&mut lines, Some("picture"), k, v);
     }
     if reflex2_on {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "reflex", "boost");
     }
     if hw.is_amd {
         upsert_ini_key(
@@ -3438,21 +3532,23 @@ pub fn sync_f10_settings_ini_at(
     //   edge-blurring `vignette` & `film_grain`, and sharpen texture mipmaps (`texture_level_bias = -0.5` on non-AMD).
     upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
     remove_ini_key(&mut lines, Some("picture"), "keep_graphics_pipelines");
-    let allow_keep_gfx_pso = cfg.keep_graphics_pipelines
-        && (hw.total_ram_mb == 0
-            || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
-    upsert_ini_key(
-        &mut lines,
-        Some("layer"),
-        "keep_graphics_pipelines",
-        if allow_keep_gfx_pso { "on" } else { "default" },
-    );
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "weather_fix",
-        if cfg.weather_fix { "on" } else { "default" },
-    );
+    if !for_vodka {
+        let allow_keep_gfx_pso = cfg.keep_graphics_pipelines
+            && (hw.total_ram_mb == 0
+                || hw.total_ram_mb >= HardwareProfile::KEEP_GRAPHICS_PIPELINES_MIN_RAM_MB);
+        upsert_ini_key(
+            &mut lines,
+            Some("layer"),
+            "keep_graphics_pipelines",
+            if allow_keep_gfx_pso { "on" } else { "default" },
+        );
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "weather_fix",
+            if cfg.weather_fix { "on" } else { "default" },
+        );
+    }
     if hw.is_nvidia && cfg.nvapi_cvv {
         upsert_ini_key(&mut lines, Some("picture"), "nvapi_cvv", "on");
     }
@@ -3465,12 +3561,14 @@ pub fn sync_f10_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "4");
         upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "0.25");
         upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "film_grain", "off");
-        let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
-        if allow_neg_mip_bias {
-            upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
-        } else {
-            upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "default");
+        if !for_vodka {
+            upsert_ini_key(&mut lines, Some("picture"), "film_grain", "off");
+            let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
+            if allow_neg_mip_bias {
+                upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+            } else {
+                upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "default");
+            }
         }
     }
 
@@ -3497,6 +3595,19 @@ pub fn sync_f10_settings_ini_at(
         }
         let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
         for &(k, v) in MAX_RT_CITY_SAFE_UNTESTED {
+            if for_vodka
+                && matches!(
+                    k,
+                    "weather_fix"
+                        | "film_grain"
+                        | "texture_level_bias"
+                        | "texture_upgrades_a_frame"
+                        | "object_detail_distance"
+                        | "keep_graphics_pipelines"
+                )
+            {
+                continue;
+            }
             let eff_v = if !allow_neg_mip_bias && k == "texture_level_bias" {
                 "default"
             } else if hw.is_amd && k == "texture_upgrades_a_frame" {
@@ -3520,10 +3631,36 @@ pub fn sync_f10_settings_ini_at(
     } else if had_max_rt_marker {
         lines.retain(|l| l.trim() != MAX_RT_MARKER && l.trim() != LEGACY_RT_MARKER);
         for &k in SHADER_HASH_SENSITIVE_UNTESTED {
+            if for_vodka
+                && matches!(
+                    k,
+                    "weather_fix"
+                        | "film_grain"
+                        | "texture_level_bias"
+                        | "texture_upgrades_a_frame"
+                        | "object_detail_distance"
+                        | "keep_graphics_pipelines"
+                )
+            {
+                continue;
+            }
             upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
         let allow_neg_mip_bias = !hw.is_amd && (hw.vram_mb == 0 || hw.vram_mb >= 14_500);
         for &(k, _) in MAX_RT_CITY_SAFE_UNTESTED {
+            if for_vodka
+                && matches!(
+                    k,
+                    "weather_fix"
+                        | "film_grain"
+                        | "texture_level_bias"
+                        | "texture_upgrades_a_frame"
+                        | "object_detail_distance"
+                        | "keep_graphics_pipelines"
+                )
+            {
+                continue;
+            }
             let reset_v = if k == "texture_level_bias" && cfg.rs_anti_blur && allow_neg_mip_bias {
                 "-0.5"
             } else {
@@ -3717,8 +3854,20 @@ pub fn sync_vodka_settings_ini_at(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<(), String> {
+    use crate::config::VodkaSyncMask;
+
+    let mask = cfg.vodka_sync_mask;
+    let full_sync = cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent
+        || mask.contains(VodkaSyncMask::ALL);
+    let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
+    let dlss5_fg_excludes_larp = cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
+    let dlss5_vram_guard = cfg.dlss5_enabled && (hw.vram_mb == 0 || hw.vram_mb <= 18_432);
+    let clamp_fg = hw.logical_cpus > 0
+        && hw.logical_cpus <= 12
+        && (full_sync || mask.contains(VodkaSyncMask::FIRST_BOOT_OR_PRESET));
+
     if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
-        sync_f10_settings_ini_at(path, cfg, hw)?;
+        sync_f10_settings_ini_at_impl(path, cfg, hw, true)?;
     } else if !path.is_file() {
         return Ok(());
     }
@@ -3730,87 +3879,114 @@ pub fn sync_vodka_settings_ini_at(
     // Remove legacy incorrect key written by pre-v1.7.6 M0 builds (`vodka.exe` reads `upscaler_sharpener`).
     remove_ini_key(&mut lines, Some("picture"), "sharpener");
 
-    if cfg.rs_anti_blur {
-        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
-        if !hw.is_amd {
-            upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
-            upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
-            upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
-            upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
-            upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
-        }
-    } else {
-        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "default");
-        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "default");
-        upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "default");
-        if !hw.is_amd {
-            upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "default");
-            upsert_ini_key(&mut lines, Some("picture"), "vignette", "default");
-            upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "default");
-            upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "default");
-            upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "default");
+    // 1. Anti-blur post-processing keys: only write on preset/full sync OR explicit ANTI_BLUR toggle.
+    if full_sync || mask.contains(VodkaSyncMask::ANTI_BLUR) {
+        if cfg.rs_anti_blur {
+            upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
+            if !hw.is_amd {
+                upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
+                upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
+                upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
+                upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
+                upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
+            }
+        } else {
+            upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "motion_blur_limit", "default");
+            upsert_ini_key(&mut lines, Some("picture"), "motion_blur_scale", "default");
+            if !hw.is_amd {
+                upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "default");
+                upsert_ini_key(&mut lines, Some("picture"), "vignette", "default");
+                upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "default");
+                upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "default");
+                upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "default");
+            }
         }
     }
 
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "upscaler_sharpener",
-        cfg.vodka_sharpener.ini_val(),
-    );
-    if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
-        upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", "0");
-    } else if cfg.f10_picture_target == F10PictureTarget::KeepUserCurrent {
+    // 2. upscaler_sharpener: only touch on preset/full sync OR explicit SHARPENER toggle.
+    if full_sync || mask.contains(VodkaSyncMask::SHARPENER) {
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "upscaler_sharpener",
+            cfg.vodka_sharpener.ini_val(),
+        );
+    }
+
+    // 3. upscaler_sharpening: write "off" (valid VODKA value, never "0"), or heal legacy stuck "0".
+    if full_sync || mask.contains(VodkaSyncMask::SHARPENING) {
+        let target_sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
+            "off"
+        } else {
+            "default"
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", target_sharp);
+    } else {
         let stuck_zero = lines.iter().any(|l| {
             l.trim().split_once('=').is_some_and(|(k, v)| {
                 k.trim().eq_ignore_ascii_case("upscaler_sharpening") && v.trim() == "0"
             })
         });
         if stuck_zero {
-            upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", "default");
+            let target_sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
+                "off"
+            } else {
+                "default"
+            };
+            upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", target_sharp);
         }
     }
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "ray_reconstruction",
-        if hw.is_nvidia
-            && cfg.vodka_ray_reconstruction
-            && !(cfg.dlss5_enabled && hw.vram_mb > 0 && hw.vram_mb <= 18_432)
-        {
-            "on"
-        } else {
-            "off"
-        },
-    );
-    if hw.is_amd {
-        let _ = repair_amd_vodka_picture_keys(&mut lines, cfg.amd_antilag2, true);
-    }
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "draw_scale",
-        vodka_draw_scale_ini_val(cfg.vodka_draw_scale_pct),
-    );
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "crowd_density",
-        vodka_density_ini_val(cfg.vodka_crowd_density_pct),
-    );
-    upsert_ini_key(
-        &mut lines,
-        Some("picture"),
-        "traffic_density",
-        vodka_density_ini_val(cfg.vodka_traffic_density_pct),
-    );
 
-    let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
+    // 4. ray_reconstruction: write on preset/RAY_RECON toggle, OR enforce "off" under <=18GB DLSS 5.
+    if full_sync || mask.contains(VodkaSyncMask::RAY_RECON) {
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "ray_reconstruction",
+            if hw.is_nvidia && cfg.vodka_ray_reconstruction && !dlss5_vram_guard {
+                "on"
+            } else {
+                "off"
+            },
+        );
+    } else if dlss5_vram_guard {
+        upsert_ini_key(&mut lines, Some("picture"), "ray_reconstruction", "off");
+    }
+
+    if hw.is_amd {
+        let _ = repair_amd_vodka_picture_keys(&mut lines, cfg.amd_antilag2, full_sync);
+    }
+
+    // 5. draw_scale, crowd_density, traffic_density: only touch on preset/DENSITY_SCALE toggle.
+    if full_sync || mask.contains(VodkaSyncMask::DENSITY_SCALE) {
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "draw_scale",
+            vodka_draw_scale_ini_val(cfg.vodka_draw_scale_pct),
+        );
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "crowd_density",
+            vodka_density_ini_val(cfg.vodka_crowd_density_pct),
+        );
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "traffic_density",
+            vodka_density_ini_val(cfg.vodka_traffic_density_pct),
+        );
+    }
+
+    // 6. Frame Generation & Reflex arbitration:
+    //    - Reflex 2: enforce frame_generation = off & desired_fps = default; never force reflex = boost.
+    //    - clamp_vodka_fg_to_2x: ONLY during preset apply or first-time auto-tune (never KeepUserCurrent!).
     if reflex2_on {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
-        upsert_ini_key(&mut lines, Some("picture"), "reflex", "boost");
         upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
-    } else if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
+    } else if clamp_fg && !dlss5_fg_excludes_larp {
         clamp_vodka_fg_to_2x(&mut lines);
     }
 
@@ -3829,32 +4005,57 @@ pub fn sync_vodka_settings_ini_at(
     remove_ini_key(&mut lines, Some("picture"), "keep_graphics_pipelines");
     remove_empty_ini_section(&mut lines, "layer");
 
-    // Protect hair/fur rendering and prevent small-mesh/texture pop-in fluctuation on VODKA.
-    for key in [
-        "small_cull_threshold",
-        "hair_simulation_quality",
-        "fur_display_quality",
-    ] {
-        upsert_ini_key(&mut lines, Some("untested"), key, "default");
+    // Only reset small_cull_threshold / hair / fur on preset/full sync so manual F10 edits persist.
+    if full_sync {
+        for key in [
+            "small_cull_threshold",
+            "hair_simulation_quality",
+            "fur_display_quality",
+        ] {
+            upsert_ini_key(&mut lines, Some("untested"), key, "default");
+        }
     }
 
     let _ = dedup_ini_sections(&mut lines);
     flatten_vodka_ini_lines(&mut lines);
-    if cfg.dlss5_enabled && !reflex2_on {
-        if cfg.dlss5_fg_mult >= 2 {
-            upsert_ini_key(&mut lines, None, "frame_generation", "off");
+
+    if dlss5_fg_excludes_larp {
+        upsert_ini_key(&mut lines, None, "frame_generation", "off");
+    }
+
+    if !reflex2_on && !hw.is_amd {
+        if full_sync || mask.contains(VodkaSyncMask::REFLEX) {
+            let r_val = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
+                "off"
+            } else if cfg.dlss5_enabled {
+                if cfg.dlss5_fg_mult >= 2 { "off" } else { "on" }
+            } else {
+                "boost"
+            };
+            upsert_ini_key(&mut lines, None, "reflex", r_val);
+        } else if cfg.dlss5_enabled {
+            let dlss5_reflex = if cfg.dlss5_fg_mult >= 2 || cfg.reflex_mode == ReflexMode::Off {
+                Some("off")
+            } else if lines.iter().any(|l| {
+                l.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("reflex") && v.trim().eq_ignore_ascii_case("boost")
+                })
+            }) {
+                Some("on")
+            } else {
+                None
+            };
+            if let Some(v) = dlss5_reflex {
+                upsert_ini_key(&mut lines, None, "reflex", v);
+            }
         }
-        let dlss5_reflex = if cfg.dlss5_fg_mult >= 2 || cfg.reflex_mode == ReflexMode::Off {
-            "off"
-        } else {
-            "on"
-        };
-        upsert_ini_key(&mut lines, None, "reflex", dlss5_reflex);
     }
     let mut out = lines.join("\n");
     out.push('\n');
-    atomic_write_text(path, &out).map_err(|e| format!("write VODKA settings.ini failed: {e}"))?;
-    invalidate_fg_cache();
+    if out != existing {
+        atomic_write_text(path, &out).map_err(|e| format!("write VODKA settings.ini failed: {e}"))?;
+        invalidate_fg_cache();
+    }
     Ok(())
 }
 
@@ -4133,9 +4334,20 @@ pub fn patch_vodka_launcher_config_at(
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) -> Result<usize, String> {
+    use crate::config::VodkaSyncMask;
+
     let mut text = std::fs::read_to_string(path)
         .map_err(|e| format!("read launcher-config.json {}: {e}", path.display()))?;
     let mut changed = 0usize;
+
+    let mask = cfg.vodka_sync_mask;
+    let full_sync = cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent
+        || mask.contains(VodkaSyncMask::ALL);
+    let sync_budgets = full_sync || mask.contains(VodkaSyncMask::LAUNCHER_BUDGETS);
+    let sync_dlss_preset = full_sync || mask.contains(VodkaSyncMask::LAUNCHER_DLSS_PRESET);
+    let sync_subrender = full_sync
+        || mask.contains(VodkaSyncMask::LAUNCHER_SUBRENDER)
+        || mask.contains(VodkaSyncMask::FIRST_BOOT_OR_PRESET);
 
     let (obj_start, obj_end) = json_launch_object_range(&text);
     let ultrawide_on = json_find_value_span_in_slice(&text[obj_start..obj_end], "ultrawide")
@@ -4153,30 +4365,33 @@ pub fn patch_vodka_launcher_config_at(
         changed += 1;
     }
 
-    let eff_stream = if cfg.auto_vram_tuning {
-        hw.recommended_stream_budget_mb()
-    } else {
-        cfg.stream_budget_mb
-    };
-    if eff_stream > 0
-        && json_patch_launch_field(&mut text, "streamBudget", &eff_stream.to_string())
-    {
-        changed += 1;
-    }
+    if sync_budgets {
+        let eff_stream = if cfg.auto_vram_tuning {
+            hw.recommended_stream_budget_mb()
+        } else {
+            cfg.stream_budget_mb
+        };
+        if eff_stream > 0
+            && json_patch_launch_field(&mut text, "streamBudget", &eff_stream.to_string())
+        {
+            changed += 1;
+        }
 
-    if cfg.card_budget_mb > 0
-        && json_patch_launch_field(&mut text, "cardBudget", &cfg.card_budget_mb.to_string())
-    {
-        changed += 1;
-    }
+        if cfg.card_budget_mb > 0
+            && json_patch_launch_field(&mut text, "cardBudget", &cfg.card_budget_mb.to_string())
+        {
+            changed += 1;
+        }
 
-    let eff_mips = if cfg.auto_vram_tuning {
-        hw.recommended_kept_mips_mb()
-    } else {
-        cfg.kept_mips_mb
-    };
-    if eff_mips > 0 && json_patch_launch_field(&mut text, "keptMipsMb", &eff_mips.to_string()) {
-        changed += 1;
+        let eff_mips = if cfg.auto_vram_tuning {
+            hw.recommended_kept_mips_mb()
+        } else {
+            cfg.kept_mips_mb
+        };
+        if eff_mips > 0 && json_patch_launch_field(&mut text, "keptMipsMb", &eff_mips.to_string())
+        {
+            changed += 1;
+        }
     }
 
     let dlss_p = if hw.supports_dlss() {
@@ -4184,7 +4399,22 @@ pub fn patch_vodka_launcher_config_at(
     } else {
         "default"
     };
-    if json_patch_launch_field(&mut text, "dlssPreset", &json_escape_str_val(dlss_p)) {
+    let need_dlss_preset_repair = {
+        let (ls, le) = json_launch_object_range(&text);
+        json_find_value_span_in_slice(&text[ls..le], "dlssPreset").is_some_and(|(s, e)| {
+            let cur = text[ls + s..ls + e]
+                .trim()
+                .trim_matches('"');
+            if hw.supports_dlss() {
+                !matches!(cur, "M" | "L" | "K" | "J" | "E" | "F" | "default")
+            } else {
+                cur != "default"
+            }
+        })
+    };
+    if (sync_dlss_preset || need_dlss_preset_repair)
+        && json_patch_launch_field(&mut text, "dlssPreset", &json_escape_str_val(dlss_p))
+    {
         changed += 1;
     }
 
@@ -4197,55 +4427,70 @@ pub fn patch_vodka_launcher_config_at(
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(if hw.logical_cpus <= 12 { 5 } else { 8 })
         .clamp(5, 8);
-    if json_patch_launch_field(&mut text, "subrenderWorkers", &workers.to_string()) {
-        changed += 1;
-    }
-
-    let ds_cache = if cfg.dstorage_cache_gb > 0 {
-        cfg.dstorage_cache_gb
-    } else {
-        hw.recommended_dstorage_cache_gb()
+    let need_workers_repair = {
+        let (ls, le) = json_launch_object_range(&text);
+        json_find_value_span_in_slice(&text[ls..le], "subrenderWorkers").is_some_and(|(s, e)| {
+            text[ls + s..ls + e]
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|w| !(5..=8).contains(&w))
+        })
     };
-    if ds_cache > 0
-        && json_patch_launch_field(
-            &mut text,
-            "dstorageCacheGb",
-            &ds_cache.to_string(),
-        )
+    if (sync_subrender || need_workers_repair)
+        && json_patch_launch_field(&mut text, "subrenderWorkers", &workers.to_string())
     {
         changed += 1;
     }
 
+    if sync_budgets {
+        let ds_cache = if cfg.dstorage_cache_gb > 0 {
+            cfg.dstorage_cache_gb
+        } else {
+            hw.recommended_dstorage_cache_gb()
+        };
+        if ds_cache > 0
+            && json_patch_launch_field(&mut text, "dstorageCacheGb", &ds_cache.to_string())
+        {
+            changed += 1;
+        }
+    }
+
     let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
-    let allow_tearing = if cfg.no_tearing && !reflex2_on {
-        "false"
-    } else {
-        "true"
-    };
-    if json_patch_launch_field(&mut text, "allowTearing", allow_tearing) {
-        changed += 1;
-    }
-    if json_patch_launch_field(
-        &mut text,
-        "vsync",
-        if cfg.vodka_vsync && !reflex2_on {
-            "true"
-        } else {
+    if reflex2_on || full_sync || mask.contains(VodkaSyncMask::LAUNCHER_TEARING) {
+        let allow_tearing = if cfg.no_tearing && !reflex2_on {
             "false"
-        },
-    ) {
-        changed += 1;
-    }
-    if json_patch_launch_field(
-        &mut text,
-        "asyncCompute",
-        if !hw.is_amd && !cfg.dlss5_enabled && cfg.vodka_async_compute {
-            "true"
         } else {
-            "false"
-        },
-    ) {
-        changed += 1;
+            "true"
+        };
+        if json_patch_launch_field(&mut text, "allowTearing", allow_tearing) {
+            changed += 1;
+        }
+    }
+    if reflex2_on || full_sync || mask.contains(VodkaSyncMask::LAUNCHER_VSYNC) {
+        if json_patch_launch_field(
+            &mut text,
+            "vsync",
+            if cfg.vodka_vsync && !reflex2_on {
+                "true"
+            } else {
+                "false"
+            },
+        ) {
+            changed += 1;
+        }
+    }
+    if hw.is_amd || cfg.dlss5_enabled || full_sync || mask.contains(VodkaSyncMask::LAUNCHER_ASYNC) {
+        if json_patch_launch_field(
+            &mut text,
+            "asyncCompute",
+            if !hw.is_amd && !cfg.dlss5_enabled && cfg.vodka_async_compute {
+                "true"
+            } else {
+                "false"
+            },
+        ) {
+            changed += 1;
+        }
     }
     if !hw.is_nvidia {
         let (ls, le) = json_launch_object_range(&text);
@@ -4256,45 +4501,57 @@ pub fn patch_vodka_launcher_config_at(
             changed += 1;
         }
     }
-    if json_patch_launch_field(
-        &mut text,
-        "hidePipelineBanner",
-        if cfg.vodka_hide_pipeline_banner { "true" } else { "false" },
-    ) {
+    if (full_sync || mask.contains(VodkaSyncMask::LAUNCHER_BANNER))
+        && json_patch_launch_field(
+            &mut text,
+            "hidePipelineBanner",
+            if cfg.vodka_hide_pipeline_banner { "true" } else { "false" },
+        )
+    {
         changed += 1;
     }
-    if json_patch_launch_field(
-        &mut text,
-        "weatherFix",
-        if cfg.weather_fix { "true" } else { "false" },
-    ) {
+    if (full_sync || mask.contains(VodkaSyncMask::LAUNCHER_WEATHER))
+        && json_patch_launch_field(
+            &mut text,
+            "weatherFix",
+            if cfg.weather_fix { "true" } else { "false" },
+        )
+    {
         changed += 1;
     }
-    if json_patch_launch_field(
-        &mut text,
-        "dsTriggers",
-        if cfg.ds_triggers { "true" } else { "false" },
-    ) {
+    if (full_sync || mask.contains(VodkaSyncMask::LAUNCHER_DS_TRIGGERS))
+        && json_patch_launch_field(
+            &mut text,
+            "dsTriggers",
+            if cfg.ds_triggers { "true" } else { "false" },
+        )
+    {
         changed += 1;
     }
-    if json_patch_launch_field(
-        &mut text,
-        "perfOverlay",
-        if cfg.larp_perf_overlay_boot { "true" } else { "false" },
-    ) {
+    if (full_sync || mask.contains(VodkaSyncMask::LAUNCHER_PERF))
+        && json_patch_launch_field(
+            &mut text,
+            "perfOverlay",
+            if cfg.larp_perf_overlay_boot { "true" } else { "false" },
+        )
+    {
         changed += 1;
     }
 
+    let dlss5_no_f10_fg = hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg();
     let use_mfg = hw.is_nvidia
         && cfg.mfg_unlocker
         && !reflex2_on
+        && !dlss5_no_f10_fg
         && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell;
-    if json_patch_launch_field(
-        &mut text,
-        "useMfgUnlocker",
-        if use_mfg { "true" } else { "false" },
-    ) {
-        changed += 1;
+    if reflex2_on || dlss5_no_f10_fg || full_sync || mask.contains(VodkaSyncMask::LAUNCHER_MFG) {
+        if json_patch_launch_field(
+            &mut text,
+            "useMfgUnlocker",
+            if use_mfg { "true" } else { "false" },
+        ) {
+            changed += 1;
+        }
     }
 
     if changed > 0 {
@@ -5244,7 +5501,12 @@ mod tests {
         )
         .unwrap();
 
-        let mut hw = HardwareProfile::default();
+        let mut hw = HardwareProfile {
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 100,
+            ..HardwareProfile::default()
+        };
         hw.update_gpu("NVIDIA GeForce RTX 5060 Ti".into(), 16_300);
         let mut cfg = BoostConfig::for_hardware(&hw);
         cfg.apply_preset(SmartPreset::SeriesXBalanced, &hw);
@@ -6534,7 +6796,7 @@ if ($opt['hdr'] -notin 'off', 'on') {
             device_id: 0x73DF,
             vram_mb: 12_288,
         });
-        let cfg = BoostConfig::for_hardware(&hw);
+        let mut cfg = BoostConfig::for_hardware(&hw);
         assert!(!cfg.vodka_ray_reconstruction);
         assert!(!cfg.vodka_async_compute);
 
@@ -6564,6 +6826,16 @@ if ($opt['hdr'] -notin 'off', 'on') {
             0
         );
 
+        // Passive KeepUserCurrent fixes broken AMD keys without overwriting user motion_blur,
+        // while explicit AMD sync (ALL / ApplyAmdF10Profile) enforces antilag2 = on & motion_blur = off.
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let ini_passive = std::fs::read_to_string(&set_path).unwrap();
+        assert!(ini_passive.contains("upscaler = fsr"), "expected fsr:\n{ini_passive}");
+        assert!(ini_passive.contains("ray_reconstruction = off"), "expected rr off:\n{ini_passive}");
+        assert!(ini_passive.contains("reflex = off"), "expected reflex off:\n{ini_passive}");
+        assert!(!ini_passive.contains("motion_blur = off"), "passive KeepUserCurrent must not clobber motion_blur:\n{ini_passive}");
+
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
         sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
         let ini = std::fs::read_to_string(&set_path).unwrap();
         assert!(ini.contains("upscaler = fsr"), "expected fsr:\n{ini}");
@@ -6635,8 +6907,17 @@ if ($opt['hdr'] -notin 'off', 'on') {
             "{\n  \"launch\": {\n    \"subrenderWorkers\": 6,\n    \"asyncCompute\": true\n  }\n}\n",
         )
         .unwrap();
+        // Passive KeepUserCurrent enforces asyncCompute = false (DLSS 5 safety) while preserving user subrenderWorkers: 6.
+        let passive_changed = patch_vodka_launcher_config_at(&cfg_path, &cfg, &hw).unwrap();
+        assert_eq!(passive_changed, 1);
+        let lcfg_passive = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(lcfg_passive.contains("\"asyncCompute\": false"), "{lcfg_passive}");
+        assert!(lcfg_passive.contains("\"subrenderWorkers\": 6"), "{lcfg_passive}");
+
+        // First-time auto-tune / preset apply clamps subrenderWorkers 6 -> 5 on 6C/12T.
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::FIRST_BOOT_OR_PRESET);
         let changed = patch_vodka_launcher_config_at(&cfg_path, &cfg, &hw).unwrap();
-        assert!(changed >= 2);
+        assert!(changed >= 1);
         let lcfg_out = std::fs::read_to_string(&cfg_path).unwrap();
         assert!(lcfg_out.contains("\"asyncCompute\": false"), "{lcfg_out}");
         assert!(lcfg_out.contains("\"subrenderWorkers\": 5"), "{lcfg_out}");
@@ -6747,7 +7028,8 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(plan.iter().any(|(k, v)| *k == "LARP_VSYNC" && v == "0"));
         assert!(!plan.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATOR"));
 
-        // Larp + VODKA settings.ini sync force frame_generation = off & reflex = boost even on KeepUserCurrent.
+        // Larp + VODKA settings.ini sync force frame_generation = off & desired_fps = default on KeepUserCurrent,
+        // leaving user `reflex` untouched (LARP_REFLEX2=1 drives Latewarp without forcing `reflex = boost`).
         let dir = std::env::temp_dir().join(format!("m0_r2_ports_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let larp_root = dir.join("Larp");
@@ -6785,7 +7067,17 @@ if ($opt['hdr'] -notin 'off', 'on') {
         sync_f10_settings_ini_at(&larp_set, &cfg, &hw_rtx).unwrap();
         let ltxt = std::fs::read_to_string(&larp_set).unwrap();
         assert!(ltxt.contains("frame_generation = off"), "{ltxt}");
-        assert!(ltxt.contains("reflex = boost"), "{ltxt}");
+        assert!(ltxt.contains("reflex = on"), "Reflex 2 must preserve user reflex:\n{ltxt}");
+        assert!(!ltxt.contains("reflex = boost"), "Reflex 2 must not force reflex=boost:\n{ltxt}");
+
+        // Switching Reflex -> Off explicitly syncs reflex = off in Larp KeepUserCurrent mode too.
+        cfg.reflex_mode = ReflexMode::Off;
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+        sync_f10_settings_ini_at(&larp_set, &cfg, &hw_rtx).unwrap();
+        let loff = std::fs::read_to_string(&larp_set).unwrap();
+        assert!(loff.contains("reflex = off"), "{loff}");
+        cfg.clear_vodka_sync();
+        cfg.reflex_mode = ReflexMode::Reflex2FrameWarp;
 
         let lcfg = vodka_root.join("launcher-config.json");
         std::fs::write(
@@ -6910,7 +7202,8 @@ if ($opt['hdr'] -notin 'off', 'on') {
             Some("2560x1440")
         );
 
-        // 3. sync_vodka_settings_ini_at cleans all 6 unknown keys + resolution & clamps 4x -> 2x.
+        // 3. Passive KeepUserCurrent strips the 7 unknown/Larp-only keys while preserving manual frame_generation = 4x.
+        //    First-boot / preset sync clamps 4x -> 2x and resets cull/hair/fur defaults.
         cfg.reflex_mode = ReflexMode::Reflex1;
         let set_path = dir.join("settings.ini");
         std::fs::write(
@@ -6919,12 +7212,8 @@ if ($opt['hdr'] -notin 'off', 'on') {
         )
         .unwrap();
         sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
-        let out = std::fs::read_to_string(&set_path).unwrap();
-        assert!(out.contains("frame_generation = 2x"), "{out}");
-        assert!(out.contains("small_cull_threshold = default"), "{out}");
-        assert!(out.contains("hair_simulation_quality = default"), "{out}");
-        assert!(out.contains("fur_display_quality = default"), "{out}");
-        assert!(!out.contains("[layer]"), "{out}");
+        let out_passive = std::fs::read_to_string(&set_path).unwrap();
+        assert!(out_passive.contains("frame_generation = 4x"), "passive KeepUserCurrent must preserve 4x FG:\n{out_passive}");
         for bad in [
             "resolution =",
             "weather_fix =",
@@ -6934,8 +7223,17 @@ if ($opt['hdr'] -notin 'off', 'on') {
             "object_detail_distance =",
             "keep_graphics_pipelines =",
         ] {
-            assert!(!out.contains(bad), "unexpected key {bad} in:\n{out}");
+            assert!(!out_passive.contains(bad), "unexpected key {bad} in:\n{out_passive}");
         }
+
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let out = std::fs::read_to_string(&set_path).unwrap();
+        assert!(out.contains("frame_generation = 2x"), "{out}");
+        assert!(out.contains("small_cull_threshold = default"), "{out}");
+        assert!(out.contains("hair_simulation_quality = default"), "{out}");
+        assert!(out.contains("fur_display_quality = default"), "{out}");
+        assert!(!out.contains("[layer]"), "{out}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7158,6 +7456,171 @@ if ($opt['hdr'] -notin 'off', 'on') {
             assert!(unstick.contains(key), "missing {key} in:\n{unstick}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keep_user_current_preserves_vodka_f10_and_launcher_prefs_and_uses_valid_values() {
+        let dir = std::env::temp_dir().join(format!("m0_vodka_noclobber_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            is_ryzen_or_amd_cpu: true,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_300,
+        });
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.rs_anti_blur = false;
+        cfg.vodka_ray_reconstruction = false;
+        cfg.dlss5_enabled = false;
+        cfg.reflex_mode = ReflexMode::Reflex1;
+        cfg.f10_picture_target = F10PictureTarget::KeepUserCurrent;
+        cfg.clear_vodka_sync();
+
+        // 1. Passive KeepUserCurrent (VodkaSyncMask::NONE) must leave all user F10 settings untouched.
+        let set_path = dir.join("settings.ini");
+        let user_ini = "\
+upscaler = dlss
+upscaler_sharpening = 0.4
+upscaler_sharpener = nis
+ray_reconstruction = on
+frame_generation = 4x
+reflex = boost
+motion_blur = off
+motion_blur_limit = 4
+motion_blur_scale = 0.25
+depth_of_field = off
+vignette = off
+aim_vignette = off
+dark_edges = off
+heat_haze = off
+draw_scale = 70%
+crowd_density = 65%
+traffic_density = 75%
+small_cull_threshold = 0.5
+hair_simulation_quality = high
+fur_display_quality = high
+";
+        std::fs::write(&set_path, user_ini).unwrap();
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let after_passive = std::fs::read_to_string(&set_path).unwrap();
+        for expected in [
+            "upscaler_sharpening = 0.4",
+            "upscaler_sharpener = nis",
+            "ray_reconstruction = on",
+            "frame_generation = 4x",
+            "reflex = boost",
+            "motion_blur = off",
+            "depth_of_field = off",
+            "draw_scale = 70%",
+            "crowd_density = 65%",
+            "traffic_density = 75%",
+            "small_cull_threshold = 0.5",
+            "hair_simulation_quality = high",
+            "fur_display_quality = high",
+        ] {
+            assert!(after_passive.contains(expected), "clobbered {expected}:\n{after_passive}");
+        }
+
+        // 2. Enabling neural_clarity writes valid `upscaler_sharpening = off` (NEVER `= 0`),
+        //    and ReflexMode::Off writes `reflex = off` even when dlss5_enabled is false, without touching ray_reconstruction.
+        cfg.neural_clarity = crate::config::NeuralClarityMode::Natural;
+        cfg.reflex_mode = ReflexMode::Off;
+        cfg.mark_vodka_sync(
+            crate::config::VodkaSyncMask::SHARPENING
+                .union(crate::config::VodkaSyncMask::REFLEX),
+        );
+        sync_vodka_settings_ini_at(&set_path, &cfg, &hw).unwrap();
+        let after_toggle = std::fs::read_to_string(&set_path).unwrap();
+        assert!(after_toggle.contains("upscaler_sharpening = off"), "{after_toggle}");
+        assert!(!after_toggle.contains("upscaler_sharpening = 0"), "{after_toggle}");
+        assert!(after_toggle.contains("reflex = off"), "{after_toggle}");
+        assert!(after_toggle.contains("ray_reconstruction = on"), "{after_toggle}");
+        assert!(after_toggle.contains("frame_generation = 4x"), "{after_toggle}");
+
+        // 3. Passive KeepUserCurrent preserves valid user VODKA launcher-config.json preferences.
+        cfg.clear_vodka_sync();
+        let lcfg_path = dir.join("launcher-config.json");
+        let user_lcfg = r#"{
+  "launch": {
+    "cardBudget": 10240,
+    "keptMipsMb": 1024,
+    "dlssPreset": "K",
+    "subrenderWorkers": 7,
+    "dstorageCacheGb": 256,
+    "allowTearing": false,
+    "vsync": true,
+    "asyncCompute": true,
+    "hidePipelineBanner": true,
+    "weatherFix": false,
+    "dsTriggers": false,
+    "perfOverlay": true,
+    "useMfgUnlocker": true
+  }
+}"#;
+        std::fs::write(&lcfg_path, user_lcfg).unwrap();
+        let passive_lcfg_changed = patch_vodka_launcher_config_at(&lcfg_path, &cfg, &hw).unwrap();
+        assert_eq!(passive_lcfg_changed, 0);
+
+        // 4. Toggling ONLY perfOverlay modifies only perfOverlay without touching vsync / dlssPreset / workers.
+        cfg.larp_perf_overlay_boot = false;
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_PERF);
+        let perf_changed = patch_vodka_launcher_config_at(&lcfg_path, &cfg, &hw).unwrap();
+        assert_eq!(perf_changed, 1);
+        let after_perf = std::fs::read_to_string(&lcfg_path).unwrap();
+        assert!(after_perf.contains("\"perfOverlay\": false"), "{after_perf}");
+        assert!(after_perf.contains("\"vsync\": true"), "{after_perf}");
+        assert!(after_perf.contains("\"dlssPreset\": \"K\""), "{after_perf}");
+        assert!(after_perf.contains("\"subrenderWorkers\": 7"), "{after_perf}");
+        assert!(after_perf.contains("\"asyncCompute\": true"), "{after_perf}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase_a_loader_safe_boot_flags_parse_and_resolve_cleanly() {
+        let def = PhaseABootFlags::default();
+        assert!(!def.mod_menu_only);
+        assert!(def.inject_enabled);
+        assert_eq!(def.display_mode, crate::config::DisplayModeOpt::Borderless);
+        assert_eq!(def.display_mode.env_val(), "borderless");
+
+        let custom = PhaseABootFlags::parse_ini(
+            "[UI]\nmod_menu_only=1\n[LarpEngine]\ninject_enabled=1\n[VisualsAndQoL]\ndisplay_mode=fullscreen\nhdr_enabled=1\n",
+        );
+        assert!(custom.mod_menu_only);
+        assert!(custom.inject_enabled);
+        assert!(custom.hdr_enabled);
+        assert_eq!(
+            custom.display_mode,
+            crate::config::DisplayModeOpt::Fullscreen
+        );
+
+        let dir = std::env::temp_dir().join(format!("m0_phase_a_stuff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        assert_eq!(
+            resolve_stuff_dir_for_dll_dir(Some(&bin_dir)),
+            Some(dir.join("M0ModMenu"))
+        );
+        std::fs::write(bin_dir.join("M0Config.ini"), "mod_menu_only=0\r\n").unwrap();
+        assert_eq!(
+            resolve_stuff_dir_for_dll_dir(Some(&bin_dir)),
+            Some(bin_dir.clone())
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -289,6 +289,7 @@ pub struct LauncherState {
     /// `0` = idle, `1` = capturing Menu, `2` = Trainer, `3` = Waypoint.
     pub capturing_slot: u8,
     pub last_loaded_dir: Option<PathBuf>,
+    pub last_loaded_cfg_mtime: Option<std::time::SystemTime>,
     pub update_state: UpdateState,
     pub self_update_tag: String,
     pub post_update_from: Option<String>,
@@ -472,6 +473,7 @@ impl LauncherState {
             preset_dirty: false,
             capturing_slot: 0,
             last_loaded_dir: initial_dir,
+            last_loaded_cfg_mtime: None,
             update_state: UpdateState::Idle,
             self_update_tag: String::new(),
             post_update_from: None,

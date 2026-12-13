@@ -7972,6 +7972,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if need_metaped {
             step_metaped_item_queue(base, &rvas, tick);
         }
+        if crate::protag_swap::has_due_cutscene_headgear_restore(mono_now_ms()) {
+            step_pending_cutscene_headgear_restore(base, &rvas);
+        }
         if pending_outfit {
             step_pending_outfit_apply(base, &rvas, tick);
         }
@@ -8178,6 +8181,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         let pt0 = prof.then(Instant::now);
         if custom_grip_bits != 0
             && let Some(veh) = active_or_last_vehicle(base, &rvas)
+            && vehicle_is_road_class_safe(veh, &rvas)
         {
             let veh_or_val_changed = LAST_GRIP_VEH_PTR.load(Ordering::Relaxed) != veh
                 || LAST_GRIP_APPLIED_BITS.load(Ordering::Relaxed) != custom_grip_bits;
@@ -8185,15 +8189,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
                 let mult = f32::from_bits(custom_grip_bits);
                 let wc = record_veh_wheel_comp(base, &rvas, veh);
                 if wc > 0x10000 {
-                    write_vehicle_axle_grip(wc, mult);
                     let eng = read_veh_engine_comp(base, &rvas, veh);
-                    if eng > 0x10000 {
-                        let eng_addr = (eng + 0x444) as usize;
-                        if trainer::safe_read::<f32>(eng_addr)
-                            .is_none_or(|c| !c.is_finite() || (c - mult).abs() > 1e-4)
-                        {
-                            let _ = trainer::safe_write::<f32>(eng_addr, mult);
-                        }
+                    let eng_drifted = eng > 0x10000
+                        && trainer::safe_read::<f32>((eng + 0x444) as usize)
+                            .is_none_or(|c| !c.is_finite() || (c - mult).abs() > 1e-4);
+                    if veh_or_val_changed || eng_drifted {
+                        apply_vehicle_grip_mult_to_veh_raw(base, &rvas, veh, wc, eng, mult);
                     }
                     LAST_GRIP_VEH_PTR.store(veh, Ordering::Relaxed);
                     LAST_GRIP_APPLIED_BITS.store(custom_grip_bits, Ordering::Relaxed);
@@ -21507,31 +21508,6 @@ fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool
     }
 }
 
-/// Helper: writes `[base_grip * mult; 4]` onto every axle block (`+0x60..+0x70`) in `CVehicleWheelComp`.
-fn write_vehicle_axle_grip(wc: u64, mult: f32) {
-    if wc > 0x10000
-        && let (Some(axle_cnt), Some(axle_arr)) = (
-            trainer::safe_read::<i32>((wc + 0x64) as usize),
-            trainer::safe_read::<u64>((wc + 0x68) as usize),
-        )
-        && axle_cnt > 0
-        && axle_cnt <= 16
-        && axle_arr > 0x10000
-    {
-        for i in 0..(axle_cnt as u64) {
-            if let Some(axle) = trainer::safe_read::<u64>((axle_arr + i * 8) as usize)
-                && axle > 0x10000
-                && let Some(base_grip) = trainer::safe_read::<f32>((axle + 0x3c) as usize)
-                && base_grip.is_finite()
-                && base_grip > 0.001
-            {
-                let v = base_grip * mult;
-                let _ = trainer::safe_write::<[f32; 4]>((axle + 0x60) as usize, [v; 4]);
-            }
-        }
-    }
-}
-
 /// Toggles Low-Grip / Drift Tires via native `SET_VEHICLE_REDUCE_GRIP(&veh_h, drift_on)`.
 /// Strictly requires road vehicle class (`<= 6`) AND valid `CVehicleWheelComp` (`wc > 0x10000`) because
 /// the native function unconditionally dereferences `get_veh_wheel_comp(ent_id)` (crashes on boats!).
@@ -21556,9 +21532,6 @@ fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
         set_drift(&vh, u8::from(drift_on));
     }
-    if !drift_on {
-        write_vehicle_axle_grip(wc, 1.0);
-    }
 }
 
 /// Binary-verified GTA VI native Earth vehicle gravity (`veh_set_gravity_enabled` sets `9.8f`).
@@ -21575,27 +21548,20 @@ pub(crate) fn resolved_grip_mult_arg(mult: f32) -> (f32, bool) {
     (if is_default { 1.0 } else { clamped }, is_default)
 }
 
-/// Sets custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) on every axle block
-/// of `CVehicleWheelComp` (`+0x64/+0x68` -> `[axle+0x60..+0x70] = [base_grip * mult; 4]`) + native
-/// `[veh_engine_comp + 0x444]` hook, persisted per-tick while `mult != 1.0` so physics recovery never overwrites it!
-/// Strictly guards road class (`<= 6`), `CVehicleWheelComp`, and `CVehicleEngineComp` before native calls.
-fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if !vehicle_is_road_class_safe(veh, rvas) {
+/// Applies tire grip strictly to `veh` using native `fn_veh_set_grip_mult` and `[eng + 0x444]`
+/// without mutating `VEH_GRIP_MULT_OVERRIDE_BITS` (so one-click upgrades never hijack future
+/// spawned vehicles, and raw `CWheel + 0x60..+0x70` geometry vectors remain untouched).
+fn apply_vehicle_grip_mult_to_veh_raw(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    wc: u64,
+    eng: u64,
+    grip_arg: f32,
+) {
+    if wc <= 0x10000 || !vehicle_is_road_class_safe(veh, rvas) {
         return;
     }
-    let wc = record_veh_wheel_comp(base, rvas, veh);
-    if wc <= 0x10000 {
-        return;
-    }
-    let eng = read_veh_engine_comp(base, rvas, veh);
-    let (grip_arg, is_default) = resolved_grip_mult_arg(mult);
-    VEH_GRIP_MULT_OVERRIDE_BITS.store(
-        if is_default { 0 } else { grip_arg.to_bits() },
-        Ordering::Relaxed,
-    );
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
         if rvas.fn_veh_set_reduce_grip != 0 {
             let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
@@ -21607,13 +21573,38 @@ fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_grip_mult) as usize) };
             // `[eng + 0x444]` defaults to `1.0f` (`0x3f800000`); never write `-1.0f`!
             set_grip(&vh, grip_arg);
-        } else if eng > 0x10000 {
-            let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, grip_arg);
         }
-    } else if eng > 0x10000 {
-        let _ = trainer::safe_write::<f32>((eng + 0x444) as usize, grip_arg);
     }
-    write_vehicle_axle_grip(wc, grip_arg);
+    if eng > 0x10000 {
+        let eng_addr = (eng + 0x444) as usize;
+        if trainer::safe_read::<f32>(eng_addr)
+            .is_none_or(|c| !c.is_finite() || (c - grip_arg).abs() > 1e-4)
+        {
+            let _ = trainer::safe_write::<f32>(eng_addr, grip_arg);
+        }
+    }
+}
+
+/// Sets global custom tire grip multiplier (`0.25x` super drift .. `2.50x` super grip) via native
+/// `fn_veh_set_grip_mult` and `[veh_engine_comp + 0x444]`, persisted while `mult != 1.0`.
+fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
+    let (grip_arg, is_default) = resolved_grip_mult_arg(mult);
+    VEH_GRIP_MULT_OVERRIDE_BITS.store(
+        if is_default { 0 } else { grip_arg.to_bits() },
+        Ordering::Relaxed,
+    );
+    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+        return;
+    };
+    if !vehicle_is_road_class_safe(veh, rvas) {
+        return;
+    }
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if wc <= 0x10000 {
+        return;
+    }
+    let eng = read_veh_engine_comp(base, rvas, veh);
+    apply_vehicle_grip_mult_to_veh_raw(base, rvas, veh, wc, eng, grip_arg);
 }
 
 fn apply_vehicle_stunt(base: u64, rvas: &RvaTable, kind: u8) {
@@ -22685,12 +22676,16 @@ fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
 }
 
+/// Mod bits applied by one-click Max Upgrade (excludes bit 27 Hydraulics so ride height never jumps).
+pub(crate) const MAX_UPGRADE_MOD_BITS: [u32; 6] = [23, 24, 25, 26, 28, 29];
+
 /// Classic Menyoo One-Click Max Upgrade:
 /// - Safe on EVERY vehicle class (cars, bikes, quads, watercraft/boats, aircraft, trains, bicycles):
 ///   full silent repair + super-wash + full fuel + 0x fuel burn + showroom gloss + saved custom RGB.
-/// - Automotive road mods (Mod Kit 0 + Nitrous/Turbo/Subwoofer/TyreSmoke/Hydraulics/Xenon/FireRetardent +
-///   Bulletproof Tires + 1.35x Race Grip + Underglow Neon) apply strictly to motorized wheeled road
-///   vehicles with a live `CVehicleWheelComp`, preventing NULL-pointer crashes on watercraft/aircraft/trains!
+/// - Automotive road mods (Mod Kit 0 + Nitrous/Turbo/Subwoofer/TyreSmoke/Xenon/FireRetardent +
+///   Bulletproof Tires + per-vehicle 1.35x Race Grip + Underglow Neon) apply strictly to motorized
+///   wheeled road vehicles with a live `CVehicleWheelComp`, preventing NULL-pointer crashes and never
+///   leaking global grip or hydraulics onto future spawned vehicles!
 fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
     let Some(veh) = active_or_last_vehicle(base, rvas) else {
         return;
@@ -22706,14 +22701,15 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
     apply_vehicle_gloss(base, rvas, 1.0);
 
     let veh_type = read_vehicle_type(veh, rvas);
-    let has_wheels = record_veh_wheel_comp(base, rvas, veh) > 0x10000;
-    if vehicle_supports_road_mods(veh_type) && has_wheels {
+    let wc = record_veh_wheel_comp(base, rvas, veh);
+    if vehicle_supports_road_mods(veh_type) && wc > 0x10000 {
         apply_vehicle_mod_kit(base, rvas, 0);
-        for bit in [23u32, 24, 25, 26, 27, 28, 29] {
+        for bit in MAX_UPGRADE_MOD_BITS {
             apply_vehicle_mod_bit(base, rvas, bit, true);
         }
         apply_vehicle_bulletproof_tires(base, rvas, true);
-        apply_vehicle_grip_mult(base, rvas, 1.35);
+        let eng = read_veh_engine_comp(base, rvas, veh);
+        apply_vehicle_grip_mult_to_veh_raw(base, rvas, veh, wc, eng, 1.35);
         apply_vehicle_neon_channels(base, rvas, [true, true, true, true]);
         apply_vehicle_neon_rgb(base, rvas, [0.0, 0.92, 1.0]);
     }
@@ -23631,7 +23627,8 @@ fn apply_metaped_outfit_for_ped(
     // (`0x0f`) bits — querying `fn_lookup_outfit_record` prevents `StreamAndApplyMetaPedOutfit`
     // from stalling mid-teardown on outfits that only carry LOD0 (`rec_lod == 0x01`)!
     if is_local_player {
-        crate::protag_swap::note_m0_wardrobe_activity();
+        let base_mp = read_ped_metaped_type(base, rvas, ped);
+        crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
         crate::protag_swap::invalidate_unswapped_headgear_cats(&[]);
         let want_lod = (((oh.flags >> 16) & 0xFF) as u8) | 0x01;
         let mut safe_lod = want_lod;
@@ -28556,6 +28553,7 @@ struct QueuedMetaPedItem {
 struct ActiveMetaPedStream {
     ped: u64,
     item_hash: u32,
+    var_hash: u32,
     cat_hash: u32,
     mp_type: u8,
     handle12b: [u8; 12],
@@ -29539,7 +29537,8 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
         .min(128);
     let default_var = rvas.metaped_default_var_hash;
     let mp_type = read_ped_metaped_type(base, rvas, ped);
-    if read_local_ped(base, rvas) == Some(ped) {
+    let is_local_inspect = !nearest_npc && read_local_ped(base, rvas) == Some(ped);
+    if is_local_inspect {
         ACTIVE_PLAYER_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
     } else if nearest_npc {
         NEAREST_NPC_METAPED_TYPE.store(mp_type, Ordering::Relaxed);
@@ -29627,6 +29626,14 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
                 }
             } else {
                 equipped_var = default_var;
+            }
+            if is_local_inspect && crate::protag_swap::is_protected_cutscene_mask_cat_pub(cat_hash) {
+                crate::protag_swap::note_equipped_headgear_item(
+                    mp_type,
+                    item_hash,
+                    equipped_var,
+                    cat_hash,
+                );
             }
             parts.push(trainer::SavedMetaPedPart {
                 category_hash: cat_hash,
@@ -29736,9 +29743,10 @@ fn apply_remove_metaped_category(base: u64, rvas: &RvaTable, cat_hash: u32, near
     };
     // SAFETY: verified 2-arg `remove_shop_item_by_cat(&ped_h, cat_or_item_hash)` (main-thread safe).
     if !nearest_npc && read_local_ped(base, rvas) == Some(ped) {
-        clear_locked_grooming_cats(&[cat_hash]);
+        let resolved_cat = crate::protag_swap::resolve_cat_for_invalidate(cat_hash);
+        clear_locked_grooming_cats(&[resolved_cat]);
         crate::protag_swap::note_m0_wardrobe_activity();
-        crate::protag_swap::invalidate_unswapped_headgear_cats(&[cat_hash]);
+        crate::protag_swap::invalidate_unswapped_headgear_cats(&[resolved_cat]);
     }
     let rem: extern "system" fn(*const trainer::ScriptHandle, u32) =
         unsafe { std::mem::transmute((base + rvas.fn_remove_shop_item_by_cat) as usize) };
@@ -29908,6 +29916,79 @@ pub(crate) fn next_metaped_lod_fallback(cur_mask: u8) -> Option<u8> {
     }
 }
 
+/// Belt-and-suspenders cutscene headgear merge restore for non-composed (`kind != 3`) mission
+/// looks or worker-thread outfit changes where inline composer patching could not run.
+fn step_pending_cutscene_headgear_restore(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    if IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        || !ped_has_metaped(base, rvas, ped)
+        || rvas.fn_get_ped_metaped_data == 0
+    {
+        return;
+    }
+    let base_mp = read_ped_metaped_type(base, rvas, ped);
+    let tracked = crate::protag_swap::take_due_headgear_restore_for_ped(base_mp, mono_now_ms());
+    if tracked.is_empty() {
+        return;
+    }
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    let get_mp: extern "system" fn(u32) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_ped_metaped_data) as usize) };
+    let mp_data = get_mp(ent_id);
+    if mp_data <= 0x10000 {
+        return;
+    }
+    let mut reader = trainer::FastSafeReader::new();
+    let count = reader
+        .read::<u32>((mp_data + 0x160) as usize)
+        .unwrap_or(0)
+        .min(128);
+    let mut equipped_items = Vec::with_capacity(count as usize);
+    let mut equipped_cats = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        let chunk_addr = (mp_data + 0x168 + u64::from(i / 3) * 8) as usize;
+        let Some(chunk) = reader.read::<u64>(chunk_addr) else {
+            break;
+        };
+        if chunk <= 0x10000 {
+            continue;
+        }
+        let slot_ptr = chunk + u64::from(i % 3) * 0x28;
+        let Some(item_ptr) = reader.read::<u64>(slot_ptr as usize) else {
+            continue;
+        };
+        if item_ptr <= 0x10000 {
+            continue;
+        }
+        let item_hash = reader.read::<u32>((item_ptr + 0x50) as usize).unwrap_or(0);
+        let cat_hash = reader.read::<u32>((item_ptr + 0x54) as usize).unwrap_or(0);
+        if item_hash != 0 {
+            equipped_items.push(item_hash);
+        }
+        if cat_hash != 0 {
+            equipped_cats.push(cat_hash);
+        }
+    }
+    // Full special costume overrides (e.g. Swap Full Costume slot) intentionally replace headgear.
+    if equipped_cats.contains(&0xef5a_87f3) {
+        return;
+    }
+    let mut restored_any = false;
+    for (cat, item_hash, var_hash) in tracked {
+        if item_hash != 0 && !equipped_items.contains(&item_hash) && !equipped_cats.contains(&cat) {
+            enqueue_metaped_item_on_main_ex(base, rvas, item_hash, var_hash, false, true);
+            restored_any = true;
+        }
+    }
+    if restored_any {
+        crate::protag_swap::record_cutscene_mask_saved_restore();
+    }
+}
+
 /// W3C: Exact 5-step skeleton-safe, non-blocking MetaPed item streaming & direct equip state machine:
 /// `ped_has_metaped -> get_metaped_type -> metaped_lookup_item + metaped_validate_item_var
 ///  -> build_metaped_item_handle_12b + metaped_set_handle_lod_mask
@@ -29976,6 +30057,15 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 act.use_replace,
             ) {
                 let is_local = read_local_ped(base, rvas) == Some(act.ped);
+                if is_local {
+                    let base_mp = read_ped_metaped_type(base, rvas, act.ped);
+                    crate::protag_swap::note_equipped_headgear_item(
+                        base_mp,
+                        act.item_hash,
+                        act.var_hash,
+                        act.cat_hash,
+                    );
+                }
                 let cd_ms = if is_local {
                     PLAYER_METAPED_ITEM_COOLDOWN_MS
                 } else {
@@ -30287,6 +30377,14 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             item.force_stack,
             use_replace_override,
         ) {
+            if is_local_player {
+                crate::protag_swap::note_equipped_headgear_item(
+                    base_mp,
+                    item.item_hash,
+                    var_hash,
+                    item_cat_hash,
+                );
+            }
             let cd_ms = if is_local_player {
                 PLAYER_METAPED_ITEM_COOLDOWN_MS
             } else {
@@ -30336,6 +30434,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         *g = Some(ActiveMetaPedStream {
             ped,
             item_hash: item.item_hash,
+            var_hash,
             cat_hash: item_cat_hash,
             mp_type,
             handle12b,
@@ -38348,22 +38447,23 @@ fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash:
     }
 }
 
+pub(crate) const MAX_OUT_LABELS: [&str; 9] = [
+    "Engine",
+    "Brakes",
+    "Transmission",
+    "Spoiler",
+    "Exhaust",
+    "Front Bumper",
+    "Rear Bumper",
+    "Hood / Bonnet",
+    "Skirts",
+];
+
 /// W9B 1-Click "Max Out Vehicle (LSC Full Upgrade)": scans available categories on the active vehicle
-/// and equips the highest-index item across Engine, Brakes, Transmission, Suspension, Spoiler, Exhaust,
-/// Front/Rear Bumper, Hood & Skirts, then washes the vehicle cleanly!
+/// and equips the highest-index item across Engine, Brakes, Transmission, Spoiler, Exhaust,
+/// Front/Rear Bumper, Hood & Skirts (omitting Suspension so trucks/off-roaders never install lift kits),
+/// then washes the vehicle cleanly!
 fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
-    const MAX_OUT_LABELS: [&str; 10] = [
-        "Engine",
-        "Brakes",
-        "Transmission",
-        "Suspension",
-        "Spoiler",
-        "Exhaust",
-        "Front Bumper",
-        "Rear Bumper",
-        "Hood / Bonnet",
-        "Skirts",
-    ];
     scan_vehicle_lsc_mods(base, rvas);
     let target_hashes: Vec<u32> = MAX_OUT_LABELS
         .iter()
@@ -48903,6 +49003,12 @@ mod tests {
         assert_eq!(resolved_grip_mult_arg(f32::NAN), (1.0, true));
         assert_eq!(resolved_grip_mult_arg(0.25), (0.25, false));
         assert_eq!(resolved_grip_mult_arg(5.0), (3.0, false));
+        // Max Upgrade must never set bit 27 (Hydraulics) and LSC Max Out must skip Suspension lift kits.
+        assert!(!MAX_UPGRADE_MOD_BITS.contains(&27));
+        assert!(!MAX_OUT_LABELS.iter().any(|l| l.eq_ignore_ascii_case("Suspension")));
+        assert!(MAX_OUT_LABELS.contains(&"Engine"));
+        assert!(MAX_OUT_LABELS.contains(&"Brakes"));
+        assert!(MAX_OUT_LABELS.contains(&"Transmission"));
 
         // 2. Story protagonist guard protects Jason & Lucia from NPC sweeps + cross-ped grooming locks.
         let rvas = RvaTable::default();

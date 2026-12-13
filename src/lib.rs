@@ -76,6 +76,8 @@ static PENDING_MOUSE_PAN_MAG: AtomicU32 = AtomicU32::new(0);
 static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
 static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
 static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
+static LAST_INTERNAL_INI_SAVE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 static FPS_CAP_MIRROR: AtomicU32 = AtomicU32::new(0);
 static OVERLAY_MAP_W_X100: AtomicU32 = AtomicU32::new(192_000);
 static OVERLAY_MAP_H_X100: AtomicU32 = AtomicU32::new(108_000);
@@ -195,8 +197,74 @@ pub fn input_hooks_enabled() -> bool {
 
 #[inline]
 pub fn register_window_hwnd(hwnd: usize) {
-    ACTIVE_HWND.store(hwnd, Ordering::Release);
+    let prev = ACTIVE_HWND.swap(hwnd, Ordering::AcqRel);
+    hdr_ctl::set_active_hwnd(hwnd);
     neural_engine::register_target_hwnd(hwnd);
+    if hwnd != 0 && hwnd != prev
+        && let Some(rt_lock) = RUNTIME.get()
+        && let Ok(mut rt) = rt_lock.try_lock()
+        && rt.menu.hw.update_display_for_hwnd(hwnd)
+    {
+        neural_engine::report_host_pacing_hints(rt.menu.hw.display_hz, rt.menu.cfg.fps_cap);
+        rt.menu.dirty_ui = true;
+    }
+}
+
+#[cfg(windows)]
+fn is_active_hwnd_visible_and_focused() -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GA_ROOTOWNER, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindow, IsWindowVisible,
+    };
+    let raw = ACTIVE_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let hwnd = raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let self_pid = GetCurrentProcessId();
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        if fg_pid == self_pid {
+            return true;
+        }
+        let root = GetAncestor(fg, GA_ROOTOWNER);
+        if !root.is_null() && root != fg {
+            let mut root_pid = 0u32;
+            GetWindowThreadProcessId(root, &mut root_pid);
+            if root_pid == self_pid {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn is_active_hwnd_visible_and_focused() -> bool {
+    false
+}
+
+/// Signals completed host `SwapChain::Present()` and advances the cold-boot DLSS 5 readiness gate.
+#[inline]
+pub fn on_host_present_completed() {
+    neural_engine::notify_host_present();
+    if !neural_engine::is_boot_render_ready() {
+        neural_engine::step_boot_render_gate(
+            mono_ms(),
+            is_active_hwnd_visible_and_focused(),
+            is_menu_open(),
+        );
+    }
 }
 
 pub fn report_swapchain_hdr(is_hdr: bool) {
@@ -341,16 +409,22 @@ fn sync_host_config_silent(cfg: &config::BoostConfig, hw: &config::HardwareProfi
 
 fn run_deferred_io(io: DeferredIo) {
     let stuff_dir = config::resolve_stuff_dir();
+    let mark_internal_save = || {
+        LAST_INTERNAL_INI_SAVE_MS.store(mono_ms(), Ordering::Relaxed);
+    };
     match io {
         DeferredIo::None => {}
         DeferredIo::SaveIniSilent(cfg) => {
+            mark_internal_save();
             let _ = cfg.save(&stuff_dir);
         }
         DeferredIo::SaveAndSyncOptionsSilent(cfg, hw) => {
+            mark_internal_save();
             let _ = cfg.save(&stuff_dir);
             sync_host_config_silent(&cfg, &hw);
         }
         DeferredIo::SaveIniWithToast(cfg) => {
+            mark_internal_save();
             let res = cfg.save(&stuff_dir);
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             match res {
@@ -383,11 +457,17 @@ fn run_deferred_io(io: DeferredIo) {
         }
         DeferredIo::LoadCustomSlot(slot, hw) => {
             match BoostConfig::load_custom_slot(&stuff_dir, slot, &hw) {
-                Ok(loaded) => {
+                Ok(mut loaded) => {
+                    loaded.mark_vodka_sync(config::VodkaSyncMask::ALL);
                     let _ = loaded.save(&stuff_dir);
                     sync_host_config_silent(&loaded, &hw);
+                    loaded.clear_vodka_sync();
                     governor::update_config(&loaded);
-                    neural_engine::update_config(&loaded);
+                    if loaded.dlss5_enabled {
+                        neural_engine::mark_boot_ready_and_start(&loaded);
+                    } else {
+                        neural_engine::update_config(&loaded);
+                    }
                     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
                     rt.menu.cfg = loaded;
                     rt.menu.restart_needed = true;
@@ -543,6 +623,7 @@ fn run_deferred_io(io: DeferredIo) {
             let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
             let _ = rt.menu.cfg.save(&stuff_dir);
             sync_host_config_silent(&rt.menu.cfg, &rt.menu.hw);
+            rt.menu.cfg.clear_vodka_sync();
             match res {
                 Ok(msg) => rt.menu.push_toast(msg, true),
                 Err(e) => rt.menu.push_toast(e, false),
@@ -1008,11 +1089,23 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         m0_trainer_engine::init(resolve_trainer_data_dir());
         veh_preview::init();
     }
+    let hwnd = ACTIVE_HWND.load(Ordering::Acquire);
     let (cfg, hw_snap, is_nv, should_save) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
         let mut saved = false;
+        let disp_changed = if hwnd != 0 {
+            rt.menu.hw.update_display_for_hwnd(hwnd)
+        } else {
+            false
+        };
         if let Some(info) = gpu_info {
             rt.menu.hw.update_gpu_full(info);
+            if !rt.menu.cfg.mod_menu_only {
+                saved = rt.menu.maybe_apply_first_boot_auto_tune();
+            }
+            rt.menu.rebuild_items();
+            rt.menu.dirty_ui = true;
+        } else if disp_changed {
             if !rt.menu.cfg.mod_menu_only {
                 saved = rt.menu.maybe_apply_first_boot_auto_tune();
             }
@@ -1040,7 +1133,8 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         );
     } else {
         neural_engine::report_gpu_arch(&hw_snap);
-        neural_engine::start(&cfg);
+        neural_engine::report_host_pacing_hints(hw_snap.display_hz, cfg.fps_cap);
+        neural_engine::arm_deferred_start(&cfg);
         governor::start(cfg);
         injector::spawn_nv_heap_probe(is_nv);
     }
@@ -1439,6 +1533,108 @@ pub fn with_rendered_preview_pixels<F: FnOnce(&[u32])>(f: F) {
     f(&rt.cached_preview_bg);
 }
 
+/// Returns `true` when `vk` is currently bound as an M0 hotkey (`open_vk`, `trainer_vk`, or
+/// `waypoint_vk`), so `NAV_VKS` must skip it rather than double-toggling or calling `go_back()`
+/// on keys that overlap with nav keys (e.g. `Num 0`, `Home`, `End`, `PgUp`, `PgDn`).
+#[inline]
+fn should_skip_nav_vk(
+    vk: u32,
+    open_vk: u32,
+    trainer_vk: u32,
+    waypoint_vk: u32,
+    mod_menu_only: bool,
+) -> bool {
+    (!mod_menu_only && vk == open_vk)
+        || vk == trainer_vk
+        || (waypoint_vk != 0 && vk == waypoint_vk)
+}
+
+/// Applies externally updated hotkeys / UI mode flags loaded from `M0Config.ini` without clobbering
+/// unrelated live GPU/DLSS state. Returns `true` if any synchronized setting actually changed.
+fn sync_hotkeys_from_disk_cfg(menu: &mut BoostMenuState, disk: &config::BoostConfig) -> bool {
+    let keys_changed = menu.cfg.open_vk != disk.open_vk
+        || menu.cfg.trainer_vk != disk.trainer_vk
+        || menu.cfg.waypoint_vk != disk.waypoint_vk
+        || menu.cfg.mod_menu_only != disk.mod_menu_only;
+    let ui_changed = menu.cfg.language != disk.language
+        || menu.cfg.theme != disk.theme
+        || menu.cfg.quick_hotkeys != disk.quick_hotkeys
+        || menu.cfg.input_hooks != disk.input_hooks;
+
+    if !keys_changed && !ui_changed {
+        return false;
+    }
+
+    menu.cfg.open_vk = disk.open_vk;
+    menu.cfg.trainer_vk = disk.trainer_vk;
+    menu.cfg.waypoint_vk = disk.waypoint_vk;
+    menu.cfg.mod_menu_only = disk.mod_menu_only;
+    menu.cfg.language = disk.language;
+    menu.cfg.theme = disk.theme;
+    menu.cfg.quick_hotkeys = disk.quick_hotkeys;
+    menu.cfg.input_hooks = disk.input_hooks;
+    menu.cfg.sanitize_guardrails();
+    menu.rebuild_items();
+    menu.dirty_ui = true;
+
+    if keys_changed {
+        let tr = config::vk_display_name(menu.cfg.trainer_vk);
+        let wp = config::vk_display_name(menu.cfg.waypoint_vk);
+        if menu.cfg.mod_menu_only {
+            menu.push_toast(
+                format!("Synced hotkeys: Trainer [{tr}] | Waypoint [{wp}]"),
+                true,
+            );
+        } else {
+            let op = config::vk_display_name(menu.cfg.open_vk);
+            menu.push_toast(
+                format!("Synced hotkeys: Boost [{op}] | Trainer [{tr}] | Waypoint [{wp}]"),
+                true,
+            );
+        }
+    }
+    true
+}
+
+fn poll_live_m0_config_ini(
+    last_check: &mut Option<std::time::Instant>,
+    last_mtime: &mut Option<std::time::SystemTime>,
+) {
+    if last_check.is_some_and(|t| t.elapsed() < Duration::from_millis(450)) {
+        return;
+    }
+    *last_check = Some(std::time::Instant::now());
+
+    // Skip briefly right after our own internal SaveIniSilent so an external-reload check
+    // cannot observe a stale snapshot while we are finishing writing disk.
+    let last_internal = LAST_INTERNAL_INI_SAVE_MS.load(Ordering::Relaxed);
+    if last_internal != 0 && mono_ms().saturating_sub(last_internal) < 1000 {
+        return;
+    }
+
+    let ini_path = config::resolve_stuff_dir().join("M0Config.ini");
+    let Ok(meta) = std::fs::metadata(&ini_path) else {
+        return;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return;
+    };
+    if *last_mtime == Some(mtime) {
+        return;
+    }
+    *last_mtime = Some(mtime);
+
+    let hw = {
+        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        rt.menu.hw.clone()
+    };
+    let disk = config::BoostConfig::load_from_file(&ini_path, &hw);
+    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+    if sync_hotkeys_from_disk_cfg(&mut rt.menu, &disk) {
+        sync_mirrors(&rt.menu);
+    }
+}
+
 fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
     if vk == menu.cfg.open_vk {
         menu.toggle_open();
@@ -1637,8 +1833,13 @@ fn input_poll_loop() {
     let mut last_autoload_probe = Instant::now() - Duration::from_secs(2);
     let mut cam_vel_smooth: f32 = 0.0;
 
+    let mut was_menu_open = false;
+    let mut last_ini_check: Option<std::time::Instant> = None;
+    let mut last_ini_mtime: Option<std::time::SystemTime> = None;
+
     while !STOP_INPUT.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(8));
+        poll_live_m0_config_ini(&mut last_ini_check, &mut last_ini_mtime);
 
         // Auto-load saved Trainer Preset ONCE per live session as soon as the player spawns into
         // the world (runs even when HUD is off, menu is closed, or user Alt-Tabbed during load!).
@@ -1925,9 +2126,21 @@ fn input_poll_loop() {
         );
 
         if !is_menu_open() {
+            was_menu_open = false;
             PENDING_WHEEL.store(0, Ordering::Relaxed);
             prev_nav_down = [false; 22];
             hold_since = [None; 22];
+            continue;
+        }
+        if !was_menu_open {
+            // Seed current key states on closed->open transition and skip nav dispatch for
+            // this tick so pressing a key that is also in NAV_VKS (e.g. Num 0 / Home / End)
+            // never immediately re-toggles or invokes go_back() on open.
+            was_menu_open = true;
+            for (i, &vk) in NAV_VKS.iter().enumerate() {
+                prev_nav_down[i] = raw_key_down(vk as i32);
+                hold_since[i] = None;
+            }
             continue;
         }
 
@@ -1959,8 +2172,23 @@ fn input_poll_loop() {
         }
 
         let now = Instant::now();
+        let cur_mod_only = is_mod_menu_only();
+        let cur_open_vk = open_key_vk();
+        let cur_trainer_vk = trainer_key_vk();
+        let cur_waypoint_vk = waypoint_key_vk();
         for (i, &vk) in NAV_VKS.iter().enumerate() {
             let down = raw_key_down(vk as i32);
+            if should_skip_nav_vk(
+                vk,
+                cur_open_vk,
+                cur_trainer_vk,
+                cur_waypoint_vk,
+                cur_mod_only,
+            ) {
+                prev_nav_down[i] = down;
+                hold_since[i] = None;
+                continue;
+            }
             let mut fire = false;
             if down && !prev_nav_down[i] {
                 fire = true;
@@ -2100,5 +2328,40 @@ mod lib_tests {
 
         MENU_OPEN_MIRROR.store(prev_open, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(prev_latch, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn nav_vks_skip_bound_numpad0_and_home_keys() {
+        // When user binds Num 0 (0x60) to Trainer and Home (0x24) to Boost, NAV_VKS must skip them
+        // so opening the menu with Num 0 / Home does not self-close or call go_back() on tick 0.
+        assert!(should_skip_nav_vk(0x60, 0x24, 0x60, 0x75, false));
+        assert!(should_skip_nav_vk(0x24, 0x24, 0x60, 0x75, false));
+        // In mod-menu-only mode, open_vk is inactive so Home stays available as a normal key.
+        assert!(!should_skip_nav_vk(0x24, 0x24, 0x60, 0x75, true));
+        assert!(should_skip_nav_vk(0x60, 0x24, 0x60, 0x75, true));
+        // Default F4/Insert: Num 0 remains available as Back nav key.
+        assert!(!should_skip_nav_vk(0x60, 0x2D, 0x73, 0x75, false));
+    }
+
+    #[test]
+    fn sync_hotkeys_from_disk_cfg_updates_and_notifies_only_on_change() {
+        let hw = config::HardwareProfile::default();
+        let mut menu = menu::BoostMenuState::new(config::BoostConfig::for_hardware(&hw), hw.clone());
+        let mut disk = menu.cfg.clone();
+        assert!(!sync_hotkeys_from_disk_cfg(&mut menu, &disk));
+
+        disk.trainer_vk = 0x60; // Num 0
+        disk.open_vk = 0x24;    // Home
+        assert!(sync_hotkeys_from_disk_cfg(&mut menu, &disk));
+        assert_eq!(menu.cfg.trainer_vk, 0x60);
+        assert_eq!(menu.cfg.open_vk, 0x24);
+        let msg = menu
+            .toast
+            .as_ref()
+            .map(|t| t.text.clone())
+            .expect("hotkey sync toast should be queued");
+        assert!(msg.contains("Num 0"), "toast should name new key: {msg}");
+        // Re-applying identical disk config is a no-op.
+        assert!(!sync_hotkeys_from_disk_cfg(&mut menu, &disk));
     }
 }

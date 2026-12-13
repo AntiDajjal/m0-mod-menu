@@ -367,6 +367,8 @@ pub fn mark_active_lead_custom_dressed(base_mp_type: u8) {
     if !restore() && character(l).key != 0 {
         CUSTOM_DRESSED[l].store(true, Release);
         reset_repeat_guard();
+        #[cfg(windows)]
+        win_impl::clear_healed_cache_for_lead(l);
     }
 }
 
@@ -421,6 +423,8 @@ pub fn restore_swapped_character_look(base_mp_type: u8) -> bool {
         return false;
     }
     CUSTOM_DRESSED[l].store(false, Release);
+    #[cfg(windows)]
+    win_impl::clear_healed_cache_for_lead(l);
     M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
     FORCE_REAPPLY[l].store(true, Relaxed);
     LAST_UI_EDIT_MS.store(0, Relaxed);
@@ -478,6 +482,92 @@ pub fn invalidate_unswapped_headgear_cats(cats: &[u32]) {
     let _ = cats;
 }
 
+/// Public wrapper checking whether `cat_hash` is a cutscene-protected headgear category.
+#[inline]
+pub fn is_protected_cutscene_mask_cat_pub(cat_hash: u32) -> bool {
+    is_protected_cutscene_mask_cat(cat_hash)
+}
+
+#[inline]
+fn known_furverts_headgear_cat(hash: u32) -> Option<u32> {
+    match hash {
+        0xf8d3_6144 | 0xfb1e_bace | 0x6df7_e091 => Some(crate::wardrobe::CAT_COSTUME),
+        0xc698_79c5 | 0xf253_ef95 | 0x73a6_2cb1 | 0xb6f2_da7a | 0x4b7b_1777 => {
+            Some(crate::wardrobe::CAT_MASKS)
+        }
+        _ => None,
+    }
+}
+
+/// Resolves an incoming category OR item hash into its category hash when invalidating tracked
+/// headgear from `apply_remove_metaped_category`.
+pub fn resolve_cat_for_invalidate(hash: u32) -> u32 {
+    if hash == 0 || is_protected_cutscene_mask_cat(hash) {
+        return hash;
+    }
+    if let Some(c) = known_furverts_headgear_cat(hash) {
+        return c;
+    }
+    if let Some(wi) = crate::names::lookup_wardrobe_item(hash)
+        && wi.cat_hash != 0
+    {
+        return wi.cat_hash;
+    }
+    #[cfg(windows)]
+    if let Some(cat) = win_impl::lookup_item_cat_any_mp(hash) {
+        return cat;
+    }
+    hash
+}
+
+/// Records an equipped mask, hat, helmet, hood, or fursuit item into `LEAD_STATE[lead_idx].protected_headgear`
+/// regardless of whether the Cutscene Mask Shield toggle is currently ON, so toggling it ON
+/// right before a mission/cutscene (or equipping via single-item Wardrobe `kind == 1`) always keeps
+/// the item protected!
+pub fn note_equipped_headgear_item(base_mp_type: u8, item_hash: u32, var_hash: u32, cat_hash: u32) {
+    if item_hash == 0 {
+        return;
+    }
+    #[cfg(windows)]
+    win_impl::note_equipped_headgear_item(base_mp_type, item_hash, var_hash, cat_hash);
+    #[cfg(not(windows))]
+    let _ = (base_mp_type, item_hash, var_hash, cat_hash);
+}
+
+/// Returns `true` when any lead has a deferred cutscene headgear merge restore ready at `now_ms_val`.
+#[inline]
+pub fn has_due_cutscene_headgear_restore(now_ms_val: u64) -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::has_due_cutscene_headgear_restore(now_ms_val)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = now_ms_val;
+        false
+    }
+}
+
+/// Consumes and returns tracked headgear `(cat_hash, item_hash, var_hash)` entries for
+/// `base_mp_type` if a deferred cutscene restore is due at `now_ms_val`.
+pub fn take_due_headgear_restore_for_ped(base_mp_type: u8, now_ms_val: u64) -> Vec<(u32, u32, u32)> {
+    #[cfg(windows)]
+    {
+        win_impl::take_due_headgear_restore_for_ped(base_mp_type, now_ms_val)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (base_mp_type, now_ms_val);
+        Vec::new()
+    }
+}
+
+/// Increments the telemetry counter for Cutscene Mask Shield restores performed on the main tick.
+pub fn record_cutscene_mask_saved_restore() {
+    #[cfg(windows)]
+    win_impl::record_cutscene_mask_saved_restore();
+}
+
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
 static EXTERNAL_DLL_SEEN: AtomicBool = AtomicBool::new(false);
 static STATUS_NOTE: Mutex<String> = Mutex::new(String::new());
@@ -492,6 +582,12 @@ static FORCE_REAPPLY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool:
 /// Worker-thread `BUILD_PED` deferred revert check: when a reverted lead spawns on a worker
 /// thread with an uncached composed outfit, stores the 12B handle for main-thread inspection.
 static PENDING_REVERT_CHECK: [Mutex<Option<[u8; 12]>>; LEADS] = [Mutex::new(None), Mutex::new(None)];
+/// Deferred cutscene/mission headgear merge fallback armed when a non-composed (`kind != 3`)
+/// or off-thread look could not be patched inline in `worn()`.
+static PENDING_HEADGEAR_RESTORE: [AtomicBool; LEADS] =
+    [AtomicBool::new(false), AtomicBool::new(false)];
+static PENDING_HEADGEAR_RESTORE_AFTER_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// Exact Win64 ABI 24-byte `strRequest` struct for GTA VI 1.0.2.1 `request_model_and_look_async`
 /// (`0x007a0f90`), `is_stream_req_loaded` (`0x051e7ff0`), `resolve_stream_req_look` (`0x05bafb50`),
@@ -551,24 +647,52 @@ struct RepeatEntry {
 struct RepeatGuard {
     slots: [Option<RepeatEntry>; 4],
     next_evict: usize,
+    /// Per-(ped, target_u64) debounce across distinct recomposed incoming `look_id/filed` pairs
+    /// so RAGE9 MetaPed retries can never oscillate back to `self.look` at ~0.5 s intervals.
+    target_debounce: [Option<(u64, u64, u32, u32, Instant)>; 4],
+    next_target_evict: usize,
 }
 
 impl RepeatGuard {
+    const TARGET_DEBOUNCE_MS: u64 = 1500;
+
     const fn new() -> Self {
         Self {
             slots: [None; 4],
             next_evict: 0,
+            target_debounce: [None; 4],
+            next_target_evict: 0,
         }
     }
 
     fn reset(&mut self) {
         self.slots = [None; 4];
         self.next_evict = 0;
+        self.target_debounce = [None; 4];
+        self.next_target_evict = 0;
     }
 
     fn should_skip(&mut self, key: RepeatKey, now: Instant) -> bool {
         let composed = key.kind_nibble == 3;
-        if let Some(prev) = self.slots.iter_mut().flatten().find(|e| e.key == key) {
+        let exact_match = self.slots.iter_mut().flatten().find(|e| e.key == key);
+        if exact_match.is_none() && key.target_u64 != 0 {
+            if let Some(prev_t) = self
+                .target_debounce
+                .iter_mut()
+                .flatten()
+                .find(|t| t.0 == key.ped && t.1 == key.target_u64)
+            {
+                let diff_incoming = prev_t.2 != key.look_id || prev_t.3 != key.filed;
+                if diff_incoming
+                    && now
+                        .checked_duration_since(prev_t.4)
+                        .is_some_and(|e| e < Duration::from_millis(Self::TARGET_DEBOUNCE_MS))
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(prev) = exact_match {
             let elapsed = now.duration_since(prev.last_seen);
             prev.last_seen = now;
             if !composed {
@@ -577,13 +701,19 @@ impl RepeatGuard {
                     return true;
                 }
                 prev.consecutive = 1;
+                self.record_target_forced(key, now);
                 return false;
             }
             if elapsed < Duration::from_millis(15_000) {
                 prev.consecutive = prev.consecutive.saturating_add(1);
-                return prev.consecutive >= 3;
+                if prev.consecutive >= 3 {
+                    return true;
+                }
+                self.record_target_forced(key, now);
+                return false;
             }
             prev.consecutive = 1;
+            self.record_target_forced(key, now);
             return false;
         }
         let slot = self.next_evict % self.slots.len();
@@ -593,7 +723,28 @@ impl RepeatGuard {
             last_seen: now,
             consecutive: 1,
         });
+        self.record_target_forced(key, now);
         false
+    }
+
+    fn record_target_forced(&mut self, key: RepeatKey, now: Instant) {
+        if key.target_u64 == 0 {
+            return;
+        }
+        if let Some(prev_t) = self
+            .target_debounce
+            .iter_mut()
+            .flatten()
+            .find(|t| t.0 == key.ped && t.1 == key.target_u64)
+        {
+            prev_t.2 = key.look_id;
+            prev_t.3 = key.filed;
+            prev_t.4 = now;
+            return;
+        }
+        let slot = self.next_target_evict % self.target_debounce.len();
+        self.next_target_evict = (slot + 1) % self.target_debounce.len();
+        self.target_debounce[slot] = Some((key.ped, key.target_u64, key.look_id, key.filed, now));
     }
 }
 
@@ -620,11 +771,19 @@ fn should_allow_composed_outfit_ex(
     held: usize,
     worn_total: usize,
 ) -> bool {
+    if custom_dressed {
+        // Worker-thread `BUILD_PED` has no RAGE9 TLS to decode pieces: when this lead is actively
+        // custom-dressed by M0 Menu, fail OPEN so `BUILD_PED` does not snap back to `self.look`!
+        if !pieces_available {
+            return true;
+        }
+        if worn_total == 0 {
+            return false;
+        }
+        return !is_lucias_body && held >= 1;
+    }
     if !pieces_available || worn_total == 0 {
         return false;
-    }
-    if custom_dressed {
-        return !is_lucias_body && held >= 1;
     }
     if mode == Wardrobe::Off {
         return false;
@@ -635,6 +794,45 @@ fn should_allow_composed_outfit_ex(
         Wardrobe::Auto => !is_lucias_body && !bodiless,
         Wardrobe::Off => false,
     }
+}
+
+/// Builds a healed composed piece list when female clothing/outfits accidentally inject `LUCIA_BODY`
+/// items onto a swapped character (`Lucia -> Vicki` etc.) that is actively M0 custom-dressed:
+/// prepends missing swapped character core body pieces, strips `LUCIA_BODY` hashes (and any core-body
+/// slot belonging to Lucia instead of the swapped character), and preserves all chosen garments.
+fn build_healed_swapped_custom_pieces(
+    swapped_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+) -> Vec<(u32, u32)> {
+    let mut merged = Vec::with_capacity(swapped_core.len() + base_pieces.len());
+    for &(core_cat, pair) in swapped_core {
+        let already = base_pieces
+            .iter()
+            .zip(base_decoded.iter())
+            .any(|(&(item, _), &(c, _))| {
+                item == pair.0 || (c == Some(core_cat) && !LUCIA_BODY.contains(&item))
+            });
+        if !already && !merged.contains(&pair) {
+            merged.push(pair);
+        }
+    }
+    for (idx, &p) in base_pieces.iter().enumerate() {
+        if LUCIA_BODY.contains(&p.0) {
+            continue;
+        }
+        let cat_opt = base_decoded.get(idx).and_then(|d| d.0);
+        if cat_opt.is_some_and(is_core_body_cat)
+            && !swapped_core.is_empty()
+            && !swapped_core.iter().any(|&(_, pair)| pair.0 == p.0)
+        {
+            continue;
+        }
+        if !merged.contains(&p) {
+            merged.push(p);
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -693,7 +891,59 @@ const CORE_BODYUPPERS_CAT: u32 = 0x378a_d10c;
 const CORE_BODYLOWERS_CAT: u32 = 0x610a_7b17;
 const COSTUME_FULL_CAT: u32 = 0xef5a_87f3;
 
+#[rustfmt::skip]
+const LUCIA_BODY: [u32; 28] = [
+    0x0156_dbab, 0x06be_d6f8, 0x07d2_7af3, 0x144e_6ee3, 0x1c2a_333b, 0x1da9_07af, 0x202c_c73f, 0x343c_3d48,
+    0x4086_335a, 0x492e_ee75, 0x4940_0ca6, 0x5ba5_864b, 0x5ca5_6403, 0x5f68_91a8, 0x6675_a3a8, 0x998d_7603,
+    0x9b09_8d4e, 0xa4ee_28a8, 0xabc6_37da, 0xb669_3d58, 0xc4a5_0ff5, 0xc692_bc3f, 0xcd0b_9b15, 0xdc18_0dce,
+    0xdd50_0b66, 0xdde9_3772, 0xf058_5a87, 0xf4bb_0664,
+];
+const JASON_BODY: [u32; 5] = [
+    0x2dfa_d671,
+    0xb9ba_b173,
+    0xe13a_2b84,
+    0x6d06_9bf3,
+    0x2578_9079,
+];
+const KNOWN_FURVERTS_ITEMS: [u32; 11] = [
+    0xf8d3_6144,
+    0xfb1e_bace,
+    0x6df7_e091,
+    0xc698_79c5,
+    0xf253_ef95,
+    0x73a6_2cb1,
+    0xb6f2_da7a,
+    0x4b7b_1777,
+    0xb993_6c3b,
+    0x37d1_4207,
+    0x7c92_e429,
+];
+
+#[inline]
+fn own_body_hashes_for_lead(lead_idx: usize) -> &'static [u32] {
+    if lead_idx == 0 {
+        &LUCIA_BODY
+    } else {
+        &JASON_BODY
+    }
+}
+
+#[inline]
+fn is_core_body_cat(cat: u32) -> bool {
+    matches!(
+        cat,
+        CORE_BODYHEAD_CAT | CORE_BODYUPPERS_CAT | CORE_BODYLOWERS_CAT
+    )
+}
+
+#[inline]
+fn is_own_core_body_item(lead_idx: usize, own_core: &[(u32, (u32, u32))], item: u32) -> bool {
+    own_core.iter().any(|&(_, pair)| pair.0 == item)
+        || own_body_hashes_for_lead(lead_idx).contains(&item)
+}
+
 fn collect_missing_core_pieces_by_cat(
+    lead_idx: usize,
     own_core: &[(u32, (u32, u32))],
     incoming: &[(Option<u32>, u32)],
 ) -> Vec<(u32, u32)> {
@@ -703,16 +953,76 @@ fn collect_missing_core_pieces_by_cat(
     if incoming.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT)) {
         return Vec::new();
     }
+    let own_body = own_body_hashes_for_lead(lead_idx);
     let mut missing = Vec::new();
     for &(core_cat, pair) in own_core {
+        // Require the protagonist's *own* core body hash — never let a foreign NPC's body piece
+        // sharing the same category hash (e.g. Vicki's bodyhead/bodyuppers/bodylowers on Lucia)
+        // satisfy the presence check!
         let present = incoming
             .iter()
-            .any(|&(c, item)| item == pair.0 || c == Some(core_cat));
+            .any(|&(c, item)| item == pair.0 || (c == Some(core_cat) && own_body.contains(&item)));
         if !present && !missing.contains(&pair) {
             missing.push(pair);
         }
     }
     missing
+}
+
+/// Returns `true` when `incoming` contains any core body piece (`bodyhead`/`bodyuppers`/`bodylowers`)
+/// whose item hash does not belong to this protagonist (`lead_idx`).
+fn has_foreign_core_body_pieces(
+    lead_idx: usize,
+    own_core: &[(u32, (u32, u32))],
+    incoming: &[(Option<u32>, u32)],
+) -> bool {
+    if own_core.is_empty() || incoming.is_empty() {
+        return false;
+    }
+    if incoming.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT)) {
+        return false;
+    }
+    incoming.iter().any(|&(c, item)| {
+        c.is_some_and(is_core_body_cat) && !is_own_core_body_item(lead_idx, own_core, item)
+    })
+}
+
+/// Builds a merged piece list for `compose_patched_look`:
+/// prepends missing `prepend_core`, filters out any foreign NPC core body items from `base_pieces`,
+/// keeps all healthy body/clothing/accessory pieces, and appends stripped `append_headgear`.
+fn build_healed_look_pieces(
+    lead_idx: usize,
+    own_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+    prepend_core: &[(u32, u32)],
+    append_headgear: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    let mut merged =
+        Vec::with_capacity(prepend_core.len() + base_pieces.len() + append_headgear.len());
+    for &p in prepend_core {
+        if !merged.contains(&p) {
+            merged.push(p);
+        }
+    }
+    for (idx, &p) in base_pieces.iter().enumerate() {
+        let cat_opt = base_decoded.get(idx).and_then(|d| d.0);
+        if !own_core.is_empty()
+            && cat_opt.is_some_and(is_core_body_cat)
+            && !is_own_core_body_item(lead_idx, own_core, p.0)
+        {
+            continue;
+        }
+        if !merged.contains(&p) {
+            merged.push(p);
+        }
+    }
+    for &p in append_headgear {
+        if !merged.contains(&p) {
+            merged.push(p);
+        }
+    }
+    merged
 }
 
 fn collect_stripped_headgear_to_restore(
@@ -847,13 +1157,27 @@ pub(crate) fn is_protected_cutscene_mask_cat(cat_hash: u32) -> bool {
     PROTECTED_CUTSCENE_MASK_CATS.contains(&cat_hash)
 }
 
-/// Filters protected mask/hat/headgear/fursuit category hashes out of `input` into `out`,
+/// Returns `true` if `hash` is either a protected headgear category hash or a known
+/// mask/fursuit/headgear item hash from the offline Wardrobe / Furverts catalog.
+#[inline]
+pub(crate) fn is_protected_cat_or_wardrobe_item_fast(hash: u32) -> bool {
+    if hash == 0 {
+        return false;
+    }
+    if is_protected_cutscene_mask_cat(hash) || known_furverts_headgear_cat(hash).is_some() {
+        return true;
+    }
+    crate::names::lookup_wardrobe_item(hash)
+        .is_some_and(|wi| is_protected_cutscene_mask_cat(wi.cat_hash))
+}
+
+/// Filters protected mask/hat/headgear/fursuit category/item hashes out of `input` into `out`,
 /// returning `(kept_count, stripped_any)` while preserving any non-headgear removals.
 pub(crate) fn filter_protected_cutscene_cats(input: &[u32], out: &mut [u32; 64]) -> (usize, bool) {
     let mut kept = 0usize;
     let mut stripped_any = false;
     for &cat in input.iter().take(64) {
-        if is_protected_cutscene_mask_cat(cat) {
+        if is_protected_cat_or_wardrobe_item_fast(cat) {
             stripped_any = true;
         } else {
             out[kept] = cat;
@@ -1975,34 +2299,7 @@ mod win_impl {
 
     const LUCIA_KEY: u64 = LEAD_KEYS[0];
     const JASON_KEY: u64 = LEAD_KEYS[1];
-
-    #[rustfmt::skip]
-    const LUCIA_BODY: [u32; 28] = [
-        0x0156_dbab, 0x06be_d6f8, 0x07d2_7af3, 0x144e_6ee3, 0x1c2a_333b, 0x1da9_07af, 0x202c_c73f, 0x343c_3d48,
-        0x4086_335a, 0x492e_ee75, 0x4940_0ca6, 0x5ba5_864b, 0x5ca5_6403, 0x5f68_91a8, 0x6675_a3a8, 0x998d_7603,
-        0x9b09_8d4e, 0xa4ee_28a8, 0xabc6_37da, 0xb669_3d58, 0xc4a5_0ff5, 0xc692_bc3f, 0xcd0b_9b15, 0xdc18_0dce,
-        0xdd50_0b66, 0xdde9_3772, 0xf058_5a87, 0xf4bb_0664,
-    ];
-    const JASON_BODY: [u32; 5] = [
-        0x2dfa_d671,
-        0xb9ba_b173,
-        0xe13a_2b84,
-        0x6d06_9bf3,
-        0x2578_9079,
-    ];
-    const KNOWN_FURVERTS_ITEMS: [u32; 11] = [
-        0xf8d3_6144,
-        0xfb1e_bace,
-        0x6df7_e091,
-        0xc698_79c5,
-        0xf253_ef95,
-        0x73a6_2cb1,
-        0xb6f2_da7a,
-        0x4b7b_1777,
-        0xb993_6c3b,
-        0x37d1_4207,
-        0x7c92_e429,
-    ];
+    use super::{JASON_BODY, KNOWN_FURVERTS_ITEMS, LUCIA_BODY};
 
     static BASE: AtomicUsize = AtomicUsize::new(0);
     static WEARS_SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -2230,6 +2527,7 @@ mod win_impl {
         healed_stale: AtomicBool,
         healed_cache: Mutex<Vec<HealedLookCache>>,
         own_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
+        swapped_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
         protected_headgear: Mutex<Vec<(u32, u32, u32)>>,
         seen: Mutex<Option<(u64, usize, bool)>>,
     }
@@ -2265,6 +2563,7 @@ mod win_impl {
                 healed_stale: AtomicBool::new(false),
                 healed_cache: Mutex::new(Vec::new()),
                 own_core_cache: Mutex::new(None),
+                swapped_core_cache: Mutex::new(None),
                 protected_headgear: Mutex::new(Vec::new()),
                 seen: Mutex::new(None),
             }
@@ -2307,6 +2606,16 @@ mod win_impl {
         })
     }
 
+    pub fn clear_healed_cache_for_lead(lead_idx: usize) {
+        let lead = &LEAD_STATE[lead_idx.min(LEADS - 1)];
+        if let Ok(mut hc) = lead.healed_cache.lock() {
+            hc.clear();
+        }
+        if let Ok(mut sc) = lead.swapped_core_cache.lock() {
+            *sc = None;
+        }
+    }
+
     pub fn invalidate_unswapped_headgear_cats(cats: &[u32]) {
         for lead in &LEAD_STATE {
             if let Ok(mut hc) = lead.healed_cache.lock() {
@@ -2320,6 +2629,104 @@ mod win_impl {
                 }
             }
         }
+    }
+
+    pub fn note_equipped_headgear_item(
+        base_mp_type: u8,
+        item_hash: u32,
+        var_hash: u32,
+        cat_hash: u32,
+    ) {
+        let resolved_cat = if cat_hash != 0 {
+            Some(cat_hash)
+        } else {
+            super::known_furverts_headgear_cat(item_hash)
+                .or_else(|| item_cat_hash(base_mp_type, item_hash))
+        };
+        let Some(cat) = resolved_cat else {
+            return;
+        };
+        if !is_protected_cutscene_mask_cat(cat) {
+            return;
+        }
+        let idx = lead_for_base_mp_type(base_mp_type);
+        let lead = &LEAD_STATE[idx];
+        if let Ok(mut hg) = lead.protected_headgear.lock() {
+            if let Some(slot) = hg.iter_mut().find(|e| e.0 == cat) {
+                *slot = (cat, item_hash, var_hash);
+            } else {
+                hg.push((cat, item_hash, var_hash));
+            }
+        }
+        if let Ok(mut hc) = lead.healed_cache.lock() {
+            hc.clear();
+        }
+        PENDING_HEADGEAR_RESTORE[idx].store(false, Release);
+    }
+
+    #[inline]
+    pub fn has_due_cutscene_headgear_restore(now_ms_val: u64) -> bool {
+        if !cutscene_mask_shield_on() || is_m0_wardrobe_bypass_active() {
+            return false;
+        }
+        for i in 0..LEADS {
+            if PENDING_HEADGEAR_RESTORE[i].load(Acquire)
+                && now_ms_val >= PENDING_HEADGEAR_RESTORE_AFTER_MS[i].load(Relaxed)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn take_due_headgear_restore_for_ped(
+        base_mp_type: u8,
+        now_ms_val: u64,
+    ) -> Vec<(u32, u32, u32)> {
+        if !cutscene_mask_shield_on() || is_m0_wardrobe_bypass_active() {
+            return Vec::new();
+        }
+        let idx = lead_for_base_mp_type(base_mp_type);
+        if !PENDING_HEADGEAR_RESTORE[idx].load(Acquire)
+            || now_ms_val < PENDING_HEADGEAR_RESTORE_AFTER_MS[idx].load(Relaxed)
+        {
+            return Vec::new();
+        }
+        if !PENDING_HEADGEAR_RESTORE[idx].swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Vec::new();
+        }
+        LEAD_STATE[idx]
+            .protected_headgear
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn record_cutscene_mask_saved_restore() {
+        let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
+        if n <= 8 || n % 100 == 0 {
+            log_line(&format!(
+                "cutscene mask shield #{n}: restored stripped headgear via main-thread merge fallback"
+            ));
+        }
+    }
+
+    fn schedule_headgear_restore(lead_idx: usize) {
+        let after = now_ms().saturating_add(220);
+        PENDING_HEADGEAR_RESTORE_AFTER_MS[lead_idx].store(after, Relaxed);
+        PENDING_HEADGEAR_RESTORE[lead_idx].store(true, Release);
+    }
+
+    pub fn lookup_item_cat_any_mp(item_hash: u32) -> Option<u32> {
+        item_cat_hash(0, item_hash)
+    }
+
+    fn is_protected_cat_or_item(hash: u32) -> bool {
+        if is_protected_cat_or_wardrobe_item_fast(hash) {
+            return true;
+        }
+        item_cat_hash(0, hash).is_some_and(is_protected_cutscene_mask_cat)
+            || item_cat_hash(1, hash).is_some_and(is_protected_cutscene_mask_cat)
     }
 
     fn item_cat_hash(mp_type: u8, item_hash: u32) -> Option<u32> {
@@ -3515,6 +3922,9 @@ mod win_impl {
                 if let Ok(mut hc) = self.healed_cache.lock() {
                     hc.clear();
                 }
+                if let Ok(mut sc) = self.swapped_core_cache.lock() {
+                    *sc = None;
+                }
                 if let Ok(mut hg) = self.protected_headgear.lock() {
                     hg.clear();
                 }
@@ -3571,24 +3981,37 @@ mod win_impl {
             }
         }
 
-        fn own_core_pieces(&self, own: u64) -> Vec<(u32, (u32, u32))> {
-            let own_key = own as usize;
-            if own_key < 0x1_0000 {
+        fn swapped_effective_mp_type(&self) -> u8 {
+            let native_mp = if self.index == 0 { 1u8 } else { 0u8 };
+            if other_kind(self.index, character_index(self.index)) {
+                1u8.saturating_sub(native_mp)
+            } else {
+                native_mp
+            }
+        }
+
+        fn extract_core_pieces_from_look(
+            &self,
+            look_ptr: u64,
+            mp_type: u8,
+            cache: &Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
+        ) -> Vec<(u32, (u32, u32))> {
+            let look_key = look_ptr as usize;
+            if look_key < 0x1_0000 {
                 return Vec::new();
             }
-            if let Ok(g) = self.own_core_cache.lock()
-                && let Some((cached_own, ref items)) = *g
-                && cached_own == own_key
+            if let Ok(g) = cache.lock()
+                && let Some((cached_key, ref items)) = *g
+                && cached_key == look_key
             {
                 return items.clone();
             }
             if !is_main_thread() {
                 return Vec::new();
             }
-            let Some(whole) = look_pieces(own) else {
+            let Some(whole) = look_pieces(look_ptr) else {
                 return Vec::new();
             };
-            let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
             let mut core = Vec::new();
             for &piece in &whole {
                 if let Some(cat) = item_cat_hash(mp_type, piece.0)
@@ -3601,11 +4024,31 @@ mod win_impl {
                 }
             }
             if !core.is_empty()
-                && let Ok(mut g) = self.own_core_cache.lock()
+                && let Ok(mut g) = cache.lock()
             {
-                *g = Some((own_key, core.clone()));
+                *g = Some((look_key, core.clone()));
             }
             core
+        }
+
+        fn own_core_pieces(&self, own: u64) -> Vec<(u32, (u32, u32))> {
+            let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
+            self.extract_core_pieces_from_look(own, mp_type, &self.own_core_cache)
+        }
+
+        fn swapped_core_pieces(&self) -> Vec<(u32, (u32, u32))> {
+            let eff_mp = self.swapped_effective_mp_type();
+            let look_now = self.look.load(Acquire) as u64;
+            let from_look =
+                self.extract_core_pieces_from_look(look_now, eff_mp, &self.swapped_core_cache);
+            if !from_look.is_empty() {
+                return from_look;
+            }
+            let files = self.files_look() as u64;
+            if files != 0 && files != look_now {
+                return self.extract_core_pieces_from_look(files, eff_mp, &self.swapped_core_cache);
+            }
+            Vec::new()
         }
 
         fn sync_protected_headgear_from_decoded(
@@ -3637,35 +4080,17 @@ mod win_impl {
             self.sync_protected_headgear_from_decoded(pieces, &decoded);
         }
 
-        fn compose_patched_look(
+        fn compose_merged_look_with_cache(
             &self,
             in_id: u32,
             in_filed: u32,
-            base_pieces: &[(u32, u32)],
-            prepend_core: &[(u32, u32)],
-            append_headgear: &[(u32, u32)],
+            merged: &[(u32, u32)],
             tag: &str,
+            prepend_len: usize,
+            headgear_len: usize,
         ) -> Option<usize> {
-            if !is_main_thread() || BASE.load(Relaxed) == 0 {
+            if !is_main_thread() || BASE.load(Relaxed) == 0 || merged.is_empty() {
                 return None;
-            }
-            let mut merged = Vec::with_capacity(
-                prepend_core.len() + base_pieces.len() + append_headgear.len(),
-            );
-            for &p in prepend_core {
-                if !merged.contains(&p) {
-                    merged.push(p);
-                }
-            }
-            for &p in base_pieces {
-                if !merged.contains(&p) {
-                    merged.push(p);
-                }
-            }
-            for &p in append_headgear {
-                if !merged.contains(&p) {
-                    merged.push(p);
-                }
             }
             let c = composer();
             let mut out = Sixteen([0; 16]);
@@ -3690,7 +4115,7 @@ mod win_impl {
                 }
                 if state != 0 {
                     (c.clear)(state);
-                    for piece in &merged {
+                    for piece in merged {
                         let pair = [piece.0, piece.1];
                         (c.add)(pair.as_ptr(), state, 0, 0);
                     }
@@ -3734,12 +4159,39 @@ mod win_impl {
                 });
             }
             log_line(&format!(
-                "auto-heal ({tag}): {} {in_id:#010x}:{in_filed:#010x} (+core={}, +head={}) -> {out_id:#010x}:{out_filed:#010x}",
+                "auto-heal ({tag}): {} {in_id:#010x}:{in_filed:#010x} (+core={prepend_len}, +head={headgear_len}) -> {out_id:#010x}:{out_filed:#010x}",
                 self.name,
-                prepend_core.len(),
-                append_headgear.len()
             ));
             Some(slot)
+        }
+
+        fn compose_patched_look(
+            &self,
+            in_id: u32,
+            in_filed: u32,
+            own_core: &[(u32, (u32, u32))],
+            base_pieces: &[(u32, u32)],
+            base_decoded: &[(Option<u32>, u32)],
+            prepend_core: &[(u32, u32)],
+            append_headgear: &[(u32, u32)],
+            tag: &str,
+        ) -> Option<usize> {
+            let merged = build_healed_look_pieces(
+                self.index,
+                own_core,
+                base_pieces,
+                base_decoded,
+                prepend_core,
+                append_headgear,
+            );
+            self.compose_merged_look_with_cache(
+                in_id,
+                in_filed,
+                &merged,
+                tag,
+                prepend_core.len(),
+                append_headgear.len(),
+            )
         }
 
         fn worn(&self, appearance: u64) -> Option<u64> {
@@ -3750,9 +4202,7 @@ mod win_impl {
             let filed = mem_u32(appearance as usize + 4)?;
             let composed = mem_u8(appearance as usize + 8).is_some_and(|k| k & 0xf == 3);
             if !self.is_ready_to_wear() {
-                if composed
-                    && let Ok(hc) = self.healed_cache.lock()
-                {
+                if let Ok(hc) = self.healed_cache.lock() {
                     if hc.iter().any(|e| e.out_id == id && e.out_filed == filed) {
                         return None;
                     }
@@ -3762,7 +4212,7 @@ mod win_impl {
                 }
                 let shield_on = cutscene_mask_shield_on();
                 if is_m0_wardrobe_bypass_active() {
-                    if composed && shield_on && is_main_thread()
+                    if composed && is_main_thread()
                         && let Some(pieces) = look_pieces(appearance)
                     {
                         self.sync_protected_headgear_from_pieces(&pieces);
@@ -3770,7 +4220,64 @@ mod win_impl {
                     return None;
                 }
                 let own = self.own_look.load(Acquire) as u64;
-                if !composed || own == 0 {
+                if !composed {
+                    if !shield_on {
+                        return None;
+                    }
+                    let tracked_head = self
+                        .protected_headgear
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if tracked_head.is_empty() {
+                        return None;
+                    }
+                    if own != 0
+                        && mem_u32(own as usize) == Some(id)
+                        && mem_u32(own as usize + 4) == Some(filed)
+                    {
+                        return None;
+                    }
+                    if let Some(pieces) = look_pieces(appearance)
+                        && !pieces.is_empty()
+                    {
+                        let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
+                        let decoded: Vec<(Option<u32>, u32)> = pieces
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
+                            .collect();
+                        let incoming_cats: Vec<Option<u32>> =
+                            decoded.iter().map(|&(c, _)| c).collect();
+                        let restored_head =
+                            collect_stripped_headgear_to_restore(&tracked_head, &incoming_cats);
+                        if !restored_head.is_empty() {
+                            if let Some(slot) = self.compose_patched_look(
+                                id,
+                                filed,
+                                &[],
+                                &pieces,
+                                &decoded,
+                                &[],
+                                &restored_head,
+                                "cutscene-mission-headgear",
+                            ) {
+                                let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
+                                if n <= 8 || n % 100 == 0 {
+                                    log_line(&format!(
+                                        "cutscene mask shield #{n}: preserved {} headgear piece(s) across mission look {id:#010x}:{filed:#010x}",
+                                        restored_head.len()
+                                    ));
+                                }
+                                return Some(slot as u64);
+                            }
+                            schedule_headgear_restore(self.index);
+                        }
+                    } else {
+                        schedule_headgear_restore(self.index);
+                    }
+                    return None;
+                }
+                if own == 0 {
                     return None;
                 }
                 if mem_u32(own as usize) == Some(id) && mem_u32(own as usize + 4) == Some(filed) {
@@ -3779,6 +4286,14 @@ mod win_impl {
                 let was_swapped = swapped(self.index);
                 let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire);
                 let Some(pieces) = look_pieces(appearance) else {
+                    if shield_on
+                        && self
+                            .protected_headgear
+                            .lock()
+                            .is_ok_and(|g| !g.is_empty())
+                    {
+                        schedule_headgear_restore(self.index);
+                    }
                     let (replace_now, queue_check) = should_auto_repair_cold_save_outfit(
                         self.index,
                         was_swapped,
@@ -3805,11 +4320,14 @@ mod win_impl {
                     .collect();
                 let has_resolved_cats = decoded.iter().any(|(c, _)| c.is_some());
                 let own_core = self.own_core_pieces(own);
-                let missing_core = if !pieces.is_empty() && (has_resolved_cats || bodiless_guard) {
-                    collect_missing_core_pieces_by_cat(&own_core, &decoded)
+                let missing_core = if !pieces.is_empty() && has_resolved_cats {
+                    collect_missing_core_pieces_by_cat(self.index, &own_core, &decoded)
                 } else {
                     Vec::new()
                 };
+                let has_foreign_core = !pieces.is_empty()
+                    && has_resolved_cats
+                    && has_foreign_core_body_pieces(self.index, &own_core, &decoded);
 
                 let incoming_cats: Vec<Option<u32>> = decoded.iter().map(|&(c, _)| c).collect();
                 let tracked_head = if shield_on {
@@ -3825,12 +4343,10 @@ mod win_impl {
                 } else {
                     Vec::new()
                 };
-                if shield_on {
-                    self.sync_protected_headgear_from_decoded(&pieces, &decoded);
-                }
+                self.sync_protected_headgear_from_decoded(&pieces, &decoded);
 
-                if !missing_core.is_empty() || !restored_head.is_empty() {
-                    let tag = if !missing_core.is_empty() {
+                if !missing_core.is_empty() || has_foreign_core || !restored_head.is_empty() {
+                    let tag = if !missing_core.is_empty() || has_foreign_core {
                         "head-body"
                     } else {
                         "cutscene-headgear"
@@ -3838,31 +4354,26 @@ mod win_impl {
                     if let Some(slot) = self.compose_patched_look(
                         id,
                         filed,
+                        &own_core,
                         &pieces,
+                        &decoded,
                         &missing_core,
                         &restored_head,
                         tag,
                     ) {
-                        if !missing_core.is_empty() {
-                            if !restored_head.is_empty() {
-                                let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
-                                if n <= 8 || n % 100 == 0 {
-                                    log_line(&format!(
-                                        "cutscene mask shield #{n}: preserved {} headgear piece(s) across APPLY_OUTFIT",
-                                        restored_head.len()
-                                    ));
-                                }
+                        if !restored_head.is_empty() {
+                            let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
+                            if n <= 8 || n % 100 == 0 {
+                                log_line(&format!(
+                                    "cutscene mask shield #{n}: preserved {} headgear piece(s) across APPLY_OUTFIT",
+                                    restored_head.len()
+                                ));
                             }
-                            return Some(slot as u64);
-                        }
-                        let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
-                        if n <= 8 || n % 100 == 0 {
-                            log_line(&format!(
-                                "cutscene mask shield #{n}: preserved {} headgear piece(s) across APPLY_OUTFIT",
-                                restored_head.len()
-                            ));
                         }
                         return Some(slot as u64);
+                    }
+                    if !restored_head.is_empty() {
+                        schedule_headgear_restore(self.index);
                     }
                 }
 
@@ -3901,16 +4412,58 @@ mod win_impl {
             {
                 return None;
             }
-            if composed {
-                // M0 v1.6.7: Always let intentional M0 Wardrobe / Burka / Tattoo composes pass cleanly!
-                if is_m0_wardrobe_bypass_active() {
+            if let Ok(hc) = self.healed_cache.lock() {
+                if hc.iter().any(|e| e.out_id == id && e.out_filed == filed) {
                     return None;
                 }
+                if let Some(hit) = hc.iter().find(|e| e.in_id == id && e.in_filed == filed) {
+                    return Some(hit.out_slot as u64);
+                }
+            }
+            // M0 v2.0.1: Always let intentional M0 Wardrobe / Outfits / Story Outfits / Burka /
+            // Tattoo composes pass cleanly across ALL handle kinds (`kind == 1`, `kind == 3`,
+            // `kind == 4/0` Story Outfits) before checking `if composed`!
+            if is_m0_wardrobe_bypass_active() {
+                if composed
+                    && is_main_thread()
+                    && let Some(pieces) = look_pieces(appearance)
+                {
+                    self.sync_protected_headgear_from_pieces(&pieces);
+                }
+                return None;
+            }
+            if composed {
                 let mode = wardrobe(self.index);
                 let custom_dressed = CUSTOM_DRESSED[self.index].load(Acquire);
                 if mode != Wardrobe::Off || custom_dressed {
                     let pieces = look_pieces(appearance);
                     let hers = self.index == 0 && pieces.as_ref().is_some_and(|p| lucias_body(p));
+                    if hers
+                        && custom_dressed
+                        && is_main_thread()
+                        && let Some(ref p) = pieces
+                    {
+                        let swapped_core = self.swapped_core_pieces();
+                        if !swapped_core.is_empty() {
+                            let eff_mp = self.swapped_effective_mp_type();
+                            let decoded: Vec<(Option<u32>, u32)> = p
+                                .iter()
+                                .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
+                                .collect();
+                            let merged =
+                                build_healed_swapped_custom_pieces(&swapped_core, p, &decoded);
+                            if let Some(slot) = self.compose_merged_look_with_cache(
+                                id,
+                                filed,
+                                &merged,
+                                "swapped-custom-body-heal",
+                                swapped_core.len(),
+                                0,
+                            ) {
+                                return Some(slot as u64);
+                            }
+                        }
+                    }
                     let (mut held, mut of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
                     // If `wearing_pieces` was empty (e.g. session cache cleared during load),
                     // repopulate on the main thread right now before judging the composed outfit.
@@ -4176,7 +4729,7 @@ mod win_impl {
         let cat_hash = regs.rdx as u32;
         if !cutscene_mask_shield_on()
             || is_m0_wardrobe_bypass_active()
-            || !is_protected_cutscene_mask_cat(cat_hash)
+            || !is_protected_cat_or_item(cat_hash)
             || !is_protected_entity_tag(entity_tag)
         {
             return;
@@ -4592,19 +5145,24 @@ mod win_impl {
                         .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
                         .collect();
                     let own_core = lead.own_core_pieces(own);
-                    let missing_core = if decoded.iter().any(|(c, _)| c.is_some()) {
-                        collect_missing_core_pieces_by_cat(&own_core, &decoded)
+                    let has_cats = decoded.iter().any(|(c, _)| c.is_some());
+                    let missing_core = if has_cats {
+                        collect_missing_core_pieces_by_cat(i, &own_core, &decoded)
                     } else {
                         Vec::new()
                     };
+                    let has_foreign_core =
+                        has_cats && has_foreign_core_body_pieces(i, &own_core, &decoded);
                     let mut healed_in_place = false;
-                    if !missing_core.is_empty() {
+                    if !missing_core.is_empty() || has_foreign_core {
                         let in_id = u32::from_le_bytes([h12[0], h12[1], h12[2], h12[3]]);
                         let in_filed = u32::from_le_bytes([h12[4], h12[5], h12[6], h12[7]]);
                         if let Some(slot) = lead.compose_patched_look(
                             in_id,
                             in_filed,
+                            &own_core,
                             &pieces,
+                            &decoded,
                             &missing_core,
                             &[],
                             "worker-head-body",
@@ -5249,6 +5807,20 @@ mod tests {
         let knc = RepeatKey::from_raw(ped, &non_composed, 2, 0, mandy_u64);
         assert!(!guard.should_skip(knc, t0));
         assert!(guard.should_skip(knc, t0 + Duration::from_millis(1200)));
+
+        // 5. Distinct recomposed `look_id/filed` retries forcing the SAME `target_u64` on the SAME
+        //    ped within 1500 ms are debounced cleanly (`v2.0.1` ~0.5 s flicker fix).
+        let mut deb_guard = RepeatGuard::new();
+        let fresh_1: [u8; 12] = [0x01, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00, 0x03, 0x04, 0x0f, 0xff];
+        let fresh_2: [u8; 12] = [0x02, 0x00, 0x00, 0x00, 0xbb, 0x00, 0x00, 0x00, 0x03, 0x04, 0x0f, 0xff];
+        let fresh_3: [u8; 12] = [0x03, 0x00, 0x00, 0x00, 0xcc, 0x00, 0x00, 0x00, 0x03, 0x04, 0x0f, 0xff];
+        let f1 = RepeatKey::from_raw(ped, &fresh_1, 2, 0, mandy_u64);
+        let f2 = RepeatKey::from_raw(ped, &fresh_2, 2, 0, mandy_u64);
+        let f3 = RepeatKey::from_raw(ped, &fresh_3, 2, 0, mandy_u64);
+        assert!(!deb_guard.should_skip(f1, t0));
+        assert!(deb_guard.should_skip(f2, t0 + Duration::from_millis(500)));
+        assert!(deb_guard.should_skip(f3, t0 + Duration::from_millis(1000)));
+        assert!(!deb_guard.should_skip(f3, t0 + Duration::from_millis(1600)));
     }
 
     #[test]
@@ -5429,12 +6001,38 @@ mod tests {
         assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, false, 15, 35));
         assert!(!should_allow_composed_outfit(Wardrobe::On, true, false, 15, 35));
 
-        // 2. Sticky M0 Wardrobe custom-dressed swapped character keeps custom clothes even with Wardrobe::Off
-        //    and even when replacing most outerwear slots (as long as >=1 swapped core piece remains & !Lucia body).
+        // 2. Sticky M0 Wardrobe custom-dressed swapped character keeps custom clothes even with Wardrobe::Off,
+        //    even when worker-thread `BUILD_PED` cannot decode pieces (`pieces_available == false`),
+        //    and strips `LUCIA_BODY` hashes in-place instead of snapping back to Vicki's original look.
         assert!(should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 6, 35));
         assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, true, 6, 35));
         assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 0, 35));
-        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, false, false, 6, 35));
+        assert!(should_allow_composed_outfit_ex(Wardrobe::Off, true, false, false, 6, 35));
+
+        let vicki_core = [
+            (CORE_BODYHEAD_CAT, (0xaaaa_1001, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0xaaaa_1002, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0xaaaa_1003, 0x0000_0001)),
+        ];
+        let contaminated_custom = [
+            (LUCIA_BODY[0], 1),             // accidentally pulled from female outfit/wardrobe
+            (0xaaaa_1002, 1),               // Vicki upper
+            (0xbbbb_2001, 3),               // New custom M0 skirt
+            (0xbbbb_2002, 5),               // New custom M0 top
+        ];
+        let contaminated_decoded = [
+            (Some(CORE_BODYHEAD_CAT), LUCIA_BODY[0]),
+            (Some(CORE_BODYUPPERS_CAT), 0xaaaa_1002),
+            (Some(crate::wardrobe::CAT_PANTS), 0xbbbb_2001),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xbbbb_2002),
+        ];
+        let healed_custom =
+            build_healed_swapped_custom_pieces(&vicki_core, &contaminated_custom, &contaminated_decoded);
+        assert!(!healed_custom.iter().any(|&(item, _)| LUCIA_BODY.contains(&item)));
+        assert!(healed_custom.contains(&(0xaaaa_1001, 1)));
+        assert!(healed_custom.contains(&(0xaaaa_1003, 1)));
+        assert!(healed_custom.contains(&(0xbbbb_2001, 3)));
+        assert!(healed_custom.contains(&(0xbbbb_2002, 5)));
 
         // 3. Effective MetaPed rig flips cleanly for cross-gender swaps and stays native for same-rig swaps.
         assert_eq!(active_swap_effective_mp_type(1), None);
@@ -5530,15 +6128,69 @@ mod tests {
             (Some(CORE_BODYLOWERS_CAT), 0x1111_0003),
         ];
         assert_eq!(
-            collect_missing_core_pieces_by_cat(&own_core, &faceless_wardrobe),
+            collect_missing_core_pieces_by_cat(1, &own_core, &faceless_wardrobe),
             vec![(0x1111_0001, 0x0000_0001)]
         );
+        // Foreign NPC body pieces (e.g. Vicki's bodyhead/uppers/lowers sharing core category hashes
+        // with Lucia!) must NOT fool `collect_missing_core_pieces_by_cat` and MUST be stripped.
+        let lucia_own_core = [
+            (CORE_BODYHEAD_CAT, (0x0156_dbab, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0x06be_d6f8, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0x07d2_7af3, 0x0000_0001)),
+        ];
+        let vicki_tainted_wardrobe = [
+            (Some(CORE_BODYHEAD_CAT), 0xdead_0001),
+            (Some(CORE_BODYUPPERS_CAT), 0xdead_0002),
+            (Some(CORE_BODYLOWERS_CAT), 0xdead_0003),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xaaaa_0001),
+        ];
+        let vicki_tainted_pairs = [
+            (0xdead_0001, 1),
+            (0xdead_0002, 1),
+            (0xdead_0003, 1),
+            (0xaaaa_0001, 7),
+        ];
+        let missing_lucia =
+            collect_missing_core_pieces_by_cat(0, &lucia_own_core, &vicki_tainted_wardrobe);
+        assert_eq!(
+            missing_lucia,
+            vec![
+                (0x0156_dbab, 0x0000_0001),
+                (0x06be_d6f8, 0x0000_0001),
+                (0x07d2_7af3, 0x0000_0001),
+            ]
+        );
+        assert!(has_foreign_core_body_pieces(
+            0,
+            &lucia_own_core,
+            &vicki_tainted_wardrobe
+        ));
+        let healed_lucia = build_healed_look_pieces(
+            0,
+            &lucia_own_core,
+            &vicki_tainted_pairs,
+            &vicki_tainted_wardrobe,
+            &missing_lucia,
+            &[],
+        );
+        assert_eq!(
+            healed_lucia,
+            vec![
+                (0x0156_dbab, 0x0000_0001),
+                (0x06be_d6f8, 0x0000_0001),
+                (0x07d2_7af3, 0x0000_0001),
+                (0xaaaa_0001, 7),
+            ]
+        );
+        assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0001));
+        assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0002));
+        assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0003));
         // Full costume intentionally replaces native body pieces -> no injection!
         let full_costume = [
             (Some(COSTUME_FULL_CAT), 0xf8d3_6144),
             (Some(crate::wardrobe::CAT_MASKS), 0xc698_79c5),
         ];
-        assert!(collect_missing_core_pieces_by_cat(&own_core, &full_costume).is_empty());
+        assert!(collect_missing_core_pieces_by_cat(1, &own_core, &full_costume).is_empty());
 
         // 6. `force_repair_protagonist_bodies` resets both leads and arms `FORCE_REAPPLY`.
         force_repair_protagonist_bodies();
@@ -5615,6 +6267,32 @@ mod tests {
         );
         // Explicit invalidation forgets the removed headgear category cleanly.
         invalidate_unswapped_headgear_cats(&[crate::wardrobe::CAT_MASKS]);
+
+        // 4. Item-hash protection catches raw `Dog Fursuit Head` (`0x73a6_2cb1`) on Hook #7/#8.
+        assert!(is_protected_cat_or_wardrobe_item_fast(0x73a6_2cb1));
+        assert_eq!(
+            resolve_cat_for_invalidate(0x73a6_2cb1),
+            crate::wardrobe::CAT_MASKS
+        );
+        let mut item_out = [0u32; 64];
+        let (kept_items, stripped_item) =
+            filter_protected_cutscene_cats(&[0x73a6_2cb1, crate::wardrobe::CAT_SHIRTS], &mut item_out);
+        assert!(stripped_item);
+        assert_eq!(kept_items, 1);
+        assert_eq!(item_out[0], crate::wardrobe::CAT_SHIRTS);
+
+        // 5. `note_equipped_headgear_item` records Dog Fursuit Head even while Cutscene Shield is OFF!
+        crate::set_loop_ex(crate::hook::LOOP_EX_KEEP_CUTSCENE_MASKS, false);
+        note_equipped_headgear_item(0, 0x73a6_2cb1, 0x0000_0001, 0);
+        // Enable shield now and arm a deferred restore for Jason (`base_mp_type == 0`); verifying
+        // the previously equipped mask is preserved and yielded cleanly once due!
+        crate::set_loop_ex(crate::hook::LOOP_EX_KEEP_CUTSCENE_MASKS, true);
+        PENDING_HEADGEAR_RESTORE_AFTER_MS[1].store(0, Relaxed);
+        PENDING_HEADGEAR_RESTORE[1].store(true, Release);
+        let due = take_due_headgear_restore_for_ped(0, now_ms().saturating_add(1000));
+        assert_eq!(due, vec![(crate::wardrobe::CAT_MASKS, 0x73a6_2cb1, 0x0000_0001)]);
+        crate::set_loop_ex(crate::hook::LOOP_EX_KEEP_CUTSCENE_MASKS, false);
+        invalidate_unswapped_headgear_cats(&[]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

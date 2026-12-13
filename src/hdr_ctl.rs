@@ -14,9 +14,11 @@
 //! (type 10) on older Windows builds — waits for the handshake to settle, and cleanly restores the
 //! user's desktop back to SDR when the game closes (only if M0 was the one that turned it ON).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static ACTIVE_GAME_HWND: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowsHdrStatus {
@@ -61,8 +63,18 @@ pub fn was_auto_enabled_by_m0() -> bool {
         .is_some_and(|g| g.is_some())
 }
 
+/// Records the active game window handle so HDR queries and boot toggles target
+/// the monitor the game is actually running on (multi-monitor safe).
+pub fn set_active_hwnd(hwnd: usize) {
+    let prev = ACTIVE_GAME_HWND.swap(hwnd, Ordering::AcqRel);
+    if prev != hwnd {
+        invalidate_status_cache();
+    }
+}
+
 /// Cached (2-second TTL) Windows Display HDR status safe to call from the UI/render loop.
 pub fn cached_windows_hdr_status() -> WindowsHdrStatus {
+    let hwnd = ACTIVE_GAME_HWND.load(Ordering::Acquire);
     let lock = STATUS_CACHE.get_or_init(|| {
         Mutex::new((
             Instant::now() - Duration::from_secs(10),
@@ -71,12 +83,20 @@ pub fn cached_windows_hdr_status() -> WindowsHdrStatus {
     });
     if let Ok(mut g) = lock.lock() {
         if g.0.elapsed() >= Duration::from_secs(2) {
-            g.1 = query_primary_display_hdr_status();
+            g.1 = if hwnd != 0 {
+                query_display_hdr_status_for_hwnd(hwnd)
+            } else {
+                query_primary_display_hdr_status()
+            };
             g.0 = Instant::now();
         }
         return g.1;
     }
-    query_primary_display_hdr_status()
+    if hwnd != 0 {
+        query_display_hdr_status_for_hwnd(hwnd)
+    } else {
+        query_primary_display_hdr_status()
+    }
 }
 
 /// Returns `true` when Windows Display HDR is currently active on the primary monitor (cached 2s).
@@ -103,6 +123,7 @@ mod win_ccd {
     const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
 
     const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
+    const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
     const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO: u32 = 9;
     const DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE: u32 = 10;
     const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: u32 = 15;
@@ -223,6 +244,55 @@ mod win_ccd {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SourceDeviceName {
+        header: DeviceInfoHeader,
+        view_gdi_device_name: [u16; 32],
+    }
+
+    impl Default for SourceDeviceName {
+        fn default() -> Self {
+            Self {
+                header: DeviceInfoHeader::default(),
+                view_gdi_device_name: [0; 32],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MonitorInfoExW {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    impl Default for MonitorInfoExW {
+        fn default() -> Self {
+            Self {
+                cb_size: std::mem::size_of::<MonitorInfoExW>() as u32,
+                rc_monitor: Rect::default(),
+                rc_work: Rect::default(),
+                dw_flags: 0,
+                sz_device: [0; 32],
+            }
+        }
+    }
+
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct SetHdrState {
         header: DeviceInfoHeader,
@@ -241,6 +311,8 @@ mod win_ccd {
         assert!(std::mem::size_of::<SetAdvancedColorState>() == 24);
         assert!(std::mem::size_of::<GetAdvancedColorInfo2>() == 36);
         assert!(std::mem::size_of::<SetHdrState>() == 24);
+        assert!(std::mem::size_of::<SourceDeviceName>() == 84);
+        assert!(std::mem::size_of::<MonitorInfoExW>() == 104);
     };
 
     #[link(name = "user32")]
@@ -260,6 +332,8 @@ mod win_ccd {
         ) -> i32;
         fn DisplayConfigGetDeviceInfo(request_packet: *mut c_void) -> i32;
         fn DisplayConfigSetDeviceInfo(set_packet: *const c_void) -> i32;
+        fn MonitorFromWindow(hwnd: *mut c_void, dw_flags: u32) -> *mut c_void;
+        fn GetMonitorInfoW(h_monitor: *mut c_void, lpmi: *mut MonitorInfoExW) -> i32;
     }
 
     fn query_active_paths() -> Option<(Vec<PathInfo>, Vec<ModeInfo>)> {
@@ -411,6 +485,65 @@ mod win_ccd {
         }
     }
 
+    fn utf16_z_slice(buf: &[u16]) -> &[u16] {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        &buf[..len]
+    }
+
+    pub fn monitor_gdi_device_for_hwnd(hwnd: usize) -> Option<[u16; 32]> {
+        if hwnd == 0 {
+            return None;
+        }
+        let hmon = unsafe { MonitorFromWindow(hwnd as *mut c_void, MONITOR_DEFAULTTONEAREST) };
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi = MonitorInfoExW::default();
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } == 0 {
+            return None;
+        }
+        if mi.sz_device[0] == 0 {
+            return None;
+        }
+        Some(mi.sz_device)
+    }
+
+    fn query_source_gdi_device_name(path: &PathInfo) -> Option<[u16; 32]> {
+        let mut req = SourceDeviceName {
+            header: DeviceInfoHeader {
+                typ: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<SourceDeviceName>() as u32,
+                adapter_id: path.source_info.adapter_id,
+                id: path.source_info.id,
+            },
+            view_gdi_device_name: [0; 32],
+        };
+        let rc = unsafe { DisplayConfigGetDeviceInfo((&mut req as *mut SourceDeviceName).cast()) };
+        if rc == ERROR_SUCCESS {
+            Some(req.view_gdi_device_name)
+        } else {
+            None
+        }
+    }
+
+    fn pick_target_for_gdi_device(
+        paths: &[PathInfo],
+        modes: &[ModeInfo],
+        device_name: &[u16; 32],
+    ) -> Option<(Luid, u32)> {
+        let want = utf16_z_slice(device_name);
+        if !want.is_empty() {
+            for p in paths {
+                if let Some(src_dev) = query_source_gdi_device_name(p)
+                    && utf16_z_slice(&src_dev) == want
+                {
+                    return Some((p.target_info.adapter_id, p.target_info.id));
+                }
+            }
+        }
+        pick_primary_target(paths, modes)
+    }
+
     pub fn query_primary() -> WindowsHdrStatus {
         let Some((paths, modes)) = query_active_paths() else {
             return WindowsHdrStatus::default();
@@ -421,8 +554,26 @@ mod win_ccd {
         query_target_hdr(adapter_id, target_id)
     }
 
+    pub fn query_for_hwnd(hwnd: usize) -> WindowsHdrStatus {
+        let Some(dev) = monitor_gdi_device_for_hwnd(hwnd) else {
+            return query_primary();
+        };
+        let Some((paths, modes)) = query_active_paths() else {
+            return WindowsHdrStatus::default();
+        };
+        let Some((adapter_id, target_id)) = pick_target_for_gdi_device(&paths, &modes, &dev) else {
+            return WindowsHdrStatus::default();
+        };
+        query_target_hdr(adapter_id, target_id)
+    }
+
     pub fn enable_for_boot() -> Result<String, String> {
-        let st = query_primary();
+        let hwnd = ACTIVE_GAME_HWND.load(Ordering::Acquire);
+        let st = if hwnd != 0 {
+            query_for_hwnd(hwnd)
+        } else {
+            query_primary()
+        };
         if !st.queried {
             return Err("Could not query Windows DisplayConfig HDR state".into());
         }
@@ -507,6 +658,23 @@ pub fn query_primary_display_hdr_status() -> WindowsHdrStatus {
     }
 }
 
+pub fn query_display_hdr_status_for_hwnd(hwnd: usize) -> WindowsHdrStatus {
+    #[cfg(windows)]
+    {
+        win_ccd::query_for_hwnd(hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        WindowsHdrStatus::default()
+    }
+}
+
+#[cfg(windows)]
+pub fn monitor_gdi_device_for_hwnd(hwnd: usize) -> Option<[u16; 32]> {
+    win_ccd::monitor_gdi_device_for_hwnd(hwnd)
+}
+
 pub fn ensure_windows_hdr_enabled_for_boot() -> Result<String, String> {
     #[cfg(windows)]
     {
@@ -538,5 +706,8 @@ mod tests {
             assert!(st.bits_per_channel == 0 || (6..=16).contains(&st.bits_per_channel));
             assert!(!(st.hdr_active && st.wcg_acm_active));
         }
+        let hwnd_zero = query_display_hdr_status_for_hwnd(0);
+        assert_eq!(hwnd_zero.queried, st.queried);
+        set_active_hwnd(0);
     }
 }

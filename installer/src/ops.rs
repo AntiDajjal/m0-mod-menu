@@ -3725,6 +3725,35 @@ pub fn vodka_direct_launch_env(
         envs.push(("LARP_XESS_PATH", xess_dir.to_string_lossy().into_owned()));
     }
     let m0_cfg = BoostConfig::load(&vodka_dir.join("M0ModMenu"), hw);
+    if !m0_cfg.mod_menu_only && m0_cfg.inject_enabled {
+        envs.push((
+            "LARP_DISPLAY_MODE",
+            m0_cfg.display_mode.env_val().to_owned(),
+        ));
+        if m0_cfg.hdr_enabled {
+            envs.push(("LARP_HDR", "1".into()));
+            envs.push(("DARNER_HDR", "1".into()));
+        }
+        if m0_cfg.stretch_aspect {
+            envs.push(("LARP_STRETCH", "1".into()));
+        }
+        match m0_cfg.borderless_flip {
+            m0_mod_menu::config::BorderlessFlipMode::Auto => {}
+            m0_mod_menu::config::BorderlessFlipMode::ComposedDsc => {
+                envs.push(("LARP_BORDERLESS_COMPOSED", "1".into()));
+            }
+            m0_mod_menu::config::BorderlessFlipMode::ExactVrr => {
+                envs.push(("LARP_BORDERLESS_EXACT", "1".into()));
+            }
+        }
+        envs.push(("LARP_CORES", m0_cfg.cores_mode.env_val().to_owned()));
+        if m0_cfg.trainer_compat {
+            envs.push(("LARP_TRAINER", "1".into()));
+        }
+        if m0_cfg.dsp_reverb_bypass {
+            envs.push(("LARP_DSP_REVERB", "0".into()));
+        }
+    }
     if hw.is_nvidia {
         if !m0_cfg.reflex_sleep {
             envs.push(("LARP_REFLEX_SLEEP", "0".into()));
@@ -4066,6 +4095,181 @@ fn inspect_process_modules(pid: u32) -> (bool, bool, bool, bool) {
         let _ = CloseHandle(snap);
     }
     (has_title_image, has_m0_loaded, has_dx12, false)
+}
+
+/// Returns the full paths of any M0 DLLs (`M0ModMenu*.dll`, `M0Standalone*.dll`, or M0 `dxgi.dll`
+/// exporting `M0ModMenuProxyMarker`) currently loaded inside `pid`.
+#[cfg(windows)]
+pub fn find_loaded_m0_module_paths(pid: u32) -> Vec<PathBuf> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+        TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+    };
+
+    let mut out = Vec::new();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return out;
+    }
+    let mut entry: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+    if unsafe { Module32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let mend = entry
+                .szModule
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szModule.len());
+            let name = String::from_utf16_lossy(&entry.szModule[..mend]).to_ascii_lowercase();
+            let pend = entry
+                .szExePath
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExePath.len());
+            let full_p = PathBuf::from(String::from_utf16_lossy(&entry.szExePath[..pend]));
+            if name.starts_with("m0modmenu")
+                || name.starts_with("m0standalone")
+                || (name == "dxgi.dll" && is_m0_proxy_dll(&full_p))
+            {
+                if !out.iter().any(|p| p == &full_p) {
+                    out.push(full_p);
+                }
+            }
+            if unsafe { Module32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+pub fn find_loaded_m0_module_paths(_pid: u32) -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Resolves the `M0Config.ini` folder used by a loaded `dxgi.dll` or `M0ModMenu.dll` at `dll_path`,
+/// matching `m0_mod_menu::config::resolve_stuff_dir()`.
+pub fn resolve_config_dir_for_loaded_dll(dll_path: &Path) -> PathBuf {
+    let bin = dll_path.parent().unwrap_or_else(|| Path::new("."));
+    if bin.join("trainer").join("rvas.json").is_file() || bin.join("M0Config.ini").is_file() {
+        return bin.to_path_buf();
+    }
+    let dir_name_lower = bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if dir_name_lower == "bin"
+        && let Some(root) = bin.parent()
+    {
+        return root.join("M0ModMenu");
+    }
+    if dir_name_lower == "mods"
+        && let Some(root) = bin.parent()
+    {
+        let root_m0 = root.join("M0ModMenu");
+        if root_m0.is_dir() {
+            return root_m0;
+        }
+    }
+    if bin.join("M0ModMenu").is_dir()
+        || bin.join("vodka.exe").is_file()
+        || bin.join("larp.exe").is_file()
+    {
+        return bin.join("M0ModMenu");
+    }
+    bin.to_path_buf()
+}
+
+/// Writes `hk` cleanly into each loaded M0 instance's active `M0Config.ini` so a running game
+/// picks up rebound hotkeys live via `poll_live_m0_config_ini()`. Preserves `mod_menu_only` on
+/// full Boost installs unless the target directory itself is the standalone stage directory.
+pub fn sync_hotkeys_to_loaded_m0_paths(
+    loaded_dlls: &[PathBuf],
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Vec<String> {
+    let standalone_dir = standalone_stage_dir();
+    let mut seen_cfg_dirs: Vec<PathBuf> = Vec::new();
+    let mut lines = Vec::new();
+
+    for dll in loaded_dlls {
+        let cfg_dir = resolve_config_dir_for_loaded_dll(dll);
+        if seen_cfg_dirs.iter().any(|d| d == &cfg_dir) {
+            continue;
+        }
+        seen_cfg_dirs.push(cfg_dir.clone());
+
+        let is_standalone_dir = cfg_dir == standalone_dir;
+        let mut cfg = BoostConfig::load(&cfg_dir, hw);
+        if is_standalone_dir || !hk.mod_menu_only {
+            cfg.open_vk = hk.open_vk;
+        }
+        cfg.trainer_vk = hk.trainer_vk;
+        cfg.waypoint_vk = hk.waypoint_vk;
+        cfg.auto_check_updates = hk.auto_check_updates;
+        cfg.auto_install_updates = hk.auto_install_updates;
+        if is_standalone_dir {
+            cfg.mod_menu_only = hk.mod_menu_only;
+        }
+        cfg.language = hk.language;
+        cfg.sanitize_guardrails();
+
+        let dll_name = dll
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("M0ModMenu.dll");
+        match cfg.save(&cfg_dir) {
+            Ok(saved_ini) => {
+                if cfg.mod_menu_only {
+                    lines.push(format!(
+                        "Synced {dll_name} live config -> {} (Trainer [{}], Waypoint [{}])",
+                        saved_ini.display(),
+                        vk_display_name(cfg.trainer_vk),
+                        vk_display_name(cfg.waypoint_vk),
+                    ));
+                } else {
+                    lines.push(format!(
+                        "Synced {dll_name} live config -> {} (Boost [{}], Trainer [{}], Waypoint [{}])",
+                        saved_ini.display(),
+                        vk_display_name(cfg.open_vk),
+                        vk_display_name(cfg.trainer_vk),
+                        vk_display_name(cfg.waypoint_vk),
+                    ));
+                }
+            }
+            Err(e) => {
+                lines.push(format!(
+                    "Warning: could not sync {} config in {}: {e}",
+                    dll_name,
+                    cfg_dir.display()
+                ));
+            }
+        }
+    }
+    lines
+}
+
+/// Scans running target processes and live-syncs `hk` into any running M0-loaded instance's
+/// `M0Config.ini`.
+pub fn sync_hotkeys_to_all_running_m0(hw: &HardwareProfile, hk: HotkeySettings) -> Vec<String> {
+    let mut out = Vec::new();
+    for proc_info in scan_injectable_processes(false) {
+        let loaded = find_loaded_m0_module_paths(proc_info.pid);
+        if loaded.is_empty() {
+            continue;
+        }
+        let synced = sync_hotkeys_to_loaded_m0_paths(&loaded, hw, hk);
+        for line in synced {
+            out.push(format!("{} (PID {}): {line}", proc_info.exe_name, proc_info.pid));
+        }
+    }
+    out
 }
 
 #[cfg(windows)]
@@ -4581,6 +4785,7 @@ pub fn apply_reflex_mode_to_port(
     }
     cfg.enforce_reflex2_mutual_exclusion(hw);
     cfg.sanitize_guardrails();
+    cfg.mark_vodka_sync(m0_mod_menu::config::VodkaSyncMask::REFLEX);
     let saved = cfg
         .save(&m0_dir)
         .map_err(|e| format!("Failed saving {}: {e}", m0_dir.join("M0Config.ini").display()))?;
@@ -4894,9 +5099,7 @@ pub fn inject_dll_into_pid(pid: u32, dll_path: &Path) -> Result<String, String> 
     let dll_name_lower = dll_name.to_ascii_lowercase();
 
     if is_module_loaded_in_pid(pid, &dll_name_lower) {
-        return Ok(format!(
-            "{dll_name} is already loaded in PID {pid} — press [F4] in-game!"
-        ));
+        return Ok(format!("{dll_name} is already loaded in PID {pid}!"));
     }
 
     struct HandleGuard(HANDLE);
@@ -5049,6 +5252,17 @@ pub fn inject_standalone_m0(
     hk: HotkeySettings,
     custom_dll: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    if custom_dll.is_none() {
+        let loaded = find_loaded_m0_module_paths(pid);
+        if !loaded.is_empty() {
+            let (sanitized, _) = save_standalone_settings(hw, hk)?;
+            let mut lines = vec![format!(
+                "M0 is already loaded inside {exe_name} (PID {pid}) — syncing hotkeys live without duplicate injection."
+            )];
+            lines.extend(sync_hotkeys_to_loaded_m0_paths(&loaded, hw, sanitized));
+            return Ok(lines);
+        }
+    }
     let mut log = Vec::new();
     let target_dll = if let Some(custom) = custom_dll {
         log.push(format!("Using custom standalone DLL: {}", custom.display()));
@@ -5891,6 +6105,11 @@ mod tests {
             &hw_5600x,
         );
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_RESOLUTION" && v == "2560x1440"));
+        let expected_cores = BoostConfig::load(&vodka.join("M0ModMenu"), &hw_5600x)
+            .cores_mode
+            .env_val();
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DISPLAY_MODE" && v == "borderless"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_CORES" && v == expected_cores));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DLSS_PATH" && v.ends_with("dlss")));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_STREAMLINE_DIR" && v.ends_with("streamline")));
         assert!(direct_env.iter().any(|(k, _)| *k == "LARP_FSR_PATH"));
@@ -5900,6 +6119,60 @@ mod tests {
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
         assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_SEND_AS_PREPARED"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_loaded_m0_config_and_sync_preserves_boost_mode_while_updating_hotkeys() {
+        let tmp = std::env::temp_dir().join(format!("m0_loaded_m0_sync_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp_bin = tmp.join("Larp").join("bin");
+        let larp_m0 = tmp.join("Larp").join("M0ModMenu");
+        let vodka_dir = tmp.join("Vodka");
+        let mods_dir = tmp.join("Darner").join("mods");
+        std::fs::create_dir_all(&larp_bin).unwrap();
+        std::fs::create_dir_all(&larp_m0).unwrap();
+        std::fs::create_dir_all(&vodka_dir).unwrap();
+        std::fs::create_dir_all(&mods_dir).unwrap();
+        std::fs::write(vodka_dir.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(mods_dir.join("M0Config.ini"), b"trainer_vk=0x73\r\n").unwrap();
+
+        assert_eq!(
+            resolve_config_dir_for_loaded_dll(&larp_bin.join("dxgi.dll")),
+            larp_m0
+        );
+        assert_eq!(
+            resolve_config_dir_for_loaded_dll(&vodka_dir.join("dxgi.dll")),
+            vodka_dir.join("M0ModMenu")
+        );
+        assert_eq!(
+            resolve_config_dir_for_loaded_dll(&mods_dir.join("M0ModMenu.dll")),
+            mods_dir
+        );
+
+        let hw = HardwareProfile::default();
+        let mut boost_cfg = BoostConfig::for_hardware(&hw);
+        boost_cfg.mod_menu_only = false;
+        boost_cfg.open_vk = 0x24; // Home
+        boost_cfg.trainer_vk = 0x73; // F4
+        boost_cfg.save(&larp_m0).unwrap();
+
+        let hk = HotkeySettings {
+            open_vk: 0x2D,
+            trainer_vk: 0x60, // Num 0
+            waypoint_vk: 0x75,
+            mod_menu_only: true,
+            ..HotkeySettings::default()
+        };
+        let lines = sync_hotkeys_to_loaded_m0_paths(&[larp_bin.join("dxgi.dll")], &hw, hk);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("Num 0"), "expected Num 0 in {lines:?}");
+
+        let reloaded = BoostConfig::load(&larp_m0, &hw);
+        assert_eq!(reloaded.trainer_vk, 0x60);
+        assert_eq!(reloaded.open_vk, 0x24, "Full Boost open_vk preserved");
+        assert!(!reloaded.mod_menu_only, "Full Boost mode preserved");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
