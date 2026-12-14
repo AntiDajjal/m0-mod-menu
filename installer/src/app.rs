@@ -958,6 +958,24 @@ pub fn run_app(edition: ui_state::AppEdition) {
         }
     }
 
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--stage-latewarp") {
+        let port_dir = PathBuf::from(&args[2]);
+        let src_dll = args.get(3).filter(|a| !a.starts_with("--")).map(PathBuf::from);
+        let skip_sig = args.iter().any(|a| a.eq_ignore_ascii_case("--allow-unsigned"));
+        match ops::stage_latewarp_ngx_dll(&port_dir, src_dll.as_deref(), !skip_sig) {
+            Ok(lines) => {
+                for l in lines {
+                    println!("[M0 Latewarp] {l}");
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if args.len() >= 4 && args[1].eq_ignore_ascii_case("--reflex2") {
         let mode = m0_mod_menu::config::ReflexMode::from_str(&args[2]);
         let port_dir = PathBuf::from(&args[3]);
@@ -2228,6 +2246,7 @@ mod win_gui {
                             Err(e) => return Err(e),
                         }
                     }
+                    let launched_vodka_direct = st.is_vodka() && series_s;
                     let msg = if st.is_vodka() {
                         // Left button (BtnLaunchX) opens VODKA Launcher; right button (BtnLaunchS) Direct Play!
                         let direct_s = if series_s {
@@ -2247,10 +2266,10 @@ mod win_gui {
                         ops::launch_larp_game(&p, series_s)?
                     };
                     pre_lines.push(msg);
-                    Ok(pre_lines)
+                    Ok((pre_lines, launched_vodka_direct))
                 });
                 match res {
-                    Some(Ok(lines)) => {
+                    Some(Ok((lines, launched_vodka_direct))) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             let banner = lines
@@ -2263,6 +2282,11 @@ mod win_gui {
                                 st.push_log(LogSeverity::Success, l);
                             }
                         });
+                        if launched_vodka_direct {
+                            unsafe {
+                                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                            }
+                        }
                     }
                     Some(Err(err)) => {
                         with_app(|ctx| {

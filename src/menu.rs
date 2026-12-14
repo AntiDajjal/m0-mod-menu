@@ -471,6 +471,10 @@ pub enum ItemAction {
     ToggleKeepGameTaa,
     CycleReflexMode,
     ToggleReflexSleep,
+    ToggleReflex2AntiSmear,
+    CycleReflex2DrawAhead,
+    ToggleReflex2AllowFg,
+    ToggleReflex2TrueKeys,
     ToggleVodkaRayReconstruction,
     CycleVodkaSharpener,
     ToggleVodkaAsyncCompute,
@@ -3271,6 +3275,50 @@ impl BoostMenuState {
                 custom_tweaked = true;
                 save_auto = true;
             }
+            ItemAction::ToggleReflex2AntiSmear => {
+                self.cfg.reflex2_anti_smear = !self.cfg.reflex2_anti_smear;
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::CycleReflex2DrawAhead => {
+                const STEPS: [u32; 6] = [0, 40, 70, 100, 150, 200];
+                let d = if delta == 0 { 1 } else { delta };
+                let idx = STEPS
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.abs_diff(self.cfg.reflex2_draw_ahead_pct))
+                    .map(|(i, _)| i)
+                    .unwrap_or(2);
+                let next_i = (idx as isize + d as isize).rem_euclid(STEPS.len() as isize) as usize;
+                self.cfg.reflex2_draw_ahead_pct = STEPS[next_i];
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
+            ItemAction::ToggleReflex2AllowFg => {
+                self.cfg.reflex2_allow_fg = !self.cfg.reflex2_allow_fg;
+                self.cfg.enforce_reflex2_mutual_exclusion(&self.hw);
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+                let msg = if self.cfg.reflex2_allow_fg {
+                    "Frame Warp + FG Coexistence ON (for patched vodka-fw builds) — restart/sync F10 to apply."
+                } else {
+                    "Frame Warp + FG Coexistence OFF (stock safety lock restored)."
+                };
+                self.push_toast(msg, true);
+            }
+            ItemAction::ToggleReflex2TrueKeys => {
+                self.cfg.reflex2_truekeys = !self.cfg.reflex2_truekeys;
+                self.cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+                custom_tweaked = true;
+                save_auto = true;
+                sync_vodka_settings = true;
+            }
             ItemAction::ToggleVodkaRayReconstruction => {
                 self.cfg.vodka_ray_reconstruction = !self.cfg.vodka_ray_reconstruction;
                 self.cfg
@@ -3431,6 +3479,7 @@ impl BoostMenuState {
                 self.cfg
                     .mark_vodka_sync(crate::config::VodkaSyncMask::LAUNCHER_MFG);
                 let stepped_back_reflex2 = self.cfg.mfg_unlocker
+                    && !self.cfg.reflex2_allow_fg
                     && self.cfg.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp;
                 if stepped_back_reflex2 {
                     self.cfg.reflex_mode = crate::config::ReflexMode::Reflex1;
@@ -5943,12 +5992,18 @@ impl BoostMenuState {
                     let reflex_impact = if !supports_r2 {
                         "Reflex 1 + PCL (Reflex 2 Frame Warp requires RTX)"
                     } else if c.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp {
-                        if nv_rt.has_latewarp_dlls() && nv_rt.host_latewarp_advertised {
-                            "Reflex 2 Latewarp READY (FG, MFG Unlocker & V-Sync auto-disabled)"
+                        if nv_rt.has_latewarp_dlls() && (nv_rt.host_latewarp_advertised || nv_rt.is_vodka_fw_patched) {
+                            if c.reflex2_allow_fg {
+                                "Reflex 2 READY (Host + FG Coexistence ON)"
+                            } else {
+                                "Reflex 2 READY (FG, MFG Unlocker & V-Sync auto-disabled)"
+                            }
+                        } else if nv_rt.dlss_present && nv_rt.latewarp_ngx_present {
+                            "VODKA NGX Frame Warp READY (dlss\\nvngx_latewarp.dll)"
                         } else if nv_rt.has_latewarp_dlls() {
                             "Latewarp DLLs staged (waiting for Larp/VODKA host Latewarp build)"
                         } else {
-                            "Stage sl.latewarp.dll + nvngx_latewarp.dll via Setup/VODKA Booster"
+                            "Put nvngx_latewarp.dll in dlss\\ (or streamline\\ via Setup/Booster)"
                         }
                     } else {
                         nv_rt.reflex2_status_badge()
@@ -5961,8 +6016,47 @@ impl BoostMenuState {
                         ItemAction::CycleReflexMode,
                         ApplyMode::SyncSettings,
                         reflex_impact,
-                        "Sets LARP_REFLEX2=1 + LARP_FG_BACKEND=streamline for Larp & VODKA; auto-disables FG, MFG Unlocker & V-Sync.",
+                        "Syncs frame_warp = on + LARP_REFLEX2=1 (uses VODKA dlss\\nvngx_latewarp.dll or Streamline Latewarp).",
                     ));
+                    if supports_r2 && c.reflex_mode == crate::config::ReflexMode::Reflex2FrameWarp {
+                        items.push(MenuItem::toggle(
+                            "Frame Warp Anti-Smear",
+                            c.reflex2_anti_smear,
+                            ItemAction::ToggleReflex2AntiSmear,
+                            ApplyMode::SyncSettings,
+                            "Fixes character outline ghosting & top/bottom edge bands (vodka-fw)",
+                            "Sets LARP_FRAME_WARP_ORBIT=0 and LARP_FRAME_WARP_PITCH=0 for patched vodka-fw builds (harmless on stock).",
+                        ));
+                        items.push(MenuItem::slider(
+                            "Frame Warp Draw Ahead",
+                            if c.reflex2_draw_ahead_pct == 0 {
+                                "Off".into()
+                            } else {
+                                format!("{:.1}x", (c.reflex2_draw_ahead_pct.min(200) as f32) / 100.0)
+                            },
+                            (c.reflex2_draw_ahead_pct.min(200) as f32) / 200.0,
+                            ItemAction::CycleReflex2DrawAhead,
+                            ApplyMode::SyncSettings,
+                            "Pre-turns render camera ahead of fast pans (0.7x default)",
+                            "Syncs frame_warp_ahead in settings.ini + LARP_FRAME_WARP_AHEAD (vodka-fw builds).",
+                        ));
+                        items.push(MenuItem::toggle(
+                            "Allow Frame Gen w/ Warp",
+                            c.reflex2_allow_fg,
+                            ItemAction::ToggleReflex2AllowFg,
+                            ApplyMode::SyncSettings,
+                            "Opt-in for patched vodka-fw builds only (keeps 2x/4x FG unlocked)",
+                            "Stock VODKA smears Frame Gen + Frame Warp together; only enable if using patched vodka-fw.",
+                        ));
+                        items.push(MenuItem::toggle(
+                            "TrueKeys Mouse Sync",
+                            c.reflex2_truekeys,
+                            ItemAction::ToggleReflex2TrueKeys,
+                            ApplyMode::SyncSettings,
+                            "Enables frame_warp_truekeys = on in VODKA settings.ini",
+                            "Needed only when using the FiveNine/truekeys mouse-look mod with VODKA Frame Warp.",
+                        ));
+                    }
                 }
                 if !hw.is_amd {
                     items.push(MenuItem::toggle(
@@ -8496,6 +8590,10 @@ mod tests {
             crate::config::ReflexMode::Reflex2FrameWarp
         );
         assert!(!menu.cfg.mfg_unlocker);
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleReflex2AntiSmear));
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::CycleReflex2DrawAhead));
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleReflex2AllowFg));
+        assert!(menu.items.iter().any(|i| i.action == ItemAction::ToggleReflex2TrueKeys));
 
         // Enabling MfgUnlocker steps Reflex 2 cleanly back to Reflex 1.
         let mfg_idx = menu

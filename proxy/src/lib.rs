@@ -52,7 +52,8 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, FreeLibrary, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    BLACK_BRUSH, ClientToScreen, FillRect, GetDC, GetStockObject, HDC, ReleaseDC,
+    BLACK_BRUSH, BeginPaint, ClientToScreen, EndPaint, FillRect, GetDC, GetStockObject, HDC,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER, SetUnhandledExceptionFilter,
@@ -73,8 +74,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_WNDPROC, GetClientRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
     SetClassLongPtrW, SetWindowLongPtrW, ShowCursor, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WS_OVERLAPPEDWINDOW,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WS_OVERLAPPEDWINDOW,
 };
 
 const WM_INPUT: u32 = 0x00FF;
@@ -1985,6 +1987,19 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
         ) && m0_mod_menu::is_windows_hdr_enabled();
         m0_mod_menu::report_swapchain_hdr(init_hdr);
     }
+    let hwnd = if !hwnd.is_null() {
+        hwnd
+    } else if let Ok(sc1) = sc_unk.cast::<IDXGISwapChain1>() {
+        unsafe { sc1.GetHwnd().map_or(std::ptr::null_mut(), |h| h.0 as HWND) }
+    } else {
+        std::ptr::null_mut()
+    };
+    if !hwnd.is_null() && !window_belongs_to_current_process(hwnd) {
+        return;
+    }
+    if !hwnd.is_null() {
+        install_hwnd_subclass(hwnd);
+    }
     m0_mod_menu::boot_overlay_runtime(gpu_info.clone());
     install_input_iat_hooks();
     proxy_log(&format!(
@@ -2028,20 +2043,6 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
     let ev_raw = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
     if ev_raw.is_null() {
         return;
-    }
-
-    let hwnd = if !hwnd.is_null() {
-        hwnd
-    } else if let Ok(sc1) = sc_unk.cast::<IDXGISwapChain1>() {
-        unsafe { sc1.GetHwnd().map_or(std::ptr::null_mut(), |h| h.0 as HWND) }
-    } else {
-        std::ptr::null_mut()
-    };
-    if !hwnd.is_null() && !window_belongs_to_current_process(hwnd) {
-        return;
-    }
-    if !hwnd.is_null() {
-        install_hwnd_subclass(hwnd);
     }
 
     let sc1_opt = sc_unk.cast::<IDXGISwapChain1>().ok();
@@ -2605,11 +2606,33 @@ fn window_belongs_to_current_process(hwnd: HWND) -> bool {
     }
 }
 
-static INITIAL_BLACK_PAINTED_HWND: AtomicUsize = AtomicUsize::new(0);
+fn apply_immersive_dark_titlebar(hwnd: HWND) {
+    static DWM_SET_ATTR: OnceLock<usize> = OnceLock::new();
+    let fn_ptr = *DWM_SET_ATTR.get_or_init(|| unsafe {
+        let dwm_w: Vec<u16> = "dwmapi.dll\0".encode_utf16().collect();
+        let h = LoadLibraryW(dwm_w.as_ptr());
+        if h.is_null() {
+            return 0;
+        }
+        GetProcAddress(h, b"DwmSetWindowAttribute\0".as_ptr()).map_or(0, |f| f as usize)
+    });
+    if fn_ptr == 0 {
+        return;
+    }
+    type DwmSetWindowAttributeFn =
+        unsafe extern "system" fn(HWND, u32, *const u32, u32) -> i32;
+    let f: DwmSetWindowAttributeFn = unsafe { std::mem::transmute(fn_ptr) };
+    let val: u32 = 1;
+    // Try Win11/20H1+ DWMWA_USE_IMMERSIVE_DARK_MODE (20), falling back to legacy attribute 19.
+    let hr = unsafe { f(hwnd, 20, &val, std::mem::size_of::<u32>() as u32) };
+    if hr < 0 {
+        let _ = unsafe { f(hwnd, 19, &val, std::mem::size_of::<u32>() as u32) };
+    }
+}
 
-/// Switches the `Americas` window class background brush to `BLACK_BRUSH` and fills its client
-/// rect black once on attach so DWM/GDI never shows a solid `#FFFFFF` window while cold-building
-/// tens of thousands of startup PSOs.
+/// Switches the `Americas` window class background brush to `BLACK_BRUSH`, enables immersive dark
+/// title bar chrome, and paints/invalidates its client rect black so DWM/GDI never shows a solid
+/// `#FFFFFF` window while cold-building startup PSOs or resizing to borderless.
 fn paint_hwnd_black_background(hwnd: HWND) {
     if !window_belongs_to_current_process(hwnd) {
         return;
@@ -2620,22 +2643,21 @@ fn paint_hwnd_black_background(hwnd: HWND) {
             return;
         }
         let _ = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, black as isize);
-        let key = hwnd as usize;
-        if INITIAL_BLACK_PAINTED_HWND.swap(key, Ordering::AcqRel) != key {
-            let mut rc = RECT {
-                left: 0,
-                top: 0,
-                right: 0,
-                bottom: 0,
-            };
-            if GetClientRect(hwnd, &mut rc) != 0 {
-                let hdc = GetDC(hwnd);
-                if !hdc.is_null() {
-                    let _ = FillRect(hdc, &rc, black as _);
-                    let _ = ReleaseDC(hwnd, hdc);
-                }
+        apply_immersive_dark_titlebar(hwnd);
+        let mut rc = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        if GetClientRect(hwnd, &mut rc) != 0 {
+            let hdc = GetDC(hwnd);
+            if !hdc.is_null() {
+                let _ = FillRect(hdc, &rc, black as _);
+                let _ = ReleaseDC(hwnd, hdc);
             }
         }
+        let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 }
 
@@ -2872,6 +2894,43 @@ fn subclassed_wndproc_intercept(
             }
         }
         return Some(1);
+    }
+    if !FIRST_PRESENT_LOGGED.load(Ordering::Relaxed) {
+        if msg == WM_PAINT {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                let black = unsafe { GetStockObject(BLACK_BRUSH) };
+                if !black.is_null() {
+                    unsafe {
+                        let _ = FillRect(hdc, &ps.rcPaint, black as _);
+                    }
+                    let mut rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if unsafe { GetClientRect(hwnd, &mut rc) } != 0
+                        && rc.right > rc.left
+                        && rc.bottom > rc.top
+                    {
+                        unsafe {
+                            let _ = FillRect(hdc, &rc, black as _);
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = EndPaint(hwnd, &ps);
+                }
+            }
+            return Some(0);
+        }
+        if msg == WM_SIZE {
+            unsafe {
+                let _ = InvalidateRect(hwnd, std::ptr::null(), 1);
+            }
+        }
     }
     if msg == WM_DESTROY {
         m0_mod_menu::on_game_window_destroyed(hwnd as usize);

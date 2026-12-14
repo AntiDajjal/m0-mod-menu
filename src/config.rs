@@ -3412,6 +3412,10 @@ pub struct BoostConfig {
     pub keep_game_taa: bool,                      // false = v1.1.10+ auto-bypass double TAA
     pub reflex_mode: ReflexMode,                    // NVIDIA Reflex 1 / Reflex 2 (Frame Warp) / Off
     pub reflex_sleep: bool,                       // false = default (LARP_REFLEX_SLEEP=0, skips #4642 pre-tick sleep); true = sleep
+    pub reflex2_allow_fg: bool,                   // false = lock Larp FG/MFG off under Reflex 2; true = allow FG on patched vodka-fw builds
+    pub reflex2_anti_smear: bool,                 // true = LARP_FRAME_WARP_ORBIT=0 + LARP_FRAME_WARP_PITCH=0 (vodka-fw anti-smear/bands)
+    pub reflex2_draw_ahead_pct: u32,              // 0 = Off, 40..=200 (default 70 -> 0.7) for vodka-fw LARP_FRAME_WARP_AHEAD / frame_warp_ahead
+    pub reflex2_truekeys: bool,                   // true = frame_warp_truekeys = on in settings.ini (FiveNine truekeys kbm mod)
     pub display_mode: DisplayModeOpt,
     pub borderless_flip: BorderlessFlipMode,
     pub no_tearing: bool,                         // v1.2.4 opt-in LARP_NO_TEARING=1 (fixes borderless tear bands)
@@ -3628,6 +3632,10 @@ impl BoostConfig {
                 ReflexMode::Off
             },
             reflex_sleep: false,
+            reflex2_allow_fg: false,
+            reflex2_anti_smear: true,
+            reflex2_draw_ahead_pct: 70,
+            reflex2_truekeys: false,
             display_mode: DisplayModeOpt::Borderless,
             borderless_flip: BorderlessFlipMode::Auto,
             no_tearing: false,
@@ -3722,8 +3730,9 @@ impl BoostConfig {
         }
     }
 
-    /// Enforces NVIDIA RTX gating and strict Frame Warp mutual exclusion (disables MFG Unlocker,
-    /// external DLSS-G, FPS caps, V-Sync & no-tearing while leaving AMD/Intel completely untouched).
+    /// Enforces NVIDIA RTX gating and strict Frame Warp mutual exclusion (disables MFG Unlocker
+    /// unless `reflex2_allow_fg` is enabled for patched `vodka-fw`, plus external DLSS-G, FPS caps,
+    /// V-Sync & no-tearing while leaving AMD/Intel completely untouched).
     pub fn enforce_reflex2_mutual_exclusion(&mut self, hw: &HardwareProfile) {
         if self.reflex_mode == ReflexMode::Reflex2FrameWarp {
             if !hw.supports_reflex2() {
@@ -3734,7 +3743,9 @@ impl BoostConfig {
                 };
                 return;
             }
-            self.mfg_unlocker = false;
+            if !self.reflex2_allow_fg {
+                self.mfg_unlocker = false;
+            }
             self.dlss5_fg_mult = 0;
             self.fps_cap = 0;
             self.vodka_vsync = false;
@@ -3780,6 +3791,10 @@ impl BoostConfig {
         let keep_amd_inline_cp = self.amd_inline_small_copies;
         let keep_weather_fix = self.weather_fix;
         let keep_reflex_mode = self.reflex_mode;
+        let keep_reflex2_allow_fg = self.reflex2_allow_fg;
+        let keep_reflex2_anti_smear = self.reflex2_anti_smear;
+        let keep_reflex2_draw_ahead = self.reflex2_draw_ahead_pct;
+        let keep_reflex2_truekeys = self.reflex2_truekeys;
         let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
@@ -3821,6 +3836,10 @@ impl BoostConfig {
         self.amd_inline_small_copies = keep_amd_inline_cp;
         self.weather_fix = keep_weather_fix;
         self.reflex_mode = keep_reflex_mode;
+        self.reflex2_allow_fg = keep_reflex2_allow_fg;
+        self.reflex2_anti_smear = keep_reflex2_anti_smear;
+        self.reflex2_draw_ahead_pct = keep_reflex2_draw_ahead;
+        self.reflex2_truekeys = keep_reflex2_truekeys;
         self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
@@ -3906,6 +3925,10 @@ impl BoostConfig {
         let keep_nvapi_cvv = self.nvapi_cvv;
         let keep_weather_fix = self.weather_fix;
         let keep_reflex_mode = self.reflex_mode;
+        let keep_reflex2_allow_fg = self.reflex2_allow_fg;
+        let keep_reflex2_anti_smear = self.reflex2_anti_smear;
+        let keep_reflex2_draw_ahead = self.reflex2_draw_ahead_pct;
+        let keep_reflex2_truekeys = self.reflex2_truekeys;
         let keep_picture = self.picture;
         let keep_rs_anti_blur = self.rs_anti_blur;
         let keep_rs_motion_sharp = self.rs_motion_sharpness_pct;
@@ -3995,6 +4018,10 @@ impl BoostConfig {
         self.nvapi_cvv = keep_nvapi_cvv;
         self.weather_fix = keep_weather_fix;
         self.reflex_mode = keep_reflex_mode;
+        self.reflex2_allow_fg = keep_reflex2_allow_fg;
+        self.reflex2_anti_smear = keep_reflex2_anti_smear;
+        self.reflex2_draw_ahead_pct = keep_reflex2_draw_ahead;
+        self.reflex2_truekeys = keep_reflex2_truekeys;
         self.picture = keep_picture;
         self.rs_anti_blur = keep_rs_anti_blur;
         self.rs_motion_sharpness_pct = keep_rs_motion_sharp;
@@ -4339,6 +4366,10 @@ impl BoostConfig {
                     ReflexMode::Off
                 };
                 self.reflex_sleep = false;
+                self.reflex2_allow_fg = false;
+                self.reflex2_anti_smear = true;
+                self.reflex2_draw_ahead_pct = 70;
+                self.reflex2_truekeys = false;
                 self.keep_drawn_pipelines = true;
                 self.keep_world_load = false;
                 self.keep_graphics_pipelines = false;
@@ -4430,6 +4461,7 @@ impl BoostConfig {
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
         self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
         self.wait_spin_us = self.wait_spin_us.min(500);
+        self.reflex2_draw_ahead_pct = self.reflex2_draw_ahead_pct.min(200);
         self.picture.clamp_all();
         self.rs_motion_sharpness_pct = self.rs_motion_sharpness_pct.min(100);
         self.dstorage_staging_mb = self.dstorage_staging_mb.clamp(16, 512);
@@ -4668,6 +4700,14 @@ impl BoostConfig {
             cfg.reflex_mode = ReflexMode::from_str(v);
         }
         cfg.reflex_sleep = get_bool("reflex_sleep", cfg.reflex_sleep);
+        cfg.reflex2_allow_fg = get_bool("reflex2_allow_fg", cfg.reflex2_allow_fg);
+        cfg.reflex2_anti_smear = get_bool("reflex2_anti_smear", cfg.reflex2_anti_smear);
+        if let Some(v) = map.get("reflex2_draw_ahead_pct")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            cfg.reflex2_draw_ahead_pct = n.min(200);
+        }
+        cfg.reflex2_truekeys = get_bool("reflex2_truekeys", cfg.reflex2_truekeys);
         if let Some(v) = map.get("display_mode") {
             cfg.display_mode = DisplayModeOpt::from_str(v);
         }
@@ -4833,6 +4873,10 @@ impl BoostConfig {
         });
         if header_ver.is_some_and(|v| v < (1, 7, 14)) {
             cfg.reflex_sleep = false;
+        cfg.reflex2_allow_fg = true;
+        cfg.reflex2_anti_smear = false;
+        cfg.reflex2_draw_ahead_pct = 150;
+        cfg.reflex2_truekeys = true;
             if hw.is_nvidia
                 && cfg.f10_picture_target.enables_larp_fg()
                 && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp
@@ -4935,6 +4979,10 @@ impl BoostConfig {
              keep_game_taa={}\r\n\
              reflex2_mode={}\r\n\
              reflex_sleep={}\r\n\
+             reflex2_allow_fg={}\r\n\
+             reflex2_anti_smear={}\r\n\
+             reflex2_draw_ahead_pct={}\r\n\
+             reflex2_truekeys={}\r\n\
              display_mode={}\r\n\
              borderless_flip={}\r\n\
              no_tearing={}\r\n\
@@ -5089,6 +5137,10 @@ impl BoostConfig {
             b_u8(self.keep_game_taa),
             self.reflex_mode.ini_val(),
             b_u8(self.reflex_sleep),
+            b_u8(self.reflex2_allow_fg),
+            b_u8(self.reflex2_anti_smear),
+            self.reflex2_draw_ahead_pct,
+            b_u8(self.reflex2_truekeys),
             self.display_mode.env_val(),
             self.borderless_flip.ini_val(),
             b_u8(self.no_tearing),
@@ -5519,6 +5571,10 @@ mod tests {
         cfg.dsp_reverb_bypass = true;
         cfg.keep_game_taa = true;
         cfg.reflex_sleep = false;
+        cfg.reflex2_allow_fg = true;
+        cfg.reflex2_anti_smear = false;
+        cfg.reflex2_draw_ahead_pct = 150;
+        cfg.reflex2_truekeys = true;
         cfg.no_tearing = true;
         cfg.flight_mouse = true;
         cfg.fg_hudless = false;
@@ -5608,6 +5664,10 @@ mod tests {
         assert_eq!(slot2.dlss5_stab_strength_pct, 55);
         assert!(!slot2.dlss5_gpu_wait_capture);
         assert!(slot2.dlss5_fg_ui_protect);
+        assert!(slot2.reflex2_allow_fg);
+        assert!(!slot2.reflex2_anti_smear);
+        assert_eq!(slot2.reflex2_draw_ahead_pct, 150);
+        assert!(slot2.reflex2_truekeys);
 
         let mut cascade_cfg = BoostConfig::for_hardware(&hw);
         cascade_cfg.apply_dlss5_profile(Dlss5Profile::CascadeBalanced);
@@ -6001,6 +6061,18 @@ mod tests {
         let loaded = BoostConfig::load(&dir, &hw_rtx);
         assert_eq!(loaded.reflex_mode, ReflexMode::Reflex2FrameWarp);
         assert!(!loaded.reflex_sleep);
+        assert!(!loaded.reflex2_allow_fg);
+        assert!(loaded.reflex2_anti_smear);
+        assert_eq!(loaded.reflex2_draw_ahead_pct, 70);
+        assert!(!loaded.reflex2_truekeys);
+
+        // Opt-in reflex2_allow_fg (for patched vodka-fw builds) keeps mfg_unlocker alive while keeping DLSS 5 FG/V-Sync off.
+        let mut fw_cfg = loaded.clone();
+        fw_cfg.reflex2_allow_fg = true;
+        fw_cfg.mfg_unlocker = true;
+        fw_cfg.enforce_reflex2_mutual_exclusion(&hw_rtx);
+        assert!(fw_cfg.mfg_unlocker);
+        assert_eq!(fw_cfg.dlss5_fg_mult, 0);
 
         // AMD GPU loading same INI downgrades Reflex2FrameWarp cleanly and preserves Anti-Lag 2.
         let mut cfg_amd = BoostConfig::load(&dir, &hw_amd);

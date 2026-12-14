@@ -953,15 +953,42 @@ fn collect_missing_core_pieces_by_cat(
     if incoming.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT)) {
         return Vec::new();
     }
+    let has_full_head_cover = incoming.iter().any(|(c, _)| {
+        matches!(
+            *c,
+            Some(crate::wardrobe::CAT_MASKS | 0x05e4_7ca6 | 0x119f_1244 | 0xb8f8_d0ae)
+        )
+    });
     let own_body = own_body_hashes_for_lead(lead_idx);
     let mut missing = Vec::new();
     for &(core_cat, pair) in own_core {
-        // Require the protagonist's *own* core body hash — never let a foreign NPC's body piece
-        // sharing the same category hash (e.g. Vicki's bodyhead/bodyuppers/bodylowers on Lucia)
+        if core_cat == crate::wardrobe::CAT_HAIR {
+            if has_full_head_cover {
+                continue;
+            }
+            // Keep any hairstyle already present (`CAT_HAIR`) so custom hairstyles are preserved
+            // while restoring native hair whenever a clothes swap leaves Lucia/Jason bald.
+            let has_hair = incoming
+                .iter()
+                .any(|&(c, item)| c == Some(crate::wardrobe::CAT_HAIR) || item == pair.0);
+            if !has_hair && !missing.contains(&pair) {
+                missing.push(pair);
+            }
+            continue;
+        }
+        // Require the protagonist's *own* core/body hash — never let a foreign NPC's body piece
+        // sharing the same category hash (e.g. Vicki/Mandy's bodyhead/bodyuppers/bodylowers on Lucia)
         // satisfy the presence check!
-        let present = incoming
-            .iter()
-            .any(|&(c, item)| item == pair.0 || (c == Some(core_cat) && own_body.contains(&item)));
+        let present = if is_core_body_cat(core_cat) {
+            incoming
+                .iter()
+                .any(|&(c, item)| item == pair.0 || (c == Some(core_cat) && own_body.contains(&item)))
+        } else {
+            incoming.iter().any(|&(c, item)| {
+                item == pair.0
+                    || (core_cat != pair.0 && c == Some(core_cat) && own_body.contains(&item))
+            })
+        };
         if !present && !missing.contains(&pair) {
             missing.push(pair);
         }
@@ -4031,6 +4058,7 @@ mod win_impl {
             &self,
             look_ptr: u64,
             mp_type: u8,
+            lead_own_body: &[u32],
             cache: &Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
         ) -> Vec<(u32, (u32, u32))> {
             let look_key = look_ptr as usize;
@@ -4049,15 +4077,21 @@ mod win_impl {
             let Some(whole) = look_pieces(look_ptr) else {
                 return Vec::new();
             };
-            let mut core = Vec::new();
+            let mut core: Vec<(u32, (u32, u32))> = Vec::new();
             for &piece in &whole {
-                if let Some(cat) = item_cat_hash(mp_type, piece.0)
-                    && matches!(
-                        cat,
-                        CORE_BODYHEAD_CAT | CORE_BODYUPPERS_CAT | CORE_BODYLOWERS_CAT
-                    )
+                let cat_opt = item_cat_hash(mp_type, piece.0);
+                if let Some(cat) = cat_opt
+                    && (is_core_body_cat(cat)
+                        || (!lead_own_body.is_empty() && cat == crate::wardrobe::CAT_HAIR))
                 {
-                    core.push((cat, piece));
+                    if !core.iter().any(|&(_, p)| p.0 == piece.0) {
+                        core.push((cat, piece));
+                    }
+                } else if !lead_own_body.is_empty()
+                    && lead_own_body.contains(&piece.0)
+                    && !core.iter().any(|&(_, p)| p.0 == piece.0)
+                {
+                    core.push((cat_opt.unwrap_or(piece.0), piece));
                 }
             }
             if !core.is_empty()
@@ -4070,20 +4104,34 @@ mod win_impl {
 
         fn own_core_pieces(&self, own: u64) -> Vec<(u32, (u32, u32))> {
             let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
-            self.extract_core_pieces_from_look(own, mp_type, &self.own_core_cache)
+            self.extract_core_pieces_from_look(
+                own,
+                mp_type,
+                own_body_hashes_for_lead(self.index),
+                &self.own_core_cache,
+            )
         }
 
         fn swapped_core_pieces(&self) -> Vec<(u32, (u32, u32))> {
             let eff_mp = self.swapped_effective_mp_type();
             let look_now = self.look.load(Acquire) as u64;
-            let from_look =
-                self.extract_core_pieces_from_look(look_now, eff_mp, &self.swapped_core_cache);
+            let from_look = self.extract_core_pieces_from_look(
+                look_now,
+                eff_mp,
+                &[],
+                &self.swapped_core_cache,
+            );
             if !from_look.is_empty() {
                 return from_look;
             }
             let files = self.files_look() as u64;
             if files != 0 && files != look_now {
-                return self.extract_core_pieces_from_look(files, eff_mp, &self.swapped_core_cache);
+                return self.extract_core_pieces_from_look(
+                    files,
+                    eff_mp,
+                    &[],
+                    &self.swapped_core_cache,
+                );
             }
             Vec::new()
         }
@@ -4248,17 +4296,10 @@ mod win_impl {
                     }
                 }
                 let shield_on = cutscene_mask_shield_on();
-                if is_m0_wardrobe_bypass_active() {
-                    if composed && is_main_thread()
-                        && let Some(pieces) = look_pieces(appearance)
-                    {
-                        self.sync_protected_headgear_from_pieces(&pieces);
-                    }
-                    return None;
-                }
+                let m0_bypass = is_m0_wardrobe_bypass_active();
                 let own = self.own_look.load(Acquire) as u64;
                 if !composed {
-                    if !shield_on {
+                    if m0_bypass || !shield_on {
                         return None;
                     }
                     let tracked_head = self
@@ -4357,7 +4398,7 @@ mod win_impl {
                     .collect();
                 let has_resolved_cats = decoded.iter().any(|(c, _)| c.is_some());
                 let own_core = self.own_core_pieces(own);
-                let missing_core = if !pieces.is_empty() && has_resolved_cats {
+                let missing_core = if !pieces.is_empty() && !own_core.is_empty() {
                     collect_missing_core_pieces_by_cat(self.index, &own_core, &decoded)
                 } else {
                     Vec::new()
@@ -4367,7 +4408,7 @@ mod win_impl {
                     && has_foreign_core_body_pieces(self.index, &own_core, &decoded);
 
                 let incoming_cats: Vec<Option<u32>> = decoded.iter().map(|&(c, _)| c).collect();
-                let tracked_head = if shield_on {
+                let tracked_head = if shield_on && !m0_bypass {
                     self.protected_headgear
                         .lock()
                         .map(|g| g.clone())
@@ -4375,7 +4416,7 @@ mod win_impl {
                 } else {
                     Vec::new()
                 };
-                let restored_head = if shield_on {
+                let restored_head = if shield_on && !m0_bypass {
                     collect_stripped_headgear_to_restore(&tracked_head, &incoming_cats)
                 } else {
                     Vec::new()
@@ -4414,11 +4455,16 @@ mod win_impl {
                     }
                 }
 
-                if !bodiless_guard {
+                if m0_bypass {
                     return None;
                 }
-                let lucia_ok =
-                    self.index == 0 && (lucias_body(&pieces) || part_of_hers(&pieces));
+                let lucia_has_full_costume =
+                    self.index == 0 && decoded.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT));
+                let lucia_ok = self.index == 0
+                    && (lucias_body(&pieces) || part_of_hers(&pieces) || lucia_has_full_costume);
+                if !bodiless_guard && !(self.index == 0 && !pieces.is_empty() && !lucia_ok) {
+                    return None;
+                }
                 let jason_bodiless = self.index == 1
                     && (!missing_core.is_empty()
                         || (!jasons_body(&pieces)
@@ -5208,7 +5254,7 @@ mod win_impl {
                         .collect();
                     let own_core = lead.own_core_pieces(own);
                     let has_cats = decoded.iter().any(|(c, _)| c.is_some());
-                    let missing_core = if has_cats {
+                    let missing_core = if !own_core.is_empty() {
                         collect_missing_core_pieces_by_cat(i, &own_core, &decoded)
                     } else {
                         Vec::new()
@@ -6262,6 +6308,71 @@ mod tests {
         assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0001));
         assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0002));
         assert!(!healed_lucia.iter().any(|&(item, _)| item == 0xdead_0003));
+        // Issue #15 regression: Lucia losing body + hair after Mandy -> Lucia swap & clothes change
+        // must inject missing native body hashes + `CAT_HAIR`, preserve custom hairstyles, and skip
+        // injecting hair when full headgear/mask covers the head.
+        let lucia_core_with_hair_and_limb = [
+            (CORE_BODYHEAD_CAT, (0x0156_dbab, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0x06be_d6f8, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0x07d2_7af3, 0x0000_0001)),
+            (crate::wardrobe::CAT_HAIR, (0xfeed_1111, 0x0000_0001)),
+            (0x144e_6ee3, (0x144e_6ee3, 0x0000_0001)), // extra native LUCIA_BODY piece (even if cat=None)
+        ];
+        let mandy_aftermath_bald_cloth = [
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xaaaa_0001),
+            (None, 0xbbbb_0002),
+        ];
+        assert_eq!(
+            collect_missing_core_pieces_by_cat(
+                0,
+                &lucia_core_with_hair_and_limb,
+                &mandy_aftermath_bald_cloth
+            ),
+            vec![
+                (0x0156_dbab, 0x0000_0001),
+                (0x06be_d6f8, 0x0000_0001),
+                (0x07d2_7af3, 0x0000_0001),
+                (0xfeed_1111, 0x0000_0001),
+                (0x144e_6ee3, 0x0000_0001),
+            ]
+        );
+        // Custom Lucia hairstyle (`CAT_HAIR`) + Lucia body: preserved untouched, NOT flagged foreign.
+        let lucia_custom_hair_outfit = [
+            (Some(CORE_BODYHEAD_CAT), 0x0156_dbab),
+            (Some(CORE_BODYUPPERS_CAT), 0x06be_d6f8),
+            (Some(CORE_BODYLOWERS_CAT), 0x07d2_7af3),
+            (Some(crate::wardrobe::CAT_HAIR), 0x9999_8888),
+            (None, 0x144e_6ee3),
+        ];
+        assert!(
+            collect_missing_core_pieces_by_cat(
+                0,
+                &lucia_core_with_hair_and_limb,
+                &lucia_custom_hair_outfit
+            )
+            .is_empty()
+        );
+        assert!(!has_foreign_core_body_pieces(
+            0,
+            &lucia_core_with_hair_and_limb,
+            &lucia_custom_hair_outfit
+        ));
+        // Mask/helmet on head: do not inject native hair underneath headgear.
+        let lucia_with_mask_no_hair = [
+            (Some(CORE_BODYHEAD_CAT), 0x0156_dbab),
+            (Some(CORE_BODYUPPERS_CAT), 0x06be_d6f8),
+            (Some(CORE_BODYLOWERS_CAT), 0x07d2_7af3),
+            (Some(crate::wardrobe::CAT_MASKS), 0x73a6_2cb1),
+            (None, 0x144e_6ee3),
+        ];
+        assert!(
+            collect_missing_core_pieces_by_cat(
+                0,
+                &lucia_core_with_hair_and_limb,
+                &lucia_with_mask_no_hair
+            )
+            .is_empty()
+        );
         // Full costume intentionally replaces native body pieces -> no injection!
         let full_costume = [
             (Some(COSTUME_FULL_CAT), 0xf8d3_6144),

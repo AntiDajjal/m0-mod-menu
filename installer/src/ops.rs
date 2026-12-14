@@ -3502,6 +3502,50 @@ fn json_extract_string_field(json: &str, key: &str) -> Option<String> {
     None
 }
 
+/// Extracts an unsigned integer JSON field value for `key` (ignoring strings/null).
+fn json_extract_u32_field(json: &str, key: &str) -> Option<u32> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut parsed = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = json[i..].chars().next()?;
+                    parsed.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if parsed == key && j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                let start = j;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > start {
+                    return json[start..j].parse::<u32>().ok();
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Locates VODKA's `launcher-config.json` following `skuza-oss/vodka`'s exact lookup priority:
 /// 1. Portable `<Vodka>\launcher-config.json`
 /// 2. `F:\UserData\larp-launcher\launcher-config.json`
@@ -4079,6 +4123,12 @@ pub fn vodka_direct_launch_env(
     hw: &HardwareProfile,
 ) -> Vec<(&'static str, String)> {
     let mut envs = Vec::new();
+    envs.push(("NO_COLOR", "1".into()));
+    let rt_val = json_extract_string_field(cfg_txt, "rt")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "hardware".to_owned());
+    envs.push(("LARP_RT", rt_val));
     let res = json_extract_string_field(cfg_txt, "resolution")
         .and_then(|raw| {
             let trimmed = raw.trim();
@@ -4118,12 +4168,71 @@ pub fn vodka_direct_launch_env(
     {
         envs.push(("LARP_XESS_PATH", xess_dir.to_string_lossy().into_owned()));
     }
+    if vodka_dir.join("mods").is_dir() {
+        envs.push((
+            "LARP_MODS_DIR",
+            vodka_dir.join("mods").to_string_lossy().into_owned(),
+        ));
+    }
+    if vodka_dir.join("bindings.ini").is_file() {
+        envs.push((
+            "LARP_MNK_BINDINGS",
+            vodka_dir.join("bindings.ini").to_string_lossy().into_owned(),
+        ));
+    }
     let m0_cfg = BoostConfig::load(&vodka_dir.join("M0ModMenu"), hw);
     if !m0_cfg.mod_menu_only && m0_cfg.inject_enabled {
         envs.push((
             "LARP_DISPLAY_MODE",
             m0_cfg.display_mode.env_val().to_owned(),
         ));
+        envs.push((
+            "LARP_NO_TEARING",
+            if m0_cfg.no_tearing { "1" } else { "0" }.into(),
+        ));
+        envs.push((
+            "LARP_VSYNC",
+            if m0_cfg.vodka_vsync { "1" } else { "0" }.into(),
+        ));
+        envs.push((
+            "LARP_ASYNC_COMPUTE",
+            if m0_cfg.vodka_async_compute { "1" } else { "0" }.into(),
+        ));
+        envs.push((
+            "LARP_WEATHER_FIX",
+            if m0_cfg.weather_fix { "1" } else { "0" }.into(),
+        ));
+        envs.push((
+            "LARP_HIDE_PIPELINE_BANNER",
+            if m0_cfg.vodka_hide_pipeline_banner {
+                "1"
+            } else {
+                "0"
+            }
+            .into(),
+        ));
+        if let Some(ds_gb) = (m0_cfg.dstorage_cache_gb > 0)
+            .then_some(m0_cfg.dstorage_cache_gb)
+            .or_else(|| json_extract_u32_field(cfg_txt, "dstorageCacheGb").filter(|&v| v > 0))
+        {
+            envs.push(("LARP_DSTORAGE_CACHE_GB", ds_gb.to_string()));
+        }
+        if let Some(kept_mb) = (m0_cfg.kept_mips_mb > 0)
+            .then_some(m0_cfg.kept_mips_mb)
+            .or_else(|| json_extract_u32_field(cfg_txt, "keptMipsMb").filter(|&v| v > 0))
+        {
+            envs.push(("LARP_KEPT_MIPS_MB", kept_mb.to_string()));
+        }
+        if hw.is_nvidia {
+            if let Some(preset) = m0_cfg.dlss_preset.env_val_opt() {
+                envs.push(("LARP_DLSS_PRESET", preset.to_owned()));
+            } else if let Some(json_preset) = json_extract_string_field(cfg_txt, "dlssPreset")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                envs.push(("LARP_DLSS_PRESET", json_preset));
+            }
+        }
         if m0_cfg.hdr_enabled {
             envs.push(("LARP_HDR", "1".into()));
             envs.push(("DARNER_HDR", "1".into()));
@@ -4163,8 +4272,27 @@ pub fn vodka_direct_launch_env(
                 envs.push(("LARP_FG_BACKEND", "streamline".into()));
                 envs.push(("LARP_REFLEX2", "1".into()));
                 envs.push(("LARP_LATEWARP", "1".into()));
-                envs.push(("LARP_MFG_UNLOCKER", "0".into()));
-                envs.push(("LARP_FRAME_GENERATION", "off".into()));
+                if !m0_cfg.reflex2_allow_fg {
+                    envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+                    envs.push(("LARP_FRAME_GENERATION", "off".into()));
+                } else if m0_cfg.mfg_unlocker
+                    && hw.gpu_arch != m0_mod_menu::config::GpuArch::NvidiaBlackwell
+                {
+                    envs.push(("LARP_MFG_UNLOCKER", "1".into()));
+                }
+                if m0_cfg.reflex2_anti_smear {
+                    envs.push(("LARP_FRAME_WARP_ORBIT", "0".into()));
+                    envs.push(("LARP_FRAME_WARP_PITCH", "0".into()));
+                }
+                let ahead_env = if m0_cfg.reflex2_draw_ahead_pct == 0 {
+                    "0".to_owned()
+                } else {
+                    format!(
+                        "{:.1}",
+                        (m0_cfg.reflex2_draw_ahead_pct.min(200) as f32) / 100.0
+                    )
+                };
+                envs.push(("LARP_FRAME_WARP_AHEAD", ahead_env));
             }
             _ if dlss5_fg_active => {
                 envs.push(("LARP_REFLEX", "0".into()));
@@ -4272,8 +4400,20 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
     let data_dir = resolve_vodka_data_dir(&vodka_dir);
 
     use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let logs_dir = vodka_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("direct-play.log");
+    let (stdout_io, stderr_io, logged_to_file) = match std::fs::File::create(&log_path) {
+        Ok(out_f) => match out_f.try_clone() {
+            Ok(err_f) => (Stdio::from(out_f), Stdio::from(err_f), true),
+            Err(_) => (Stdio::from(out_f), Stdio::null(), true),
+        },
+        Err(_) => (Stdio::null(), Stdio::null(), false),
+    };
 
     remove_zone_identifier(&vodka_exe);
     let mut cmd = std::process::Command::new(&vodka_exe);
@@ -4285,7 +4425,10 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
         .arg("--")
         .arg("-skipToIIS")
         .current_dir(&exe_dir)
-        .creation_flags(CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP);
+        .stdin(Stdio::null())
+        .stdout(stdout_io)
+        .stderr(stderr_io)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     scrub_larp_env(&mut cmd);
     cmd.env("LARP_GAME_DIR", &game_dir);
     cmd.env("LARP_DATA_DIR", &data_dir);
@@ -4310,9 +4453,15 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
     cmd.spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", vodka_exe.display()))?;
     let label = if console == "series-s" { "Series S" } else { "Series X" };
-    Ok(format!(
-        "Launched GTA 6 directly via VODKA ({label})!"
-    ))
+    if logged_to_file {
+        Ok(format!(
+            "Launched GTA 6 directly via VODKA ({label}) — logging to logs\\direct-play.log!"
+        ))
+    } else {
+        Ok(format!(
+            "Launched GTA 6 directly via VODKA ({label})!"
+        ))
+    }
 }
 
 #[cfg(not(windows))]
@@ -4997,6 +5146,168 @@ fn find_dll_in_sdk_dir(src_root: &Path, filename: &str) -> Option<PathBuf> {
     None
 }
 
+/// Resolves the canonical NVIDIA NGX / DLSS directory for Larp (`<Larp>\bin\dlss`) or VODKA (`<Vodka>\dlss`).
+pub fn resolve_dlss_dir_for_root(root: &Path) -> PathBuf {
+    if normalize_vodka_dir(root).is_some() {
+        root.join("dlss")
+    } else {
+        root.join("bin").join("dlss")
+    }
+}
+
+/// Checks PE64 validity and verifies via Windows Authenticode that `path` has a valid signature
+/// issued to NVIDIA (used for local Steam / user-supplied `nvngx_latewarp.dll`).
+pub fn verify_pe64_nvidia_signature(path: &Path) -> Result<bool, String> {
+    validate_pe64_dll(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let escaped = path.to_string_lossy().replace('\'', "''");
+        let ps_cmd = format!(
+            "$s = Get-AuthenticodeSignature -LiteralPath '{escaped}'; \
+             if ($s.Status -eq 'Valid' -and $s.SignerCertificate -and $s.SignerCertificate.Subject -match 'NVIDIA') {{ 'NVIDIA_VALID' }} else {{ $s.Status }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed verifying Authenticode signature: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Ok(stdout.trim() == "NVIDIA_VALID");
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+/// Scans Steam library folders (`libraryfolders.vdf` + common Steam install roots) for a
+/// user-installed copy of *THE FINALS* containing `nvngx_latewarp.dll`.
+pub fn find_local_steam_latewarp_dll() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+        if let Some(base) = std::env::var_os(env_key) {
+            roots.push(PathBuf::from(base).join("Steam"));
+        }
+    }
+    for drive in ["C:", "D:", "E:", "F:", "G:"] {
+        roots.push(PathBuf::from(format!("{drive}\\Steam")));
+        roots.push(PathBuf::from(format!("{drive}\\SteamLibrary")));
+        roots.push(PathBuf::from(format!("{drive}\\Games\\SteamLibrary")));
+    }
+
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    for root in &roots {
+        if root.join("steamapps").is_dir() && !libraries.contains(root) {
+            libraries.push(root.clone());
+        }
+        let vdf = root.join("steamapps").join("libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("\"path\"") {
+                    let trimmed = rest.trim().trim_start_matches('"').trim_end_matches('"');
+                    if !trimmed.is_empty() {
+                        let p = PathBuf::from(trimmed.replace("\\\\", "\\"));
+                        if p.join("steamapps").is_dir() && !libraries.contains(&p) {
+                            libraries.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for lib in libraries {
+        let finals_root = lib.join("steamapps").join("common").join("The Finals");
+        if !finals_root.is_dir() {
+            continue;
+        }
+        for rel in [
+            "Engine\\Plugins\\Runtime\\Nvidia\\Streamline\\Binaries\\ThirdParty\\Win64\\nvngx_latewarp.dll",
+            "Discovery\\Binaries\\Win64\\nvngx_latewarp.dll",
+            "nvngx_latewarp.dll",
+        ] {
+            let candidate = finals_root.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Some(found) = find_dll_in_sdk_dir(&finals_root, "nvngx_latewarp.dll") {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Stages a user-supplied (or locally installed Steam) `nvngx_latewarp.dll` into `<Port>\dlss\`
+/// so VODKA's native NGX Feature 15 Frame Warp runs cleanly even without `sl.latewarp.dll`.
+pub fn stage_latewarp_ngx_dll(
+    port_raw: &Path,
+    src_dll: Option<&Path>,
+    require_nvidia_sig: bool,
+) -> Result<Vec<String>, String> {
+    let port_dir = normalize_port_dir_any(port_raw).ok_or_else(|| {
+        format!(
+            "Select a valid Larp or VODKA folder first (missing bin\\larp.exe or vodka.exe in {}).",
+            port_raw.display()
+        )
+    })?;
+    let src = match src_dll {
+        Some(p) => {
+            if p.is_dir() {
+                find_dll_in_sdk_dir(p, "nvngx_latewarp.dll").ok_or_else(|| {
+                    format!("Could not find nvngx_latewarp.dll inside {}", p.display())
+                })?
+            } else {
+                p.to_path_buf()
+            }
+        }
+        None => find_local_steam_latewarp_dll().ok_or_else(|| {
+            "Could not auto-locate nvngx_latewarp.dll in local Steam libraries (The Finals). \
+             Provide a path to your own NVIDIA-signed nvngx_latewarp.dll."
+                .to_owned()
+        })?,
+    };
+    if !src.is_file() {
+        return Err(format!("Source file does not exist: {}", src.display()));
+    }
+    if require_nvidia_sig {
+        if !verify_pe64_nvidia_signature(&src)? {
+            return Err(format!(
+                "Rejected {}: missing valid NVIDIA Authenticode signature.",
+                src.display()
+            ));
+        }
+    } else {
+        validate_pe64_dll(&src)?;
+    }
+
+    let sha = m0_mod_menu::amd_support::sha256_file(&src)
+        .map_err(|e| format!("Failed hashing nvngx_latewarp.dll: {e}"))?;
+    let dlss_dir = resolve_dlss_dir_for_root(&port_dir);
+    std::fs::create_dir_all(&dlss_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", dlss_dir.display()))?;
+    let dst = dlss_dir.join("nvngx_latewarp.dll");
+    let part = dlss_dir.join(".nvngx_latewarp.dll.part");
+    std::fs::copy(&src, &part).map_err(|e| format!("Failed copying nvngx_latewarp.dll: {e}"))?;
+    if dst.exists() {
+        let _ = std::fs::remove_file(&dst);
+    }
+    if let Err(e) = std::fs::rename(&part, &dst) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("Failed installing {}: {e}", dst.display()));
+    }
+    let _ = std::fs::remove_file(PathBuf::from(format!("{}:Zone.Identifier", dst.display())));
+    let st = detect_streamline_status(&port_dir);
+    Ok(vec![
+        format!("Staged PE64 nvngx_latewarp.dll -> {}", dst.display()),
+        format!("  SHA-256: {}...", &sha[..16]),
+        format!("  Reflex 2 Status: {}", st.reflex2_status_badge()),
+    ])
+}
+
 /// Stages & SHA-256 verifies NVIDIA Streamline + Reflex 2 Latewarp DLLs into
 /// `<Larp>\bin\streamline\` or `<Vodka>\streamline\` (works cleanly for BOTH ports).
 /// Preserves Streamline Authenticode signatures untouched and aborts before writing if any
@@ -5124,6 +5435,24 @@ pub fn stage_streamline_runtime(
             }
             let zone = PathBuf::from(format!("{}:Zone.Identifier", dst.display()));
             let _ = std::fs::remove_file(&zone);
+            if name.eq_ignore_ascii_case("nvngx_latewarp.dll") {
+                let dlss_dir = resolve_dlss_dir_for_root(&port_dir);
+                let _ = std::fs::create_dir_all(&dlss_dir);
+                let dlss_dst = dlss_dir.join("nvngx_latewarp.dll");
+                let dlss_part = dlss_dir.join(".nvngx_latewarp.dll.part");
+                if std::fs::copy(src, &dlss_part).is_ok() {
+                    let _ = std::fs::remove_file(&dlss_dst);
+                    if std::fs::rename(&dlss_part, &dlss_dst).is_ok() {
+                        let _ = std::fs::remove_file(PathBuf::from(format!(
+                            "{}:Zone.Identifier",
+                            dlss_dst.display()
+                        )));
+                        out.push(format!("  Mirrored nvngx_latewarp.dll -> {}", dlss_dst.display()));
+                    } else {
+                        let _ = std::fs::remove_file(&dlss_part);
+                    }
+                }
+            }
             receipt_lines.push(format!("{sha}  {name}"));
             out.push(format!("  {name} (PE64 + SHA-256 {}...)", &sha[..12]));
         }
@@ -6556,6 +6885,21 @@ mod tests {
         assert!(vlog.iter().any(|l| l.contains("Latewarp DLLs verified")));
         assert!(vodka.join("streamline").join("sl.latewarp.dll").is_file());
         assert!(vodka.join("streamline").join("nvngx_latewarp.dll").is_file());
+        assert!(vodka.join("dlss").join("nvngx_latewarp.dll").is_file());
+
+        // Standalone NGX Latewarp staging works directly into <Vodka>\dlss\ without sl.latewarp.dll.
+        let vodka_ngx = tmp.join("VodkaNgx");
+        std::fs::create_dir_all(vodka_ngx.join("dlss")).unwrap();
+        std::fs::write(vodka_ngx.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(vodka_ngx.join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+        let ngx_log = stage_latewarp_ngx_dll(
+            &vodka_ngx,
+            Some(&sdk.join("nvngx_latewarp.dll")),
+            false,
+        )
+        .expect("stage standalone nvngx_latewarp.dll");
+        assert!(vodka_ngx.join("dlss").join("nvngx_latewarp.dll").is_file());
+        assert!(ngx_log.iter().any(|l| l.contains("READY (NGX Latewarp)")));
 
         // Reject tampered SHA-256 manifest before writing.
         let bad_manifest = tmp.join("BAD_SUMS.txt");
@@ -6629,12 +6973,18 @@ mod tests {
             "{\n  \"launch\": {\n    \"resolution\": \"2560x1440\"\n  }\n}\n",
             &hw_5600x,
         );
+        assert!(direct_env.iter().any(|(k, v)| *k == "NO_COLOR" && v == "1"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_RT" && v == "hardware"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_RESOLUTION" && v == "2560x1440"));
         let expected_cores = BoostConfig::load(&vodka.join("M0ModMenu"), &hw_5600x)
             .cores_mode
             .env_val();
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DISPLAY_MODE" && v == "borderless"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_CORES" && v == expected_cores));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_VSYNC"));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_ASYNC_COMPUTE"));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_NO_TEARING"));
+        assert!(direct_env.iter().any(|(k, _)| *k == "LARP_HIDE_PIPELINE_BANNER"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DLSS_PATH" && v.ends_with("dlss")));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_STREAMLINE_DIR" && v.ends_with("streamline")));
         assert!(direct_env.iter().any(|(k, _)| *k == "LARP_FSR_PATH"));
@@ -6644,6 +6994,9 @@ mod tests {
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
         assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_SEND_AS_PREPARED"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_ORBIT" && v == "0"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_PITCH" && v == "0"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_AHEAD" && v == "0.7"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

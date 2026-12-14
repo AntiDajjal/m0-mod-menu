@@ -581,8 +581,22 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
             plan.push(("LARP_FG_BACKEND", "streamline".into()));
             plan.push(("LARP_REFLEX2", "1".into()));
             plan.push(("LARP_LATEWARP", "1".into()));
-            plan.push(("LARP_MFG_UNLOCKER", "0".into()));
-            plan.push(("LARP_FRAME_GENERATION", "off".into()));
+            if !cfg.reflex2_allow_fg {
+                plan.push(("LARP_MFG_UNLOCKER", "0".into()));
+                plan.push(("LARP_FRAME_GENERATION", "off".into()));
+            } else if cfg.mfg_unlocker && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell {
+                plan.push(("LARP_MFG_UNLOCKER", "1".into()));
+            }
+            if cfg.reflex2_anti_smear {
+                plan.push(("LARP_FRAME_WARP_ORBIT", "0".into()));
+                plan.push(("LARP_FRAME_WARP_PITCH", "0".into()));
+            }
+            let ahead_env = if cfg.reflex2_draw_ahead_pct == 0 {
+                "0".to_owned()
+            } else {
+                format!("{:.1}", (cfg.reflex2_draw_ahead_pct.min(200) as f32) / 100.0)
+            };
+            plan.push(("LARP_FRAME_WARP_AHEAD", ahead_env));
             if std::env::var_os("LARP_STREAMLINE_DIR").is_none() {
                 let sl_dir = resolve_streamline_dir_for_root(&resolve_larp_root());
                 if sl_dir.join("sl.interposer.dll").is_file() {
@@ -614,7 +628,7 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
             plan.push(("LARP_UPSCALER", v.to_owned()));
         }
     }
-    if !reflex2_on
+    if (!reflex2_on || cfg.reflex2_allow_fg)
         && !dlss5_excludes_larp_fg
         && let Some(v) = cfg.frame_generator_choice.env_val()
     {
@@ -1150,11 +1164,17 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         remove_env_var("LARP_REFLEX2");
         remove_env_var("LARP_LATEWARP");
         remove_env_var("LARP_FG_BACKEND");
+        remove_env_var("LARP_FRAME_WARP_ORBIT");
+        remove_env_var("LARP_FRAME_WARP_PITCH");
+        remove_env_var("LARP_FRAME_WARP_AHEAD");
+    } else if !cfg.reflex2_anti_smear {
+        remove_env_var("LARP_FRAME_WARP_ORBIT");
+        remove_env_var("LARP_FRAME_WARP_PITCH");
     }
     if !vodka
         && !dlss5_fg_active
         && cfg.f10_picture_target != F10PictureTarget::SeriesX1440Dlss5NoFg
-        && (reflex2_on
+        && ((reflex2_on && !cfg.reflex2_allow_fg)
             || !cfg.mfg_unlocker
             || !hw.is_nvidia
             || hw.gpu_arch == crate::config::GpuArch::NvidiaBlackwell)
@@ -1225,10 +1245,8 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         let existing = std::env::var(k).ok();
         if vodka && is_vodka_launcher_managed_key(k) {
             let force_reflex2_override = reflex2_on
-                && matches!(
-                    k,
-                    "LARP_MFG_UNLOCKER" | "LARP_VSYNC" | "LARP_STREAMLINE_DIR" | "LARP_NO_TEARING"
-                );
+                && (matches!(k, "LARP_VSYNC" | "LARP_STREAMLINE_DIR" | "LARP_NO_TEARING")
+                    || (k == "LARP_MFG_UNLOCKER" && !cfg.reflex2_allow_fg));
             let force_dlss5_fg_override = (dlss5_fg_active
                 || (hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg()))
                 && k == "LARP_MFG_UNLOCKER";
@@ -3162,6 +3180,7 @@ pub struct NvidiaDlssRuntimeStatus {
     pub latewarp_ngx_present: bool,
     pub streamline_dir: Option<PathBuf>,
     pub host_latewarp_advertised: bool,
+    pub is_vodka_fw_patched: bool,
 }
 
 impl NvidiaDlssRuntimeStatus {
@@ -3174,14 +3193,17 @@ impl NvidiaDlssRuntimeStatus {
     }
 
     pub fn has_latewarp_dlls(&self) -> bool {
-        self.has_reflex_streamline()
+        (self.has_reflex_streamline()
             && self.latewarp_plugin_present
-            && self.latewarp_ngx_present
+            && self.latewarp_ngx_present)
+            || (self.dlss_present && self.latewarp_ngx_present)
     }
 
     pub fn reflex2_status_badge(&self) -> &'static str {
-        if self.has_latewarp_dlls() && self.host_latewarp_advertised {
+        if self.has_latewarp_dlls() && (self.host_latewarp_advertised || self.is_vodka_fw_patched) {
             "READY (Latewarp + Host)"
+        } else if self.dlss_present && self.latewarp_ngx_present && !self.latewarp_plugin_present {
+            "READY (NGX Latewarp)"
         } else if self.has_latewarp_dlls() {
             "DLLs Staged (Host Pending)"
         } else if self.has_reflex_streamline() {
@@ -3214,18 +3236,24 @@ pub fn resolve_streamline_dir_for_root(root: &Path) -> PathBuf {
     }
 }
 
-/// Returns `true` when log output shows the host emulator build advertises `kFeatureLatewarp` / `sl.latewarp`.
+/// Returns `true` when log output shows the host emulator build advertises `kFeatureLatewarp`,
+/// `sl.latewarp`, or VODKA's native `NVIDIA Reflex 2 (NGX)` Frame Warp.
 pub fn log_text_advertises_latewarp(text: &str) -> bool {
     let low = text.to_ascii_lowercase();
     low.contains("kfeaturelatewarp")
         || low.contains("sl.latewarp")
         || low.contains("latewarp: enabled")
         || low.contains("latewarp supported")
+        || low.contains("nvidia reflex 2 (ngx)")
+        || low.contains("nvngx_latewarp")
+        || low.contains("vodka-fw")
+        || low.contains("frame_warp = on")
         || low.contains("larp_reflex2")
         || low.contains("larp_latewarp")
 }
 
-/// Scans recent Larp / VODKA logs to detect whether the user's host build advertises Latewarp.
+/// Scans recent Larp / VODKA logs (plus `vodka-stock.exe` / `whiskey-stock.exe` patched markers)
+/// to detect whether the user's host build advertises Latewarp / NGX Frame Warp.
 pub fn detect_host_latewarp_support(root: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
 
@@ -3233,6 +3261,10 @@ pub fn detect_host_latewarp_support(root: &Path) -> bool {
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     {
+        return true;
+    }
+
+    if root.join("vodka-stock.exe").is_file() || root.join("whiskey-stock.exe").is_file() {
         return true;
     }
 
@@ -3248,6 +3280,12 @@ pub fn detect_host_latewarp_support(root: &Path) -> bool {
                 .join("logs")
                 .join("vodka.log"),
         );
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Vodka").join("logs").join("play.log"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(local).join("larp").join("logs").join("play.log"));
     }
 
     for path in candidates {
@@ -3321,6 +3359,8 @@ pub fn detect_nvidia_dlss_runtime(larp_root: &Path) -> NvidiaDlssRuntimeStatus {
             st.latewarp_ngx_present = true;
         }
     }
+    st.is_vodka_fw_patched =
+        larp_root.join("vodka-stock.exe").is_file() || larp_root.join("whiskey-stock.exe").is_file();
     st.host_latewarp_advertised = detect_host_latewarp_support(larp_root);
     st
 }
@@ -3544,7 +3584,7 @@ fn sync_f10_settings_ini_at_impl(
         }
         upsert_ini_key(&mut lines, Some("picture"), k, v);
     }
-    if reflex2_on {
+    if reflex2_on && !cfg.reflex2_allow_fg {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
     }
     if hw.is_amd {
@@ -4044,14 +4084,46 @@ pub fn sync_vodka_settings_ini_at(
         );
     }
 
-    // 6. Frame Generation & Reflex arbitration:
-    //    - Reflex 2: enforce frame_generation = off & desired_fps = default; never force reflex = boost.
+    // 6. Frame Generation, Frame Warp & Reflex arbitration:
+    //    - Reflex 2: sync VODKA native `frame_warp = on`, `frame_warp_ahead`, `frame_warp_truekeys`,
+    //      and enforce `frame_generation = off` unless `reflex2_allow_fg` (for patched vodka-fw) is on.
     //    - clamp_vodka_fg_to_2x: ONLY during preset apply or first-time auto-tune (never KeepUserCurrent!).
+    let had_frame_warp_on = lines.iter().any(|l| {
+        l.trim().split_once('=').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("frame_warp") && v.trim().eq_ignore_ascii_case("on")
+        })
+    });
+    let had_truekeys_key = lines.iter().any(|l| {
+        l.trim()
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("frame_warp_truekeys"))
+    });
     if reflex2_on {
-        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
-        upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
-    } else if clamp_fg && !dlss5_fg_excludes_larp {
-        clamp_vodka_fg_to_2x(&mut lines);
+        upsert_ini_key(&mut lines, Some("picture"), "frame_warp", "on");
+        let ahead_val = if cfg.reflex2_draw_ahead_pct == 0 {
+            "off".to_owned()
+        } else {
+            format!("{:.1}", (cfg.reflex2_draw_ahead_pct.min(200) as f32) / 100.0)
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "frame_warp_ahead", &ahead_val);
+        if cfg.reflex2_truekeys {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_warp_truekeys", "on");
+        } else if had_truekeys_key {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_warp_truekeys", "off");
+        }
+        if !cfg.reflex2_allow_fg {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+            upsert_ini_key(&mut lines, Some("untested"), "desired_fps", "default");
+        } else if clamp_fg && !dlss5_fg_excludes_larp {
+            clamp_vodka_fg_to_2x(&mut lines);
+        }
+    } else {
+        if !hw.is_amd && (full_sync || mask.contains(VodkaSyncMask::REFLEX) || had_frame_warp_on) {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_warp", "off");
+        }
+        if clamp_fg && !dlss5_fg_excludes_larp {
+            clamp_vodka_fg_to_2x(&mut lines);
+        }
     }
 
     // Remove keys that vodka.exe does not read (6 unknown keys + resolution) so settings.ini stays clean.
@@ -4635,7 +4707,7 @@ pub fn patch_vodka_launcher_config_at(
             || (cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2));
     let use_mfg = hw.is_nvidia
         && cfg.mfg_unlocker
-        && !reflex2_on
+        && (!reflex2_on || cfg.reflex2_allow_fg)
         && !dlss5_no_f10_fg
         && hw.gpu_arch != crate::config::GpuArch::NvidiaBlackwell;
     if reflex2_on || dlss5_no_f10_fg || full_sync || mask.contains(VodkaSyncMask::LAUNCHER_MFG) {
@@ -7180,6 +7252,9 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(plan.iter().any(|(k, v)| *k == "LARP_LATEWARP" && v == "1"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_GENERATION" && v == "off"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_ORBIT" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_PITCH" && v == "0"));
+        assert!(plan.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_AHEAD" && v == "0.7"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
         assert!(plan.iter().any(|(k, v)| *k == "LARP_VSYNC" && v == "0"));
         assert!(!plan.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATOR"));
@@ -7262,6 +7337,54 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(dlss5_ini.contains("frame_generation = off"), "{dlss5_ini}");
         assert!(dlss5_ini.contains("ray_reconstruction = off"), "{dlss5_ini}");
         assert!(dlss5_ini.contains("upscaler = dlss"), "{dlss5_ini}");
+
+        // VODKA direct NGX Frame Warp (`dlss\nvngx_latewarp.dll` only without `sl.latewarp.dll`),
+        // `settings.ini` `frame_warp = on`/`off` sync, `frame_warp_ahead`, `frame_warp_truekeys`,
+        // and `reflex2_allow_fg` for patched `vodka-fw` builds.
+        let vfw_dir = dir.join("VodkaNgx");
+        std::fs::create_dir_all(vfw_dir.join("dlss")).unwrap();
+        std::fs::create_dir_all(vfw_dir.join("streamline")).unwrap();
+        std::fs::write(vfw_dir.join("vodka.exe"), b"MZ").unwrap();
+        std::fs::write(vfw_dir.join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+        std::fs::write(vfw_dir.join("dlss").join("nvngx_latewarp.dll"), b"MZ").unwrap();
+        std::fs::write(vfw_dir.join("streamline").join("sl.interposer.dll"), b"MZ").unwrap();
+        std::fs::write(vfw_dir.join("streamline").join("sl.reflex.dll"), b"MZ").unwrap();
+        std::fs::write(vfw_dir.join("streamline").join("sl.pcl.dll"), b"MZ").unwrap();
+        let ngx_st = detect_nvidia_dlss_runtime(&vfw_dir);
+        assert!(ngx_st.has_latewarp_dlls(), "dlss/nvngx_latewarp.dll alone must count ready on VODKA");
+        assert_eq!(ngx_st.reflex2_status_badge(), "READY (NGX Latewarp)");
+        assert!(log_text_advertises_latewarp("Overlay: NVIDIA Reflex 2 (NGX) active"));
+
+        let vfw_set = vfw_dir.join("settings.ini");
+        std::fs::write(&vfw_set, "upscaler = dlss\nframe_generation = 4x\n").unwrap();
+        cfg.reflex_mode = ReflexMode::Reflex2FrameWarp;
+        cfg.reflex2_draw_ahead_pct = 100;
+        cfg.reflex2_truekeys = true;
+        cfg.reflex2_allow_fg = true;
+        cfg.mfg_unlocker = true;
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::REFLEX);
+        sync_vodka_settings_ini_at(&vfw_set, &cfg, &hw_rtx).unwrap();
+        let vfw_ini = std::fs::read_to_string(&vfw_set).unwrap();
+        assert!(vfw_ini.contains("frame_warp = on"), "{vfw_ini}");
+        assert!(vfw_ini.contains("frame_warp_ahead = 1.0"), "{vfw_ini}");
+        assert!(vfw_ini.contains("frame_warp_truekeys = on"), "{vfw_ini}");
+        assert!(vfw_ini.contains("frame_generation = 4x"), "reflex2_allow_fg must keep 4x FG:\n{vfw_ini}");
+
+        let mut hw_ada = HardwareProfile::default();
+        hw_ada.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2704,
+            vram_mb: 16_384,
+        });
+        patch_vodka_launcher_config_at(&lcfg, &cfg, &hw_ada).unwrap();
+        let lcfg_fg = std::fs::read_to_string(&lcfg).unwrap();
+        assert!(lcfg_fg.contains("\"useMfgUnlocker\": true"), "{lcfg_fg}");
+
+        cfg.reflex_mode = ReflexMode::Reflex1;
+        sync_vodka_settings_ini_at(&vfw_set, &cfg, &hw_rtx).unwrap();
+        let vfw_off = std::fs::read_to_string(&vfw_set).unwrap();
+        assert!(vfw_off.contains("frame_warp = off"), "{vfw_off}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
