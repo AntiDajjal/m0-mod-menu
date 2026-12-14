@@ -1175,7 +1175,16 @@ impl BoostRenderer {
                 }
                 ItemRight::Toggle(_) => 64,
                 ItemRight::Slider { .. } => SLIDER_TRACK_W + SLIDER_VAL_RESERVE + 24,
-                ItemRight::Value(val) | ItemRight::Segmented { text: val, .. } => {
+                ItemRight::Value(val) => {
+                    let tval = i18n::tr(lang, val);
+                    if item.action.is_non_stepper_button() {
+                        (self.measure_width(FontKind::UiBold, 14, tval.as_ref()) + 24).min(242)
+                    } else {
+                        let f = format!("‹  {}  ›", tval);
+                        (self.measure_width(FontKind::UiBold, 14, &f) + 24).min(242)
+                    }
+                }
+                ItemRight::Segmented { text: val, .. } => {
                     let tval = i18n::tr(lang, val);
                     let f = format!("‹  {}  ›", tval);
                     (self.measure_width(FontKind::UiBold, 14, &f) + 24).min(242)
@@ -1368,7 +1377,11 @@ impl BoostRenderer {
                 }
                 ItemRight::Value(val) => {
                     let tval = i18n::tr(lang, val);
-                    let formatted = format!("‹  {}  ›", tval);
+                    let formatted = if item.action.is_non_stepper_button() {
+                        tval.into_owned()
+                    } else {
+                        format!("‹  {}  ›", tval)
+                    };
                     let val_col = if selected {
                         vg.accent
                     } else {

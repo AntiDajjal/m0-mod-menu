@@ -1,5 +1,5 @@
 //! M0 Mod Menu Setup — Native Windows "Vice Glass" GUI Companion, Preset Selector,
-//! Direct Game Launcher, Visual Keybind Matrix & GitHub Updater (`M0-Mod-Menu-Setup.exe`).
+//! Direct Game Launcher, Visual Keybind Matrix & GitHub Updater (`M0-Mod-Menu-Larp.exe`).
 //!
 //! Zero external `.cmd`, `.ps1`, or `.sh` scripts required:
 //! - Self-contained single `.exe` embedding transparent `dxgi.dll`, `rvas.json`, and `names.json`.
@@ -592,7 +592,7 @@ fn cleanup_previous_setup_backups_async() {
     let exe_name = cur_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("M0-Mod-Menu-Setup.exe")
+        .unwrap_or("M0-Mod-Menu-Larp.exe")
         .to_owned();
     let _ = std::thread::Builder::new()
         .name("m0-cleanup-old-exe".into())
@@ -1075,7 +1075,7 @@ pub fn run_app(edition: ui_state::AppEdition) {
     }
 
     // Parse optional --post-update <prev_ver> / --larp-dir <path> (from self-update relaunch)
-    // or a direct drag-and-drop path onto M0-Mod-Menu-Setup.exe.
+    // or a direct drag-and-drop path onto M0-Mod-Menu-Larp.exe.
     let mut initial_arg: Option<PathBuf> = None;
     let mut post_update_from: Option<String> = None;
     let mut cli_lang_override: Option<m0_mod_menu::config::Language> = None;
@@ -1428,7 +1428,7 @@ mod win_gui {
                     st.auto_injected_pids.push(target.pid);
                     if target.access_denied {
                         let msg = format!(
-                            "{} (PID {}) is running as Administrator — right-click M0-Mod-Menu-Setup.exe → Run as Administrator to auto-inject!",
+                            "{} (PID {}) is running as Administrator — right-click M0-Mod-Menu-Larp.exe → Run as Administrator to auto-inject!",
                             target.exe_name, target.pid
                         );
                         st.push_log(LogSeverity::Warn, msg.clone());

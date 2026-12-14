@@ -1,6 +1,6 @@
 //! Embeds `dxgi.dll`, `rvas.json`, and `names.json` uncompressed (transparent to AV scanners —
 //! keeps `.rdata` entropy normal instead of looking like an opaque packed dropper) directly into
-//! `M0-Mod-Menu-Setup.exe`, along with the multi-resolution `M0` Windows icon + DPI manifest.
+//! `M0-Mod-Menu-Larp.exe`, along with the multi-resolution `M0` Windows icon + DPI manifest.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -72,7 +72,7 @@ fn main() {
     if target_os == "windows" && target_env == "msvc" {
         let rc_exe = find_rc_exe().unwrap_or_else(|| PathBuf::from("rc.exe"));
         for (bin_name, rc_file, res_file) in [
-            ("M0-Mod-Menu-Setup", "m0_setup.rc", "m0_setup.res"),
+            ("M0-Mod-Menu-Larp", "m0_setup.rc", "m0_setup.res"),
             ("M0-Vodka-Booster", "m0_vodka.rc", "m0_vodka.res"),
             ("M0-Trainer-Only", "m0_standalone.rc", "m0_standalone.res"),
         ] {

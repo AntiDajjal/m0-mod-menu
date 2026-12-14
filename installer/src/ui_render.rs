@@ -1,5 +1,5 @@
 //! Double-buffered 32-bit BGRA multi-theme renderer (`Obsidian Blue`, `Monster Plush`, `Vice Glass`)
-//! for `M0-Mod-Menu-Setup.exe`, `M0-Vodka-Booster.exe`, and `M0-Trainer-Only.exe`.
+//! for `M0-Mod-Menu-Larp.exe`, `M0-Vodka-Booster.exe`, and `M0-Trainer-Only.exe`.
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -3358,7 +3358,7 @@ impl LauncherRenderer {
         let (caption_txt, caption_col) = if let Some((ref msg, ok, _)) = state.status_banner {
             (msg.as_str(), if ok { pal.success } else { pal.danger })
         } else if state.is_standalone_only() {
-            (tr(lang, "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe"), pal.accent_2)
+            (tr(lang, "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Larp.exe"), pal.accent_2)
         } else {
             (tr(lang, "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits."), pal.text_muted)
         };

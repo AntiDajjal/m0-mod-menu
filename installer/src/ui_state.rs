@@ -1,5 +1,5 @@
 //! Pure UI state, hit-testing geometry, download telemetry, and activity log model for the
-//! Vice Glass Desktop Setup Launcher (`M0-Mod-Menu-Setup.exe`).
+//! Vice Glass Desktop Setup Launcher (`M0-Mod-Menu-Larp.exe`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -66,7 +66,7 @@ impl LauncherTheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppEdition {
-    /// `M0-Mod-Menu-Setup.exe` — Full Larp Edition (Booster + Picture Studio + Trainer + Injector).
+    /// `M0-Mod-Menu-Larp.exe` — Full Larp Edition (Booster + Picture Studio + Trainer + Injector).
     LarpSetup,
     /// `M0-Vodka-Booster.exe` — Dedicated VODKA Edition (`skuza-oss/vodka`: root `vodka.exe`, `mods\`, `launcher-config.json`, VODKA `settings.ini`).
     VodkaBooster,

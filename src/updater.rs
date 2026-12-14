@@ -7,8 +7,8 @@
 //!    PE `M0ModMenuProxyMarker`, atomically swaps `Larp\bin\dxgi.dll` -> `dxgi.dll.old` + places
 //!    the new `dxgi.dll` & trainer DB (`rvas.json` + `names.json`), and deletes stale `.old` files
 //!    on next boot.
-//! 2. **Desktop Setup (`M0-Mod-Menu-Setup.exe`) self-update**: streams the latest
-//!    `M0-Mod-Menu-Setup.exe` with live byte progress, verifies exact SHA-256 against
+//! 2. **Desktop Setup (`M0-Mod-Menu-Larp.exe`) self-update**: streams the latest
+//!    `M0-Mod-Menu-Larp.exe` with live byte progress, verifies exact SHA-256 against
 //!    `SHA256SUMS.txt` + PE marker, atomically swaps the running EXE in place (or stages into
 //!    `%LOCALAPPDATA%\M0ModMenu\updates\` if read-only), and relaunches into the new version.
 
@@ -275,7 +275,7 @@ pub fn spawn_in_game_install_update(
             let outcome = (|| -> Result<String, String> {
                 if !crate::injector::is_larp_process() {
                     return Err(
-                        "In-game live update is only active inside larp.exe (use M0-Mod-Menu-Setup.exe instead)."
+                        "In-game live update is only active inside larp.exe (use M0-Mod-Menu-Larp.exe instead)."
                             .into(),
                     );
                 }
@@ -591,7 +591,9 @@ fn extract_release_asset_urls(
         if let Some(url) = extract_json_string(&json[start..], "browser_download_url") {
             let low = url.to_ascii_lowercase();
             let base = url_filename(&low);
-            if setup_exe.is_none() && base == "m0-mod-menu-setup.exe" {
+            if base == "m0-mod-menu-larp.exe"
+                || (setup_exe.is_none() && base == "m0-mod-menu-setup.exe")
+            {
                 setup_exe = Some(url);
             } else if vodka_exe.is_none() && base == "m0-vodka-booster.exe" {
                 vodka_exe = Some(url);
@@ -1033,7 +1035,7 @@ where
     result
 }
 
-/// Downloads the latest `M0-Mod-Menu-Setup.exe`, verifies exact SHA-256 against `SHA256SUMS.txt`
+/// Downloads the latest `M0-Mod-Menu-Larp.exe`, verifies exact SHA-256 against `SHA256SUMS.txt`
 /// plus PE + `M0ModMenuProxyMarker` integrity, atomically swaps the running Setup EXE in place
 /// (or stages in `%LOCALAPPDATA%\M0ModMenu\updates\` if the current folder is read-only), and
 /// launches the updated EXE with `--post-update <prev_ver>` (and optional `--larp-dir <path>`).
@@ -1056,7 +1058,7 @@ where
     let exe_name = cur_exe
         .file_name()
         .and_then(|n| n.to_str())
-        .unwrap_or("M0-Mod-Menu-Setup.exe")
+        .unwrap_or("M0-Mod-Menu-Larp.exe")
         .to_owned();
 
     // Prefer staging in the same folder as the running EXE for an atomic in-place swap;
@@ -1080,7 +1082,7 @@ where
                 .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-' || *c == '_')
                 .collect();
             (
-                fallback_root.join(format!("M0-Mod-Menu-Setup-{safe_tag}.exe.part")),
+                fallback_root.join(format!("M0-Mod-Menu-Larp-{safe_tag}.exe.part")),
                 false,
             )
         }
@@ -1682,6 +1684,7 @@ mod tests {
             "tag_name": "v1.7.6",
             "html_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.7.6",
             "assets": [
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Larp.exe"},
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Setup.exe"},
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Vodka-Booster.exe"},
                 {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Trainer-Only.exe"},
@@ -1696,7 +1699,7 @@ mod tests {
                 latest_tag: "v1.7.6".into(),
                 html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.7.6".into(),
                 setup_exe_url: Some(
-                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Setup.exe"
+                    "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Larp.exe"
                         .into()
                 ),
                 vodka_exe_url: Some(
@@ -1718,6 +1721,18 @@ mod tests {
             }
         );
 
+        let legacy_sample = r#"{
+            "tag_name": "v1.7.6",
+            "assets": [
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Setup.exe"}
+            ]
+        }"#;
+        let legacy_st = parse_github_release_json(legacy_sample, "1.7.5");
+        assert!(matches!(
+            legacy_st,
+            UpdateState::UpdateAvailable { setup_exe_url: Some(u), .. } if u.ends_with("M0-Mod-Menu-Setup.exe")
+        ));
+
         let same = parse_github_release_json(sample, "1.7.6");
         assert_eq!(
             same,
@@ -1731,7 +1746,7 @@ mod tests {
     fn trusted_url_policy_and_sha256sums_parser_enforce_integrity() {
         assert!(
             parse_trusted_github_https_url(
-                "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"
+                "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Larp.exe"
             )
             .is_ok()
         );
@@ -1744,25 +1759,25 @@ mod tests {
         // Reject HTTP, untrusted repos, and other domains
         assert!(
             parse_trusted_github_https_url(
-                "http://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"
+                "http://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Larp.exe"
             )
             .is_err()
         );
         assert!(
             parse_trusted_github_https_url(
-                "https://github.com/evil/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Setup.exe"
+                "https://github.com/evil/m0-mod-menu/releases/download/v1.5.4/M0-Mod-Menu-Larp.exe"
             )
             .is_err()
         );
         assert!(
-            parse_trusted_github_https_url("https://evil.example.com/M0-Mod-Menu-Setup.exe")
+            parse_trusted_github_https_url("https://evil.example.com/M0-Mod-Menu-Larp.exe")
                 .is_err()
         );
 
-        let sums = "\u{FEFF}606c51914bd74b4facd0a4266d6022d6d4e4cb15a9cbc877ce27ecdd5b103ab3  M0-Mod-Menu-Setup.exe\r\n\
+        let sums = "\u{FEFF}606c51914bd74b4facd0a4266d6022d6d4e4cb15a9cbc877ce27ecdd5b103ab3  M0-Mod-Menu-Larp.exe\r\n\
                     1928eecfc474fd6bbd483247a95043b5a075e5b30105a3b4c96739412ab0ad6c *M0-Mod-Menu-v1.5.4-Manual-Windows-x64.zip\r\n";
         assert_eq!(
-            parse_sha256_for_asset(sums, "M0-Mod-Menu-Setup.exe").as_deref(),
+            parse_sha256_for_asset(sums, "M0-Mod-Menu-Larp.exe").as_deref(),
             Some("606c51914bd74b4facd0a4266d6022d6d4e4cb15a9cbc877ce27ecdd5b103ab3")
         );
         assert_eq!(

@@ -403,6 +403,8 @@ pub struct TrainerUiState {
     pub last_equipped_item: u32,
     pub last_equipped_var_idx: u32,
     pub body_morph_values: std::collections::HashMap<u32, f32>,
+    pub pending_delete_preset: Option<(u8, std::time::Instant)>,
+    pub pending_delete_look: Option<(String, std::time::Instant)>,
 }
 
 impl Default for TrainerUiState {
@@ -508,6 +510,8 @@ impl Default for TrainerUiState {
             last_equipped_item: 0,
             last_equipped_var_idx: 0,
             body_morph_values: std::collections::HashMap::new(),
+            pending_delete_preset: None,
+            pending_delete_look: None,
         }
     }
 }
@@ -3098,14 +3102,14 @@ pub fn build_trainer_items(
                         let badge = if is_auto {
                             format!("{} ON • AUTO", sum.active_count)
                         } else {
-                            format!("{} ON • Enter=Load", sum.active_count)
+                            format!("{} ON • Click/Enter", sum.active_count)
                         };
                         rows.push(MenuItem::value(
                             &format!("Load Preset Slot #{slot}"),
                             badge,
                             act(TrainerAction::LoadTrainerPresetSlot(slot)),
                             ApplyMode::Action,
-                            "Press Enter/Right to apply all saved toggles • Press Left to delete slot",
+                            "Click / Enter to apply saved toggles • Press Left 2x to delete slot",
                             format!("Saved: {} • File: Presets\\slot_{slot}.json", sum.preview),
                         ));
                     }
@@ -3221,7 +3225,7 @@ pub fn build_trainer_items(
                     act(TrainerAction::ToggleSuperJump),
                     ApplyMode::LiveInstant,
                     "Launch onto rooftops in a single leap",
-                    "Pair with God Mode or No Ragdoll for smooth landings.",
+                    "Tap Jump stationary for rooftops; Move/Sprint + Jump launches Long Jumps.",
                 ),
                 MenuItem::toggle(
                     "Super Swim",
@@ -5227,7 +5231,7 @@ pub fn build_trainer_items(
                     "RELOAD",
                     false,
                     "names.json not loaded yet — check Larp\\M0ModMenu\\trainer\\names.json",
-                    "Run M0-Mod-Menu-Setup.exe or open Engine & Hook Status -> Reload.",
+                    "Run M0-Mod-Menu-Larp.exe or open Engine & Hook Status -> Reload.",
                 ));
             } else {
                 for a in filtered.iter().take(280) {
@@ -6198,10 +6202,10 @@ pub fn build_trainer_items(
                 for (idx, name) in saved.iter().enumerate() {
                     rows.push(MenuItem::value(
                         name,
-                        "Enter=Load | Left=Del",
+                        "Click/Enter=Load | 2x Left=Del",
                         act(TrainerAction::SavedLookAction(idx)),
                         ApplyMode::Action,
-                        "Press Enter/Right to apply saved outfit + body; press Left to delete",
+                        "Click / Enter to apply saved outfit + body; press Left 2x to delete",
                         format!("Saved JSON preset: Outfits\\{name}.json"),
                     ));
                 }
@@ -6878,7 +6882,6 @@ pub fn execute_trainer_action(
             | RandomizeWardrobeNow
             | CycleOutfitVariationsNow
             | InspectEquippedPartsNow
-            | EquipWardrobePart(_, _)
             | CycleLastEquippedVariant
             | ApplyNamedOutfit(_)
             | SaveCurrentLookNow
@@ -6966,6 +6969,7 @@ pub fn execute_trainer_action(
             let on = !eng::is_loop(hook::LOOP_NEVER_WANTED);
             eng::set_loop(hook::LOOP_NEVER_WANTED, on);
             if on {
+                eng::set_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK, false);
                 tr.wanted_level = 0;
                 eng::enqueue(MainThreadCmd::ClearWantedIfActive);
             }
@@ -9126,6 +9130,9 @@ pub fn execute_trainer_action(
         ToggleSixStarLock => {
             let on = !eng::is_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK);
             eng::set_loop_ex(hook::LOOP_EX_SIX_STAR_LOCK, on);
+            if on {
+                eng::set_loop(hook::LOOP_NEVER_WANTED, false);
+            }
             return Some((if on { "6-Star Chaos Lock ON!".into() } else { "6-Star Lock OFF".into() }, true));
         }
 
@@ -9424,6 +9431,9 @@ pub fn execute_trainer_action(
             return None;
         }
         EquipWardrobePart(item_hash, is_tattoo) => {
+            if delta != 0 && is_tattoo {
+                return None;
+            }
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
@@ -9555,14 +9565,28 @@ pub fn execute_trainer_action(
         SavedLookAction(idx) => {
             let list = eng::saved_outfits();
             let Some(name) = list.get(idx) else {
+                tr.pending_delete_look = None;
                 return Some(("Saved look not found".into(), false));
             };
             if delta < 0 {
+                let confirmed = tr
+                    .pending_delete_look
+                    .as_ref()
+                    .is_some_and(|(n, at)| n == name && at.elapsed() < std::time::Duration::from_secs(4));
+                if !confirmed {
+                    tr.pending_delete_look = Some((name.clone(), std::time::Instant::now()));
+                    return Some((
+                        format!("Press Left again to delete saved look '{name}'"),
+                        false,
+                    ));
+                }
+                tr.pending_delete_look = None;
                 match eng::delete_saved_look(name) {
                     Ok(m) => return Some((m, true)),
                     Err(e) => return Some((e, false)),
                 }
             }
+            tr.pending_delete_look = None;
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
@@ -9919,6 +9943,7 @@ pub fn execute_trainer_action(
             }
         }
         QuickSaveAutoloadSlot1 => {
+            tr.pending_delete_preset = None;
             let snap = capture_trainer_preset(tr, "Slot #1 (Launch Default)");
             let n = snap.active_toggle_count();
             if n == 0 {
@@ -9929,11 +9954,21 @@ pub fn execute_trainer_action(
                 ));
             }
             if let Err(e) = eng::save_trainer_preset_slot(1, &snap) {
+                crate::config::append_boost_log(&format!(
+                    "Trainer Preset QuickSave failed for Slot #1: {e}"
+                ));
                 return Some((e, false));
             }
             if let Err(e) = eng::set_trainer_autoload_slot(1) {
+                crate::config::append_boost_log(&format!(
+                    "Trainer Preset Auto-Load write failed for Slot #1: {e}"
+                ));
                 return Some((e, false));
             }
+            crate::config::append_boost_log(&format!(
+                "Trainer Preset: Quick-Saved {n} option(s) -> Slot #1 & armed Auto-Load in {}",
+                eng::config::resolve_stuff_dir().join("Presets").display()
+            ));
             return Some((
                 format!(
                     "Saved {n} option{} -> Slot #1 & enabled Auto-Load on Launch!",
@@ -9943,28 +9978,87 @@ pub fn execute_trainer_action(
             ));
         }
         SaveTrainerPresetSlot(slot) => {
+            tr.pending_delete_preset = None;
             let snap = capture_trainer_preset(tr, format!("Slot #{slot}"));
             let n = snap.active_toggle_count();
             match eng::save_trainer_preset_slot(slot, &snap) {
                 Ok(()) => {
+                    let prev_auto = eng::trainer_autoload_slot();
+                    if n > 0 && prev_auto == 0 {
+                        match eng::set_trainer_autoload_slot(slot) {
+                            Ok(_) => {
+                                crate::config::append_boost_log(&format!(
+                                    "Trainer Preset: Saved {n} option(s) -> Slot #{slot} & auto-enabled Auto-Load in {}",
+                                    eng::config::resolve_stuff_dir().join("Presets").display()
+                                ));
+                                return Some((
+                                    format!(
+                                        "Saved {n} trainer option{} -> Slot #{slot} & enabled Auto-Load!",
+                                        if n == 1 { "" } else { "s" }
+                                    ),
+                                    true,
+                                ));
+                            }
+                            Err(e) => {
+                                crate::config::append_boost_log(&format!(
+                                    "Trainer Preset: Saved Slot #{slot}, but failed to enable Auto-Load: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    crate::config::append_boost_log(&format!(
+                        "Trainer Preset: Saved {n} option(s) -> Slot #{slot} (Auto-Load={prev_auto}) in {}",
+                        eng::config::resolve_stuff_dir().join("Presets").display()
+                    ));
+                    let note = if n == 0 && prev_auto == 0 {
+                        " (Auto-Load is OFF — toggle options ON first)".to_owned()
+                    } else if prev_auto > 0 {
+                        format!(" (Auto-Load: Slot #{prev_auto})")
+                    } else {
+                        String::new()
+                    };
                     return Some((
                         format!(
-                            "Saved {n} trainer option{} -> Preset Slot #{slot}",
+                            "Saved {n} trainer option{} -> Preset Slot #{slot}{note}",
                             if n == 1 { "" } else { "s" }
                         ),
                         true,
                     ));
                 }
-                Err(e) => return Some((e, false)),
+                Err(e) => {
+                    crate::config::append_boost_log(&format!(
+                        "Trainer Preset save FAILED for Slot #{slot}: {e}"
+                    ));
+                    return Some((e, false));
+                }
             }
         }
         LoadTrainerPresetSlot(slot) => {
             if delta < 0 {
+                if eng::load_trainer_preset_slot(slot).is_none() {
+                    tr.pending_delete_preset = None;
+                    return Some((format!("Preset Slot #{slot} is already empty"), false));
+                }
+                let confirmed = tr
+                    .pending_delete_preset
+                    .is_some_and(|(s, at)| s == slot && at.elapsed() < std::time::Duration::from_secs(4));
+                if !confirmed {
+                    tr.pending_delete_preset = Some((slot, std::time::Instant::now()));
+                    return Some((
+                        format!("Press Left again to delete Preset Slot #{slot}"),
+                        false,
+                    ));
+                }
+                tr.pending_delete_preset = None;
                 if eng::delete_trainer_preset_slot(slot) {
+                    crate::config::append_boost_log(&format!(
+                        "Trainer Preset: Deleted Slot #{slot} via double-Left confirm"
+                    ));
                     return Some((format!("Deleted Trainer Preset Slot #{slot}"), true));
                 }
                 return Some((format!("Preset Slot #{slot} is already empty"), false));
             }
+            tr.pending_delete_preset = None;
             let Some(preset) = eng::load_trainer_preset_slot(slot) else {
                 return Some((
                     format!("Preset Slot #{slot} is empty — save your settings first"),

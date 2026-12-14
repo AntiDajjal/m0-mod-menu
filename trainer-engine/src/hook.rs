@@ -2398,6 +2398,8 @@ const PLAYER_METAPED_ITEM_COOLDOWN_MS: u64 = 180;
 const NPC_METAPED_ITEM_COOLDOWN_MS: u64 = 60;
 static NO_WITNESSES_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NO_OPEN_CARRY_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEVER_WANTED_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LAST_NEVER_WANTED_PED: AtomicU64 = AtomicU64::new(0);
 static DIAG_NEVER_WANTED_CLEARS: AtomicU32 = AtomicU32::new(0);
 
 /// Returns how many times `Never Wanted` actually invoked a wanted-level clear (`live_stars > 0`).
@@ -4707,11 +4709,15 @@ static SUPER_JUMP_FX_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_JUMP_FY_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_JUMP_FWD_SPD_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_JUMP_PREV_PED: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_JUMP_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_JUMP_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_JUMP_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_JUMP_PREV_VZ_BITS: AtomicU32 = AtomicU32::new(0);
 static DIAG_SUPER_JUMPS: AtomicU32 = AtomicU32::new(0);
 
 static SUPER_RUN_PREV_PED: AtomicU64 = AtomicU64::new(0);
+static SUPER_RUN_PREV_MS: AtomicU64 = AtomicU64::new(0);
 static SUPER_RUN_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_RUN_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_RUN_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
@@ -7187,6 +7193,10 @@ pub fn uninstall() -> Result<(), &'static str> {
     HAS_POST_EQUIP_CLEANUP.store(false, Ordering::Relaxed);
     NO_WITNESSES_WAS_ACTIVE.store(false, Ordering::Relaxed);
     NO_OPEN_CARRY_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    NEVER_WANTED_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
+    SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
     HAS_QUEUED_CMDS.store(false, Ordering::Relaxed);
     LAST_TRACKER_CLEANED_VEH.store(0, Ordering::Relaxed);
     HAS_GHOST_PREVIEW_WORK.store(false, Ordering::Relaxed);
@@ -7751,6 +7761,9 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || PENDING_RAINBO_PLAYER_OUTFIT.load(Ordering::Relaxed)
         || HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed)
         || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed)
+        || NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed)
+        || ((loops & LOOP_NEVER_WANTED) != 0
+            && (!NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed) || tick % 5 == 0))
         || POST_SWAP_SETTLE_TICKS.load(Ordering::Relaxed) > 0
         || VEH_PAINT_REAPPLY_TICKS.load(Ordering::Relaxed) > 0
         || HAS_PENDING_MISSION.load(Ordering::Relaxed)
@@ -7907,6 +7920,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
     }
 
+    // 0b. Restore Never Wanted before draining `batch` so queued `SetWantedLevel(1..6)`
+    // never collides with an active `max_wanted_level = 0` cap or `police_ignore_player = 1`.
+    if (loops & LOOP_NEVER_WANTED) == 0 && NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed) {
+        teardown_never_wanted_if_needed(base, &rvas);
+    }
+
     // 1. Drain one-shot queued commands first.
     let t_cmd0 = Instant::now();
     for cmd in batch {
@@ -8034,6 +8053,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
         SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
         SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
     }
     if (loops & (LOOP_EXPLOSIVE_AMMO | LOOP_FIRE_AMMO)) != 0
         && (loops & LOOP_FREECAM_NOCLIP) == 0
@@ -8046,12 +8066,14 @@ extern "system" fn menyoo_main_tick_trampoline() {
     }
     if (loops & LOOP_FREECAM_NOCLIP) != 0 {
         SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
         step_noclip_flight(base, &rvas, menu_open);
     } else if !menu_open {
         if (loops & LOOP_SUPER_RUN) != 0 {
             step_super_run(base, &rvas, tick);
         } else {
             SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+            SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_HORN_BOOST) != 0 {
             step_veh_horn_boost(base, &rvas);
@@ -8239,14 +8261,20 @@ extern "system" fn menyoo_main_tick_trampoline() {
         LAST_GRIP_APPLIED_BITS.store(0, Ordering::Relaxed);
     }
 
+    // 5b. Never Wanted immediate transition + high-cadence (~80ms) suppression & clean teardown.
+    if (loops & LOOP_NEVER_WANTED) != 0 {
+        if !NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed) || tick % 5 == 0 {
+            apply_never_wanted_step_ex(base, &rvas, tick);
+        }
+    } else if NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed) {
+        teardown_never_wanted_if_needed(base, &rvas);
+    }
+
     // 6. Periodic (~0.25s) protection, weapon & maintenance loops.
     if need_periodic {
         let pt0 = prof.then(Instant::now);
         if (loops & LOOP_PLAYER_GOD) != 0 {
             apply_player_god_mode(base, &rvas, true);
-        }
-        if (loops & LOOP_NEVER_WANTED) != 0 {
-            apply_never_wanted_step(base, &rvas);
         }
         let mut repaired_veh_this_tick = false;
         if (loops & LOOP_VEH_GOD) != 0 {
@@ -9083,44 +9111,90 @@ pub(crate) fn super_jump_arc_height(t_sec: f32) -> Option<(f32, f32)> {
     Some((dz, vz))
 }
 
+#[inline]
+pub(crate) fn super_jump_est_vz(same_ped: bool, dz: f32, dt_ms: u64) -> f32 {
+    if !same_ped || dt_ms == 0 || !dz.is_finite() {
+        return 0.0;
+    }
+    let dt_s = (dt_ms as f32 * 0.001).clamp(0.004, 0.12);
+    (dz / dt_s).clamp(-30.0, 28.0)
+}
+
+#[inline]
+pub(crate) fn super_jump_est_horiz_speed(
+    same_ped: bool,
+    dx: f32,
+    dy: f32,
+    dt_ms: u64,
+) -> f32 {
+    if !same_ped || dt_ms == 0 || !dx.is_finite() || !dy.is_finite() {
+        return 0.0;
+    }
+    let dt_s = (dt_ms as f32 * 0.001).clamp(0.004, 0.12);
+    (dx.hypot(dy) / dt_s).clamp(0.0, 45.0)
+}
+
+#[inline]
+pub(crate) fn super_jump_forward_speed(
+    moving: bool,
+    sprinting: bool,
+    super_run_on: bool,
+) -> f32 {
+    if !moving {
+        4.5
+    } else if sprinting && super_run_on {
+        26.0
+    } else if sprinting {
+        22.0
+    } else if super_run_on {
+        19.5
+    } else {
+        14.5
+    }
+}
+
 fn step_super_jump(base: u64, rvas: &RvaTable, menu_open: bool) {
     if read_current_vehicle(base, rvas).is_some() || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
         SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
         SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
         SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
         return;
     };
-    let Some((_right, fwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+    let Some((right, fwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
     let now_ms = mono_now_ms();
     let prev_ped = SUPER_JUMP_PREV_PED.swap(ped, Ordering::Relaxed);
+    let prev_ms = SUPER_JUMP_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let prev_x = f32::from_bits(SUPER_JUMP_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
+    let prev_y = f32::from_bits(SUPER_JUMP_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
     let prev_z = f32::from_bits(SUPER_JUMP_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed));
-    let est_vz = if prev_ped == ped && prev_z.is_finite() {
-        ((pos[2] - prev_z) * 60.0).clamp(-30.0, 25.0)
+    let dt_ms = if prev_ped == ped && prev_ms != 0 {
+        now_ms.saturating_sub(prev_ms)
     } else {
-        0.0
+        0
     };
+    let est_vz = super_jump_est_vz(prev_ped == ped, pos[2] - prev_z, dt_ms);
+    let est_horiz_spd =
+        super_jump_est_horiz_speed(prev_ped == ped, pos[0] - prev_x, pos[1] - prev_y, dt_ms);
     let prev_vz =
         f32::from_bits(SUPER_JUMP_PREV_VZ_BITS.swap(est_vz.to_bits(), Ordering::Relaxed));
 
     let arc_start = SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed);
     if arc_start != 0 {
         let elapsed_s = now_ms.saturating_sub(arc_start) as f32 * 0.001;
-        if let Some((arc_dz, arc_vz)) = super_jump_arc_height(elapsed_s) {
-            let start_z = f32::from_bits(SUPER_JUMP_START_Z_BITS.load(Ordering::Relaxed));
+        if let Some((_arc_dz, arc_vz)) = super_jump_arc_height(elapsed_s) {
             let fx = f32::from_bits(SUPER_JUMP_FX_BITS.load(Ordering::Relaxed));
             let fy = f32::from_bits(SUPER_JUMP_FY_BITS.load(Ordering::Relaxed));
             let fwd_spd = f32::from_bits(SUPER_JUMP_FWD_SPD_BITS.load(Ordering::Relaxed));
-            if elapsed_s <= 0.08 && pos[2] < start_z + 0.10 {
-                let lift_z = (start_z + arc_dz).min(start_z + 0.30);
-                let _ = teleport_entity_native(base, rvas, ped, [pos[0], pos[1], lift_z], None, false);
-            }
+            // Drive velocity smoothly without mid-air `bWarp=1` teleports that reset momentum.
             set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, arc_vz]);
             return;
         } else {
@@ -9141,15 +9215,40 @@ fn step_super_jump(base: u64, rvas: &RvaTable, menu_open: bool) {
         return;
     }
 
-    let dir = trainer::read_camera_mat34(base, rvas)
-        .map(|(_, cf, _, _)| cf)
-        .unwrap_or(fwd);
-    let len = dir[0].hypot(dir[1]).max(0.001);
-    let fx = dir[0] / len;
-    let fy = dir[1] / len;
-    let moving = input_sprint_held() || input_moving_on_foot();
-    let fwd_spd = if moving { 10.5 } else { 3.5 };
+    let (mx, my) = read_on_foot_move_axes();
+    let cam_basis = trainer::read_camera_mat34(base, rvas).map(|(cr, cf, _, _)| (cr, cf));
+    let wish_dir = if let Some((cr, cf)) = cam_basis {
+        animal_move_wish_dir(cr, cf, mx, my).map(|(w, _)| w)
+    } else {
+        animal_move_wish_dir(right, fwd, mx, my).map(|(w, _)| w)
+    };
+    let (fx, fy) = if let Some(w) = wish_dir {
+        (w[0], w[1])
+    } else {
+        let dir = cam_basis.map(|(_, cf)| cf).unwrap_or(fwd);
+        let len = dir[0].hypot(dir[1]).max(0.001);
+        (dir[0] / len, dir[1] / len)
+    };
+    let moving = wish_dir.is_some() || input_moving_on_foot() || est_horiz_spd >= 3.2;
+    let sprinting = input_sprint_held() || pad_btn(PAD_L3) || est_horiz_spd >= 5.2;
+    let super_run_on = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SUPER_RUN) != 0;
+    let fwd_spd = super_jump_forward_speed(moving, sprinting, super_run_on);
     arm_tp_fall_shield(base, rvas, pos[2]);
+    // One-time ground-detach on tick 0 when still grounded so floor collision doesn't swallow takeoff.
+    if est_vz < 1.8 {
+        let heading_ov =
+            wish_dir.and_then(|w| noclip_smooth_horizontal_basis(fwd, [w[0], w[1], 0.0], 0.85));
+        let _ = teleport_entity_native(
+            base,
+            rvas,
+            ped,
+            [pos[0], pos[1], pos[2] + 0.22],
+            heading_ov,
+            false,
+        );
+    } else if let Some(w) = wish_dir {
+        set_entity_heading_smooth_no_warp(ped, rvas, w, 0.55);
+    }
     set_entity_velocity_native(base, rvas, ped, [fx * fwd_spd, fy * fwd_spd, 18.5]);
     SUPER_JUMP_START_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
     SUPER_JUMP_FX_BITS.store(fx.to_bits(), Ordering::Relaxed);
@@ -9182,6 +9281,7 @@ pub(crate) fn super_run_target_speed(
 fn step_super_run(base: u64, rvas: &RvaTable, tick: u64) {
     if read_current_vehicle(base, rvas).is_some() || IS_ANIMAL_PLAYER.load(Ordering::Relaxed) {
         SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
         return;
     }
     if tick % 15 == 0 {
@@ -9189,30 +9289,50 @@ fn step_super_run(base: u64, rvas: &RvaTable, tick: u64) {
     }
     let Some(ped) = read_local_ped(base, rvas) else {
         SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+        SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
         return;
     };
     let Some((pr, pfwd, _pu, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
+    let now_ms = mono_now_ms();
     let prev_ped = SUPER_RUN_PREV_PED.swap(ped, Ordering::Relaxed);
+    let prev_ms = SUPER_RUN_PREV_MS.swap(now_ms, Ordering::Relaxed);
     let prev_x = f32::from_bits(SUPER_RUN_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
     let prev_y = f32::from_bits(SUPER_RUN_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
     let prev_z = f32::from_bits(SUPER_RUN_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed));
-    let (dx, dy, est_horiz_spd, est_vz) = if prev_ped == ped && prev_z.is_finite() {
+    let dt_ms = if prev_ped == ped && prev_ms != 0 {
+        now_ms.saturating_sub(prev_ms)
+    } else {
+        0
+    };
+    let (dx, dy, est_horiz_spd, est_vz) = if prev_ped == ped && prev_z.is_finite() && dt_ms > 0 {
         let dx = pos[0] - prev_x;
         let dy = pos[1] - prev_y;
         let dz = pos[2] - prev_z;
-        (dx, dy, (dx.hypot(dy) * 60.0).clamp(0.0, 40.0), (dz * 60.0).clamp(-24.0, 12.0))
+        (
+            dx,
+            dy,
+            super_jump_est_horiz_speed(true, dx, dy, dt_ms).min(40.0),
+            super_jump_est_vz(true, dz, dt_ms).clamp(-24.0, 12.0),
+        )
     } else {
         (0.0, 0.0, 0.0, 0.0)
     };
 
-    let now_ms = mono_now_ms();
     let raw_sprint = input_sprint_held() || pad_btn(PAD_L3);
     if raw_sprint {
         SUPER_RUN_SPRINT_LATCH_MS.store(now_ms, Ordering::Relaxed);
     }
     if SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let sj_last = SUPER_JUMP_LAST_MS.load(Ordering::Relaxed);
+    if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_SUPER_JUMP) != 0
+        && sj_last != 0
+        && now_ms.saturating_sub(sj_last) < 2_200
+        && (est_vz > 0.35 || est_vz < -1.2 || HAS_TP_FALL_SHIELD.load(Ordering::Relaxed))
+    {
         return;
     }
 
@@ -12354,7 +12474,9 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     SUPER_JUMP_PREV_BTN.store(false, Ordering::Relaxed);
     SUPER_JUMP_ARC_START_MS.store(0, Ordering::Relaxed);
     SUPER_JUMP_PREV_PED.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
     SUPER_RUN_PREV_PED.store(0, Ordering::Relaxed);
+    SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
     SUPER_RUN_SPRINT_LATCH_MS.store(0, Ordering::Relaxed);
 
     // 1. Stop Goofy/Chaos Engine, Rainbomizer, Telekinesis, Wave Survival, Bodyguards, Spooner,
@@ -12399,6 +12521,10 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     restore_all_zombie_and_riot_npcs(base, rvas);
     NO_WITNESSES_WAS_ACTIVE.store(false, Ordering::Relaxed);
     NO_OPEN_CARRY_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    NEVER_WANTED_WAS_ACTIVE.store(false, Ordering::Relaxed);
+    LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
+    SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
+    SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
     ONE_SHOT_WAS_ACTIVE.store(false, Ordering::Relaxed);
     PED_RIOT_WAS_ACTIVE.store(false, Ordering::Relaxed);
     WORLD_FROZEN_ACTIVE.store(false, Ordering::Relaxed);
@@ -13905,6 +14031,12 @@ fn resolve_local_net_player(base: u64, rvas: &RvaTable) -> u64 {
 }
 
 fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    let loops_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
+    let keep_police = !ignore
+        && ((loops & LOOP_NEVER_WANTED) != 0 || (loops_ex & LOOP_EX_ZOMBIE_MODE) != 0);
+    let keep_no_carry = !ignore && (loops_ex & LOOP_EX_NO_OPEN_CARRY_PANIC) != 0;
+    let keep_no_witness = !ignore && (loops & LOOP_NO_WITNESSES) != 0;
     let np = resolve_local_net_player(base, rvas);
     if np > 0x10000 {
         DIAG_NET_PLAYER.store(np, Ordering::Relaxed);
@@ -13912,7 +14044,7 @@ fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
             let f: extern "system" fn(u64, u8) = unsafe {
                 std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
             };
-            f(np, u8::from(ignore));
+            f(np, u8::from(ignore || keep_police));
         }
         if rvas.fn_set_everyone_ignore_player != 0 {
             let f: extern "system" fn(u64, u8) = unsafe {
@@ -13926,12 +14058,12 @@ fn apply_ignored_by_all(base: u64, rvas: &RvaTable, ignore: bool) {
         // 7=DontInfluenceWantedLevel, 57=Avoidance_Ignored_by_All, 96=DontBehaveLikeLaw,
         // 97=DisablePoliceInvestigatingBody, 113=CantWitnessCrimes,
         // 193=DontAttackPlayerWithoutWantedLevel.
-        set_ped_config_flag(base, rvas, ped, 7, ignore);
+        set_ped_config_flag(base, rvas, ped, 7, ignore || keep_police || keep_no_carry);
         set_ped_config_flag(base, rvas, ped, 57, ignore);
-        set_ped_config_flag(base, rvas, ped, 96, ignore);
-        set_ped_config_flag(base, rvas, ped, 97, ignore);
-        set_ped_config_flag(base, rvas, ped, 113, ignore);
-        set_ped_config_flag(base, rvas, ped, 193, ignore);
+        set_ped_config_flag(base, rvas, ped, 96, ignore || keep_police);
+        set_ped_config_flag(base, rvas, ped, 97, ignore || keep_police);
+        set_ped_config_flag(base, rvas, ped, 113, ignore || keep_police || keep_no_witness);
+        set_ped_config_flag(base, rvas, ped, 193, ignore || keep_no_carry);
         if ignore && rvas.fn_set_wanted_level != 0 {
             let f: extern "system" fn(u64, i32, u8, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
@@ -20717,7 +20849,13 @@ fn clear_no_witnesses_flags(base: u64, rvas: &RvaTable) {
         return;
     };
     set_ped_config_flag(base, rvas, ped, 380, false);
-    set_ped_config_flag(base, rvas, ped, 113, false);
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    let loops_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
+    if (loops & (LOOP_NEVER_WANTED | LOOP_IGNORED_BY_ALL)) == 0
+        && (loops_ex & (LOOP_EX_ZOMBIE_MODE | LOOP_EX_NO_OPEN_CARRY_PANIC)) == 0
+    {
+        set_ped_config_flag(base, rvas, ped, 113, false);
+    }
     let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
@@ -20732,8 +20870,13 @@ fn clear_no_open_carry_flags(base: u64, rvas: &RvaTable, keep_ignored: bool) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    if !keep_ignored {
+    let keep_wanted_suppressed = keep_ignored
+        || (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NEVER_WANTED) != 0
+        || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_ZOMBIE_MODE) != 0;
+    if !keep_wanted_suppressed {
         set_ped_config_flag(base, rvas, ped, 7, false);
+    }
+    if !keep_ignored {
         set_ped_config_flag(base, rvas, ped, 193, false);
     }
     let Some((_r, _f, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
@@ -23147,7 +23290,7 @@ fn spooner_reset_attach_transform() {
 // ---------------------------------------------------------------------------
 
 /// Reads the player's effective live wanted level from both the wanted component and the
-/// network-player wanted floor (matching the engine's own two-source max).
+/// network-player wanted floor (matching the engine's own two-source max plus pending stars).
 fn read_live_wanted_level(base: u64, rvas: &RvaTable, ped: u64) -> i32 {
     if ped < 0x10000 {
         return 0;
@@ -23163,7 +23306,12 @@ fn read_live_wanted_level(base: u64, rvas: &RvaTable, ped: u64) -> i32 {
         if wc > 0x10000 {
             DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
             let cur = trainer::safe_read::<i32>((wc + rvas.wanted_level_off) as usize).unwrap_or(0);
-            stars = stars.max(cur);
+            let pending = if rvas.wanted_level_off >= 4 {
+                trainer::safe_read::<i32>((wc + rvas.wanted_level_off - 4) as usize).unwrap_or(0)
+            } else {
+                0
+            };
+            stars = stars.max(cur).max(pending);
         }
     }
     if rvas.fn_get_ped_net_player != 0 {
@@ -23178,41 +23326,46 @@ fn read_live_wanted_level(base: u64, rvas: &RvaTable, ped: u64) -> i32 {
     stars
 }
 
-/// Safe `Never Wanted` maintenance step: clears wanted stars ONLY when `read_live_wanted_level > 0`.
-/// Avoids spamming `fn_set_wanted_level(0)` at 0 stars, which otherwise resets world object/keypad/safe
-/// prompts, wipes robbery zone state, cancels partner tasks, and runs full-pool scans 4x/sec!
-fn apply_never_wanted_step(base: u64, rvas: &RvaTable) {
-    let Some(ped) = read_local_ped(base, rvas) else {
+fn apply_set_max_wanted_cap(base: u64, rvas: &RvaTable, target_cap: u32, force_fn: bool) {
+    if target_cap == 0 {
+        let cur_lvl = if rvas.max_wanted_level != 0 {
+            trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize)
+        } else {
+            None
+        };
+        let cur_pts = if rvas.max_wanted_points != 0 {
+            trainer::safe_read::<u32>((base + rvas.max_wanted_points) as usize)
+        } else {
+            None
+        };
+        let needs_fn = force_fn
+            || cur_lvl.is_some_and(|v| v != 0)
+            || cur_pts.is_some_and(|v| v != 0)
+            || (rvas.max_wanted_level == 0 && DIAG_MAX_WANTED_CAP.load(Ordering::Relaxed) != 0);
+        if needs_fn && rvas.fn_set_max_wanted_level != 0 {
+            let set_max: extern "system" fn(u32) =
+                unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
+            set_max(0);
+        }
+        if rvas.max_wanted_level != 0
+            && trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize) != Some(0)
+        {
+            let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 0);
+        }
+        if rvas.max_wanted_points != 0
+            && trainer::safe_read::<u32>((base + rvas.max_wanted_points) as usize) != Some(0)
+        {
+            let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_points) as usize, 0);
+        }
+        let rb = if rvas.max_wanted_level != 0 {
+            trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(0)
+        } else {
+            0
+        };
+        DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
         return;
-    };
-    if read_live_wanted_level(base, rvas, ped) > 0 {
-        DIAG_NEVER_WANTED_CLEARS.fetch_add(1, Ordering::Relaxed);
-        apply_set_wanted_level_6star(base, rvas, 0);
     }
-}
-
-/// Returns live `(max_wanted_level, max_wanted_points)` globals for 6-star verification telemetry.
-pub fn wanted_points_diag(base: u64, rvas: &RvaTable) -> (u32, u32) {
-    let lvl = if rvas.max_wanted_level != 0 {
-        trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(0)
-    } else {
-        0
-    };
-    let pts = if rvas.max_wanted_points != 0 {
-        trainer::safe_read::<u32>((base + rvas.max_wanted_points) as usize).unwrap_or(0)
-    } else {
-        0
-    };
-    (lvl, pts)
-}
-
-/// True 6-Star Wanted Setter: calls native `set_max_wanted_level(6)` (updating BOTH `max_wanted_level`
-/// AND `max_wanted_points = wanted_max_points_cap`!) before `set_wanted_level`, locks 6-star cleanly,
-/// and cleanly clears both `[net_player + 0xb224]` wanted floor and `CWanted` when clearing to 0!
-fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
-    let clamped = stars.clamp(0, 6);
-    let cap = if clamped >= 6 { 6u32 } else { 5u32 };
-    if clamped >= 6 {
+    if target_cap >= 6 {
         if rvas.fn_set_max_wanted_level != 0 {
             // SAFETY: verified 1-arg `set_max_wanted_level(u32 max_stars)` updating max stars + max points!
             let set_max: extern "system" fn(u32) =
@@ -23237,77 +23390,205 @@ fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
             6
         };
         DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
-    } else if clamped == 0 {
-        if rvas.fn_set_max_wanted_level != 0 {
-            let set_max: extern "system" fn(u32) =
-                unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
-            set_max(5);
-        } else if rvas.max_wanted_level != 0 {
-            let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 5);
-        }
-        let rb = if rvas.max_wanted_level != 0 {
-            trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(cap)
-        } else {
-            cap
-        };
-        DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
+        return;
+    }
+    if rvas.fn_set_max_wanted_level != 0 {
+        let set_max: extern "system" fn(u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_max_wanted_level) as usize) };
+        set_max(5);
     } else if rvas.max_wanted_level != 0 {
-        let rb = trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(cap);
+        let _ = trainer::safe_write::<u32>((base + rvas.max_wanted_level) as usize, 5);
+    }
+    let rb = if rvas.max_wanted_level != 0 {
+        trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(5)
+    } else {
+        5
+    };
+    DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
+}
+
+fn zero_wanted_level_preserving_cap(base: u64, rvas: &RvaTable, ped: u64) {
+    if ped < 0x10000 {
+        return;
+    }
+    // Capstone-verified: `[net_player + 0xb224]` is the min-wanted floor — zero it on clear!
+    if rvas.fn_get_ped_net_player != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let get_np: extern "system" fn(u32, u8, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_net_player) as usize) };
+        let np = get_np(ent_id, 0, 0);
+        if np > 0x10000 {
+            let _ = trainer::safe_write::<u32>((np + 0xb224) as usize, 0);
+        }
+    }
+    if rvas.fn_set_wanted_level != 0 {
+        let f: extern "system" fn(u64, i32, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
+        f(ped, 0, 1, 1, 1);
+    }
+    if rvas.fn_get_wanted_comp_ex != 0
+        && rvas.wanted_level_off != 0
+        && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+    {
+        let get_wc: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+        let wc = get_wc(ent_id);
+        if wc > 0x10000 {
+            DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+            let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 0);
+            if rvas.wanted_level_off >= 4 {
+                let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off - 4) as usize, 0);
+            }
+        }
+    }
+}
+
+fn teardown_never_wanted_if_needed(base: u64, rvas: &RvaTable) {
+    if !NEVER_WANTED_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    let loops_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
+    if (loops_ex & (LOOP_EX_ZOMBIE_MODE | LOOP_EX_SIX_STAR_LOCK)) == 0 {
+        apply_set_max_wanted_cap(base, rvas, 5, true);
+    }
+    if (loops_ex & LOOP_EX_ZOMBIE_MODE) == 0 && (loops & LOOP_IGNORED_BY_ALL) == 0 {
+        let np = resolve_local_net_player(base, rvas);
+        if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
+            let f: extern "system" fn(u64, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+            };
+            f(np, 0);
+        }
+        if let Some(ped) = read_local_ped(base, rvas) {
+            if (loops_ex & LOOP_EX_NO_OPEN_CARRY_PANIC) == 0 {
+                set_ped_config_flag(base, rvas, ped, 7, false);
+            }
+            set_ped_config_flag(base, rvas, ped, 96, false);
+            set_ped_config_flag(base, rvas, ped, 97, false);
+            if (loops & LOOP_NO_WITNESSES) == 0 {
+                set_ped_config_flag(base, rvas, ped, 113, false);
+            }
+        }
+    }
+}
+
+/// Safe `Never Wanted` maintenance step: caps max wanted stars & points at 0, sets police-ignore +
+/// crime-witness suppression flags without spamming `fn_set_wanted_level(0)`, and only zeroes active/
+/// pending stars when `read_live_wanted_level > 0` (preserving world prompts while keeping cap at 0).
+fn apply_never_wanted_step_ex(base: u64, rvas: &RvaTable, tick: u64) {
+    if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NEVER_WANTED) == 0 {
+        teardown_never_wanted_if_needed(base, rvas);
+        return;
+    }
+    if (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_SIX_STAR_LOCK) != 0 {
+        return;
+    }
+    let first_tick = !NEVER_WANTED_WAS_ACTIVE.swap(true, Ordering::AcqRel);
+    let ped = read_local_ped(base, rvas);
+    let ped_changed = ped.is_some_and(|p| LAST_NEVER_WANTED_PED.swap(p, Ordering::Relaxed) != p);
+
+    if first_tick || ped_changed || tick % 15 == 0 {
+        apply_set_max_wanted_cap(base, rvas, 0, first_tick);
+    }
+    if first_tick || ped_changed || tick % 45 == 0 {
+        let np = resolve_local_net_player(base, rvas);
+        if np > 0x10000 && rvas.fn_set_police_ignore_player != 0 {
+            let f: extern "system" fn(u64, u8) = unsafe {
+                std::mem::transmute((base + rvas.fn_set_police_ignore_player) as usize)
+            };
+            f(np, 1);
+        }
+        if let Some(p) = ped {
+            set_ped_config_flag(base, rvas, p, 7, true); // DontInfluenceWantedLevel
+            set_ped_config_flag(base, rvas, p, 96, true); // DontBehaveLikeLaw
+            set_ped_config_flag(base, rvas, p, 97, true); // DisablePoliceInvestigatingBody
+            set_ped_config_flag(base, rvas, p, 113, true); // CantWitnessCrimes
+        }
+    }
+    if let Some(p) = ped
+        && read_live_wanted_level(base, rvas, p) > 0
+    {
+        DIAG_NEVER_WANTED_CLEARS.fetch_add(1, Ordering::Relaxed);
+        zero_wanted_level_preserving_cap(base, rvas, p);
+    }
+}
+
+fn apply_never_wanted_step(base: u64, rvas: &RvaTable) {
+    apply_never_wanted_step_ex(base, rvas, 0);
+}
+
+/// Returns live `(max_wanted_level, max_wanted_points)` globals for 6-star verification telemetry.
+pub fn wanted_points_diag(base: u64, rvas: &RvaTable) -> (u32, u32) {
+    let lvl = if rvas.max_wanted_level != 0 {
+        trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    let pts = if rvas.max_wanted_points != 0 {
+        trainer::safe_read::<u32>((base + rvas.max_wanted_points) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+    (lvl, pts)
+}
+
+/// True 6-Star Wanted Setter: calls native `set_max_wanted_level(6)` (updating BOTH `max_wanted_level`
+/// AND `max_wanted_points = wanted_max_points_cap`!) before `set_wanted_level`, locks 6-star cleanly,
+/// and cleanly clears both `[net_player + 0xb224]` wanted floor and `CWanted` when clearing to 0!
+fn apply_set_wanted_level_6star(base: u64, rvas: &RvaTable, stars: i32) {
+    let clamped = stars.clamp(0, 6);
+    if clamped >= 1 {
+        let cur_loops = LOOP_MASK.load(Ordering::Relaxed);
+        if (cur_loops & LOOP_NEVER_WANTED) != 0 {
+            LOOP_MASK.store(cur_loops & !LOOP_NEVER_WANTED, Ordering::Release);
+            teardown_never_wanted_if_needed(base, rvas);
+        }
+    }
+    let never_or_zombie = (LOOP_MASK.load(Ordering::Relaxed) & LOOP_NEVER_WANTED) != 0
+        || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_ZOMBIE_MODE) != 0;
+    if clamped >= 6 {
+        apply_set_max_wanted_cap(base, rvas, 6, true);
+    } else if clamped == 0 {
+        if never_or_zombie {
+            apply_set_max_wanted_cap(base, rvas, 0, false);
+        } else {
+            apply_set_max_wanted_cap(base, rvas, 5, true);
+        }
+    } else if rvas.max_wanted_level != 0 {
+        let rb = trainer::safe_read::<u32>((base + rvas.max_wanted_level) as usize).unwrap_or(5);
         DIAG_MAX_WANTED_CAP.store(rb, Ordering::Relaxed);
     }
     if let Some(ped) = read_local_ped(base, rvas) {
         let cur_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
         if clamped < 6 {
             LOOP_MASK_EX.store(cur_ex & !LOOP_EX_SIX_STAR_LOCK, Ordering::Release);
-            // Capstone-verified: `[net_player + 0xb224]` is the min-wanted floor â€” zero it on clear!
-            if clamped == 0
-                && rvas.fn_get_ped_net_player != 0
-                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
-            {
-                let get_np: extern "system" fn(u32, u8, u8) -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_get_ped_net_player) as usize) };
-                let np = get_np(ent_id, 0, 0);
-                if np > 0x10000 {
-                    let _ = trainer::safe_write::<u32>((np + 0xb224) as usize, 0);
-                }
-            }
+        } else {
+            LOOP_MASK_EX.store(cur_ex | LOOP_EX_SIX_STAR_LOCK, Ordering::Release);
+        }
+        if clamped == 0 {
+            zero_wanted_level_preserving_cap(base, rvas, ped);
+            return;
         }
         if rvas.fn_set_wanted_level != 0 {
             let f: extern "system" fn(u64, i32, u8, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_set_wanted_level) as usize) };
-            let force_clear = u8::from(clamped == 0);
-            f(ped, clamped, force_clear, 1, 1);
+            f(ped, clamped, 0, 1, 1);
         }
-        // Native `CWanted::Update` uses a 0..5 score table: lock 6-star when requested, and force-zero on 0!
-        if clamped >= 6 {
-            LOOP_MASK_EX.store(cur_ex | LOOP_EX_SIX_STAR_LOCK, Ordering::Release);
-            if rvas.fn_get_wanted_comp_ex != 0
-                && rvas.wanted_level_off != 0
-                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
-            {
-                let get_wc: extern "system" fn(u32) -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
-                let wc = get_wc(ent_id);
-                if wc > 0x10000 {
-                    DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
-                    let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 6);
-                }
-            }
-        } else if clamped == 0 {
-            if rvas.fn_get_wanted_comp_ex != 0
-                && rvas.wanted_level_off != 0
-                && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
-            {
-                let get_wc: extern "system" fn(u32) -> u64 =
-                    unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
-                let wc = get_wc(ent_id);
-                if wc > 0x10000 {
-                    DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
-                    let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 0);
-                    if rvas.wanted_level_off >= 4 {
-                        let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off - 4) as usize, 0);
-                    }
-                }
+        // Native `CWanted::Update` uses a 0..5 score table: stamp 6-star directly when requested.
+        if clamped >= 6
+            && rvas.fn_get_wanted_comp_ex != 0
+            && rvas.wanted_level_off != 0
+            && let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize)
+        {
+            let get_wc: extern "system" fn(u32) -> u64 =
+                unsafe { std::mem::transmute((base + rvas.fn_get_wanted_comp_ex) as usize) };
+            let wc = get_wc(ent_id);
+            if wc > 0x10000 {
+                DIAG_WANTED_COMP.store(wc, Ordering::Relaxed);
+                let _ = trainer::safe_write::<i32>((wc + rvas.wanted_level_off) as usize, 6);
             }
         }
     }
@@ -25398,6 +25679,11 @@ fn disarm_tp_fall_shield(base: u64, rvas: &RvaTable) {
     }
 }
 
+#[inline]
+pub(crate) fn tp_fall_shield_is_calm_dz(dz: f32, super_jump_arc_active: bool) -> bool {
+    !super_jump_arc_active && dz.is_finite() && dz > -0.06 && dz < 0.12
+}
+
 /// Per-tick watchdog for the temporary teleport fall shield: guarantees `DPF_COLLISIONS` is ALWAYS
 /// restored to `false` ~0.25s after landing (15 non-falling ticks), on ped change, or on hard 5.0s cap!
 fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
@@ -25424,9 +25710,12 @@ fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
             && let Some(ent) = read_current_vehicle(base, rvas).or(cur_ped)
             && let Some((_, _, _, live_pos)) = trainer::read_entity_basis_and_pos(ent, rvas)
         {
-            // Count landed ticks whenever the player isn't falling downward fast (works even if
-            // the player starts walking/running uphill or driving immediately after landing!).
-            if live_pos[2] - st.last_z > -0.06 {
+            // Count landed ticks only when settled or moving gently (never while shooting upward
+            // during a Super/Long Jump ascent or falling downward fast!).
+            if tp_fall_shield_is_calm_dz(
+                live_pos[2] - st.last_z,
+                SUPER_JUMP_ARC_START_MS.load(Ordering::Relaxed) != 0,
+            ) {
                 st.calm_ticks = st.calm_ticks.saturating_add(1);
                 if st.calm_ticks >= 15 {
                     expired = true;
@@ -46690,6 +46979,7 @@ mod tests {
 
     #[test]
     fn v310_part2_appearance_strip_unlock_and_wanted_abi() {
+        let _guard = crate::TEST_INPUT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // 1. Exact Appearance12 (12B) & StreamReq24 (24B, lod_mask at +0x12) Win64 ABI layouts
         assert_eq!(std::mem::size_of::<Appearance12>(), 12);
         assert_eq!(std::mem::size_of::<StreamReq24>(), 24);
@@ -46769,6 +47059,104 @@ mod tests {
         assert_eq!(MOCK_MAX_WANTED_CALLED.load(Ordering::Relaxed), 5);
         assert_eq!(MOCK_SET_WANTED_CALLED.load(Ordering::Relaxed), 0);
         assert_eq!(wanted_points_diag(0, &RvaTable::default()), (0, 0));
+
+        // 5. Never Wanted maintains 0 max-stars/points, ignores police, clears pending/settled stars
+        //    without resetting max_wanted_level back to 5, and restores vanilla cleanly when turned OFF.
+        static mut MOCK_WANTED_COMP: [i32; 16] = [0; 16];
+        static mut MOCK_NET_PLAYER: [u32; 0x3000] = [0; 0x3000];
+        static mut MOCK_CFG_FLAGS: [u32; 64] = [0; 64];
+        static mut MOCK_MAX_LVL_MEM: u32 = 5;
+        static mut MOCK_MAX_PTS_MEM: u32 = 1200;
+        static MOCK_POLICE_IGNORE: AtomicU32 = AtomicU32::new(99);
+        extern "system" fn nw_get_wc(_ent: u32) -> u64 {
+            std::ptr::addr_of!(MOCK_WANTED_COMP) as u64
+        }
+        extern "system" fn nw_get_np(_ent: u32, _a: u8, _b: u8) -> u64 {
+            std::ptr::addr_of!(MOCK_NET_PLAYER) as u64
+        }
+        extern "system" fn nw_get_cfg(_ent: u32) -> u64 {
+            std::ptr::addr_of!(MOCK_CFG_FLAGS) as u64
+        }
+        extern "system" fn nw_set_police_ignore(_np: u64, ignore: u8) {
+            MOCK_POLICE_IGNORE.store(u32::from(ignore), Ordering::Relaxed);
+        }
+        extern "system" fn nw_set_max(max_stars: u32) {
+            unsafe {
+                MOCK_MAX_LVL_MEM = max_stars;
+                MOCK_MAX_PTS_MEM = if max_stars == 0 { 0 } else { max_stars * 200 };
+            }
+        }
+        extern "system" fn nw_set_wanted(_ped: u64, stars: i32, _a: u8, _b: u8, _c: u8) {
+            unsafe {
+                MOCK_WANTED_COMP[4] = stars;
+                MOCK_WANTED_COMP[3] = stars;
+            }
+        }
+        let prev_loops = LOOP_MASK.load(Ordering::Relaxed);
+        let prev_ex = LOOP_MASK_EX.load(Ordering::Relaxed);
+        NEVER_WANTED_WAS_ACTIVE.store(false, Ordering::Relaxed);
+        LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
+        LOOP_MASK.store(LOOP_NEVER_WANTED, Ordering::Release);
+        LOOP_MASK_EX.store(0, Ordering::Release);
+        let nw_ped = [0u64; 16];
+        let nw_ped_ptr: u64 = nw_ped.as_ptr() as u64;
+        unsafe {
+            MOCK_MAX_LVL_MEM = 5;
+            MOCK_MAX_PTS_MEM = 1200;
+            MOCK_WANTED_COMP = [0; 16];
+            MOCK_WANTED_COMP[3] = 2; // pending wanted stars at (wanted_level_off - 4)
+            MOCK_NET_PLAYER[0xb224 / 4] = 1; // min-wanted floor
+            MOCK_CFG_FLAGS = [0; 64];
+        }
+        let mut nwr = RvaTable::default();
+        nwr.local_player_ped = (&nw_ped_ptr as *const u64) as u64;
+        nwr.ped_entity_id = 0x10;
+        nwr.wanted_level_off = 16;
+        nwr.max_wanted_level = std::ptr::addr_of!(MOCK_MAX_LVL_MEM) as u64;
+        nwr.max_wanted_points = std::ptr::addr_of!(MOCK_MAX_PTS_MEM) as u64;
+        nwr.ped_config_flags_base = 0;
+        nwr.ped_config_flags_override = 128;
+        nwr.fn_get_wanted_comp_ex = nw_get_wc as *const () as usize as u64;
+        nwr.fn_get_ped_net_player = nw_get_np as *const () as usize as u64;
+        nwr.fn_get_ped_config_flags_comp = nw_get_cfg as *const () as usize as u64;
+        nwr.fn_set_police_ignore_player = nw_set_police_ignore as *const () as usize as u64;
+        nwr.fn_set_max_wanted_level = nw_set_max as *const () as usize as u64;
+        nwr.fn_set_wanted_level = nw_set_wanted as *const () as usize as u64;
+
+        assert_eq!(read_live_wanted_level(0, &nwr, nw_ped_ptr), 2);
+        apply_never_wanted_step(0, &nwr);
+        assert_eq!(read_live_wanted_level(0, &nwr, nw_ped_ptr), 0);
+        assert_eq!(wanted_points_diag(0, &nwr), (0, 0));
+        assert_eq!(MOCK_POLICE_IGNORE.load(Ordering::Relaxed), 1);
+        unsafe {
+            assert_ne!(MOCK_CFG_FLAGS[0] & (1u32 << 7), 0);
+            assert_ne!(MOCK_CFG_FLAGS[3] & (1u32 << (96 - 96)), 0);
+            assert_ne!(MOCK_CFG_FLAGS[3] & (1u32 << (97 - 96)), 0);
+            assert_ne!(MOCK_CFG_FLAGS[3] & (1u32 << (113 - 96)), 0);
+        }
+        // Calling 0-star clear while Never Wanted is active MUST NOT reset max wanted back to 5!
+        apply_set_wanted_level_6star(0, &nwr, 0);
+        assert_eq!(wanted_points_diag(0, &nwr), (0, 0));
+        // Turning off Ignored-by-All while Never Wanted is still ON preserves police suppression!
+        apply_ignored_by_all(0, &nwr, false);
+        assert_eq!(MOCK_POLICE_IGNORE.load(Ordering::Relaxed), 1);
+        unsafe {
+            assert_ne!(MOCK_CFG_FLAGS[0] & (1u32 << 7), 0);
+        }
+        // Toggling Never Wanted OFF cleanly restores max wanted = 5, police_ignore = 0 & PCFs = 0!
+        LOOP_MASK.store(0, Ordering::Release);
+        apply_never_wanted_step(0, &nwr);
+        assert_eq!(wanted_points_diag(0, &nwr), (5, 1000));
+        assert_eq!(MOCK_POLICE_IGNORE.load(Ordering::Relaxed), 0);
+        unsafe {
+            assert_eq!(MOCK_CFG_FLAGS[0] & (1u32 << 7), 0);
+            assert_eq!(MOCK_CFG_FLAGS[3] & (1u32 << (96 - 96)), 0);
+            assert_eq!(MOCK_CFG_FLAGS[3] & (1u32 << (97 - 96)), 0);
+            assert_eq!(MOCK_CFG_FLAGS[3] & (1u32 << (113 - 96)), 0);
+        }
+        LOOP_MASK.store(prev_loops, Ordering::Release);
+        LOOP_MASK_EX.store(prev_ex, Ordering::Release);
+        LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
     }
 
     #[test]
@@ -49255,12 +49643,26 @@ mod tests {
         assert!(!explosive_ammo_should_trigger(false, 0, 0, true, false, 200, 0));
         assert!(!explosive_ammo_should_trigger(true, 11, 12, true, false, 200, 2));
 
-        // 4. Super Jump rising envelope covers 0.0..=0.30s smoothly and exits cleanly afterward.
+        // 4. Super Jump rising envelope covers 0.0..=0.30s smoothly, detects high-FPS takeoffs,
+        //    scales Long Jump speed cleanly across walk/sprint/Super Run, and shields ascent.
         let (dz0, vz0) = super_jump_arc_height(0.0).expect("arc start");
         assert!(dz0 > 0.2 && vz0 >= 18.0);
         let (dz_mid, vz_mid) = super_jump_arc_height(0.15).expect("arc mid");
         assert!(dz_mid > dz0 && vz_mid >= 4.0);
         assert!(super_jump_arc_height(0.31).is_none());
+        assert!(super_jump_est_vz(true, 0.032, 8) >= 3.5);
+        assert!(super_jump_est_vz(true, 0.064, 16) >= 3.5);
+        assert_eq!(super_jump_est_vz(false, 0.5, 16), 0.0);
+        assert_eq!(super_jump_est_vz(true, 0.5, 0), 0.0);
+        assert!(super_jump_est_horiz_speed(true, 0.16, 0.0, 16) >= 9.9);
+        assert_eq!(super_jump_forward_speed(false, false, false), 4.5);
+        assert_eq!(super_jump_forward_speed(true, false, false), 14.5);
+        assert_eq!(super_jump_forward_speed(true, true, false), 22.0);
+        assert_eq!(super_jump_forward_speed(true, false, true), 19.5);
+        assert_eq!(super_jump_forward_speed(true, true, true), 26.0);
+        assert!(!tp_fall_shield_is_calm_dz(0.25, false));
+        assert!(!tp_fall_shield_is_calm_dz(0.01, true));
+        assert!(tp_fall_shield_is_calm_dz(0.01, false));
 
         // 5. Super Run boosts both WASD/XInput motion and DualSense/HID motion fallback.
         assert_eq!(super_run_target_speed(false, true, 0.0), Some(12.0));

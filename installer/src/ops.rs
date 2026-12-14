@@ -644,7 +644,7 @@ where
 
     on_progress(0, 0, "Connecting to GitHub...");
     let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let agent = w(&format!("M0-Mod-Menu-Setup/{}", env!("CARGO_PKG_VERSION")));
+    let agent = w(&format!("M0-Mod-Menu-Larp/{}", env!("CARGO_PKG_VERSION")));
     let session = HandleGuard(unsafe {
         WinHttpOpen(
             agent.as_ptr(),
@@ -975,7 +975,7 @@ where
 
     on_progress(0, FSR_SDK_240_TOTAL_BYTES, "Connecting");
     let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-    let agent = w(&format!("M0-Mod-Menu-Setup/{}", env!("CARGO_PKG_VERSION")));
+    let agent = w(&format!("M0-Mod-Menu-Larp/{}", env!("CARGO_PKG_VERSION")));
     let session = HandleGuard(unsafe {
         WinHttpOpen(
             agent.as_ptr(),
@@ -4577,6 +4577,7 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "powershell.exe"
             | "pwsh.exe"
             | "windowsterminal.exe"
+            | "m0-mod-menu-larp.exe"
             | "m0-mod-menu-setup.exe"
             | "m0-vodka-booster.exe"
             | "m0-mod-menu-standalone.exe"
@@ -5855,7 +5856,7 @@ pub fn inject_dll_into_pid(pid: u32, dll_path: &Path) -> Result<String, String> 
         let err = unsafe { GetLastError() };
         if err == ERROR_ACCESS_DENIED {
             return Err(format!(
-                "Access denied opening PID {pid} — game is running as Administrator. Right-click M0-Mod-Menu-Setup.exe → Run as Administrator."
+                "Access denied opening PID {pid} — game is running as Administrator. Right-click M0-Mod-Menu-Larp.exe → Run as Administrator."
             ));
         }
         if err == 87 {
@@ -6343,6 +6344,7 @@ mod tests {
         assert_eq!(classify_port_exe("gta6_pc.exe"), Some("GTA VI"));
         assert_eq!(classify_port_exe("leonida_client.exe"), Some("GTA VI"));
         assert_eq!(classify_port_exe("notepad.exe"), None);
+        assert!(is_noisy_system_exe("m0-mod-menu-larp.exe"));
         assert!(is_noisy_system_exe("m0-mod-menu-setup.exe"));
         assert!(is_noisy_system_exe("m0-mod-menu-standalone.exe"));
 

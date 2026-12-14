@@ -1,6 +1,6 @@
-//! Shared library powering both `M0-Mod-Menu-Setup.exe` (full DX12 Booster + Trainer Setup)
-//! and `M0-Mod-Menu-Standalone.exe` (universal GTA VI PC port Trainer Injector for Victory,
-//! Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports).
+//! Shared library powering `M0-Mod-Menu-Larp.exe` (full Larp DX12 Booster + Trainer),
+//! `M0-Vodka-Booster.exe` (dedicated VODKA Booster), and `M0-Trainer-Only.exe` (universal
+//! GTA VI PC port Trainer Injector for Victory, Foxhunter, Darner, Vodka, Larp, Clancy & all PC ports).
 
 pub mod app;
 pub mod i18n_setup;

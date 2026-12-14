@@ -38,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target\release\M0-Mod-Menu-Setup.exe dist\M0-Mod-Menu-Setup.exe
+          Copy-Item target\release\M0-Mod-Menu-Larp.exe dist\M0-Mod-Menu-Larp.exe
           Copy-Item target\release\M0-Vodka-Booster.exe dist\M0-Vodka-Booster.exe
           Copy-Item target\release\M0-Trainer-Only.exe dist\M0-Trainer-Only.exe
           Copy-Item target\release\dxgi.dll dist\dxgi.dll

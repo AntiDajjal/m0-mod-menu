@@ -547,6 +547,28 @@ pub enum ItemAction {
     Trainer(crate::trainer_ui::TrainerAction),
 }
 
+impl ItemAction {
+    /// True when an `ItemRight::Value` row acts as an action/badge button rather than
+    /// a Left/Right stepper (so mouse clicks anywhere on the row pass `delta = 0`,
+    /// right-click goes back instead of sending `-1`, and no fake `‹ ... ›` arrows draw).
+    pub fn is_non_stepper_button(&self) -> bool {
+        matches!(
+            self,
+            ItemAction::Trainer(
+                crate::trainer_ui::TrainerAction::SaveTrainerPresetSlot(_)
+                    | crate::trainer_ui::TrainerAction::LoadTrainerPresetSlot(_)
+                    | crate::trainer_ui::TrainerAction::SavedLookAction(_)
+                    | crate::trainer_ui::TrainerAction::ResetAllVanilla
+                    | crate::trainer_ui::TrainerAction::OpenProtagRoster(_)
+                    | crate::trainer_ui::TrainerAction::SelectProtagRosterChar(_, _)
+                    | crate::trainer_ui::TrainerAction::ApplyCustomCharOutfit(_, _)
+                    | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
+                    | crate::trainer_ui::TrainerAction::EquipWardrobePart(_, true)
+            )
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MenuItem {
     pub label: String,
@@ -1308,6 +1330,9 @@ impl BoostMenuState {
         let Some(idx) = self.hit_test_canvas(cx, cy) else {
             return false;
         };
+        if self.items[idx].action.is_non_stepper_button() {
+            return false;
+        }
         let is_adjustable = matches!(
             self.items[idx].right,
             ItemRight::Value(_) | ItemRight::Slider { .. } | ItemRight::Segmented { .. }
@@ -1321,14 +1346,16 @@ impl BoostMenuState {
         if let Some(item) = self.items.get(idx) {
             match item.right {
                 ItemRight::Value(_) | ItemRight::Segmented { .. } => {
+                    if item.action.is_non_stepper_button() {
+                        return 0;
+                    }
                     let right_edge = MENU_X + MENU_W - 16;
                     let left_zone_start = right_edge - 188;
                     let split_mid = right_edge - 94;
                     if matches!(
                         item.action,
                         ItemAction::Trainer(
-                            crate::trainer_ui::TrainerAction::EquipWardrobePart(_, _)
-                                | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
+                            crate::trainer_ui::TrainerAction::EquipWardrobePart(_, false)
                         )
                     ) && cx < left_zone_start
                     {
@@ -1985,7 +2012,7 @@ impl BoostMenuState {
             ItemAction::ToggleDlss5Enabled => {
                 if !self.cfg.dlss5_enabled && neural_engine::resolve_runtime_dir().is_none() {
                     self.push_toast(
-                        "DLSS 5 add-on not installed — open M0-Mod-Menu-Setup.exe and click 'DOWNLOAD DLSS 5' (1-click GitHub download)!",
+                        "DLSS 5 add-on not installed — open M0-Mod-Menu-Larp.exe and click 'DOWNLOAD DLSS 5' (1-click GitHub download)!",
                         false,
                     );
                 } else {
@@ -2961,7 +2988,11 @@ impl BoostMenuState {
             }
             ItemAction::CycleKeptMipsMb => {
                 let d = if delta == 0 { 1 } else { delta };
-                let vals = [0u32, 512, 768, 1024, 1536, 2048];
+                let vals: &[u32] = if !self.hw.is_amd && self.hw.vram_mb >= 14_500 {
+                    &[0, 512, 768, 1024, 1536, 2048, 3072, 4096]
+                } else {
+                    &[0, 512, 768, 1024, 1536, 2048]
+                };
                 let pos = vals
                     .iter()
                     .position(|&v| v == self.cfg.kept_mips_mb)
@@ -4496,9 +4527,9 @@ impl BoostMenuState {
                                 if fsr_st.is_latest_sdk_240() {
                                     "Official AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
                                 } else if fsr_st.is_ready() {
-                                    "Update to FSR 4.1.2 + FG 4.0.2 in M0-Mod-Menu-Setup.exe"
+                                    "Update to FSR 4.1.2 + FG 4.0.2 in M0-Mod-Menu-Larp.exe"
                                 } else {
-                                    "Click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe"
+                                    "Click 'Download FSR 4.1.2' in M0-Mod-Menu-Larp.exe"
                                 },
                                 fsr_st.detail_line(),
                             ),
@@ -4548,7 +4579,7 @@ impl BoostMenuState {
                                 ItemAction::OpenAmdnrPage,
                                 ApplyMode::Action,
                                 "3zwr1/AMD-NR---OptiScaler — Mochi 0.1.1 ACO/HLSL, FSR 4.1.2 Fast, XeFG 6x & Anywhere",
-                                "Opens official AMDNR 0.3.5.8.30 GitHub Releases (or 1-click SHA-256 download in M0-Mod-Menu-Setup.exe -> Settings).",
+                                "Opens official AMDNR 0.3.5.8.30 GitHub Releases (or 1-click SHA-256 download in M0-Mod-Menu-Larp.exe -> Settings).",
                             ),
                             MenuItem::action_btn(
                                 "Open AMDLSS5 Releases (RX 9000/7000)",
@@ -4701,7 +4732,7 @@ impl BoostMenuState {
                             ItemAction::OpenFsrSdkPage,
                             ApplyMode::Action,
                             "Official MIT AMD FSR 4.1.2 + FSR 3.1.6 + FG 4.0.2 release",
-                            "Or click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe for 1-click SHA-256 verified install.",
+                            "Or click 'Download FSR 4.1.2' in M0-Mod-Menu-Larp.exe for 1-click SHA-256 verified install.",
                         ),
                         MenuItem::divider("SYSTEM RESET"),
                         MenuItem::action_btn(
@@ -4807,7 +4838,7 @@ impl BoostMenuState {
                         )
                     }
                 } else {
-                    "Click 'DOWNLOAD DLSS 5' in M0-Mod-Menu-Setup.exe to auto-download & install into Larp\\M0ModMenu\\neural\\ (built-in Neural Clarity works without it).".to_owned()
+                    "Click 'DOWNLOAD DLSS 5' in M0-Mod-Menu-Larp.exe to auto-download & install into Larp\\M0ModMenu\\neural\\ (built-in Neural Clarity works without it).".to_owned()
                 };
                 let frac_of_u32 = |val: u32, vals: &[u32]| -> f32 {
                     let pos = vals.iter().position(|&v| v == val).unwrap_or(0);
@@ -5799,10 +5830,16 @@ impl BoostMenuState {
                         ApplyMode::SyncSettings,
                         if hw.is_amd {
                             "AMD RDNA safe cap prevents 15-min VRAM eviction crashes"
+                        } else if hw.vram_mb >= 14_500 {
+                            "Auto on 16 GB; 2048-4096 MiB caches more mipmaps"
                         } else {
                             "Auto on 16 GB; 512 MiB relieves 8-12 GB pressure"
                         },
-                        "Caps cached texture mip-level store (v1.1.9+).",
+                        if !hw.is_amd && hw.vram_mb >= 14_500 {
+                            "Caps cached texture mip-level store (up to 4096 MiB)."
+                        } else {
+                            "Caps cached texture mip-level store (v1.1.9+)."
+                        },
                     ),
                     MenuItem::value(
                         "RT Positions Pool",
@@ -6421,7 +6458,7 @@ impl BoostMenuState {
                     ItemAction::CycleTrainerHotkey,
                     ApplyMode::LiveInstant,
                     "Default: F4 (opens Built-In GTA VI Trainer directly)",
-                    "Also configurable in M0-Mod-Menu-Setup.exe before launching.",
+                    "Also configurable in M0-Mod-Menu-Larp.exe before launching.",
                 ),
                 MenuItem::value(
                     "Waypoint TP Hotkey",
@@ -6585,7 +6622,7 @@ impl BoostMenuState {
                             if fsr_st.is_latest_sdk_240() {
                                 "AMD FidelityFX SDK v2.4.0 (FSR 4.1.2 + FG 4.0.2)"
                             } else {
-                                "Install/update FSR 4.1.2 via M0-Mod-Menu-Setup.exe"
+                                "Install/update FSR 4.1.2 via M0-Mod-Menu-Larp.exe"
                             },
                             format!("{} | {}", fsr_st.detail_line(), amd_nr.display_name()),
                         )
@@ -6708,7 +6745,7 @@ impl BoostMenuState {
                     ItemAction::OpenReleasePage,
                     ApplyMode::Action,
                     "Opens M0 Mod Menu downloads in your browser",
-                    "Download the latest M0-Mod-Menu-Setup.exe with 1 click.",
+                    "Download the latest M0-Mod-Menu-Larp.exe with 1 click.",
                 ));
                 rows.push(MenuItem::action_btn(
                     "Support Creator — Moiz Chouhan",
@@ -6723,7 +6760,7 @@ impl BoostMenuState {
                         ItemAction::OpenFsrSdkPage,
                         ApplyMode::Action,
                         "Official MIT FSR 4.1.2 + FSR-FG 4.0.2 GitHub page",
-                        "Opens GPUOpen FidelityFX SDK v2.4.0 (or install with 1 click in M0-Mod-Menu-Setup.exe).",
+                        "Opens GPUOpen FidelityFX SDK v2.4.0 (or install with 1 click in M0-Mod-Menu-Larp.exe).",
                     ));
                 } else {
                     rows.push(MenuItem::action_btn(
@@ -8669,5 +8706,184 @@ mod tests {
             .items
             .iter()
             .any(|i| i.action == ItemAction::ApplyPreset(SmartPreset::Dlss5Neural)));
+    }
+
+    #[test]
+    fn kept_mips_mb_cycles_up_to_3072_and_4096() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_050,
+        });
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.kept_mips_mb = 2048;
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.submenu = SubmenuId::VramManager;
+        menu.rebuild_items();
+        let idx = menu
+            .items
+            .iter()
+            .position(|i| i.action == ItemAction::CycleKeptMipsMb)
+            .expect("CycleKeptMipsMb missing");
+        menu.cursor = idx;
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.kept_mips_mb, 3072);
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.kept_mips_mb, 4096);
+        let _ = menu.activate(1);
+        assert_eq!(menu.cfg.kept_mips_mb, 0);
+
+        // 8 GB NVIDIA & AMD RDNA cards stay capped at 2048 MiB.
+        for (name, vid, did, vram) in [
+            ("NVIDIA GeForce RTX 4060", 0x10DEu32, 0x2882u32, 8_192u32),
+            ("AMD Radeon RX 9070 XT", 0x1002u32, 0x7550u32, 16_384u32),
+        ] {
+            let mut hw_cap = HardwareProfile::default();
+            hw_cap.update_gpu_full(crate::config::DxgiGpuInfo {
+                name: name.into(),
+                vendor_id: vid,
+                device_id: did,
+                vram_mb: vram,
+            });
+            let mut cfg_cap = BoostConfig::for_hardware(&hw_cap);
+            cfg_cap.kept_mips_mb = 2048;
+            let mut menu_cap = BoostMenuState::new(cfg_cap, hw_cap);
+            menu_cap.submenu = SubmenuId::VramManager;
+            menu_cap.rebuild_items();
+            let idx_cap = menu_cap
+                .items
+                .iter()
+                .position(|i| i.action == ItemAction::CycleKeptMipsMb)
+                .expect("CycleKeptMipsMb missing");
+            menu_cap.cursor = idx_cap;
+            let _ = menu_cap.activate(1);
+            assert_eq!(menu_cap.cfg.kept_mips_mb, 0, "{name} must wrap at 2048 MiB");
+        }
+    }
+
+    #[test]
+    fn trainer_preset_mouse_clicks_save_load_and_protect_autoload() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::trainer_ui::TrainerAction;
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+
+        let prev_dir = eng::config::resolve_stuff_dir();
+        let dir = std::env::temp_dir().join("m0_trainer_preset_mouse_click_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        eng::config::set_stuff_dir(dir.clone());
+        eng::protag_swap::init(&dir);
+        eng::reset_all_to_vanilla();
+        for s in 1..=eng::presets::TRAINER_PRESET_SLOTS as u8 {
+            let _ = eng::delete_trainer_preset_slot(s);
+        }
+        let _ = eng::set_trainer_autoload_slot(0);
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        // Enable a toggle and navigate to Trainer Presets.
+        eng::set_loop(hook::LOOP_PLAYER_GOD, true);
+        eng::set_loop(hook::LOOP_INF_AMMO, true);
+        menu.submenu = SubmenuId::TrainerPresets;
+        menu.rebuild_items();
+
+        let right_edge = MENU_X + MENU_W - 16;
+        let test_xs = [MENU_X + 60, right_edge - 150, right_edge - 20];
+
+        // 1. Clicking anywhere on Save Current Settings -> Slot #2 must return delta = 0,
+        //    write slot_2.json, and auto-arm Auto-Load Slot #2 when Auto-Load was OFF (0).
+        let save2_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::SaveTrainerPresetSlot(2)))
+            .expect("SaveTrainerPresetSlot(2) row missing");
+        for cx in test_xs {
+            assert_eq!(menu.hit_test_value_click_delta(cx, save2_idx), 0);
+            assert!(menu.items[save2_idx].action.is_non_stepper_button());
+        }
+        menu.cursor = save2_idx;
+        let d = menu.hit_test_value_click_delta(right_edge - 150, save2_idx);
+        let _ = menu.activate(d);
+        let saved2 = eng::load_trainer_preset_slot(2).expect("mouse click must persist slot_2.json");
+        assert!(saved2.active_toggle_count() >= 2);
+        assert_eq!(
+            eng::trainer_autoload_slot(),
+            2,
+            "first SaveTrainerPresetSlot with active toggles must arm autoload"
+        );
+
+        // 2. Clicking the left half of Load Preset Slot #2 badge must return delta = 0 (Load),
+        //    NOT delete slot_2.json or clear autoload.json!
+        eng::reset_all_to_vanilla();
+        assert!(!eng::is_loop(hook::LOOP_PLAYER_GOD));
+        // Re-save slot 2 with the captured preset since reset_all_to_vanilla cleared autoload=0;
+        // re-enable autoload=2 to simulate user launching and loading.
+        let _ = eng::save_trainer_preset_slot(2, &saved2);
+        let _ = eng::set_trainer_autoload_slot(2);
+        menu.rebuild_items();
+        let load2_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::LoadTrainerPresetSlot(2)))
+            .expect("LoadTrainerPresetSlot(2) row missing");
+        for cx in test_xs {
+            assert_eq!(menu.hit_test_value_click_delta(cx, load2_idx), 0);
+        }
+        menu.cursor = load2_idx;
+        let d_left_badge = menu.hit_test_value_click_delta(right_edge - 150, load2_idx);
+        let _ = menu.activate(d_left_badge);
+        assert!(
+            eng::is_loop(hook::LOOP_PLAYER_GOD),
+            "left-side mouse click on Load Preset Slot #2 must load toggles"
+        );
+        assert!(eng::load_trainer_preset_slot(2).is_some());
+        assert_eq!(eng::trainer_autoload_slot(), 2);
+
+        // 3. Explicit keyboard Left (delta = -1) requires 2 presses to delete:
+        //    1st press warns & preserves slot, 2nd press within confirm window deletes.
+        let _ = menu.activate(-1);
+        assert!(
+            eng::load_trainer_preset_slot(2).is_some(),
+            "single accidental Left tap must not wipe preset slot"
+        );
+        let _ = menu.activate(-1);
+        assert!(
+            eng::load_trainer_preset_slot(2).is_none(),
+            "second Left press must delete preset slot"
+        );
+        assert_eq!(eng::trainer_autoload_slot(), 0);
+
+        // 4. TrainerHome ResetAllVanilla, ProtagSwap OpenProtagRoster, etc. all return mouse delta = 0.
+        eng::set_loop(hook::LOOP_PLAYER_GOD, true);
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+        let reset_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::ResetAllVanilla))
+            .expect("TrainerHome ResetAllVanilla missing");
+        assert_eq!(menu.hit_test_value_click_delta(right_edge - 150, reset_idx), 0);
+        menu.cursor = reset_idx;
+        let _ = menu.activate(menu.hit_test_value_click_delta(right_edge - 150, reset_idx));
+        assert!(!eng::is_loop(hook::LOOP_PLAYER_GOD));
+
+        menu.submenu = SubmenuId::TrainerProtagSwap;
+        menu.rebuild_items();
+        let roster_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::Trainer(TrainerAction::OpenProtagRoster(0)))
+            .expect("OpenProtagRoster(0) missing");
+        assert_eq!(menu.hit_test_value_click_delta(right_edge - 20, roster_idx), 0);
+
+        eng::reset_all_to_vanilla();
+        eng::config::set_stuff_dir(prev_dir);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

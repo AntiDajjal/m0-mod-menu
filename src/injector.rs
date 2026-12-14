@@ -43,6 +43,7 @@ pub fn is_launcher_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
     lower.contains("launcher")
         || lower.starts_with("m0-vodka-booster")
+        || lower.starts_with("m0-mod-menu-larp")
         || lower.starts_with("m0-mod-menu-setup")
         || lower.starts_with("m0-trainer-only")
 }

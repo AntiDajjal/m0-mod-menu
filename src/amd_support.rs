@@ -249,7 +249,7 @@ impl FsrRuntimeStatus {
 
     pub fn detail_line(&self) -> String {
         if !self.is_ready() {
-            return "No amd_fidelityfx_loader_dx12.dll + upscaler in Larp\\bin\\fsr\\ — click 'Download FSR 4.1.2' in M0-Mod-Menu-Setup.exe (MIT AMD SDK 2.4.0).".to_owned();
+            return "No amd_fidelityfx_loader_dx12.dll + upscaler in Larp\\bin\\fsr\\ — click 'Download FSR 4.1.2' in M0-Mod-Menu-Larp.exe (MIT AMD SDK 2.4.0).".to_owned();
         }
         let up = self
             .upscaler_ver

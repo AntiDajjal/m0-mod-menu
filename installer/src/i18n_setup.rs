@@ -1,4 +1,4 @@
-//! Live UI localization (English, Turkish, Simplified Chinese) for `M0-Mod-Menu-Setup.exe`.
+//! Live UI localization (English, Turkish, Simplified Chinese) for `M0-Mod-Menu-Larp.exe`.
 //!
 //! Switching language in Setup → Settings (or via `--lang tr|zh|en` / `M0Config.ini`)
 //! immediately updates every tab, button, card, preset, download dock, activity drawer,
@@ -630,8 +630,8 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)" => {
             "HERHANGİ BİR GTA VI PC PORTU BEKLENİYOR  (TARA)"
         }
-        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe" => {
-            "Sadece Trainer — Larp Booster ve AMDNR / DLSS 5 için M0-Mod-Menu-Setup.exe kullanın"
+        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Larp.exe" => {
+            "Sadece Trainer — Larp Booster ve AMDNR / DLSS 5 için M0-Mod-Menu-Larp.exe kullanın"
         }
         "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
             "Darner, Victory, Foxhunter, Vodka, Larp, Clancy ve tüm PC portlarında çalışır. dxgi.dll'ye dokunmaz."
@@ -1054,8 +1054,8 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "WAITING FOR ANY GTA VI PC PORT  (CLICK TO SCAN)" => {
             "等待任意 GTA VI PC 端口启动  (点击扫描)"
         }
-        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Setup.exe" => {
-            "纯修改器版 — 如需 Larp 性能优化与 AMDNR / DLSS 5 中心，请用 M0-Mod-Menu-Setup.exe"
+        "Trainer-Only (All Ports) — Want Larp Booster & AMDNR / DLSS 5 Hub? Use M0-Mod-Menu-Larp.exe" => {
+            "纯修改器版 — 如需 Larp 性能优化与 AMDNR / DLSS 5 中心，请用 M0-Mod-Menu-Larp.exe"
         }
         "Works on Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports. Zero dxgi.dll edits." => {
             "全面兼容 Darner、Victory、Foxhunter、Vodka、Larp、Clancy 及所有 PC 端口，零 dxgi.dll 修改。"

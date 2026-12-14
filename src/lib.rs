@@ -906,15 +906,20 @@ pub fn on_canvas_mouse_click(cx: i32, cy: i32, is_right: bool) -> bool {
         } else if let Some(idx) = rt.menu.hit_test_canvas(cx, cy) {
             rt.menu.cursor = idx;
             let io = if is_right {
-                match rt.menu.items[idx].right {
-                    menu::ItemRight::Value(_)
-                    | menu::ItemRight::Slider { .. }
-                    | menu::ItemRight::Segmented { .. } => rt.menu.activate(-1),
-                    menu::ItemRight::Toggle(_) => rt.menu.activate(0),
-                    _ => {
-                        rt.menu.go_back();
-                        DeferredIo::None
-                    }
+                if !rt.menu.items[idx].action.is_non_stepper_button()
+                    && matches!(
+                        rt.menu.items[idx].right,
+                        menu::ItemRight::Value(_)
+                            | menu::ItemRight::Slider { .. }
+                            | menu::ItemRight::Segmented { .. }
+                    )
+                {
+                    rt.menu.activate(-1)
+                } else if matches!(rt.menu.items[idx].right, menu::ItemRight::Toggle(_)) {
+                    rt.menu.activate(0)
+                } else {
+                    rt.menu.go_back();
+                    DeferredIo::None
                 }
             } else {
                 let delta = rt.menu.hit_test_value_click_delta(cx, idx);
@@ -957,7 +962,7 @@ pub fn on_dxgi_early_init(dll_dir: Option<PathBuf>) {
 /// AMDNR / OptiScaler coexistence on Larp, OR live-injected into Darner / Victory / Foxhunter /
 /// Vodka / Clancy / Larp via `M0-Trainer-Only.exe`).
 ///
-/// - On **Larp (`larp.exe`)** with `mod_menu_only = false` (installed by `M0-Mod-Menu-Setup.exe`
+/// - On **Larp (`larp.exe`)** with `mod_menu_only = false` (installed by `M0-Mod-Menu-Larp.exe`
 ///   alongside AMDNR / OptiScaler): keeps the **FULL Booster + AMD Hub + Picture Settings + HUD +
 ///   Trainer** active with zero `bin\dxgi.dll` conflict!
 /// - On **all other PC ports** (Darner, Victory, Foxhunter, Vodka, Clancy) or when `mod_menu_only`
@@ -1857,6 +1862,7 @@ fn input_poll_loop() {
                 let slot = m0_trainer_engine::trainer_autoload_slot();
                 if (1..=m0_trainer_engine::presets::TRAINER_PRESET_SLOTS as u8).contains(&slot) {
                     trainer_autoload_done = true;
+                    let stuff_dir = m0_trainer_engine::config::resolve_stuff_dir();
                     if let Some(preset) = m0_trainer_engine::load_trainer_preset_slot(slot)
                         && preset.active_toggle_count() > 0
                     {
@@ -1872,6 +1878,15 @@ fn input_poll_loop() {
                         rt.menu.rebuild_items();
                         rt.menu.dirty_ui = true;
                         sync_mirrors(&rt.menu);
+                        config::append_boost_log(&format!(
+                            "Trainer Auto-Load: applied Preset Slot #{slot} ({active} option(s) ON) from {}",
+                            stuff_dir.join("Presets").display()
+                        ));
+                    } else {
+                        config::append_boost_log(&format!(
+                            "Trainer Auto-Load: skipped Slot #{slot} (missing/empty preset in {})",
+                            stuff_dir.join("Presets").display()
+                        ));
                     }
                 }
             }
