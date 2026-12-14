@@ -4273,8 +4273,8 @@ pub fn vodka_direct_launch_env(
                 envs.push(("LARP_REFLEX2", "1".into()));
                 envs.push(("LARP_LATEWARP", "1".into()));
                 if !m0_cfg.reflex2_allow_fg {
+                    // Leave `LARP_FRAME_GENERATION` unset so F10 stays live-editable (`settings.ini` sets off).
                     envs.push(("LARP_MFG_UNLOCKER", "0".into()));
-                    envs.push(("LARP_FRAME_GENERATION", "off".into()));
                 } else if m0_cfg.mfg_unlocker
                     && hw.gpu_arch != m0_mod_menu::config::GpuArch::NvidiaBlackwell
                 {
@@ -4301,7 +4301,6 @@ pub fn vodka_direct_launch_env(
         }
         if dlss5_fg_active && !reflex2_on {
             envs.push(("LARP_MFG_UNLOCKER", "0".into()));
-            envs.push(("LARP_FRAME_GENERATION", "off".into()));
         }
     }
     if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
@@ -7178,6 +7177,57 @@ mod tests {
         // With actual OptiScaler.dll present, detection MUST still activate cleanly!
         std::fs::write(tmp.join("OptiScaler.dll"), b"MZ...OptiScaler.dll...").unwrap();
         assert!(detect_optiscaler_in_vodka(&tmp).is_some());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vodka_direct_launch_env_never_locks_f10_frame_generation() {
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_050,
+        });
+        let tmp = std::env::temp_dir().join(format!("m0_direct_env_fg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("M0ModMenu")).unwrap();
+        std::fs::write(tmp.join("vodka.exe"), b"MZ").unwrap();
+        let ini_path = tmp.join("M0ModMenu").join("M0Config.ini");
+
+        // 1. Reflex 2 (`reflex2_allow_fg = false`)
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.reflex_mode = m0_mod_menu::config::ReflexMode::Reflex2FrameWarp;
+        cfg.reflex2_allow_fg = false;
+        cfg.dlss5_enabled = false;
+        cfg.save(&ini_path).unwrap();
+        let r2_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
+        assert!(
+            !r2_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
+            "Reflex 2 must not lock F10 Frame Generation via env: {r2_env:?}"
+        );
+
+        // 2. DLSS 5 FG (`dlss5_enabled = true`, `dlss5_fg_mult = 2`)
+        cfg.reflex_mode = m0_mod_menu::config::ReflexMode::Reflex1;
+        cfg.dlss5_enabled = true;
+        cfg.dlss5_fg_mult = 2;
+        cfg.save(&ini_path).unwrap();
+        let dlss5_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
+        assert!(
+            !dlss5_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
+            "DLSS 5 FG must not lock F10 Frame Generation via env: {dlss5_env:?}"
+        );
+
+        // 3. Reflex 1 + DLSS 5 OFF
+        cfg.dlss5_enabled = false;
+        cfg.dlss5_fg_mult = 0;
+        cfg.save(&ini_path).unwrap();
+        let clean_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
+        assert!(
+            !clean_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
+            "Stock Reflex 1 must not lock F10 Frame Generation via env: {clean_env:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

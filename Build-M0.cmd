@@ -18,7 +18,7 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v2.0.4 - Building Core DLL, Larp Setup, VODKA Booster, and Trainer
+echo  M0 Mod Menu v2.0.5 - Building Core DLL, Larp Setup, VODKA Booster, and Trainer
 echo ============================================================================
 echo.
 
