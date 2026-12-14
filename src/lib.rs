@@ -41,6 +41,7 @@ struct Runtime {
     last_hud_redraw: Instant,
     last_frame_at: Instant,
     cached_preview_bg: Vec<u32>,
+    gpu_has_overlay_pixels: bool,
 }
 
 static RUNTIME: OnceLock<Mutex<Runtime>> = OnceLock::new();
@@ -314,6 +315,7 @@ fn runtime() -> &'static Mutex<Runtime> {
             last_hud_redraw: Instant::now() - Duration::from_secs(1),
             last_frame_at: Instant::now(),
             cached_preview_bg: Vec::new(),
+            gpu_has_overlay_pixels: false,
         })
     })
 }
@@ -324,6 +326,9 @@ fn sync_mirrors(menu: &BoostMenuState) {
         if was_open && !menu.open {
             // 300 ms release latch so releasing Backspace/Esc/Arrows after closing never bleeds!
             CLOSE_LATCH_UNTIL_MS.store(mono_ms().saturating_add(300), Ordering::Relaxed);
+            // Arm ANIMATING_MIRROR immediately so the closing fade & GPU texture clear run right away
+            // even when HUD/toasts are off and the menu had already settled idle at open_t = 1.0!
+            ANIMATING_MIRROR.store(true, Ordering::Release);
         }
         wake_window_loop();
     }
@@ -1164,12 +1169,12 @@ pub fn record_present_overlay(
 
     let menu_visible = rt.renderer.is_menu_visible(&rt.menu);
     let animating = rt.renderer.is_animating();
-    ANIMATING_MIRROR.store(animating || (menu_visible && !rt.menu.open), Ordering::Release);
 
     let chaos_hud = m0_trainer_engine::chaos_hud_active();
     let hud_on = rt.menu.cfg.hud_enabled && !rt.menu.cfg.mod_menu_only;
     let want_draw = menu_visible || hud_on || rt.menu.toast.is_some() || chaos_hud;
-    if !want_draw {
+    if !want_draw && !rt.gpu_has_overlay_pixels {
+        ANIMATING_MIRROR.store(false, Ordering::Release);
         return false;
     }
 
@@ -1179,21 +1184,20 @@ pub fn record_present_overlay(
     let live_pulse_tick = rt.menu.open
         && rt.menu.cfg.show_impact_card
         && rt.last_hud_redraw.elapsed() >= Duration::from_millis(50);
-    let dirty = if rt.menu.dirty_ui || animating || hud_tick || live_pulse_tick {
+    let dirty = if !want_draw || rt.menu.dirty_ui || animating || hud_tick || live_pulse_tick {
         rt.menu.dirty_ui = false;
         if hud_tick || live_pulse_tick {
             rt.last_hud_redraw = now;
         }
         let Runtime { menu, renderer, .. } = &mut *rt;
         let d = renderer.render_animated(menu, dt);
-        ANIMATING_MIRROR.store(
-            renderer.is_animating() || (renderer.is_menu_visible(menu) && !menu.open),
-            Ordering::Release,
-        );
         Some(d)
     } else {
         None
     };
+    let still_anim =
+        rt.renderer.is_animating() || (rt.renderer.is_menu_visible(&rt.menu) && !rt.menu.open);
+    ANIMATING_MIRROR.store(still_anim, Ordering::Release);
 
     let ui_scale = rt.menu.cfg.ui_scale;
     let (drew, map_w, map_h) = upload.record_upload_and_draw(
@@ -1206,6 +1210,7 @@ pub fn record_present_overlay(
         ui_scale,
         slot,
     );
+    rt.gpu_has_overlay_pixels = !rt.renderer.active_regions().is_empty();
     OVERLAY_MAP_W_X100.store((map_w * 100.0).round().clamp(64_000.0, 1_000_000.0) as u32, Ordering::Relaxed);
     OVERLAY_MAP_H_X100.store((map_h * 100.0).round().clamp(36_000.0, 1_000_000.0) as u32, Ordering::Relaxed);
     drew
@@ -2233,6 +2238,8 @@ fn input_poll_loop() {
 mod lib_tests {
     use super::*;
 
+    static TEST_MIRROR_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn xinput_to_gameinput_maps_all_14_buttons_without_b_to_r3_collision() {
         assert_eq!(xinput_to_gameinput_buttons(0), 0);
@@ -2288,6 +2295,7 @@ mod lib_tests {
 
     #[test]
     fn should_block_game_vk_isolates_arrows_phone_tabs_and_mouse_when_open() {
+        let _guard = TEST_MIRROR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev_open = MENU_OPEN_MIRROR.load(Ordering::Acquire);
         let prev_latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
 
@@ -2369,5 +2377,51 @@ mod lib_tests {
         assert!(msg.contains("Num 0"), "toast should name new key: {msg}");
         // Re-applying identical disk config is a no-op.
         assert!(!sync_hotkeys_from_disk_cfg(&mut menu, &disk));
+    }
+
+    #[test]
+    fn closing_settled_menu_arms_animating_mirror_so_has_overlay_to_draw_stays_true() {
+        let _guard = TEST_MIRROR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_open = MENU_OPEN_MIRROR.load(Ordering::Acquire);
+        let prev_anim = ANIMATING_MIRROR.load(Ordering::Acquire);
+        let prev_hud = HUD_ENABLED_MIRROR.load(Ordering::Acquire);
+        let prev_toast = TOAST_ACTIVE_MIRROR.load(Ordering::Acquire);
+        let prev_mod_only = MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed);
+        let prev_latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+        let prev_cam = CAMERA_MOTION_X1000.load(Ordering::Relaxed);
+        let prev_clarity = NEURAL_CLARITY_MIRROR.load(Ordering::Relaxed);
+
+        let hw = config::HardwareProfile::default();
+        let mut cfg = config::BoostConfig::for_hardware(&hw);
+        cfg.hud_enabled = false;
+        cfg.auto_open_banner_toast = false;
+        let mut menu = menu::BoostMenuState::new(cfg, hw);
+        menu.toast = None;
+
+        // Simulate idle open menu (open_t settled at 1.0, ANIMATING_MIRROR = false).
+        MENU_OPEN_MIRROR.store(false, Ordering::Release);
+        ANIMATING_MIRROR.store(false, Ordering::Release);
+        CAMERA_MOTION_X1000.store(0, Ordering::Relaxed);
+        NEURAL_CLARITY_MIRROR.store(0, Ordering::Relaxed);
+        menu.open = true;
+        sync_mirrors(&menu);
+        assert!(has_overlay_to_draw());
+        ANIMATING_MIRROR.store(false, Ordering::Release);
+
+        // Closing idle menu MUST arm ANIMATING_MIRROR immediately so the closing fade & GPU
+        // clear run on the very next Present instead of resurrecting later when camera pans.
+        menu.open = false;
+        sync_mirrors(&menu);
+        assert!(ANIMATING_MIRROR.load(Ordering::Acquire));
+        assert!(has_overlay_to_draw());
+
+        MENU_OPEN_MIRROR.store(prev_open, Ordering::Release);
+        ANIMATING_MIRROR.store(prev_anim, Ordering::Release);
+        HUD_ENABLED_MIRROR.store(prev_hud, Ordering::Release);
+        TOAST_ACTIVE_MIRROR.store(prev_toast, Ordering::Release);
+        MOD_MENU_ONLY_MIRROR.store(prev_mod_only, Ordering::Relaxed);
+        CLOSE_LATCH_UNTIL_MS.store(prev_latch, Ordering::Relaxed);
+        CAMERA_MOTION_X1000.store(prev_cam, Ordering::Relaxed);
+        NEURAL_CLARITY_MIRROR.store(prev_clarity, Ordering::Relaxed);
     }
 }

@@ -294,6 +294,16 @@ impl OverlayUploadState {
             dirty.filter(|d| !d.is_empty())
         };
 
+        if upload_box.is_none() && regions.is_empty() {
+            let back_desc = unsafe { back.GetDesc() };
+            let layout = d3d12_quad::compute_overlay_layout(
+                back_desc.Width as u32,
+                back_desc.Height,
+                scale_mode,
+            );
+            return (false, layout.canvas_map_w, layout.canvas_map_h);
+        }
+
         if let Some(d) = upload_box {
             let slot = slot % UPLOAD_SLOTS;
 
@@ -367,6 +377,17 @@ impl OverlayUploadState {
                     self.pending_first_init = true;
                 }
             }
+        }
+
+        if regions.is_empty() {
+            let back_desc = unsafe { back.GetDesc() };
+            let layout = d3d12_quad::compute_overlay_layout(
+                back_desc.Width as u32,
+                back_desc.Height,
+                scale_mode,
+            );
+            // Submit the clearing `CopyTextureRegion` without blitting a fullscreen quad onto `back`.
+            return (upload_box.is_some(), layout.canvas_map_w, layout.canvas_map_h);
         }
 
         d3d12_quad::record_overlay_quads(

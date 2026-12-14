@@ -215,6 +215,18 @@ impl OverlayAnimator {
         moved |= self.dlss5_subtab.step(dt);
         moved |= self.inspector_fade.step(dt);
 
+        if !state.open && self.open_t.cur <= 0.015 && !self.open_t.is_settled() {
+            // Once the closing fade crosses the visibility cutoff (0.015), snap remaining
+            // close channels to settled so `is_animating()` never stays stuck `true` when HUD is off.
+            self.open_t.snap(0.0);
+            self.cursor_slot.snap(target_slot);
+            self.mode_tab
+                .snap(if state.submenu.is_trainer() { 1.0 } else { 0.0 });
+            self.dlss5_subtab.snap(state.dlss5_tab as f32);
+            self.inspector_fade.snap(1.0);
+            moved = true;
+        }
+
         for (s, idx) in (start..end).enumerate().take(MAX_VISIBLE_ROWS) {
             match &state.items[idx].right {
                 ItemRight::Toggle(on) => {
@@ -287,5 +299,29 @@ mod tests {
             "60Hz={v60}, 144Hz={v144}, 300Hz={v300}"
         );
         assert!(v300 > 0.90 && v300 <= 1.0);
+    }
+
+    #[test]
+    fn closing_fade_snaps_settled_at_visibility_cutoff_so_animating_never_sticks() {
+        let hw = crate::config::HardwareProfile::default();
+        let mut cfg = crate::config::BoostConfig::for_hardware(&hw);
+        cfg.hud_enabled = false;
+        cfg.auto_open_banner_toast = false;
+        let mut menu = BoostMenuState::new(cfg, hw);
+        let mut anim = OverlayAnimator::new();
+
+        menu.toggle_open();
+        anim.snap_to(&menu);
+        assert!(anim.is_visible(menu.open));
+        assert!(!anim.is_animating());
+
+        menu.toggle_open();
+        // Advance 16ms steps until `open_t` crosses 0.015 (~140-250ms); animator must settle cleanly.
+        for _ in 0..30 {
+            let _ = anim.step(&menu, 0.016);
+        }
+        assert!(!anim.is_visible(menu.open));
+        assert!(!anim.is_animating());
+        assert_eq!(anim.open_t.cur, 0.0);
     }
 }

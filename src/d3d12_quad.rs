@@ -1089,7 +1089,11 @@ pub fn record_overlay_quads(
         let bw_i = back_desc.Width as i32;
         let bh_i = back_desc.Height as i32;
 
-        if layout.is_identity_fullscreen || regions.is_empty() {
+        if regions.is_empty() {
+            return (false, layout.canvas_map_w, layout.canvas_map_h);
+        }
+
+        if layout.is_identity_fullscreen {
             let full_uv: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
             let vp = D3D12_VIEWPORT {
                 TopLeftX: 0.0,

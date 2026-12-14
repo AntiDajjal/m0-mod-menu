@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,0,5,0
-PRODUCTVERSION 2,0,5,0
+FILEVERSION 2,0,6,0
+PRODUCTVERSION 2,0,6,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
       VALUE "FileDescription", "M0 VODKA Booster — Auto-Tuning DX12 Booster, Live Picture Studio & Trainer for VODKA (skuza-oss/vodka)"
-      VALUE "FileVersion", "2.0.5.0"
+      VALUE "FileVersion", "2.0.6.0"
       VALUE "InternalName", "M0-Vodka-Booster"
       VALUE "OriginalFilename", "M0-Vodka-Booster.exe"
       VALUE "ProductName", "M0 VODKA Booster"
-      VALUE "ProductVersion", "2.0.5"
+      VALUE "ProductVersion", "2.0.6"
     END
   END
   BLOCK "VarFileInfo"
