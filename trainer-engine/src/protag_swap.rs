@@ -1052,6 +1052,43 @@ fn build_healed_look_pieces(
     merged
 }
 
+#[inline]
+fn is_residual_fursuit_piece(cat_opt: Option<u32>, item_hash: u32) -> bool {
+    KNOWN_FURVERTS_ITEMS.contains(&item_hash)
+        || matches!(
+            cat_opt,
+            Some(crate::wardrobe::CAT_COSTUME | COSTUME_FULL_CAT)
+        )
+}
+
+/// Filters leftover Kids Edition / Furverts fursuit items (such as `Apex Lioness Fursuit Head`
+/// `0xf253_ef95` or `costumeanimal_mr1_004`) out of a cold-loaded savegame outfit on an unswapped
+/// protagonist so `auto-heal` never grafts Lucia/Jason's human face inside a stale Lioness mask.
+fn filter_residual_fursuit_pieces(
+    allow_fursuit: bool,
+    tracked_headgear: &[(u32, u32, u32)],
+    pieces: &[(u32, u32)],
+    decoded: &[(Option<u32>, u32)],
+) -> (Vec<(u32, u32)>, Vec<(Option<u32>, u32)>, bool) {
+    if allow_fursuit || pieces.is_empty() {
+        return (pieces.to_vec(), decoded.to_vec(), false);
+    }
+    let mut clean_pieces = Vec::with_capacity(pieces.len());
+    let mut clean_decoded = Vec::with_capacity(decoded.len());
+    let mut stripped = false;
+    for (idx, &p) in pieces.iter().enumerate() {
+        let dec = decoded.get(idx).copied().unwrap_or((None, p.0));
+        let tracked = tracked_headgear.iter().any(|&(_, ih, _)| ih == p.0);
+        if !tracked && is_residual_fursuit_piece(dec.0, p.0) {
+            stripped = true;
+            continue;
+        }
+        clean_pieces.push(p);
+        clean_decoded.push(dec);
+    }
+    (clean_pieces, clean_decoded, stripped)
+}
+
 fn collect_stripped_headgear_to_restore(
     tracked_headgear: &[(u32, u32, u32)],
     incoming_cats: &[Option<u32>],
@@ -4279,6 +4316,15 @@ mod win_impl {
             )
         }
 
+        fn allow_fursuit_on_unswapped(&self) -> bool {
+            let crowd_player = FURSUIT_PLAYER_PROTECT.load(Acquire)
+                && (crate::hook::active_loop_mask_ex() & crate::hook::LOOP_EX_BURKA_MODE) != 0;
+            is_m0_wardrobe_bypass_active()
+                || has_active_fursuit_swap()
+                || crowd_player
+                || CUSTOM_DRESSED[self.index].load(Acquire)
+        }
+
         fn worn(&self, appearance: u64) -> Option<u64> {
             if appearance < 0x1_0000 {
                 return None;
@@ -4392,27 +4438,38 @@ mod win_impl {
                 };
 
                 let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
-                let decoded: Vec<(Option<u32>, u32)> = pieces
+                let raw_decoded: Vec<(Option<u32>, u32)> = pieces
                     .iter()
                     .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
                     .collect();
+                let current_hg = self
+                    .protected_headgear
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let (work_pieces, decoded, stripped_fursuit) = filter_residual_fursuit_pieces(
+                    self.allow_fursuit_on_unswapped(),
+                    &current_hg,
+                    &pieces,
+                    &raw_decoded,
+                );
+                if stripped_fursuit && work_pieces.is_empty() {
+                    return Some(own);
+                }
                 let has_resolved_cats = decoded.iter().any(|(c, _)| c.is_some());
                 let own_core = self.own_core_pieces(own);
-                let missing_core = if !pieces.is_empty() && !own_core.is_empty() {
+                let missing_core = if !work_pieces.is_empty() && !own_core.is_empty() {
                     collect_missing_core_pieces_by_cat(self.index, &own_core, &decoded)
                 } else {
                     Vec::new()
                 };
-                let has_foreign_core = !pieces.is_empty()
+                let has_foreign_core = !work_pieces.is_empty()
                     && has_resolved_cats
                     && has_foreign_core_body_pieces(self.index, &own_core, &decoded);
 
                 let incoming_cats: Vec<Option<u32>> = decoded.iter().map(|&(c, _)| c).collect();
                 let tracked_head = if shield_on && !m0_bypass {
-                    self.protected_headgear
-                        .lock()
-                        .map(|g| g.clone())
-                        .unwrap_or_default()
+                    current_hg
                 } else {
                     Vec::new()
                 };
@@ -4421,10 +4478,16 @@ mod win_impl {
                 } else {
                     Vec::new()
                 };
-                self.sync_protected_headgear_from_decoded(&pieces, &decoded);
+                self.sync_protected_headgear_from_decoded(&work_pieces, &decoded);
 
-                if !missing_core.is_empty() || has_foreign_core || !restored_head.is_empty() {
-                    let tag = if !missing_core.is_empty() || has_foreign_core {
+                if !missing_core.is_empty()
+                    || has_foreign_core
+                    || !restored_head.is_empty()
+                    || stripped_fursuit
+                {
+                    let tag = if stripped_fursuit {
+                        "strip-residual-fursuit"
+                    } else if !missing_core.is_empty() || has_foreign_core {
                         "head-body"
                     } else {
                         "cutscene-headgear"
@@ -4433,7 +4496,7 @@ mod win_impl {
                         id,
                         filed,
                         &own_core,
-                        &pieces,
+                        &work_pieces,
                         &decoded,
                         &missing_core,
                         &restored_head,
@@ -4450,6 +4513,9 @@ mod win_impl {
                         }
                         return Some(slot as u64);
                     }
+                    if stripped_fursuit {
+                        return Some(own);
+                    }
                     if !restored_head.is_empty() {
                         schedule_headgear_restore(self.index);
                     }
@@ -4461,22 +4527,24 @@ mod win_impl {
                 let lucia_has_full_costume =
                     self.index == 0 && decoded.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT));
                 let lucia_ok = self.index == 0
-                    && (lucias_body(&pieces) || part_of_hers(&pieces) || lucia_has_full_costume);
-                if !bodiless_guard && !(self.index == 0 && !pieces.is_empty() && !lucia_ok) {
+                    && (lucias_body(&work_pieces)
+                        || part_of_hers(&work_pieces)
+                        || lucia_has_full_costume);
+                if !bodiless_guard && !(self.index == 0 && !work_pieces.is_empty() && !lucia_ok) {
                     return None;
                 }
                 let jason_bodiless = self.index == 1
                     && (!missing_core.is_empty()
-                        || (!jasons_body(&pieces)
+                        || (!jasons_body(&work_pieces)
                             && look_pieces(own).is_some_and(|whole| {
-                                let held = whole.iter().filter(|p| pieces.contains(p)).count();
+                                let held = whole.iter().filter(|p| work_pieces.contains(p)).count();
                                 !whole.is_empty() && held * 3 < whole.len() * 2
                             })));
                 let (replace_now, queue_reapply) = should_auto_repair_cold_save_outfit(
                     self.index,
                     was_swapped,
                     true,
-                    !pieces.is_empty(),
+                    !work_pieces.is_empty(),
                     lucia_ok,
                     jason_bodiless,
                 );
@@ -5248,10 +5316,21 @@ mod win_impl {
                     && !pieces.is_empty()
                 {
                     let mp_type = if i == 0 { 1u8 } else { 0u8 };
-                    let decoded: Vec<(Option<u32>, u32)> = pieces
+                    let raw_decoded: Vec<(Option<u32>, u32)> = pieces
                         .iter()
                         .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
                         .collect();
+                    let tracked_hg = lead
+                        .protected_headgear
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let (work_pieces, decoded, stripped_fursuit) = filter_residual_fursuit_pieces(
+                        lead.allow_fursuit_on_unswapped(),
+                        &tracked_hg,
+                        &pieces,
+                        &raw_decoded,
+                    );
                     let own_core = lead.own_core_pieces(own);
                     let has_cats = decoded.iter().any(|(c, _)| c.is_some());
                     let missing_core = if !own_core.is_empty() {
@@ -5262,31 +5341,43 @@ mod win_impl {
                     let has_foreign_core =
                         has_cats && has_foreign_core_body_pieces(i, &own_core, &decoded);
                     let mut healed_in_place = false;
-                    if !missing_core.is_empty() || has_foreign_core {
+                    if (!missing_core.is_empty() || has_foreign_core || stripped_fursuit)
+                        && !work_pieces.is_empty()
+                    {
                         let in_id = u32::from_le_bytes([h12[0], h12[1], h12[2], h12[3]]);
                         let in_filed = u32::from_le_bytes([h12[4], h12[5], h12[6], h12[7]]);
                         if let Some(slot) = lead.compose_patched_look(
                             in_id,
                             in_filed,
                             &own_core,
-                            &pieces,
+                            &work_pieces,
                             &decoded,
                             &missing_core,
                             &[],
-                            "worker-head-body",
+                            if stripped_fursuit {
+                                "worker-strip-fursuit"
+                            } else {
+                                "worker-head-body"
+                            },
                         ) {
                             let _ = lead.dress_player(slot, "auto-heal head/body", false);
                             healed_in_place = true;
                         }
+                    } else if stripped_fursuit {
+                        FORCE_REAPPLY[i].store(true, Relaxed);
+                        healed_in_place = true;
                     }
                     if !healed_in_place {
-                        let lucia_ok = i == 0 && (lucias_body(&pieces) || part_of_hers(&pieces));
+                        let lucia_ok =
+                            i == 0 && (lucias_body(&work_pieces) || part_of_hers(&work_pieces));
                         let jason_bodiless = i == 1
                             && (!missing_core.is_empty()
-                                || (!jasons_body(&pieces)
+                                || (!jasons_body(&work_pieces)
                                     && look_pieces(own).is_some_and(|whole| {
-                                        let held =
-                                            whole.iter().filter(|p| pieces.contains(p)).count();
+                                        let held = whole
+                                            .iter()
+                                            .filter(|p| work_pieces.contains(p))
+                                            .count();
                                         !whole.is_empty() && held * 3 < whole.len() * 2
                                     })));
                         let (needs_revert, _) = should_auto_repair_cold_save_outfit(
@@ -6481,6 +6572,35 @@ mod tests {
         assert_eq!(due, vec![(crate::wardrobe::CAT_MASKS, 0x73a6_2cb1, 0x0000_0001)]);
         crate::set_loop_ex(crate::hook::LOOP_EX_KEEP_CUTSCENE_MASKS, false);
         invalidate_unswapped_headgear_cats(&[]);
+
+        // 6. Cold save-loads containing leftover Kids Edition / Apex Lioness (`0xf253_ef95`) or
+        //    fursuit items on an unswapped protagonist are stripped BEFORE auto-heal merges core
+        //    head/body parts (preventing glitched half-human/half-lioness faces!), while
+        //    deliberately worn Wardrobe fursuit masks remain untouched.
+        let lioness_save_pieces = [
+            (0xf253_ef95u32, 0u32), // Apex Lioness Fursuit Head left in savegame
+            (0xfb1e_baceu32, 0u32), // Fursuit body left in savegame
+            (0x9999_0001u32, 1u32), // Normal shirt
+        ];
+        let lioness_save_decoded = [
+            (Some(crate::wardrobe::CAT_MASKS), 0xf253_ef95u32),
+            (Some(crate::wardrobe::CAT_COSTUME), 0xfb1e_baceu32),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0x9999_0001u32),
+        ];
+        let (clean_p, clean_d, stripped_flag) =
+            filter_residual_fursuit_pieces(false, &[], &lioness_save_pieces, &lioness_save_decoded);
+        assert!(stripped_flag);
+        assert_eq!(clean_p, vec![(0x9999_0001, 1)]);
+        assert_eq!(
+            clean_d,
+            vec![(Some(crate::wardrobe::CAT_SHIRTS), 0x9999_0001)]
+        );
+
+        // When intentionally equipped from M0 Wardrobe (`allow_fursuit=true`), keep it.
+        let (kept_p, _, stripped_allow) =
+            filter_residual_fursuit_pieces(true, &[], &lioness_save_pieces, &lioness_save_decoded);
+        assert!(!stripped_allow);
+        assert_eq!(kept_p.len(), 3);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

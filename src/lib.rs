@@ -1837,7 +1837,11 @@ fn input_poll_loop() {
 
     let xinput = resolve_xinput_get_state();
     let mut prev_pad_chord = false;
+    let mut prev_pad_tp_chord = false;
     let mut prev_pad_buttons: u16 = 0;
+    // Hold-to-scroll for the D-pad (Up, Down, Left, Right), like holding an arrow key.
+    let mut pad_hold_since: [Option<Instant>; 4] = [None; 4];
+    let mut pad_last_rep: [Instant; 4] = [Instant::now(); 4];
     let mut last_xinput_probe = Instant::now() - Duration::from_secs(2);
     let mut connected_slot: Option<u32> = None;
     let mut trainer_autoload_done = false;
@@ -1899,7 +1903,9 @@ fn input_poll_loop() {
             prev_f6_down = false;
             prev_nav_down = [false; 22];
             prev_pad_chord = false;
+            prev_pad_tp_chord = false;
             prev_pad_buttons = 0;
+            pad_hold_since = [None; 4];
             cam_vel_smooth = 0.0;
             PENDING_MOUSE_PAN_MAG.store(0, Ordering::Relaxed);
             CAMERA_MOTION_X1000.store(0, Ordering::Relaxed);
@@ -2090,8 +2096,45 @@ fn input_poll_loop() {
             }
             prev_pad_chord = chord;
 
+            // Controller version of F6 (Teleport to Waypoint): LB + D-pad Left, menu closed.
+            // LB has to be held first. The game's radio uses the opposite order (hold D-pad Left,
+            // then LB/RB to change station), which must not teleport.
+            let tp_chord = (pad_btns & 0x0104) == 0x0104;
+            let lb_held_first = (prev_pad_buttons & 0x0104) == 0x0100;
+            if tp_chord && !prev_pad_tp_chord && lb_held_first && !is_menu_open() {
+                let (msg, ok) = trainer_ui::trainer_quick_waypoint();
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.menu.push_toast(msg, ok);
+                rt.menu.dirty_ui = true;
+                sync_mirrors(&rt.menu);
+            }
+            prev_pad_tp_chord = tp_chord;
+
             if is_menu_open() && !chord {
-                let newly = pad_btns & !prev_pad_buttons;
+                let mut newly = pad_btns & !prev_pad_buttons;
+                // Holding a D-pad direction repeats it: after 0.4 s, Up/Down every 70 ms and
+                // Left/Right (which change values live) every 110 ms. Only one direction at a time.
+                let now_pad = Instant::now();
+                let held_dirs = pad_btns & 0x000F;
+                for (i, bit) in [0x0001u16, 0x0002, 0x0004, 0x0008].into_iter().enumerate() {
+                    if (pad_btns & bit) == 0 || held_dirs.count_ones() != 1 {
+                        pad_hold_since[i] = None;
+                        continue;
+                    }
+                    if (newly & bit) != 0 {
+                        pad_hold_since[i] = Some(now_pad);
+                        pad_last_rep[i] = now_pad;
+                        continue;
+                    }
+                    let every = if bit <= 0x0002 { 70 } else { 110 };
+                    if let Some(t0) = pad_hold_since[i]
+                        && now_pad.duration_since(t0) >= Duration::from_millis(400)
+                        && now_pad.duration_since(pad_last_rep[i]) >= Duration::from_millis(every)
+                    {
+                        pad_last_rep[i] = now_pad;
+                        newly |= bit;
+                    }
+                }
                 if newly != 0 {
                     let io = {
                         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
@@ -2124,6 +2167,8 @@ fn input_poll_loop() {
                     };
                     run_deferred_io(io);
                 }
+            } else {
+                pad_hold_since = [None; 4];
             }
             prev_pad_buttons = pad_btns;
         }

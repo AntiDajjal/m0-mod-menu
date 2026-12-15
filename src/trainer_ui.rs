@@ -16,13 +16,9 @@ pub const CASH_ACCOUNTS: &[&str] = &[
     "Both (Cash + BuckMe)",
 ];
 pub const PROFILE_TARGETS: &[&str] = &["Active Protagonist", "Jason (P0)", "Lucia (P1)", "Both Leads"];
-pub const CRIMINAL_PROFILE_TIERS: &[(&str, f32)] = &[
-    ("Chaotic (0/4)", -750.0),
-    ("Reckless (1/4)", -250.0),
-    ("Balanced (2/4)", 0.0),
-    ("Pragmatic (3/4)", 200.0),
-    ("Calculated (4/4)", 450.0),
-];
+/// Fallback score per HUD tier (index 0 = lowest). Names come from `criminal_profile_tier_name`
+/// (the game's own: Psycho .. Professional).
+pub const CRIMINAL_PROFILE_TIER_SCORES: &[f32] = &[-750.0, -250.0, 0.0, 200.0, 450.0];
 pub const RELATIONSHIP_MODES: &[(&str, i32)] = &[
     ("Frosty (Strained)", 0),
     ("Tier 1 / 4", 20),
@@ -49,16 +45,6 @@ fn fmt_usd(amount: i64) -> String {
     out
 }
 
-fn criminal_profile_tier_name(hud: i32) -> &'static str {
-    match hud {
-        0 => "Chaotic",
-        1 => "Reckless",
-        2 => "Balanced",
-        3 => "Pragmatic",
-        4 => "Calculated",
-        _ => "Unknown",
-    }
-}
 pub const PLAYER_SCALES: &[f32] = &[0.50, 0.75, 1.00, 1.25, 1.50, 1.75, 2.00];
 pub const VEH_POWER_MULTS: &[f32] = &[1.0, 1.5, 2.0, 3.0, 5.0, 10.0];
 pub const WEP_DMG_MULTS: &[f32] = &[1.0, 2.0, 3.0, 5.0, 10.0];
@@ -315,6 +301,11 @@ pub struct TrainerUiState {
     pub veh_disable_alarm: bool,
     pub veh_ghost_preview: bool,
     pub veh_page: usize,
+    /// Vehicle Spawner paint choice codes (`0` = Factory, see `eng::SPAWN_PAINT_COLORS`).
+    pub spawn_paint_primary_idx: usize,
+    pub spawn_paint_secondary_idx: usize,
+    /// Open "Customize This Car" right after spawning from the Vehicle Spawner.
+    pub veh_open_customize: bool,
     pub veh_power_idx: usize,
     pub paint_primary_idx: usize,
     pub paint_secondary_idx: usize,
@@ -424,6 +415,9 @@ impl Default for TrainerUiState {
             veh_disable_alarm: true,
             veh_ghost_preview: false,
             veh_page: 0,
+            spawn_paint_primary_idx: 0,   // Factory
+            spawn_paint_secondary_idx: 0, // Factory
+            veh_open_customize: true,
             veh_power_idx: 0, // 1.0x
             paint_primary_idx: 0,
             paint_secondary_idx: 2,
@@ -530,6 +524,8 @@ pub enum TrainerAction {
     ToggleNeverWanted,
     CycleWantedLevel,
     WipeCrimeHeat,
+    ResetProfileProfessional,
+    ToggleProfileLock,
     ToggleSuperRun,
     ToggleSuperJump,
     ToggleSuperSwim,
@@ -564,7 +560,20 @@ pub enum TrainerAction {
     ToggleVehGhostPreview,
     CycleVehClass,
     CycleVehPage,
+    CycleSpawnPaintPrimary,
+    CycleSpawnPaintSecondary,
+    ToggleVehOpenCustomize,
+    DeleteLastSpawnedVeh,
+    DeleteAllSpawnedVehs,
     SpawnVehicle(u64),
+
+    // Customize This Car (real per-car paints & parts)
+    CustomizeRescan,
+    CustomizePaint(u8),
+    CustomizeFactoryCombo,
+    CustomizePart(u32),
+    CustomizeReset,
+    UnlockVaultRadio,
     RefreshCatalogs,
 
     // Vehicle Customs
@@ -842,7 +851,6 @@ pub enum TrainerAction {
     CycleProfileTarget,
     CycleProfileTier,
     AdjustProfileScore,
-    ToggleLockCriminalProfile,
     CycleRelationshipTier,
     AdjustRelationshipScore,
     ToggleLockRelationship,
@@ -850,6 +858,114 @@ pub enum TrainerAction {
     ToggleLockGrooming,
     SnapshotLockedGroomingNow,
     ResetMapFogOfWarNow,
+}
+
+/// Parts most people change, shown on the main Customize page. Everything else the car has goes
+/// on the "More Parts" page so the main list stays short.
+const CUSTOMIZE_COMMON_PART_SLOTS: &[&str] = &[
+    "Spoiler",
+    "Front Bumper",
+    "Rear Bumper",
+    "Skirts",
+    "Hood / Bonnet",
+    "Grill",
+    "Exhaust",
+    "Roof",
+    "Roof Accessories",
+    "Front Bullbar",
+    "Rims",
+    "Wheels",
+    "Livery",
+    "Windows / Tint",
+    "Headlights / Front Lights",
+    "Horn",
+    "Engine",
+    "Brakes",
+    "Transmission",
+    "Turbo / Forced Induction",
+    "Suspension",
+];
+
+/// `(common, more)` parts of the customize car (security slots hidden).
+fn customize_split_parts(veh: u64) -> (Vec<hook::LscCategorySnapshot>, Vec<hook::LscCategorySnapshot>) {
+    let (lsc_veh, cats) = hook::lsc_categories_snapshot();
+    if veh == 0 || lsc_veh != veh {
+        return (Vec::new(), Vec::new());
+    }
+    let (mut common, more): (Vec<_>, Vec<_>) = cats
+        .into_iter()
+        .filter(|c| !hook::CUSTOMIZE_SECURITY_SLOTS.contains(&c.label.as_str()))
+        .partition(|c| {
+            CUSTOMIZE_COMMON_PART_SLOTS
+                .iter()
+                .any(|k| c.label.eq_ignore_ascii_case(k))
+        });
+    common.sort_by_key(|c| {
+        CUSTOMIZE_COMMON_PART_SLOTS
+            .iter()
+            .position(|k| c.label.eq_ignore_ascii_case(k))
+            .unwrap_or(usize::MAX)
+    });
+    (common, more)
+}
+
+fn customize_part_rows(parts: &[hook::LscCategorySnapshot]) -> Vec<MenuItem> {
+    parts
+        .iter()
+        .map(|c| {
+            let opts = customize_part_options(c);
+            let cur = opts.iter().position(|&h| h == c.current_item);
+            let val = match cur {
+                Some(i) => customize_part_name(c, opts[i], i, opts.len()),
+                None => "Stock".to_owned(),
+            };
+            MenuItem::value(
+                &c.label,
+                val,
+                act(TrainerAction::CustomizePart(c.cat_hash)),
+                ApplyMode::LiveInstant,
+                "Left/Right to swap this part live",
+                format!("{} choices for this car.", opts.len()),
+            )
+        })
+        .collect()
+}
+
+/// Menu label for a Vehicle Spawner paint choice code (`secondary` changes what code `1` means).
+fn spawn_paint_label(code: usize, secondary: bool) -> &'static str {
+    match code {
+        0 => "Factory (game picks)",
+        1 if secondary => "Same as Main Color",
+        1 => "Random",
+        c => eng::SPAWN_PAINT_COLORS[(c - 2).min(eng::SPAWN_PAINT_COLORS.len() - 1)].0,
+    }
+}
+
+/// Choices for one part slot: "None" first if the slot started empty, then every real item.
+fn customize_part_options(c: &hook::LscCategorySnapshot) -> Vec<u32> {
+    let mut opts = Vec::with_capacity(c.items.len() + 1);
+    if c.original_item == 0 {
+        opts.push(0);
+    }
+    opts.extend(c.items.iter().copied().filter(|&h| h != 0));
+    opts
+}
+
+fn customize_part_name(c: &hook::LscCategorySnapshot, item: u32, idx: usize, len: usize) -> String {
+    if item == 0 {
+        return "None".to_owned();
+    }
+    let named = c
+        .items
+        .iter()
+        .position(|&h| h == item)
+        .and_then(|i| c.item_names.get(i))
+        .filter(|n| !n.is_empty());
+    match named {
+        Some(n) => n.clone(),
+        None if item == c.original_item => format!("Stock ({} of {len})", idx + 1),
+        None => format!("Option {} of {len}", idx + 1),
+    }
 }
 
 fn act(a: TrainerAction) -> ItemAction {
@@ -1666,6 +1782,446 @@ pub fn build_wardrobe_card_info(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomizeZone {
+    Rear,
+    Front,
+    Roof,
+    Sides,
+    Wheels,
+    Hood,
+    Underbody,
+    Interior,
+    Livery,
+    FullBody,
+}
+
+impl CustomizeZone {
+    pub fn reticle_uv(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Front => Some((0.26, 0.56)),
+            Self::Hood => Some((0.34, 0.44)),
+            Self::Wheels => Some((0.36, 0.67)),
+            Self::Sides => Some((0.54, 0.57)),
+            Self::Roof => Some((0.56, 0.31)),
+            Self::Interior => Some((0.52, 0.43)),
+            Self::Rear => Some((0.77, 0.44)),
+            Self::Underbody => Some((0.55, 0.72)),
+            Self::Livery | Self::FullBody => None,
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Rear => "REAR",
+            Self::Front => "FRONT",
+            Self::Roof => "ROOF",
+            Self::Sides => "SIDES",
+            Self::Wheels => "WHEELS",
+            Self::Hood => "HOOD",
+            Self::Underbody => "UNDERBODY",
+            Self::Interior => "CABIN",
+            Self::Livery => "LIVERY",
+            Self::FullBody => "BODY",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CustomizeEmblem {
+    Spoiler,
+    Bumper,
+    Hood,
+    Exhaust,
+    Wheels,
+    Engine,
+    Brakes,
+    Turbo,
+    Suspension,
+    Roof,
+    Skirts,
+    Lights,
+    BodyKit,
+    Interior,
+    Livery,
+    Neon,
+    GenericMod,
+}
+
+#[derive(Clone, Debug)]
+pub struct CustomizeCardInfo {
+    pub vehicle_name: String,
+    pub model_hash64: u64,
+    pub category_label: String,
+    pub zone: CustomizeZone,
+    pub zone_tag: &'static str,
+    pub emblem: CustomizeEmblem,
+    pub current_name: String,
+    pub index_text: String,
+    pub prev_name: String,
+    pub next_name: String,
+    pub swatch_rgb: Option<[u8; 3]>,
+    pub neighbor_swatches: Vec<([u8; 3], bool)>,
+    pub is_modified: bool,
+    pub status_text: String,
+    pub controls_hint: &'static str,
+}
+
+/// Maps an LSC/mod category label into a vehicle focus zone reticle and vector emblem.
+pub fn classify_customize_part(cat_label: &str) -> (CustomizeZone, CustomizeEmblem) {
+    let lo = cat_label.trim().to_ascii_lowercase();
+    if lo.contains("spoiler") || lo.contains("wing") || lo.contains("tail") {
+        (CustomizeZone::Rear, CustomizeEmblem::Spoiler)
+    } else if lo.contains("exhaust") || lo.contains("muffler") || lo.contains("pipe") {
+        (CustomizeZone::Rear, CustomizeEmblem::Exhaust)
+    } else if lo.contains("rear bumper") || lo.contains("diffuser") || lo.contains("trunk") {
+        (CustomizeZone::Rear, CustomizeEmblem::Bumper)
+    } else if lo.contains("bumper")
+        || lo.contains("splitter")
+        || lo.contains("grille")
+        || lo.contains("grill")
+        || lo.contains("bullbar")
+    {
+        (CustomizeZone::Front, CustomizeEmblem::Bumper)
+    } else if lo.contains("hood") || lo.contains("bonnet") || lo.contains("scoop") {
+        (CustomizeZone::Hood, CustomizeEmblem::Hood)
+    } else if lo.contains("engine") || lo.contains("camshaft") || lo.contains("block") {
+        (CustomizeZone::Hood, CustomizeEmblem::Engine)
+    } else if lo.contains("turbo") || lo.contains("supercharger") || lo.contains("intake") {
+        (CustomizeZone::Hood, CustomizeEmblem::Turbo)
+    } else if lo.contains("brake") || lo.contains("caliper") {
+        (CustomizeZone::Wheels, CustomizeEmblem::Brakes)
+    } else if lo.contains("suspension") || lo.contains("coilover") || lo.contains("slam") {
+        (CustomizeZone::Wheels, CustomizeEmblem::Suspension)
+    } else if lo.contains("wheel") || lo.contains("rim") || lo.contains("tire") || lo.contains("tyre") {
+        (CustomizeZone::Wheels, CustomizeEmblem::Wheels)
+    } else if lo.contains("roof") || lo.contains("sunroof") || lo.contains("convertible") {
+        (CustomizeZone::Roof, CustomizeEmblem::Roof)
+    } else if lo.contains("skirt")
+        || lo.contains("fender")
+        || lo.contains("arch")
+        || lo.contains("mirror")
+        || lo.contains("door")
+        || lo.contains("trim")
+    {
+        (CustomizeZone::Sides, CustomizeEmblem::Skirts)
+    } else if lo.contains("neon") || lo.contains("underglow") {
+        (CustomizeZone::Underbody, CustomizeEmblem::Neon)
+    } else if lo.contains("light") || lo.contains("headlamp") || lo.contains("xenon") {
+        (CustomizeZone::Front, CustomizeEmblem::Lights)
+    } else if lo.contains("livery") || lo.contains("vinyl") || lo.contains("decal") {
+        (CustomizeZone::Livery, CustomizeEmblem::Livery)
+    } else if lo.contains("interior")
+        || lo.contains("seat")
+        || lo.contains("steering")
+        || lo.contains("dash")
+        || lo.contains("dial")
+        || lo.contains("roll")
+    {
+        (CustomizeZone::Interior, CustomizeEmblem::Interior)
+    } else if lo.contains("chassis") || lo.contains("body") || lo.contains("kit") {
+        (CustomizeZone::FullBody, CustomizeEmblem::BodyKit)
+    } else {
+        (CustomizeZone::FullBody, CustomizeEmblem::GenericMod)
+    }
+}
+
+fn customize_vehicle_header() -> (u64, String) {
+    if let Some(p) = hook::customize_paint_snapshot() {
+        let name = eng::names::lookup_vehicle(p.model_hash64)
+            .unwrap_or_else(|| "Current Vehicle".to_owned());
+        return (p.model_hash64, name);
+    }
+    let (veh_h, _) = hook::lsc_categories_snapshot();
+    if veh_h != 0 {
+        (0, "Current Vehicle".to_owned())
+    } else {
+        (0, "Customize Studio".to_owned())
+    }
+}
+
+fn build_preset_paint_card(
+    category_label: &str,
+    zone: CustomizeZone,
+    emblem: CustomizeEmblem,
+    raw_idx: usize,
+) -> Option<CustomizeCardInfo> {
+    let len = eng::VEHICLE_PAINT_PRESETS.len();
+    if len == 0 {
+        return None;
+    }
+    let idx = raw_idx % len;
+    let (cur_name, rgb) = eng::VEHICLE_PAINT_PRESETS[idx];
+    let prev_idx = (idx + len - 1) % len;
+    let next_idx = (idx + 1) % len;
+    let mut neighbor_swatches = Vec::with_capacity(5);
+    let count = len.min(5);
+    let half = (count / 2) as isize;
+    for off in -half..=(-half + count as isize - 1) {
+        let ni = ((idx as isize + off).rem_euclid(len as isize)) as usize;
+        neighbor_swatches.push((eng::VEHICLE_PAINT_PRESETS[ni].1, ni == idx));
+    }
+    let (model_hash64, vehicle_name) = customize_vehicle_header();
+    Some(CustomizeCardInfo {
+        vehicle_name,
+        model_hash64,
+        category_label: category_label.to_owned(),
+        zone,
+        zone_tag: zone.tag(),
+        emblem,
+        current_name: cur_name.to_owned(),
+        index_text: format!("{} / {}", idx + 1, len),
+        prev_name: eng::VEHICLE_PAINT_PRESETS[prev_idx].0.to_owned(),
+        next_name: eng::VEHICLE_PAINT_PRESETS[next_idx].0.to_owned(),
+        swatch_rgb: Some(rgb),
+        neighbor_swatches,
+        is_modified: true,
+        status_text: format!("#{:02X}{:02X}{:02X}  •  CUSTOM SWATCH", rgb[0], rgb[1], rgb[2]),
+        controls_hint: "< / > Cycle  •  Enter Apply",
+    })
+}
+
+/// Builds the studio vehicle + part/paint preview card for Customize This Car & Customs paint rows.
+pub fn build_customize_card_info(
+    action: &TrainerAction,
+    tr: &TrainerUiState,
+) -> Option<CustomizeCardInfo> {
+    match action {
+        TrainerAction::CyclePrimaryPaint => build_preset_paint_card(
+            "PRIMARY PAINT",
+            CustomizeZone::FullBody,
+            CustomizeEmblem::BodyKit,
+            tr.paint_primary_idx,
+        ),
+        TrainerAction::CycleSecondaryPaint => build_preset_paint_card(
+            "SECONDARY TRIM",
+            CustomizeZone::Sides,
+            CustomizeEmblem::Skirts,
+            tr.paint_secondary_idx,
+        ),
+        TrainerAction::CycleNeonColor => build_preset_paint_card(
+            "UNDERBODY NEON",
+            CustomizeZone::Underbody,
+            CustomizeEmblem::Neon,
+            tr.neon_color_idx,
+        ),
+        TrainerAction::CustomizePaint(slot) => {
+            let p = hook::customize_paint_snapshot()?;
+            let s = usize::from(*slot != 0);
+            let vehicle_name = eng::names::lookup_vehicle(p.model_hash64)
+                .unwrap_or_else(|| "Current Vehicle".to_owned());
+            let cat_label = if s == 0 { "PRIMARY PAINT" } else { "SECONDARY PAINT" };
+            let swatches = &p.swatches[s];
+            let names = &p.names[s];
+            let len = swatches.len();
+            if len == 0 {
+                return Some(CustomizeCardInfo {
+                    vehicle_name,
+                    model_hash64: p.model_hash64,
+                    category_label: cat_label.to_owned(),
+                    zone: CustomizeZone::FullBody,
+                    zone_tag: CustomizeZone::FullBody.tag(),
+                    emblem: CustomizeEmblem::BodyKit,
+                    current_name: "Stock Finish".to_owned(),
+                    index_text: "0 / 0".to_owned(),
+                    prev_name: String::new(),
+                    next_name: String::new(),
+                    swatch_rgb: None,
+                    neighbor_swatches: Vec::new(),
+                    is_modified: false,
+                    status_text: "NO CUSTOM PAINT SLOTS".to_owned(),
+                    controls_hint: "Enter Rescan",
+                });
+            }
+            let cur_id = p.current[s];
+            let idx = swatches.iter().position(|(id, _)| *id == cur_id).unwrap_or(0);
+            let (_, rgb) = swatches[idx];
+            let cur_name = names
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| format!("Paint #{}", idx + 1));
+            let prev_idx = (idx + len - 1) % len;
+            let next_idx = (idx + 1) % len;
+            let prev_name = if len > 1 {
+                names.get(prev_idx).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let next_name = if len > 1 {
+                names.get(next_idx).cloned().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let count = len.min(5);
+            let half = (count / 2) as isize;
+            let mut neighbor_swatches = Vec::with_capacity(count);
+            for off in -half..=(-half + count as isize - 1) {
+                let ni = ((idx as isize + off).rem_euclid(len as isize)) as usize;
+                neighbor_swatches.push((swatches[ni].1, ni == idx));
+            }
+            let zone = if s == 0 {
+                CustomizeZone::FullBody
+            } else {
+                CustomizeZone::Sides
+            };
+            Some(CustomizeCardInfo {
+                vehicle_name,
+                model_hash64: p.model_hash64,
+                category_label: cat_label.to_owned(),
+                zone,
+                zone_tag: zone.tag(),
+                emblem: CustomizeEmblem::BodyKit,
+                current_name: cur_name,
+                index_text: format!("{} / {}", idx + 1, len),
+                prev_name,
+                next_name,
+                swatch_rgb: Some(rgb),
+                neighbor_swatches,
+                is_modified: hook::customize_has_changes(),
+                status_text: format!("#{:02X}{:02X}{:02X}  •  LIVE PAINT", rgb[0], rgb[1], rgb[2]),
+                controls_hint: "< / > Swap Paint",
+            })
+        }
+        TrainerAction::CustomizeFactoryCombo => {
+            let p = hook::customize_paint_snapshot()?;
+            let vehicle_name = eng::names::lookup_vehicle(p.model_hash64)
+                .unwrap_or_else(|| "Current Vehicle".to_owned());
+            let total = p.combo_count.max(1);
+            let idx = p.combo_idx.min(total - 1);
+            Some(CustomizeCardInfo {
+                vehicle_name,
+                model_hash64: p.model_hash64,
+                category_label: "FACTORY COLOR SET".to_owned(),
+                zone: CustomizeZone::FullBody,
+                zone_tag: CustomizeZone::FullBody.tag(),
+                emblem: CustomizeEmblem::BodyKit,
+                current_name: format!("Factory Combo #{}", idx + 1),
+                index_text: format!("{} / {}", idx + 1, total),
+                prev_name: if total > 1 {
+                    format!("Combo #{}", ((idx + total - 1) % total) + 1)
+                } else {
+                    String::new()
+                },
+                next_name: if total > 1 {
+                    format!("Combo #{}", ((idx + 1) % total) + 1)
+                } else {
+                    String::new()
+                },
+                swatch_rgb: None,
+                neighbor_swatches: Vec::new(),
+                is_modified: hook::customize_has_changes(),
+                status_text: "FACTORY MULTI-TONE PALETTE".to_owned(),
+                controls_hint: "< / > Swap Combo",
+            })
+        }
+        TrainerAction::CustomizePart(cat_hash) => {
+            let (_, cats) = hook::lsc_categories_snapshot();
+            let cat = cats.into_iter().find(|c| c.cat_hash == *cat_hash)?;
+            let opts = customize_part_options(&cat);
+            let len = opts.len();
+            let (zone, emblem) = classify_customize_part(&cat.label);
+            let (model_hash64, vehicle_name) = customize_vehicle_header();
+            if len == 0 {
+                return Some(CustomizeCardInfo {
+                    vehicle_name,
+                    model_hash64,
+                    category_label: cat.label.to_ascii_uppercase(),
+                    zone,
+                    zone_tag: zone.tag(),
+                    emblem,
+                    current_name: "Stock".to_owned(),
+                    index_text: "1 / 1".to_owned(),
+                    prev_name: String::new(),
+                    next_name: String::new(),
+                    swatch_rgb: None,
+                    neighbor_swatches: Vec::new(),
+                    is_modified: false,
+                    status_text: "STOCK FACTORY PART".to_owned(),
+                    controls_hint: "Only Stock Option",
+                });
+            }
+            let idx = opts
+                .iter()
+                .position(|&id| id == cat.current_item)
+                .unwrap_or(0);
+            let current_name = customize_part_name(&cat, opts[idx], idx, len);
+            let prev_name = if len > 1 {
+                let pi = (idx + len - 1) % len;
+                customize_part_name(&cat, opts[pi], pi, len)
+            } else {
+                String::new()
+            };
+            let next_name = if len > 1 {
+                let ni = (idx + 1) % len;
+                customize_part_name(&cat, opts[ni], ni, len)
+            } else {
+                String::new()
+            };
+            let is_modified = cat.current_item != cat.original_item;
+            Some(CustomizeCardInfo {
+                vehicle_name,
+                model_hash64,
+                category_label: cat.label.to_ascii_uppercase(),
+                zone,
+                zone_tag: zone.tag(),
+                emblem,
+                current_name,
+                index_text: format!("{} / {}", idx + 1, len),
+                prev_name,
+                next_name,
+                swatch_rgb: None,
+                neighbor_swatches: Vec::new(),
+                is_modified,
+                status_text: if is_modified {
+                    "MODIFIED FROM STOCK".to_owned()
+                } else {
+                    "STOCK FACTORY PART".to_owned()
+                },
+                controls_hint: if len > 1 {
+                    "< / > Live Swap Part"
+                } else {
+                    "Stock Factory Fit"
+                },
+            })
+        }
+        TrainerAction::CustomizeRescan | TrainerAction::CustomizeReset => {
+            let (model_hash64, vehicle_name) = customize_vehicle_header();
+            let modified = hook::customize_has_changes();
+            let is_reset = matches!(action, TrainerAction::CustomizeReset);
+            Some(CustomizeCardInfo {
+                vehicle_name,
+                model_hash64,
+                category_label: if is_reset {
+                    "RESTORE VEHICLE".to_owned()
+                } else {
+                    "STUDIO SCAN".to_owned()
+                },
+                zone: CustomizeZone::FullBody,
+                zone_tag: CustomizeZone::FullBody.tag(),
+                emblem: CustomizeEmblem::BodyKit,
+                current_name: if is_reset {
+                    "Reset All To Stock".to_owned()
+                } else {
+                    "Scan Live Vehicle".to_owned()
+                },
+                index_text: String::new(),
+                prev_name: String::new(),
+                next_name: String::new(),
+                swatch_rgb: None,
+                neighbor_swatches: Vec::new(),
+                is_modified: modified,
+                status_text: if modified {
+                    "CUSTOM PARTS ACTIVE".to_owned()
+                } else {
+                    "ALL STOCK PARTS".to_owned()
+                },
+                controls_hint: "Enter Confirm",
+            })
+        }
+        _ => None,
+    }
+}
+
 fn dept_slots_table(dept: u8) -> &'static [(&'static str, &'static str, u32)] {
     match dept {
         0 => TOPS_SLOTS,
@@ -2347,6 +2903,8 @@ pub fn capture_trainer_preset(tr: &TrainerUiState, name: impl Into<String>) -> e
         veh_warp_in: tr.veh_warp_in,
         veh_keep_prev: tr.veh_keep_prev,
         veh_disable_alarm: tr.veh_disable_alarm,
+        spawn_paint_primary_idx: tr.spawn_paint_primary_idx,
+        spawn_paint_secondary_idx: tr.spawn_paint_secondary_idx,
         veh_ghost_preview: tr.veh_ghost_preview,
         veh_ice_drift: tr.veh_ice_drift,
         reveal_map: tr.reveal_map,
@@ -2437,6 +2995,8 @@ pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::Trai
     tr.veh_warp_in = s.veh_warp_in;
     tr.veh_keep_prev = s.veh_keep_prev;
     tr.veh_disable_alarm = s.veh_disable_alarm;
+    tr.spawn_paint_primary_idx = s.spawn_paint_primary_idx;
+    tr.spawn_paint_secondary_idx = s.spawn_paint_secondary_idx;
     tr.veh_ghost_preview = s.veh_ghost_preview;
     if !tr.veh_ghost_preview {
         eng::enqueue(MainThreadCmd::ClearGhostVehiclePreview);
@@ -2798,7 +3358,7 @@ pub fn build_trainer_items(
                 profile_badge,
                 profile_locked || w6.rel_mgr_valid,
                 ApplyMode::LiveInstant,
-                "Set Chaotic / Reckless / Balanced / Pragmatic / Calculated + Jason & Lucia Bond",
+                "Reset or lock to Professional, pick a tier (Psycho -> Professional) + Jason & Lucia bond",
                 "Live save-persisted Criminal Profile (Temperament) & Relationship tier editor + locks.",
             ));
 
@@ -3009,13 +3569,6 @@ pub fn build_trainer_items(
 
             rows.push(MenuItem::divider("QUICK ACTIONS"));
             rows.push(MenuItem::action_btn(
-                "Teleport to Waypoint [F6]",
-                act(TrainerAction::TeleportWaypoint),
-                ApplyMode::Action,
-                "Safely ground-snaps you to your active map marker",
-                "Press [F6] anytime in-world — works even while the menu is closed.",
-            ));
-            rows.push(MenuItem::action_btn(
                 "Heal Player & Repair Vehicle",
                 act(TrainerAction::HealAndRepairAll),
                 ApplyMode::Action,
@@ -3152,13 +3705,6 @@ pub fn build_trainer_items(
                 "God Mode, Never Wanted, Inf Stamina/Ammo/Fuel, No Reload/Ragdoll, Veh God & Auto-Repair",
                 "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $500M Cash Cap — save to Slot #1 after!",
             ));
-            rows.push(MenuItem::action_btn(
-                "Reset All Active Toggles (Vanilla)",
-                act(TrainerAction::ResetAllVanilla),
-                ApplyMode::Action,
-                "Turns off every active toggle cleanly without deleting your saved preset slots",
-                "Instant vanilla state.",
-            ));
             rows
         }
 
@@ -3203,13 +3749,6 @@ pub fn build_trainer_items(
                     "Clears active stars, witnesses & regional heat",
                     "Resets law enforcement tracking immediately.",
                 ),
-                MenuItem::submenu(
-                    "Criminal Profile & Relationship",
-                    SubmenuId::TrainerProfile,
-                    ApplyMode::LiveInstant,
-                    "Change Criminal Profile (Chaotic -> Calculated) & Jason/Lucia Relationship",
-                    "Set exact temperament tier, score, lock, and Jason & Lucia bond status.",
-                ),
                 MenuItem::divider("MOVEMENT & POWERS"),
                 MenuItem::toggle(
                     "Super Run",
@@ -3234,14 +3773,6 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "Fast turbo swimming through bays & canals",
                     "Boosts underwater and surface swim velocity.",
-                ),
-                MenuItem::toggle(
-                    "No-Clip Flight",
-                    eng::is_loop(hook::LOOP_FREECAM_NOCLIP),
-                    act(TrainerAction::ToggleNoClip),
-                    ApplyMode::LiveInstant,
-                    "Fly freely through walls with WASD + Shift/Ctrl",
-                    "Uses live camera direction; toggle OFF to drop smoothly onto ground.",
                 ),
                 MenuItem::toggle(
                     "Super Punch",
@@ -3361,21 +3892,11 @@ pub fn build_trainer_items(
             let w6 = hook::wave6_status();
             let tgt_name =
                 PROFILE_TARGETS[(tr.profile_target as usize).min(PROFILE_TARGETS.len() - 1)];
-            let tier_name = CRIMINAL_PROFILE_TIERS
-                [tr.profile_tier_idx.min(CRIMINAL_PROFILE_TIERS.len() - 1)]
-            .0;
+            let tier_name = criminal_profile_tier_label(tr.profile_tier_idx);
             let rel_name = RELATIONSHIP_MODES
                 [tr.rel_mode_idx.min(RELATIONSHIP_MODES.len() - 1)]
             .0;
-            let live_temp = if w6.rel_mgr_valid {
-                format!(
-                    "{} ({:.0})",
-                    criminal_profile_tier_name(w6.temp_active_hud),
-                    w6.temp_active_score
-                )
-            } else {
-                "Waiting for Story Save".to_owned()
-            };
+            let live_temp = criminal_profile_readout();
             let live_rel = if w6.rel_mgr_valid {
                 if w6.rel_frosty {
                     format!("Frosty ({}/100)", w6.rel_score)
@@ -3399,7 +3920,23 @@ pub fn build_trainer_items(
                         w6.temp_p1_score
                     ),
                 ),
-                MenuItem::divider("CRIMINAL PROFILE (TEMPERAMENT)"),
+                MenuItem::divider("CRIMINAL PROFILE"),
+                MenuItem::action_btn(
+                    "Reset Profile to Professional",
+                    act(TrainerAction::ResetProfileProfessional),
+                    ApplyMode::Action,
+                    "Sets Jason AND Lucia back to Professional (checks itself and retries once)",
+                    "One-shot reset. Back up Larp\\data first: the profile is saved with your game.",
+                ),
+                MenuItem::toggle(
+                    "Lock Profile to Professional",
+                    eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT),
+                    act(TrainerAction::ToggleProfileLock),
+                    ApplyMode::LiveInstant,
+                    "Keeps Jason and Lucia at Professional no matter what you do",
+                    "Re-pins both profiles every couple of seconds. Turn OFF to let the game track you again.",
+                ),
+                MenuItem::divider("PICK ANY TIER (LOCK MUST BE OFF)"),
                 MenuItem::value(
                     "Target Protagonist",
                     tgt_name,
@@ -3413,7 +3950,7 @@ pub fn build_trainer_items(
                     tier_name,
                     act(TrainerAction::CycleProfileTier),
                     ApplyMode::LiveInstant,
-                    "Chaotic | Reckless | Balanced | Pragmatic | Calculated (applies live!)",
+                    "Psycho | Violent | Hardened | Professional (game's own names, applies live)",
                     "Left/Right or Enter immediately sets this Criminal Profile tier in-game.",
                 ),
                 MenuItem::slider(
@@ -3422,16 +3959,8 @@ pub fn build_trainer_items(
                     (tr.profile_raw_score + 1000.0) / 1500.0,
                     act(TrainerAction::AdjustProfileScore),
                     ApplyMode::LiveInstant,
-                    "Fine-tune exact score (-1000 Chaotic to +500 Calculated; Enter = 0 Balanced)",
+                    "Fine-tune exact score (-1000 lowest to +500 highest; Enter = 0)",
                     "Drag slider or press Left/Right for exact native temperament score.",
-                ),
-                MenuItem::toggle(
-                    "Lock Criminal Profile",
-                    eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT),
-                    act(TrainerAction::ToggleLockCriminalProfile),
-                    ApplyMode::LiveInstant,
-                    "Freezes your Criminal Profile so actions/missions never drift it",
-                    "Sets native temperament lock mode on the selected target(s).",
                 ),
                 MenuItem::divider("JASON & LUCIA RELATIONSHIP"),
                 MenuItem::value(
@@ -3570,18 +4099,12 @@ pub fn build_trainer_items(
         }
 
         SubmenuId::TrainerVehicles => {
-            let class_name =
-                eng::VEHICLE_CLASSES[tr.veh_class_idx.min(eng::VEHICLE_CLASSES.len() - 1)];
             let all_vehs = eng::vehicles();
+            let class_name = spawner_class_name(&all_vehs, tr.veh_class_idx);
+            let class_name = class_name.as_str();
             let filtered: Vec<_> = all_vehs
                 .iter()
-                .filter(|v| {
-                    class_name == "All"
-                        || v.category.eq_ignore_ascii_case(class_name)
-                        || v.category
-                            .to_ascii_lowercase()
-                            .contains(&class_name.to_ascii_lowercase())
-                })
+                .filter(|v| spawner_matches_class(v, class_name))
                 .collect();
             let photo_cnt = crate::veh_preview::mapped_vehicle_count();
 
@@ -3617,6 +4140,47 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "Floats a live spinning 3D vehicle ahead of camera",
                     "Optional companion to the live 2D showroom photo on the right card.",
+                ),
+                MenuItem::value(
+                    "Spawn Color: Main",
+                    spawn_paint_label(tr.spawn_paint_primary_idx, false),
+                    act(TrainerAction::CycleSpawnPaintPrimary),
+                    ApplyMode::LiveInstant,
+                    "Body color for the next car you spawn (Left/Right to pick)",
+                    "Factory = the game's own color. Uses the closest paint that car offers.",
+                ),
+                MenuItem::value(
+                    "Spawn Color: Second",
+                    spawn_paint_label(tr.spawn_paint_secondary_idx, true),
+                    act(TrainerAction::CycleSpawnPaintSecondary),
+                    ApplyMode::LiveInstant,
+                    "Trim / two-tone color for the next car you spawn",
+                    "Cars without a second paint slot ignore this.",
+                ),
+                MenuItem::toggle(
+                    "Customize After Spawn",
+                    tr.veh_open_customize,
+                    act(TrainerAction::ToggleVehOpenCustomize),
+                    ApplyMode::LiveInstant,
+                    "Opens Customize This Car right after you spawn",
+                    "Pick from the car's real paints and parts (spoilers, racks, bumpers...).",
+                ),
+                MenuItem::action_btn(
+                    "Delete Last Spawned Car",
+                    act(TrainerAction::DeleteLastSpawnedVeh),
+                    ApplyMode::Action,
+                    "Removes the newest car you spawned here",
+                    "Steps you out first if you're inside it.",
+                ),
+                MenuItem::action_btn(
+                    "Delete All My Spawned Cars",
+                    act(TrainerAction::DeleteAllSpawnedVehs),
+                    ApplyMode::Action,
+                    "Removes every car you spawned here that's still around",
+                    format!(
+                        "Tracking {} spawned car(s). Never touches cars you didn't spawn.",
+                        hook::my_spawned_vehicle_count()
+                    ),
                 ),
                 MenuItem::value(
                     "Vehicle Class",
@@ -3740,6 +4304,157 @@ pub fn build_trainer_items(
             rows
         }
 
+        SubmenuId::TrainerVehicleCustomize => {
+            let mut rows = Vec::new();
+            let Some(p) = hook::customize_paint_snapshot() else {
+                rows.push(MenuItem::status(
+                    "No Car Yet",
+                    "LOADING / GET IN",
+                    false,
+                    "A car you just spawned shows up here in a second",
+                    "Otherwise sit in a car and press Scan. This page edits one car at a time.",
+                ));
+                rows.push(MenuItem::action_btn(
+                    "Scan the Car I'm In / Last Spawned",
+                    act(TrainerAction::CustomizeRescan),
+                    ApplyMode::Action,
+                    "Reads this car's real paints and parts",
+                    "Use this after getting into a different car.",
+                ));
+                return rows;
+            };
+            let car_name = eng::names::lookup_vehicle(p.model_hash64)
+                .unwrap_or_else(|| "Your car".to_owned());
+            rows.push(MenuItem::status(
+                "Editing",
+                car_name,
+                true,
+                "Changes show on the car right away",
+                "Only paints and parts this car really has are listed.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Scan the Car I'm In / Last Spawned",
+                act(TrainerAction::CustomizeRescan),
+                ApplyMode::Action,
+                "Switch this page to another car",
+                "Use this after getting into a different car.",
+            ));
+            rows.push(MenuItem::action_btn(
+                "Reset to Original",
+                act(TrainerAction::CustomizeReset),
+                ApplyMode::Action,
+                "Puts every part back the way this car came",
+                if hook::customize_has_changes() {
+                    "Also undoes paint picked on this page."
+                } else {
+                    "Nothing changed on this page yet."
+                },
+            ));
+
+            rows.push(MenuItem::divider("PAINT (EVERY GAME COLOR)"));
+            let mut any_paint = false;
+            for (slot, label) in [(0u8, "Main Color"), (1u8, "Second Color")] {
+                let sw = &p.swatches[slot as usize];
+                if sw.is_empty() {
+                    continue;
+                }
+                any_paint = true;
+                let names = &p.names[slot as usize];
+                let name_of = |i: usize| names.get(i).cloned().unwrap_or_else(|| format!("Paint {}", i + 1));
+                let cur = p.current[slot as usize];
+                let (val, detail) = match sw.iter().position(|&(h, _)| h == cur) {
+                    Some(i) => (
+                        name_of(i),
+                        format!(
+                            "Paint {} of {}  •  RGB #{:02X}{:02X}{:02X}",
+                            i + 1,
+                            sw.len(),
+                            sw[i].1[0],
+                            sw[i].1[1],
+                            sw[i].1[2]
+                        ),
+                    ),
+                    None => (
+                        "Factory".to_owned(),
+                        format!("{} paints (every paint in the game). Left/Right or hold to scroll.", sw.len()),
+                    ),
+                };
+                rows.push(MenuItem::value(
+                    label,
+                    val,
+                    act(TrainerAction::CustomizePaint(slot)),
+                    ApplyMode::LiveInstant,
+                    "Left/Right to try paints, sorted greys first, then by color",
+                    detail,
+                ));
+            }
+            if !any_paint {
+                if p.combo_count > 0 {
+                    let val = if p.combo_idx == u32::MAX {
+                        "Factory".to_owned()
+                    } else {
+                        format!("Combo {} of {}", p.combo_idx + 1, p.combo_count)
+                    };
+                    rows.push(MenuItem::value(
+                        "Factory Colors",
+                        val,
+                        act(TrainerAction::CustomizeFactoryCombo),
+                        ApplyMode::LiveInstant,
+                        "This car can't be repainted, only its factory color sets",
+                        format!("{} factory color sets. Left/Right to try them.", p.combo_count),
+                    ));
+                } else {
+                    rows.push(MenuItem::status(
+                        "No Paint Options",
+                        "FACTORY ONLY",
+                        false,
+                        "The game doesn't offer paint for this car",
+                        "Try Scan again a second after spawning.",
+                    ));
+                }
+            }
+
+            let (common, more) = customize_split_parts(p.veh);
+            rows.push(MenuItem::divider(&format!("PARTS ({})", common.len())));
+            if common.is_empty() && more.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Swappable Parts",
+                    "STOCK ONLY",
+                    false,
+                    "This car has no optional parts in the game",
+                    "Try Scan again a second after spawning.",
+                ));
+            }
+            rows.extend(customize_part_rows(&common));
+            if !more.is_empty() {
+                rows.push(MenuItem::submenu(
+                    &format!("More Parts ({})", more.len()),
+                    SubmenuId::TrainerVehicleCustomizeMore,
+                    ApplyMode::LiveInstant,
+                    "Everything else this car has (trim, interior, lights, stickers...)",
+                    "Reset to Original on the main page undoes these too.",
+                ));
+            }
+            rows
+        }
+
+        SubmenuId::TrainerVehicleCustomizeMore => {
+            let mut rows = Vec::new();
+            let veh = hook::customize_paint_snapshot().map_or(0, |p| p.veh);
+            let (_, more) = customize_split_parts(veh);
+            if more.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Other Parts",
+                    "NONE",
+                    false,
+                    "Everything this car has is on the main page",
+                    "Go back with B / Backspace.",
+                ));
+            }
+            rows.extend(customize_part_rows(&more));
+            rows
+        }
+
         SubmenuId::TrainerVehicleCustoms => {
             let pwr = VEH_POWER_MULTS[tr.veh_power_idx.min(VEH_POWER_MULTS.len() - 1)];
             let p1 = eng::VEHICLE_PAINT_PRESETS
@@ -3753,18 +4468,25 @@ pub fn build_trainer_items(
             .0;
             vec![
                 MenuItem::action_btn(
-                    "Repair & Wash Vehicle",
+                    "Fully Repair & Wash My Car",
                     act(TrainerAction::RepairAndWashVeh),
                     ApplyMode::Action,
-                    "Fixes engine, bodywork, glass & dirt instantly",
+                    "Fixes engine, body, glass & dirt on the car you're in",
                     "Restores your current vehicle to showroom condition.",
+                ),
+                MenuItem::submenu(
+                    "Customize This Car",
+                    SubmenuId::TrainerVehicleCustomize,
+                    ApplyMode::LiveInstant,
+                    "Real paints & parts for the car you're in or just spawned",
+                    "Only lists what that car actually has.",
                 ),
                 MenuItem::action_btn(
                     "Max Performance Upgrade",
                     act(TrainerAction::MaxUpgradeVeh),
                     ApplyMode::Action,
-                    "Installs top engine, turbo, brakes, armor & LSC mods",
-                    "Applies full performance upgrades to your active vehicle.",
+                    "Best engine, brakes, transmission & turbo, repair + random neon",
+                    "Doesn't change body parts or ride height. Customize This Car > Reset to Original undoes the parts.",
                 ),
                 MenuItem::action_btn(
                     "Flip Upright",
@@ -3840,8 +4562,8 @@ pub fn build_trainer_items(
                     eng::is_loop(hook::LOOP_VEH_FLY),
                     act(TrainerAction::ToggleVehFly),
                     ApplyMode::LiveInstant,
-                    "Take off and steer any vehicle through the sky",
-                    "Use standard driving + pitch controls to soar over Vice City.",
+                    "W/S (RT/LT) fly forward/back, Space/Ctrl (RB/LB) up/down, Shift (A) turbo",
+                    "Hovers cleanly in mid-air without gravity drop.",
                 ),
                 MenuItem::toggle(
                     "Drive on Water",
@@ -3856,16 +4578,16 @@ pub fn build_trainer_items(
                     eng::is_loop(hook::LOOP_VEH_CAR_JUMP),
                     act(TrainerAction::ToggleVehCarJump),
                     ApplyMode::LiveInstant,
-                    "Tap Jump / Handbrake to bunny-hop over traffic",
-                    "Hop barriers, police roadblocks, and oncoming trucks.",
+                    "Tap Space / RB to bunny-hop over traffic",
+                    "Preserves driving speed while jumping barriers & police roadblocks.",
                 ),
                 MenuItem::toggle(
                     "Super Brake",
                     eng::is_loop(hook::LOOP_VEH_SUPER_BRAKE),
                     act(TrainerAction::ToggleVehSuperBrake),
                     ApplyMode::LiveInstant,
-                    "Stops on a dime from 200+ MPH",
-                    "Instant deceleration when hitting brakes.",
+                    "Press X / LT+A (or S / LT at speed) to stop instantly",
+                    "Instant deceleration from 200+ MPH when grounded.",
                 ),
                 MenuItem::toggle(
                     "Sticky Tires (Super Grip)",
@@ -3967,21 +4689,31 @@ pub fn build_trainer_items(
                     "Silences car alarm and disables keyless lock & GPS tracker",
                     "Stops blaring supercar alarms and unlocks high-security vehicles cleanly.",
                 ),
+                MenuItem::divider("RADIO"),
+                MenuItem::value(
+                    "Unlock The Vault Radio (Experimental)",
+                    match (hook::vault_radio_on_wheel(), hook::vault_radio_result()) {
+                        (Some(true), _) => "ON WHEEL",
+                        (_, 2) => "WAIT FOR SPOTIFY",
+                        (_, 3) => "NOT SUPPORTED",
+                        (_, 4) => "NOT FOUND",
+                        _ => "LOCKED",
+                    },
+                    act(TrainerAction::UnlockVaultRadio),
+                    ApplyMode::Action,
+                    "Adds the hidden house & techno station to the radio wheel",
+                    "This game session only. If Spotify Radio is installed, wait until its station is on.",
+                ),
             ]
         }
 
         SubmenuId::TrainerWeapons => {
             let dmg = WEP_DMG_MULTS[tr.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1)];
             let fg_name = eng::FUN_GUN_MODES[tr.fun_gun_idx.min(eng::FUN_GUN_MODES.len() - 1)];
-            let cat_name = eng::WEAPON_CATEGORIES[tr.wep_cat_idx.min(eng::WEAPON_CATEGORIES.len() - 1)];
             let armory = collect_weapon_armory_entries();
-            let filtered: Vec<&ArmoryWeaponEntry> = armory
-                .iter()
-                .filter(|w| cat_name == "All Weapons" || w.category.eq_ignore_ascii_case(cat_name))
-                .collect();
             let wpn_photo_cnt = crate::veh_preview::mapped_weapon_count();
 
-            let mut rows = vec![
+            vec![
                 MenuItem::submenu_badge(
                     "Weapon Selector (Armory)",
                     SubmenuId::TrainerWeaponArmory,
@@ -4093,74 +4825,7 @@ pub fn build_trainer_items(
                     "21 crosshair bullet effects (Teleport, Magnet, Airstrike...)",
                     "Select any mode other than Off and shoot at any surface or target!",
                 ),
-                MenuItem::divider(&format!("QUICK ARSENAL ({})", filtered.len())),
-                MenuItem::value(
-                    "Weapon Category",
-                    cat_name,
-                    act(TrainerAction::CycleWeaponCat),
-                    ApplyMode::LiveInstant,
-                    "Filter GTA VI weapons by type (Pistols, SMGs, Rifles, Shotguns, Heavy, Melee)",
-                    format!(
-                        "Showing {} of {} weapons ({} armory photos ready).",
-                        filtered.len(),
-                        armory.len(),
-                        wpn_photo_cnt
-                    ),
-                ),
-            ];
-
-            if !filtered.is_empty() {
-                let total = filtered.len();
-                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
-                let page = tr.wep_page.min(total_pages - 1);
-                let start = page * SPAWNER_PAGE_SIZE;
-                let end = (start + SPAWNER_PAGE_SIZE).min(total);
-                if total_pages > 1 {
-                    rows.push(MenuItem::value(
-                        "Weapon Page",
-                        format!("Page {} / {} ({total})", page + 1, total_pages),
-                        act(TrainerAction::CycleWepPage),
-                        ApplyMode::LiveInstant,
-                        "Use Left / Right arrows or click to browse all weapons",
-                        format!("Showing #{}–#{} of {total} weapons.", start + 1, end),
-                    ));
-                }
-                for w in &filtered[start..end] {
-                    let detail = if !w.model_name.is_empty() {
-                        format!("Category: {}  •  Model: {}", w.category, w.model_name)
-                    } else {
-                        format!("Category: {}  •  Hash: 0x{:08X}", w.category, w.hash32)
-                    };
-                    rows.push(MenuItem::action_btn(
-                        &w.label,
-                        act(TrainerAction::GiveWeapon(
-                            w.hash32,
-                            w.award_hash32,
-                            w.ammo_award_hash32,
-                        )),
-                        ApplyMode::Action,
-                        "Equips weapon in hand with full ammo — live photo from ttdb_ui.ttpf",
-                        detail,
-                    ));
-                }
-            } else if !armory.is_empty() {
-                rows.push(MenuItem::status(
-                    "No Weapons",
-                    cat_name,
-                    false,
-                    "Cycle Weapon Category above to view all weapons",
-                    format!("{} weapons available under All Weapons.", armory.len()),
-                ));
-            } else {
-                rows.push(MenuItem::status(
-                    "Arsenal Standby",
-                    if st.attached { "SCANNING" } else { "IN-WORLD" },
-                    st.attached,
-                    "Populates live weapons once loaded into gameplay",
-                    "Use Give All Weapons above or Refresh Catalog in-world.",
-                ));
-            }
-            rows
+            ]
         }
 
         SubmenuId::TrainerWeaponArmory => {
@@ -4185,27 +4850,6 @@ pub fn build_trainer_items(
                         armory.len(),
                         wpn_photo_cnt
                     ),
-                ),
-                MenuItem::action_btn(
-                    "Give All Weapons",
-                    act(TrainerAction::GiveAllWeapons),
-                    ApplyMode::Action,
-                    "Grants complete multi-class firearm & melee arsenal with full ammo",
-                    "Equips a full weapon wheel across every category cleanly.",
-                ),
-                MenuItem::action_btn(
-                    "Refill All Ammo",
-                    act(TrainerAction::RefillAllAmmo),
-                    ApplyMode::Action,
-                    "Tops off every owned weapon & active magazine",
-                    "Instant reload across all ammo pools.",
-                ),
-                MenuItem::action_btn(
-                    "Remove All Weapons",
-                    act(TrainerAction::RemoveAllWeapons),
-                    ApplyMode::Action,
-                    "Clears your current weapon inventory",
-                    "Useful for clean roleplay resets.",
                 ),
                 MenuItem::divider(&format!("SELECT & EQUIP ({})", filtered.len())),
             ];
@@ -4299,14 +4943,6 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "Roam anywhere freely with WASD + Mouse look",
                     "Explore interiors, rooftops, and off-map areas.",
-                ),
-                MenuItem::toggle(
-                    "Reveal Full Map (No Fog)",
-                    tr.reveal_map,
-                    act(TrainerAction::ToggleRevealFullMap),
-                    ApplyMode::LiveInstant,
-                    "Unlocks full Leonida pause map fog-of-war",
-                    "Turn OFF to restore vanilla exploration fog.",
                 ),
                 MenuItem::action_btn(
                     "Skyfall Drop",
@@ -4417,7 +5053,7 @@ pub fn build_trainer_items(
                     act(TrainerAction::ToggleRevealFullMap),
                     ApplyMode::LiveInstant,
                     "Removes all GPS Fog of War & reveals the entire Leonida map immediately",
-                    "Also available in Teleport & FreeCam. Turn OFF or click Reset Fog below to restore.",
+                    "Turn OFF or click Reset Fog below to restore.",
                 ),
                 MenuItem::action_btn(
                     "Reset Map Fog of War",
@@ -5378,13 +6014,6 @@ pub fn build_trainer_items(
                     "Recovers stuck door/shop/car prompts instantly",
                     "Safe 1-click prompt recovery if a mission script hangs.",
                 ),
-                MenuItem::action_btn(
-                    "Reset All Mods",
-                    act(TrainerAction::ResetAllVanilla),
-                    ApplyMode::Action,
-                    "Resets EVERY mod: swaps, body morphs, outfits, loops, chaos, world & dances",
-                    "Cleanly resets player, character swaps, body morphs, vehicles, weapons, chaos & world overrides.",
-                ),
             ]
         }
 
@@ -5408,30 +6037,6 @@ pub fn build_trainer_items(
                     "Hotkeys: Ctrl+F4 Roll Chaos | Ctrl+F5 Sober Up | Ctrl+F6 Repeat Last.",
                 ),
                 MenuItem::divider("INSTANT CHAOS"),
-                MenuItem::action_btn(
-                    "Roll 1 Random Chaos Effect Now! [Ctrl+F4]",
-                    act(TrainerAction::RollChaosEffectNow),
-                    ApplyMode::Action,
-                    "Fires 1 random timed or instant effect from the 24-effect pool",
-                    "Never repeats back-to-back; conflicts arbitrated cleanly.",
-                ),
-                if manifest.ped_humpback_whale.available {
-                    MenuItem::action_btn(
-                        "Drop a Humpback Whale From The Sky!",
-                        act(TrainerAction::SkyDropWhalesNow),
-                        ApplyMode::Action,
-                        "Spawns 2 Humpback Whales 18m above the road ahead (indoor-safe)",
-                        "Tracked in 32-entity ManagedEntityRing so ped_pool never saturates.",
-                    )
-                } else {
-                    MenuItem::status(
-                        "Drop a Humpback Whale From The Sky!",
-                        "N/A",
-                        false,
-                        "Humpback Whale hash unavailable in names.json",
-                        "Gracefully disabled on missing asset.",
-                    )
-                },
                 MenuItem::action_btn(
                     "Sober Up & Reset All Goofy Mods [Ctrl+F5]",
                     act(TrainerAction::SoberUpAllGoofy),
@@ -5568,13 +6173,6 @@ pub fn build_trainer_items(
                     "Cleanly expires & reverts all active timed slots without stopping the loop",
                     "Restores arbitrated channels cleanly via VanillaBaseline.",
                 ),
-                MenuItem::action_btn(
-                    "Stop Chaos & Restore Vanilla [Ctrl+F5]",
-                    act(TrainerAction::SoberUpAllGoofy),
-                    ApplyMode::Action,
-                    "Turns Chaos Roulette OFF and reverts every goofy modification cleanly",
-                    "Guaranteed clean baseline restoration.",
-                ),
             ]
         }
 
@@ -5604,12 +6202,10 @@ pub fn build_trainer_items(
                 manifest_ped_btn(&m.ped_chimpanzee, "Western Chimpanzee", false, "Return to monke in Vice City", "Real GTA VI animal ped."),
                 MenuItem::divider("IDENTITY THEFT & SHENANIGANS"),
                 MenuItem::action_btn("Steal Nearest NPC's Skin", act(TrainerAction::StealNearestNpcSkin), ApplyMode::Action, "Instantly morphs you into the closest street NPC", "Uses verified BecomeNearestNpc native swap."),
-                MenuItem::action_btn("Steal Nearest NPC's Outfit", act(TrainerAction::StealNearestNpcOutfit), ApplyMode::Action, "Copies the closest NPC's exact clothes onto you", "Uses TakeNearestNpcOutfit native routine."),
                 MenuItem::action_btn("Randomize My Skin & Outfit", act(TrainerAction::RandomizeMySkinOutfit), ApplyMode::Action, "Rolls a random ped & chaotic wardrobe seed", "Instant cursed drip."),
                 MenuItem::action_btn("Handcuff Nearest NPC", act(TrainerAction::RestrainNearestNpc), ApplyMode::Action, "Restrains the closest pedestrian in handcuffs", "Use Uncuff below to release."),
                 MenuItem::action_btn("Uncuff Nearest NPC", act(TrainerAction::UnrestrainNearestNpc), ApplyMode::Action, "Releases cuffs from the closest NPC", "Restores normal AI."),
                 MenuItem::action_btn("Carry / Piggyback Nearest NPC", act(TrainerAction::ToggleCarryNearestNpc), ApplyMode::Action, "Picks up or drops the nearest NPC over your shoulder", "Run around Vice City carrying anyone!"),
-                MenuItem::action_btn("Streaker Mode (Strip Self)", act(TrainerAction::StreakerStripSelf), ApplyMode::Action, "Strips your character down to underwear", "Click Restore Default Outfit anytime."),
                 MenuItem::action_btn("Strip Nearby NPCs", act(TrainerAction::StripNearbyNpcs), ApplyMode::Action, "Strips outfits off nearby pedestrians", "Single-player comedy chaos."),
                 MenuItem::toggle("Nudist City (World NPCs)", eng::is_loop_ex(hook::LOOP_EX_STRIP_WORLD_NPCS), act(TrainerAction::ToggleNudistCity), ApplyMode::LiveInstant, "Continuously strips ambient street NPCs as they stream in", "Toggle OFF or Sober Up to stop."),
                 MenuItem::toggle(
@@ -5625,8 +6221,6 @@ pub fn build_trainer_items(
                         hook::burka_dressed_count()
                     ),
                 ),
-                MenuItem::action_btn("Restore Default Outfit", act(TrainerAction::RestoreDefaultOutfit), ApplyMode::Action, "Instantly puts your character's clothes back on", "Clean wardrobe restore."),
-                MenuItem::action_btn("Reset Goofy Character & All Goofy Mods [Ctrl+F5]", act(TrainerAction::SoberUpAllGoofy), ApplyMode::Action, "Switches morphed NPC/animal characters back to your story protagonist + resets all goofy mods", "Also clears trips, morphs, walk style & chaos spawns."),
                 MenuItem::divider("BODY FREAK-SHOW & VOICE"),
                 MenuItem::value("Body Freak Preset", body_lbl, act(TrainerAction::CycleFreakBodyPreset), ApplyMode::LiveInstant, "Normal | Gigachad | Balloon | Slenderman | Tiny Goblin | Titan | BBL", "Arbitrated via EffectChannel — resets cleanly with Sober Up!"),
                 MenuItem::value("Walk Style", walk_lbl, act(TrainerAction::CycleWalkStyle), ApplyMode::LiveInstant, "Normal | Swagger | Drunk | Injured | Gangster", "Applies live movement clipset."),
@@ -5678,7 +6272,6 @@ pub fn build_trainer_items(
                 MenuItem::toggle("Super-Hot Time (Move = Time)", eng::is_loop_ex(hook::LOOP_EX_SUPER_HOT), act(TrainerAction::ToggleSuperHotTime), ApplyMode::LiveInstant, "Time slows to 0.15x when standing still and speeds to 1.0x as you move", "Works on foot AND inside vehicles!"),
                 MenuItem::toggle("Night Vision Goggles FX", tr.nightvision_on, act(TrainerAction::ToggleNightvisionFx), ApplyMode::LiveInstant, "Native green night-vision shader pass", "Zero performance cost."),
                 MenuItem::toggle("Thermal Vision FX", tr.thermal_on, act(TrainerAction::ToggleThermalFx), ApplyMode::LiveInstant, "Native heat-signature predator vision", "Spot every NPC through walls/foliage."),
-                MenuItem::action_btn("1-Click Sober Up [Ctrl+F5]", act(TrainerAction::SoberUpAllGoofy), ApplyMode::Action, "Clears every trip, morph, FOV, sky & timescale back to exact VanillaBaseline", "Instant clean sober state."),
                 MenuItem::divider("SHADY STASH PACKS (REAL GTA VI ITEMS)"),
                 if !m.street_stash_items().is_empty() {
                     MenuItem::action_btn("Give Street Stash Pack", act(TrainerAction::GiveStreetStashPack), ApplyMode::Action, "Acid, Shrooms, Molly, Purple Drank, Cocaine, Weed, Joint, Vape & Anabolics", "Adds authentic GTA VI inventory items via GiveInventoryItem.")
@@ -5726,7 +6319,7 @@ pub fn build_trainer_items(
                 },
                 MenuItem::action_btn("Arm Nearby NPCs (Joke / Chaos)", act(TrainerAction::ArmNearbyNpcsJoke), ApplyMode::Action, "Hands Manure Spray / Joke weapons to up to 16 nearby pedestrians", "Watch the neighborhood lose its mind."),
                 MenuItem::action_btn("Disarm Everyone Nearby", act(TrainerAction::DisarmNearbyNpcsNow), ApplyMode::Action, "Strips weapons from up to 24 nearby NPCs", "Instant fistfight arena."),
-                MenuItem::toggle("Breathe Fire", eng::is_loop_ex(hook::LOOP_EX_BREATHE_FIRE), act(TrainerAction::ToggleBreatheFire), ApplyMode::LiveInstant, "Spew a jet of flame straight from your mouth", "Hold attack/fire to roast Leonida."),
+                MenuItem::toggle("Breathe Fire", eng::is_loop_ex(hook::LOOP_EX_BREATHE_FIRE), act(TrainerAction::ToggleBreatheFire), ApplyMode::LiveInstant, "Spew a jet of flame straight from your mouth", "Hold F (keyboard) or RB (controller) to breathe fire."),
                 MenuItem::toggle("Flaming Hands PTFX", eng::is_loop_ex(hook::LOOP_EX_PTFX_HAND_FLAME), act(TrainerAction::ToggleFlamingHands), ApplyMode::LiveInstant, "Ignites both of your hands in blazing visual fire", "Pair with Super Punch!"),
                 MenuItem::toggle("Forcefield Ragdoll Bubble", eng::is_loop_ex(hook::LOOP_EX_FORCEFIELD), act(TrainerAction::ToggleForcefieldBubble), ApplyMode::LiveInstant, "Repels every nearby ped & car outward continuously", "Personal space enforced."),
                 MenuItem::toggle("Black Hole Vortex", eng::is_loop(hook::LOOP_BLACK_HOLE), act(TrainerAction::ToggleBlackHoleVortex), ApplyMode::LiveInstant, "Sucks nearby vehicles & NPCs into a swirling gravity well", "Pure disaster energy."),
@@ -5785,10 +6378,6 @@ pub fn build_trainer_items(
             } else {
                 "Player"
             };
-            let g_lbl = WARDROBE_GENDERS
-                .get(tr.wardrobe_gender_idx)
-                .map(|g| g.0)
-                .unwrap_or("Strict Active Rig");
             let tops_cnt = count_dept_items(tr, 0);
             let bottoms_cnt = count_dept_items(tr, 1);
             let headwear_cnt = count_dept_items(tr, 2);
@@ -5820,14 +6409,6 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "Switch between styling yourself (Player) or dressing/sculpting the Nearest NPC",
                     "Works for clothes, hair, tattoos, variations & 27-axis body sculpting!",
-                ),
-                MenuItem::value(
-                    "Rig / Gender Segregation",
-                    g_lbl,
-                    act(TrainerAction::CycleWardrobeGender),
-                    ApplyMode::LiveInstant,
-                    "Strict Active Rig shows ONLY Female+Unisex for Lucia and Male+Unisex for Jason",
-                    "Prevents floating male hats & oversized male shoulders on Lucia!",
                 ),
                 MenuItem::toggle(
                     "Auto-Equip on Hover (3D Preview)",
@@ -6106,14 +6687,6 @@ pub fn build_trainer_items(
                     "Strict Active Rig prevents cross-gender clipping on Lucia & Jason",
                     format!("Active Rig: {}", active_metaped_gender_label(tr)),
                 ),
-                MenuItem::toggle(
-                    "Auto-Equip on Hover (3D Preview)",
-                    tr.wardrobe_live_preview,
-                    act(TrainerAction::ToggleWardrobeLivePreview),
-                    ApplyMode::LiveInstant,
-                    "OFF (Recommended): equip ONLY on Enter / Click • ON: auto-try-on while hovering",
-                    "Hovering still shows the 2D swatch card without touching your ped.",
-                ),
                 MenuItem::value(
                     "Catalog Page",
                     format!("Page {} / {} ({total})", page + 1, total_pages),
@@ -6222,14 +6795,6 @@ pub fn build_trainer_items(
                     active_metaped_gender_label(tr)
                 ),
             ));
-            rows.push(MenuItem::toggle(
-                "Auto-Equip on Hover (3D Preview)",
-                tr.wardrobe_live_preview,
-                act(TrainerAction::ToggleWardrobeLivePreview),
-                ApplyMode::LiveInstant,
-                "OFF (Recommended): equip full outfit ONLY on Enter / Click • ON: hover try-on",
-                "Keep OFF to prevent accidental outfit swaps while scrolling.",
-            ));
             rows.push(MenuItem::value(
                 "Outfits Page",
                 format!("Page {} / {} ({total})", page + 1, total_pages),
@@ -6336,14 +6901,6 @@ pub fn build_trainer_items(
                     ApplyMode::LiveInstant,
                     "Strict Active Rig keeps Lucia hairstyles & Jason beards cleanly separated",
                     format!("Active Rig: {}", active_metaped_gender_label(tr)),
-                ),
-                MenuItem::toggle(
-                    "Auto-Equip on Hover (3D Preview)",
-                    tr.wardrobe_live_preview,
-                    act(TrainerAction::ToggleWardrobeLivePreview),
-                    ApplyMode::LiveInstant,
-                    "OFF (Recommended): equip hair/beard ONLY on Enter / Click • ON: hover try-on",
-                    "Enter / Click = Apply • Left/Right = Shade/Variant.",
                 ),
                 MenuItem::action_btn(
                     "Remove Facial Hair (Clean Shave)",
@@ -6575,14 +7132,6 @@ pub fn build_trainer_items(
                     "Drill down to exact Left/Right arm, chest, back, neck, face or leg sub-zones",
                     "Filtered cleanly to the active Major Body Area.",
                 ),
-                MenuItem::toggle(
-                    "Auto-Equip on Hover (3D Preview)",
-                    tr.wardrobe_live_preview,
-                    act(TrainerAction::ToggleWardrobeLivePreview),
-                    ApplyMode::LiveInstant,
-                    "OFF (Recommended): apply tattoo ONLY on Enter / Click • ON: hover try-on",
-                    "Press Enter or Click any tattoo below to apply it cleanly.",
-                ),
                 MenuItem::value(
                     "Tattoo Page",
                     format!("Page {} / {} ({total})", page + 1, total_pages),
@@ -6662,29 +7211,6 @@ pub fn build_trainer_items(
                     "Inspect & adjust clothing fit on Player or Nearest NPC",
                     "Auto-scans worn parts when switching targets or opening this page.",
                 ),
-                MenuItem::action_btn(
-                    "Rebind Clothing Fit & Morphs Now",
-                    act(TrainerAction::RebindWardrobeFitNow),
-                    ApplyMode::Action,
-                    "Forces immediate 2-pass MetaPed expression + body skeleton rebind on target ped",
-                    "Instantly snaps loose collars, floating hats & morphed bodies into clean alignment!",
-                ),
-                MenuItem::toggle(
-                    "Smart Auto-Fit & Anti-Clip Engine",
-                    tr.wardrobe_smart_fit,
-                    act(TrainerAction::ToggleWardrobeSmartFit),
-                    ApplyMode::LiveInstant,
-                    "Auto-clears conflicting under-layers (bra/old tops/boots vs sneakers) + REPLACE mode",
-                    "Keep ON for zero chest/shoulder clipping.",
-                ),
-                MenuItem::toggle(
-                    "Layer Open Jackets Over Shirts",
-                    tr.wardrobe_jacket_layer,
-                    act(TrainerAction::ToggleWardrobeJacketLayer),
-                    ApplyMode::LiveInstant,
-                    "ON = Keep inner T-shirt/tank under open jackets | OFF = Clean single-layer replace",
-                    "Closed hoodies always clean inner tops automatically.",
-                ),
                 MenuItem::value(
                     "Quick-Clear Slot Selector",
                     clear_lbl,
@@ -6706,13 +7232,6 @@ pub fn build_trainer_items(
                     ApplyMode::Action,
                     "Reads live MetaPed component table directly from the active ped",
                     "Refreshes every worn clothing, hair, accessory & tattoo item below.",
-                ),
-                MenuItem::action_btn(
-                    "Cycle All Outfit Variations",
-                    act(TrainerAction::CycleOutfitVariationsNow),
-                    ApplyMode::Action,
-                    "Steps textures/colors across all currently worn outfit pieces",
-                    "Quick colorway refresh.",
                 ),
                 MenuItem::divider("WORN PARTS (ENTER/→=COLOR • ←=REMOVE)"),
             ];
@@ -6753,12 +7272,159 @@ pub fn build_trainer_items(
     }
 }
 
+/// Vehicle Spawner class filter order. Only classes that have at least one car in the live
+/// pool are offered, so every car the game reports is reachable from a class (not just "All").
+const SPAWNER_CLASS_ORDER: &[&str] = &[
+    "Super",
+    "Sports",
+    "Sports Classics",
+    "Muscle",
+    "Coupes",
+    "Sedans",
+    "Compacts",
+    SPAWNER_TRUCKS,
+    "SUVs",
+    "Off-Road",
+    "Vans",
+    "Motorcycles",
+    "Cycles",
+    "Commercial",
+    "Industrial",
+    "Utility",
+    "Service",
+    "Emergency",
+    "Military",
+    "Armored",
+    "Weaponized",
+    "Helicopters",
+    "Planes",
+    "Boats",
+    "Trains",
+    "Special Vehicles",
+];
+
+/// Extra "Trucks" filter: the game files pickups and work trucks under several classes
+/// (Off-Road, SUVs, Industrial, Commercial...), so it is matched by model family name.
+const SPAWNER_TRUCKS: &str = "Trucks";
+const TRUCK_NAME_WORDS: &[&str] = &[
+    "truck", "pickup", "flatbed", "tanker", "bison", "sandking", "yosemite", "kamacho",
+    "bobcat", "caracara", "guardian", "rebel", "contender", "sadler", "dump", "mule",
+    "hauler", "rubble", "benson", "packer", "biff", "phantom", "pounder", "mixer", "tipper",
+    "ratloader", "dloader", "picador", "slamtruck",
+];
+
+fn spawner_is_truck(v: &eng::CheatVehicleEntry) -> bool {
+    const NOT_TRUCK: &[&str] = &["Boats", "Trains", "Planes", "Helicopters", "Motorcycles", "Cycles"];
+    if NOT_TRUCK.iter().any(|c| v.category.eq_ignore_ascii_case(c)) {
+        return false;
+    }
+    let hay = format!("{} {}", v.name, v.model_name).to_ascii_lowercase();
+    if hay.contains("train") || hay.contains("tow ring") {
+        return false;
+    }
+    TRUCK_NAME_WORDS.iter().any(|w| hay.contains(w))
+}
+
+/// "All", then "Trucks" (if any), then every class present in the live pool.
+pub(crate) fn spawner_classes(all: &[eng::CheatVehicleEntry]) -> Vec<String> {
+    let mut out = vec!["All".to_owned()];
+    // Cars first (Super ... Compacts), then Trucks, SUVs, Off-Road and vans, bikes, work
+    // vehicles, and air/sea/rail last.
+    for c in SPAWNER_CLASS_ORDER {
+        let present = if *c == SPAWNER_TRUCKS {
+            all.iter().any(spawner_is_truck)
+        } else {
+            all.iter().any(|v| v.category.eq_ignore_ascii_case(c))
+        };
+        if present {
+            out.push((*c).to_owned());
+        }
+    }
+    let mut extra: Vec<String> = all
+        .iter()
+        .map(|v| v.category.clone())
+        .filter(|c| {
+            !c.is_empty()
+                && !SPAWNER_CLASS_ORDER.iter().any(|k| c.eq_ignore_ascii_case(k))
+                && !out.iter().any(|k| c.eq_ignore_ascii_case(k))
+        })
+        .collect();
+    extra.sort();
+    extra.dedup();
+    out.extend(extra);
+    out
+}
+
+fn spawner_class_name(all: &[eng::CheatVehicleEntry], idx: usize) -> String {
+    let list = spawner_classes(all);
+    list[idx.min(list.len() - 1)].clone()
+}
+
+pub(crate) fn spawner_matches_class(v: &eng::CheatVehicleEntry, class_name: &str) -> bool {
+    match class_name {
+        "All" => true,
+        SPAWNER_TRUCKS => spawner_is_truck(v),
+        c => v.category.eq_ignore_ascii_case(c),
+    }
+}
+
 fn step_idx(cur: usize, len: usize, delta: i32) -> usize {
     if len == 0 {
         return 0;
     }
     let d = if delta == 0 { 1 } else { delta };
     (cur as i32 + d).rem_euclid(len as i32) as usize
+}
+
+/// HUD tier -> name, counted down from the game's top tier (Professional). In-game testing showed
+/// "Psycho" at HUD 0 with score -78, so the lowest HUD value is Psycho. Irredeemable is a
+/// separate permanent story state, not a HUD tier, so it isn't shown here.
+fn criminal_profile_tier_name(hud: i32) -> &'static str {
+    if hud < 0 {
+        return "Unknown";
+    }
+    let top = match hook::temperament_hud_max() {
+        t if t >= 3 => t,
+        _ => 4,
+    };
+    match top - hud {
+        0 => "Professional",
+        1 => "Hardened",
+        2 => "Violent",
+        _ => "Psycho",
+    }
+}
+
+/// Highest HUD tier the game uses (Professional), 3 or 4; 4 until the game has been probed.
+fn criminal_profile_top() -> usize {
+    match hook::temperament_hud_max() {
+        t if t >= 3 => (t as usize).min(CRIMINAL_PROFILE_TIER_SCORES.len() - 1),
+        _ => CRIMINAL_PROFILE_TIER_SCORES.len() - 1,
+    }
+}
+
+fn criminal_profile_tier_label(idx: usize) -> String {
+    let top = criminal_profile_top();
+    let idx = idx.min(top);
+    format!("{} ({idx}/{top})", criminal_profile_tier_name(idx as i32))
+}
+
+fn criminal_profile_readout() -> String {
+    let w6 = hook::wave6_status();
+    // Default (never polled) snapshot is all zeros; a real score of 0 reads as HUD 4, not 0.
+    if w6.temp_active_hud == 0 && w6.temp_active_score == 0.0 && w6.temp_active_lock == 0 {
+        return "Not read yet (press Refresh Live Profile)".into();
+    }
+    if w6.temp_active_hud == -2 {
+        return "Not found yet (try after a save/load)".into();
+    }
+    let lock = if w6.temp_active_lock != 0 { " • LOCKED" } else { "" };
+    format!(
+        "{} ({:.0}){}",
+        criminal_profile_tier_name(w6.temp_active_hud),
+        w6.temp_active_score,
+        lock
+    )
 }
 
 fn require_attached_or_warn() -> Option<(String, bool)> {
@@ -6787,6 +7453,7 @@ pub fn execute_trainer_action(
             | ResetAllVanilla
             | ReplenishHealthCores
             | WipeCrimeHeat
+            | ResetProfileProfessional
             | HulkGroundSlam
             | MaxAllPlayerStats
             | AddCash(_)
@@ -6795,6 +7462,11 @@ pub fn execute_trainer_action(
             | RefreshCashBalances
             | SpawnVehicle(_)
             | RefreshCatalogs
+            | DeleteLastSpawnedVeh
+            | DeleteAllSpawnedVehs
+            | CustomizeRescan
+            | CustomizeReset
+            | UnlockVaultRadio
             | RepairAndWashVeh
             | MaxUpgradeVeh
             | FlipVehUpright
@@ -6915,6 +7587,14 @@ pub fn execute_trainer_action(
             return Some(("Wanted stars & heat cleared".into(), true));
         }
         ResetAllVanilla => {
+            // Lock Profile to Professional also sets the game's own profile lock. Release it before the loop bits are
+            // cleared, or the profile stays frozen (and gets saved that way) with the toggle showing OFF.
+            if eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT) {
+                eng::enqueue(MainThreadCmd::SetTemperamentLock {
+                    target: 3,
+                    locked: false,
+                });
+            }
             eng::reset_all_to_vanilla();
             let _ = eng::set_trainer_autoload_slot(0);
             tr.wanted_level = 0;
@@ -6994,6 +7674,49 @@ pub fn execute_trainer_action(
             tr.wanted_level = 0;
             eng::enqueue(MainThreadCmd::WipeAllCrimeHeat);
             return Some(("All crime heat & witnesses wiped".into(), true));
+        }
+        ResetProfileProfessional => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            // target 3 = both protagonists; HUD tier 4 = Professional (score probed live).
+            // Keep the lock if Lock Profile is on so the re-pin loop stays armed.
+            let locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+            eng::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                target: 3,
+                preset_hud: 4,
+                raw_score: 0.0,
+                locked,
+            });
+            return Some(("Criminal Profile -> Professional (Jason + Lucia)".into(), true));
+        }
+        ToggleProfileLock => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
+            if on {
+                eng::enqueue(MainThreadCmd::ApplyTemperamentProfile {
+                    target: 3,
+                    preset_hud: 4,
+                    raw_score: 0.0,
+                    locked: true,
+                });
+            } else {
+                eng::enqueue(MainThreadCmd::SetTemperamentLock {
+                    target: 3,
+                    locked: false,
+                });
+            }
+            eng::set_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT, on);
+            return Some((
+                if on {
+                    "Profile locked to Professional".into()
+                } else {
+                    "Profile unlocked: the game tracks you again".into()
+                },
+                true,
+            ));
         }
         ToggleSuperRun => {
             let on = !eng::is_loop(hook::LOOP_SUPER_RUN);
@@ -7193,23 +7916,17 @@ pub fn execute_trainer_action(
             ));
         }
         CycleVehClass => {
-            tr.veh_class_idx = step_idx(tr.veh_class_idx, eng::VEHICLE_CLASSES.len(), delta);
+            let n = spawner_classes(&eng::vehicles()).len();
+            tr.veh_class_idx = step_idx(tr.veh_class_idx.min(n - 1), n, delta);
             tr.veh_page = 0;
         }
         CycleVehPage => {
-            let class_name =
-                eng::VEHICLE_CLASSES[tr.veh_class_idx.min(eng::VEHICLE_CLASSES.len() - 1)];
             let all_vehs = eng::vehicles();
+            let class_name = spawner_class_name(&all_vehs, tr.veh_class_idx);
             let count = if !all_vehs.is_empty() {
                 all_vehs
                     .iter()
-                    .filter(|v| {
-                        class_name == "All"
-                            || v.category.eq_ignore_ascii_case(class_name)
-                            || v.category
-                                .to_ascii_lowercase()
-                                .contains(&class_name.to_ascii_lowercase())
-                    })
+                    .filter(|v| spawner_matches_class(v, &class_name))
                     .count()
             } else {
                 crate::veh_preview::mapped_vehicle_hashes()
@@ -7220,15 +7937,130 @@ pub fn execute_trainer_action(
             let pages = count.div_ceil(SPAWNER_PAGE_SIZE).max(1);
             tr.veh_page = step_idx(tr.veh_page, pages, delta);
         }
+        ToggleVehOpenCustomize => tr.veh_open_customize = !tr.veh_open_customize,
+        DeleteLastSpawnedVeh | DeleteAllSpawnedVehs => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let all = matches!(action, DeleteAllSpawnedVehs);
+            if hook::my_spawned_vehicle_count() == 0 {
+                return Some(("No spawned cars to delete".into(), false));
+            }
+            eng::enqueue(MainThreadCmd::DeleteMySpawnedVehicles { all });
+            return Some((
+                if all {
+                    "Deleting all your spawned cars".into()
+                } else {
+                    "Deleting your last spawned car".into()
+                },
+                true,
+            ));
+        }
+        UnlockVaultRadio => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::UnlockVaultRadio);
+            return Some(("Adding The Vault Radio to your radio wheel...".into(), true));
+        }
+        CustomizeReset => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            hook::customize_paint_snapshot()?;
+            hook::customize_reset();
+            return Some(("Putting this car back to original...".into(), true));
+        }
+        CustomizeRescan => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::CustomizeRescan);
+            return Some(("Scanning this car's paints & parts...".into(), true));
+        }
+        CustomizePaint(slot) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let p = hook::customize_paint_snapshot()?;
+            let sw = &p.swatches[usize::from(slot.min(1))];
+            if sw.is_empty() {
+                return None;
+            }
+            let next = match sw.iter().position(|&(h, _)| h == p.current[usize::from(slot.min(1))]) {
+                Some(i) => step_idx(i, sw.len(), delta),
+                None if delta < 0 => sw.len() - 1,
+                None => 0,
+            };
+            hook::customize_set_paint(slot, sw[next].0);
+            let name = p.names[usize::from(slot.min(1))]
+                .get(next)
+                .cloned()
+                .unwrap_or_else(|| format!("Paint {}", next + 1));
+            let which = if slot == 0 { "Main Color" } else { "Second Color" };
+            return Some((format!("{which} -> {name}"), true));
+        }
+        CustomizeFactoryCombo => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let p = hook::customize_paint_snapshot()?;
+            if p.combo_count == 0 {
+                return None;
+            }
+            let n = p.combo_count as usize;
+            let next = if p.combo_idx == u32::MAX {
+                if delta < 0 { n - 1 } else { 0 }
+            } else {
+                step_idx(p.combo_idx as usize, n, delta)
+            };
+            hook::customize_set_factory_combo(next as u32);
+            return Some((format!("Factory Colors -> Combo {} of {n}", next + 1), true));
+        }
+        CustomizePart(cat_hash) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let (_, cats) = hook::lsc_categories_snapshot();
+            let c = cats.iter().find(|c| c.cat_hash == cat_hash)?;
+            let opts = customize_part_options(c);
+            if opts.is_empty() {
+                return None;
+            }
+            let next = match opts.iter().position(|&h| h == c.current_item) {
+                Some(i) => step_idx(i, opts.len(), delta),
+                None if delta < 0 => opts.len() - 1,
+                None => 0,
+            };
+            hook::customize_set_part(cat_hash, opts[next]);
+            let name = customize_part_name(c, opts[next], next, opts.len());
+            return Some((format!("{} -> {name}", c.label), true));
+        }
+        CycleSpawnPaintPrimary => {
+            tr.spawn_paint_primary_idx =
+                step_idx(tr.spawn_paint_primary_idx, eng::SPAWN_PAINT_CHOICES, delta);
+            let name = spawn_paint_label(tr.spawn_paint_primary_idx, false);
+            return Some((format!("Spawn Color: Main -> {name}"), true));
+        }
+        CycleSpawnPaintSecondary => {
+            tr.spawn_paint_secondary_idx =
+                step_idx(tr.spawn_paint_secondary_idx, eng::SPAWN_PAINT_CHOICES, delta);
+            let name = spawn_paint_label(tr.spawn_paint_secondary_idx, true);
+            return Some((format!("Spawn Color: Second -> {name}"), true));
+        }
         SpawnVehicle(hash64) => {
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            hook::customize_clear();
             eng::enqueue(MainThreadCmd::SpawnVehicleHash64 {
                 hash64,
                 keep_prev: tr.veh_keep_prev,
                 warp_inside: tr.veh_warp_in,
                 disable_alarm: tr.veh_disable_alarm,
+                primary_paint: tr.spawn_paint_primary_idx.min(eng::SPAWN_PAINT_CHOICES - 1) as u8,
+                secondary_paint: tr.spawn_paint_secondary_idx.min(eng::SPAWN_PAINT_CHOICES - 1)
+                    as u8,
             });
             crate::neural_engine::trigger_scene_reset();
             return Some((
@@ -7358,7 +8190,6 @@ pub fn execute_trainer_action(
             tr.paint_primary_idx =
                 step_idx(tr.paint_primary_idx, eng::VEHICLE_PAINT_PRESETS.len(), delta);
             let (name, rgb) = eng::VEHICLE_PAINT_PRESETS[tr.paint_primary_idx];
-            eng::enqueue(MainThreadCmd::SetVehiclePrimaryRgbNative(rgb));
             eng::enqueue(MainThreadCmd::SetVehicleCustomRgb(rgb));
             return Some((format!("Primary Paint -> {name}"), true));
         }
@@ -7388,20 +8219,14 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            eng::enqueue(MainThreadCmd::VehicleDoors {
-                mode: 1,
-                door_idx: -1,
-            });
+            eng::enqueue(vehicle_doors_all_cmd(true));
             return Some(("Opened all doors".into(), true));
         }
         CloseAllDoors => {
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            eng::enqueue(MainThreadCmd::VehicleDoors {
-                mode: 2,
-                door_idx: -1,
-            });
+            eng::enqueue(vehicle_doors_all_cmd(false));
             return Some(("Closed all doors".into(), true));
         }
         RandomizePlate => {
@@ -7553,7 +8378,6 @@ pub fn execute_trainer_action(
                 ammo_award_hash32,
                 equip: true,
             });
-            eng::enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
             return Some((format!("Equipped {wep_name}"), true));
         }
 
@@ -8614,13 +9438,30 @@ pub fn execute_trainer_action(
             return Some((if on { "Vehicle Weapons ON".into() } else { "Vehicle Weapons OFF".into() }, true));
         }
         ToggleVehTowMagnet => {
-            let on = !eng::is_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET);
-            eng::set_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET, on);
-            return Some((if on { "Tow Magnet ON".into() } else { "Tow Magnet OFF".into() }, true));
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let was_on = eng::is_loop_ex(hook::LOOP_EX_VEH_TOW_MAGNET);
+            eng::enqueue(MainThreadCmd::ToggleVehicleTowMagnet);
+            return Some((
+                if was_on {
+                    "Tow Magnet: detaching...".into()
+                } else {
+                    "Tow Magnet: locking nearest car behind you".into()
+                },
+                true,
+            ));
         }
         ToggleVehSlamStance => {
             let on = !eng::is_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE);
-            eng::set_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE, on);
+            if on {
+                hook::set_veh_slam_z(-0.35);
+                eng::set_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE, true);
+            } else {
+                hook::set_veh_slam_z(0.0);
+                eng::set_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE, false);
+                eng::enqueue(MainThreadCmd::SetVehicleGravityFloat(9.8));
+            }
             return Some((if on { "Slam Stance Lowrider ON".into() } else { "Slam Stance OFF".into() }, true));
         }
         ToggleGhostRider => {
@@ -8632,6 +9473,7 @@ pub fn execute_trainer_action(
         ToggleVehInvisible => {
             let on = !eng::is_loop(hook::LOOP_VEH_INVISIBLE);
             eng::set_loop(hook::LOOP_VEH_INVISIBLE, on);
+            eng::enqueue(MainThreadCmd::SetVehicleInvisible(on));
             return Some((if on { "Invisible Boatmobile ON".into() } else { "Vehicle Visible".into() }, true));
         }
         ToggleVehIceDrift => {
@@ -10094,11 +10936,16 @@ pub fn execute_trainer_action(
             ));
         }
         CycleProfileTier => {
+            if eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT) {
+                return Some(("Turn off Lock Profile to Professional first".into(), false));
+            }
             if delta != 0 {
                 tr.profile_tier_idx =
-                    step_idx(tr.profile_tier_idx, CRIMINAL_PROFILE_TIERS.len(), delta);
+                    step_idx(tr.profile_tier_idx, criminal_profile_top() + 1, delta);
             }
-            let (lbl, score) = CRIMINAL_PROFILE_TIERS[tr.profile_tier_idx];
+            tr.profile_tier_idx = tr.profile_tier_idx.min(criminal_profile_top());
+            let lbl = criminal_profile_tier_label(tr.profile_tier_idx);
+            let score = CRIMINAL_PROFILE_TIER_SCORES[tr.profile_tier_idx.min(CRIMINAL_PROFILE_TIER_SCORES.len() - 1)];
             tr.profile_raw_score = score;
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
@@ -10119,6 +10966,9 @@ pub fn execute_trainer_action(
             ));
         }
         AdjustProfileScore => {
+            if eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT) {
+                return Some(("Turn off Lock Profile to Professional first".into(), false));
+            }
             tr.profile_raw_score = if delta == 0 {
                 0.0
             } else {
@@ -10138,24 +10988,6 @@ pub fn execute_trainer_action(
                 format!(
                     "Criminal Profile Score ({}) -> {:+.0}",
                     PROFILE_TARGETS[tr.profile_target as usize], tr.profile_raw_score
-                ),
-                true,
-            ));
-        }
-        ToggleLockCriminalProfile => {
-            let on = !eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT);
-            eng::set_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT, on);
-            if eng::status().attached {
-                eng::enqueue(MainThreadCmd::SetTemperamentLock {
-                    target: tr.profile_target,
-                    locked: on,
-                });
-            }
-            return Some((
-                format!(
-                    "Lock Criminal Profile ({}) {}",
-                    PROFILE_TARGETS[tr.profile_target as usize],
-                    if on { "ON" } else { "OFF" }
                 ),
                 true,
             ));
@@ -10265,4 +11097,16 @@ pub fn execute_trainer_action(
         }
     }
     None
+}
+
+#[inline]
+pub(crate) fn vehicle_doors_all_cmd(open: bool) -> MainThreadCmd {
+    MainThreadCmd::VehicleDoors {
+        mode: if open {
+            hook::VEH_DOOR_MODE_OPEN
+        } else {
+            hook::VEH_DOOR_MODE_SHUT
+        },
+        door_idx: -1,
+    }
 }

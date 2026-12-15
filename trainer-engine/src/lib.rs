@@ -563,6 +563,39 @@ pub const VEHICLE_PAINT_PRESETS: &[(&str, [u8; 3])] = &[
     ("Sunset Orange", [255, 98, 20]),
 ];
 
+/// Vehicle Spawner paint palette. Spawn paint choice codes: `0` = Factory (game's own colour),
+/// `1` = Random (primary) / Same as Primary (secondary), `2..` = `SPAWN_PAINT_COLORS[code - 2]`.
+/// Each colour is matched to the closest paint the spawned model actually offers.
+pub const SPAWN_PAINT_COLORS: &[(&str, [u8; 3])] = &[
+    ("Black", [12, 13, 16]),
+    ("Graphite", [40, 42, 46]),
+    ("Gunmetal Gray", [74, 78, 84]),
+    ("Silver", [170, 174, 178]),
+    ("Pearl White", [244, 246, 250]),
+    ("Candy Red", [196, 12, 24]),
+    ("Dark Crimson", [120, 10, 20]),
+    ("Sunset Orange", [255, 98, 20]),
+    ("Race Yellow", [255, 207, 32]),
+    ("Solar Gold", [214, 164, 52]),
+    ("Lime Green", [152, 210, 35]),
+    ("Emerald Green", [18, 160, 90]),
+    ("Racing Green", [18, 52, 40]),
+    ("Teal", [0, 128, 128]),
+    ("Cyber Cyan", [0, 224, 255]),
+    ("Sky Blue", [90, 170, 235]),
+    ("Electric Blue", [26, 108, 255]),
+    ("Midnight Blue", [18, 30, 80]),
+    ("Royal Violet", [110, 40, 200]),
+    ("Vice Hot Pink", [255, 28, 148]),
+    ("Bubblegum Pink", [250, 160, 200]),
+    ("Bronze", [142, 111, 62]),
+    ("Chocolate Brown", [70, 42, 26]),
+    ("Sand Beige", [205, 190, 160]),
+];
+
+/// Number of Vehicle Spawner paint choice codes (Factory + Random/Same + every palette colour).
+pub const SPAWN_PAINT_CHOICES: usize = SPAWN_PAINT_COLORS.len() + 2;
+
 pub const VEHICLE_CLASSES: &[&str] = &[
     "All",
     "Super",

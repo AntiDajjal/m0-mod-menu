@@ -93,6 +93,11 @@ pub const LOOP_SUPER_SWIM: u64 = 1 << 52;
 pub const LOOP_ANTI_GRAV_TRAFFIC: u64 = 1 << 53;
 pub const LOOP_RAINBOW_TRAFFIC: u64 = 1 << 54;
 
+/// Vehicle door command modes shared between UI actions and main-thread dispatcher.
+pub const VEH_DOOR_MODE_OPEN: u8 = 0;
+pub const VEH_DOOR_MODE_SHUT: u8 = 1;
+pub const VEH_DOOR_MODE_BREAK: u8 = 2;
+
 // Schema v11.0 Extended Loop Mask (`LOOP_MASK_EX`) â€” unlimited room for all remaining MenyooSP & GTA loops!
 pub const LOOP_EX_BREATHE_FIRE: u64 = 1 << 0;
 pub const LOOP_EX_GHOST_RIDER: u64 = 1 << 1;
@@ -205,11 +210,15 @@ pub enum MainThreadCmd {
     SetWantedLevel(i32),
     CycleWeather,
     ForceWeather { prev: i32, next: i32, interp: f32, lock: bool },
+    /// `primary_paint` / `secondary_paint` are Vehicle Spawner paint choice codes
+    /// (see `crate::SPAWN_PAINT_COLORS`; `0` = keep the game's factory colour).
     SpawnVehicleHash64 {
         hash64: u64,
         keep_prev: bool,
         warp_inside: bool,
         disable_alarm: bool,
+        primary_paint: u8,
+        secondary_paint: u8,
     },
     SetClockTime { hour: i32, minute: i32, second: i32 },
     SetClockPaused(bool),
@@ -706,6 +715,26 @@ pub enum MainThreadCmd {
         item_hash: u32,
     },
     MaxOutVehicleLscMods,
+    /// "Customize This Car": rescan the car you're in (or the last one you spawned).
+    CustomizeRescan,
+    CustomizeSetPaint {
+        slot: u8,
+        item_hash: u32,
+    },
+    CustomizeSetFactoryCombo(u32),
+    /// Puts the customize car's parts (and paint changed on that page) back to how it was first scanned.
+    CustomizeReset,
+    /// Adds the hidden station "The Vault Radio" to the radio wheel for this session.
+    UnlockVaultRadio,
+    CustomizeSetPart {
+        cat_hash: u32,
+        item_hash: u32,
+        remove: bool,
+    },
+    /// Deletes Vehicle Spawner cars: the newest one, or (`all`) every one still around.
+    DeleteMySpawnedVehicles {
+        all: bool,
+    },
     WashVehicleNative,
     SetVehicleHeadlightsNative(bool),
     SetVehicleHighbeamsNative(bool),
@@ -1305,6 +1334,7 @@ struct PendingEscortConvoy {
 struct PendingWeaponEquip {
     hashes: [u32; 8],
     count: usize,
+    delay_ticks: u8,
     ticks_left: u32,
 }
 
@@ -2123,6 +2153,14 @@ static PED_RIOT_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RAINBO_INPLACE_ALT_PED: AtomicBool = AtomicBool::new(false);
 static POOL_CUR_MAYHEM: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_ANTIGRAV: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_JUMP_AROUND_P: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_JUMP_AROUND_V: AtomicU32 = AtomicU32::new(0);
+static JUMP_AROUND_PASS: AtomicU32 = AtomicU32::new(0);
+/// Sticky Tires owns the grip override it set (so turning it off restores normal grip).
+static STICKY_TIRES_GRIP_ON: AtomicBool = AtomicBool::new(false);
+/// Fire/flame effects self-protection (see `step_fire_fx_self_guard`).
+static FIRE_FX_GUARD_ON: AtomicBool = AtomicBool::new(false);
+static FIRE_FX_GUARD_VEH: AtomicU64 = AtomicU64::new(0);
 static POOL_CUR_RAINBOW: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FREEZE_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FREEZE_P: AtomicU32 = AtomicU32::new(0);
@@ -2222,6 +2260,21 @@ fn cmd_is_same_coalesce_slot(prev: &MainThreadCmd, next: &MainThreadCmd) -> bool
             | (MainThreadCmd::ApplyBodyFatMuscle { .. }, MainThreadCmd::ApplyBodyFatMuscle { .. })
             | (MainThreadCmd::SetBodyMuscleDefinition(_), MainThreadCmd::SetBodyMuscleDefinition(_))
             | (MainThreadCmd::SetVehicleCustomRgb(_), MainThreadCmd::SetVehicleCustomRgb(_))
+            | (MainThreadCmd::SetVehicleSecondaryRgb(_), MainThreadCmd::SetVehicleSecondaryRgb(_))
+            | (
+                MainThreadCmd::SetVehiclePrimaryRgbNative(_),
+                MainThreadCmd::SetVehiclePrimaryRgbNative(_),
+            )
+            | (MainThreadCmd::SetVehicleNeonRgb(_), MainThreadCmd::SetVehicleNeonRgb(_))
+            | (MainThreadCmd::SetVehicleTireSmokeRgb(_), MainThreadCmd::SetVehicleTireSmokeRgb(_))
+            | (MainThreadCmd::SetVehicleGloss(_), MainThreadCmd::SetVehicleGloss(_))
+            | (MainThreadCmd::SetVehicleDirtLevel(_), MainThreadCmd::SetVehicleDirtLevel(_))
+            | (MainThreadCmd::SetVehicleGripMult(_), MainThreadCmd::SetVehicleGripMult(_))
+            | (MainThreadCmd::SetVehicleFuelRate(_), MainThreadCmd::SetVehicleFuelRate(_))
+            | (MainThreadCmd::SetVehicleLightMult(_), MainThreadCmd::SetVehicleLightMult(_))
+            | (MainThreadCmd::SetVehicleTintParam(_), MainThreadCmd::SetVehicleTintParam(_))
+            | (MainThreadCmd::SetVehicleAlpha(_), MainThreadCmd::SetVehicleAlpha(_))
+            | (MainThreadCmd::SetVehicleGravityFloat(_), MainThreadCmd::SetVehicleGravityFloat(_))
             | (MainThreadCmd::ApplyStagedCustomCharacter, MainThreadCmd::ApplyStagedCustomCharacter)
     )
 }
@@ -2535,6 +2588,30 @@ pub struct Wave8Status {
 }
 
 static LAST_TRACKER_CLEANED_VEH: AtomicU64 = AtomicU64::new(0);
+
+/// Vehicle Spawner paint picked for the next menu spawn of `hash64` (choice codes, see
+/// `crate::SPAWN_PAINT_COLORS`).
+#[derive(Clone, Copy, Debug)]
+struct SpawnPaintReq {
+    hash64: u64,
+    primary: u8,
+    secondary: u8,
+}
+
+/// Resolved paint for a freshly spawned car, re-applied a few times while the game finishes
+/// setting the car up (it can roll its own random factory colour after tick 0).
+#[derive(Clone, Copy, Debug)]
+struct SpawnPaintSettle {
+    veh: u64,
+    ent: u32,
+    primary: Option<([u8; 3], u8)>,
+    secondary: Option<([u8; 3], u8)>,
+    ticks: u32,
+}
+
+static NEXT_SPAWN_PAINT: Mutex<Option<SpawnPaintReq>> = Mutex::new(None);
+static SPAWN_PAINT_SETTLE: Mutex<Option<SpawnPaintSettle>> = Mutex::new(None);
+static HAS_SPAWN_PAINT_SETTLE: AtomicBool = AtomicBool::new(false);
 static DIAG_W8_TRACKER_REMOVALS: AtomicU32 = AtomicU32::new(0);
 static DIAG_W8_TRACKER_MOD_REMOVED: AtomicU32 = AtomicU32::new(0);
 static DIAG_W8_TRACKER_FLAGS_AFTER: AtomicU32 = AtomicU32::new(0xFFFF);
@@ -2921,6 +2998,8 @@ pub struct LscCategorySnapshot {
     /// Human-readable item names parallel to `items` (resolved from external `names.json` + GXT fallback).
     pub item_names: Vec<String>,
     pub current_item: u32,
+    /// Item fitted when the car was scanned (`0` = slot was empty, so "None" is a valid choice).
+    pub original_item: u32,
 }
 
 /// Lock-free telemetry snapshot for Wave 9 (`v2.9.0`) Cinema Cam, Dolly Path, Wave Survival Arena,
@@ -4664,6 +4743,8 @@ static RAINBOW_NEON_HUE_BITS: AtomicU32 = AtomicU32::new(120.0f32.to_bits());
 static RAINBOW_TRAFFIC_HUE_BITS: AtomicU32 = AtomicU32::new(210.0f32.to_bits());
 static WEAPON_GIVE_QUEUE: Mutex<VecDeque<(u32, u32, u32)>> = Mutex::new(VecDeque::new());
 static WEAPON_EQUIP_CANDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static LAST_EQUIPPED_WEP_HASH: AtomicU32 = AtomicU32::new(0);
+static LAST_EQUIPPED_WEP_MS: AtomicU64 = AtomicU64::new(0);
 static TEXT_RESOLVE_REQ: Mutex<Option<TextResolveRequest>> = Mutex::new(None);
 static HAS_TEXT_RESOLVE: AtomicBool = AtomicBool::new(false);
 static SPOONER_STATE: Mutex<SpoonerState> = Mutex::new(SpoonerState {
@@ -4722,6 +4803,7 @@ static SUPER_RUN_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_RUN_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_RUN_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
 static SUPER_RUN_SPRINT_LATCH_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_SWIM_PREV_MS: AtomicU64 = AtomicU64::new(0);
 static CAM_FOV_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static VEH_MAX_SPEED_BITS: AtomicU32 = AtomicU32::new(90.0f32.to_bits());
 static VEH_SLAM_Z_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -4786,6 +4868,8 @@ struct PendingWpSettle {
 #[derive(Clone, Copy, Debug)]
 struct TpFallShieldState {
     ped: u64,
+    /// The car the player teleported in (0 = on foot); shielded too, so a drop doesn't wreck it.
+    veh: u64,
     rem_ticks: u32,
     calm_ticks: u8,
     last_z: f32,
@@ -4965,6 +5049,53 @@ static DIAG_LAST_PED_DRAW_HANDLER: AtomicU64 = AtomicU64::new(0);
 static DIAG_LAST_PED_OUTFIT: AtomicU32 = AtomicU32::new(0);
 static DIAG_LAST_PROP_DRAW_HANDLER: AtomicU64 = AtomicU64::new(0);
 static LAST_VEH_CUSTOM_RGB: AtomicU32 = AtomicU32::new(0);
+static LAST_VEH_CUSTOM_RGB_VEH: AtomicU64 = AtomicU64::new(0);
+static LAST_DRIVEN_VEH: AtomicU64 = AtomicU64::new(0);
+static LAST_RAINBOW_VEH: AtomicU64 = AtomicU64::new(0);
+static LAST_RAINBOW_NEON_VEH: AtomicU64 = AtomicU64::new(0);
+static POWER_PREV_VEH: AtomicU64 = AtomicU64::new(0);
+static POWER_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static POWER_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
+static POWER_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static POWER_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static CAR_JUMP_PREV_VEH: AtomicU64 = AtomicU64::new(0);
+static CAR_JUMP_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static CAR_JUMP_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
+static CAR_JUMP_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static CAR_JUMP_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_BRAKE_PREV_VEH: AtomicU64 = AtomicU64::new(0);
+static SUPER_BRAKE_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static SUPER_BRAKE_PREV_X_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_BRAKE_PREV_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static SUPER_BRAKE_PREV_Z_BITS: AtomicU32 = AtomicU32::new(0);
+static VEH_FLY_PREV_MS: AtomicU64 = AtomicU64::new(0);
+
+fn reset_vehicle_runtime_statics() {
+    LAST_DRIVEN_VEH.store(0, Ordering::Relaxed);
+    LAST_VEH_CUSTOM_RGB.store(0, Ordering::Relaxed);
+    LAST_VEH_CUSTOM_RGB_VEH.store(0, Ordering::Relaxed);
+    LAST_RAINBOW_VEH.store(0, Ordering::Relaxed);
+    LAST_RAINBOW_NEON_VEH.store(0, Ordering::Relaxed);
+    VEH_GRIP_MULT_OVERRIDE_BITS.store(0, Ordering::Relaxed);
+    TOWED_VEH_PTR.store(0, Ordering::Relaxed);
+    POWER_PREV_VEH.store(0, Ordering::Relaxed);
+    POWER_PREV_MS.store(0, Ordering::Relaxed);
+    POWER_PREV_X_BITS.store(0, Ordering::Relaxed);
+    POWER_PREV_Y_BITS.store(0, Ordering::Relaxed);
+    POWER_PREV_Z_BITS.store(0, Ordering::Relaxed);
+    CAR_JUMP_PREV_VEH.store(0, Ordering::Relaxed);
+    CAR_JUMP_PREV_MS.store(0, Ordering::Relaxed);
+    CAR_JUMP_PREV_X_BITS.store(0, Ordering::Relaxed);
+    CAR_JUMP_PREV_Y_BITS.store(0, Ordering::Relaxed);
+    CAR_JUMP_PREV_Z_BITS.store(0, Ordering::Relaxed);
+    SUPER_BRAKE_PREV_VEH.store(0, Ordering::Relaxed);
+    SUPER_BRAKE_PREV_MS.store(0, Ordering::Relaxed);
+    SUPER_BRAKE_PREV_X_BITS.store(0, Ordering::Relaxed);
+    SUPER_BRAKE_PREV_Y_BITS.store(0, Ordering::Relaxed);
+    SUPER_BRAKE_PREV_Z_BITS.store(0, Ordering::Relaxed);
+    VEH_FLY_PREV_MS.store(0, Ordering::Relaxed);
+    PREV_CAR_JUMP_KEY.store(false, Ordering::Relaxed);
+}
 static TEXT_RESOLVE_CLIENT_LOCK: Mutex<()> = Mutex::new(());
 static PROBE_INPUT_BITS: AtomicU32 = AtomicU32::new(0);
 static VEH_GRIP_MULT_OVERRIDE_BITS: AtomicU32 = AtomicU32::new(0);
@@ -5294,6 +5425,10 @@ pub fn set_veh_max_speed(mps: f32) {
 
 pub fn set_veh_slam_z(dz: f32) {
     VEH_SLAM_Z_BITS.store(dz.clamp(-0.35, 0.35).to_bits(), Ordering::Relaxed);
+}
+
+pub fn veh_slam_z() -> f32 {
+    f32::from_bits(VEH_SLAM_Z_BITS.load(Ordering::Relaxed))
 }
 
 pub fn spooner_attach_bone() -> u8 {
@@ -7197,8 +7332,42 @@ pub fn uninstall() -> Result<(), &'static str> {
     LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
     SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
     SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
+    SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
     HAS_QUEUED_CMDS.store(false, Ordering::Relaxed);
     LAST_TRACKER_CLEANED_VEH.store(0, Ordering::Relaxed);
+    STICKY_TIRES_GRIP_ON.store(false, Ordering::Relaxed);
+    LAST_EQUIPPED_WEP_HASH.store(0, Ordering::Relaxed);
+    LAST_EQUIPPED_WEP_MS.store(0, Ordering::Relaxed);
+    reset_vehicle_runtime_statics();
+    FIRE_FX_GUARD_ON.store(false, Ordering::Relaxed);
+    FIRE_FX_GUARD_VEH.store(0, Ordering::Relaxed);
+    TEMP_VERIFY_TICKS.store(0, Ordering::Relaxed);
+    TEMP_VERIFY_TRIES.store(0, Ordering::Relaxed);
+    VAULT_RADIO_BASE.store(0, Ordering::Relaxed);
+    VAULT_RADIO_RESULT.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = NEXT_SPAWN_PAINT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = SPAWN_PAINT_SETTLE.lock() {
+        *g = None;
+    }
+    HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+    if let Ok(mut w) = DELETE_WATCH.lock() {
+        w.clear();
+    }
+    HAS_DELETE_WATCH.store(false, Ordering::Relaxed);
+    CUSTOMIZE_VEH.store(0, Ordering::Relaxed);
+    CUSTOMIZE_ENT.store(0, Ordering::Relaxed);
+    CUSTOMIZE_RESCAN_TICKS.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = MY_SPAWNED_VEHS.lock() {
+        g.clear();
+    }
     HAS_GHOST_PREVIEW_WORK.store(false, Ordering::Relaxed);
     GHOST_PREVIEW_ACTIVE_VEH.store(0, Ordering::Relaxed);
     GHOST_PREVIEW_ACTIVE_HASH64.store(0, Ordering::Relaxed);
@@ -7784,6 +7953,12 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || STRIP_WORLD_WAS_ACTIVE.load(Ordering::Relaxed)
         || ONE_SHOT_WAS_ACTIVE.load(Ordering::Relaxed)
         || PED_RIOT_WAS_ACTIVE.load(Ordering::Relaxed)
+        || STICKY_TIRES_GRIP_ON.load(Ordering::Relaxed)
+        || FIRE_FX_GUARD_ON.load(Ordering::Relaxed)
+        || HAS_SPAWN_PAINT_SETTLE.load(Ordering::Relaxed)
+        || HAS_DELETE_WATCH.load(Ordering::Relaxed)
+        || TEMP_VERIFY_TICKS.load(Ordering::Relaxed) > 0
+        || CUSTOMIZE_RESCAN_TICKS.load(Ordering::Relaxed) > 0
         || HAS_CUSTOM_BODY_MORPHS.load(Ordering::Relaxed)
         || NO_WITNESSES_WAS_ACTIVE.load(Ordering::Relaxed)
         || NO_OPEN_CARRY_WAS_ACTIVE.load(Ordering::Relaxed)
@@ -8080,9 +8255,13 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_VEH_FLY) != 0 {
             step_veh_fly(base, &rvas);
+        } else {
+            VEH_FLY_PREV_MS.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_POWER) != 0 {
             step_veh_power_boost(base, &rvas);
+        } else {
+            POWER_PREV_VEH.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_WEAPONS) != 0 {
             step_veh_weapons(base, &rvas);
@@ -8092,12 +8271,13 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_VEH_CAR_JUMP) != 0 {
             step_veh_car_jump(base, &rvas);
+        } else {
+            CAR_JUMP_PREV_VEH.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_SUPER_BRAKE) != 0 {
             step_veh_super_brake(base, &rvas);
-        }
-        if (loops & LOOP_VEH_STICKY_TIRES) != 0 {
-            step_veh_sticky_tires(base, &rvas);
+        } else {
+            SUPER_BRAKE_PREV_VEH.store(0, Ordering::Relaxed);
         }
         if (loops & LOOP_VEH_SUPER_DOWNFORCE) != 0 {
             step_veh_super_downforce(base, &rvas);
@@ -8110,12 +8290,26 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
         if (loops & LOOP_SUPER_SWIM) != 0 {
             step_super_swim(base, &rvas);
+        } else {
+            SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
         }
+    } else {
+        VEH_FLY_PREV_MS.store(0, Ordering::Relaxed);
+        POWER_PREV_VEH.store(0, Ordering::Relaxed);
+        CAR_JUMP_PREV_VEH.store(0, Ordering::Relaxed);
+        SUPER_BRAKE_PREV_VEH.store(0, Ordering::Relaxed);
+    }
+    if (loops & LOOP_VEH_STICKY_TIRES) != 0 {
+        if tick % 10 == 0 {
+            step_veh_sticky_tires(base, &rvas);
+        }
+    } else if STICKY_TIRES_GRIP_ON.load(Ordering::Relaxed) {
+        release_sticky_tires_grip(base, &rvas);
     }
     if (loops & LOOP_VEH_DRIVE_ON_WATER) != 0 {
         step_veh_drive_on_water(base, &rvas);
     }
-    if (loops & LOOP_VEH_RAMP_PLOW) != 0 && tick % 3 == 0 {
+    if (loops & LOOP_VEH_RAMP_PLOW) != 0 {
         step_veh_ramp_plow(base, &rvas);
     }
     if (loops & LOOP_BLACK_HOLE) != 0 && tick % 6 == 2 {
@@ -8150,28 +8344,52 @@ extern "system" fn menyoo_main_tick_trampoline() {
         }
     }
 
-    // 5. Smooth throttled Rainbow Vehicle Paint (~5 Hz) & Underglow Neon (~10 Hz) cycles!
+    // 5. Smooth throttled Rainbow Vehicle Paint & Underglow Neon cycles!
     if (need_veh_rainbow && (loops & LOOP_VEH_RAINBOW) != 0)
         || (need_veh_rainbow_neon && (loops & LOOP_VEH_RAINBOW_NEON) != 0)
     {
         let pt0 = prof.then(Instant::now);
-        if need_veh_rainbow && (loops & LOOP_VEH_RAINBOW) != 0 {
+        if need_veh_rainbow
+            && (loops & LOOP_VEH_RAINBOW) != 0
+            && let Some(veh) = active_or_last_vehicle(base, &rvas)
+        {
+            LAST_RAINBOW_VEH.store(veh, Ordering::Relaxed);
             let mut hue = f32::from_bits(RAINBOW_HUE_BITS.load(Ordering::Relaxed));
             hue = (hue + 16.0) % 360.0;
             RAINBOW_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
             let rgb = trainer::hsv_to_rgb_f32(hue, 1.0, 1.0);
-            apply_vehicle_rgb_f32(base, &rvas, rgb);
+            if !try_paint_vehicle_shader_rgb(base, &rvas, veh, rgb) && tick % 4 == 0 {
+                let target = [
+                    (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ];
+                apply_vehicle_body_paint_rgb(base, &rvas, veh, 0, target, 0, true);
+            }
+        } else if (loops & LOOP_VEH_RAINBOW) == 0 {
+            LAST_RAINBOW_VEH.store(0, Ordering::Relaxed);
         }
-        if need_veh_rainbow_neon && (loops & LOOP_VEH_RAINBOW_NEON) != 0 {
+        if need_veh_rainbow_neon
+            && (loops & LOOP_VEH_RAINBOW_NEON) != 0
+            && let Some(veh) = active_or_last_vehicle(base, &rvas)
+        {
+            if LAST_RAINBOW_NEON_VEH.swap(veh, Ordering::Relaxed) != veh {
+                apply_vehicle_neon_enabled_on(base, &rvas, veh, true);
+            }
             let mut hue = f32::from_bits(RAINBOW_NEON_HUE_BITS.load(Ordering::Relaxed));
             hue = (hue + 10.2) % 360.0;
             RAINBOW_NEON_HUE_BITS.store(hue.to_bits(), Ordering::Relaxed);
             let rgb = trainer::hsv_to_rgb_f32(hue, 1.0, 1.0);
-            apply_vehicle_neon_rgb(base, &rvas, rgb);
+            apply_vehicle_neon_rgb_on(base, &rvas, veh, rgb);
+        } else if (loops & LOOP_VEH_RAINBOW_NEON) == 0 {
+            LAST_RAINBOW_NEON_VEH.store(0, Ordering::Relaxed);
         }
         if let Some(t0) = pt0 {
             record_loop_profile_us(PROF_RAINBOW_VEH, t0.elapsed().as_micros() as u64);
         }
+    } else {
+        LAST_RAINBOW_VEH.store(0, Ordering::Relaxed);
+        LAST_RAINBOW_NEON_VEH.store(0, Ordering::Relaxed);
     }
 
     // 5b. Live Meteor Shower fireball rain!
@@ -8294,12 +8512,16 @@ extern "system" fn menyoo_main_tick_trampoline() {
             LAST_VEH_GOD_PTR.store(0, Ordering::Relaxed);
         }
         if !repaired_veh_this_tick
-            && (((loops & LOOP_VEH_AUTO_REPAIR) != 0 && tick % 45 == 0)
-                || ((loops & LOOP_AUTO_CLEAN) != 0 && tick % 45 == 0))
+            && (loops & LOOP_VEH_AUTO_REPAIR) != 0
+            && tick % 45 == 0
+            && let Some(veh) = active_or_last_vehicle(base, &rvas)
         {
-            run_cmd_on_main_thread(base, &rvas, MainThreadCmd::VehicleRepairSilent);
+            repair_vehicle_silent_on(base, &rvas, veh);
         }
         if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 45 == 0 {
+            if let Some(veh) = active_or_last_vehicle(base, &rvas) {
+                apply_super_wash_vehicle_on(base, &rvas, veh);
+            }
             apply_ped_clean_damage(base, &rvas);
         }
         if (loops & LOOP_NO_RAGDOLL) != 0 {
@@ -8335,8 +8557,10 @@ extern "system" fn menyoo_main_tick_trampoline() {
         if (loops & LOOP_INF_CORES_SPECIAL) != 0 {
             apply_ped_replenish_all_cores(base, &rvas);
         }
-        if (loops & LOOP_VEH_INF_FUEL) != 0 {
-            apply_refill_vehicle_fuel(base, &rvas);
+        if (loops & LOOP_VEH_INF_FUEL) != 0
+            && let Some(veh) = active_or_last_vehicle(base, &rvas)
+        {
+            apply_refill_vehicle_fuel_on(base, &rvas, veh);
         }
         if (loops & LOOP_NO_WITNESSES) != 0 && tick % 45 == 0 {
             NO_WITNESSES_WAS_ACTIVE.store(true, Ordering::Relaxed);
@@ -8466,7 +8690,12 @@ fn read_current_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
         return None;
     }
     let veh = trainer::safe_read::<u64>((base + rvas.current_vehicle) as usize)?;
-    (veh > 0x10000).then_some(veh)
+    if veh > 0x10000 {
+        LAST_DRIVEN_VEH.store(veh, Ordering::Relaxed);
+        Some(veh)
+    } else {
+        None
+    }
 }
 
 /// Sets a single `eDamageProofFlags` bit on an entity (used by the temporary Teleport Landing
@@ -8595,23 +8824,38 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
     }
 }
 
-fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+fn repair_vehicle_silent_on(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh <= 0x10000 {
         return;
-    };
-    let comp = call_damage_proof(base, rvas, veh, enable);
-    if comp > 0x10000 {
-        DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
     }
-    if enable && rvas.fn_vehicle_repair_silent != 0 {
+    if rvas.fn_stop_entity_fire != 0 {
+        let stop_fire: extern "system" fn(*mut u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_stop_entity_fire) as usize) };
+        stop_fire(veh as *mut u8);
+    }
+    if rvas.fn_vehicle_repair_silent != 0 {
         let f: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
         f(veh);
     }
 }
 
+fn apply_vehicle_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return;
+    };
+    let comp = call_damage_proof(base, rvas, veh, enable);
+    if comp > 0x10000 {
+        DIAG_VEH_PROOF_COMP.store(comp, Ordering::Relaxed);
+    }
+    if enable {
+        repair_vehicle_silent_on(base, rvas, veh);
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn apply_vehicle_rgb_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
-    apply_vehicle_rgb_slot_f32(base, rvas, rgb, false);
+    apply_vehicle_rgb_slot_f32(base, rvas, rgb, false, true);
 }
 
 fn apply_player_reset_flags(base: u64, rvas: &RvaTable, mask: u8) {
@@ -9371,6 +9615,53 @@ fn step_super_run(base: u64, rvas: &RvaTable, tick: u64) {
     set_entity_velocity_native(base, rvas, ped, [wish[0] * spd, wish[1] * spd, vz]);
 }
 
+/// Moves a ped with the engine's own virtual `CEntity::SetPosition` and `bWarp = 0`, so its
+/// animation, heading and tasks keep running. Returns false if the call isn't available.
+fn nudge_ped_position(ent: u64, pos: [f32; 3]) -> bool {
+    if ent < 0x10000 || !pos.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) {
+        return false;
+    }
+    let Some(vtable) = trainer::safe_read::<u64>(ent as usize).filter(|&v| v > 0x10000) else {
+        return false;
+    };
+    let Some(set_pos_addr) = trainer::safe_read::<u64>((vtable + 0x178) as usize).filter(|&a| a > 0x10000)
+    else {
+        return false;
+    };
+    let world_pos = trainer::Vec4A([pos[0], pos[1], pos[2], 0.0]);
+    // SAFETY: same verified 5-arg virtual `CEntity::SetPosition(ent, &Vec4A, bUpdatePhys, bUpdateWorld,
+    // bWarp)` that `teleport_entity_native` uses, on the main thread, with bWarp = 0.
+    let set_pos: extern "system" fn(u64, *const trainer::Vec4A, u8, u8, u8) =
+        unsafe { std::mem::transmute(set_pos_addr as usize) };
+    set_pos(ent, &world_pos, 1, 1, 0);
+    true
+}
+
+/// True when a straight probe down from `pos` finds collision within `max_drop` metres.
+/// Without the raycast RVA it answers true, so features keep their old behaviour.
+fn entity_has_ground_below(
+    base: u64,
+    rvas: &RvaTable,
+    ent: u64,
+    pos: [f32; 3],
+    max_drop: f32,
+) -> bool {
+    if rvas.fn_worldprobe_raycast_sync == 0 {
+        return true;
+    }
+    let origin = [pos[0], pos[1], pos[2] + 0.55];
+    worldprobe_raycast_camera(base, rvas, ent, origin, [0.0, 0.0, -1.0], max_drop + 0.55)
+        .is_some()
+}
+
+/// Car is on the road or on water (boats, Drive on Water): the car-boost features only skip
+/// the case where it's actually flying through the air.
+fn vehicle_on_ground_or_water(base: u64, rvas: &RvaTable, veh: u64, pos: [f32; 3]) -> bool {
+    let water_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed))
+        + f32::from_bits(SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed));
+    pos[2] <= water_z + 1.5 || entity_has_ground_below(base, rvas, veh, pos, 2.5)
+}
+
 fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
     if !input_horn_held() {
         return; // E key or Xbox L3 (0x1000)
@@ -9378,7 +9669,7 @@ fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
     };
-    let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+    let Some((_right, fwd, _up, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
     let len = fwd[0].hypot(fwd[1]);
@@ -9386,11 +9677,9 @@ fn step_veh_horn_boost(base: u64, rvas: &RvaTable) {
         let nx = fwd[0] / len;
         let ny = fwd[1] / len;
         let nz = fwd[2].clamp(-0.35, 0.35);
-        pos[0] += nx * 0.9;
-        pos[1] += ny * 0.9;
-        pos[2] += nz * 0.9;
-        let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
-        set_entity_velocity_native(base, rvas, veh, [nx * 55.0, ny * 55.0, nz * 25.0]);
+        // Speed only: the old version also jumped the car 0.9 m forward every frame, which skipped
+        // collision checks and let it pass through traffic and walls.
+        set_entity_velocity_native(base, rvas, veh, [nx * 62.0, ny * 62.0, nz * 28.0]);
     }
 }
 
@@ -9637,6 +9926,9 @@ fn step_extra_powers_and_photo_freeze(
     if HAS_TP_FALL_SHIELD.load(Ordering::Relaxed) {
         step_tp_fall_shield(base, rvas);
     }
+    if (loops_ex & FIRE_FX_SELF_LOOPS) != 0 || FIRE_FX_GUARD_ON.load(Ordering::Relaxed) {
+        step_fire_fx_self_guard(base, rvas, loops_ex, tick);
+    }
     if (loops_ex & LOOP_EX_AUTO_TP_WAYPOINT) != 0 && tick % 12 == 0 {
         let pt0 = prof.then(Instant::now);
         step_auto_tp_waypoint(base, rvas, tick);
@@ -9811,6 +10103,10 @@ fn step_extra_powers_and_photo_freeze(
             record_loop_profile_us(PROF_CLONE_KEY_TRACKER, t0.elapsed().as_micros() as u64);
         }
     }
+    step_delete_watch(base, rvas, tick);
+    step_temperament_verify(base, rvas);
+    step_spawn_paint_settle(base, rvas);
+    step_customize_rescan(base, rvas);
     step_ghost_vehicle_preview(base, rvas, menu_open);
     step_auto_sync_active_metaped_type(base, rvas, tick);
     step_post_equip_fit_rebind(base, rvas, tick);
@@ -10141,12 +10437,20 @@ fn apply_orbital_strike_at_crosshair(base: u64, rvas: &RvaTable) {
 
 fn step_veh_fly(base: u64, rvas: &RvaTable) {
     let Some(veh) = read_current_vehicle(base, rvas) else {
+        VEH_FLY_PREV_MS.store(0, Ordering::Relaxed);
         return;
     };
     let Some((_right, fwd, _up, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
         return;
     };
-    let mut speed = 0.85f32;
+    let now_ms = mono_now_ms();
+    let prev_ms = VEH_FLY_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let dt_scale = if prev_ms != 0 && now_ms > prev_ms {
+        ((now_ms - prev_ms) as f32 / 16.67).clamp(0.25, 3.0)
+    } else {
+        1.0
+    };
+    let mut speed = 0.85f32 * dt_scale;
     let vk_up = BRIDGE.fc_up_vk.load(Ordering::Relaxed) as i32;
     let vk_down = BRIDGE.fc_down_vk.load(Ordering::Relaxed) as i32;
     let vk_turbo = BRIDGE.fc_turbo_vk.load(Ordering::Relaxed) as i32;
@@ -10175,18 +10479,37 @@ fn step_veh_fly(base: u64, rvas: &RvaTable) {
     if moved {
         let _ = teleport_entity_native(base, rvas, veh, pos, None, true);
     }
+    // Zero gravity drop every tick so the car hovers cleanly while Flying Car is active.
+    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.0]);
 }
 
+/// Jump Around!: nearby pedestrians and cars hop into the air (the player and their car are left
+/// alone). Uses an upward speed kick only; alternates peds/cars each pass to stay cheap.
 fn step_jump_around(base: u64, rvas: &RvaTable) {
-    let Some(veh) = read_current_vehicle(base, rvas) else {
+    let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
-    let Some((_r, _f, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+    let Some((_r, _f, _u, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
         return;
     };
-    pos[2] += 0.45;
-    let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
-    set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 5.5]);
+    let mut exclude = vec![ped];
+    if let Some(cur_v) = read_current_vehicle(base, rvas) {
+        exclude.push(cur_v);
+    }
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        exclude.extend(bgs.iter().copied());
+    }
+    let pass = JUMP_AROUND_PASS.fetch_add(1, Ordering::Relaxed);
+    let (pool_rva, cursor, up) = if pass % 2 == 0 {
+        (rvas.ped_pool, &POOL_CUR_JUMP_AROUND_P, 5.0)
+    } else {
+        (rvas.vehicle_pool, &POOL_CUR_JUMP_AROUND_V, 6.0)
+    };
+    for (_d, ent) in trainer::find_nearby_entities_in_pool_budgeted(
+        base, rvas, pool_rva, ppos, 40.0, &exclude, 6, cursor, 48,
+    ) {
+        set_entity_velocity_native(base, rvas, ent, [0.0, 0.0, up]);
+    }
 }
 
 /// Releases an active `strRequest` streaming handle cleanly via `release_model_request`.
@@ -10431,6 +10754,10 @@ fn try_complete_veh_drop(
                             clear_vehicle_alarm_bit_on(base, rvas, veh);
                         }
                     }
+                    start_spawn_paint(base, rvas, veh);
+                    remember_my_spawned_vehicle(base, rvas, veh);
+                    scan_customize_vehicle(base, rvas, veh);
+                    CUSTOMIZE_RESCAN_TICKS.store(30, Ordering::Relaxed);
                     log_veh_spawn_breadcrumb(&format!(
                         "done handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside} no_alarm={disable_alarm}"
                     ));
@@ -10603,6 +10930,12 @@ fn start_vehicle_spawn_with_opts(
     if post.is_none() {
         CAR_LAUNCH_SELECTED_HASH64.store(hash64, Ordering::Relaxed);
     }
+    // A Vehicle Spawner paint pick only belongs to the spawn it was sent with.
+    if let Ok(mut g) = NEXT_SPAWN_PAINT.lock()
+        && g.is_some_and(|r| post.is_some() || r.hash64 != hash64)
+    {
+        *g = None;
+    }
     // Release any prior pending streaming request tokens before starting a new one!
     if let Ok(mut p) = PENDING_SPAWN.try_lock()
         && let Some(mut old) = p.take()
@@ -10771,12 +11104,8 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::VehicleRepairSilent => {
-            if rvas.fn_vehicle_repair_silent != 0
-                && let Some(veh) = active_or_last_vehicle(base, rvas)
-            {
-                let f: extern "system" fn(u64) =
-                    unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
-                f(veh);
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+                repair_vehicle_silent_on(base, rvas, veh);
             }
         }
         MainThreadCmd::SetPlayerGodMode(on) => apply_player_god_mode(base, rvas, on),
@@ -10786,6 +11115,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 0x0100_0000u32 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b),
                 Ordering::Relaxed,
             );
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+                LAST_VEH_CUSTOM_RGB_VEH.store(veh, Ordering::Relaxed);
+            }
             apply_vehicle_primary_rgb_native(base, rvas, [r, g, b]);
         }
         MainThreadCmd::SetPedNoRagdoll(on) => apply_ped_no_ragdoll(base, rvas, on),
@@ -10836,8 +11168,17 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             keep_prev,
             warp_inside,
             disable_alarm,
+            primary_paint,
+            secondary_paint,
         } => {
             clear_ghost_vehicle_preview(base, rvas);
+            if let Ok(mut g) = NEXT_SPAWN_PAINT.lock() {
+                *g = (primary_paint != 0 || secondary_paint != 0).then_some(SpawnPaintReq {
+                    hash64,
+                    primary: primary_paint,
+                    secondary: secondary_paint,
+                });
+            }
             start_vehicle_spawn_with_opts(
                 base,
                 rvas,
@@ -10958,8 +11299,27 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_teleport_into_nearest_vehicle(base, rvas);
         }
         MainThreadCmd::WarpIntoLastSpawnedVehicle => {
-            let veh = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
-            if veh > 0x10000 {
+            let last = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
+            let mut target = if last > 0x10000
+                && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last)
+            {
+                Some(last)
+            } else {
+                DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+                None
+            };
+            if target.is_none() {
+                let driven = LAST_DRIVEN_VEH.load(Ordering::Relaxed);
+                if driven > 0x10000
+                    && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, driven)
+                {
+                    target = Some(driven);
+                } else {
+                    LAST_DRIVEN_VEH.store(0, Ordering::Relaxed);
+                }
+            }
+            if let Some(veh) = target {
+                let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
                 let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
             }
         }
@@ -10970,6 +11330,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                 base,
                 rvas,
                 [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0],
+                true,
                 true,
             );
         }
@@ -11123,6 +11484,9 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_ped_wardrobe_seed(base, rvas, seed);
         }
         MainThreadCmd::SetVehicleNeonRgb([r, g, b]) => {
+            if DIAG_NEON_CHANNELS_MASK.load(Ordering::Relaxed) == 0 {
+                apply_vehicle_neon_enabled(base, rvas, true);
+            }
             apply_vehicle_neon_rgb(
                 base,
                 rvas,
@@ -11221,14 +11585,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_vehicle_livery(base, rvas, idx);
         }
         MainThreadCmd::SetVehiclePlateText(plate8) => {
-            if let Some(veh) = active_or_last_vehicle(base, rvas) {
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
                 let len = plate8.iter().position(|&b| b == 0).unwrap_or(8);
                 let text = std::str::from_utf8(&plate8[..len]).unwrap_or("");
                 let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
             }
         }
         MainThreadCmd::RandomizeVehiclePlate => {
-            if let Some(veh) = active_or_last_vehicle(base, rvas) {
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
                 let tick = tick_count();
                 let seq = DIAG_VEH_PLATE_RANDOMIZED.load(Ordering::Relaxed);
                 let seed = ((tick as u32) ^ (seq.wrapping_mul(0x9E37_79B9)) ^ 0xA5A5_5A5A).max(1);
@@ -11236,7 +11600,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             }
         }
         MainThreadCmd::RefreshVehiclePlateText => {
-            if let Some(veh) = active_or_last_vehicle(base, rvas)
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0)
                 && let Some(cur) = read_vehicle_plate_text_live(base, rvas, veh)
             {
                 store_diag_plate_bytes(sanitize_license_plate_text(&cur));
@@ -11909,6 +12273,31 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::MaxOutVehicleLscMods => {
             max_out_vehicle_lsc_mods(base, rvas);
         }
+        MainThreadCmd::CustomizeRescan => {
+            if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+                scan_customize_vehicle(base, rvas, veh);
+            } else if customize_target(base, rvas).is_none() {
+                customize_clear();
+            }
+        }
+        MainThreadCmd::CustomizeSetPaint { slot, item_hash } => {
+            customize_apply_paint(base, rvas, slot, item_hash);
+        }
+        MainThreadCmd::CustomizeSetFactoryCombo(idx) => {
+            customize_apply_factory_combo(base, rvas, idx);
+        }
+        MainThreadCmd::CustomizeSetPart {
+            cat_hash,
+            item_hash,
+            remove,
+        } => {
+            customize_apply_part(base, rvas, cat_hash, item_hash, remove);
+        }
+        MainThreadCmd::CustomizeReset => customize_reset_now(base, rvas),
+        MainThreadCmd::UnlockVaultRadio => unlock_vault_radio(base),
+        MainThreadCmd::DeleteMySpawnedVehicles { all } => {
+            let _ = delete_my_spawned_vehicles(base, rvas, all);
+        }
         MainThreadCmd::WashVehicleNative => {
             apply_super_wash_vehicle(base, rvas);
         }
@@ -12371,6 +12760,7 @@ fn apply_saved_custom_vehicle_now(
             f32::from(v.secondary_rgb[2]) / 255.0,
         ],
         true,
+        true,
     );
     for (slot, &pid) in v.paint_ids.iter().enumerate() {
         if pid > 0 {
@@ -12487,6 +12877,8 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     apply_spooner_detach_all(base, rvas);
     apply_clear_launched_vehicles(base, rvas);
     disarm_tp_fall_shield(base, rvas);
+    release_sticky_tires_grip(base, rvas);
+    step_fire_fx_self_guard(base, rvas, 0, 0);
     if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
         *g = None;
     }
@@ -12525,6 +12917,24 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     LAST_NEVER_WANTED_PED.store(0, Ordering::Relaxed);
     SUPER_JUMP_PREV_MS.store(0, Ordering::Relaxed);
     SUPER_RUN_PREV_MS.store(0, Ordering::Relaxed);
+    SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
+    LAST_EQUIPPED_WEP_HASH.store(0, Ordering::Relaxed);
+    LAST_EQUIPPED_WEP_MS.store(0, Ordering::Relaxed);
+    reset_vehicle_runtime_statics();
+    TEMP_VERIFY_TICKS.store(0, Ordering::Relaxed);
+    TEMP_VERIFY_TRIES.store(0, Ordering::Relaxed);
+    CUSTOMIZE_RESCAN_TICKS.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = NEXT_SPAWN_PAINT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = SPAWN_PAINT_SETTLE.lock() {
+        *g = None;
+    }
+    HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+    if let Ok(mut w) = DELETE_WATCH.lock() {
+        w.clear();
+    }
+    HAS_DELETE_WATCH.store(false, Ordering::Relaxed);
     ONE_SHOT_WAS_ACTIVE.store(false, Ordering::Relaxed);
     PED_RIOT_WAS_ACTIVE.store(false, Ordering::Relaxed);
     WORLD_FROZEN_ACTIVE.store(false, Ordering::Relaxed);
@@ -14182,6 +14592,38 @@ fn add_inventory_item_by_hash(base: u64, rvas: &RvaTable, inv: u64, item_hash32:
     out_tx_id
 }
 
+fn read_active_weapon_hash(base: u64, rvas: &RvaTable) -> Option<u32> {
+    let (_mgr, cur) = get_active_weapon_mgr_and_cur(base, rvas)?;
+    if cur <= 0x10000 || rvas.item_info_hash == 0 {
+        return None;
+    }
+    let item_info = trainer::safe_read::<u64>((cur + 0x28) as usize)?;
+    if item_info <= 0x10000 {
+        return None;
+    }
+    let h = trainer::safe_read::<u32>((item_info + rvas.item_info_hash) as usize)?;
+    (h != 0).then_some(h)
+}
+
+#[inline]
+fn should_invoke_equip_weapon(
+    target_hash: u32,
+    active_hash: Option<u32>,
+    last_equipped_hash: u32,
+    elapsed_ms: u64,
+) -> bool {
+    if target_hash == 0 {
+        return false;
+    }
+    if active_hash == Some(target_hash) {
+        return false;
+    }
+    if last_equipped_hash == target_hash && elapsed_ms < 900 {
+        return false;
+    }
+    true
+}
+
 fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32) -> bool {
     if ped < 0x10000 || hash32 == 0 || rvas.fn_equip_ped_weapon == 0 {
         return false;
@@ -14190,10 +14632,18 @@ fn force_equip_weapon_in_hand(base: u64, rvas: &RvaTable, ped: u64, hash32: u32)
         return false;
     }
     DIAG_HAS_WEP_HITS.fetch_add(1, Ordering::Relaxed);
-    // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bForceInHand=1, bSkipCheck=1, reason=0)`.
-    let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
-        unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
-    equip_fn(ped, hash32, 1, 0, 1, 1, 0);
+    let active_h = read_active_weapon_hash(base, rvas);
+    let now_ms = mono_now_ms();
+    let last_h = LAST_EQUIPPED_WEP_HASH.load(Ordering::Relaxed);
+    let last_ms = LAST_EQUIPPED_WEP_MS.load(Ordering::Relaxed);
+    if should_invoke_equip_weapon(hash32, active_h, last_h, now_ms.saturating_sub(last_ms)) {
+        LAST_EQUIPPED_WEP_HASH.store(hash32, Ordering::Relaxed);
+        LAST_EQUIPPED_WEP_MS.store(now_ms, Ordering::Relaxed);
+        // SAFETY: verified 7-arg `EquipPedWeapon(ped, hash32, bEquipNow=1, attachPoint=0, bForceInHand=1, bSkipCheck=1, reason=0)`.
+        let equip_fn: extern "system" fn(u64, u32, u8, i32, u8, u8, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_equip_ped_weapon) as usize) };
+        equip_fn(ped, hash32, 1, 0, 1, 1, 0);
+    }
     if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
         && cur > 0x10000
     {
@@ -14262,18 +14712,18 @@ fn add_weapon_via_wep_inv(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u
         *const trainer::InvZeroCallback,
     ) = unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon) as usize) };
 
-    // Ordered `WeaponAddDesc` attempts matching native engine callers:
-    //  1: `desc+0x64` (item-info table hash) -> player on-person weapon wheel (`target_inv_id = inv_id`, `bypass = 0`)
-    //  2: `desc+0x64` -> secondary/overflow weapon slots (`target_inv_id = 0`, `bypass = 0`) when holsters are full
+    // Ordered `WeaponAddDesc` attempts matching native engine callers (non-bypass first):
+    //  1: `desc+0x64` -> player on-person weapon wheel (`target_inv_id = inv_id`, `bypass = 0`)
+    //  2: `desc+0x64` -> secondary/overflow weapon slots (`target_inv_id = 0`, `bypass = 0`)
+    //  5: `desc+0x60` -> on-person wheel (`bypass = 0`)
     //  3: `desc+0x64` -> on-person wheel with carry-limit check bypassed (`desc+0x81 = 1`)
     //  4: `desc+0x64` -> secondary slots with carry-limit check bypassed
-    //  5: `desc+0x60` (weapon-info table hash) -> on-person wheel fallback
     let attempts: [(u32, usize, u32, u8); 5] = [
         (1, 0x64, inv_id, 0),
         (2, 0x64, 0, 0),
+        (5, 0x60, inv_id, 0),
         (3, 0x64, inv_id, 1),
         (4, 0x64, 0, 1),
-        (5, 0x60, inv_id, 0),
     ];
 
     let mut out_tx_id: u32 = 0;
@@ -14314,23 +14764,30 @@ fn add_weapon_via_wep_inv(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u
         DIAG_LAST_GIVE_TX.store(out_tx_id, Ordering::Relaxed);
     }
 
-    if rvas.fn_inv_add_weapon_ammo != 0 {
-        let ammo_reason = if rvas.give_loadout_reason != 0 {
-            rvas.give_loadout_reason
-        } else {
-            reason
-        };
-        let mut ammo_tx_id: u32 = 0;
-        // SAFETY: verified 5-arg `CWeaponInventory::AddWeaponAmmo(inv+0x190, &mut tx, weapon_hash32, 999i64, reason)`.
-        let add_ammo: extern "system" fn(u64, *mut u32, u32, i64, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon_ammo) as usize) };
-        add_ammo(inv + 0x190, &mut ammo_tx_id, weapon_hash32, 999, ammo_reason);
-        if ammo_tx_id != 0 {
-            DIAG_LAST_AMMO_ADD_TX.store(ammo_tx_id, Ordering::Relaxed);
-        }
-    }
+    add_weapon_ammo_only(base, rvas, inv, weapon_hash32);
     let _ = update_inv_item_count_diag(inv);
     out_tx_id
+}
+
+fn add_weapon_ammo_only(base: u64, rvas: &RvaTable, inv: u64, weapon_hash32: u32) {
+    if weapon_hash32 == 0 || inv < 0x10000 || rvas.fn_inv_add_weapon_ammo == 0 {
+        return;
+    }
+    let ammo_reason = if rvas.give_loadout_reason != 0 {
+        rvas.give_loadout_reason
+    } else if rvas.weapon_add_reason != 0 {
+        rvas.weapon_add_reason
+    } else {
+        rvas.add_item_reason
+    };
+    let mut ammo_tx_id: u32 = 0;
+    // SAFETY: verified 5-arg `CWeaponInventory::AddWeaponAmmo(inv+0x190, &mut tx, weapon_hash32, 999i64, reason)`.
+    let add_ammo: extern "system" fn(u64, *mut u32, u32, i64, u32) =
+        unsafe { std::mem::transmute((base + rvas.fn_inv_add_weapon_ammo) as usize) };
+    add_ammo(inv + 0x190, &mut ammo_tx_id, weapon_hash32, 999, ammo_reason);
+    if ammo_tx_id != 0 {
+        DIAG_LAST_AMMO_ADD_TX.store(ammo_tx_id, Ordering::Relaxed);
+    }
 }
 
 /// Directly adds one or more weapons (with max ammo via `flags = 4`) into Story Mode `CPedInventory`
@@ -14383,7 +14840,7 @@ fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) 
             ..Default::default()
         };
         let mut out_entry = [0u8; 0x20];
-        add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 1, reason);
+        add_wep(&lo, ped, 0, &mut out_entry, batch_tx, 0, reason);
         WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
     }
     let batch_cnt = trainer::safe_read::<u32>((batch_tx + 0x16c) as usize).unwrap_or(0);
@@ -14402,6 +14859,10 @@ fn give_weapons_batch_native(base: u64, rvas: &RvaTable, weapon_hashes: &[u32]) 
 }
 
 fn schedule_deferred_weapon_equip(hashes: &[u32]) {
+    schedule_deferred_weapon_equip_delayed(hashes, 3);
+}
+
+fn schedule_deferred_weapon_equip_delayed(hashes: &[u32], delay_ticks: u8) {
     let mut arr = [0u32; 8];
     let mut count = 0usize;
     for &h in hashes {
@@ -14417,6 +14878,7 @@ fn schedule_deferred_weapon_equip(hashes: &[u32]) {
         *slot = Some(PendingWeaponEquip {
             hashes: arr,
             count,
+            delay_ticks,
             ticks_left: 24,
         });
         HAS_PENDING_WEP_EQUIP.store(true, Ordering::Release);
@@ -14434,6 +14896,15 @@ fn step_pending_weapon_equip(base: u64, rvas: &RvaTable) {
         },
         Err(_) => return,
     };
+    if job.delay_ticks > 0 {
+        job.delay_ticks -= 1;
+        if let Ok(mut g) = PENDING_WEP_EQUIP.try_lock() {
+            *g = Some(job);
+        } else {
+            HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+        }
+        return;
+    }
     let Some(ped) = read_local_ped(base, rvas) else {
         HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
         return;
@@ -14467,9 +14938,22 @@ fn give_single_weapon(
     if hash32 == 0 {
         return;
     }
+    if equip {
+        if let Ok(mut slot) = PENDING_WEP_EQUIP.try_lock() {
+            *slot = None;
+        }
+        HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+    }
     let Some((ped, _ent_id, inv)) = read_local_ped_inventory_alt(base, rvas) else {
         return;
     };
+    if has_ped_got_weapon_native(base, rvas, ped, hash32) {
+        add_weapon_ammo_only(base, rvas, inv, hash32);
+        if equip {
+            let _ = force_equip_weapon_in_hand(base, rvas, ped, hash32);
+        }
+        return;
+    }
     if rvas.fn_inv_add_weapon != 0 {
         let tx = add_weapon_via_wep_inv(base, rvas, inv, hash32);
         if tx == 0
@@ -14496,9 +14980,9 @@ fn give_single_weapon(
         }
         WEAPONS_GIVEN.fetch_add(1, Ordering::Relaxed);
     }
-    if equip && !force_equip_weapon_in_hand(base, rvas, ped, hash32) {
-        // Inventory transaction commits asynchronously 1-3 ticks later â€” retry hand equip smoothly!
-        schedule_deferred_weapon_equip(&[hash32]);
+    if equip {
+        // Wait a few ticks for CWeaponInventory::AddWeapon's async tx to commit before equipping once.
+        schedule_deferred_weapon_equip_delayed(&[hash32], 3);
     }
 }
 
@@ -14572,11 +15056,14 @@ fn step_weapon_give_queue(base: u64, rvas: &RvaTable) {
         }
     }
     if rvas.fn_inv_add_weapon != 0
-        && let Some((_ped, _id, inv)) = read_local_ped_inventory_alt(base, rvas)
+        && let Some((ped, _id, inv)) = read_local_ped_inventory_alt(base, rvas)
     {
         let mut any_ok = false;
         for &h in &hashes[..count] {
-            if add_weapon_via_wep_inv(base, rvas, inv, h) != 0 {
+            if has_ped_got_weapon_native(base, rvas, ped, h) {
+                add_weapon_ammo_only(base, rvas, inv, h);
+                any_ok = true;
+            } else if add_weapon_via_wep_inv(base, rvas, inv, h) != 0 {
                 any_ok = true;
             }
         }
@@ -14597,22 +15084,15 @@ fn step_weapon_give_queue(base: u64, rvas: &RvaTable) {
             give_single_weapon(base, rvas, h, aw, ammo_aw, false);
         }
     }
-    if now_empty
-        || (DIAG_CUR_WEP.load(Ordering::Relaxed) == 0
-            && !HAS_PENDING_WEP_EQUIP.load(Ordering::Relaxed))
-    {
+    if now_empty {
         let cands: Vec<u32> = WEAPON_EQUIP_CANDS
             .try_lock()
-            .map(|mut v| {
-                if now_empty {
-                    std::mem::take(&mut *v)
-                } else {
-                    v.clone()
-                }
-            })
+            .map(|mut v| std::mem::take(&mut *v))
             .unwrap_or_default();
-        if !cands.is_empty() {
-            schedule_deferred_weapon_equip(&cands);
+        let active_h = read_active_weapon_hash(base, rvas);
+        let unarmed_now = active_h.is_none_or(|h| h == rvas.weapon_unarmed_human);
+        if !cands.is_empty() && unarmed_now {
+            schedule_deferred_weapon_equip_delayed(&cands, 4);
         }
     }
 }
@@ -15797,6 +16277,13 @@ fn active_or_last_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
     {
         return Some(v);
     }
+    let last_driven = LAST_DRIVEN_VEH.load(Ordering::Relaxed);
+    if last_driven > 0x10000 {
+        if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last_driven) {
+            return Some(last_driven);
+        }
+        LAST_DRIVEN_VEH.store(0, Ordering::Relaxed);
+    }
     let last = DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed);
     if last > 0x10000 {
         if trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, last) {
@@ -15808,8 +16295,27 @@ fn active_or_last_vehicle(base: u64, rvas: &RvaTable) -> Option<u64> {
     None
 }
 
-fn apply_vehicle_rgb_slot_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3], secondary: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+/// Resolves the current/last vehicle first, falling back to the nearest live vehicle within
+/// `max_dist` metres of the player ped for on-foot vehicle customs & utility actions.
+fn active_or_last_or_nearby_vehicle(base: u64, rvas: &RvaTable, max_dist: f32) -> Option<u64> {
+    if let Some(v) = active_or_last_vehicle(base, rvas) {
+        return Some(v);
+    }
+    let ped = read_local_ped(base, rvas)?;
+    let (_r, _f, _u, ppos) = trainer::read_entity_basis_and_pos(ped, rvas)?;
+    trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, ppos, max_dist, &[], 1)
+        .first()
+        .map(|&(_, v)| v)
+}
+
+fn apply_vehicle_rgb_slot_f32(
+    base: u64,
+    rvas: &RvaTable,
+    rgb: [f32; 3],
+    secondary: bool,
+    force_apply: bool,
+) {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let target = [
@@ -15817,7 +16323,7 @@ fn apply_vehicle_rgb_slot_f32(base: u64, rvas: &RvaTable, rgb: [f32; 3], seconda
         (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
         (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
     ];
-    apply_vehicle_body_paint_rgb(base, rvas, veh, u8::from(secondary), target, 0, false);
+    apply_vehicle_body_paint_rgb(base, rvas, veh, u8::from(secondary), target, 0, force_apply);
 }
 
 fn apply_world_gravity(base: u64, rvas: &RvaTable, scale: f32) {
@@ -15836,6 +16342,19 @@ fn apply_remove_all_weapons(base: u64, rvas: &RvaTable) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    HAS_WEAPON_QUEUE.store(false, Ordering::Relaxed);
+    HAS_PENDING_WEP_EQUIP.store(false, Ordering::Relaxed);
+    if let Ok(mut q) = WEAPON_GIVE_QUEUE.try_lock() {
+        q.clear();
+    }
+    if let Ok(mut cands) = WEAPON_EQUIP_CANDS.try_lock() {
+        cands.clear();
+    }
+    if let Ok(mut slot) = PENDING_WEP_EQUIP.try_lock() {
+        *slot = None;
+    }
+    LAST_EQUIPPED_WEP_HASH.store(0, Ordering::Relaxed);
+    LAST_EQUIPPED_WEP_MS.store(0, Ordering::Relaxed);
     if let Ok(mut hist) = GRANTED_WEP_HASHES.try_lock() {
         hist.clear();
     }
@@ -16373,34 +16892,10 @@ fn apply_teleport_into_nearest_vehicle(base: u64, rvas: &RvaTable) {
     let nearby =
         trainer::find_nearby_entities_in_pool(base, rvas, rvas.vehicle_pool, pos, 220.0, &excl, 8);
     for (dist, veh) in nearby {
-        // Unlock target car so locked/NPC vehicles accept instant driver-seat warp!
-        if rvas.fn_veh_set_lock_flag != 0
-            && let Some(h) = get_entity_script_handle(base, rvas, veh)
-        {
-            let unlock: extern "system" fn(*const trainer::ScriptHandle, u8) =
-                unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
-            unlock(&h, veh_lock_flag_arg(false));
-        }
-        if let Some((vr, _vf, _vu, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
-            // Clear any NPC driver currently occupying seat 0 so warp always wins!
-            let seat_peds = trainer::find_nearby_entities_in_pool(
-                base,
-                rvas,
-                rvas.ped_pool,
-                vpos,
-                2.6,
-                &[ped],
-                4,
-            );
-            for (_pd, npc) in seat_peds {
-                if rvas.fn_clear_ped_tasks != 0 {
-                    let clr: extern "system" fn(u64) =
-                        unsafe { std::mem::transmute((base + rvas.fn_clear_ped_tasks) as usize) };
-                    clr(npc);
-                }
-                let eject = [vpos[0] + vr[0] * 2.8, vpos[1] + vr[1] * 2.8, vpos[2] + 0.6];
-                let _ = teleport_entity_native(base, rvas, npc, eject, None, true);
-            }
+        // Disarm security/alarm and clear any seated NPC driver so warp always wins!
+        let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+        eject_seated_npcs_from_vehicle(base, rvas, veh);
+        if let Some((_vr, _vf, _vu, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
             if dist > 18.0 {
                 let _ = teleport_entity_native(
                     base,
@@ -16558,7 +17053,7 @@ fn apply_launch_nearby_peds(base: u64, rvas: &RvaTable, radius: f32) {
 }
 
 fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
@@ -16578,6 +17073,13 @@ fn apply_flip_vehicle_upright(base: u64, rvas: &RvaTable) {
         Some(([rx, ry, 0.0], [fx, fy, 0.0])),
         true,
     );
+    if rvas.fn_activate_physics != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let act: extern "system" fn(*const trainer::ScriptHandle) =
+            unsafe { std::mem::transmute((base + rvas.fn_activate_physics) as usize) };
+        act(&h);
+    }
     if rvas.fn_phys_unfreeze != 0 {
         let unfreeze: extern "system" fn(u64) =
             unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
@@ -16590,10 +17092,11 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     if rvas.fn_destroy_entity == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
-    // If local ped is seated inside `veh`, step ped out safely 2m to the side first!
+    // Eject any seated NPCs and step local ped safely aside before destroying `veh`.
+    eject_seated_npcs_from_vehicle(base, rvas, veh);
     if read_current_vehicle(base, rvas) == Some(veh)
         && let Some(ped) = read_local_ped(base, rvas)
         && let Some((right, _f, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
@@ -16607,13 +17110,16 @@ fn apply_delete_current_vehicle(base: u64, rvas: &RvaTable) {
     if DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed) == veh {
         DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
     }
+    if LAST_DRIVEN_VEH.load(Ordering::Relaxed) == veh {
+        LAST_DRIVEN_VEH.store(0, Ordering::Relaxed);
+    }
 }
 
 fn apply_vehicle_dirt_level(base: u64, rvas: &RvaTable, dirt: f32) {
     if rvas.fn_get_veh_dirt_comp == 0 || rvas.fn_set_veh_dirt_level == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -16652,13 +17158,25 @@ fn vehicle_supports_road_mods(veh_type: Option<u8>) -> bool {
     matches!(veh_type, Some(0 | 2 | 7))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 /// Pure helper checking the `CVehicle` class byte (`<= 6` = road vehicles; `>= 7` = watercraft/aircraft).
 fn vehicle_class_byte_is_road(class_byte: Option<u8>) -> bool {
     matches!(class_byte, Some(0..=6))
 }
 
-/// Full road-vehicle safety gate combining model-info vehicle type AND `[veh + veh_class_byte] <= 6`
-/// so boats, personal watercraft, helicopters, planes, and submarines NEVER enter car-only mod paths.
+/// Filters `CVehicleModelInfo + model_info_veh_class` (`& 0x1f`, matching `classify_vehicle_class`)
+/// so Boats (14), Helicopters (15), Planes (16), and Trains (21) are excluded while Super (7),
+/// Motorcycles (8), Off-Road (9/22), Emergency (18), Weaponized (26), Armored (27), etc. pass.
+fn model_info_veh_class_is_road(veh_class: Option<u8>) -> bool {
+    match veh_class.map(|c| c & 0x1f) {
+        Some(14 | 15 | 16 | 21) => false,
+        Some(_) | None => true,
+    }
+}
+
+/// Verifies BOTH `VehicleType` (`0=Car, 2=Quad, 7=Bike`) AND `model_info_veh_class` before invoking
+/// automotive-only native functions (`veh_set_tyres_can_burst`, `veh_set_reduce_grip`,
+/// `veh_set_smoke_floats`, `veh_set_primary_rgb_native`, `veh_set_toggle_mod_bit`).
 fn vehicle_is_road_class_safe(veh: u64, rvas: &RvaTable) -> bool {
     if veh <= 0x10000 {
         return false;
@@ -16666,9 +17184,12 @@ fn vehicle_is_road_class_safe(veh: u64, rvas: &RvaTable) -> bool {
     if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
         return false;
     }
-    if rvas.veh_class_byte != 0 {
-        let cls = trainer::safe_read::<u8>((veh + rvas.veh_class_byte) as usize);
-        if !vehicle_class_byte_is_road(cls) {
+    if rvas.model_info_veh_class != 0
+        && let Some(mi) = trainer::safe_read::<u64>((veh + 0x20) as usize)
+        && mi > 0x10000
+    {
+        let cls = trainer::safe_read::<u8>((mi + rvas.model_info_veh_class) as usize);
+        if !model_info_veh_class_is_road(cls) {
             return false;
         }
     }
@@ -16793,7 +17314,7 @@ fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
     if rvas.fn_get_veh_engine_comp == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -16829,7 +17350,7 @@ fn apply_toggle_vehicle_engine(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let range = if door_idx < 0 {
@@ -16838,16 +17359,36 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
         door_idx..=door_idx
     };
     match mode {
-        0 if rvas.fn_veh_door_open != 0 => {
-            // Wake vehicle door latch & skeleton physics first so freshly spawned vehicles
-            // swing their doors open immediately, then call `veh_door_open(veh, door,
-            // openInstantly=1, loose=0)` (verified arg order: `r8d=openInstantly`, `r9d=bLoose`).
+        VEH_DOOR_MODE_OPEN if rvas.fn_veh_door_open != 0 => {
+            // Unlock the vehicle so locked NPC/Mission doors still swing open, and wake physics.
+            if rvas.fn_veh_set_lock_flag != 0
+                && let Some(h) = get_entity_script_handle(base, rvas, veh)
+            {
+                let unlock: extern "system" fn(*const trainer::ScriptHandle, u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+                unlock(&h, veh_lock_flag_arg(false));
+            }
+            if rvas.fn_activate_physics != 0
+                && let Some(h) = get_entity_script_handle(base, rvas, veh)
+            {
+                let act: extern "system" fn(*const trainer::ScriptHandle) =
+                    unsafe { std::mem::transmute((base + rvas.fn_activate_physics) as usize) };
+                act(&h);
+            }
+            if rvas.fn_phys_unfreeze != 0 {
+                let unfreeze: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                unfreeze(veh);
+            }
+            // Wake vehicle door latch & skeleton physics per door before calling `veh_door_open`.
             if rvas.fn_veh_set_door_control != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
             {
                 let ctrl: extern "system" fn(*const trainer::ScriptHandle, i32, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
-                ctrl(&h, door_idx, 1);
+                for d in range.clone() {
+                    ctrl(&h, d, 1);
+                }
             }
             let f: extern "system" fn(u64, i32, u8, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_door_open) as usize) };
@@ -16855,13 +17396,15 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
                 f(veh, d, 1, 0);
             }
         }
-        1 if rvas.fn_veh_door_shut != 0 => {
+        VEH_DOOR_MODE_SHUT if rvas.fn_veh_door_shut != 0 => {
             if rvas.fn_veh_set_door_control != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
             {
                 let ctrl: extern "system" fn(*const trainer::ScriptHandle, i32, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_veh_set_door_control) as usize) };
-                ctrl(&h, door_idx, 0);
+                for d in range.clone() {
+                    ctrl(&h, d, 0);
+                }
             }
             let f: extern "system" fn(u64, i32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_door_shut) as usize) };
@@ -16869,7 +17412,7 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
                 f(veh, d, 1);
             }
         }
-        2 if rvas.fn_veh_door_break != 0 => {
+        VEH_DOOR_MODE_BREAK if rvas.fn_veh_door_break != 0 => {
             let f: extern "system" fn(u64, i32, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_door_break) as usize) };
             for d in range {
@@ -16880,28 +17423,66 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
     }
 }
 
+/// Computes the smooth next target speed (m/s) for `Power Multiplier` without snapping from zero.
+#[inline]
+fn power_boost_next_speed(cur_speed: f32, mult: f32, max_spd: f32, dt_s: f32) -> f32 {
+    let clamped_max = max_spd.clamp(20.0, 220.0);
+    let extra = (mult - 1.0).clamp(0.0, 9.0);
+    let target = (18.0 + extra * 14.0).min(clamped_max);
+    let cur = if cur_speed.is_finite() { cur_speed.max(0.0) } else { 0.0 };
+    if cur >= target {
+        return cur.min(clamped_max);
+    }
+    let dt = if dt_s.is_finite() { dt_s.clamp(0.004, 0.1) } else { 0.016 };
+    let accel = (12.0 + extra * 9.0) * dt;
+    (cur + accel).min(target)
+}
+
 fn step_veh_power_boost(base: u64, rvas: &RvaTable) {
     let mult = f32::from_bits(VEH_POWER_MULT_BITS.load(Ordering::Relaxed));
     if mult <= 1.05 {
+        POWER_PREV_VEH.store(0, Ordering::Relaxed);
         return;
     }
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        POWER_PREV_VEH.store(0, Ordering::Relaxed);
+        return;
+    };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let now_ms = mono_now_ms();
+    let prev_veh = POWER_PREV_VEH.swap(veh, Ordering::Relaxed);
+    let prev_ms = POWER_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let prev_x = f32::from_bits(POWER_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
+    let prev_y = f32::from_bits(POWER_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
+    let _prev_z = POWER_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed);
     if !input_accel_held() {
         return; // W or Xbox RT
     }
-    let Some(veh) = read_current_vehicle(base, rvas) else {
+    // Airborne (jump, cliff, ramp): leave it to gravity.
+    if !vehicle_on_ground_or_water(base, rvas, veh, pos) {
         return;
-    };
-    let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
-        return;
-    };
+    }
     let len = fwd[0].hypot(fwd[1]);
     if len > 0.1 {
         let nx = fwd[0] / len;
         let ny = fwd[1] / len;
-        let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed)).clamp(20.0, 220.0);
-        let extra = (mult - 1.0).clamp(0.0, 9.0);
-        let speed = (18.0 + extra * 14.0).min(max_spd);
-        set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, 0.0]);
+        let dt_s = if prev_veh == veh && prev_ms != 0 && now_ms > prev_ms {
+            (now_ms - prev_ms) as f32 * 0.001
+        } else {
+            0.016
+        };
+        let cur_fwd_spd = if prev_veh == veh && prev_ms != 0 && now_ms > prev_ms {
+            (((pos[0] - prev_x) * nx + (pos[1] - prev_y) * ny) / dt_s).max(0.0)
+        } else {
+            0.0
+        };
+        let max_spd = f32::from_bits(VEH_MAX_SPEED_BITS.load(Ordering::Relaxed));
+        let speed = power_boost_next_speed(cur_fwd_spd, mult, max_spd, dt_s);
+        // Follow the road's slope (uphill/downhill) instead of pushing flat into hills.
+        let nz = (fwd[2] / len).clamp(-0.6, 0.6);
+        set_entity_velocity_native(base, rvas, veh, [nx * speed, ny * speed, nz * speed]);
     }
 }
 
@@ -18355,18 +18936,16 @@ fn apply_set_story_cash_account(base: u64, rvas: &RvaTable, target_dollars: i64,
     }
 }
 
-/// Writes live Underglow Neon RGB via verified native `SET_VEHICLE_NEON_LIGHTS_COLOUR`
-/// (`fn_veh_set_primary_rgb_native`, guarded to road vehicles with live shader effects).
-fn apply_vehicle_neon_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if !vehicle_is_road_class_safe(veh, rvas) || !has_veh_shader_effect(base, rvas, veh) {
+/// Writes live Underglow Neon RGB onto `veh` via native `SET_VEHICLE_NEON_LIGHTS_COLOUR`
+/// (`fn_veh_set_primary_rgb_native`) AND optional shader neon vector fallback.
+fn apply_vehicle_neon_rgb_on(base: u64, rvas: &RvaTable, veh: u64, rgb: [f32; 3]) {
+    if !vehicle_is_road_class_safe(veh, rvas) {
         return;
     }
     let r = (rgb[0].clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (rgb[1].clamp(0.0, 1.0) * 255.0).round() as u32;
     let b = (rgb[2].clamp(0.0, 1.0) * 255.0).round() as u32;
+    let mut applied = false;
     if rvas.fn_veh_set_primary_rgb_native != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
@@ -18374,19 +18953,63 @@ fn apply_vehicle_neon_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
             std::mem::transmute((base + rvas.fn_veh_set_primary_rgb_native) as usize)
         };
         set_neon_rgb(&h, r, g, b);
+        applied = true;
+    }
+    if rvas.fn_get_veh_shader_effect != 0
+        && rvas.fn_commit_veh_color != 0
+        && rvas.veh_shader_neon_rgb != 0
+        && rvas.entity_draw_handler != 0
+        && let Some(dh) = trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)
+        && dh > 0x10000
+    {
+        let get_fx: extern "system" fn(u64) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+        let fx = get_fx(dh);
+        if fx > 0x10000
+            && trainer::safe_write::<[f32; 3]>(
+                (fx + rvas.veh_shader_neon_rgb) as usize,
+                [
+                    rgb[0].clamp(0.0, 1.0),
+                    rgb[1].clamp(0.0, 1.0),
+                    rgb[2].clamp(0.0, 1.0),
+                ],
+            )
+        {
+            let commit: extern "system" fn(u64) =
+                unsafe { std::mem::transmute((base + rvas.fn_commit_veh_color) as usize) };
+            commit(fx);
+            applied = true;
+        }
+    }
+    if applied {
         DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-/// Enables/disables all 4 vehicle underglow neon channels (Left/Right/Front/Back) via `veh_set_neon_flags`.
-fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
-    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
-        return;
-    }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+fn apply_vehicle_neon_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
-    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+    apply_vehicle_neon_rgb_on(base, rvas, veh, rgb);
+}
+
+/// Enables/disables all 4 vehicle underglow neon channels on `veh` via both `veh_set_neon_channels`
+/// and `veh_set_neon_flags`.
+fn apply_vehicle_neon_enabled_on(base: u64, rvas: &RvaTable, veh: u64, enable: bool) {
+    if !vehicle_is_road_class_safe(veh, rvas) {
+        return;
+    }
+    let flag = u8::from(enable);
+    DIAG_NEON_CHANNELS_MASK.store(if enable { 0xF } else { 0 }, Ordering::Relaxed);
+    if rvas.fn_veh_set_neon_channels != 0
+        && let Some(h) = get_entity_script_handle(base, rvas, veh)
+    {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8, u8, u8, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_channels) as usize) };
+        f(&h, flag, flag, flag, flag);
+    }
+    if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_neon_flags == 0 {
+        DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -18410,7 +19033,6 @@ fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
     let mut buf = NeonStateBuf([0u8; 48]);
     buf.0[0..32].copy_from_slice(&head32);
     buf.0[32..36].copy_from_slice(&tail4);
-    let flag = u8::from(enable);
     buf.0[8] = flag;
     buf.0[9] = flag;
     buf.0[10] = flag;
@@ -18420,6 +19042,14 @@ fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
         unsafe { std::mem::transmute((base + rvas.fn_veh_set_neon_flags) as usize) };
     set_neon(comp, buf.0.as_ptr());
     DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Enables/disables all 4 vehicle underglow neon channels (Left/Right/Front/Back).
+fn apply_vehicle_neon_enabled(base: u64, rvas: &RvaTable, enable: bool) {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return;
+    };
+    apply_vehicle_neon_enabled_on(base, rvas, veh, enable);
 }
 
 /// Crosshair camera-ray entity picker for Object Spooner (picks aimed prop, vehicle, or ped up to 85m!).
@@ -20924,12 +21554,15 @@ fn step_one_shot_npcs(base: u64, rvas: &RvaTable) {
 
 /// Refills GTA real-time vehicle fuel tanks to 100% (`CVehicleFuelComp`) and records live diagnostics!
 fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
-    if rvas.fn_get_veh_fuel_comp == 0 {
+    if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+        apply_refill_vehicle_fuel_on(base, rvas, veh);
+    }
+}
+
+fn apply_refill_vehicle_fuel_on(base: u64, rvas: &RvaTable, veh: u64) {
+    if rvas.fn_get_veh_fuel_comp == 0 || veh <= 0x10000 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -20976,9 +21609,15 @@ fn apply_refill_vehicle_fuel(base: u64, rvas: &RvaTable) {
 
 /// 4-Layer Super Wash: wipes dirt, mud, blood, and snow channels on `CVehicleDirtComp`!
 fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+        apply_super_wash_vehicle_on(base, rvas, veh);
+    }
+}
+
+fn apply_super_wash_vehicle_on(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh <= 0x10000 {
         return;
-    };
+    }
     if rvas.fn_veh_wash_native != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
@@ -21012,7 +21651,7 @@ fn apply_super_wash_vehicle(base: u64, rvas: &RvaTable) {
 /// Toggles Headlights (`byte_idx = 0`) or High Beams (`byte_idx = 1`) via the 36-byte
 /// `CVehicleEngineComp + 0x278` lighting state buffer + `veh_set_neon_flags`.
 fn apply_vehicle_light_channel(base: u64, rvas: &RvaTable, byte_idx: usize, enable: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if let Some(h) = get_entity_script_handle(base, rvas, veh) {
@@ -21062,7 +21701,7 @@ fn apply_vehicle_aux_lights(base: u64, rvas: &RvaTable, enable: bool) {
     if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_lights_ex == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -21084,7 +21723,7 @@ fn apply_vehicle_siren(base: u64, rvas: &RvaTable, enable: bool) {
     if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_siren == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -21106,7 +21745,7 @@ fn apply_vehicle_light_mult(base: u64, rvas: &RvaTable, mult: f32) {
     if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_light_mult == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -21128,7 +21767,7 @@ fn apply_vehicle_light_mode(base: u64, rvas: &RvaTable, mode: u32) {
     if rvas.fn_get_veh_engine_comp == 0 || rvas.fn_veh_set_light_mode == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
@@ -21159,7 +21798,7 @@ fn apply_vehicle_mod_bit(base: u64, rvas: &RvaTable, bit: u32, enable: bool) {
 /// Applies custom Tire Smoke RGB `[f32; 3]` (`0.0..=1.0`) via native `veh_set_smoke_floats`
 /// (strictly guarded to road vehicles with live wheel & variation components) and commits variation.
 fn apply_vehicle_tire_smoke_rgb(base: u64, rvas: &RvaTable, rgb: [f32; 3]) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !vehicle_is_road_class_safe(veh, rvas)
@@ -21212,8 +21851,39 @@ fn apply_vehicle_instant_stop(base: u64, rvas: &RvaTable) {
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.3]);
 }
 
+/// Computes bunny-hop launch velocity while preserving existing forward speed above 6 m/s.
+#[inline]
+fn car_jump_launch_velocity(fwd_xy: [f32; 2], cur_vel_xy: [f32; 2]) -> [f32; 3] {
+    let len = fwd_xy[0].hypot(fwd_xy[1]).max(0.001);
+    let nx = fwd_xy[0] / len;
+    let ny = fwd_xy[1] / len;
+    let cur_spd = cur_vel_xy[0].hypot(cur_vel_xy[1]);
+    if cur_spd.is_finite() && cur_spd >= 6.0 {
+        let clamped = cur_spd.min(75.0);
+        let scale = clamped / cur_spd;
+        [cur_vel_xy[0] * scale, cur_vel_xy[1] * scale, 11.5]
+    } else {
+        [nx * 8.0, ny * 8.0, 11.5]
+    }
+}
+
 /// Classic Menyoo Car Jump: press Spacebar / Xbox RB (`0x0800`) while driving to bunny-hop!
 fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        CAR_JUMP_PREV_VEH.store(0, Ordering::Relaxed);
+        PREV_CAR_JUMP_KEY.store(false, Ordering::Relaxed);
+        return;
+    };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let now_ms = mono_now_ms();
+    let prev_veh = CAR_JUMP_PREV_VEH.swap(veh, Ordering::Relaxed);
+    let prev_ms = CAR_JUMP_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let prev_x = f32::from_bits(CAR_JUMP_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
+    let prev_y = f32::from_bits(CAR_JUMP_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
+    let _prev_z = CAR_JUMP_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed);
+
     let pressed = input_car_jump_held(); // Space or RB (0x0800)
     if !pressed {
         PREV_CAR_JUMP_KEY.store(false, Ordering::Relaxed);
@@ -21222,49 +21892,89 @@ fn step_veh_car_jump(base: u64, rvas: &RvaTable) {
     if PREV_CAR_JUMP_KEY.swap(true, Ordering::Relaxed) {
         return;
     }
-    let Some(veh) = read_current_vehicle(base, rvas) else {
-        return;
+    let dt_s = if prev_veh == veh && prev_ms != 0 && now_ms > prev_ms {
+        (now_ms - prev_ms) as f32 * 0.001
+    } else {
+        0.0
     };
-    if let Some((_r, fwd, _u, _pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
-        let len = fwd[0].hypot(fwd[1]).max(0.001);
-        set_entity_velocity_native(
-            base,
-            rvas,
-            veh,
-            [(fwd[0] / len) * 8.0, (fwd[1] / len) * 8.0, 11.0],
-        );
-    }
+    let cur_vel_xy = if dt_s >= 0.004 && dt_s <= 0.15 {
+        [(pos[0] - prev_x) / dt_s, (pos[1] - prev_y) / dt_s]
+    } else {
+        [0.0, 0.0]
+    };
+    let vel = car_jump_launch_velocity([fwd[0], fwd[1]], cur_vel_xy);
+    set_entity_velocity_native(base, rvas, veh, vel);
 }
 
-/// Classic Menyoo Instant Super Brake: press `X` or Xbox `LT + A` while driving to freeze momentum instantly!
+#[inline]
+fn super_brake_should_engage(
+    explicit_brake_key: bool,
+    reverse_held: bool,
+    forward_speed_mps: f32,
+) -> bool {
+    explicit_brake_key || (reverse_held && forward_speed_mps > 8.0)
+}
+
+/// Classic Menyoo Instant Super Brake: press `X` or `LT + A` (or `S` / `LT` at high speed) to stop instantly!
 fn step_veh_super_brake(base: u64, rvas: &RvaTable) {
-    if !input_super_brake_held() {
-        return;
-    }
     let Some(veh) = read_current_vehicle(base, rvas) else {
+        SUPER_BRAKE_PREV_VEH.store(0, Ordering::Relaxed);
         return;
     };
+    let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
+        return;
+    };
+    let now_ms = mono_now_ms();
+    let prev_veh = SUPER_BRAKE_PREV_VEH.swap(veh, Ordering::Relaxed);
+    let prev_ms = SUPER_BRAKE_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let prev_x = f32::from_bits(SUPER_BRAKE_PREV_X_BITS.swap(pos[0].to_bits(), Ordering::Relaxed));
+    let prev_y = f32::from_bits(SUPER_BRAKE_PREV_Y_BITS.swap(pos[1].to_bits(), Ordering::Relaxed));
+    let _prev_z = SUPER_BRAKE_PREV_Z_BITS.swap(pos[2].to_bits(), Ordering::Relaxed);
+    let len = fwd[0].hypot(fwd[1]).max(0.001);
+    let fwd_spd = if prev_veh == veh && prev_ms != 0 && now_ms > prev_ms {
+        let dt_s = (now_ms - prev_ms) as f32 * 0.001;
+        if dt_s >= 0.004 && dt_s <= 0.15 {
+            ((pos[0] - prev_x) * (fwd[0] / len) + (pos[1] - prev_y) * (fwd[1] / len)) / dt_s
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    if !super_brake_should_engage(input_super_brake_held(), input_reverse_held(), fwd_spd) {
+        return;
+    }
+    // Only on the ground: mid-air it used to freeze the car in the sky.
+    if !vehicle_on_ground_or_water(base, rvas, veh, pos) {
+        return;
+    }
     set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -0.35]);
 }
 
-/// Classic Menyoo Sticky Tires / Downforce Grip: applies gentle downward grip while holding W / RT!
+/// Sticky Tires (Super Grip): raises the car's real tire grip through the same grip override
+/// Ice Drift uses. The old version moved the car 1.5 cm into the road every frame, which made it
+/// sink/jitter and fight the physics. Leaves Ice Drift (or any other grip setting) alone.
+const STICKY_TIRES_GRIP: f32 = 1.8;
 fn step_veh_sticky_tires(base: u64, rvas: &RvaTable) {
-    if !input_accel_held() {
+    if read_current_vehicle(base, rvas).is_none() {
         return;
     }
-    let Some(veh) = read_current_vehicle(base, rvas) else {
-        return;
-    };
-    let Some((_r, fwd, _u, mut pos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
-        return;
-    };
-    let len = fwd[0].hypot(fwd[1]);
-    if len > 0.1 {
-        pos[2] -= 0.015;
-        let _ = trainer::safe_write::<[u32; 4]>(
-            (veh + rvas.ped_pos_packed) as usize,
-            trainer::pack_sector_pos(pos),
+    let cur = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed);
+    if cur == 0 {
+        apply_vehicle_grip_mult(base, rvas, STICKY_TIRES_GRIP);
+        STICKY_TIRES_GRIP_ON.store(
+            VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) == STICKY_TIRES_GRIP.to_bits(),
+            Ordering::Relaxed,
         );
+    }
+}
+
+/// Turning Sticky Tires off puts grip back to normal, unless something else changed it since.
+fn release_sticky_tires_grip(base: u64, rvas: &RvaTable) {
+    if STICKY_TIRES_GRIP_ON.swap(false, Ordering::Relaxed)
+        && VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed) == STICKY_TIRES_GRIP.to_bits()
+    {
+        apply_vehicle_grip_mult(base, rvas, 1.0);
     }
 }
 
@@ -21585,7 +22295,7 @@ fn apply_cycle_weapon_ammo_type(base: u64, rvas: &RvaTable) {
 // ---------------------------------------------------------------------------
 
 fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if invisible {
@@ -21602,7 +22312,7 @@ fn apply_vehicle_invisible(base: u64, rvas: &RvaTable, invisible: bool) {
 }
 
 fn apply_vehicle_frozen(base: u64, rvas: &RvaTable, freeze: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let fn_rva = if freeze {
@@ -21634,7 +22344,7 @@ fn record_veh_wheel_comp(base: u64, rvas: &RvaTable, veh: u64) -> u64 {
 
 /// Toggles Bulletproof Tires via native `SET_VEHICLE_TYRES_CAN_BURST(&veh_h, !bulletproof)`.
 fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !vehicle_is_road_class_safe(veh, rvas) {
@@ -21657,7 +22367,7 @@ fn apply_vehicle_bulletproof_tires(base: u64, rvas: &RvaTable, bulletproof: bool
 /// Strictly requires road vehicle class (`<= 6`) AND valid `CVehicleWheelComp` (`wc > 0x10000`) because
 /// the native function unconditionally dereferences `get_veh_wheel_comp(ent_id)` (crashes on boats!).
 fn apply_vehicle_drift_mode(base: u64, rvas: &RvaTable, drift_on: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !vehicle_is_road_class_safe(veh, rvas) {
@@ -21696,6 +22406,11 @@ pub(crate) fn resolved_grip_mult_arg(mult: f32) -> (f32, bool) {
 /// Applies tire grip strictly to `veh` using native `fn_veh_set_grip_mult` and `[eng + 0x444]`
 /// without mutating `VEH_GRIP_MULT_OVERRIDE_BITS` (so one-click upgrades never hijack future
 /// spawned vehicles, and raw `CWheel + 0x60..+0x70` geometry vectors remain untouched).
+#[inline]
+fn grip_mult_should_clear_drift_mode(grip_arg: f32) -> bool {
+    grip_arg.is_finite() && grip_arg >= 0.95
+}
+
 fn apply_vehicle_grip_mult_to_veh_raw(
     base: u64,
     rvas: &RvaTable,
@@ -21708,7 +22423,7 @@ fn apply_vehicle_grip_mult_to_veh_raw(
         return;
     }
     if let Some(vh) = get_entity_script_handle(base, rvas, veh) {
-        if rvas.fn_veh_set_reduce_grip != 0 {
+        if rvas.fn_veh_set_reduce_grip != 0 && grip_mult_should_clear_drift_mode(grip_arg) {
             let set_drift: extern "system" fn(*const trainer::ScriptHandle, u8) =
                 unsafe { std::mem::transmute((base + rvas.fn_veh_set_reduce_grip) as usize) };
             set_drift(&vh, 0);
@@ -21738,7 +22453,7 @@ fn apply_vehicle_grip_mult(base: u64, rvas: &RvaTable, mult: f32) {
         if is_default { 0 } else { grip_arg.to_bits() },
         Ordering::Relaxed,
     );
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !vehicle_is_road_class_safe(veh, rvas) {
@@ -22407,7 +23122,7 @@ fn apply_vehicle_gloss(base: u64, rvas: &RvaTable, level: f32) {
     if rvas.fn_veh_set_shader_wetness == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !has_veh_shader_effect(base, rvas, veh) {
@@ -22424,7 +23139,7 @@ fn apply_vehicle_gloss(base: u64, rvas: &RvaTable, level: f32) {
 /// Sets vehicle variation livery / trim byte (`0..=255`) via `veh_set_livery_byte`, commits
 /// `veh_apply_variation(var_comp, 1)`, and reads back via `veh_get_livery_byte`.
 fn apply_vehicle_livery(base: u64, rvas: &RvaTable, idx: u8) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let var_comp = read_veh_variation_comp_any(base, rvas, veh);
@@ -22706,14 +23421,38 @@ fn apply_vehicle_plate_text_on(base: u64, rvas: &RvaTable, veh: u64, text: &str)
     false
 }
 
-/// Triggers native vehicle license plate randomization (`veh_randomize_plate_direct`) and immediately
-/// syncs front & rear plate shaders so the new random plate renders on the very next frame!
+fn generate_random_plate_bytes(seed: u32) -> [u8; 8] {
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPRSTUVWXYZ";
+    const DIGITS: &[u8] = b"0123456789";
+    let mut x = seed ^ 0xA5A5_5A5A;
+    let mut next = || -> u32 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let mut out = [0u8; 8];
+    out[0] = DIGITS[(next() as usize) % DIGITS.len()];
+    out[1] = DIGITS[(next() as usize) % DIGITS.len()];
+    out[2] = LETTERS[(next() as usize) % LETTERS.len()];
+    out[3] = LETTERS[(next() as usize) % LETTERS.len()];
+    out[4] = LETTERS[(next() as usize) % LETTERS.len()];
+    out[5] = DIGITS[(next() as usize) % DIGITS.len()];
+    out[6] = DIGITS[(next() as usize) % DIGITS.len()];
+    out
+}
+
+/// Triggers native vehicle license plate randomization (`veh_randomize_plate_direct`) with deterministic
+/// alphanumeric fallback if the native randomizer left the plate empty or unchanged.
 fn apply_randomize_vehicle_plate_on(base: u64, rvas: &RvaTable, veh: u64, seed: u32) -> bool {
     let Some((_ecs_id, mod_comp, vis_owner, plate_data)) =
         resolve_veh_plate_components(base, rvas, veh)
     else {
         return false;
     };
+    let before8 = read_vehicle_plate_text_live(base, rvas, veh)
+        .map(|s| sanitize_license_plate_text(&s))
+        .unwrap_or([0u8; 8]);
     let mut did_work = false;
     if mod_comp > 0x10000 && rvas.fn_veh_randomize_plate_direct != 0 {
         let rand_fn: extern "system" fn(u64) =
@@ -22721,17 +23460,36 @@ fn apply_randomize_vehicle_plate_on(base: u64, rvas: &RvaTable, veh: u64, seed: 
         rand_fn(mod_comp);
         did_work = true;
     }
-    if (vis_owner & !0xFu64) != 0
+    let mut mod_plate = if mod_comp > 0x10000 && rvas.veh_mod_comp_plate_text_off != 0 {
+        trainer::safe_read::<[u8; 8]>((mod_comp + rvas.veh_mod_comp_plate_text_off) as usize)
+            .unwrap_or([0u8; 8])
+    } else {
+        [0u8; 8]
+    };
+    let drawable_ready = (vis_owner & !0xFu64) != 0
         && plate_data > 0x10000
         && rvas.fn_veh_plate_set_string != 0
-        && rvas.fn_veh_plate_rebuild != 0
-    {
-        let mod_plate = if mod_comp > 0x10000 && rvas.veh_mod_comp_plate_text_off != 0 {
-            trainer::safe_read::<[u8; 8]>((mod_comp + rvas.veh_mod_comp_plate_text_off) as usize)
-                .unwrap_or([0u8; 8])
-        } else {
-            [0u8; 8]
-        };
+        && rvas.fn_veh_plate_rebuild != 0;
+    if mod_plate[0] != 0 && mod_plate == before8 {
+        // Clear stuck matching text so native rebuild (0x80) or unstreamed fallback picks a new plate.
+        mod_plate = [0u8; 8];
+        if mod_comp > 0x10000 && rvas.veh_mod_comp_plate_text_off != 0 {
+            let _ = trainer::safe_write::<[u8; 8]>(
+                (mod_comp + rvas.veh_mod_comp_plate_text_off) as usize,
+                [0u8; 8],
+            );
+        }
+    }
+    if !drawable_ready && mod_plate[0] == 0 {
+        mod_plate = generate_random_plate_bytes(seed);
+        if mod_comp > 0x10000 && rvas.veh_mod_comp_plate_text_off != 0 {
+            let _ = trainer::safe_write::<[u8; 8]>(
+                (mod_comp + rvas.veh_mod_comp_plate_text_off) as usize,
+                mod_plate,
+            );
+        }
+    }
+    if drawable_ready {
         let sso16 = if mod_plate[0] != 0 {
             build_plate_sso16(mod_plate, false)
         } else {
@@ -22788,7 +23546,7 @@ fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
 /// Sets hardware Fuel Consumption Rate Multiplier (`0.0x` zero-burn .. `5.0x`) on `CVehicleFuelComp + 0xa8`.
 fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     let clamped = rate.clamp(0.0, 5.0);
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let mut fc = 0u64;
@@ -22832,16 +23590,14 @@ pub(crate) const MAX_UPGRADE_MOD_BITS: [u32; 6] = [23, 24, 25, 26, 28, 29];
 ///   wheeled road vehicles with a live `CVehicleWheelComp`, preventing NULL-pointer crashes and never
 ///   leaking global grip or hydraulics onto future spawned vehicles!
 fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
-    if rvas.fn_vehicle_repair_silent != 0 {
-        let f: extern "system" fn(u64) =
-            unsafe { std::mem::transmute((base + rvas.fn_vehicle_repair_silent) as usize) };
-        f(veh);
-    }
-    apply_super_wash_vehicle(base, rvas);
-    apply_refill_vehicle_fuel(base, rvas);
+    let _guard = SavedVehTargetGuard;
+    SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
+    repair_vehicle_silent_on(base, rvas, veh);
+    apply_super_wash_vehicle_on(base, rvas, veh);
+    apply_refill_vehicle_fuel_on(base, rvas, veh);
     apply_vehicle_fuel_rate(base, rvas, 0.0);
     apply_vehicle_gloss(base, rvas, 1.0);
 
@@ -22849,17 +23605,35 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
     let wc = record_veh_wheel_comp(base, rvas, veh);
     if vehicle_supports_road_mods(veh_type) && wc > 0x10000 {
         apply_vehicle_mod_kit(base, rvas, 0);
-        for bit in MAX_UPGRADE_MOD_BITS {
-            apply_vehicle_mod_bit(base, rvas, bit, true);
+        let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+        let extra = read_veh_extra_comp(base, rvas, veh);
+        if var_comp > 0x10000 && extra > 0x10000 {
+            // Clear Hydraulics (bit 27) and apply performance bits in one batch before committing once.
+            apply_vehicle_extra_bitfield_on(base, rvas, veh, var_comp, extra, 2, 27, false, false);
+            for bit in MAX_UPGRADE_MOD_BITS {
+                apply_vehicle_extra_bitfield_on(base, rvas, veh, var_comp, extra, 2, bit, true, false);
+            }
+            safe_veh_apply_variation(base, rvas, var_comp);
         }
         apply_vehicle_bulletproof_tires(base, rvas, true);
         let eng = read_veh_engine_comp(base, rvas, veh);
         apply_vehicle_grip_mult_to_veh_raw(base, rvas, veh, wc, eng, 1.35);
-        apply_vehicle_neon_channels(base, rvas, [true, true, true, true]);
-        apply_vehicle_neon_rgb(base, rvas, [0.0, 0.92, 1.0]);
+        // Underglow on all four sides in a random bright colour (full saturation, any hue).
+        let hue = (next_wave2_rng() % 360) as f32 / 60.0;
+        let x = 1.0 - (hue % 2.0 - 1.0).abs();
+        let rgb = match hue as u32 {
+            0 => [1.0, x, 0.0],
+            1 => [x, 1.0, 0.0],
+            2 => [0.0, 1.0, x],
+            3 => [0.0, x, 1.0],
+            4 => [x, 0.0, 1.0],
+            _ => [1.0, 0.0, x],
+        };
+        apply_vehicle_neon_enabled_on(base, rvas, veh, true);
+        apply_vehicle_neon_rgb_on(base, rvas, veh, rgb);
     }
     let saved_rgb = LAST_VEH_CUSTOM_RGB.load(Ordering::Relaxed);
-    if (saved_rgb & 0x0100_0000) != 0 {
+    if (saved_rgb & 0x0100_0000) != 0 && LAST_VEH_CUSTOM_RGB_VEH.load(Ordering::Relaxed) == veh {
         apply_vehicle_primary_rgb_native(
             base,
             rvas,
@@ -22965,22 +23739,27 @@ fn step_veh_drive_on_water(base: u64, rvas: &RvaTable) {
     };
     let plane_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed))
         + f32::from_bits(SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed));
-    if pos[2] < plane_z {
+    // Only cars near or just under the water surface; deeper voids belong to tunnels/underpasses.
+    if pos[2] < plane_z + 0.10 && pos[2] > plane_z - 3.0 {
         pos[2] = plane_z;
-        let _ = trainer::safe_write::<[u32; 4]>(
-            (veh + rvas.ped_pos_packed) as usize,
-            trainer::pack_sector_pos(pos),
-        );
+        let _ = teleport_entity_native(base, rvas, veh, pos, None, false);
+        let len = fwd[0].hypot(fwd[1]).max(0.001);
         if input_accel_held() {
-            let len = fwd[0].hypot(fwd[1]).max(0.001);
             set_entity_velocity_native(
                 base,
                 rvas,
                 veh,
-                [(fwd[0] / len) * 20.0, (fwd[1] / len) * 20.0, 0.35],
+                [(fwd[0] / len) * 24.0, (fwd[1] / len) * 24.0, 0.35],
+            );
+        } else if input_reverse_held() {
+            set_entity_velocity_native(
+                base,
+                rvas,
+                veh,
+                [-(fwd[0] / len) * 12.0, -(fwd[1] / len) * 12.0, 0.25],
             );
         } else {
-            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.15]);
+            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, 0.20]);
         }
     }
 }
@@ -23028,6 +23807,18 @@ fn step_veh_ramp_plow(base: u64, rvas: &RvaTable) {
     );
     for (_d, other) in hits {
         if let Some((_or, _of, _ou, opos)) = trainer::read_entity_basis_and_pos(other, rvas) {
+            if rvas.fn_activate_physics != 0
+                && let Some(oh) = get_entity_script_handle(base, rvas, other)
+            {
+                let act: extern "system" fn(*const trainer::ScriptHandle) =
+                    unsafe { std::mem::transmute((base + rvas.fn_activate_physics) as usize) };
+                act(&oh);
+            }
+            if rvas.fn_phys_unfreeze != 0 {
+                let unfreeze: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                unfreeze(other);
+            }
             let side = (opos[0] - vpos[0]) * right[0] + (opos[1] - vpos[1]) * right[1];
             let sgn = if side >= 0.0 { 1.0 } else { -1.0 };
             set_entity_velocity_native(
@@ -23109,21 +23900,56 @@ fn step_drunk_mode(base: u64, rvas: &RvaTable, tick: u64) {
     }
 }
 
+pub(crate) fn super_swim_nudge_step(dt_ms: u64) -> f32 {
+    if dt_ms == 0 {
+        return 0.30;
+    }
+    (0.30 * (dt_ms.min(50) as f32 / 16.6667)).clamp(0.05, 0.90)
+}
+
 /// Classic Menyoo Super Swim: turbo forward velocity when holding Shift+W or Stick+A near/below water level!
 fn step_super_swim(base: u64, rvas: &RvaTable) {
     if !input_forward_on_foot() || !input_sprint_held() || read_current_vehicle(base, rvas).is_some() {
+        SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
+        SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
         return;
     };
+    let water_z = f32::from_bits(WATER_PLANE_Z_BITS.load(Ordering::Relaxed))
+        + f32::from_bits(SEA_LEVEL_OFFSET_BITS.load(Ordering::Relaxed));
+    // In the water = at/below the sea surface and NOT standing on something. The old check was
+    // just "height under 1.2 m", which is most low streets and beaches, so sprinting on land
+    // could fire the swim boost and launch/drag the player along the ground.
     if let Some((_r, fwd, _u, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
-        && pos[2] <= 1.2
+        && pos[2] <= water_z + 0.3
+        && !worldprobe_raycast_camera(base, rvas, ped, pos, [0.0, 0.0, -1.0], 1.25)
+            .is_some_and(|(hit, _)| hit[2] < water_z - 0.3)
     {
         let dir = trainer::read_camera_mat34(base, rvas)
             .map(|(_, cf, _, _)| cf)
             .unwrap_or(fwd);
-        set_entity_velocity_native(base, rvas, ped, [dir[0] * 13.5, dir[1] * 13.5, dir[2] * 7.0]);
+        // The swim animation overrides plain velocity (so the old boost did nothing you could
+        // see). Nudge the position instead, like Super Run: frame-rate scaled (~0.3 m at 60 fps)
+        // the way the camera looks, never lifting the swimmer above the surface.
+        if rvas.fn_worldprobe_raycast_sync != 0
+            && worldprobe_raycast_camera(base, rvas, ped, pos, dir, 1.2).is_some()
+        {
+            SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
+            return; // wall, rock or hull right ahead
+        }
+        let now_ms = mono_now_ms();
+        let prev = SUPER_SWIM_PREV_MS.swap(now_ms, Ordering::Relaxed);
+        let dt_ms = if prev == 0 { 0 } else { now_ms.saturating_sub(prev) };
+        let step = super_swim_nudge_step(dt_ms);
+        let new_z = (pos[2] + dir[2] * (step * 0.6)).min(water_z + 0.05);
+        let next = [pos[0] + dir[0] * step, pos[1] + dir[1] * step, new_z];
+        if !nudge_ped_position(ped, next) {
+            set_entity_velocity_native(base, rvas, ped, [dir[0] * 13.5, dir[1] * 13.5, dir[2] * 7.0]);
+        }
+    } else {
+        SUPER_SWIM_PREV_MS.store(0, Ordering::Relaxed);
     }
 }
 
@@ -25111,10 +25937,10 @@ fn apply_vehicle_neon_channels(base: u64, rvas: &RvaTable, ch: [bool; 4]) {
         | (u32::from(ch[2]) << 2)
         | (u32::from(ch[3]) << 3);
     DIAG_NEON_CHANNELS_MASK.store(mask, Ordering::Relaxed);
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
-    if !vehicle_supports_road_mods(read_vehicle_type(veh, rvas)) {
+    if !vehicle_is_road_class_safe(veh, rvas) {
         return;
     }
     if read_veh_engine_comp(base, rvas, veh) <= 0x10000 {
@@ -25129,7 +25955,7 @@ fn apply_vehicle_neon_channels(base: u64, rvas: &RvaTable, ch: [bool; 4]) {
         DIAG_LAST_NEON_APPLIED.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    apply_vehicle_neon_enabled(base, rvas, mask != 0);
+    apply_vehicle_neon_enabled_on(base, rvas, veh, mask != 0);
 }
 
 /// Native Vehicle Extra (`1..=13`) setter/clearer using the exact paired Bitfield 1 entrypoints
@@ -25385,6 +26211,30 @@ fn step_pending_alarm_disarms(base: u64, rvas: &RvaTable, tick: u64) {
             .is_ok_and(|c| c.contains(cur_v))
     {
         let _ = clear_vehicle_alarm_bit_on(base, rvas, cur_v);
+        recheck_spawned_vehicle_tracker(base, rvas, cur_v);
+    }
+}
+
+/// Backup for alarm-free spawns: the game can put a tracker back on a car after the spawn-time
+/// passes (seen in testing: cars pinged the cops when the player stopped). While the player drives a
+/// car M0 spawned alarm-free, re-check it twice a second (reads only) and strip a returning tracker.
+/// Logs each time it has to, so the log shows whether the spawn-time strip alone was enough.
+fn recheck_spawned_vehicle_tracker(base: u64, rvas: &RvaTable, veh: u64) {
+    let ent = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    if ent == 0 {
+        return;
+    }
+    let mod_hash = query_vehicle_tracker_mod_hash(base, rvas, ent);
+    let tcomp = read_vehicle_tracker_comp(base, rvas, ent);
+    let armed = tcomp > 0x10000
+        && rvas.veh_tracker_flags_off != 0
+        && trainer::safe_read::<u8>((tcomp + rvas.veh_tracker_flags_off) as usize)
+            .is_some_and(|f| (f & 0x40) == 0 || (f & 0x10) != 0);
+    if mod_hash != 0 || armed {
+        let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
+        crate::log_trainer_once(&format!(
+            "Tracker backup: tracker came back on spawned car (entity {ent}), removed again"
+        ));
     }
 }
 
@@ -25460,7 +26310,7 @@ fn apply_vehicle_radio_mute(base: u64, rvas: &RvaTable, mute: bool) {
 }
 
 fn apply_vehicle_tint_param(base: u64, rvas: &RvaTable, tint: f32) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !has_veh_shader_effect(base, rvas, veh) {
@@ -25476,20 +26326,21 @@ fn apply_vehicle_tint_param(base: u64, rvas: &RvaTable, tint: f32) {
 }
 
 fn apply_vehicle_alpha(base: u64, rvas: &RvaTable, alpha: u8) {
-    if let Some(veh) = active_or_last_vehicle(base, rvas) {
+    if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
         apply_entity_alpha_value(base, rvas, veh, alpha);
     }
 }
 
 fn apply_vehicle_primary_rgb_native(base: u64, rvas: &RvaTable, rgb: [u8; 3]) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
+    LAST_VEH_CUSTOM_RGB_VEH.store(veh, Ordering::Relaxed);
     apply_vehicle_body_paint_rgb(base, rvas, veh, 0, rgb, 0, true);
 }
 
 fn apply_vehicle_door_latch(base: u64, rvas: &RvaTable, door_idx: i32, open: bool) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if rvas.fn_veh_set_door_control != 0
@@ -25502,7 +26353,7 @@ fn apply_vehicle_door_latch(base: u64, rvas: &RvaTable, door_idx: i32, open: boo
 }
 
 fn apply_ignite_vehicle_engine(base: u64, rvas: &RvaTable) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if let Some((_, fwd, _, pos)) = trainer::read_entity_basis_and_pos(veh, rvas) {
@@ -25518,13 +26369,13 @@ fn apply_ignite_vehicle_engine(base: u64, rvas: &RvaTable) {
 
 fn apply_toggle_vehicle_tow_magnet(base: u64, rvas: &RvaTable) {
     let cur = TOWED_VEH_PTR.load(Ordering::Relaxed);
-    if cur > 0x10000 {
+    if cur > 0x10000 || (LOOP_MASK_EX.load(Ordering::Relaxed) & LOOP_EX_VEH_TOW_MAGNET) != 0 {
         TOWED_VEH_PTR.store(0, Ordering::Relaxed);
         let mask = LOOP_MASK_EX.load(Ordering::Relaxed) & !LOOP_EX_VEH_TOW_MAGNET;
         LOOP_MASK_EX.store(mask, Ordering::Release);
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let Some((_, _, _, vpos)) = trainer::read_entity_basis_and_pos(veh, rvas) else {
@@ -25638,20 +26489,30 @@ fn arm_tp_fall_shield(base: u64, rvas: &RvaTable, initial_z: f32) {
     let Some(ped) = read_local_ped(base, rvas) else {
         return;
     };
+    let veh = read_current_vehicle(base, rvas).unwrap_or(0);
     // If an older shield was armed on a different ped pointer, unconditionally clear it first.
     if let Ok(mut g) = TP_FALL_SHIELD.lock()
         && let Some(prev) = g.take()
-        && prev.ped != ped
-        && rvas.ped_pool != 0
-        && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, prev.ped)
     {
-        let _ = set_single_damage_proof_flag(base, rvas, prev.ped, DPF_COLLISIONS, false);
+        if prev.ped != ped
+            && rvas.ped_pool != 0
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, prev.ped)
+        {
+            let _ = set_single_damage_proof_flag(base, rvas, prev.ped, DPF_COLLISIONS, false);
+        }
+        if prev.veh != veh {
+            release_tp_shield_vehicle(base, rvas, prev.veh);
+        }
     }
     if set_single_damage_proof_flag(base, rvas, ped, DPF_COLLISIONS, true)
         && let Ok(mut g) = TP_FALL_SHIELD.lock()
     {
+        if veh > 0x10000 && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_VEH_GOD) == 0 {
+            let _ = set_single_damage_proof_flag(base, rvas, veh, DPF_COLLISIONS, true);
+        }
         *g = Some(TpFallShieldState {
             ped,
+            veh,
             rem_ticks: 300,
             calm_ticks: 0,
             last_z: initial_z,
@@ -25660,11 +26521,25 @@ fn arm_tp_fall_shield(base: u64, rvas: &RvaTable, initial_z: f32) {
     }
 }
 
+/// Takes the teleport shield's collision proof back off the car it was put on (unless Vehicle God
+/// Mode is on, which keeps its own proofs, or the car is gone).
+fn release_tp_shield_vehicle(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh > 0x10000
+        && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_VEH_GOD) == 0
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+    {
+        let _ = set_single_damage_proof_flag(base, rvas, veh, DPF_COLLISIONS, false);
+    }
+}
+
 /// Unconditionally disarms any active teleport-only fall shield (clearing ONLY `DPF_COLLISIONS`
 /// back to `false` unless `LOOP_PLAYER_GOD` is explicitly enabled).
 fn disarm_tp_fall_shield(base: u64, rvas: &RvaTable) {
     let prev = TP_FALL_SHIELD.lock().ok().and_then(|mut g| g.take());
     HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
+    if let Some(st) = prev {
+        release_tp_shield_vehicle(base, rvas, st.veh);
+    }
     if let Some(st) = prev
         && (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0
         && st.ped > 0x10000
@@ -25688,8 +26563,10 @@ pub(crate) fn tp_fall_shield_is_calm_dz(dz: f32, super_jump_arc_active: bool) ->
 /// restored to `false` ~0.25s after landing (15 non-falling ticks), on ped change, or on hard 5.0s cap!
 fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
     if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) != 0 {
-        if let Ok(mut g) = TP_FALL_SHIELD.lock() {
-            *g = None;
+        if let Ok(mut g) = TP_FALL_SHIELD.lock()
+            && let Some(st) = g.take()
+        {
+            release_tp_shield_vehicle(base, rvas, st.veh);
         }
         HAS_TP_FALL_SHIELD.store(false, Ordering::Release);
         return;
@@ -25728,6 +26605,7 @@ fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
     }
 
     if expired {
+        release_tp_shield_vehicle(base, rvas, st.veh);
         if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0 && st.ped > 0x10000 {
             let safe_to_clear = !ped_changed
                 || (rvas.ped_pool != 0
@@ -25740,6 +26618,7 @@ fn step_tp_fall_shield(base: u64, rvas: &RvaTable) {
     } else if let Ok(mut g) = TP_FALL_SHIELD.lock() {
         *g = Some(st);
     } else {
+        release_tp_shield_vehicle(base, rvas, st.veh);
         if !ped_changed {
             let _ = set_single_damage_proof_flag(base, rvas, st.ped, DPF_COLLISIONS, false);
         }
@@ -25804,7 +26683,13 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
     }
 
     if !ground_snapped || far_warp {
-        let ticks = if !ground_snapped { 75 } else { 12 };
+        // In a car, hold longer while the ground streams in: a cross-map drop after 75 ticks
+        // damaged the car in testing. On foot the fall shield already covers the drop.
+        let ticks = if !ground_snapped {
+            if in_vehicle { 240 } else { 75 }
+        } else {
+            12
+        };
         if let Ok(mut g) = PENDING_WP_SETTLE.lock() {
             *g = Some(PendingWpSettle {
                 target,
@@ -25820,6 +26705,58 @@ fn apply_teleport_safe(base: u64, rvas: &RvaTable, pos: [f32; 3]) {
             *g = None;
         }
         HAS_PENDING_WP_SETTLE.store(false, Ordering::Release);
+    }
+}
+
+/// Flame effects that are drawn with small explosions right on/next to the player or their car.
+const FIRE_FX_SELF_LOOPS: u64 =
+    LOOP_EX_BREATHE_FIRE | LOOP_EX_GHOST_RIDER | LOOP_EX_PTFX_HAND_FLAME | LOOP_EX_PTFX_WHEEL_FIRE;
+/// Damage-proof flags for those: Flames (1) and IgnoresExplosions (6).
+const FIRE_FX_GUARD_FLAGS: [u32; 2] = [1, 6];
+
+/// Sets/clears several damage-proof flags on any entity (one `set_single_damage_proof_flag` each).
+fn set_entity_proof_flags(base: u64, rvas: &RvaTable, ent: u64, flags: &[u32], enable: bool) {
+    for &flag in flags {
+        let _ = set_single_damage_proof_flag(base, rvas, ent, flag, enable);
+    }
+}
+
+/// Breathe Fire, Ghost Rider, Flame Hands and Wheel Fire make their flames with real explosions
+/// at the player's chest/hands or behind their own car's wheels, so without God Mode they hurt or
+/// kill the player and wreck the car. While any of them is on, the player (and the car they're in)
+/// are made fire- and explosion-proof; turning them all off puts that back (God Mode keeps its own).
+fn step_fire_fx_self_guard(base: u64, rvas: &RvaTable, loops_ex: u64, tick: u64) {
+    let loops = LOOP_MASK.load(Ordering::Relaxed);
+    let release_veh = |veh: u64| {
+        if veh > 0x10000
+            && (loops & LOOP_VEH_GOD) == 0
+            && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        {
+            set_entity_proof_flags(base, rvas, veh, &FIRE_FX_GUARD_FLAGS, false);
+        }
+    };
+    if (loops_ex & FIRE_FX_SELF_LOOPS) != 0 {
+        let fresh = !FIRE_FX_GUARD_ON.load(Ordering::Relaxed);
+        let veh = read_current_vehicle(base, rvas).unwrap_or(0);
+        let prev_veh = FIRE_FX_GUARD_VEH.swap(veh, Ordering::Relaxed);
+        if prev_veh != veh {
+            release_veh(prev_veh);
+        }
+        // Re-pin twice a second: turning God Mode off clears these flags too.
+        if fresh || prev_veh != veh || tick % 30 == 0 {
+            for flag in FIRE_FX_GUARD_FLAGS {
+                apply_player_single_proof(base, rvas, flag, true);
+            }
+            set_entity_proof_flags(base, rvas, veh, &FIRE_FX_GUARD_FLAGS, true);
+        }
+        FIRE_FX_GUARD_ON.store(true, Ordering::Relaxed);
+    } else if FIRE_FX_GUARD_ON.swap(false, Ordering::Relaxed) {
+        if (loops & LOOP_PLAYER_GOD) == 0 {
+            for flag in FIRE_FX_GUARD_FLAGS {
+                apply_player_single_proof(base, rvas, flag, false);
+            }
+        }
+        release_veh(FIRE_FX_GUARD_VEH.swap(0, Ordering::Relaxed));
     }
 }
 
@@ -31855,7 +32792,7 @@ fn apply_sync_body_nutrition_and_stats(
 /// (with `veh_set_mod_kit` fallback), strictly guarded to road vehicles with a live variation comp.
 fn apply_vehicle_driving_style_id(base: u64, rvas: &RvaTable, style_id: u32) {
     let clamped = style_id.min(32);
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     if !vehicle_is_road_class_safe(veh, rvas) {
@@ -31884,27 +32821,17 @@ fn apply_vehicle_driving_style_id(base: u64, rvas: &RvaTable, style_id: u32) {
 /// Exact paired toggle/extra bitfield writer (`field == 1`: `veh_set_extra_bit1` <-> `veh_clear_toggle_mod_bit`;
 /// `field == 2`: `veh_set_toggle_mod_bit` <-> `veh_clear_extra_bit2`), strictly guarded to road vehicles
 /// with live `CVehicleVariation` and `CVehicleExtra` components.
-fn apply_vehicle_extra_bitfield(
+fn apply_vehicle_extra_bitfield_on(
     base: u64,
     rvas: &RvaTable,
+    veh: u64,
+    var_comp: u64,
+    extra: u64,
     field: u8,
     bit: u32,
     enable: bool,
+    commit_variation: bool,
 ) {
-    if bit >= 32 {
-        return;
-    }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
-    if !vehicle_is_road_class_safe(veh, rvas) {
-        return;
-    }
-    let var_comp = read_veh_variation_comp_any(base, rvas, veh);
-    let extra = read_veh_extra_comp(base, rvas, veh);
-    if var_comp <= 0x10000 || extra <= 0x10000 {
-        return;
-    }
     let Some(vh) = get_entity_script_handle(base, rvas, veh) else {
         return;
     };
@@ -31930,10 +32857,34 @@ fn apply_vehicle_extra_bitfield(
             let _ = trainer::safe_write::<u32>((extra + ex_off) as usize, next);
         }
     }
-    if enable {
+    if commit_variation {
         safe_veh_apply_variation(base, rvas, var_comp);
     }
     DIAG_W4_VEH_BITFIELD_OPS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn apply_vehicle_extra_bitfield(
+    base: u64,
+    rvas: &RvaTable,
+    field: u8,
+    bit: u32,
+    enable: bool,
+) {
+    if bit >= 32 {
+        return;
+    }
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return;
+    };
+    if !vehicle_is_road_class_safe(veh, rvas) {
+        return;
+    }
+    let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+    let extra = read_veh_extra_comp(base, rvas, veh);
+    if var_comp <= 0x10000 || extra <= 0x10000 {
+        return;
+    }
+    apply_vehicle_extra_bitfield_on(base, rvas, veh, var_comp, extra, field, bit, enable, enable);
 }
 
 /// Deterministic 160-entry classic automotive paint palette (`0..=159` -> `[r, g, b]`) for numeric Paint IDs.
@@ -32159,6 +33110,61 @@ fn pick_nearest_paint_swatch(
     best
 }
 
+/// Maps arbitrary `[r, g, b]` to a deterministic `0..=159` factory combo hint when Tier 4
+/// fallback runs with `preset_id_hint == 0`.
+fn tier4_combo_hint_from_rgb(rgb: [u8; 3]) -> u8 {
+    let [r, g, b] = rgb.map(i32::from);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let chroma = mx - mn;
+    if chroma < 24 {
+        let luma = (mx + mn) / 2;
+        ((luma * 15) / 255).clamp(0, 15) as u8
+    } else {
+        let hue = if mx == r {
+            (60 * (g - b) / chroma).rem_euclid(360)
+        } else if mx == g {
+            60 * (b - r) / chroma + 120
+        } else {
+            60 * (r - g) / chroma + 240
+        };
+        let hue_bucket = ((hue * 12) / 360).clamp(0, 11);
+        let luma_bucket = ((mx + mn) * 12) / 510;
+        (16 + (hue_bucket * 12 + luma_bucket).min(143)) as u8
+    }
+}
+
+#[inline]
+fn paint_cat_hash_for_slot(rvas: &RvaTable, slot: u8) -> u32 {
+    match slot {
+        0 => rvas.veh_paint_cat_primary,
+        1 => rvas.veh_paint_cat_secondary,
+        2 => rvas.veh_paint_cat_tertiary,
+        _ => rvas.veh_paint_cat_trim,
+    }
+}
+
+fn remove_live_paint_mod_if_different(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    ent_id: u32,
+    cat_hash: u32,
+    target_hash: u32,
+) {
+    if cat_hash == 0 || rvas.fn_veh_remove_mod_item_native == 0 {
+        return;
+    }
+    let live = read_veh_mod_in_category(base, rvas, ent_id, cat_hash);
+    if live != 0 && live != target_hash
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        let _ = rem_mod(&vh, live);
+    }
+}
+
 fn resolve_vehicle_paint_swatches(
     base: u64,
     rvas: &RvaTable,
@@ -32170,16 +33176,12 @@ fn resolve_vehicle_paint_swatches(
     if let Ok(guard) = VEH_PAINT_ITEM_CACHE.lock()
         && let Some(map) = guard.as_ref()
         && let Some(cached) = map.get(&key)
+        && !cached.1.is_empty()
     {
         return cached.clone();
     }
 
-    let cat_hash = match slot {
-        0 => rvas.veh_paint_cat_primary,
-        1 => rvas.veh_paint_cat_secondary,
-        2 => rvas.veh_paint_cat_tertiary,
-        _ => rvas.veh_paint_cat_trim,
-    };
+    let cat_hash = paint_cat_hash_for_slot(rvas, slot);
 
     // Tier 1: Exact category items from this vehicle's own MetaVehicle shop catalog.
     let mut tier = 1u8;
@@ -32208,6 +33210,16 @@ fn resolve_vehicle_paint_swatches(
         }
     }
 
+    // Merge full global paint store whenever this vehicle supports MetaVehicle painting (tiers 1-2),
+    // giving primary/secondary sliders access to chromes, neons, and vivid custom colors too.
+    if !swatches.is_empty() {
+        for g in global_paint_store_cached(base, rvas, cat_hash) {
+            if !swatches.iter().any(|o| o.0 == g.0) {
+                swatches.push(g);
+            }
+        }
+    }
+
     // Tier 3: Global MetaVehicle shop item store fallback matching `cat_hash`.
     if swatches.is_empty() {
         let s = scan_global_veh_paint_store(base, rvas, cat_hash);
@@ -32217,7 +33229,9 @@ fn resolve_vehicle_paint_swatches(
         }
     }
 
-    if let Ok(mut guard) = VEH_PAINT_ITEM_CACHE.lock() {
+    if !swatches.is_empty()
+        && let Ok(mut guard) = VEH_PAINT_ITEM_CACHE.lock()
+    {
         let map = guard.get_or_insert_with(std::collections::HashMap::new);
         if map.len() >= 128 {
             map.clear();
@@ -32262,6 +33276,14 @@ fn apply_vehicle_body_paint_rgb(
         {
             return;
         }
+        remove_live_paint_mod_if_different(
+            base,
+            rvas,
+            veh,
+            ent_id,
+            paint_cat_hash_for_slot(rvas, slot_idx),
+            best_hash,
+        );
         let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
         add_mod(&vh, best_hash);
@@ -32293,7 +33315,12 @@ fn apply_vehicle_body_paint_rgb(
         } else {
             8
         };
-        let combo_idx = (u32::from(preset_id_hint) % combo_count) as u8;
+        let hint = if preset_id_hint != 0 {
+            preset_id_hint
+        } else {
+            tier4_combo_hint_from_rgb(target_rgb)
+        };
+        let combo_idx = (u32::from(hint) % combo_count) as u8;
         let set_combo: extern "system" fn(u64, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_veh_set_color_combo) as usize) };
         set_combo(veh, combo_idx);
@@ -32311,7 +33338,7 @@ fn apply_vehicle_body_paint_rgb(
 }
 
 fn apply_vehicle_paint_preset_id(base: u64, rvas: &RvaTable, slot: u8, id: u8) {
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
     let clamped_id = id.min(159);
@@ -35524,7 +36551,9 @@ fn resolve_active_temp_char_key(base: u64, rvas: &RvaTable) -> u32 {
             1 => rvas.rel_temp_char_key_p1,
             _ => 0,
         };
-        if fallback != 0 {
+        // Only if the game actually has a profile for that character yet (early in the story
+        // only Jason exists).
+        if key_resolves(fallback) {
             return fallback;
         }
     }
@@ -35576,6 +36605,41 @@ fn resolve_temp_char_keys(base: u64, rvas: &RvaTable, target: u8) -> Vec<u32> {
     keys
 }
 
+/// Highest HUD tier value the game's own score -> tier -> HUD functions produce (`-1` = not probed).
+/// That top value is Professional; the profile names count down from it.
+static TEMP_HUD_MAX: AtomicI32 = AtomicI32::new(-1);
+
+/// Highest Criminal Profile HUD value the game uses (= Professional), or `-1` if not probed yet.
+pub fn temperament_hud_max() -> i32 {
+    TEMP_HUD_MAX.load(Ordering::Relaxed)
+}
+
+/// Probes the game's score -> HUD mapping once and logs it (helps check the profile names).
+fn probe_temperament_hud_max(base: u64, rvas: &RvaTable) {
+    if TEMP_HUD_MAX.load(Ordering::Relaxed) != -1
+        || rvas.fn_get_temp_tier_from_score == 0
+        || rvas.fn_temp_tier_to_hud == 0
+    {
+        return;
+    }
+    let mut max = -1;
+    let mut table = String::new();
+    let mut last = i32::MIN;
+    let mut s = -1000.0f32;
+    while s <= 500.0 {
+        let hud = temperament_hud_for_score(base, rvas, s).unwrap_or(-1);
+        max = max.max(hud);
+        if hud != last {
+            table.push_str(&format!(" {s:.0}=>{hud}"));
+            last = hud;
+        }
+        s += 5.0;
+    }
+    // -2 = the game gave no usable values; don't probe again this session (names then assume 4).
+    TEMP_HUD_MAX.store(if max >= 0 { max } else { -2 }, Ordering::Relaxed);
+    crate::log_trainer_once(&format!("Criminal Profile score->HUD map:{table} (top {max})"));
+}
+
 /// Dynamic tunable-proof Temperament preset score finder: probes candidate scores through the
 /// live `get_temp_tier_from_score -> temp_tier_to_hud` functions across the full engine range
 /// (`-2000..+1000`) so preset buttons always hit the exact target HUD tier regardless of runtime tunables.
@@ -35591,24 +36655,18 @@ fn probe_temperament_score_for_hud_tier(base: u64, rvas: &RvaTable, target_hud: 
             -180.0, -160.0, -140.0, -120.0, -100.0, -80.0, -60.0, -40.0, -25.0, -15.0, -10.0,
             -5.0, -2.0, -0.5, 0.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0,
         ];
-        let mut exact_matches: Vec<f32> = Vec::new();
-        let mut best_score = 25.0f32;
-        let mut best_dist = i32::MAX;
-        for &s in CANDIDATES {
-            let hud = to_hud(to_tier(s));
-            if hud == clamped_hud {
-                exact_matches.push(s);
-            }
-            let d = (hud - clamped_hud).abs();
-            if d < best_dist {
-                best_dist = d;
-                best_score = s;
-            }
-        }
-        if !exact_matches.is_empty() {
-            return exact_matches[exact_matches.len() / 2];
-        }
-        return best_score;
+        let huds: Vec<(f32, i32)> = CANDIDATES.iter().map(|&s| (s, to_hud(to_tier(s)))).collect();
+        // Closest tier the game really has (e.g. asking for 4 when the top tier is 3), then the
+        // middle score of that tier, so the profile sits safely inside it instead of on its edge.
+        let Some(best_hud) = huds
+            .iter()
+            .map(|&(_, h)| h)
+            .min_by_key(|&h| ((h - clamped_hud).abs(), -h))
+        else {
+            return 25.0;
+        };
+        let matches: Vec<f32> = huds.iter().filter(|&&(_, h)| h == best_hud).map(|&(s, _)| s).collect();
+        return matches.get(matches.len() / 2).copied().unwrap_or(25.0);
     }
     match clamped_hud {
         0 => -250.0,
@@ -35707,7 +36765,77 @@ fn apply_temperament_profile(
     if wrote_any {
         DIAG_W6_TEMP_OPS_OK.fetch_add(1, Ordering::Relaxed);
     }
+    // A preset (e.g. Reset to Professional) is checked again ~1 s later and re-applied once if
+    // the game hadn't taken it yet (in testing the first press sometimes only showed the old tier).
+    if let Some(hud) = preset_hud {
+        if TEMP_VERIFY_TRIES.load(Ordering::Relaxed) == 0 {
+            TEMP_VERIFY_TRIES.store(2, Ordering::Relaxed);
+        }
+        TEMP_VERIFY_ARGS.store(
+            u32::from(target) | ((hud.clamp(0, 8) as u32) << 8) | (u32::from(locked) << 16),
+            Ordering::Relaxed,
+        );
+        TEMP_VERIFY_SCORE_BITS.store(score.to_bits(), Ordering::Relaxed);
+        TEMP_VERIFY_TICKS.store(60, Ordering::Relaxed);
+    }
     poll_wave6_status_all(base, rvas);
+}
+
+static TEMP_VERIFY_TICKS: AtomicU32 = AtomicU32::new(0);
+static TEMP_VERIFY_TRIES: AtomicU32 = AtomicU32::new(0);
+static TEMP_VERIFY_ARGS: AtomicU32 = AtomicU32::new(0);
+static TEMP_VERIFY_SCORE_BITS: AtomicU32 = AtomicU32::new(0);
+
+/// Score -> HUD tier through the game's own functions (`None` if they aren't resolved).
+fn temperament_hud_for_score(base: u64, rvas: &RvaTable, score: f32) -> Option<i32> {
+    if !score.is_finite() || rvas.fn_get_temp_tier_from_score == 0 || rvas.fn_temp_tier_to_hud == 0 {
+        return None;
+    }
+    let to_tier: extern "system" fn(f32) -> i32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_temp_tier_from_score) as usize) };
+    let to_hud: extern "system" fn(i32) -> i32 =
+        unsafe { std::mem::transmute((base + rvas.fn_temp_tier_to_hud) as usize) };
+    let h = to_hud(to_tier(score));
+    (0..=8).contains(&h).then_some(h)
+}
+
+/// Re-reads each targeted profile after a preset and re-applies it if the score didn't stick.
+fn step_temperament_verify(base: u64, rvas: &RvaTable) {
+    let left = TEMP_VERIFY_TICKS.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    TEMP_VERIFY_TICKS.store(left - 1, Ordering::Relaxed);
+    if left != 1 {
+        return;
+    }
+    let args = TEMP_VERIFY_ARGS.load(Ordering::Relaxed);
+    let target = (args & 0xFF) as u8;
+    let hud = ((args >> 8) & 0xFF) as i32;
+    let locked = (args >> 16) & 1 != 0;
+    let want = f32::from_bits(TEMP_VERIFY_SCORE_BITS.load(Ordering::Relaxed));
+    let mut ok = true;
+    let mut seen = String::new();
+    for key in resolve_temp_char_keys(base, rvas, target) {
+        if let Some((s, _t, h, _l)) = read_temperament_for_key(base, rvas, key) {
+            seen.push_str(&format!(" {key:08x}:{s:.0}/hud{h}"));
+            if (s - want).abs() > 0.5 {
+                ok = false;
+            }
+        }
+    }
+    let tries = TEMP_VERIFY_TRIES.load(Ordering::Relaxed).saturating_sub(1);
+    TEMP_VERIFY_TRIES.store(tries, Ordering::Relaxed);
+    crate::log_trainer_once(&format!(
+        "Criminal Profile check: want {want:.0} (hud {hud}), read{seen} -> {}",
+        if ok { "OK" } else if tries > 0 { "re-applying" } else { "still off, giving up" }
+    ));
+    if ok || tries == 0 {
+        TEMP_VERIFY_TRIES.store(0, Ordering::Relaxed);
+        poll_wave6_status_all(base, rvas);
+        return;
+    }
+    apply_temperament_profile(base, rvas, target, Some(hud), 0.0, locked);
 }
 
 fn apply_set_temperament_lock(base: u64, rvas: &RvaTable, target: u8, locked: bool) {
@@ -35812,7 +36940,12 @@ fn read_temperament_for_key(base: u64, rvas: &RvaTable, char_key: u32) -> Option
     } else {
         0
     };
-    let hud = if rvas.fn_temp_tier_to_hud != 0 && tier > 0 {
+    // The score is what we write and what the game derives the tier from; its cached tier can lag
+    // a second behind (right after a reset it still showed the old tier).
+    let from_score = temperament_hud_for_score(base, rvas, score).filter(|h| (0..=4).contains(h));
+    let hud = if let Some(h) = from_score {
+        h
+    } else if rvas.fn_temp_tier_to_hud != 0 && tier > 0 {
         let f: extern "system" fn(i32) -> i32 =
             unsafe { std::mem::transmute((base + rvas.fn_temp_tier_to_hud) as usize) };
         f(tier)
@@ -35882,13 +37015,20 @@ fn poll_wave6_status_all(base: u64, rvas: &RvaTable) {
         DIAG_W6_REL_MGR_VALID.store(false, Ordering::Relaxed);
     }
     // W6D Temperament live readback (Active + Protagonist 1 + Protagonist 2)
+    probe_temperament_hud_max(base, rvas);
     let active_key = resolve_active_temp_char_key(base, rvas);
     DIAG_W6_TEMP_ACTIVE_KEY.store(active_key, Ordering::Relaxed);
-    if let Some((s, t, h, l)) = read_temperament_for_key(base, rvas, active_key) {
+    let active_read = [active_key, rvas.rel_temp_char_key_p0, rvas.rel_temp_char_key_p1]
+        .into_iter()
+        .find_map(|k| read_temperament_for_key(base, rvas, k));
+    if let Some((s, t, h, l)) = active_read {
         DIAG_W6_TEMP_ACTIVE_SCORE_BITS.store(s.to_bits(), Ordering::Relaxed);
         DIAG_W6_TEMP_ACTIVE_TIER.store(t, Ordering::Relaxed);
         DIAG_W6_TEMP_ACTIVE_HUD.store(h, Ordering::Relaxed);
         DIAG_W6_TEMP_ACTIVE_LOCK.store(l, Ordering::Relaxed);
+    } else {
+        // -2 = the game has no Criminal Profile entry for this character (yet).
+        DIAG_W6_TEMP_ACTIVE_HUD.store(-2, Ordering::Relaxed);
     }
     if let Some((s, _t, h, l)) = read_temperament_for_key(base, rvas, rvas.rel_temp_char_key_p0) {
         DIAG_W6_TEMP_P0_SCORE_BITS.store(s.to_bits(), Ordering::Relaxed);
@@ -36452,6 +37592,1358 @@ fn step_disable_vehicle_tracker(base: u64, rvas: &RvaTable, enabled: bool, tick:
         let _ = disable_vehicle_tracker_on(base, rvas, veh, false);
         LAST_TRACKER_CLEANED_VEH.store(veh, Ordering::Relaxed);
     }
+}
+
+/// Turns a Vehicle Spawner paint choice code into `(rgb, fallback hint)`. `0` = Factory (`None`),
+/// `1` = Random, `2..` = `crate::SPAWN_PAINT_COLORS`.
+fn resolve_spawn_paint_choice(code: u8) -> Option<([u8; 3], u8)> {
+    let colors = crate::SPAWN_PAINT_COLORS;
+    let idx = match code {
+        0 => return None,
+        1 => (next_wave2_rng() as usize) % colors.len(),
+        c => (usize::from(c) - 2).min(colors.len() - 1),
+    };
+    Some((colors[idx].1, idx as u8))
+}
+
+/// Paints a just-spawned Vehicle Spawner car with the colours picked in the menu, then keeps
+/// re-applying them for ~2 s (`step_spawn_paint_settle`). Runs after the no-tracker cleanup.
+fn start_spawn_paint(base: u64, rvas: &RvaTable, veh: u64) {
+    let Some(req) = NEXT_SPAWN_PAINT.lock().ok().and_then(|mut g| g.take()) else {
+        return;
+    };
+    let primary = resolve_spawn_paint_choice(req.primary);
+    let secondary = if req.secondary == 1 {
+        primary
+    } else {
+        resolve_spawn_paint_choice(req.secondary)
+    };
+    if primary.is_none() && secondary.is_none() {
+        return;
+    }
+    let ent = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    if ent == 0 {
+        return;
+    }
+    apply_spawn_paint_to(base, rvas, veh, ent, primary, secondary);
+    if let Ok(mut g) = SPAWN_PAINT_SETTLE.lock() {
+        *g = Some(SpawnPaintSettle {
+            veh,
+            ent,
+            primary,
+            secondary,
+            ticks: 0,
+        });
+        HAS_SPAWN_PAINT_SETTLE.store(true, Ordering::Release);
+    }
+}
+
+fn apply_spawn_paint_to(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    ent: u32,
+    primary: Option<([u8; 3], u8)>,
+    secondary: Option<([u8; 3], u8)>,
+) {
+    if let Some((rgb, hint)) = primary {
+        apply_vehicle_body_paint_rgb(base, rvas, veh, 0, rgb, hint, true);
+    }
+    if let Some((rgb, hint)) = secondary {
+        // Cars with no real secondary paint slot only have factory colour combos; painting
+        // "secondary" there would just re-roll the combo picked for the primary.
+        let model_hash = read_ped_model_hash64(veh).unwrap_or(0);
+        let (_, swatches) = resolve_vehicle_paint_swatches(base, rvas, ent, model_hash, 1);
+        if !swatches.is_empty() || primary.is_none() {
+            apply_vehicle_body_paint_rgb(base, rvas, veh, 1, rgb, hint, true);
+        }
+    }
+}
+
+/// Re-applies the spawn paint at ~0.3 s, ~1 s and ~2 s (at 60 ticks/s) after the spawn, then stops.
+/// Stops early if the car is gone or its pointer now belongs to a different vehicle.
+fn step_spawn_paint_settle(base: u64, rvas: &RvaTable) {
+    if !HAS_SPAWN_PAINT_SETTLE.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(mut g) = SPAWN_PAINT_SETTLE.try_lock() else {
+        return;
+    };
+    let Some(job) = g.as_mut() else {
+        HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+        return;
+    };
+    job.ticks += 1;
+    let alive = trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, job.veh)
+        && trainer::safe_read::<u32>((job.veh + rvas.ped_entity_id) as usize) == Some(job.ent);
+    if !alive || job.ticks > 120 {
+        *g = None;
+        HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+        return;
+    }
+    if matches!(job.ticks, 20 | 60 | 120) {
+        let j = *job;
+        apply_spawn_paint_to(base, rvas, j.veh, j.ent, j.primary, j.secondary);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// "Customize This Car" (real per-car paints + parts) and spawned-car cleanup
+// ---------------------------------------------------------------------------
+
+/// Paint data for the car on the "Customize This Car" page.
+#[derive(Clone, Debug, Default)]
+pub struct CustomizePaintSnapshot {
+    pub veh: u64,
+    pub model_hash64: u64,
+    /// Paint items for Main (0) and Second (1) colour: `(item_hash, rgb)`. The car's own paints
+    /// plus every other paint in the game's paint store, sorted by colour (greys first).
+    pub swatches: [Vec<(u32, [u8; 3])>; 2],
+    /// Display name per swatch (game name when it has one, else the nearest colour name).
+    pub names: [Vec<String>; 2],
+    /// Paint item M0 last put on each slot (`0` = not changed by M0 / factory).
+    pub current: [u32; 2],
+    /// Factory colour combos, for cars without paint items (`0` = none / unknown).
+    pub combo_count: u32,
+    /// Combo M0 last set (`u32::MAX` = not changed by M0).
+    pub combo_idx: u32,
+}
+
+/// Part slots "Customize This Car" never shows or resets: security gear (a tracker part would
+/// undo the spawned-car no-tracker fix).
+pub const CUSTOMIZE_SECURITY_SLOTS: &[&str] = &["Tracker", "Immobilizer", "Jammer", "Security Level", "Alarm"];
+
+static CUSTOMIZE_VEH: AtomicU64 = AtomicU64::new(0);
+static CUSTOMIZE_ENT: AtomicU32 = AtomicU32::new(0);
+static CUSTOMIZE_RESCAN_TICKS: AtomicU32 = AtomicU32::new(0);
+static CUSTOMIZE_PAINT: Mutex<Option<CustomizePaintSnapshot>> = Mutex::new(None);
+
+/// How the customize car looked the first time M0 scanned it, plus every part / paint item the
+/// customize page fitted, so "Reset to Original" can undo it all (also across page re-scans).
+#[derive(Clone, Default)]
+struct CustomizeOriginal {
+    veh: u64,
+    ent: u32,
+    /// `(category, item)` fitted at first scan (`0` = slot was empty).
+    parts: Vec<(u32, u32)>,
+    /// Paint items on Main / Second at first scan (`0` = unknown).
+    paint: [u32; 2],
+    /// `(paint category, item)` for Main / Second / Third / Trim at first scan. Preset composites
+    /// and body kits can repaint the car, so Reset compares all four.
+    paint_all: Vec<(u32, u32)>,
+    /// `(category, item)` parts the customize page fitted.
+    added: Vec<(u32, u32)>,
+    /// `(slot, item)` paints the customize page fitted.
+    paint_added: Vec<(u8, u32)>,
+    /// A part was fitted from the page. Slots that only show up after that
+    /// came with a new part (e.g. a body kit's own pieces), so their original is "empty".
+    changed: bool,
+}
+static CUSTOMIZE_ORIGINAL: Mutex<Option<CustomizeOriginal>> = Mutex::new(None);
+/// Every car spawned from the Vehicle Spawner this session (`CVehicle*`, entity id), oldest first.
+static MY_SPAWNED_VEHS: Mutex<Vec<(u64, u32)>> = Mutex::new(Vec::new());
+/// Spawned cars just deleted, watched for a few seconds in case the game puts them back.
+#[derive(Clone, Copy)]
+struct DeleteWatch {
+    veh: u64,
+    ent: u32,
+    ticks_left: u32,
+}
+static DELETE_WATCH: Mutex<Vec<DeleteWatch>> = Mutex::new(Vec::new());
+static HAS_DELETE_WATCH: AtomicBool = AtomicBool::new(false);
+/// ~4 s at 30 fps; checked every 6 ticks.
+const DELETE_WATCH_TICKS: u32 = 120;
+const MY_SPAWNED_VEHS_MAX: usize = 32;
+
+/// Paints + factory combos of the car shown on "Customize This Car" (`None` = nothing scanned).
+pub fn customize_paint_snapshot() -> Option<CustomizePaintSnapshot> {
+    CUSTOMIZE_PAINT.lock().ok().and_then(|g| g.clone())
+}
+
+/// Empties the "Customize This Car" page (e.g. while a new spawn is on its way).
+pub fn customize_clear() {
+    CUSTOMIZE_VEH.store(0, Ordering::Relaxed);
+    CUSTOMIZE_ENT.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock() {
+        *g = None;
+    }
+}
+
+/// Queues "Reset to Original" for the customize car.
+pub fn customize_reset() -> bool {
+    enqueue(MainThreadCmd::CustomizeReset)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Vault Radio: GTA VI's hidden station (normally unlocked by scanning a WAiNK poster).
+// The radio manager keeps every station in one table; the first N (the "unlocked" count, 22 on
+// a fresh start) are the radio wheel. The Vault Radio sits at index 22, right after them, with
+// a "locked" bit set. Clearing that bit and raising the count to 23 puts it on the wheel without
+// moving any other station (see `vault_radio_unlock_locked`).
+// Layout and lock are the ones Spotify Radio (LARP-SpotifyRadio) uses on this game build, and
+// every address is checked by its bytes first, so another game build is simply refused.
+// Spotify Radio only installs its station while the count is exactly 22, so this refuses until
+// Spotify Radio has finished (its station data is a fresh 64 KiB-aligned allocation).
+// Session only: the game starts at 22 again next launch. Doesn't count toward 100%.
+
+const RADIO_MANAGER_RVA: u64 = 0xab5cdf8;
+const RADIO_LOCK_OBJ_RVA: u64 = 0xaad44e0;
+const RADIO_LOCK_ENTER_RVA: u64 = 0x4b40;
+const RADIO_LOCK_LEAVE_RVA: u64 = 0x4d9dab0;
+const RADIO_COUNT_FN_RVA: u64 = 0x4c08390;
+const RADIO_TABLE_OFF: u64 = 0x40;
+const RADIO_TOTAL_OFF: u64 = 0x840;
+const RADIO_UNLOCKED_OFF: u64 = 0x964;
+const RADIO_DESC_OFF: u64 = 0x360;
+const RADIO_STOCK_UNLOCKED: u32 = 22;
+const RADIO_WKTT_INDEX: u64 = 20;
+const VAULT_RADIO_KEY: u32 = 0x914c61b6;
+
+/// Last result of the unlock button (shown on the menu row): 0 not tried, 1 on the wheel,
+/// 2 waiting for Spotify Radio, 3 this game build isn't supported, 4 station not found.
+static VAULT_RADIO_RESULT: AtomicU32 = AtomicU32::new(0);
+/// Game image base, remembered on the first press so the menu can show the live state.
+static VAULT_RADIO_BASE: AtomicU64 = AtomicU64::new(0);
+
+fn bytes_match(addr: u64, want: &[u8]) -> bool {
+    want.iter()
+        .enumerate()
+        .all(|(i, &b)| trainer::safe_read::<u8>(addr as usize + i) == Some(b))
+}
+
+fn radio_build_supported(base: u64) -> bool {
+    if base <= 0x10000 {
+        return false;
+    }
+    const COUNT: [u8; 14] = [0x48, 0x8b, 0x05, 0x61, 0x4a, 0xf5, 0x05, 0x8b, 0x80, 0x64, 0x09, 0, 0, 0xc3];
+    const ENTER: [u8; 16] =
+        [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x69, 0x1c, 0x48];
+    const LEAVE: [u8; 16] = [0x48, 0x8b, 0x01, 0xff, 0x49, 0x10, 0x75, 0x2a, 0x49, 0xb8, 0, 0, 0, 0, 0xff, 0xff];
+    bytes_match(base + RADIO_COUNT_FN_RVA, &COUNT)
+        && bytes_match(base + RADIO_LOCK_ENTER_RVA, &ENTER)
+        && bytes_match(base + RADIO_LOCK_LEAVE_RVA, &LEAVE)
+}
+
+/// Key of the station at `idx` in the radio table (0 = none).
+fn radio_station_key(manager: u64, idx: u64) -> u32 {
+    match radio_station_desc(manager, idx) {
+        0 => 0,
+        d => trainer::safe_read::<u32>((d + 8) as usize).unwrap_or(0),
+    }
+}
+
+/// Is The Vault Radio on the wheel right now? (`None` = can't tell.)
+pub fn vault_radio_on_wheel() -> Option<bool> {
+    let base = VAULT_RADIO_BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    let manager = trainer::safe_read::<u64>((base + RADIO_MANAGER_RVA) as usize).filter(|&m| m > 0x10000)?;
+    let unlocked = trainer::safe_read::<u32>((manager + RADIO_UNLOCKED_OFF) as usize)?;
+    if radio_station_key(manager, u64::from(RADIO_STOCK_UNLOCKED)) != VAULT_RADIO_KEY {
+        return None;
+    }
+    Some(unlocked > RADIO_STOCK_UNLOCKED)
+}
+
+pub fn vault_radio_result() -> u32 {
+    VAULT_RADIO_RESULT.load(Ordering::Relaxed)
+}
+
+fn unlock_vault_radio(base: u64) {
+    let result = unlock_vault_radio_inner(base);
+    VAULT_RADIO_RESULT.store(result, Ordering::Relaxed);
+    crate::log_trainer_once(&format!("The Vault Radio unlock: result {result}"));
+}
+
+fn unlock_vault_radio_inner(base: u64) -> u32 {
+    if !radio_build_supported(base) {
+        return 3;
+    }
+    VAULT_RADIO_BASE.store(base, Ordering::Relaxed);
+    let Some(manager) = trainer::safe_read::<u64>((base + RADIO_MANAGER_RVA) as usize).filter(|&m| m > 0x10000)
+    else {
+        return 4;
+    };
+    let total = trainer::safe_read::<u32>((manager + RADIO_TOTAL_OFF) as usize).unwrap_or(0);
+    if total <= RADIO_STOCK_UNLOCKED || total > 256 {
+        return 4;
+    }
+    if radio_station_key(manager, u64::from(RADIO_STOCK_UNLOCKED)) != VAULT_RADIO_KEY {
+        return 4;
+    }
+    // Spotify Radio installed? Its station data (WKTT's slot) is a fresh VirtualAlloc block.
+    let spotify_dll_loaded = {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let name: Vec<u16> = "zSpotifyRadioTrial.dll\0".encode_utf16().collect();
+        unsafe { !GetModuleHandleW(name.as_ptr()).is_null() }
+    };
+    let wktt_desc = radio_station_desc(manager, RADIO_WKTT_INDEX);
+    if spotify_dll_loaded && (wktt_desc == 0 || wktt_desc & 0xFFFF != 0) {
+        return 2;
+    }
+    let enter: extern "system" fn(u64) = unsafe { std::mem::transmute((base + RADIO_LOCK_ENTER_RVA) as usize) };
+    let leave: extern "system" fn(u64) = unsafe { std::mem::transmute((base + RADIO_LOCK_LEAVE_RVA) as usize) };
+    let lock_obj = base + RADIO_LOCK_OBJ_RVA;
+    enter(lock_obj);
+    let result = match trainer::safe_read::<u32>((manager + RADIO_UNLOCKED_OFF) as usize) {
+        Some(n) if n > RADIO_STOCK_UNLOCKED => 1, // already on the wheel
+        Some(RADIO_STOCK_UNLOCKED) => vault_radio_unlock_locked(manager),
+        _ => 4,
+    };
+    leave(lock_obj);
+    result
+}
+
+/// Station descriptor (`station + 0x360`) of table entry `idx`.
+fn radio_station_desc(manager: u64, idx: u64) -> u64 {
+    trainer::safe_read::<u64>((manager + RADIO_TABLE_OFF + idx * 8) as usize)
+        .filter(|&st| st > 0x10000)
+        .and_then(|st| trainer::safe_read::<u64>((st + RADIO_DESC_OFF) as usize))
+        .filter(|&d| d > 0x10000)
+        .unwrap_or(0)
+}
+
+/// Puts The Vault (entry 22) on the wheel the way the game counts it, without moving anything.
+/// The game recounts the wheel from each station's flags (`desc+1`: `& 0x0C == 4` = locked,
+/// `& 0x30 == 0x10` = hidden) and re-sorts the table by order when its dirty byte is set. So:
+/// give The Vault an order just after the 22 wheel stations (a later re-sort keeps it at 22 and
+/// WKTT / Spotify Radio at 20), clear its lock bit, then raise the count to 23. The dirty byte is
+/// left alone, so nothing is re-sorted now. All in memory: the game rebuilds it next launch.
+/// Caller holds the radio lock and has checked the count is 22 and entry 22 is The Vault.
+fn vault_radio_unlock_locked(manager: u64) -> u32 {
+    let vault = radio_station_desc(manager, u64::from(RADIO_STOCK_UNLOCKED));
+    let Some(flags) = trainer::safe_read::<u8>((vault + 1) as usize).filter(|_| vault != 0) else {
+        return 4;
+    };
+    if flags & 0x0C != 4 || flags & 0x30 == 0x10 {
+        return 4; // not the locked-but-listed state we expect
+    }
+    let Some(old_order) = trainer::safe_read::<u32>((vault + 12) as usize) else {
+        return 4;
+    };
+    let mut max_order = 0u32;
+    for i in 0..u64::from(RADIO_STOCK_UNLOCKED) {
+        let d = radio_station_desc(manager, i);
+        match trainer::safe_read::<u32>((d + 12) as usize).filter(|_| d != 0) {
+            Some(o) => max_order = max_order.max(o),
+            None => return 4,
+        }
+    }
+    let new_order = max_order.saturating_add(1);
+    if !trainer::safe_write::<u32>((vault + 12) as usize, new_order) {
+        return 4;
+    }
+    if !trainer::safe_write::<u8>((vault + 1) as usize, flags & !0x04) {
+        let _ = trainer::safe_write::<u32>((vault + 12) as usize, old_order);
+        return 4;
+    }
+    if !trainer::safe_write::<u32>((manager + RADIO_UNLOCKED_OFF) as usize, RADIO_STOCK_UNLOCKED + 1) {
+        let _ = trainer::safe_write::<u8>((vault + 1) as usize, flags);
+        let _ = trainer::safe_write::<u32>((vault + 12) as usize, old_order);
+        return 4;
+    }
+    crate::log_trainer_once(&format!(
+        "The Vault Radio: flags 0x{flags:02X}->0x{:02X}, order {old_order}->{new_order}, wheel 22->23",
+        flags & !0x04
+    ));
+    1
+}
+
+/// True once the customize page has changed something that "Reset to Original" can undo.
+pub fn customize_has_changes() -> bool {
+    CUSTOMIZE_ORIGINAL
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|o| !o.added.is_empty() || !o.paint_added.is_empty()))
+        .unwrap_or(false)
+}
+
+/// Number of Vehicle Spawner cars M0 is still tracking (some may have despawned on their own).
+pub fn my_spawned_vehicle_count() -> usize {
+    MY_SPAWNED_VEHS.lock().map(|g| g.len()).unwrap_or(0)
+}
+
+/// Queues a paint swap on the customize car and updates the page right away.
+pub fn customize_set_paint(slot: u8, item_hash: u32) -> bool {
+    let slot = slot.min(1);
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock()
+        && let Some(p) = g.as_mut()
+    {
+        p.current[slot as usize] = item_hash;
+    }
+    enqueue(MainThreadCmd::CustomizeSetPaint { slot, item_hash })
+}
+
+/// Queues a factory colour combo on the customize car and updates the page right away.
+pub fn customize_set_factory_combo(idx: u32) -> bool {
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock()
+        && let Some(p) = g.as_mut()
+    {
+        p.combo_idx = idx;
+    }
+    enqueue(MainThreadCmd::CustomizeSetFactoryCombo(idx))
+}
+
+/// Queues a part swap (`item_hash`) or removal (`item_hash == 0`) on the customize car and
+/// updates the page right away.
+pub fn customize_set_part(cat_hash: u32, item_hash: u32) -> bool {
+    let mut old_item = 0u32;
+    if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
+        for cat in &mut snap.1 {
+            if cat.cat_hash == cat_hash {
+                old_item = cat.current_item;
+                cat.current_item = item_hash;
+            }
+        }
+    }
+    if item_hash == 0 {
+        enqueue(MainThreadCmd::CustomizeSetPart {
+            cat_hash,
+            item_hash: old_item,
+            remove: true,
+        })
+    } else {
+        enqueue(MainThreadCmd::CustomizeSetPart {
+            cat_hash,
+            item_hash,
+            remove: false,
+        })
+    }
+}
+
+fn veh_ptr_still_is(base: u64, rvas: &RvaTable, veh: u64, ent: u32) -> bool {
+    veh > 0x10000
+        && ent != 0
+        && trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, veh)
+        && trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) == Some(ent)
+}
+
+/// The car the "Customize This Car" page is editing, if it still exists.
+fn customize_target(base: u64, rvas: &RvaTable) -> Option<u64> {
+    let veh = CUSTOMIZE_VEH.load(Ordering::Relaxed);
+    let ent = CUSTOMIZE_ENT.load(Ordering::Relaxed);
+    veh_ptr_still_is(base, rvas, veh, ent).then_some(veh)
+}
+
+/// Factory colour combos the car's model offers (same lookup as the paint code's Tier 4 fallback:
+/// model info `+0x20`, its paint data `+0x140`). `0` = none or unknown.
+fn vehicle_color_combo_count(base: u64, rvas: &RvaTable, veh: u64) -> u32 {
+    if rvas.fn_veh_set_color_combo == 0 {
+        return 0;
+    }
+    if rvas.fn_veh_get_color_combo_count != 0
+        && let Some(mi) = trainer::safe_read::<u64>((veh + 0x20) as usize)
+        && mi > 0x10000
+        && let Some(paint_data) = trainer::safe_read::<u64>((mi + 0x140) as usize)
+        && paint_data > 0x10000
+    {
+        let get_cnt: extern "system" fn(u64) -> u32 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_get_color_combo_count) as usize) };
+        return get_cnt(paint_data).min(64);
+    }
+    0
+}
+
+/// Most paints one colour list on the customize page holds.
+const CUSTOMIZE_PAINT_MAX: usize = 1024;
+
+/// The game's global paint store, read once per paint category (it doesn't change in a session).
+static GLOBAL_PAINT_STORE: Mutex<Vec<(u32, Vec<(u32, u8, u8, u8)>)>> = Mutex::new(Vec::new());
+
+fn global_paint_store_cached(base: u64, rvas: &RvaTable, cat_hash: u32) -> Vec<(u32, u8, u8, u8)> {
+    if let Ok(g) = GLOBAL_PAINT_STORE.lock()
+        && let Some((_, v)) = g.iter().find(|(c, _)| *c == cat_hash)
+    {
+        return v.clone();
+    }
+    let v = scan_global_veh_paint_store(base, rvas, cat_hash);
+    // Only keep a non-empty result: the store can still be loading right after boot.
+    if !v.is_empty()
+        && let Ok(mut g) = GLOBAL_PAINT_STORE.lock()
+    {
+        g.push((cat_hash, v.clone()));
+    }
+    v
+}
+
+/// Sort key for paint swatches: greys/black/white first (dark to light), then the rainbow
+/// (red, orange, yellow, green, blue, purple, pink), dark to light within each hue.
+fn paint_sort_key(rgb: [u8; 3]) -> (u8, u16, u16) {
+    let [r, g, b] = rgb.map(i32::from);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let light = (mx + mn) as u16;
+    let chroma = mx - mn;
+    if chroma < 24 {
+        return (0, 0, light);
+    }
+    let h = if mx == r {
+        (60 * (g - b) / chroma).rem_euclid(360)
+    } else if mx == g {
+        60 * (b - r) / chroma + 120
+    } else {
+        60 * (r - g) / chroma + 240
+    };
+    // 24 hue steps of 15 degrees keep near-identical hues together.
+    (1, (h / 15) as u16, light)
+}
+
+/// Readable name for one shop/mod item: names.json first, then the game's own text.
+fn lsc_item_display_name(base: u64, rvas: &RvaTable, ih: u32) -> String {
+    if let Some(nm) = crate::names::lookup_mod_item(ih) {
+        return nm;
+    }
+    if ih != 0 && rvas.fn_get_text_by_hash != 0 {
+        let get_text: extern "system" fn(u32, u8) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_text_by_hash) as usize) };
+        let ptr = get_text(ih, 0);
+        if ptr > 0x10000 {
+            let mut reader = trainer::FastSafeReader::new();
+            if let Some(clean) = trainer::read_clean_cstr_name_fast(&mut reader, ptr)
+                && !clean.is_empty()
+            {
+                return clean;
+            }
+        }
+    }
+    String::new()
+}
+
+/// Names for a paint list: the game's own paint name when it has one, else the nearest basic
+/// colour name. Repeated names get a number ("Red 2").
+fn customize_paint_names(base: u64, rvas: &RvaTable, sw: &[(u32, u8, u8, u8)]) -> Vec<String> {
+    let nearest = |rgb: [u8; 3]| -> &'static str {
+        crate::SPAWN_PAINT_COLORS
+            .iter()
+            .min_by_key(|(_, c)| {
+                (0..3)
+                    .map(|k| {
+                        let d = i32::from(c[k]) - i32::from(rgb[k]);
+                        d * d
+                    })
+                    .sum::<i32>()
+            })
+            .map_or("Paint", |(n, _)| *n)
+    };
+    let bases: Vec<String> = sw
+        .iter()
+        .map(|&(h, r, g, b)| {
+            let game = lsc_item_display_name(base, rvas, h);
+            if game.is_empty() { nearest([r, g, b]).to_owned() } else { game }
+        })
+        .collect();
+    let mut totals: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for b in &bases {
+        *totals.entry(b.as_str()).or_insert(0) += 1;
+    }
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    bases
+        .iter()
+        .map(|b| {
+            let n = seen.entry(b.as_str()).or_insert(0);
+            *n += 1;
+            if totals.get(b.as_str()).copied().unwrap_or(0) > 1 {
+                format!("{b} {n}")
+            } else {
+                b.clone()
+            }
+        })
+        .collect()
+}
+
+/// Reads this car's real paints and parts for the "Customize This Car" page.
+fn scan_customize_vehicle(base: u64, rvas: &RvaTable, veh: u64) {
+    let Some(ent) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if ent == 0 {
+        return;
+    }
+    let keep_current = CUSTOMIZE_VEH.load(Ordering::Relaxed) == veh;
+    CUSTOMIZE_VEH.store(veh, Ordering::Relaxed);
+    CUSTOMIZE_ENT.store(ent, Ordering::Relaxed);
+    scan_vehicle_lsc_mods_for(base, rvas, veh);
+    remember_customize_originals(base, rvas, veh, ent);
+
+    let model_hash64 = read_ped_model_hash64(veh).unwrap_or(0);
+    let mut swatches: [Vec<(u32, [u8; 3])>; 2] = Default::default();
+    let mut names: [Vec<String>; 2] = Default::default();
+    for (slot, cat_hash) in [rvas.veh_paint_cat_primary, rvas.veh_paint_cat_secondary]
+        .into_iter()
+        .enumerate()
+    {
+        // The car's own paint catalog (tiers 1-2) first. If the car can be painted at all, add
+        // every other paint in the game's paint store too, so all colours (neons, chromes...)
+        // are on offer. Cars with no paint catalog keep their factory colour sets only.
+        let mut sw = collect_paint_swatches_for_category(base, rvas, ent, cat_hash);
+        if sw.is_empty() {
+            let (tier, cached) = resolve_vehicle_paint_swatches(base, rvas, ent, model_hash64, slot as u8);
+            if tier <= 2 {
+                sw = cached;
+            }
+        }
+        if !sw.is_empty() {
+            for g in global_paint_store_cached(base, rvas, cat_hash) {
+                if !sw.iter().any(|o| o.0 == g.0) {
+                    sw.push(g);
+                }
+            }
+        }
+        sw.sort_by_key(|&(_, r, g, b)| paint_sort_key([r, g, b]));
+        sw.truncate(CUSTOMIZE_PAINT_MAX);
+        names[slot] = customize_paint_names(base, rvas, &sw);
+        swatches[slot] = sw.into_iter().map(|(h, r, g, b)| (h, [r, g, b])).collect();
+    }
+    let mut current = [0u32; 2];
+    if let Ok(g) = CACHED_VEH_EQUIPPED_PAINT.lock()
+        && g.0 == veh
+    {
+        current = [g.1[0], g.1[1]];
+    }
+    if current[0] == 0 {
+        current[0] = read_veh_mod_in_category(base, rvas, ent, rvas.veh_paint_cat_primary);
+    }
+    if current[1] == 0 {
+        current[1] = read_veh_mod_in_category(base, rvas, ent, rvas.veh_paint_cat_secondary);
+    }
+    let prev = CUSTOMIZE_PAINT.lock().ok().and_then(|g| g.clone());
+    let combo_idx = prev
+        .filter(|p| keep_current && p.veh == veh)
+        .map_or(u32::MAX, |p| p.combo_idx);
+    let snap = CustomizePaintSnapshot {
+        veh,
+        model_hash64,
+        swatches,
+        names,
+        current,
+        combo_count: vehicle_color_combo_count(base, rvas, veh),
+        combo_idx,
+    };
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock() {
+        *g = Some(snap);
+    }
+}
+
+/// Every mod category the game reports for this car (unfiltered).
+fn raw_vehicle_mod_categories(base: u64, rvas: &RvaTable, ent: u32) -> Vec<u32> {
+    if ent == 0 || rvas.fn_veh_get_available_categories == 0 {
+        return Vec::new();
+    }
+    let get_cats: extern "system" fn(u32, *mut EngineAtArrayU32) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_get_available_categories) as usize) };
+    let mut arr = EngineAtArrayU32::default();
+    get_cats(ent, &mut arr);
+    let mut v = copy_and_free_engine_u32_array(base, rvas, &mut arr);
+    v.retain(|&c| c != 0);
+    v.dedup();
+    v
+}
+
+/// Reads the item fitted in one mod category (`0` = empty / unknown).
+fn read_veh_mod_in_category(base: u64, rvas: &RvaTable, ent: u32, cat_hash: u32) -> u32 {
+    if rvas.fn_get_veh_mod_by_cat == 0 || ent == 0 || cat_hash == 0 {
+        return 0;
+    }
+    let get_cur: extern "system" fn(*mut u32, u32, u32) -> *mut u32 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_mod_by_cat) as usize) };
+    let mut cur = 0u32;
+    let _ = get_cur(&mut cur, ent, cat_hash);
+    cur
+}
+
+/// First scan of a car: remember its stock parts and paint. Later scans of the same car keep
+/// those, so "Stock" labels and "Reset to Original" still mean "how the car came".
+fn remember_customize_originals(base: u64, rvas: &RvaTable, veh: u64, ent: u32) {
+    // Every slot the game reports for this car, not only the ones the page lists, so hidden
+    // slots a body kit fills can be put back too.
+    let mut scanned: Vec<(u32, u32)> = LSC_SCAN_SNAPSHOT
+        .lock()
+        .map(|g| g.1.iter().map(|c| (c.cat_hash, c.current_item)).collect())
+        .unwrap_or_default();
+    for c in raw_vehicle_mod_categories(base, rvas, ent) {
+        if !scanned.iter().any(|p| p.0 == c) {
+            scanned.push((c, read_veh_mod_in_category(base, rvas, ent, c)));
+        }
+    }
+    let orig = {
+        let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock() else {
+            return;
+        };
+        match g.as_mut() {
+            Some(o) if o.veh == veh && o.ent == ent => {
+                for (c, i) in scanned {
+                    if !o.parts.iter().any(|p| p.0 == c) {
+                        o.parts.push((c, if o.changed { 0 } else { i }));
+                    }
+                }
+            }
+            _ => {
+                *g = Some(CustomizeOriginal {
+                    veh,
+                    ent,
+                    parts: scanned,
+                    paint: [
+                        read_veh_mod_in_category(base, rvas, ent, rvas.veh_paint_cat_primary),
+                        read_veh_mod_in_category(base, rvas, ent, rvas.veh_paint_cat_secondary),
+                    ],
+                    paint_all: [
+                        rvas.veh_paint_cat_primary,
+                        rvas.veh_paint_cat_secondary,
+                        rvas.veh_paint_cat_tertiary,
+                        rvas.veh_paint_cat_trim,
+                    ]
+                    .into_iter()
+                    .filter(|&c| c != 0)
+                    .map(|c| (c, read_veh_mod_in_category(base, rvas, ent, c)))
+                    .collect(),
+                    ..Default::default()
+                });
+            }
+        }
+        g.clone()
+    };
+    if let Some(o) = orig
+        && let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock()
+    {
+        for cat in &mut snap.1 {
+            if let Some(&(_, i)) = o.parts.iter().find(|p| p.0 == cat.cat_hash) {
+                cat.original_item = i;
+            }
+        }
+    }
+}
+
+fn customize_note_added_part(cat_hash: u32, item_hash: u32, added: bool) {
+    if let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock()
+        && let Some(o) = g.as_mut()
+    {
+        o.added.retain(|&(c, i)| !(c == cat_hash && i == item_hash));
+        if added {
+            o.added.push((cat_hash, item_hash));
+            o.changed = true;
+        }
+    }
+}
+
+/// Undoes every change the customize page made: removes parts it fitted, puts each stock part
+/// back, and swaps page-picked paint back to the car's own (when M0 could read it).
+fn customize_reset_now(base: u64, rvas: &RvaTable) {
+    let Some(veh) = customize_target(base, rvas) else {
+        return;
+    };
+    let ent = CUSTOMIZE_ENT.load(Ordering::Relaxed);
+    let Some(o) = CUSTOMIZE_ORIGINAL
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|o| o.veh == veh && o.ent == ent)
+    else {
+        return;
+    };
+    {
+        let _guard = SavedVehTargetGuard;
+        SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
+        // Slots as first seen, plus any slot that only appeared after a part went on (empty
+        // originally). Body kits / preset composites go first: they can refit other slots.
+        let mut parts = o.parts.clone();
+        if o.changed {
+            for c in raw_vehicle_mod_categories(base, rvas, ent) {
+                if !parts.iter().any(|p| p.0 == c) {
+                    parts.push((c, 0));
+                }
+            }
+        }
+        // Never touch paint (handled below) or security gear (a tracker coming back would undo
+        // the spawned-car no-tracker fix).
+        let mut skip: Vec<u32> = CUSTOMIZE_SECURITY_SLOTS
+            .iter()
+            .map(|l| rvas.veh_mod_category_hash(l))
+            .collect();
+        skip.extend([
+            rvas.veh_paint_cat_primary,
+            rvas.veh_paint_cat_secondary,
+            rvas.veh_paint_cat_tertiary,
+            rvas.veh_paint_cat_trim,
+        ]);
+        parts.retain(|p| p.0 != 0 && !skip.contains(&p.0));
+        let kit_cats: Vec<u32> = ["Preset Composites", "Body Kit"]
+            .iter()
+            .map(|l| rvas.veh_mod_category_hash(l))
+            .filter(|&h| h != 0)
+            .collect();
+        parts.sort_by_key(|p| !kit_cats.contains(&p.0));
+        for pass in 0..2 {
+            let mut touched: Vec<u32> = Vec::new();
+            for &(cat, orig) in &parts {
+                let live = read_veh_mod_in_category(base, rvas, ent, cat);
+                let mut extra: Vec<u32> = if pass == 0 {
+                    o.added
+                        .iter()
+                        .filter(|&&(c, i)| c == cat && i != orig)
+                        .map(|&(_, i)| i)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if live != 0 && live != orig && !extra.contains(&live) {
+                    extra.push(live);
+                }
+                for item in &extra {
+                    remove_vehicle_lsc_item(base, rvas, cat, *item);
+                }
+                if !extra.is_empty() || live != orig {
+                    touched.push(cat);
+                }
+                // A kit swap can refit its pieces, so put the stock kit back before the
+                // other slots are checked.
+                if kit_cats.contains(&cat) && orig != 0 && touched.contains(&cat) {
+                    apply_vehicle_lsc_item(base, rvas, cat, orig);
+                }
+            }
+            for &(cat, orig) in &parts {
+                if orig != 0 && touched.contains(&cat) && !kit_cats.contains(&cat) {
+                    apply_vehicle_lsc_item(base, rvas, cat, orig);
+                }
+            }
+            // Second pass only fixes slots that still don't match (e.g. a kit put a piece back).
+            if touched.is_empty() {
+                break;
+            }
+        }
+    }
+    if !o.paint_added.is_empty()
+        && rvas.fn_veh_remove_mod_item_native != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        for &(_, item) in &o.paint_added {
+            let _ = rem_mod(&vh, item);
+        }
+        if rvas.fn_veh_add_mod_item_native != 0 {
+            let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+                unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
+            for slot in 0..2u8 {
+                let orig = o.paint[usize::from(slot)];
+                if orig != 0 && o.paint_added.iter().any(|&(s, _)| s == slot) {
+                    let _ = add_mod(&vh, orig);
+                }
+            }
+        }
+        // M0 re-applies its cached paint later (e.g. after a repair). Point the cache back at the
+        // car's own paint (or nothing) so the page's colour doesn't come back.
+        if let Ok(mut g) = CACHED_VEH_EQUIPPED_PAINT.lock()
+            && g.0 == veh
+        {
+            for &(slot, _) in &o.paint_added {
+                g.1[usize::from(slot.min(1))] = o.paint[usize::from(slot.min(1))];
+            }
+        }
+    }
+    // Any paint slot that still differs from the first scan (e.g. a preset composite repainted
+    // the car) goes back to the car's own colour.
+    if rvas.fn_veh_remove_mod_item_native != 0
+        && rvas.fn_veh_add_mod_item_native != 0
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
+        let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
+        let mut fixed = 0;
+        for &(cat, orig) in &o.paint_all {
+            let live = read_veh_mod_in_category(base, rvas, ent, cat);
+            if orig == 0 || live == orig {
+                continue;
+            }
+            if live != 0 {
+                let _ = rem_mod(&vh, live);
+            }
+            let _ = add_mod(&vh, orig);
+            fixed += 1;
+        }
+        if fixed > 0 {
+            if let Ok(mut g) = CACHED_VEH_EQUIPPED_PAINT.lock()
+                && g.0 == veh
+            {
+                g.1[0] = o.paint[0];
+                g.1[1] = o.paint[1];
+            }
+            crate::log_trainer_once(&format!("Reset to Original: {fixed} paint slot(s) put back"));
+        }
+    }
+    if let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock()
+        && let Some(cur) = g.as_mut()
+    {
+        cur.added.clear();
+        cur.paint_added.clear();
+        cur.changed = false;
+    }
+    if let Ok(mut g) = CUSTOMIZE_PAINT.lock()
+        && let Some(p) = g.as_mut()
+    {
+        p.current = o.paint;
+    }
+    scan_customize_vehicle(base, rvas, veh);
+}
+
+/// A just-spawned car can report fewer parts/paints on its first frame; scan once more ~0.5 s later.
+fn step_customize_rescan(base: u64, rvas: &RvaTable) {
+    let left = CUSTOMIZE_RESCAN_TICKS.load(Ordering::Relaxed);
+    if left == 0 {
+        return;
+    }
+    CUSTOMIZE_RESCAN_TICKS.store(left - 1, Ordering::Relaxed);
+    if left == 1
+        && let Some(veh) = customize_target(base, rvas)
+    {
+        scan_customize_vehicle(base, rvas, veh);
+    }
+}
+
+/// Stops the spawn-paint re-apply for `veh` so a colour picked on the customize page sticks.
+fn cancel_spawn_paint_settle_for(veh: u64) {
+    if let Ok(mut g) = SPAWN_PAINT_SETTLE.lock()
+        && g.is_some_and(|j| j.veh == veh)
+    {
+        *g = None;
+        HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+    }
+}
+
+fn customize_apply_paint(base: u64, rvas: &RvaTable, slot: u8, item_hash: u32) {
+    if item_hash == 0 || rvas.fn_veh_add_mod_item_native == 0 {
+        return;
+    }
+    let Some(veh) = customize_target(base, rvas) else {
+        return;
+    };
+    let Some(vh) = get_entity_script_handle(base, rvas, veh) else {
+        return;
+    };
+    cancel_spawn_paint_settle_for(veh);
+    let ent = CUSTOMIZE_ENT.load(Ordering::Relaxed);
+    let slot_idx = slot.min(1);
+    remove_live_paint_mod_if_different(
+        base,
+        rvas,
+        veh,
+        ent,
+        paint_cat_hash_for_slot(rvas, slot_idx),
+        item_hash,
+    );
+    let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
+    let _ = add_mod(&vh, item_hash);
+    record_cached_vehicle_paint(veh, slot_idx, item_hash);
+    if let Ok(mut g) = CUSTOMIZE_ORIGINAL.lock()
+        && let Some(o) = g.as_mut()
+        && !o.paint_added.contains(&(slot_idx, item_hash))
+    {
+        o.paint_added.push((slot_idx, item_hash));
+    }
+}
+
+fn customize_apply_factory_combo(base: u64, rvas: &RvaTable, idx: u32) {
+    if rvas.fn_veh_set_color_combo == 0 {
+        return;
+    }
+    let Some(veh) = customize_target(base, rvas) else {
+        return;
+    };
+    let count = vehicle_color_combo_count(base, rvas, veh);
+    if count == 0 || idx >= count {
+        return;
+    }
+    cancel_spawn_paint_settle_for(veh);
+    let set_combo: extern "system" fn(u64, u8) =
+        unsafe { std::mem::transmute((base + rvas.fn_veh_set_color_combo) as usize) };
+    set_combo(veh, idx as u8);
+}
+
+const WHEEL_COMPANION_CATEGORY_LABELS: &[&str] = &[
+    "Wheel Kits",
+    "Rims",
+    "Front Rims",
+    "Rear Rims",
+    "Tyres",
+    "Front Tyres",
+    "Rear Tyres",
+    "Tyre Presets",
+    "Wheels",
+    "Spare Wheels",
+    "Aero Covers",
+    "Aero Cover (Bike Front)",
+    "Aero Cover (Bike Rear)",
+];
+
+#[inline]
+pub(crate) fn is_wheel_mod_category(rvas: &RvaTable, cat_hash: u32) -> bool {
+    cat_hash != 0
+        && rvas.veh_mod_category_label(cat_hash).is_some_and(|lbl| {
+            WHEEL_COMPANION_CATEGORY_LABELS
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(lbl))
+        })
+}
+
+fn collect_wheel_category_hashes(rvas: &RvaTable) -> Vec<u32> {
+    WHEEL_COMPANION_CATEGORY_LABELS
+        .iter()
+        .map(|lbl| rvas.veh_mod_category_hash(lbl))
+        .filter(|&h| h != 0)
+        .collect()
+}
+
+fn sync_lsc_snapshot_category(cat_hash: u32, live_item: u32) {
+    if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
+        for cat in &mut snap.1 {
+            if cat.cat_hash == cat_hash {
+                cat.current_item = live_item;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WheelSwapFollowup {
+    /// Target item is active in the category slot cleanly.
+    Kept,
+    /// Slot rejected in-place add while old item was fitted; remove `before_live` and retry.
+    NeedRemoveThenReadd,
+    /// Adding target left the slot empty with a valid previous item; restore `before_live`.
+    RollbackToBefore,
+}
+
+#[inline]
+pub(crate) fn decide_wheel_swap_action(
+    target_item: u32,
+    after_first_add: u32,
+    add_ok: bool,
+    before_live: u32,
+) -> WheelSwapFollowup {
+    if target_item != 0 && after_first_add == target_item {
+        WheelSwapFollowup::Kept
+    } else if target_item != 0 && before_live != 0 && before_live != target_item {
+        WheelSwapFollowup::NeedRemoveThenReadd
+    } else if !add_ok && after_first_add == 0 && before_live != 0 {
+        WheelSwapFollowup::RollbackToBefore
+    } else {
+        WheelSwapFollowup::Kept
+    }
+}
+
+fn customize_original_item_for(veh: u64, ent: u32, cat_hash: u32) -> u32 {
+    CUSTOMIZE_ORIGINAL
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref()
+                .filter(|o| o.veh == veh && o.ent == ent)
+                .and_then(|o| o.parts.iter().find(|p| p.0 == cat_hash).map(|p| p.1))
+        })
+        .unwrap_or(0)
+}
+
+fn restore_missing_wheel_companions(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    ent: u32,
+    edited_cat: u32,
+    removed_edited: bool,
+    before_wheel_state: &[(u32, u32)],
+) -> usize {
+    let rims_hash = rvas.veh_mod_category_hash("Rims");
+    let wheels_hash = rvas.veh_mod_category_hash("Wheels");
+    let wheel_kits_hash = rvas.veh_mod_category_hash("Wheel Kits");
+    let mut restored = 0usize;
+    for &(comp_cat, prev_live) in before_wheel_state {
+        if comp_cat == 0 || comp_cat == edited_cat {
+            continue;
+        }
+        // When explicitly equipping a non-zero `Wheels` or `Wheel Kits` override, don't force
+        // `Rims` back over it if the engine swapped `Rims` -> `Wheels` intentionally.
+        if !removed_edited
+            && (edited_cat == wheels_hash || edited_cat == wheel_kits_hash)
+            && comp_cat == rims_hash
+        {
+            continue;
+        }
+        if !removed_edited && edited_cat == rims_hash && comp_cat == wheels_hash {
+            continue;
+        }
+        let now_live = read_veh_mod_in_category(base, rvas, ent, comp_cat);
+        if now_live != 0 {
+            continue;
+        }
+        let restore_item = if prev_live != 0 {
+            prev_live
+        } else {
+            customize_original_item_for(veh, ent, comp_cat)
+        };
+        if restore_item != 0 {
+            let _ = apply_vehicle_lsc_item(base, rvas, comp_cat, restore_item);
+            restored += 1;
+        }
+    }
+    restored
+}
+
+fn customize_apply_wheel_part(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    cat_hash: u32,
+    item_hash: u32,
+    remove: bool,
+) {
+    let ent = CUSTOMIZE_ENT.load(Ordering::Relaxed);
+    let wheel_cats = collect_wheel_category_hashes(rvas);
+    let before_wheel_state: Vec<(u32, u32)> = wheel_cats
+        .iter()
+        .map(|&c| (c, read_veh_mod_in_category(base, rvas, ent, c)))
+        .collect();
+    let before_live = before_wheel_state
+        .iter()
+        .find(|&&(c, _)| c == cat_hash)
+        .map_or(0, |&(_, v)| v);
+
+    if remove {
+        let rm_target = if item_hash != 0 { item_hash } else { before_live };
+        if rm_target != 0 {
+            let _ = remove_vehicle_lsc_item(base, rvas, cat_hash, rm_target);
+            customize_note_added_part(cat_hash, rm_target, false);
+        }
+        let restored = restore_missing_wheel_companions(
+            base,
+            rvas,
+            veh,
+            ent,
+            cat_hash,
+            true,
+            &before_wheel_state,
+        );
+        for &wc in &wheel_cats {
+            let live = read_veh_mod_in_category(base, rvas, ent, wc);
+            sync_lsc_snapshot_category(wc, live);
+        }
+        let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+        safe_veh_apply_variation(base, rvas, var_comp);
+        let after = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+        crate::log_trainer_once(&format!(
+            "Customize wheel remove: cat=0x{cat_hash:08X} prev=0x{before_live:08X} rm=0x{rm_target:08X} after=0x{after:08X} restored={restored}"
+        ));
+        return;
+    }
+
+    // Install new wheel/rim FIRST before any removal so `MetaVehicle` swaps the wheel hub/tire
+    // in place without leaving a zero-wheel hub or stripping dependent `Tyres` slots.
+    let add_ok = apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+    let mut after = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+    match decide_wheel_swap_action(item_hash, after, add_ok, before_live) {
+        WheelSwapFollowup::Kept => {
+            if before_live != 0 && before_live != item_hash {
+                customize_note_added_part(cat_hash, before_live, false);
+            }
+            customize_note_added_part(cat_hash, item_hash, true);
+        }
+        WheelSwapFollowup::NeedRemoveThenReadd => {
+            let _ = remove_vehicle_lsc_item(base, rvas, cat_hash, before_live);
+            customize_note_added_part(cat_hash, before_live, false);
+            let retry_ok = apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+            after = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+            if (!retry_ok || after == 0) && before_live != 0 {
+                let _ = apply_vehicle_lsc_item(base, rvas, cat_hash, before_live);
+                after = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+            } else if after != 0 {
+                customize_note_added_part(cat_hash, item_hash, true);
+            }
+        }
+        WheelSwapFollowup::RollbackToBefore => {
+            let _ = apply_vehicle_lsc_item(base, rvas, cat_hash, before_live);
+            after = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+        }
+    }
+
+    let restored = restore_missing_wheel_companions(
+        base,
+        rvas,
+        veh,
+        ent,
+        cat_hash,
+        false,
+        &before_wheel_state,
+    );
+    for &wc in &wheel_cats {
+        let live = read_veh_mod_in_category(base, rvas, ent, wc);
+        sync_lsc_snapshot_category(wc, live);
+    }
+    let var_comp = read_veh_variation_comp_any(base, rvas, veh);
+    safe_veh_apply_variation(base, rvas, var_comp);
+    crate::log_trainer_once(&format!(
+        "Customize wheel swap: cat=0x{cat_hash:08X} before=0x{before_live:08X} target=0x{item_hash:08X} add_ok={add_ok} after=0x{after:08X} restored={restored}"
+    ));
+}
+
+fn customize_apply_part(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32, remove: bool) {
+    let Some(veh) = customize_target(base, rvas) else {
+        return;
+    };
+    // Reuse the engine's own LSC add/remove (keeps garage persistence) on the customize car,
+    // even if the player is sitting in a different one.
+    let _guard = SavedVehTargetGuard;
+    SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
+    if is_wheel_mod_category(rvas, cat_hash) {
+        customize_apply_wheel_part(base, rvas, veh, cat_hash, item_hash, remove);
+        return;
+    }
+    if remove {
+        let _ = remove_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+        customize_note_added_part(cat_hash, item_hash, false);
+        return;
+    }
+    // Some slots (roof racks, accessories...) stack items instead of swapping them, so take off
+    // what's fitted there (and anything this page fitted earlier) before putting the new part on.
+    let ent = CUSTOMIZE_ENT.load(Ordering::Relaxed);
+    let mut old: Vec<u32> = CUSTOMIZE_ORIGINAL
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|o| {
+                o.added
+                    .iter()
+                    .filter(|&&(c, i)| c == cat_hash && i != item_hash)
+                    .map(|&(_, i)| i)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    let live = read_veh_mod_in_category(base, rvas, ent, cat_hash);
+    if live != 0 && live != item_hash && !old.contains(&live) {
+        old.push(live);
+    }
+    for i in old {
+        let _ = remove_vehicle_lsc_item(base, rvas, cat_hash, i);
+        customize_note_added_part(cat_hash, i, false);
+    }
+    let _ = apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+    customize_note_added_part(cat_hash, item_hash, true);
+}
+
+fn remember_my_spawned_vehicle(base: u64, rvas: &RvaTable, veh: u64) {
+    let ent = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    if ent == 0 {
+        return;
+    }
+    if let Ok(mut list) = MY_SPAWNED_VEHS.lock() {
+        list.retain(|&(v, e)| veh_ptr_still_is(base, rvas, v, e) && v != veh);
+        if list.len() >= MY_SPAWNED_VEHS_MAX {
+            list.remove(0);
+        }
+        list.push((veh, ent));
+    }
+}
+
+/// Deletes a car the way the game's own `DELETE_VEHICLE` does (`fn_delete_vehicle_helper`: marks it
+/// as no longer the player's, clears occupants and its map marker, queues it safely), falling back
+/// to the raw destroy only if that helper is missing. The raw destroy alone left the game's
+/// "temporary car" marker floating.
+fn delete_vehicle_like_game(base: u64, rvas: &RvaTable, veh: u64) {
+    let _ = call_damage_proof(base, rvas, veh, false);
+    if rvas.fn_delete_vehicle_helper != 0 {
+        let del_veh: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_delete_vehicle_helper) as usize) };
+        del_veh(veh);
+    } else if rvas.fn_destroy_entity != 0 {
+        let destroy: extern "system" fn(u64, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_destroy_entity) as usize) };
+        destroy(veh, 0);
+    }
+}
+
+/// After a Delete, the game sometimes keeps the car for a moment. For ~4 s, delete it again if
+/// it's still there (never the car you're in).
+fn step_delete_watch(base: u64, rvas: &RvaTable, tick: u64) {
+    if !HAS_DELETE_WATCH.load(Ordering::Relaxed)
+        || tick % 6 != 0
+        || (rvas.fn_destroy_entity == 0 && rvas.fn_delete_vehicle_helper == 0)
+    {
+        return;
+    }
+    let Ok(mut w) = DELETE_WATCH.lock() else {
+        return;
+    };
+    let cur = read_current_vehicle(base, rvas).unwrap_or(0);
+    for d in w.iter_mut() {
+        d.ticks_left = d.ticks_left.saturating_sub(6);
+        // Give the game's own delete ~0.4 s to finish before stepping in.
+        if d.ticks_left + 12 > DELETE_WATCH_TICKS {
+            continue;
+        }
+        if d.veh != cur && veh_ptr_still_is(base, rvas, d.veh, d.ent) {
+            eject_seated_npcs_from_vehicle(base, rvas, d.veh);
+            delete_vehicle_like_game(base, rvas, d.veh);
+            crate::log_trainer_once(&format!("Delete watch: car 0x{:X} was still there, deleted again", d.veh));
+        }
+    }
+    w.retain(|d| d.ticks_left > 0);
+    if w.is_empty() {
+        HAS_DELETE_WATCH.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Deletes Vehicle Spawner cars: only the newest one (`all == false`) or every one still around.
+/// Never touches cars you didn't spawn. If you're sitting in one, you're stepped out first.
+fn delete_my_spawned_vehicles(base: u64, rvas: &RvaTable, all: bool) -> u32 {
+    if rvas.fn_destroy_entity == 0 && rvas.fn_delete_vehicle_helper == 0 {
+        return 0;
+    }
+    let targets: Vec<(u64, u32)> = {
+        let Ok(mut list) = MY_SPAWNED_VEHS.lock() else {
+            return 0;
+        };
+        list.retain(|&(v, e)| veh_ptr_still_is(base, rvas, v, e));
+        if all {
+            std::mem::take(&mut *list)
+        } else {
+            list.pop().into_iter().collect()
+        }
+    };
+    let mut removed = 0u32;
+    for (veh, ent) in targets {
+        if !veh_ptr_still_is(base, rvas, veh, ent) {
+            continue;
+        }
+        if read_current_vehicle(base, rvas) == Some(veh)
+            && let Some(ped) = read_local_ped(base, rvas)
+            && let Some((right, _f, _u, pos)) = trainer::read_entity_basis_and_pos(veh, rvas)
+        {
+            let exit_pos = [pos[0] - right[0] * 2.4, pos[1] - right[1] * 2.4, pos[2] + 0.5];
+            let _ = teleport_entity_native(base, rvas, ped, exit_pos, None, true);
+        }
+        eject_seated_npcs_from_vehicle(base, rvas, veh);
+        delete_vehicle_like_game(base, rvas, veh);
+        crate::log_trainer_once(&format!("Delete spawned car: 0x{veh:X} (entity {ent}) handed to the game's delete"));
+        removed += 1;
+        if let Ok(mut w) = DELETE_WATCH.lock() {
+            w.retain(|d| d.veh != veh);
+            w.push(DeleteWatch { veh, ent, ticks_left: DELETE_WATCH_TICKS });
+            HAS_DELETE_WATCH.store(true, Ordering::Relaxed);
+        }
+        if DIAG_LAST_SPAWNED_VEH.load(Ordering::Relaxed) == veh {
+            DIAG_LAST_SPAWNED_VEH.store(0, Ordering::Relaxed);
+        }
+        if CUSTOMIZE_VEH.load(Ordering::Relaxed) == veh {
+            customize_clear();
+        }
+        cancel_spawn_paint_settle_for(veh);
+    }
+    removed
 }
 
 /// W8E: Grants any verified `g_ItemDB` inventory item (consumables, medical buffs, drugs,
@@ -38800,12 +41292,15 @@ pub(crate) fn lsc_slot_is_actionable(items: &[u32], current_item: u32) -> bool {
 /// `rvas.veh_mod_categories` BEFORE querying items (~90% fewer engine calls & zero raw hex/noise
 /// slots!) and skips non-actionable stock-only slots, freeing every `EngineAtArrayU32` cleanly.
 fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
+    if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+        scan_vehicle_lsc_mods_for(base, rvas, veh);
+    }
+}
+
+fn scan_vehicle_lsc_mods_for(base: u64, rvas: &RvaTable, veh: u64) {
     if rvas.fn_veh_get_available_categories == 0 || rvas.fn_veh_get_items_for_category == 0 {
         return;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
-    };
     let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
         return;
     };
@@ -38850,26 +41345,7 @@ fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
             .unwrap_or_else(|| resolve_lsc_category_label(base, rvas, cat_hash));
         let item_names: Vec<String> = items
             .iter()
-            .map(|&ih| {
-                if let Some(nm) = crate::names::lookup_mod_item(ih) {
-                    return nm;
-                }
-                if ih != 0 && rvas.fn_get_text_by_hash != 0 {
-                    let get_text: extern "system" fn(u32, u8) -> u64 = unsafe {
-                        std::mem::transmute((base + rvas.fn_get_text_by_hash) as usize)
-                    };
-                    let ptr = get_text(ih, 0);
-                    if ptr > 0x10000 {
-                        let mut reader = trainer::FastSafeReader::new();
-                        if let Some(clean) = trainer::read_clean_cstr_name_fast(&mut reader, ptr)
-                            && !clean.is_empty()
-                        {
-                            return clean;
-                        }
-                    }
-                }
-                String::new()
-            })
+            .map(|&ih| lsc_item_display_name(base, rvas, ih))
             .collect();
         out.push(LscCategorySnapshot {
             cat_hash,
@@ -38877,6 +41353,7 @@ fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
             items,
             item_names,
             current_item,
+            original_item: current_item,
         });
     }
     // Pin `Preset Composites` to slot #1 right at the top, followed by alphabetical human-named
@@ -38898,25 +41375,38 @@ fn scan_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
         };
         a_rank.cmp(&b_rank).then_with(|| a.label.cmp(&b.label))
     });
+    // Keep the customize page's "how the car came" record on this car's slots.
+    if let Some(o) = CUSTOMIZE_ORIGINAL
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|o| o.veh == veh)
+    {
+        for cat in &mut out {
+            if let Some(&(_, i)) = o.parts.iter().find(|p| p.0 == cat.cat_hash) {
+                cat.original_item = i;
+            }
+        }
+    }
     LSC_CAT_COUNT.store(out.len() as u32, Ordering::Relaxed);
     if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
         *snap = (veh, out);
     }
 }
 
-fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) {
+fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) -> bool {
     if item_hash == 0 || rvas.fn_veh_add_mod_item_native == 0 {
-        return;
+        return false;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return false;
     };
     let Some(h) = get_entity_script_handle(base, rvas, veh) else {
-        return;
+        return false;
     };
     let add_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_add_mod_item_native) as usize) };
-    let _ = add_mod(&h, item_hash);
+    let ok = add_mod(&h, item_hash) != 0;
     LSC_MODS_APPLIED.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
         for cat in &mut snap.1 {
@@ -38932,21 +41422,22 @@ fn apply_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: 
             active.push((cat_hash, item_hash));
         }
     }
+    ok
 }
 
-fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) {
+fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash: u32) -> bool {
     if item_hash == 0 || rvas.fn_veh_remove_mod_item_native == 0 {
-        return;
+        return false;
     }
-    let Some(veh) = active_or_last_vehicle(base, rvas) else {
-        return;
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return false;
     };
     let Some(h) = get_entity_script_handle(base, rvas, veh) else {
-        return;
+        return false;
     };
     let rem_mod: extern "system" fn(*const trainer::ScriptHandle, u32) -> u8 =
         unsafe { std::mem::transmute((base + rvas.fn_veh_remove_mod_item_native) as usize) };
-    let _ = rem_mod(&h, item_hash);
+    let ok = rem_mod(&h, item_hash) != 0;
     if let Ok(mut snap) = LSC_SCAN_SNAPSHOT.lock() {
         for cat in &mut snap.1 {
             if cat.cat_hash == cat_hash && cat.current_item == item_hash {
@@ -38957,26 +41448,28 @@ fn remove_vehicle_lsc_item(base: u64, rvas: &RvaTable, cat_hash: u32, item_hash:
     if let Ok(mut active) = ACTIVE_VEH_LSC_MODS.lock() {
         active.retain(|(c, _)| *c != cat_hash);
     }
+    ok
 }
 
-pub(crate) const MAX_OUT_LABELS: [&str; 9] = [
-    "Engine",
-    "Brakes",
-    "Transmission",
-    "Spoiler",
-    "Exhaust",
-    "Front Bumper",
-    "Rear Bumper",
-    "Hood / Bonnet",
-    "Skirts",
-];
+/// Performance-only slots for Max Out: the last Suspension item is often a rally lift kit, and the
+/// last Spoiler/Bumper/Hood/Skirts item is just the last style in the list, not a better part.
+pub(crate) const MAX_OUT_LABELS: [&str; 4] = ["Engine", "Brakes", "Transmission", "Turbo / Forced Induction"];
 
 /// W9B 1-Click "Max Out Vehicle (LSC Full Upgrade)": scans available categories on the active vehicle
-/// and equips the highest-index item across Engine, Brakes, Transmission, Spoiler, Exhaust,
-/// Front/Rear Bumper, Hood & Skirts (omitting Suspension so trucks/off-roaders never install lift kits),
-/// then washes the vehicle cleanly!
+/// and equips the highest-index item across the performance-only slots (Engine, Brakes, Transmission,
+/// Turbo), then washes the vehicle. Looks are left alone: the "highest" Suspension item is often a
+/// rally/off-road lift kit, and the last Spoiler/Bumper/Hood/Skirts item is just the last style in
+/// the list, not a better one. Change those on "Customize This Car" instead.
 fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
-    scan_vehicle_lsc_mods(base, rvas);
+    // Scan through the customize page so the car's stock parts are remembered first, and
+    // "Customize This Car > Reset to Original" can undo this upgrade.
+    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+        return;
+    };
+    let _guard = SavedVehTargetGuard;
+    SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
+    scan_customize_vehicle(base, rvas, veh);
+    let ent = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
     let target_hashes: Vec<u32> = MAX_OUT_LABELS
         .iter()
         .map(|lbl| rvas.veh_mod_category_hash(lbl))
@@ -38989,6 +41482,14 @@ fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
                 .iter()
                 .any(|lbl| cat.label.eq_ignore_ascii_case(lbl));
         if wanted && let Some(&top_item) = cat.items.last() {
+            // Take the fitted item off first, so slots that stack items don't end up with two.
+            let live = read_veh_mod_in_category(base, rvas, ent, cat.cat_hash);
+            if live == top_item {
+                continue;
+            }
+            if live != 0 {
+                remove_vehicle_lsc_item(base, rvas, cat.cat_hash, live);
+            }
             apply_vehicle_lsc_item(base, rvas, cat.cat_hash, top_item);
         }
     }
@@ -39271,7 +41772,11 @@ fn apply_instant_refill_weapon_ammo(base: u64, rvas: &RvaTable) {
             unsafe { std::mem::transmute((base + rvas.fn_wep_refill_instant_native) as usize) };
         let _ = f(ped as *mut u8);
     }
-    apply_weapon_inf_ammo(base, rvas, false);
+    if let Some((_mgr, cur)) = get_active_weapon_mgr_and_cur(base, rvas)
+        && cur > 0x10000
+    {
+        let _ = read_weapon_clip_counts(cur, rvas);
+    }
 }
 
 /// W9C: Extinguishes fire on player ped, current vehicle, and nearby peds/vehicles within 16m
@@ -46831,6 +49336,11 @@ mod tests {
         hp_rvas.health_comp_max_off = 0x20;
         hp_rvas.fn_get_ped_health_comp = mock_get_hc as *const () as usize as u64;
         hp_rvas.fn_health_comp_set_health = mock_set_hp as *const () as usize as u64;
+        #[cfg(windows)]
+        let prev_main_tid = MAIN_THREAD_TID.swap(
+            unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() },
+            Ordering::AcqRel,
+        );
         assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((200.0, 200.0)));
         assert_eq!(MOCK_HC_LAST_CREATE.load(Ordering::Relaxed), 0);
         assert_eq!(ensure_read_ped_health(0, &hp_rvas, ped_addr), Some((200.0, 200.0)));
@@ -46842,6 +49352,8 @@ mod tests {
         assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((140.0, 200.0)));
         assert_eq!(apply_ped_health_damage(0, &hp_rvas, ped_addr, 200.0), Some((140.0, 0.0)));
         assert_eq!(read_ped_health(0, &hp_rvas, ped_addr), Some((0.0, 200.0)));
+        #[cfg(windows)]
+        MAIN_THREAD_TID.store(prev_main_tid, Ordering::Release);
         assert_eq!(fake_hc[0x24], 0);
         let _ = last_melee_damage_diag();
     }
@@ -49617,9 +52129,33 @@ mod tests {
         // Max Upgrade must never set bit 27 (Hydraulics) and LSC Max Out must skip Suspension lift kits.
         assert!(!MAX_UPGRADE_MOD_BITS.contains(&27));
         assert!(!MAX_OUT_LABELS.iter().any(|l| l.eq_ignore_ascii_case("Suspension")));
-        assert!(MAX_OUT_LABELS.contains(&"Engine"));
-        assert!(MAX_OUT_LABELS.contains(&"Brakes"));
-        assert!(MAX_OUT_LABELS.contains(&"Transmission"));
+        assert_eq!(
+            MAX_OUT_LABELS,
+            ["Engine", "Brakes", "Transmission", "Turbo / Forced Induction"]
+        );
+
+        // 10. Paint swatch ordering (greys dark->light before rainbow, red before blue, dark before light).
+        let dark_grey = paint_sort_key([20, 20, 20]);
+        let light_grey = paint_sort_key([220, 220, 220]);
+        let dark_red = paint_sort_key([120, 10, 10]);
+        let bright_red = paint_sort_key([240, 20, 20]);
+        let blue = paint_sort_key([20, 40, 220]);
+        assert!(dark_grey < light_grey);
+        assert!(light_grey < dark_red);
+        assert!(dark_red < bright_red);
+        assert!(bright_red < blue);
+
+        // 11. Super Swim frame-rate step scaling bounds and unsupported Vault Radio base guard.
+        let s16 = super_swim_nudge_step(16);
+        let s8 = super_swim_nudge_step(8);
+        let s0 = super_swim_nudge_step(0);
+        assert!((0.25..=0.35).contains(&s16), "expected ~0.29m at 16ms, got {s16}");
+        assert!(s8 >= 0.05 && s8 < s16, "expected smaller step at 8ms, got {s8}");
+        assert!((0.25..=0.35).contains(&s0), "expected nominal 0.30m on first frame, got {s0}");
+
+        VAULT_RADIO_BASE.store(0, Ordering::Relaxed);
+        assert_eq!(unlock_vault_radio_inner(0), 3);
+        assert_eq!(VAULT_RADIO_BASE.load(Ordering::Relaxed), 0);
 
         // 2. Story protagonist guard protects Jason & Lucia from NPC sweeps + cross-ped grooming locks.
         let rvas = RvaTable::default();
@@ -49735,5 +52271,110 @@ mod tests {
         assert_eq!(resolve_effective_fursuit_mp_type(2, Some(1)), 1);
         assert_eq!(resolve_effective_fursuit_mp_type(2, Some(0)), 0);
         assert_eq!(resolve_effective_fursuit_mp_type(1, Some(0)), 1);
+
+        // 10. Vehicle Customs & Driving Physics regressions:
+        // Road-class check allows Super (7), Motorcycles (8), Off-Road (9/22), Emergency (18), etc.,
+        // while excluding Boats (14), Helicopters (15), Planes (16), and Trains (21).
+        for cls in [0u8, 7, 8, 9, 12, 18, 22, 26, 27, 7 | 0x40] {
+            assert!(model_info_veh_class_is_road(Some(cls)), "road class {cls}");
+        }
+        for cls in [14u8, 15, 16, 21, 14 | 0x80] {
+            assert!(!model_info_veh_class_is_road(Some(cls)), "non-road class {cls}");
+        }
+        assert!(model_info_veh_class_is_road(None));
+
+        // Tier 4 combo hint maps distinct RGB colors across < 160 without colliding on 0.
+        let c_blk = tier4_combo_hint_from_rgb([0, 0, 0]);
+        let c_wht = tier4_combo_hint_from_rgb([255, 255, 255]);
+        let c_red = tier4_combo_hint_from_rgb([220, 20, 20]);
+        let c_grn = tier4_combo_hint_from_rgb([20, 220, 40]);
+        let c_blu = tier4_combo_hint_from_rgb([20, 60, 240]);
+        for c in [c_blk, c_wht, c_red, c_grn, c_blu] {
+            assert!(c < 160);
+        }
+        assert_ne!(c_blk, c_wht);
+        assert_ne!(c_red, c_grn);
+        assert_ne!(c_grn, c_blu);
+
+        // Power Multiplier ramps smoothly instead of jumping from 0 and respects max_spd.
+        let v1 = power_boost_next_speed(0.0, 4.0, 120.0, 0.016);
+        let v2 = power_boost_next_speed(v1, 4.0, 120.0, 0.016);
+        assert!(v1 > 0.0 && v1 < 15.0 && v2 > v1);
+        assert_eq!(power_boost_next_speed(80.0, 2.0, 60.0, 0.016), 60.0);
+
+        // Super Brake engages on explicit key or Reverse at speed (> 8 m/s), never from standstill.
+        assert!(super_brake_should_engage(true, false, 0.0));
+        assert!(super_brake_should_engage(false, true, 12.0));
+        assert!(!super_brake_should_engage(false, true, 3.0));
+        assert!(!super_brake_should_engage(false, false, 30.0));
+
+        // Car Jump preserves existing high forward speed rather than throttling down to 8 m/s.
+        let fast_jump = car_jump_launch_velocity([1.0, 0.0], [32.0, 0.0]);
+        assert!((fast_jump[0] - 32.0).abs() < 1e-4 && fast_jump[2] >= 11.0);
+        let idle_jump = car_jump_launch_velocity([0.0, 1.0], [0.0, 0.0]);
+        assert!((idle_jump[1] - 8.0).abs() < 1e-4 && idle_jump[2] >= 11.0);
+
+        // Ice Drift (< 0.95) must NOT trigger set_drift(&vh, 0) clearing!
+        assert!(!grip_mult_should_clear_drift_mode(0.25));
+        assert!(grip_mult_should_clear_drift_mode(1.0));
+        assert!(grip_mult_should_clear_drift_mode(1.35));
+        assert!(grip_mult_should_clear_drift_mode(1.8));
+    }
+
+    #[test]
+    fn should_invoke_equip_weapon_blocks_swap_loops() {
+        let rifle = 0x83BF_0278u32;
+        let pistol = 0x1B06_D571u32;
+
+        // 1. Zero target hash is never equipped.
+        assert!(!should_invoke_equip_weapon(0, None, 0, 5_000));
+
+        // 2. If target weapon is already equipped in-hand, never re-invoke native equip.
+        assert!(!should_invoke_equip_weapon(rifle, Some(rifle), 0, 5_000));
+        assert!(!should_invoke_equip_weapon(rifle, Some(rifle), pistol, 5_000));
+
+        // 3. Cooldown < 900 ms blocks re-equipping the same hash even if hand hasn't settled yet.
+        assert!(!should_invoke_equip_weapon(rifle, None, rifle, 0));
+        assert!(!should_invoke_equip_weapon(rifle, Some(pistol), rifle, 899));
+
+        // 4. Once >= 900 ms elapses and weapon is still inactive, allow retry.
+        assert!(should_invoke_equip_weapon(rifle, Some(pistol), rifle, 900));
+        assert!(should_invoke_equip_weapon(rifle, None, rifle, 1_500));
+
+        // 5. Switching to a different weapon is allowed immediately.
+        assert!(should_invoke_equip_weapon(pistol, Some(rifle), rifle, 50));
+    }
+
+    #[test]
+    fn wheel_mod_swap_followup_and_category_detection_prevent_missing_wheels() {
+        let mut rvas = RvaTable::default();
+        rvas.veh_mod_categories = vec![
+            ("Rims".into(), 0x5fbd_8e4d),
+            ("Wheels".into(), 0x975a_c445),
+            ("Tyres".into(), 0x85be_39be),
+            ("Spoiler".into(), 0x8cb8_1681),
+        ];
+        assert!(is_wheel_mod_category(&rvas, 0x5fbd_8e4d));
+        assert!(is_wheel_mod_category(&rvas, 0x975a_c445));
+        assert!(is_wheel_mod_category(&rvas, 0x85be_39be));
+        assert!(!is_wheel_mod_category(&rvas, 0x8cb8_1681));
+        assert!(!is_wheel_mod_category(&rvas, 0));
+
+        assert_eq!(
+            decide_wheel_swap_action(0x1111, 0x1111, true, 0x2222),
+            WheelSwapFollowup::Kept
+        );
+        assert_eq!(
+            decide_wheel_swap_action(0x1111, 0x2222, true, 0x2222),
+            WheelSwapFollowup::NeedRemoveThenReadd
+        );
+        assert_eq!(
+            decide_wheel_swap_action(0x1111, 0, false, 0x2222),
+            WheelSwapFollowup::NeedRemoveThenReadd
+        );
+        assert_eq!(
+            decide_wheel_swap_action(0, 0, false, 0x2222),
+            WheelSwapFollowup::RollbackToBefore
+        );
     }
 }

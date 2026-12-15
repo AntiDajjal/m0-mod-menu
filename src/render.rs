@@ -662,7 +662,11 @@ impl BoostRenderer {
         } else {
             i18n::submenu_title(state.submenu, lang)
         };
-        let ver_txt = format!("v{}", env!("CARGO_PKG_VERSION"));
+        // Test builds set M0_TEST_TAG at build time so testers can see which copy is loaded.
+        let ver_txt = match option_env!("M0_TEST_TAG") {
+            Some(tag) if !tag.is_empty() => format!("v{} {tag}", env!("CARGO_PKG_VERSION")),
+            _ => format!("v{}", env!("CARGO_PKG_VERSION")),
+        };
         let ver_w = self.measure_width(FontKind::MonoBold, 11, &ver_txt) + 12;
         let title_max_x = (TAB_SWITCH_X - 8 - ver_w - 6).max(x + 120);
         let mut title_px = 18;
@@ -1677,6 +1681,20 @@ impl BoostRenderer {
         } else {
             None
         };
+        let customize_card = if catalog_preview.is_none() && wardrobe_card.is_none() {
+            state.selected_customize_card()
+        } else {
+            None
+        };
+        let customize_thumb = customize_card
+            .as_ref()
+            .filter(|cc| cc.model_hash64 != 0)
+            .map(|cc| crate::veh_preview::get_cached(cc.model_hash64));
+        let customize_thumb_h = match &customize_thumb {
+            Some(crate::veh_preview::PreviewLookup::Ready(t)) => t.h as i32,
+            Some(crate::veh_preview::PreviewLookup::Loading) => crate::veh_preview::THUMB_H as i32,
+            _ => 0,
+        };
         let (preview_box_h, preview_gap) = match &catalog_preview {
             Some(crate::veh_preview::PreviewLookup::Ready(t)) => (t.h as i32, 12),
             Some(crate::veh_preview::PreviewLookup::Loading) => {
@@ -1686,6 +1704,13 @@ impl BoostRenderer {
             None => {
                 if wardrobe_card.is_some() {
                     (116, 12)
+                } else if customize_card.is_some() {
+                    let h = if customize_thumb_h > 0 {
+                        customize_thumb_h + 8 + 116
+                    } else {
+                        116
+                    };
+                    (h, 12)
                 } else {
                     (0, 0)
                 }
@@ -1797,6 +1822,17 @@ impl BoostRenderer {
         );
 
         if let Some(crate::veh_preview::PreviewLookup::Ready(ref thumb)) = catalog_preview {
+            let meta_tag = format!("{}×{} {}", thumb.src_w, thumb.src_h, thumb.fmt_tag);
+            self.draw_text_right(
+                max_text_x,
+                y + 18,
+                x + 16 + badge_w + 8,
+                FontKind::MonoBold,
+                11,
+                &meta_tag,
+                scale_alpha(vg.accent, content_alpha),
+            );
+        } else if let Some(crate::veh_preview::PreviewLookup::Ready(ref thumb)) = customize_thumb {
             let meta_tag = format!("{}×{} {}", thumb.src_w, thumb.src_h, thumb.fmt_tag);
             self.draw_text_right(
                 max_text_x,
@@ -2224,6 +2260,17 @@ impl BoostRenderer {
             );
 
             cy += ph + preview_gap;
+        } else if let Some(ref cc) = customize_card {
+            self.draw_customize_preview(
+                cc,
+                customize_thumb.as_ref(),
+                x + 16,
+                cy,
+                w - 32,
+                content_alpha,
+                vg,
+            );
+            cy += preview_box_h + preview_gap;
         }
 
         // Smart Callout Pill (Amber Warning Pill for advisory hints; subtle Cyan pill for impact tips)
@@ -3077,6 +3124,574 @@ impl BoostRenderer {
         (stack_dirty, chyron_dirty)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn draw_customize_preview(
+        &mut self,
+        cc: &crate::trainer_ui::CustomizeCardInfo,
+        thumb: Option<&crate::veh_preview::PreviewLookup>,
+        card_x: i32,
+        card_y: i32,
+        card_w: i32,
+        content_alpha: f32,
+        vg: &ViceGlassTheme,
+    ) {
+        let pulse = self.anim.live_pulse();
+        let accent = if cc.is_modified {
+            vg.accent
+        } else {
+            theme::ACCENT_CYAN
+        };
+        let mut part_y = card_y;
+
+        // 1) Optional 360x180 Vehicle Studio Photo + Pulsing Zone Reticle Beacon
+        let thumb_h = match thumb {
+            Some(crate::veh_preview::PreviewLookup::Ready(t)) => {
+                let tw = t.w as i32;
+                let th = t.h as i32;
+                let tx = card_x + (card_w - tw) / 2;
+                let ty = card_y;
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.fill_rounded_rect(
+                        tx - 2,
+                        ty - 2,
+                        tw + 4,
+                        th + 4,
+                        9,
+                        scale_alpha(theme::SURFACE_WELL, content_alpha),
+                    );
+                    c.stroke_rounded_rect(
+                        tx - 1,
+                        ty - 1,
+                        tw + 2,
+                        th + 2,
+                        8,
+                        scale_alpha(theme::BORDER_MEDIUM, content_alpha),
+                    );
+                }
+                self.blit_premul_image_alpha(tx, ty, t.w, t.h, &t.pixels, content_alpha);
+
+                let pill_w = (self.measure_width(FontKind::MonoBold, 10, cc.zone_tag) + 18).max(58);
+                let pill_x = tx + tw - pill_w - 8;
+                let pill_y = ty + 8;
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    // Subtle bottom scrim for legibility
+                    c.fill_rect(
+                        tx,
+                        ty + th - 26,
+                        tw,
+                        26,
+                        scale_alpha(Rgba::new(7, 9, 14, 175), content_alpha),
+                    );
+                    if let Some((u, v)) = cc.zone.reticle_uv() {
+                        let fx = tx as f32 + u * (tw as f32);
+                        let fy = ty as f32 + v * (th as f32);
+                        let fxi = fx.round() as i32;
+                        let fyi = fy.round() as i32;
+                        let halo_r = 12.0 + 3.5 * pulse;
+                        let halo_a = ((0.22 + 0.18 * pulse) * content_alpha * 255.0).round() as u8;
+                        c.fill_circle_aa(fx, fy, halo_r, with_alpha(accent, halo_a));
+                        // Crisp 5 px crosshair ticks around the pulsing zone reticle
+                        let tick_col = scale_alpha(with_alpha(accent, 210), content_alpha);
+                        c.fill_rect(fxi - 14, fyi, 5, 1, tick_col);
+                        c.fill_rect(fxi + 10, fyi, 5, 1, tick_col);
+                        c.fill_rect(fxi, fyi - 14, 1, 5, tick_col);
+                        c.fill_rect(fxi, fyi + 10, 1, 5, tick_col);
+                        c.fill_circle_aa(
+                            fx,
+                            fy,
+                            6.5,
+                            scale_alpha(Rgba::new(9, 12, 18, 220), content_alpha),
+                        );
+                        c.fill_circle_aa(fx, fy, 4.0, scale_alpha(accent, content_alpha));
+                        c.fill_circle_aa(
+                            fx,
+                            fy,
+                            1.8,
+                            scale_alpha(Rgba::new(255, 255, 255, 245), content_alpha),
+                        );
+                    }
+                    // Dynamic top-right zone tag pill
+                    c.fill_rounded_rect(
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        20,
+                        10,
+                        scale_alpha(Rgba::new(9, 12, 18, 210), content_alpha),
+                    );
+                    c.stroke_rounded_rect(
+                        pill_x,
+                        pill_y,
+                        pill_w,
+                        20,
+                        10,
+                        scale_alpha(with_alpha(accent, 170), content_alpha),
+                    );
+                }
+                self.draw_text_clipped(
+                    pill_x + 9,
+                    pill_y + 3,
+                    pill_x + pill_w - 6,
+                    FontKind::MonoBold,
+                    10,
+                    cc.zone_tag,
+                    scale_alpha(accent, content_alpha),
+                    false,
+                );
+                self.draw_text_clipped(
+                    tx + 10,
+                    ty + th - 20,
+                    tx + tw - 10,
+                    FontKind::UiBold,
+                    11,
+                    &cc.vehicle_name,
+                    scale_alpha(theme::TEXT_PRIMARY, content_alpha),
+                    false,
+                );
+                th
+            }
+            Some(crate::veh_preview::PreviewLookup::Loading) => {
+                let tw = crate::veh_preview::THUMB_W as i32;
+                let th = crate::veh_preview::THUMB_H as i32;
+                let tx = card_x + (card_w - tw) / 2;
+                let ty = card_y;
+                {
+                    let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+                    c.fill_rounded_rect(
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        8,
+                        scale_alpha(theme::SURFACE_WELL, content_alpha),
+                    );
+                    c.stroke_rounded_rect(
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        8,
+                        scale_alpha(theme::BORDER_MEDIUM, content_alpha),
+                    );
+                    c.fill_circle_aa(
+                        tx as f32 + 22.0,
+                        ty as f32 + (th as f32) * 0.5,
+                        4.0,
+                        scale_alpha(with_alpha(accent, (140.0 + 100.0 * pulse) as u8), content_alpha),
+                    );
+                }
+                self.draw_text_clipped(
+                    tx + 34,
+                    ty + th / 2 - 7,
+                    tx + tw - 12,
+                    FontKind::MonoBold,
+                    11,
+                    &format!("LOADING STUDIO PREVIEW • {}", cc.vehicle_name),
+                    scale_alpha(theme::TEXT_MUTED, content_alpha),
+                    false,
+                );
+                th
+            }
+            _ => 0,
+        };
+        if thumb_h > 0 {
+            part_y += thumb_h + 8;
+        }
+
+        // 2) 116 px Vice Glass Part / Paint Detail Card
+        let card_h = 116i32;
+        let card_border = if cc.is_modified {
+            with_alpha(accent, 145)
+        } else {
+            theme::BORDER_MEDIUM
+        };
+        let tile_x = card_x + 12;
+        let tile_y = part_y + 12;
+        let tile_sz = 92i32;
+
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            c.fill_rounded_rect(
+                card_x,
+                part_y,
+                card_w,
+                card_h,
+                theme::RADIUS_CARD,
+                scale_alpha(vg.card_bg, content_alpha),
+            );
+            c.stroke_rounded_rect(
+                card_x,
+                part_y,
+                card_w,
+                card_h,
+                theme::RADIUS_CARD,
+                scale_alpha(card_border, content_alpha),
+            );
+            // Left 92x92 icon or color swatch tile
+            c.fill_rounded_rect(
+                tile_x,
+                tile_y,
+                tile_sz,
+                tile_sz,
+                8,
+                scale_alpha(theme::SURFACE_WELL, content_alpha),
+            );
+            c.stroke_rounded_rect(
+                tile_x,
+                tile_y,
+                tile_sz,
+                tile_sz,
+                8,
+                scale_alpha(with_alpha(accent, 110), content_alpha),
+            );
+
+            if let Some(rgb) = cc.swatch_rgb {
+                let sw_col = Rgba::new(rgb[0], rgb[1], rgb[2], 255);
+                c.fill_rounded_rect(
+                    tile_x + 6,
+                    tile_y + 6,
+                    tile_sz - 12,
+                    tile_sz - 28,
+                    6,
+                    scale_alpha(sw_col, content_alpha),
+                );
+                // Specular highlight band across top of metallic/gloss paint tile
+                c.fill_rounded_rect(
+                    tile_x + 10,
+                    tile_y + 9,
+                    tile_sz - 20,
+                    10,
+                    4,
+                    scale_alpha(Rgba::new(255, 255, 255, 58), content_alpha),
+                );
+                c.fill_rounded_rect(
+                    tile_x + 6,
+                    tile_y + tile_sz - 20,
+                    tile_sz - 12,
+                    14,
+                    4,
+                    scale_alpha(Rgba::new(10, 13, 20, 225), content_alpha),
+                );
+            } else {
+                draw_customize_emblem(
+                    &mut c,
+                    cc.emblem,
+                    tile_x,
+                    tile_y,
+                    tile_sz,
+                    accent,
+                    content_alpha,
+                );
+            }
+        }
+
+        if let Some(rgb) = cc.swatch_rgb {
+            let hex = format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]);
+            self.draw_text_clipped(
+                tile_x + 12,
+                tile_y + tile_sz - 19,
+                tile_x + tile_sz - 8,
+                FontKind::MonoBold,
+                10,
+                &hex,
+                scale_alpha(theme::TEXT_PRIMARY, content_alpha),
+                false,
+            );
+        } else {
+            self.draw_text_clipped(
+                tile_x + 8,
+                tile_y + tile_sz - 18,
+                tile_x + tile_sz - 6,
+                FontKind::MonoBold,
+                9,
+                cc.zone_tag,
+                scale_alpha(with_alpha(accent, 230), content_alpha),
+                false,
+            );
+        }
+
+        // Right-hand metadata column (5 non-overlapping vertical bands inside 116 px card)
+        let info_x = tile_x + tile_sz + 12;
+        let info_right = card_x + card_w - 12;
+        self.draw_text_clipped(
+            info_x,
+            part_y + 10,
+            info_right - 56,
+            FontKind::MonoBold,
+            11,
+            &cc.category_label,
+            scale_alpha(accent, content_alpha),
+            false,
+        );
+        if !cc.index_text.is_empty() {
+            self.draw_text_right(
+                info_right,
+                part_y + 10,
+                info_x + 80,
+                FontKind::MonoBold,
+                11,
+                &cc.index_text,
+                scale_alpha(theme::TEXT_MUTED, content_alpha),
+            );
+        }
+
+        self.draw_text_clipped(
+            info_x,
+            part_y + 26,
+            info_right,
+            FontKind::UiBold,
+            15,
+            &cc.current_name,
+            scale_alpha(theme::TEXT_PRIMARY, content_alpha),
+            false,
+        );
+
+        // Neighbor swatch chips OR previous/next part comparison strip
+        if !cc.neighbor_swatches.is_empty() {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            let mut sx = info_x;
+            for &(rgb, is_sel) in cc.neighbor_swatches.iter().take(5) {
+                let chip_w = if is_sel { 26 } else { 20 };
+                let chip_h = if is_sel { 16 } else { 12 };
+                let sy = part_y + if is_sel { 49 } else { 51 };
+                c.fill_rounded_rect(
+                    sx,
+                    sy,
+                    chip_w,
+                    chip_h,
+                    4,
+                    scale_alpha(Rgba::new(rgb[0], rgb[1], rgb[2], 255), content_alpha),
+                );
+                let frame = if is_sel {
+                    Rgba::new(255, 255, 255, 240)
+                } else {
+                    theme::BORDER_MEDIUM
+                };
+                c.stroke_rounded_rect(
+                    sx,
+                    sy,
+                    chip_w,
+                    chip_h,
+                    4,
+                    scale_alpha(frame, content_alpha),
+                );
+                sx += chip_w + 6;
+            }
+        } else if !cc.prev_name.is_empty() || !cc.next_name.is_empty() {
+            let cmp = format!("< {}   |   {} >", cc.prev_name, cc.next_name);
+            self.draw_text_clipped(
+                info_x,
+                part_y + 50,
+                info_right,
+                FontKind::UiRegular,
+                11,
+                &cmp,
+                scale_alpha(theme::TEXT_MUTED, content_alpha),
+                false,
+            );
+        } else {
+            self.draw_text_clipped(
+                info_x,
+                part_y + 50,
+                info_right,
+                FontKind::UiRegular,
+                11,
+                &cc.vehicle_name,
+                scale_alpha(theme::TEXT_MUTED, content_alpha),
+                false,
+            );
+        }
+
+        // Band 4: pulsing status dot + full-width status text
+        let status_col = if cc.is_modified {
+            theme::SEMANTIC_SUCCESS
+        } else {
+            theme::TEXT_MUTED
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
+            let dot_a = if cc.is_modified {
+                ((0.55 + 0.45 * pulse) * content_alpha * 255.0).round() as u8
+            } else {
+                (180.0 * content_alpha).round() as u8
+            };
+            c.fill_circle_aa(
+                info_x as f32 + 4.0,
+                part_y as f32 + 79.5,
+                3.5,
+                with_alpha(status_col, dot_a),
+            );
+        }
+        self.draw_text_clipped(
+            info_x + 12,
+            part_y + 73,
+            info_right,
+            FontKind::MonoBold,
+            10,
+            &cc.status_text,
+            scale_alpha(status_col, content_alpha),
+            false,
+        );
+        // Band 5: full-width controls hint (matching wardrobe card at sy + 91)
+        self.draw_text_clipped(
+            info_x,
+            part_y + 93,
+            info_right,
+            FontKind::MonoBold,
+            10,
+            cc.controls_hint,
+            scale_alpha(theme::TEXT_SECONDARY, content_alpha),
+            false,
+        );
+    }
+}
+
+fn draw_customize_emblem(
+    c: &mut CanvasBuf,
+    emblem: crate::trainer_ui::CustomizeEmblem,
+    tx: i32,
+    ty: i32,
+    tile_sz: i32,
+    accent: Rgba,
+    alpha: f32,
+) {
+    use crate::trainer_ui::CustomizeEmblem;
+    let hi = scale_alpha(with_alpha(accent, 235), alpha);
+    let mid = scale_alpha(with_alpha(accent, 115), alpha);
+    let dim = scale_alpha(Rgba::new(220, 230, 245, 200), alpha);
+    let dark = scale_alpha(Rgba::new(11, 14, 22, 245), alpha);
+    let cx = tx + tile_sz / 2;
+    let cy = ty + (tile_sz - 16) / 2;
+
+    match emblem {
+        CustomizeEmblem::Spoiler => {
+            c.fill_rounded_rect(cx - 26, cy - 12, 52, 7, 3, hi);
+            c.fill_rect(cx - 28, cy - 16, 4, 11, dim);
+            c.fill_rect(cx + 24, cy - 16, 4, 11, dim);
+            c.fill_rect(cx - 14, cy - 5, 5, 16, mid);
+            c.fill_rect(cx + 9, cy - 5, 5, 16, mid);
+            c.fill_rounded_rect(cx - 22, cy + 10, 44, 5, 2, dim);
+        }
+        CustomizeEmblem::Bumper => {
+            c.fill_rounded_rect(cx - 28, cy - 8, 56, 16, 6, mid);
+            c.stroke_rounded_rect(cx - 28, cy - 8, 56, 16, 6, hi);
+            c.fill_rounded_rect(cx - 18, cy - 3, 36, 8, 3, dark);
+            c.fill_rect(cx - 26, cy + 10, 52, 4, hi);
+        }
+        CustomizeEmblem::Hood => {
+            c.fill_rounded_rect(cx - 24, cy - 16, 48, 32, 6, mid);
+            c.stroke_rounded_rect(cx - 24, cy - 16, 48, 32, 6, hi);
+            c.fill_rounded_rect(cx - 11, cy - 8, 22, 16, 4, dark);
+            c.stroke_rounded_rect(cx - 11, cy - 8, 22, 16, 4, hi);
+            c.fill_rect(cx - 7, cy - 3, 14, 3, dim);
+            c.fill_rect(cx - 7, cy + 2, 14, 3, hi);
+        }
+        CustomizeEmblem::Exhaust => {
+            for dy in [-7i32, 7i32] {
+                c.fill_circle_aa(cx as f32 - 12.0, (cy + dy) as f32, 8.5, dim);
+                c.fill_circle_aa(cx as f32 - 12.0, (cy + dy) as f32, 5.5, dark);
+                c.fill_circle_aa(cx as f32 + 12.0, (cy + dy) as f32, 8.5, hi);
+                c.fill_circle_aa(cx as f32 + 12.0, (cy + dy) as f32, 5.2, dark);
+            }
+        }
+        CustomizeEmblem::Wheels => {
+            let fcx = cx as f32;
+            let fcy = cy as f32;
+            c.fill_circle_aa(fcx, fcy, 23.0, dim);
+            c.fill_circle_aa(fcx, fcy, 17.5, dark);
+            c.fill_circle_aa(fcx, fcy, 15.0, mid);
+            c.fill_circle_aa(fcx, fcy, 11.5, dark);
+            c.fill_rect(cx - 2, cy - 14, 4, 28, hi);
+            c.fill_rect(cx - 14, cy - 2, 28, 4, hi);
+            c.fill_circle_aa(fcx, fcy, 5.5, hi);
+        }
+        CustomizeEmblem::Brakes => {
+            let fcx = cx as f32;
+            let fcy = cy as f32;
+            c.fill_circle_aa(fcx, fcy, 21.0, dim);
+            c.fill_circle_aa(fcx, fcy, 13.0, dark);
+            c.fill_rounded_rect(cx + 8, cy - 15, 13, 24, 5, hi);
+            c.fill_circle_aa(fcx, fcy, 5.0, mid);
+        }
+        CustomizeEmblem::Engine => {
+            c.fill_rounded_rect(cx - 20, cy - 12, 40, 24, 5, mid);
+            c.stroke_rounded_rect(cx - 20, cy - 12, 40, 24, 5, hi);
+            for ox in [-14, -4, 6] {
+                c.fill_rect(cx + ox, cy - 17, 7, 5, dim);
+            }
+            c.fill_rounded_rect(cx - 12, cy - 4, 24, 10, 3, hi);
+        }
+        CustomizeEmblem::Turbo => {
+            let fcx = cx as f32;
+            let fcy = cy as f32;
+            c.fill_circle_aa(fcx - 4.0, fcy + 2.0, 17.0, hi);
+            c.fill_circle_aa(fcx - 4.0, fcy + 2.0, 10.0, dark);
+            c.fill_rounded_rect(cx + 6, cy - 17, 16, 10, 3, dim);
+            c.fill_circle_aa(fcx - 4.0, fcy + 2.0, 5.0, hi);
+        }
+        CustomizeEmblem::Suspension => {
+            c.fill_rounded_rect(cx - 9, cy - 21, 18, 5, 2, dim);
+            for step in 0..4 {
+                c.fill_rounded_rect(cx - 11, cy - 12 + step * 7, 22, 4, 2, hi);
+            }
+            c.fill_rounded_rect(cx - 9, cy + 16, 18, 5, 2, dim);
+        }
+        CustomizeEmblem::Roof => {
+            c.fill_rounded_rect(cx - 26, cy - 6, 52, 8, 4, hi);
+            c.fill_rect(cx - 18, cy + 2, 5, 13, mid);
+            c.fill_rect(cx + 13, cy + 2, 5, 13, mid);
+            c.fill_rounded_rect(cx - 14, cy - 12, 28, 4, 2, dim);
+        }
+        CustomizeEmblem::Skirts => {
+            c.fill_rounded_rect(cx - 29, cy - 3, 58, 10, 4, mid);
+            c.stroke_rounded_rect(cx - 29, cy - 3, 58, 10, 4, hi);
+            c.fill_rect(cx - 28, cy + 7, 56, 4, hi);
+            c.fill_rect(cx - 16, cy - 7, 32, 3, dim);
+        }
+        CustomizeEmblem::Lights => {
+            c.fill_rounded_rect(cx - 24, cy - 11, 20, 22, 6, hi);
+            c.fill_rect(cx - 2, cy - 11, 26, 4, dim);
+            c.fill_rect(cx + 2, cy - 2, 24, 4, hi);
+            c.fill_rect(cx - 2, cy + 7, 26, 4, mid);
+        }
+        CustomizeEmblem::BodyKit => {
+            c.fill_rounded_rect(cx - 27, cy - 4, 54, 15, 6, mid);
+            c.fill_rounded_rect(cx - 16, cy - 14, 30, 12, 5, dim);
+            c.stroke_rounded_rect(cx - 27, cy - 4, 54, 15, 6, hi);
+            c.fill_circle_aa(cx as f32 - 15.0, cy as f32 + 12.0, 6.0, hi);
+            c.fill_circle_aa(cx as f32 + 15.0, cy as f32 + 12.0, 6.0, hi);
+        }
+        CustomizeEmblem::Interior => {
+            c.fill_rounded_rect(cx - 13, cy - 20, 20, 28, 6, mid);
+            c.stroke_rounded_rect(cx - 13, cy - 20, 20, 28, 6, hi);
+            c.fill_rounded_rect(cx - 13, cy + 6, 30, 11, 4, hi);
+            c.fill_rounded_rect(cx - 8, cy - 25, 10, 6, 3, dim);
+        }
+        CustomizeEmblem::Livery => {
+            c.fill_rounded_rect(cx - 26, cy - 14, 52, 28, 6, mid);
+            c.stroke_rounded_rect(cx - 26, cy - 14, 52, 28, 6, hi);
+            for i in 0..4 {
+                c.fill_rounded_rect(cx - 20 + i * 11, cy - 10 + (i % 2) * 4, 7, 20, 3, hi);
+            }
+        }
+        CustomizeEmblem::Neon => {
+            c.fill_rounded_rect(cx - 24, cy - 10, 48, 12, 5, dim);
+            c.fill_rounded_rect(cx - 28, cy + 6, 56, 7, 3, hi);
+            c.fill_rounded_rect(cx - 22, cy + 14, 44, 4, 2, mid);
+        }
+        CustomizeEmblem::GenericMod => {
+            c.fill_circle_aa(cx as f32, cy as f32, 18.0, mid);
+            c.fill_circle_aa(cx as f32, cy as f32, 12.0, dark);
+            c.fill_rect(cx - 3, cy - 22, 6, 44, hi);
+            c.fill_rect(cx - 22, cy - 3, 44, 6, hi);
+            c.fill_circle_aa(cx as f32, cy as f32, 6.0, hi);
+        }
+    }
+}
+
+impl BoostRenderer {
     fn blit_premul_image_alpha(
         &mut self,
         dx: i32,

@@ -142,6 +142,9 @@ pub struct TrainerPreset {
     pub veh_warp_in: bool,
     pub veh_keep_prev: bool,
     pub veh_disable_alarm: bool,
+    /// Vehicle Spawner paint choice codes (`0` = Factory, see `crate::SPAWN_PAINT_COLORS`).
+    pub spawn_paint_primary_idx: usize,
+    pub spawn_paint_secondary_idx: usize,
     pub veh_ghost_preview: bool,
     pub veh_ice_drift: bool,
     pub reveal_map: bool,
@@ -187,6 +190,8 @@ impl Default for TrainerPreset {
             veh_warp_in: true,
             veh_keep_prev: true,
             veh_disable_alarm: true,
+            spawn_paint_primary_idx: 0,
+            spawn_paint_secondary_idx: 0,
             veh_ghost_preview: false,
             veh_ice_drift: false,
             reveal_map: false,
@@ -236,6 +241,9 @@ impl TrainerPreset {
         out.loop_mask &= PERSISTABLE_LOOP_MASK;
         out.loop_mask_ex &= PERSISTABLE_LOOP_EX_MASK;
         out.clock_hour = out.clock_hour.rem_euclid(24);
+        out.spawn_paint_primary_idx = out.spawn_paint_primary_idx.min(crate::SPAWN_PAINT_CHOICES - 1);
+        out.spawn_paint_secondary_idx =
+            out.spawn_paint_secondary_idx.min(crate::SPAWN_PAINT_CHOICES - 1);
         out.burka_style %= crate::wardrobe::BURKA_STYLE_COUNT;
         out.burka_scope %= crate::wardrobe::BURKA_SCOPE_COUNT;
         out.body_fat = if out.body_fat.is_finite() {
@@ -430,6 +438,8 @@ impl TrainerPreset {
              \x20\x20\"veh_warp_in\": {},\n\
              \x20\x20\"veh_keep_prev\": {},\n\
              \x20\x20\"veh_disable_alarm\": {},\n\
+             \x20\x20\"spawn_paint_primary_idx\": {},\n\
+             \x20\x20\"spawn_paint_secondary_idx\": {},\n\
              \x20\x20\"veh_ghost_preview\": {},\n\
              \x20\x20\"veh_ice_drift\": {},\n\
              \x20\x20\"reveal_map\": {},\n\
@@ -469,6 +479,8 @@ impl TrainerPreset {
             s.veh_warp_in,
             s.veh_keep_prev,
             s.veh_disable_alarm,
+            s.spawn_paint_primary_idx,
+            s.spawn_paint_secondary_idx,
             s.veh_ghost_preview,
             s.veh_ice_drift,
             s.reveal_map,
@@ -532,6 +544,9 @@ impl TrainerPreset {
             veh_warp_in: obj_bool(&root, "veh_warp_in").unwrap_or(d.veh_warp_in),
             veh_keep_prev: obj_bool(&root, "veh_keep_prev").unwrap_or(d.veh_keep_prev),
             veh_disable_alarm: obj_bool(&root, "veh_disable_alarm").unwrap_or(d.veh_disable_alarm),
+            spawn_paint_primary_idx: obj_u64(&root, "spawn_paint_primary_idx").unwrap_or(0) as usize,
+            spawn_paint_secondary_idx: obj_u64(&root, "spawn_paint_secondary_idx").unwrap_or(0)
+                as usize,
             veh_ghost_preview: obj_bool(&root, "veh_ghost_preview").unwrap_or(d.veh_ghost_preview),
             veh_ice_drift: obj_bool(&root, "veh_ice_drift").unwrap_or(false),
             reveal_map: obj_bool(&root, "reveal_map").unwrap_or(false),
@@ -732,6 +747,8 @@ mod tests {
         p.body_height_cm = 185;
         p.body_muscle = 0.55;
         p.body_morphs = vec![(0x4fa3_7eea, 0.45), (0xacc9_e540, 0.40)];
+        p.spawn_paint_primary_idx = 3;
+        p.spawn_paint_secondary_idx = 999;
 
         let json = p.to_json();
         let back = TrainerPreset::from_json(&json).expect("valid preset json");
@@ -749,6 +766,8 @@ mod tests {
         assert!(back.reveal_map);
         assert_eq!(back.body_height_cm, 185);
         assert_eq!(back.body_morphs.len(), 2);
+        assert_eq!(back.spawn_paint_primary_idx, 3);
+        assert_eq!(back.spawn_paint_secondary_idx, crate::SPAWN_PAINT_CHOICES - 1);
     }
 
     #[test]

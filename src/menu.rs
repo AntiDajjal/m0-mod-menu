@@ -112,6 +112,8 @@ pub enum SubmenuId {
     TrainerMoney,
     TrainerVehicles,
     TrainerVehicleCustoms,
+    TrainerVehicleCustomize,
+    TrainerVehicleCustomizeMore,
     TrainerWeapons,
     TrainerWeaponArmory,
     TrainerTeleport,
@@ -155,6 +157,8 @@ impl SubmenuId {
                 | Self::TrainerMoney
                 | Self::TrainerVehicles
                 | Self::TrainerVehicleCustoms
+                | Self::TrainerVehicleCustomize
+                | Self::TrainerVehicleCustomizeMore
                 | Self::TrainerWeapons
                 | Self::TrainerWeaponArmory
                 | Self::TrainerTeleport
@@ -225,6 +229,8 @@ impl SubmenuId {
             Self::TrainerMoney => "MONEY & CASH",
             Self::TrainerVehicles => "VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS",
+            Self::TrainerVehicleCustomize => "CUSTOMIZE THIS CAR",
+            Self::TrainerVehicleCustomizeMore => "MORE PARTS",
             Self::TrainerWeapons => "WEAPONS & FUN",
             Self::TrainerWeaponArmory => "WEAPON SELECTOR",
             Self::TrainerTeleport => "TELEPORT ATLAS",
@@ -275,6 +281,8 @@ impl SubmenuId {
             Self::TrainerMoney => "STORY MODE CASH",
             Self::TrainerVehicles => "LIVE VEHICLE SPAWNER",
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS & MODS",
+            Self::TrainerVehicleCustomize => "EVERY PAINT & THIS CAR'S PARTS",
+            Self::TrainerVehicleCustomizeMore => "EVERY OTHER PART THIS CAR HAS",
             Self::TrainerWeapons => "ARSENAL & FUN GUNS",
             Self::TrainerWeaponArmory => "SELECT & EQUIP ANY WEAPON",
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
@@ -564,6 +572,7 @@ impl ItemAction {
                     | crate::trainer_ui::TrainerAction::ApplyCustomCharOutfit(_, _)
                     | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
                     | crate::trainer_ui::TrainerAction::EquipWardrobePart(_, true)
+                    | crate::trainer_ui::TrainerAction::UnlockVaultRadio
             )
         )
     }
@@ -1179,6 +1188,14 @@ impl BoostMenuState {
         crate::trainer_ui::build_wardrobe_card_info(ta, &self.trainer)
     }
 
+    pub fn selected_customize_card(&self) -> Option<crate::trainer_ui::CustomizeCardInfo> {
+        let item = self.selected_item()?;
+        let ItemAction::Trainer(ta) = item.action else {
+            return None;
+        };
+        crate::trainer_ui::build_customize_card_info(&ta, &self.trainer)
+    }
+
     pub fn sync_vehicle_preview(&mut self) {
         let wanted_veh = if self.open {
             self.selected_vehicle_hash().unwrap_or(0)
@@ -1195,8 +1212,14 @@ impl BoostMenuState {
         } else {
             0
         };
-        if wanted_veh != 0 {
-            crate::veh_preview::request_vehicle(wanted_veh);
+        let customize_veh = if self.open && wanted_veh == 0 && wanted_wpn == 0 && wanted_anml == 0 {
+            self.selected_customize_card().map_or(0, |c| c.model_hash64)
+        } else {
+            0
+        };
+        let eff_veh = if wanted_veh != 0 { wanted_veh } else { customize_veh };
+        if eff_veh != 0 {
+            crate::veh_preview::request_vehicle(eff_veh);
         } else if wanted_wpn != 0 {
             crate::veh_preview::request_weapon(wanted_wpn);
         } else if wanted_anml != 0 {
@@ -1893,6 +1916,12 @@ impl BoostMenuState {
                     if m0_trainer_engine::status().attached {
                         let _ = m0_trainer_engine::enqueue(
                             m0_trainer_engine::MainThreadCmd::RefreshActivePedMetaType,
+                        );
+                    }
+                } else if target == SubmenuId::TrainerVehicleCustomize {
+                    if m0_trainer_engine::status().attached {
+                        let _ = m0_trainer_engine::enqueue(
+                            m0_trainer_engine::MainThreadCmd::CustomizeRescan,
                         );
                     }
                 } else if target == SubmenuId::TrainerEquippedParts
@@ -3881,6 +3910,25 @@ impl BoostMenuState {
                 self.dirty_ui = true;
                 return DeferredIo::None;
             }
+            ItemAction::Trainer(
+                ta @ crate::trainer_ui::TrainerAction::SpawnVehicle(_),
+            ) if delta == 0
+                && self.trainer.veh_open_customize
+                && m0_trainer_engine::status().attached =>
+            {
+                // Spawn, then open "Customize This Car" (it fills in as soon as the car exists).
+                if let Some((msg, ok)) =
+                    crate::trainer_ui::execute_trainer_action(ta, 0, &mut self.trainer)
+                {
+                    self.push_toast(msg, ok);
+                }
+                self.stack.push((self.submenu, self.cursor));
+                self.submenu = SubmenuId::TrainerVehicleCustomize;
+                self.cursor = 0;
+                self.rebuild_items();
+                self.dirty_ui = true;
+                return DeferredIo::None;
+            }
             ItemAction::Trainer(ta) => {
                 if let Some((msg, ok)) =
                     crate::trainer_ui::execute_trainer_action(ta, delta, &mut self.trainer)
@@ -3986,6 +4034,9 @@ impl BoostMenuState {
                         | SubmenuId::TrainerAnimals
                         | SubmenuId::TrainerStatus
                         | SubmenuId::TrainerVehicles
+                        | SubmenuId::TrainerVehicleCustoms
+                        | SubmenuId::TrainerVehicleCustomize
+                        | SubmenuId::TrainerVehicleCustomizeMore
                         | SubmenuId::TrainerWeapons
                         | SubmenuId::TrainerWeaponArmory
                         | SubmenuId::TrainerPeds
@@ -8885,5 +8936,323 @@ mod tests {
         eng::reset_all_to_vanilla();
         eng::config::set_stuff_dir(prev_dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_0_7_patch_hardening_regression_checks() {
+        let _guard = GLOBAL_TRAINER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::config::Language;
+        use m0_trainer_engine as eng;
+        use m0_trainer_engine::hook;
+
+        eng::reset_all_to_vanilla();
+
+        // 1. UnlockVaultRadio must be a non-stepper button (mouse clicks yield delta == 0)
+        //    and right-clicking/go_back navigates cleanly:
+        //    TrainerVehicleCustomizeMore -> TrainerVehicleCustomize -> TrainerVehicleCustoms -> TrainerHome.
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.rebuild_items();
+        let customs_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerVehicleCustoms))
+            .expect("TrainerVehicleCustoms entry missing in TrainerHome");
+        menu.cursor = customs_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerVehicleCustoms);
+
+        let right_edge = MENU_X + MENU_W - 14;
+        let vault_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::UnlockVaultRadio)
+            })
+            .expect("UnlockVaultRadio row missing in TrainerVehicleCustoms");
+        for cx in [
+            MENU_X + 60,
+            right_edge - 210,
+            right_edge - 150,
+            right_edge - 60,
+            right_edge - 18,
+        ] {
+            assert_eq!(
+                menu.hit_test_value_click_delta(cx, vault_idx),
+                0,
+                "UnlockVaultRadio click at x={cx} must yield delta=0"
+            );
+        }
+
+        let cust_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerVehicleCustomize)
+            })
+            .expect("TrainerVehicleCustomize entry missing in TrainerVehicleCustoms");
+        menu.cursor = cust_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerVehicleCustomize);
+        assert!(
+            menu.items.iter().any(|it| {
+                it.action
+                    == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CustomizeRescan)
+            }),
+            "CustomizeRescan row missing in offline TrainerVehicleCustomize"
+        );
+
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerVehicleCustoms);
+        menu.go_back();
+        assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        menu.submenu = SubmenuId::TrainerVehicleCustomizeMore;
+        menu.rebuild_items();
+        assert!(
+            !menu.items.is_empty(),
+            "TrainerVehicleCustomizeMore must render offline fallback row"
+        );
+
+        // 2. Customize This Car & More Parts localized titles + breadcrumbs in English, Turkish, Chinese.
+        for lang in [Language::English, Language::Turkish, Language::Chinese] {
+            assert!(!crate::i18n::submenu_title(SubmenuId::TrainerVehicleCustomize, lang).is_empty());
+            assert!(
+                !crate::i18n::submenu_title(SubmenuId::TrainerVehicleCustomizeMore, lang).is_empty()
+            );
+            assert!(
+                !crate::i18n::submenu_breadcrumb(SubmenuId::TrainerVehicleCustomize, lang)
+                    .is_empty()
+            );
+            assert!(
+                !crate::i18n::submenu_breadcrumb(SubmenuId::TrainerVehicleCustomizeMore, lang)
+                    .is_empty()
+            );
+        }
+
+        // 3. Vehicle Spawner exact class filtering: "Sports" != "Sports Classics", and "Trucks" matches truck models.
+        let sample = vec![
+            eng::CheatVehicleEntry {
+                name: "Adder".into(),
+                model_name: "adder".into(),
+                category: "Sports".into(),
+                has_display_name: true,
+                hash64: 1,
+            },
+            eng::CheatVehicleEntry {
+                name: "Z-Type".into(),
+                model_name: "ztype".into(),
+                category: "Sports Classics".into(),
+                has_display_name: true,
+                hash64: 2,
+            },
+            eng::CheatVehicleEntry {
+                name: "Phantom".into(),
+                model_name: "phantom".into(),
+                category: "Commercial".into(),
+                has_display_name: true,
+                hash64: 3,
+            },
+            eng::CheatVehicleEntry {
+                name: "Tailgater".into(),
+                model_name: "tailgater".into(),
+                category: "Sedans".into(),
+                has_display_name: true,
+                hash64: 4,
+            },
+            eng::CheatVehicleEntry {
+                name: "Freight Truck".into(),
+                model_name: "freight".into(),
+                category: "Trains".into(),
+                has_display_name: true,
+                hash64: 5,
+            },
+        ];
+        assert!(crate::trainer_ui::spawner_matches_class(&sample[0], "Sports"));
+        assert!(!crate::trainer_ui::spawner_matches_class(&sample[1], "Sports"));
+        assert!(crate::trainer_ui::spawner_matches_class(&sample[1], "Sports Classics"));
+        assert!(crate::trainer_ui::spawner_matches_class(&sample[2], "Trucks"));
+        assert!(!crate::trainer_ui::spawner_matches_class(&sample[3], "Trucks"));
+        assert!(!crate::trainer_ui::spawner_matches_class(&sample[4], "Trucks"));
+        assert!(crate::trainer_ui::spawner_classes(&sample).iter().any(|c| c == "Trucks"));
+
+        // 4. Locking Criminal Profile rejects CycleProfileTier and AdjustProfileScore changes.
+        menu.submenu = SubmenuId::TrainerProfile;
+        menu.rebuild_items();
+        let before_tier = menu.trainer.profile_tier_idx;
+        let before_score = menu.trainer.profile_raw_score;
+        eng::set_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT, true);
+        let locked_tier_res = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::CycleProfileTier,
+            1,
+            &mut menu.trainer,
+        );
+        assert!(matches!(locked_tier_res, Some((_, false))));
+        assert_eq!(menu.trainer.profile_tier_idx, before_tier);
+        let locked_score_res = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::AdjustProfileScore,
+            1,
+            &mut menu.trainer,
+        );
+        assert!(matches!(locked_score_res, Some((_, false))));
+        assert_eq!(menu.trainer.profile_raw_score, before_score);
+        eng::set_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT, false);
+
+        // 5. Vehicle door open/close commands & Slam Stance & Customs tooltips regression checks.
+        assert!(matches!(
+            crate::trainer_ui::vehicle_doors_all_cmd(true),
+            eng::MainThreadCmd::VehicleDoors {
+                mode: hook::VEH_DOOR_MODE_OPEN,
+                door_idx: -1,
+            }
+        ));
+        assert!(matches!(
+            crate::trainer_ui::vehicle_doors_all_cmd(false),
+            eng::MainThreadCmd::VehicleDoors {
+                mode: hook::VEH_DOOR_MODE_SHUT,
+                door_idx: -1,
+            }
+        ));
+        let slam_on = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::ToggleVehSlamStance,
+            0,
+            &mut menu.trainer,
+        );
+        assert!(matches!(slam_on, Some((_, true))));
+        assert!(eng::is_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE));
+        assert!(hook::veh_slam_z() < -0.1);
+        let slam_off = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::ToggleVehSlamStance,
+            0,
+            &mut menu.trainer,
+        );
+        assert!(matches!(slam_off, Some((_, true))));
+        assert!(!eng::is_loop_ex(hook::LOOP_EX_VEH_SLAM_STANCE));
+        assert!((hook::veh_slam_z() - 0.0).abs() < 1e-6);
+
+        menu.submenu = SubmenuId::TrainerVehicleCustoms;
+        menu.rebuild_items();
+        let fly_item = menu
+            .items
+            .iter()
+            .find(|it| it.label == "Flying Car")
+            .expect("Flying Car row present");
+        assert!(fly_item.impact.contains("Space/Ctrl"));
+        let jump_item = menu
+            .items
+            .iter()
+            .find(|it| it.label == "Car Jump")
+            .expect("Car Jump row present");
+        assert!(jump_item.impact.contains("Space / RB"));
+        let brake_item = menu
+            .items
+            .iter()
+            .find(|it| it.label == "Super Brake")
+            .expect("Super Brake row present");
+        assert!(brake_item.impact.contains("LT+A"));
+
+        eng::reset_all_to_vanilla();
+    }
+
+    #[test]
+    fn customize_part_classification_and_preview_card_work() {
+        use crate::trainer_ui::{
+            CustomizeEmblem, CustomizeZone, TrainerAction, build_customize_card_info,
+            classify_customize_part,
+        };
+
+        assert_eq!(
+            classify_customize_part("Spoiler"),
+            (CustomizeZone::Rear, CustomizeEmblem::Spoiler)
+        );
+        assert_eq!(
+            classify_customize_part("Front Bumper"),
+            (CustomizeZone::Front, CustomizeEmblem::Bumper)
+        );
+        assert_eq!(
+            classify_customize_part("Rear Exhaust"),
+            (CustomizeZone::Rear, CustomizeEmblem::Exhaust)
+        );
+        assert_eq!(
+            classify_customize_part("Wheels"),
+            (CustomizeZone::Wheels, CustomizeEmblem::Wheels)
+        );
+        assert_eq!(
+            classify_customize_part("Engine"),
+            (CustomizeZone::Hood, CustomizeEmblem::Engine)
+        );
+        assert_eq!(
+            classify_customize_part("Livery"),
+            (CustomizeZone::Livery, CustomizeEmblem::Livery)
+        );
+
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+        menu.trainer.paint_primary_idx = 2;
+        menu.trainer.neon_color_idx = 4;
+
+        let primary_card =
+            build_customize_card_info(&TrainerAction::CyclePrimaryPaint, &menu.trainer)
+                .expect("CyclePrimaryPaint produces preview card");
+        assert_eq!(primary_card.zone, CustomizeZone::FullBody);
+        assert!(primary_card.swatch_rgb.is_some());
+        assert_eq!(primary_card.neighbor_swatches.len(), 5);
+        assert!(primary_card.neighbor_swatches.iter().any(|(_, sel)| *sel));
+
+        let neon_card = build_customize_card_info(&TrainerAction::CycleNeonColor, &menu.trainer)
+            .expect("CycleNeonColor produces preview card");
+        assert_eq!(neon_card.zone, CustomizeZone::Underbody);
+        assert_eq!(neon_card.emblem, CustomizeEmblem::Neon);
+        assert!(neon_card.swatch_rgb.is_some());
+
+        menu.submenu = SubmenuId::TrainerVehicleCustomize;
+        menu.rebuild_items();
+        menu.cursor = menu
+            .items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it.action,
+                    ItemAction::Trainer(TrainerAction::CustomizeRescan)
+                )
+            })
+            .expect("Customize submenu must expose CustomizeRescan row");
+        assert!(
+            menu.selected_vehicle_hash().is_none(),
+            "Customize submenu must never activate 3D Ghost Vehicle Preview"
+        );
+        let sel_card = menu.selected_customize_card();
+        assert!(
+            sel_card.is_some(),
+            "Customize submenu Rescan row must yield studio preview card"
+        );
+
+        let mut renderer = crate::render::BoostRenderer::new();
+        let dirty_custom = renderer.render(&menu);
+        assert!(
+            !dirty_custom.is_empty(),
+            "Customize submenu preview card must render non-empty dirty rect"
+        );
+        assert!(renderer.pixels.iter().any(|&p| p != 0));
+
+        menu.submenu = SubmenuId::TrainerVehicleCustoms;
+        menu.rebuild_items();
+        if let Some(p_idx) = menu.items.iter().position(|it| {
+            matches!(
+                it.action,
+                ItemAction::Trainer(TrainerAction::CyclePrimaryPaint)
+            )
+        }) {
+            menu.cursor = p_idx;
+            assert!(menu.selected_customize_card().is_some());
+            let dirty_paint = renderer.render(&menu);
+            assert!(!dirty_paint.is_empty());
+            assert!(renderer.pixels.iter().any(|&p| p != 0));
+        }
     }
 }
