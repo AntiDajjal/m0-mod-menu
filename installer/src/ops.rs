@@ -4879,6 +4879,88 @@ pub fn run_bogdy_nvprofile_fix_elevated(bogdy_dir: &Path) -> Result<String, Stri
     }
 }
 
+/// Exact 6 Streamline / DLSS-G DLLs used by VODKA (`<Vodka>\streamline\`).
+/// Crucially omits `sl.dlss.dll` so NVIDIA DLSS Super Resolution runs via NGX directly without
+/// Streamline SR interposer conflicts.
+pub const BOGDY_VODKA_STREAMLINE_FILES: [&str; 6] = [
+    "sl.interposer.dll",
+    "sl.common.dll",
+    "sl.dlss_g.dll",
+    "sl.reflex.dll",
+    "sl.pcl.dll",
+    "nvngx_dlssg.dll",
+];
+
+/// Stages a clean 6-DLL VODKA-parity Streamline runtime into `<bogdy_dir>\M0ModMenu\streamline-nv\`,
+/// copying read-only from `<bogdy_dir>\streamline`, `<Vodka>\streamline`, or `<Larp>\bin\streamline`
+/// and explicitly removing `sl.dlss.dll` if present. Never modifies VODKA, Larp, or Bogdy's stock folder.
+pub fn stage_bogdy_vodka_dlss_fg_runtime(
+    bogdy_dir: &Path,
+) -> Result<(PathBuf, Vec<String>), String> {
+    let dst = injector::resolve_bogdy_vodka_streamline_dir(bogdy_dir);
+    std::fs::create_dir_all(&dst)
+        .map_err(|e| format!("Failed creating {}: {e}", dst.display()))?;
+
+    let conflict_sr = dst.join("sl.dlss.dll");
+    if conflict_sr.exists() {
+        let _ = remove_or_retire_locked_file(&conflict_sr, "conflicting sl.dlss.dll");
+    }
+
+    let mut candidate_dirs: Vec<PathBuf> = vec![bogdy_dir.join("streamline")];
+    if let Some(vodka) = auto_detect_vodka_dir() {
+        candidate_dirs.push(vodka.join("streamline"));
+    }
+    if let Some(larp) = auto_detect_larp_dir() {
+        candidate_dirs.push(larp.join("bin").join("streamline"));
+    }
+
+    let mut copied = 0usize;
+    let mut verified = 0usize;
+    let mut missing = Vec::new();
+
+    for name in BOGDY_VODKA_STREAMLINE_FILES {
+        let dst_file = dst.join(name);
+        let src_file = candidate_dirs
+            .iter()
+            .map(|d| d.join(name))
+            .find(|p| p.is_file() && validate_pe64_dll(p).is_ok());
+
+        if let Some(src) = src_file {
+            let src_len = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+            let dst_ok = dst_file.is_file()
+                && std::fs::metadata(&dst_file).map(|m| m.len()).unwrap_or(0) == src_len
+                && validate_pe64_dll(&dst_file).is_ok();
+            if dst_ok {
+                verified += 1;
+            } else {
+                std::fs::copy(&src, &dst_file).map_err(|e| {
+                    format!("Failed copying {} -> {}: {e}", src.display(), dst_file.display())
+                })?;
+                validate_pe64_dll(&dst_file)?;
+                copied += 1;
+            }
+        } else if dst_file.is_file() && validate_pe64_dll(&dst_file).is_ok() {
+            verified += 1;
+        } else {
+            missing.push(name);
+        }
+    }
+
+    if !missing.is_empty() {
+        return Err(format!(
+            "Missing clean x64 Streamline DLSS-G DLL(s) for {}: {}",
+            dst.display(),
+            missing.join(", ")
+        ));
+    }
+
+    let log = vec![format!(
+        "VODKA 6-DLL Streamline runtime ready (sl.dlss.dll excluded: {copied} copied, {verified} verified) -> {}",
+        dst.display()
+    )];
+    Ok((dst, log))
+}
+
 /// Patches `<bogdy_dir>\scripts\ENV_AMD.ps1` with M0's NVIDIA anti-crash & CPU/streaming block
 /// (creating `ENV_AMD.ps1.orig.bak` on first patch). Safe and idempotent on both stock V2.5.0
 /// `ENV_AMD.ps1` and already-patched files.
@@ -4916,10 +4998,19 @@ pub fn patch_bogdy_env_amd_nvidia(
     } else {
         "512"
     };
-    let streamline_line = if streamline_shield {
+    let streamline_block = if streamline_shield {
         format!("            'BOGDY_STREAMLINE_DIR'            = '{no_sl_escaped}'\r\n")
     } else {
-        "            # Streamline Shield OFF: native Streamline DLLs active\r\n".to_owned()
+        let (nv_sl, _) = stage_bogdy_vodka_dlss_fg_runtime(bogdy_dir)?;
+        let nv_sl_escaped = nv_sl.display().to_string().replace('\'', "''");
+        format!(
+            "            'BOGDY_STREAMLINE_DIR'            = '{nv_sl_escaped}'\r\n\
+             \x20           'BOGDY_NO_TEARING'                = '0'\r\n\
+             \x20           'BOGDY_FG_PACE_MADE'              = '1'\r\n\
+             \x20           'BOGDY_FG_EVEN_START'             = '1'\r\n\
+             \x20           'BOGDY_MFG_STREAMLINE_MOST'       = '1'\r\n\
+             \x20           'BOGDY_VSYNC'                     = '0'\r\n"
+        )
     };
 
     let nv_block = format!(
@@ -4927,7 +5018,7 @@ pub fn patch_bogdy_env_amd_nvidia(
          \x20   # Caller-provided BOGDY_* values always win.\r\n\
          \x20   if ($vendor -eq 'NVIDIA') {{\r\n\
          \x20       $nv = [ordered]@{{\r\n\
-         {streamline_line}\
+         {streamline_block}\
          \x20           'BOGDY_SWAPCHAIN_WINDOW'          = '0'\r\n\
          \x20           'BOGDY_NV_DLSSG_RELEASE_WHEN_OFF' = '1'\r\n\
          \x20           'BOGDY_NV_RESIDENCY_PRIORITY'     = '1'\r\n\
@@ -4952,11 +5043,11 @@ pub fn patch_bogdy_env_amd_nvidia(
          \x20       foreach ($name in $nv.Keys) {{\r\n\
          \x20           if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {{ Set-Item \"env:$name\" $nv[$name] }}\r\n\
          \x20       }}\r\n\
-         \x20       Write-Host \"Card: NVIDIA (M0 Tuned); StreamlineShield={} SwapchainWindow=$($env:BOGDY_SWAPCHAIN_WINDOW) SubrenderWorkers=$($env:BOGDY_SUBRENDER_WORKERS)\"\r\n\
+         \x20       Write-Host \"Card: NVIDIA (M0 Tuned); Mode={} SwapchainWindow=$($env:BOGDY_SWAPCHAIN_WINDOW) SubrenderWorkers=$($env:BOGDY_SUBRENDER_WORKERS)\"\r\n\
          \x20       return $vendor\r\n\
          \x20   }}\r\n\
          \x20   # 4b. AMD only.",
-        if streamline_shield { "ON" } else { "OFF" }
+        if streamline_shield { "Shield-ON" } else { "VODKA-DLSS-FG" }
     );
 
     let updated = if let (Some(nv_start), Some(amd_start)) = (
@@ -4984,8 +5075,8 @@ pub fn patch_bogdy_env_amd_nvidia(
     m0_mod_menu::config::atomic_write_text(&env_ps1, &updated)
         .map_err(|e| format!("Failed writing {}: {e}", env_ps1.display()))?;
     Ok(format!(
-        "Patched ENV_AMD.ps1 with NVIDIA tuning (Streamline Shield={}, Workers={subrender}, KeptMips={kept_mips} MiB)",
-        if streamline_shield { "ON" } else { "OFF" }
+        "Patched ENV_AMD.ps1 with NVIDIA tuning (Mode={}, Workers={subrender}, KeptMips={kept_mips} MiB)",
+        if streamline_shield { "Streamline Shield ON" } else { "VODKA DLSS FG" }
     ))
 }
 
@@ -5005,15 +5096,23 @@ pub fn set_bogdy_streamline_shield(
     let m0_dir = bogdy_dir.join("M0ModMenu");
     let mut cfg = BoostConfig::load(&m0_dir, hw);
     cfg.bogdy_streamline_shield = enabled;
+    let mut log = Vec::new();
+    if !enabled {
+        let (_, stage_logs) = stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir)?;
+        log.extend(stage_logs);
+        // Prevent double frame generation when switching to native VODKA DLSS FG
+        cfg.dlss5_fg_mult = 0;
+        cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
+    }
     cfg.sanitize_guardrails();
     let saved = cfg
         .save(&m0_dir)
         .map_err(|e| format!("Failed saving {}: {e}", m0_dir.join("M0Config.ini").display()))?;
-    let mut log = vec![format!(
-        "NVIDIA Streamline Crash Shield set to {} -> {}",
-        if enabled { "ON (Crash-Safe)" } else { "OFF (Native Streamline)" },
+    log.push(format!(
+        "NVIDIA DLSS FG mode set to {} -> {}",
+        if enabled { "Streamline Shield ON (No FG fallback)" } else { "VODKA DLSS FG ON (6-DLL Streamline)" },
         saved.display()
-    )];
+    ));
     if bogdy_dir.join("scripts").join("ENV_AMD.ps1").is_file() {
         match patch_bogdy_env_amd_nvidia(&bogdy_dir, hw, enabled) {
             Ok(msg) => log.push(msg),
@@ -5022,10 +5121,17 @@ pub fn set_bogdy_streamline_shield(
     }
     let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
     if f10_ini.is_file() {
+        if !enabled
+            && let Ok(txt) = std::fs::read_to_string(&f10_ini)
+            && txt.lines().any(|l| l.trim().eq_ignore_ascii_case("frame_generation = off"))
+        {
+            let promoted = txt.replace("frame_generation = off", "frame_generation = 2x");
+            let _ = m0_mod_menu::config::atomic_write_text(&f10_ini, &promoted);
+        }
         match injector::sync_bogdy_settings_ini_at(&f10_ini, &cfg, hw) {
             Ok(()) => log.push(format!(
                 "Synced frame_generator ({}) -> {}",
-                if enabled { "fsr" } else { "dlss" },
+                if enabled { "fsr / off" } else { "dlss / 2x" },
                 f10_ini.display()
             )),
             Err(e) => log.push(format!("Note: settings.ini sync skipped ({e})")),
@@ -5231,13 +5337,34 @@ pub fn install_m0_bogdy(
             log.push("DLSS 5 Neural runtime already ready in M0ModMenu\\neural\\".into());
         }
 
-        let install_cfg = BoostConfig::load(&m0_dir, hw);
+        let mut install_cfg = BoostConfig::load(&m0_dir, hw);
+        if hw.is_nvidia && !install_cfg.bogdy_streamline_shield {
+            match stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir) {
+                Ok((_, stage_logs)) => log.extend(stage_logs),
+                Err(e) => log.push(format!("Note: VODKA Streamline runtime staging skipped ({e})")),
+            }
+            if install_cfg.dlss5_enabled && install_cfg.dlss5_fg_mult >= 2 {
+                install_cfg.dlss5_fg_mult = 0;
+                install_cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
+                let _ = install_cfg.save(&m0_dir);
+                log.push("Cleared DLSS 5 frame_mult -> 0 so native VODKA DLSS FG runs cleanly (no double FG).".into());
+            }
+        }
         let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
         if install_cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
             || f10_ini.is_file()
         {
             if let Some(parent) = f10_ini.parent() {
                 let _ = std::fs::create_dir_all(parent);
+            }
+            if hw.is_nvidia
+                && !install_cfg.bogdy_streamline_shield
+                && !(install_cfg.dlss5_enabled && install_cfg.dlss5_fg_mult >= 2)
+                && let Ok(txt) = std::fs::read_to_string(&f10_ini)
+                && txt.lines().any(|l| l.trim().eq_ignore_ascii_case("frame_generation = off"))
+            {
+                let promoted = txt.replace("frame_generation = off", "frame_generation = 2x");
+                let _ = m0_mod_menu::config::atomic_write_text(&f10_ini, &promoted);
             }
             match injector::sync_bogdy_settings_ini_at(&f10_ini, &install_cfg, hw) {
                 Ok(()) => log.push(format!("Synced VIctory Bogdy settings.ini -> {}", f10_ini.display())),
@@ -5339,6 +5466,14 @@ pub fn apply_preset_to_bogdy(
         }
     }
 
+    if hw.is_nvidia && !cfg.bogdy_streamline_shield {
+        cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
+        if let Ok((_, stage_logs)) = stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir) {
+            for l in stage_logs {
+                log.push(l);
+            }
+        }
+    }
     if bogdy_dir.join("scripts").join("ENV_AMD.ps1").is_file() {
         if let Ok(msg) = patch_bogdy_env_amd_nvidia(&bogdy_dir, hw, cfg.bogdy_streamline_shield) {
             log.push(msg);
@@ -5417,6 +5552,9 @@ pub fn bogdy_nvidia_direct_launch_env(
     hw: &HardwareProfile,
 ) -> Vec<(&'static str, String)> {
     let m0_cfg = BoostConfig::load(&bogdy_dir.join("M0ModMenu"), hw);
+    if hw.is_nvidia && !m0_cfg.bogdy_streamline_shield {
+        let _ = stage_bogdy_vodka_dlss_fg_runtime(bogdy_dir);
+    }
     let base_plan = injector::build_switch_plan(&m0_cfg, hw);
     let mut envs =
         injector::apply_bogdy_nvidia_switch_plan_adjustments_at(&base_plan, &m0_cfg, hw, bogdy_dir);
@@ -5595,7 +5733,7 @@ pub fn launch_bogdy_game(
     let shield_tag = if load_bogdy_streamline_shield(&bogdy_dir, &hw) {
         "Streamline Shield ON"
     } else {
-        "Native Streamline"
+        "VODKA DLSS FG"
     };
     if logged_to_file {
         Ok(format!(
@@ -8044,6 +8182,11 @@ mod tests {
             "[picture]\nframe_generation = 3x\n",
         )
         .unwrap();
+        std::fs::write(
+            vodka.join("launcher-config.json"),
+            "{\n  \"paths\": { \"dataDir\": \"data\" },\n  \"launch\": {}\n}\n",
+        )
+        .unwrap();
 
         std::fs::create_dir_all(&sdk).unwrap();
         let mut manifest = String::new();
@@ -8462,7 +8605,21 @@ mod tests {
         hw.logical_cpus = 12;
         hw.total_ram_mb = 32_768;
 
-        // Patch stock ENV_AMD.ps1 and re-patch idempotently with Shield toggling
+        // Seed valid PE64 stubs in v2.5.0\streamline PLUS conflicting sl.dlss.dll to verify exclusion
+        let bogdy_sl = v25.join("streamline");
+        std::fs::create_dir_all(&bogdy_sl).unwrap();
+        let mut pe64_stub = vec![0u8; 0x100];
+        pe64_stub[0..2].copy_from_slice(b"MZ");
+        pe64_stub[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe64_stub[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe64_stub[0x80 + 22..0x80 + 24].copy_from_slice(&0x2000u16.to_le_bytes());
+        pe64_stub[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        for dll in BOGDY_VODKA_STREAMLINE_FILES {
+            std::fs::write(bogdy_sl.join(dll), &pe64_stub).unwrap();
+        }
+        std::fs::write(bogdy_sl.join("sl.dlss.dll"), &pe64_stub).unwrap();
+
+        // Patch stock ENV_AMD.ps1 and re-patch idempotently with Shield vs VODKA DLSS FG toggling
         let stock_ps1 = "function Set-BogdyEngineEnvironment {\r\n    # 4. AMD only.\r\n    if ($vendor -ne 'AMD') { return $vendor }\r\n}\r\n";
         std::fs::write(v25.join("scripts").join("ENV_AMD.ps1"), stock_ps1).unwrap();
         assert!(!is_bogdy_env_amd_nvidia_patched(&v25));
@@ -8470,20 +8627,39 @@ mod tests {
         assert!(is_bogdy_env_amd_nvidia_patched(&v25));
         assert!(v25.join("scripts").join("ENV_AMD.ps1.orig.bak").is_file());
         let patched_on = std::fs::read_to_string(v25.join("scripts").join("ENV_AMD.ps1")).unwrap();
-        assert!(patched_on.contains("BOGDY_STREAMLINE_DIR"), "{patched_on}");
+        assert!(patched_on.contains("no-streamline"), "{patched_on}");
+        assert!(patched_on.contains("Mode=Shield-ON"), "{patched_on}");
         assert!(patched_on.contains("BOGDY_SWAPCHAIN_WINDOW"), "{patched_on}");
 
         patch_bogdy_env_amd_nvidia(&v25, &hw, false).unwrap();
-        let patched_off = std::fs::read_to_string(v25.join("scripts").join("ENV_AMD.ps1")).unwrap();
-        assert!(!patched_off.contains("'BOGDY_STREAMLINE_DIR'"), "{patched_off}");
-        assert!(patched_off.contains("StreamlineShield=OFF"), "{patched_off}");
+        let patched_vodka = std::fs::read_to_string(v25.join("scripts").join("ENV_AMD.ps1")).unwrap();
+        assert!(patched_vodka.contains("streamline-nv"), "{patched_vodka}");
+        assert!(patched_vodka.contains("Mode=VODKA-DLSS-FG"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_FG_PACE_MADE"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_MFG_STREAMLINE_MOST"), "{patched_vodka}");
 
-        // Direct Play NVIDIA env
+        let staged_nv = v25.join("M0ModMenu").join("streamline-nv");
+        for dll in BOGDY_VODKA_STREAMLINE_FILES {
+            assert!(staged_nv.join(dll).is_file(), "missing staged {dll}");
+        }
+        assert!(!staged_nv.join("sl.dlss.dll").exists(), "sl.dlss.dll must never be copied into streamline-nv");
+
+        // Direct Play NVIDIA env defaults to VODKA DLSS FG (bogdy_streamline_shield=false)
         let env = bogdy_nvidia_direct_launch_env(&v25, &hw);
         assert!(env.iter().any(|(k, v)| *k == "BOGDY_GPU_VENDOR" && v == "NVIDIA"));
         assert!(env.iter().any(|(k, v)| *k == "BOGDY_SWAPCHAIN_WINDOW" && v == "0"));
-        assert!(env.iter().any(|(k, v)| *k == "BOGDY_STREAMLINE_DIR" && v.to_ascii_lowercase().contains("no-streamline")));
+        assert!(env.iter().any(|(k, v)| *k == "BOGDY_STREAMLINE_DIR" && v.to_ascii_lowercase().contains("streamline-nv")));
+        assert!(env.iter().any(|(k, v)| *k == "BOGDY_NO_TEARING" && v == "0"));
+        assert!(env.iter().any(|(k, v)| *k == "BOGDY_FG_PACE_MADE" && v == "1"));
+        assert!(env.iter().any(|(k, v)| *k == "BOGDY_MFG_STREAMLINE_MOST" && v == "1"));
         assert!(env.iter().any(|(k, _)| *k == "BOGDY_RT"));
+
+        // Streamline Shield ON falls back cleanly to no-streamline (isolated from host %LOCALAPPDATA%)
+        let mut shield_cfg = BoostConfig::for_hardware(&hw);
+        shield_cfg.bogdy_streamline_shield = true;
+        shield_cfg.save(&v25.join("M0ModMenu")).unwrap();
+        let env_shield = bogdy_nvidia_direct_launch_env(&v25, &hw);
+        assert!(env_shield.iter().any(|(k, v)| *k == "BOGDY_STREAMLINE_DIR" && v.to_ascii_lowercase().contains("no-streamline")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

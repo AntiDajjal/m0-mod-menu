@@ -478,9 +478,9 @@ impl LauncherState {
             initial_dir
                 .as_deref()
                 .map(|d| ops::load_bogdy_streamline_shield(d, &hw))
-                .unwrap_or(true)
+                .unwrap_or(false)
         } else {
-            true
+            false
         };
         let bogdy_nvprofile_ok = if is_bogdy && hw.is_nvidia {
             initial_dir.as_deref().and_then(ops::probe_bogdy_nvprofile_status)
@@ -634,7 +634,7 @@ impl LauncherState {
                     ),
                 );
                 if st.hw.is_nvidia {
-                    let shield_s = if st.bogdy_streamline_shield { "ON (Crash-Safe)" } else { "OFF (Native Streamline)" };
+                    let shield_s = if st.bogdy_streamline_shield { "Shield ON (No FG)" } else { "VODKA DLSS FG ON" };
                     let heap_s = match st.bogdy_nvprofile_ok {
                         Some(true) => "OK (1024+ MiB)",
                         Some(false) => "NOT SET (click Fix NV Shader Heap in Settings)",
@@ -643,7 +643,7 @@ impl LauncherState {
                     st.push_log(
                         LogSeverity::Info,
                         format!(
-                            "NVIDIA Suite: Streamline Shield={shield_s} | Shader Heap={heap_s} | ENV_AMD.ps1={}",
+                            "NVIDIA Suite: DLSS FG={shield_s} | Shader Heap={heap_s} | ENV_AMD.ps1={}",
                             if st.bogdy_env_patched { "NVIDIA-Tuned" } else { "Stock (click Install to patch)" }
                         ),
                     );

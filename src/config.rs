@@ -3712,7 +3712,7 @@ impl BoostConfig {
             vodka_draw_scale_pct: 100,
             vodka_crowd_density_pct: 100,
             vodka_traffic_density_pct: 100,
-            bogdy_streamline_shield: true,
+            bogdy_streamline_shield: false,
             vodka_sync_mask: VodkaSyncMask::NONE,
         };
         cfg.enforce_reflex2_mutual_exclusion(hw);

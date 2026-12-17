@@ -1483,7 +1483,7 @@ impl LauncherRenderer {
                 FontRole::MonoBold,
                 9,
                 if state.is_bogdy() {
-                    "N V I D I A   •   S T R E A M L I N E   S H I E L D   •   D I R E C T   P L A Y"
+                    "N V I D I A   •   V O D K A   D L S S   F G   •   D I R E C T   P L A Y"
                 } else {
                     "B O O S T   •   O P T I M I Z E   •   P E R F O R M"
                 },
@@ -2106,12 +2106,12 @@ impl LauncherRenderer {
             } else if state.bogdy_streamline_shield {
                 tr(
                     lang,
-                    "NVIDIA Streamline Shield ON + 1:1 Swapchain • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
+                    "Streamline Shield ON (No FG fallback) • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
                 )
             } else {
                 tr(
                     lang,
-                    "NVIDIA Native Streamline Mode + 1:1 Swapchain • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
+                    "VODKA 6-DLL DLSS FG + 1:1 Swapchain • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
                 )
             }
         } else if state.is_vodka() {
@@ -4295,12 +4295,12 @@ impl LauncherRenderer {
                 pal.text_muted,
             );
             let (nv_badge_txt, nv_badge_col) = match (state.bogdy_streamline_shield, state.bogdy_nvprofile_ok) {
-                (true, Some(true)) => ("✓ Shield ON • Heap OK".to_owned(), pal.success),
+                (false, Some(true)) => ("✓ VODKA DLSS FG • Heap OK".to_owned(), pal.success),
+                (false, Some(false)) => ("⚠ VODKA DLSS FG • Heap Needs Fix".to_owned(), pal.warning),
+                (false, None) => ("✓ VODKA DLSS FG Ready".to_owned(), pal.success),
+                (true, Some(true)) => ("Shield ON (No FG) • Heap OK".to_owned(), pal.accent_2),
                 (true, Some(false)) => ("⚠ Shield ON • Heap Needs Fix".to_owned(), pal.warning),
-                (true, None) => ("✓ Streamline Shield ON".to_owned(), pal.success),
-                (false, Some(true)) => ("Native Streamline • Heap OK".to_owned(), pal.accent_2),
-                (false, Some(false)) => ("⚠ Native SL • Heap Needs Fix".to_owned(), pal.warning),
-                (false, None) => ("Native Streamline Mode".to_owned(), pal.warning),
+                (true, None) => ("Shield ON (No FG)".to_owned(), pal.accent_2),
             };
             self.draw_text_right(
                 cx + cw - 16,
@@ -4342,9 +4342,9 @@ impl LauncherRenderer {
             state.hit_rects.push((b4_rc, HitId::BtnBogdyOpenCache));
 
             let (sh_lbl, sh_col) = if state.bogdy_streamline_shield {
-                ("✓ Shield: ON", pal.success)
+                ("DLSS FG: Shield", pal.warning)
             } else {
-                ("Shield: OFF", pal.warning)
+                ("✓ DLSS FG: VODKA", pal.success)
             };
             let (hp_lbl, hp_col) = match state.bogdy_nvprofile_ok {
                 Some(true) => ("✓ NV Heap OK", pal.success),

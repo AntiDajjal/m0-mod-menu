@@ -258,6 +258,13 @@ pub fn resolve_bogdy_no_streamline_dir(bogdy_root: &Path) -> PathBuf {
     bogdy_root.join("M0ModMenu").join("no-streamline")
 }
 
+/// Resolves the clean 6-DLL NVIDIA VODKA Streamline runtime directory (`streamline-nv`)
+/// for VIctory Bogdy (contains `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`,
+/// `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll` — explicitly without `sl.dlss.dll`).
+pub fn resolve_bogdy_vodka_streamline_dir(bogdy_root: &Path) -> PathBuf {
+    bogdy_root.join("M0ModMenu").join("streamline-nv")
+}
+
 /// Keys owned by `vodka-launcher.exe` (`MANAGED_LARP_ENV_KEYS`). M0 preserves values already
 /// supplied by the VODKA launcher instead of overwriting or stripping them at runtime.
 const VODKA_LAUNCHER_MANAGED_KEYS: &[&str] = &[
@@ -1541,7 +1548,15 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
                     && existing
                         .as_deref()
                         .is_none_or(|cur| !cur.to_ascii_lowercase().contains("no-streamline"));
+                let force_nv_sl = hw.is_nvidia
+                    && !cfg.bogdy_streamline_shield
+                    && k == "BOGDY_STREAMLINE_DIR"
+                    && v.to_ascii_lowercase().contains("streamline-nv")
+                    && existing
+                        .as_deref()
+                        .is_none_or(|cur| !cur.to_ascii_lowercase().contains("streamline-nv"));
                 if !force_shield
+                    && !force_nv_sl
                     && let Some(ref cur) = existing
                     && !cur.trim().is_empty()
                 {
@@ -4498,10 +4513,26 @@ pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
             let _ = std::fs::create_dir_all(&no_sl);
             upsert(&mut out, "BOGDY_STREAMLINE_DIR", no_sl.to_string_lossy().into_owned());
         } else {
-            let sl_dir = resolve_streamline_dir_for_root(bogdy_root);
-            if sl_dir.join("sl.interposer.dll").is_file() {
-                upsert(&mut out, "BOGDY_STREAMLINE_DIR", sl_dir.to_string_lossy().into_owned());
+            // VODKA-parity NVIDIA Streamline DLSS FG: prefer clean 6-DLL `M0ModMenu\streamline-nv`
+            // (which omits conflicting `sl.dlss.dll`) and pair with VODKA FG pacing switches.
+            let nv_sl = resolve_bogdy_vodka_streamline_dir(bogdy_root);
+            if nv_sl.join("sl.interposer.dll").is_file() && !nv_sl.join("sl.dlss.dll").is_file() {
+                upsert(&mut out, "BOGDY_STREAMLINE_DIR", nv_sl.to_string_lossy().into_owned());
+            } else {
+                let sl_dir = resolve_streamline_dir_for_root(bogdy_root);
+                if sl_dir.join("sl.interposer.dll").is_file() {
+                    upsert(&mut out, "BOGDY_STREAMLINE_DIR", sl_dir.to_string_lossy().into_owned());
+                }
             }
+            upsert(&mut out, "BOGDY_NO_TEARING", "0".into());
+            upsert(&mut out, "BOGDY_FG_PACE_MADE", "1".into());
+            upsert(&mut out, "BOGDY_FG_EVEN_START", "1".into());
+            upsert(&mut out, "BOGDY_MFG_STREAMLINE_MOST", "1".into());
+            upsert(
+                &mut out,
+                "BOGDY_VSYNC",
+                if cfg.vodka_vsync { "1" } else { "0" }.into(),
+            );
         }
     }
 
@@ -4715,6 +4746,16 @@ pub fn sync_bogdy_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
     } else if dlss5_fg_excludes || (shield_on && hw.is_nvidia) {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+    } else if hw.is_nvidia
+        && !lines.iter().any(|l| {
+            let t = l.trim();
+            !t.starts_with(';')
+                && !t.starts_with('#')
+                && t.split_once('=')
+                    .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("frame_generation"))
+        })
+    {
+        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "2x");
     }
 
     if cfg.rs_anti_blur {
@@ -8925,6 +8966,39 @@ fur_display_quality = high
         hw.total_ram_mb = 32_768;
 
         let mut cfg = BoostConfig::for_hardware(&hw);
+        // Default mode: VODKA-parity NVIDIA Streamline DLSS FG (clean 6-DLL `streamline-nv`)
+        assert!(!cfg.bogdy_streamline_shield);
+        let nv_sl = resolve_bogdy_vodka_streamline_dir(&ver_dir);
+        std::fs::create_dir_all(&nv_sl).unwrap();
+        std::fs::write(nv_sl.join("sl.interposer.dll"), b"MZ").unwrap();
+
+        let base_nv = build_switch_plan(&cfg, &hw);
+        let nv_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&base_nv, &cfg, &hw, &ver_dir);
+        let get_nv = |k: &str| -> Option<&str> {
+            nv_plan
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert!(
+            get_nv("BOGDY_STREAMLINE_DIR")
+                .is_some_and(|p| p.to_ascii_lowercase().contains("streamline-nv")),
+            "VODKA DLSS FG mode must point BOGDY_STREAMLINE_DIR to M0ModMenu\\streamline-nv"
+        );
+        assert_eq!(get_nv("BOGDY_NO_TEARING"), Some("0"));
+        assert_eq!(get_nv("BOGDY_FG_PACE_MADE"), Some("1"));
+        assert_eq!(get_nv("BOGDY_FG_EVEN_START"), Some("1"));
+        assert_eq!(get_nv("BOGDY_MFG_STREAMLINE_MOST"), Some("1"));
+        assert_eq!(get_nv("BOGDY_VSYNC"), Some("0"));
+
+        let ini_nv_path = dir.join("settings_nv.ini");
+        sync_bogdy_settings_ini_at(&ini_nv_path, &cfg, &hw).unwrap();
+        let ini_nv_txt = std::fs::read_to_string(&ini_nv_path).unwrap();
+        assert!(ini_nv_txt.contains("frame_generator = dlss"), "{ini_nv_txt}");
+        assert!(ini_nv_txt.contains("frame_generation = 2x"), "{ini_nv_txt}");
+        assert!(ini_nv_txt.contains("reflex = boost"), "{ini_nv_txt}");
+
+        // Fallback mode: Streamline Shield ON redirects to no-streamline & fsr/off
         cfg.bogdy_streamline_shield = true;
         let base = build_switch_plan(&cfg, &hw);
         let bogdy_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&base, &cfg, &hw, &ver_dir);

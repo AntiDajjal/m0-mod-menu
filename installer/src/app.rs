@@ -116,7 +116,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         );
         st.path_valid = true;
         st.already_installed = true;
-        st.bogdy_streamline_shield = true;
+        st.bogdy_streamline_shield = false;
         st.bogdy_nvprofile_ok = Some(true);
         st.bogdy_env_patched = true;
         st.bogdy_cache_dir = r"D:\VIctoryBogdy\bogdy-cache".into();
@@ -1782,7 +1782,7 @@ mod win_gui {
                 st.bogdy_streamline_shield = norm
                     .as_deref()
                     .map(|d| ops::load_bogdy_streamline_shield(d, &st.hw))
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 st.bogdy_env_patched = norm
                     .as_deref()
                     .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
@@ -2937,11 +2937,11 @@ mod win_gui {
                             }
                             st.status_banner = Some((
                                 if next {
-                                    "✓ NVIDIA Streamline Shield ON (Crash-Safe)".into()
+                                    "✓ Streamline Shield ON (No FG fallback)".into()
                                 } else {
-                                    "⚠ Streamline Shield OFF (Native Streamline active)".into()
+                                    "✓ VODKA NVIDIA DLSS FG Active (6-DLL Streamline)".into()
                                 },
-                                next,
+                                !next,
                                 Instant::now() + Duration::from_secs(6),
                             ));
                         });
