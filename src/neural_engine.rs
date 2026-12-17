@@ -711,6 +711,96 @@ pub fn compute_game_headroom_fps_cap(
     cap.max(28)
 }
 
+/// Closed-loop GPU headroom governor that detects when an uncapped DX12 game starves
+/// `nvngx.dll --live` (e.g. `victory-amd.exe` running ~30-55 FPS native at 95% GPU below static
+/// headroom caps) and gently steps a game-side FPS cap down until `nr_fps` catches up 1:1 with
+/// `host_fps` and `step_frame()` completes under 22 ms, then gradually recovers upward.
+#[derive(Clone, Debug, Default)]
+pub struct AdaptiveHeadroomGovernor {
+    cap_fps: u32,
+    healthy_windows: u32,
+    last_step_at: Option<Instant>,
+}
+
+impl AdaptiveHeadroomGovernor {
+    pub const MIN_CAP_FPS: u32 = 24;
+    pub const DEFAULT_CEILING_FPS: u32 = 90;
+    pub const STEP_COOLDOWN_MS: u64 = 1_500;
+    pub const HEALTHY_WINDOWS_TO_RECOVER: u32 = 8;
+
+    #[inline]
+    pub fn current_cap(&self) -> u32 {
+        self.cap_fps
+    }
+
+    #[inline]
+    pub fn effective_cap(&self, base_cap: u32) -> u32 {
+        if self.cap_fps > 0 {
+            if base_cap > 0 {
+                self.cap_fps.min(base_cap)
+            } else {
+                self.cap_fps
+            }
+        } else {
+            base_cap
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.cap_fps = 0;
+        self.healthy_windows = 0;
+        self.last_step_at = None;
+    }
+
+    pub fn update(
+        &mut self,
+        host_fps: f32,
+        nr_fps: f32,
+        avg_out_ms: f32,
+        base_cap: u32,
+        now: Instant,
+    ) -> u32 {
+        let ceiling = if base_cap > 0 {
+            base_cap
+        } else {
+            Self::DEFAULT_CEILING_FPS
+        };
+        let starved = host_fps >= 18.0 && (nr_fps < host_fps * 0.80 || avg_out_ms > 34.0);
+        let healthy = host_fps >= 18.0 && nr_fps >= host_fps * 0.92 && avg_out_ms <= 22.0;
+
+        if starved {
+            self.healthy_windows = 0;
+            let cooldown_ok = self.cap_fps == 0
+                || self.last_step_at.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= Duration::from_millis(Self::STEP_COOLDOWN_MS)
+                });
+            if cooldown_ok {
+                if self.cap_fps == 0 {
+                    self.cap_fps =
+                        ((host_fps * 0.85).floor() as u32).clamp(Self::MIN_CAP_FPS, ceiling);
+                } else {
+                    let next = ((self.cap_fps as f32 * 0.90).floor() as u32)
+                        .min(self.cap_fps.saturating_sub(3))
+                        .max(Self::MIN_CAP_FPS);
+                    self.cap_fps = next;
+                }
+                self.last_step_at = Some(now);
+            }
+        } else if healthy && self.cap_fps > 0 {
+            self.healthy_windows = self.healthy_windows.saturating_add(1);
+            if self.healthy_windows >= Self::HEALTHY_WINDOWS_TO_RECOVER {
+                self.healthy_windows = 0;
+                self.cap_fps = (self.cap_fps + 2).min(ceiling);
+                if self.cap_fps >= ceiling && base_cap == 0 {
+                    self.cap_fps = 0;
+                }
+                self.last_step_at = Some(now);
+            }
+        }
+        self.effective_cap(base_cap)
+    }
+}
+
 /// Returns the effective `FramePacer` input cap: `0` whenever a poll was non-fresh (so stale polls
 /// NEVER sleep a full 16.67 ms cap slot) OR when DLSS-G FG >= 2x is active (letting DDA's natural
 /// frame arrival pace DWM waitable `FgPresent` directly).
@@ -2302,15 +2392,16 @@ mod win_impl {
     fn lower_child_priority_to_normal(handle: HANDLE, pid: u32) {
         // VIctory Bogdy runs with `AboveNormal` process priority + `BOGDY_THIN_BOOST=highest`
         // (priority 12) and `BOGDY_DSTORAGE_PRIORITY=above` (priority 11) — 25+ threads above
-        // `NORMAL_PRIORITY_CLASS` (8). Keep worker CPU at `ABOVE_NORMAL` on Bogdy so pipe/DDA
-        // polling never starves into `OUT1 timed out`, while still lowering GPU priority to normal.
+        // `NORMAL_PRIORITY_CLASS` (8) plus heavy uncapped DX12 GPU load. Keep both worker CPU and
+        // GPU scheduling priority at `ABOVE_NORMAL` on Bogdy so neither pipe/DDA polling nor the
+        // lightweight NR + Present queue starves into stuttering or `OUT1 timed out`.
         if crate::injector::is_bogdy_process() {
             set_child_priority_split(
                 handle,
                 pid,
                 ABOVE_NORMAL_PRIORITY_CLASS,
-                false,
-                "NR-only active (Bogdy) — lowered worker GPU priority to normal (CPU kept AboveNormal)",
+                true,
+                "NR-only active (Bogdy) — keeping worker CPU/GPU priority at AboveNormal",
             );
         } else {
             set_child_priority_split(
@@ -3089,7 +3180,7 @@ mod win_impl {
             } else {
                 env_overrides.push(("NS_NR_PRESET", None));
             }
-            if params.fg_mult >= 2 {
+            if params.fg_mult >= 2 || crate::injector::is_bogdy_process() {
                 env_overrides.push(("NS_GPU_QUEUE_PRIORITY", Some("high".into())));
             } else {
                 env_overrides.push(("NS_GPU_QUEUE_PRIORITY", None));
@@ -3502,11 +3593,12 @@ mod win_impl {
                     .map_err(|e| format!("FRM1 send failed: {e}"))?;
             }
 
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let timeout_secs = if idx == 0 { 60 } else { 15 };
+            let deadline = Instant::now() + Duration::from_secs(timeout_secs);
             loop {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
-                    return Err("Worker OUT1 timed out (15s)".into());
+                    return Err(format!("Worker OUT1 timed out ({timeout_secs}s)"));
                 }
                 match self.rx.recv_timeout(rem) {
                     Ok(WorkerReply::Out(out)) => {
@@ -3902,6 +3994,9 @@ mod win_impl {
                 verified_runtime_key = Some(rt_key);
             }
 
+            if USER_FPS_CAP.load(Ordering::Relaxed) == 0 {
+                DLSS5_AUTO_GAME_CAP.store(30, Ordering::Release);
+            }
             seq = seq.wrapping_add(1);
             let mut sess = match WorkerSession::spawn_headless(
                 &runtime_dir,
@@ -3911,11 +4006,12 @@ mod win_impl {
                 effective_hdr,
                 origin,
                 mon_name.as_deref(),
-                90,
+                30,
                 seq,
             ) {
                 Ok(s) => s,
                 Err(err) => {
+                    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     crate::config::append_boost_log(&format!("[DLSS5] Start error: {err}"));
                     clear_live_metrics(EnginePhase::Error);
                     set_status_text(err);
@@ -3929,6 +4025,7 @@ mod win_impl {
             if desired.nr_passes > 1
                 && let Err(err) = sess.reconfigure_rnsz(&desired, init_w, init_h, 10)
             {
+                DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                 crate::config::append_boost_log(&format!(
                     "[DLSS5] Initial {}x cascade RNSZ error: {err}",
                     desired.nr_passes
@@ -3950,6 +4047,7 @@ mod win_impl {
                 is_larp_foreground_and_visible(hwnd, sess.child.pid());
             if init_fg_ok && !init_minimized {
                 if let Err(err) = sess.attach_capture_and_overlay(hwnd, effective_mode) {
+                    DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
                     crate::config::append_boost_log(&format!("[DLSS5] Attach error: {err}"));
                     if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
                         wgc_fallback_to_dda = true;
@@ -3986,6 +4084,10 @@ mod win_impl {
             let _mm_timer_guard = MmTimer1msGuard::acquire();
             let mut fps_win_start = Instant::now();
             let mut fps_win_frames = 0u32;
+            let mut host_win_present_seq = current_host_present_seq();
+            let mut out_ms_sum: f32 = 0.0;
+            let mut out_ms_count: u32 = 0;
+            let mut headroom_gov = AdaptiveHeadroomGovernor::default();
             let mut unfocused_since: Option<Instant> = None;
             let mut pending_resize: Option<((i32, i32), (u32, u32), Instant)> = None;
             let mut last_size_poll = Instant::now();
@@ -4158,6 +4260,10 @@ mod win_impl {
                 if is_minimized {
                     unfocused_since = None;
                     DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
+                    headroom_gov.reset();
+                    out_ms_sum = 0.0;
+                    out_ms_count = 0;
+                    host_win_present_seq = current_host_present_seq();
                     if sess.overlay_open || sess.capture_active {
                         sess.suspend_for_idle();
                         pacer.reset();
@@ -4182,6 +4288,10 @@ mod win_impl {
                             || since.elapsed() >= Duration::from_millis(OVERLAY_UNFOCUSED_SUSPEND_MS)
                         {
                             DLSS5_AUTO_GAME_CAP.store(0, Ordering::Release);
+                            headroom_gov.reset();
+                            out_ms_sum = 0.0;
+                            out_ms_count = 0;
+                            host_win_present_seq = current_host_present_seq();
                             if sess.overlay_open || sess.capture_active {
                                 sess.suspend_for_idle();
                                 pacer.reset();
@@ -4221,6 +4331,10 @@ mod win_impl {
                         force_reset = true;
                         fps_win_start = Instant::now();
                         fps_win_frames = 0;
+                        host_win_present_seq = current_host_present_seq();
+                        out_ms_sum = 0.0;
+                        out_ms_count = 0;
+                        headroom_gov.reset();
                     }
                 }
 
@@ -4283,16 +4397,24 @@ mod win_impl {
 
                 // Keep host-game headroom cap synchronized when committed DLSS 5 FG is active so an
                 // uncapped foreground DX12 game leaves ~10% GPU headroom for NR + NVOFA + DLSS-G.
+                let user_cap_live = USER_FPS_CAP.load(Ordering::Relaxed);
                 let larp_fg_live = crate::injector::active_framegen_multiplier();
                 let requested_eff_fg = effective_dlss5_fg_mult(committed_fg_mult, larp_fg_live);
                 let base_auto_cap = compute_game_headroom_fps_cap(
-                    USER_FPS_CAP.load(Ordering::Relaxed),
+                    user_cap_live,
                     requested_eff_fg,
                     LIVE_DISPLAY_HZ.load(Ordering::Relaxed),
                     GPU_VRAM_MB.load(Ordering::Relaxed),
                 );
+                let gov_cap = if user_cap_live > 0 {
+                    0
+                } else if sess.frame_index < 4 {
+                    30
+                } else {
+                    headroom_gov.effective_cap(base_auto_cap)
+                };
                 let auto_cap = apply_pressure_backoff_to_cap(
-                    base_auto_cap,
+                    gov_cap,
                     active_pressure_reduction_pct(now_loop),
                 );
                 DLSS5_AUTO_GAME_CAP.store(auto_cap, Ordering::Release);
@@ -4314,6 +4436,9 @@ mod win_impl {
                 let loop_start = Instant::now();
                 match sess.step_frame(&step_params, force_reset) {
                     Ok((out, eff_fg)) => {
+                        let out_ms = loop_start.elapsed().as_secs_f32() * 1000.0;
+                        out_ms_sum += out_ms;
+                        out_ms_count = out_ms_count.saturating_add(1);
                         force_reset = false;
                         FRAMES_PROCESSED.fetch_add(1, Ordering::Relaxed);
                         let fresh = (out.ok & OUT_STATUS_FRESH) != 0;
@@ -4326,6 +4451,41 @@ mod win_impl {
                         let dt = fps_win_start.elapsed().as_secs_f32();
                         if dt >= 0.75 {
                             let fps = (fps_win_frames as f32) / dt;
+                            let cur_pseq = current_host_present_seq();
+                            let host_fps =
+                                (cur_pseq.saturating_sub(host_win_present_seq) as f32) / dt;
+                            host_win_present_seq = cur_pseq;
+                            let avg_out_ms = if out_ms_count > 0 {
+                                out_ms_sum / (out_ms_count as f32)
+                            } else {
+                                0.0
+                            };
+                            out_ms_sum = 0.0;
+                            out_ms_count = 0;
+
+                            if user_cap_live == 0 && sess.frame_index >= 8 {
+                                let prev_gov = headroom_gov.current_cap();
+                                let eff_gov = headroom_gov.update(
+                                    host_fps,
+                                    fps,
+                                    avg_out_ms,
+                                    base_auto_cap,
+                                    Instant::now(),
+                                );
+                                let _ = eff_gov;
+                                if headroom_gov.current_cap() != prev_gov {
+                                    crate::config::append_boost_log(&format!(
+                                        "[DLSS5] Adaptive GPU headroom cap -> {} FPS (host={:.1} FPS, nr={:.1} FPS, out={:.1} ms)",
+                                        headroom_gov.current_cap(),
+                                        host_fps,
+                                        fps,
+                                        avg_out_ms
+                                    ));
+                                }
+                            } else if user_cap_live > 0 && headroom_gov.current_cap() != 0 {
+                                headroom_gov.reset();
+                            }
+
                             sess.fg_clamper.update_window(fps);
                             NR_FPS_X10.store(
                                 (fps * 10.0).round().clamp(0.0, 9999.0) as u32,
@@ -4357,6 +4517,10 @@ mod win_impl {
                             pacer.reset();
                             if !fresh {
                                 wait_non_fresh_poll(seen_present_seq, sess.using_dda, eff_fg >= 2);
+                            } else if eff_fg < 2 && sess.using_dda {
+                                // Lockstep phase-sync DDA NR-only with the game's next SwapChain::Present()
+                                // so we never busy-poll DDA mid-frame and re-capture stale frames.
+                                wait_host_present_since(seen_present_seq, Duration::from_millis(16));
                             }
                         }
                     }
@@ -5058,5 +5222,49 @@ mod tests {
         p2.gpu_wait_capture = true;
         p2.fg_ui_protect = true;
         assert!(!p2.needs_worker_restart(&p1, false));
+    }
+
+    #[test]
+    fn adaptive_headroom_governor_steps_down_on_starvation_and_recovers_cleanly() {
+        let mut gov = AdaptiveHeadroomGovernor::default();
+        let t0 = Instant::now();
+
+        // No cap needed when NR keeps up with host FPS cleanly.
+        assert_eq!(gov.update(45.0, 44.0, 12.0, 90, t0), 90);
+        assert_eq!(gov.current_cap(), 0);
+
+        // Starved under 95% game GPU load: 44 FPS host vs 14 FPS NR / 65 ms out -> caps to 37 FPS immediately.
+        let c1 = gov.update(
+            44.0,
+            14.0,
+            65.0,
+            90,
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(c1, 37);
+        assert_eq!(gov.current_cap(), 37);
+
+        // Still starved after 1.6s cooldown -> steps down cleanly (floor 24).
+        let c2 = gov.update(
+            37.0,
+            18.0,
+            50.0,
+            90,
+            t0 + Duration::from_millis(1_800),
+        );
+        assert_eq!(c2, 33);
+
+        // Sustained 8 healthy windows -> steps back up by +2 FPS.
+        let mut c3 = c2;
+        for step in 1..=8 {
+            c3 = gov.update(
+                33.0,
+                32.5,
+                14.0,
+                90,
+                t0 + Duration::from_millis(2_000 + step * 750),
+            );
+        }
+        assert_eq!(c3, 35);
     }
 }

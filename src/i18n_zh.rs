@@ -320,7 +320,7 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "Insert=Boost | F4=Trainer+Swap | F6=Waypoint | F7-F10=Larp." => "Insert=加速 | F4=修改器与换人 | F6=路径点传送 | F7-F10=Larp",
         "Larp Boost Governor & Engine Injector armed — waiting for frames" => "M0 性能调度与引擎注入器已就绪 — 等待游戏渲染画面",
         "Frame pacing, VRAM, and RAM are within healthy bounds." => "帧时间、显存和系统内存均处于健康状态。",
-        "$500M CAP" => "$5 亿上限",
+        "$100M CAP" => "$1 亿上限",
         "Reset stutter & hitch counters" => "已重置卡顿与掉帧计数器",
         "Checking GitHub (AntiDajjal/m0-mod-menu) for updates..." => "正在检查 GitHub (AntiDajjal/m0-mod-menu) 更新...",
         "AUTO-TUNED" => "自动优化",
@@ -902,7 +902,7 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "Click / Enter to apply saved toggles • Press Left 2x to delete slot" => "点击或按回车读取已保存开关 • 连按两次左键删除槽位",
         "No preset saved in this slot yet — save below first" => "该槽位为空 — 请先在下方保存当前设置",
         "Money & Cash" => "金钱与现金",
-        "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $500M cap" => "口袋现金、BuckMe/ATM 钱包与保险箱 + 防溢出 5 亿上限",
+        "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $100M cap" => "口袋现金、BuckMe/ATM 钱包与保险箱 + 防溢出 1 亿上限",
         "Add, subtract, or zero Story Mode cash safely without breaking saves." => "安全增减或清零剧情模式各账户现金，绝不破坏存档与 BuckMe。",
         "Live Story Balances" => "实时剧情模式余额",
         "Real native Story Mode currency (NOT visual) — spendable in all unlocked shops" => "真实有效的原版剧情货币（非假显示）— 所有已解锁商店均可消费",
@@ -1062,8 +1062,8 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "Instantly unlocks peak proficiency across character skills." => "瞬间解锁主角全技能最高熟练度。",
 
         // ---- Money & Cash ----
-        "Unlock $500M Cash Cap" => "解锁 5 亿美元现金上限",
-        "Reversible BuckMe-safe cap unlock up to $500M/account ($1.5B total)" => "可逆安全上限解锁：单账户最高 $5 亿（总计 $15 亿）",
+        "Unlock $100M Cash Cap" => "解锁 1 亿美元现金上限",
+        "Reversible BuckMe-safe cap unlock up to $100M/account ($300M total)" => "可逆安全上限解锁：单账户最高 $1 亿（总计 $3 亿）",
         "Turn OFF anytime to restore original Story Mode cash ceilings." => "随时关闭即可恢复原版剧情模式金额上限。",
         "Target Account" => "目标资金账户",
         "Choose Pocket, Wallet/ATM, or Safe/Stash" => "选择口袋现金、BuckMe/ATM 钱包、保险箱或同时加钱",
@@ -1075,9 +1075,9 @@ pub(crate) fn tr_exact(s: &str) -> Option<&'static str> {
         "Add +$1,000,000" => "增加 +$1,000,000 (100万)",
         "Credits +$1,000,000 to selected account" => "向所选账户增加 100 万美元",
         "Add +$10,000,000" => "增加 +$10,000,000 (1000万)",
-        "Credits +$10M (enable Unlock $500M Cap if capped)" => "增加 1000 万美元（若受限请先开启上方 5 亿上限解锁）",
+        "Credits +$10M (enable Unlock $100M Cap if capped)" => "增加 1000 万美元（若受限请先开启上方 1 亿上限解锁）",
         "Add +$100,000,000" => "增加 +$100,000,000 (1亿)",
-        "Credits +$100M (enable Unlock $500M Cap first)" => "增加 1 亿美元（请先开启上方 5 亿上限解锁）",
+        "Credits +$100M (enable Unlock $100M Cap first)" => "增加 1 亿美元（请先开启上方 1 亿上限解锁）",
         "Remove -$100,000" => "扣除 -$100,000 (10万)",
         "Safely deducts $100k (clamped at $0)" => "安全扣除 10 万美元（最低归零，不会变负）",
         "Remove -$1,000,000" => "扣除 -$1,000,000 (100万)",
@@ -2019,8 +2019,8 @@ pub(crate) fn tr_dynamic(s: &str) -> Option<String> {
     if let Some(rest) = s.strip_prefix("Save Current -> Slot #") {
         return Some(format!("保存当前设置 -> 槽位 #{rest}"));
     }
-    if let Some(rest) = s.strip_prefix("LOCKED (Larp ") {
-        return Some(format!("已锁定 (Larp {rest}"));
+    if let Some(rest) = s.strip_prefix("LOCKED (F10 ") {
+        return Some(format!("已锁定 (F10 {rest}"));
     }
     if s.ends_with(" tuned") {
         return Some(

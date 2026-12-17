@@ -428,6 +428,7 @@ pub enum LarpFgLiveState {
 struct LiveFgCache {
     last_check: Instant,
     last_mtime: Option<SystemTime>,
+    last_len: Option<u64>,
     cached_exists: bool,
     cached_mult: Option<u32>,
     cached_gen: Option<String>,
@@ -466,6 +467,7 @@ fn refresh_fg_cache() -> (bool, Option<u32>, Option<String>) {
         Mutex::new(LiveFgCache {
             last_check: Instant::now() - Duration::from_secs(5),
             last_mtime: None,
+            last_len: None,
             cached_exists: false,
             cached_mult: None,
             cached_gen: None,
@@ -479,9 +481,12 @@ fn refresh_fg_cache() -> (bool, Option<u32>, Option<String>) {
     }
     c.last_check = Instant::now();
     let path = resolve_larp_settings_ini_path();
-    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-    if mtime != c.last_mtime || (mtime.is_none() && c.cached_exists) {
+    let meta = std::fs::metadata(&path).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len());
+    if mtime != c.last_mtime || len != c.last_len || (mtime.is_none() && c.cached_exists) {
         c.last_mtime = mtime;
+        c.last_len = len;
         let (exists, m, g) = read_fg_from_settings_ini(&path);
         c.cached_exists = exists;
         c.cached_mult = m;
@@ -549,6 +554,7 @@ pub fn invalidate_fg_cache() {
     {
         c.last_check = Instant::now() - Duration::from_secs(5);
         c.last_mtime = None;
+        c.last_len = None;
     }
 }
 
@@ -573,17 +579,22 @@ pub fn set_larp_f10_framegen_off_at(path: &Path) -> Result<String, String> {
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
-    let had_env = ["BOGDY_FRAME_GENERATION", "LARP_FRAME_GENERATION"]
-        .into_iter()
-        .any(|k| {
-            std::env::var(k)
-                .ok()
-                .as_deref()
-                .and_then(parse_larp_fg_value)
-                .is_some()
-        });
+    let had_env = [
+        "BOGDY_FRAME_GENERATION_DEFAULT",
+        "BOGDY_FRAME_GENERATION",
+        "LARP_FRAME_GENERATION",
+    ]
+    .into_iter()
+    .any(|k| {
+        std::env::var(k)
+            .ok()
+            .as_deref()
+            .and_then(parse_larp_fg_value)
+            .is_some()
+    });
     remove_env_var("LARP_FRAME_GENERATION");
     remove_env_var("BOGDY_FRAME_GENERATION");
+    remove_env_var("BOGDY_FRAME_GENERATION_DEFAULT");
     invalidate_fg_cache();
     Ok(if had_env {
         "Larp F10 Frame Gen set OFF — DLSS 5 FG unlocked (also press F10 -> Frame Generation -> Off if live!)".into()
@@ -4670,7 +4681,10 @@ pub fn sync_bogdy_settings_ini_at(
             _ => "quality",
         };
         upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", up_mode);
-        let fg_val = if dlss5_fg_excludes || cfg.f10_picture_target.is_dlss5_no_fg() {
+        let fg_val = if dlss5_fg_excludes
+            || cfg.f10_picture_target.is_dlss5_no_fg()
+            || (shield_on && hw.is_nvidia)
+        {
             "off"
         } else {
             match cfg.f10_picture_target {
@@ -4699,7 +4713,7 @@ pub fn sync_bogdy_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", fg_val);
         upsert_ini_key(&mut lines, Some("picture"), "frame_rate", "unlimited");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
-    } else if dlss5_fg_excludes {
+    } else if dlss5_fg_excludes || (shield_on && hw.is_nvidia) {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
     }
 
@@ -8941,6 +8955,7 @@ fur_display_quality = high
         assert!(ini_txt.contains("display_mode = borderless"), "{ini_txt}");
         assert!(ini_txt.contains("upscaler = dlss"), "{ini_txt}");
         assert!(ini_txt.contains("frame_generator = fsr"), "{ini_txt}");
+        assert!(ini_txt.contains("frame_generation = off"), "{ini_txt}");
         assert!(ini_txt.contains("scaling_mode = default"), "{ini_txt}");
 
         let _ = std::fs::remove_dir_all(&dir);

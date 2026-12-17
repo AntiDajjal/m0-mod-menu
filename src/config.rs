@@ -3447,7 +3447,7 @@ pub struct BoostConfig {
     // --- Built-In Headless DLSS 5 Neural Rendering & FG Engine (v3.1.0) ---
     pub dlss5_enabled: bool,
     pub dlss5_capture_mode: Dlss5CaptureMode, // DDA1 10-bit FP16 (default, fastest) vs WGCW
-    pub dlss5_input_cap: u32,                 // 0 = Uncapped, 30/60/90/120 (60 default = zero GPU starvation!)
+    pub dlss5_input_cap: u32,                 // 0 = Game-Synced/Uncapped (default), 30/45/60/90/120
     pub dlss5_profile: Dlss5Profile,
     pub dlss5_style: Dlss5Style,
     pub dlss5_intensity_pct: u32,
@@ -3476,7 +3476,7 @@ pub struct BoostConfig {
     pub dlss5_lens_warmth: f32,           // VideoLensCmd `-0.50..=0.50`
     pub dlss5_lens_tint: f32,             // VideoLensCmd `-0.50..=0.50`
     pub dlss5_stab_strength_pct: u32,     // `NS_STAB_STRENGTH` `0..=100` (60 default = crisp fast movement)
-    pub dlss5_gpu_wait_capture: bool,     // `NS_GPU_WAIT_CAPTURE=1` (GPU fence wait vs CPU DDA stall)
+    pub dlss5_gpu_wait_capture: bool,     // `NS_GPU_WAIT_CAPTURE=1` (async GPU fence wait — avoids CPU DDA stall under heavy GPU load)
     pub dlss5_fg_ui_protect: bool,        // `UIRC` static HUD protection rects during DLSS-G FG
 
     // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
@@ -3672,7 +3672,7 @@ impl BoostConfig {
 
             dlss5_enabled: false,
             dlss5_capture_mode: Dlss5CaptureMode::DdaDisplay,
-            dlss5_input_cap: 60,
+            dlss5_input_cap: 0,
             dlss5_profile: Dlss5Profile::Natural,
             dlss5_style: Dlss5Style::Natural,
             dlss5_intensity_pct: 100,

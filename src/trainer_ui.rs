@@ -3451,10 +3451,10 @@ pub fn build_trainer_items(
                 MenuItem::submenu_badge(
                     "Money & Cash",
                     SubmenuId::TrainerMoney,
-                    "$500M CAP",
+                    "$100M CAP",
                     true,
                     ApplyMode::LiveInstant,
-                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $500M cap",
+                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $100M cap",
                     "Add, subtract, or zero Story Mode cash safely without breaking BuckMe or saves.",
                 )
             } else {
@@ -3462,7 +3462,7 @@ pub fn build_trainer_items(
                     "Money & Cash",
                     SubmenuId::TrainerMoney,
                     ApplyMode::LiveInstant,
-                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $500M cap",
+                    "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $100M cap",
                     "Add, subtract, or zero Story Mode cash safely without breaking BuckMe or saves.",
                 )
             });
@@ -3709,7 +3709,7 @@ pub fn build_trainer_items(
                 act(TrainerAction::ApplyImmortalFreeroamPreset),
                 ApplyMode::Action,
                 "God Mode, Never Wanted, Inf Stamina/Ammo/Fuel, No Reload/Ragdoll, Veh God & Auto-Repair",
-                "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $500M Cash Cap — save to Slot #1 after!",
+                "Also enables Seatbelt, No Cam Auto-Center, No Cinematic Slow-Mo & $100M Cash Cap — save to Slot #1 after!",
             ));
             rows
         }
@@ -4021,11 +4021,11 @@ pub fn build_trainer_items(
                     "Note: items with a lock icon ('Not currently for sale') unlock via story progress, not cash!",
                 ),
                 MenuItem::toggle(
-                    "Unlock $500M Cash Cap",
+                    "Unlock $100M Cash Cap",
                     eng::is_loop_ex(hook::LOOP_EX_UNLOCK_CASH_CAPS),
                     act(TrainerAction::ToggleUnlockCashCaps),
                     ApplyMode::LiveInstant,
-                    "Reversible BuckMe-safe cap unlock up to $500M/account ($1.5B total)",
+                    "Reversible BuckMe-safe cap unlock up to $100M/account ($300M total)",
                     "Zero BuckMe negative goal overflow! Turn OFF anytime to restore exact vanilla limits.",
                 ),
                 MenuItem::value(
@@ -4062,14 +4062,14 @@ pub fn build_trainer_items(
                     "Add +$10,000,000",
                     act(TrainerAction::AddCash(10_000_000)),
                     ApplyMode::Action,
-                    "Credits +$10M (enable Unlock $500M Cap if capped)",
+                    "Credits +$10M (enable Unlock $100M Cap if capped)",
                     format!("Target: {acct_name}."),
                 ),
                 MenuItem::action_btn(
                     "Add +$100,000,000",
                     act(TrainerAction::AddCash(100_000_000)),
                     ApplyMode::Action,
-                    "Credits +$100M (enable Unlock $500M Cap first)",
+                    "Credits +$100M (enable Unlock $100M Cap first)",
                     format!("Target: {acct_name}."),
                 ),
                 MenuItem::divider("REMOVE / RESET"),
@@ -8017,7 +8017,7 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::SetUnlockCashCaps(on));
             return Some((
                 format!(
-                    "$500M Cash Cap Unlock {}",
+                    "$100M Cash Cap Unlock {}",
                     if on { "ON" } else { "OFF (Vanilla Caps)" }
                 ),
                 true,

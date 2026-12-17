@@ -2115,7 +2115,7 @@ impl BoostMenuState {
                 // Exact 1:1 match to classic smooth external NeuralScreen (Faithful + Natural Style + Full Quality 2x FG)
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
-                self.cfg.dlss5_input_cap = 60;
+                self.cfg.dlss5_input_cap = 0;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
                 self.cfg.dlss5_nr_interval = 1;
@@ -2170,7 +2170,7 @@ impl BoostMenuState {
                 let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
-                self.cfg.dlss5_input_cap = 60;
+                self.cfg.dlss5_input_cap = 0;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Natural);
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
@@ -2213,7 +2213,7 @@ impl BoostMenuState {
                 // NR-Only mode: ideal when keeping Larp's F10 HUD-Free FG active (zero double-FG!)
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
-                self.cfg.dlss5_input_cap = 60;
+                self.cfg.dlss5_input_cap = 0;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Faithful);
                 self.cfg.dlss5_style = crate::config::Dlss5Style::Natural;
                 self.cfg.dlss5_nr_interval = 1;
@@ -2232,7 +2232,7 @@ impl BoostMenuState {
                 sync_vodka_settings = true;
                 wake_dlss5 = true;
                 save_auto = true;
-                self.push_toast("DLSS 5 NR-Only active (DDA 10-bit + 60 Cap — zero double-FG with F10!)", true);
+                self.push_toast("DLSS 5 NR-Only active (DDA 10-bit + Game-Synced — zero double-FG with F10!)", true);
             }
             ItemAction::ApplyDlss5CinemaHdr => {
                 if delta != 0 {
@@ -2246,7 +2246,7 @@ impl BoostMenuState {
                 let larp_fg_lock = larp_fg_lock_multiplier(&self.cfg, &self.hw);
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
-                self.cfg.dlss5_input_cap = 60;
+                self.cfg.dlss5_input_cap = 0;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::Cinematic);
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_stabilizer = true;
@@ -2329,7 +2329,7 @@ impl BoostMenuState {
                 let locked_12g = self.hw.vram_mb > 0 && self.hw.vram_mb <= 12_288;
                 self.cfg.dlss5_enabled = true;
                 self.cfg.dlss5_capture_mode = crate::config::Dlss5CaptureMode::DdaDisplay;
-                self.cfg.dlss5_input_cap = 60;
+                self.cfg.dlss5_input_cap = 0;
                 self.cfg.apply_dlss5_profile(crate::config::Dlss5Profile::CascadeBalanced);
                 self.cfg.dlss5_nr_interval = 1;
                 self.cfg.dlss5_nr_passes = if locked_12g { 1 } else { 2 };
@@ -5242,7 +5242,7 @@ impl BoostMenuState {
                         MenuItem::segmented(
                             "DLSS 5 Frame Gen",
                             if fg_locked {
-                                format!("LOCKED (Larp {}x)", f10_fg)
+                                format!("LOCKED (F10 {}x)", f10_fg)
                             } else if c.dlss5_fg_mult < 2 {
                                 "Off".into()
                             } else {
@@ -5386,8 +5386,8 @@ impl BoostMenuState {
                             c.dlss5_gpu_wait_capture,
                             ItemAction::ToggleDlss5GpuWaitCapture,
                             ApplyMode::LiveInstant,
-                            "Recommended ON — GPU fence sync for DDA (zero CPU capture stall)",
-                            "Sets NS_GPU_WAIT_CAPTURE=1 on DDA Display capture to reduce movement-to-photon lag under FG.",
+                            "Recommended ON — async GPU fence sync for DDA (prevents CPU capture stall)",
+                            "Sets NS_GPU_WAIT_CAPTURE=1 on DDA Display capture so the worker thread never CPU-stalls waiting for D3D11 copy.",
                         ),
                         MenuItem::toggle(
                             "Phase Profiler (NS_PHASE)",
@@ -7440,9 +7440,9 @@ mod tests {
         assert!(
             matches!(
                 &menu50.items[fg_idx50].right,
-                ItemRight::Segmented { text, index: 0, .. } if text.contains("LOCKED (Larp 4x)")
+                ItemRight::Segmented { text, index: 0, .. } if text.contains("LOCKED (F10 4x)")
             ),
-            "Expected LOCKED (Larp 4x), got {:?}",
+            "Expected LOCKED (F10 4x), got {:?}",
             menu50.items[fg_idx50].right
         );
         assert!(

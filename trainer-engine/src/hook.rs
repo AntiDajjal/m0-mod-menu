@@ -3601,14 +3601,15 @@ static PENDING_SPAWN: Mutex<Option<PendingSpawn>> = Mutex::new(None);
 static PENDING_VEH_DROP: Mutex<Option<PendingVehDrop>> = Mutex::new(None);
 static PENDING_SAVED_VEH_REQ: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
 static PENDING_SAVED_VEH_POST: Mutex<Option<trainer::SavedCustomVehicle>> = Mutex::new(None);
-// v3.1.5 / M0 v1.7.3 Reversible Native `$500M` Cash Cap Unlocker (Cap #2 i64 + Cap #3 i32 backups
+// v3.1.5 / M0 v2.0.10 Reversible Native `$100M` Cash Cap Unlocker (Cap #2 i64 + Cap #3 i32 backups
 // for exact vanilla restore).
-// NOTE: Kept at `$500,000,000` per slot (`$1.5B` combined across Pocket + BuckMe + Safe) instead of
-// `$2,000,000,000` because GTA VI's BuckMe Phone `Family Savings Goal` sums two leads' caps in a
-// signed 32-bit `i32`: `2 * 2_000_000_000 = 4_000_000_000 -> -294,967,296` (`Goal: -$294,967K`)!
-// At `$500M`, even `4 * 500_000_000 = 2_000_000_000 < i32::MAX` — zero BuckMe overflow ever.
-const CASH_CAP_UNLOCKED_I64: i64 = 500_000_000;
-const CASH_CAP_UNLOCKED_I32: i32 = 500_000_000;
+// NOTE: Kept at `$100,000,000` per slot (`$300M` combined across Pocket + BuckMe + Safe) because
+// in Chapter 4 (post-VCIA Takedown, Goal $500K) GTA VI's BuckMe Phone `Family Savings Goal` sums 5+
+// slots in signed 32-bit `i32`: at `$500M`, `5 * 500_000_000 = 2_500_000_000 -> -1_794_967_296`
+// (`Goal -$1,794,967K`), locking `Buck Yourself`! At `$100M`, even `20 * 100_000_000 = 2_000_000_000
+// < i32::MAX` — zero BuckMe overflow in any chapter.
+const CASH_CAP_UNLOCKED_I64: i64 = 100_000_000;
+const CASH_CAP_UNLOCKED_I32: i32 = 100_000_000;
 static CASH_CAPS_I64_BACKUP: Mutex<Vec<(usize, i64)>> = Mutex::new(Vec::new());
 static CASH_CAPS_I32_BACKUP: Mutex<Vec<(usize, i32)>> = Mutex::new(Vec::new());
 static CASH_CAPS_RAISED_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -18591,14 +18592,13 @@ fn ensure_cash_caps_raised(base: u64, rvas: &RvaTable, invs: &[u64]) -> u32 {
             raised += raise_cap2_catalog_item_info(item_info);
         }
     }
-    // 3. Cap #3: parent container slot max_qty ONLY for cash's resolved leaf_slot_hash(es).
+    // 3. Cap #3: parent container slot max_qty ONLY for spendable player cash's resolved leaf_slot_hash(es).
+    // Deliberately excludes `cash_bank_slot` and `cash_holding_slot` (Family Savings / shared holding).
     if base > 0x10000 && rvas.fn_inv_lookup_slot_def != 0 && rvas.fn_inv_find_slots_for_item != 0 {
         let all_defs = [
             rvas.cash_pocket_slot,
             rvas.cash_wallet_slot,
             rvas.cash_safe_slot,
-            rvas.cash_bank_slot,
-            rvas.cash_holding_slot,
             rvas.cash_atm_alt_slot,
         ];
         let lookup_slot_def: extern "system" fn(u32) -> u64 =
@@ -19062,9 +19062,11 @@ fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64,
     if invs.is_empty() {
         return;
     }
-    // Always unlock Cap #2 & Cap #3 before submitting so full `$2B` headroom is natively spendable!
-    CASH_CAPS_AUTO_UNLOCKED.store(true, Ordering::Release);
-    let _ = ensure_cash_caps_raised(base, rvas, &invs);
+
+    let caps_already_unlocked = cash_caps_unlocked();
+    if caps_already_unlocked {
+        let _ = ensure_cash_caps_raised(base, rvas, &invs);
+    }
 
     let cur_val = read_account_cash_balance(base, rvas, &invs, account);
     let clamped_add = amount_dollars
@@ -19075,17 +19077,37 @@ fn apply_add_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i64,
         return;
     }
 
-    let target_slot = target_cash_slot_for_account(rvas, account);
-    let tx_res = try_add_cash_to_slot(base, rvas, &invs, target_slot, clamped_add).or_else(|| {
-        if account == 0 {
-            try_add_cash_via_native_tx(base, rvas, &invs, clamped_add)
-        } else if account == 1 {
-            try_add_cash_to_slot(base, rvas, &invs, rvas.cash_bank_slot, clamped_add)
-                .or_else(|| try_add_cash_to_slot(base, rvas, &invs, rvas.cash_atm_alt_slot, clamped_add))
-        } else {
-            None
+    let submit_to_account = |amt: i64| -> Option<u32> {
+        let target_slot = target_cash_slot_for_account(rvas, account);
+        try_add_cash_to_slot(base, rvas, &invs, target_slot, amt).or_else(|| {
+            if account == 0 {
+                try_add_cash_via_native_tx(base, rvas, &invs, amt)
+            } else if account == 1 {
+                try_add_cash_to_slot(base, rvas, &invs, rvas.cash_bank_slot, amt)
+                    .or_else(|| try_add_cash_to_slot(base, rvas, &invs, rvas.cash_atm_alt_slot, amt))
+            } else {
+                None
+            }
+        })
+    };
+
+    let mut tx_res = submit_to_account(clamped_add);
+    // Lazy cap unlock: leave vanilla CInventory / BuckMe Family Savings caps completely untouched
+    // unless a transaction actually hit or exceeded the native cap!
+    if !caps_already_unlocked {
+        let after_vanilla = read_account_cash_balance(base, rvas, &invs, account);
+        let added_vanilla = after_vanilla.saturating_sub(cur_val);
+        if tx_res.is_none() || added_vanilla < clamped_add {
+            CASH_CAPS_AUTO_UNLOCKED.store(true, Ordering::Release);
+            let _ = ensure_cash_caps_raised(base, rvas, &invs);
+            let remaining = clamped_add.saturating_sub(added_vanilla);
+            if remaining > 0
+                && let Some(tx2) = submit_to_account(remaining)
+            {
+                tx_res = Some(tx2);
+            }
         }
-    });
+    }
     if let Some(tx_out) = tx_res {
         DIAG_LAST_CASH_TX.store(tx_out, Ordering::Relaxed);
     }
@@ -19110,8 +19132,10 @@ fn apply_remove_story_cash_account(base: u64, rvas: &RvaTable, amount_dollars: i
     if invs.is_empty() {
         return;
     }
-    // Raise caps first so partial removals on over-cap saves pass post-deduction validation cleanly!
-    let _ = ensure_cash_caps_raised(base, rvas, &invs);
+    // Only raise caps during partial removal if cash cap unlock is already active.
+    if cash_caps_unlocked() {
+        let _ = ensure_cash_caps_raised(base, rvas, &invs);
+    }
 
     let Some((owner_inv, item_guid_raw, _item_ptr, _slot_h, cur_val)) =
         locate_story_cash_item(base, rvas, &invs, account)
@@ -51809,10 +51833,10 @@ mod tests {
         sync_cash_caps_raised_diag();
         assert_eq!(cash_caps_raised_count(), 4);
 
-        // Verify all 4 targeted caps raised to BuckMe-safe $500M while unlimited (-1) and non-cash slot (5) stayed untouched!
+        // Verify all 4 targeted caps raised to BuckMe-safe $100M while unlimited (-1) and non-cash slot (5) stayed untouched!
         assert!(
-            CASH_CAP_UNLOCKED_I32.checked_mul(4).is_some(),
-            "CASH_CAP_UNLOCKED_I32 must never overflow signed i32 when BuckMe sums 2..4 slots"
+            CASH_CAP_UNLOCKED_I32.checked_mul(20).is_some(),
+            "CASH_CAP_UNLOCKED_I32 must never overflow signed i32 even when Chapter 4 BuckMe sums 5..20 slots"
         );
         assert_eq!(i64::from_le_bytes(cap2_entries[0x18..0x20].try_into().expect("8b")), CASH_CAP_UNLOCKED_I64);
         assert_eq!(i64::from_le_bytes(cap2_entries[0x38..0x40].try_into().expect("8b")), CASH_CAP_UNLOCKED_I64);
