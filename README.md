@@ -11,6 +11,7 @@
 <p align="center">
   <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Larp%20Booster-M0--Mod--Menu--Larp.exe-00E5FF?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download Larp Full Edition Setup EXE"></a>
   <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/VODKA%20Booster-M0--Vodka--Booster.exe-38BDF8?style=for-the-badge&logo=windows&logoColor=0B0E18" alt="Download VODKA Booster EXE"></a>
+  <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/VIctory%20Bogdy%20NVIDIA-VIctory--Bogdy--nvidia--Launcher.exe-76B900?style=for-the-badge&logo=nvidia&logoColor=FFFFFF" alt="Download VIctory Bogdy NVIDIA Special Launcher EXE"></a>
   <a href="https://github.com/AntiDajjal/m0-mod-menu/releases/latest"><img src="https://img.shields.io/badge/Trainer%20Only%20(All%20Ports)-M0--Trainer--Only.exe-DE1A8E?style=for-the-badge&logo=windows&logoColor=FFFFFF" alt="Download Trainer-Only EXE"></a>
   <a href="https://discord.gg/Uk9EzeqYr"><img src="https://img.shields.io/badge/Discord-Issues%20%26%20Requests-5865F2?style=for-the-badge&logo=discord&logoColor=FFFFFF" alt="Join Discord — Issues and Custom Requests"></a>
   <a href="https://buymeacoffee.com/m012"><img src="https://img.shields.io/badge/Support-Moiz%20Chouhan-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=0B0E18" alt="Support Moiz Chouhan on Buy Me a Coffee"></a>
@@ -18,7 +19,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v2.0.8</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>M0-Vodka-Booster.exe</code> • <code>Cutscene Mask Shield</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v2.0.9</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>VIctory-Bogdy-nvidia-Launcher.exe</code> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
 </p>
 
 > [!TIP]
@@ -31,6 +32,7 @@
 > **Works across EVERY GTA 6 PC port — pick the right EXE for your setup:**
 > - **Larp users (including AMD / AMDNR / NeuralHub / OptiScaler / NVIDIA DLSS 5):** Download **`M0-Mod-Menu-Larp.exe`** for the **Larp Full Edition** (DX12 Performance Booster + Auto-Tune + AMDNR/FSR 4.1.2/DLSS 5 Hub + Live Picture & Visual Settings + `[F4]` Trainer). When OptiScaler/AMDNR is installed in `Larp\bin\`, M0 automatically installs via `Larp\mods\M0ModMenu.dll` with **Full Booster unlocked on `[Home]`** while keeping **`[Insert]`** and `bin\dxgi.dll` untouched!
 > - **VODKA users ([`skuza-oss/vodka`](https://github.com/skuza-oss/vodka)):** Download **`M0-Vodka-Booster.exe`** — purpose-built for VODKA's root `vodka.exe` + `mods\` layout, `%APPDATA%\app.skuza.vodka\launcher-config.json`, `<dataDir>\7952987A\settings.ini` (including VODKA-native `depth_of_field`, `aim_vignette`, `dark_edges`, `heat_haze`, `upscaler_sharpener = rcas | cas`, `ray_reconstruction`, `draw_scale`, `crowd_density`, `traffic_density`), VODKA `LARP_RT_FAST_TRACE` / `LARP_FILLED_LEVELS` boosts, hardened DLSS 5 switching, full keyboard/RawInput isolation (Up Arrow won't open the phone), Monster Plush default theme, real-time `larp-apu` / `larp-dsp` `TIME_CRITICAL` audio protection, 1-click **VODKA Launcher / Direct Play**, Full Booster + Live Picture Studio + `[F4]` Trainer, and **zero `options.ini` writes**!
+> - **VIctory Bogdy NVIDIA users (`victory-amd.exe`):** Download **`VIctory-Bogdy-nvidia-Launcher.exe`** — our NVIDIA-special launcher & booster for VIctory Bogdy V2.5.0+: built-in **NVIDIA Streamline Crash Shield** (prevents `sl.dlss_g.dll -> nvwgf2umx.dll` crashes on RTX 50/driver `621.47` while keeping native NGX DLSS Preset M, NVAPI Reflex & FSR 2x FG), **1:1 Borderless Swapchain Fix** (`BOGDY_SWAPCHAIN_WINDOW=0`), V2.5.0 NVIDIA + CPU/DirectStorage tuning (`ENV_AMD.ps1` + native `BOGDY_*` runtime injection), 1-click **NVIDIA Shader Heap Fix (`victory-amd.exe nvprofile`)**, **Direct Play (zero shader re-scan, preserves custom `bogdy-cache` drive)**, plus Full Booster + Live Picture Studio + `[F4]` Trainer!
 > - **Darner, Victory, Foxhunter, Clancy & all other GTA 6 PC ports:** Download **`M0-Trainer-Only.exe`** to live-inject the full **`[F4]` GTA 6 Trainer + Live Picture & Visual Settings Studio + Vehicle/Weapon/Wildlife Showroom + Wardrobe & Body Studio + Protagonist Swap** with **zero `dxgi.dll` or `options.ini` edits**!
 
 - **Live Picture & Visual Settings Studio (`No Blur, Sharpening, De-Haze & Color` — ALL PC Ports)** — Zero-restart, single-pass DX12 visual studio working in **SDR, HDR10 (PQ Rec.2020) & scRGB** across **both** Full Booster (`Visuals & Controls → Picture & Visual Settings`) and `[F4]` Trainer-Only (`Trainer Home → Picture & Visual Settings`): **1-Click No Blur + Sharp**, **Camera Anti-Blur (Motion RCAS)**, **Halo-Free Luma RCAS Sharpening**, **2px De-Blur Micro-Clarity**, **De-Haze (Clear Milky Fog)**, **Brightness/Exposure**, **Contrast**, **Gamma**, **Skin-Safe Vibrance**, **Saturation**, **Color Temperature**, **Shadow Lift / Black Depth**, **Anti-Vignette / Cinema Vignette**, **Live 50% Before/After Split Compare**, plus **Night Vision & Thermal Vision FX** — with literal **0.00ms GPU overhead** when Off!
@@ -100,7 +102,14 @@ Purpose-built for **VODKA** (`vodka-win64.zip` root layout + `vodka-launcher.exe
    - Protects VODKA's real-time `larp-apu` / `larp-dsp` `TIME_CRITICAL` audio threads and preserves all `vodka-launcher.exe` path env vars.
 4. Click **`▶ VODKA App`** (opens `vodka-launcher.exe`) or **`▶ Direct Play`** right from the launcher!
 
-### Option 3 — Trainer-Only Injector (`M0-Trainer-Only.exe` — Darner, Victory, Foxhunter, Clancy & All PC Ports)
+### Option 3 — VIctory Bogdy NVIDIA Special Launcher (`VIctory-Bogdy-nvidia-Launcher.exe`)
+Purpose-built NVIDIA-oriented launcher & booster for **VIctory Bogdy** (`victory-amd.exe`, V2.4.0 / V2.5.0+):
+1. Download **`VIctory-Bogdy-nvidia-Launcher.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest).
+2. Double-click **`VIctory-Bogdy-nvidia-Launcher.exe`** — it auto-detects your VIctory Bogdy version folder (`v2.5.0\victory-amd.exe`) and respects your existing `bogdy-cache` location (`launcher-cache-dir.txt`).
+3. Click **`INSTALL M0 FOR BOGDY NV`** — installs native `BOGDY_*` `dxgi.dll`, enables the **NVIDIA Streamline Crash Shield** (toggleable in Settings → *NVIDIA VIctory Bogdy Suite*), syncs `%LOCALAPPDATA%\VIctoryBogdy\data\7952987A\settings.ini` (`borderless`, `dlss`, Preset `M`, `vsync = off`), and patches `scripts\ENV_AMD.ps1` with NVIDIA + CPU tuning while preserving your built shader cache.
+4. Click **`▶ Direct Play`** for instant NVIDIA-tuned launch with **zero shader re-scan**, or **`▶ Bogdy App`** to open the official launcher!
+
+### Option 4 — Trainer-Only Injector (`M0-Trainer-Only.exe` — Darner, Victory, Foxhunter, Clancy & All PC Ports)
 Works with **Darner, Victory, Foxhunter, Vodka, Larp, Clancy, and every other GTA 6 PC port** with **zero `dxgi.dll` or `options.ini` edits** (gives you the full `[F4]` Trainer + Live Picture & Visual Settings Studio without the Larp Booster):
 1. Download **`M0-Trainer-Only.exe`** from [Releases](https://github.com/AntiDajjal/m0-mod-menu/releases/latest).
 2. Launch your GTA 6 PC port (**Darner**, **Victory**, **Foxhunter**, **Vodka**, **Larp**, **Clancy**, or any DX12 build).
@@ -109,8 +118,8 @@ Works with **Darner, Victory, Foxhunter, Vodka, Larp, Clancy, and every other GT
    - Switch **English / Türkçe / 简体中文** or customize `[F4]` / `[F6]` hotkeys directly — changes apply live to both the injector and in-game menu.
    - **Silent CLI:** `M0-Trainer-Only.exe --inject [exe_or_pid] [--dll "<custom.dll>"] [--trainer-key F4] [--waypoint-key F6] [--lang en|tr|zh-cn]` or `--export-standalone "C:\Path\To\Port\mods"`.
 
-### Option 4 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v2.0.8-Manual-Windows-x64.zip`** and copy:
+### Option 5 — Manual Drop-In ZIP
+Download **`M0-Mod-Menu-v2.0.9-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 - VODKA (`skuza-oss/vodka`): `dxgi.dll` → `<Vodka>\dxgi.dll` (beside `vodka.exe`), and `rvas.json` & `names.json` → `<Vodka>\M0ModMenu\trainer\` — or simply run **`M0-Vodka-Booster.exe`**!
 - **All Other PC Ports / OptiScaler / AMDNR Users (Zero Conflict):** Do **not** overwrite `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → your port's **`mods\M0ModMenu.dll`** alongside `trainer\rvas.json` & `names.json` — or simply run **`M0-Trainer-Only.exe`** (or **`M0-Mod-Menu-Larp.exe`** / **`M0-Vodka-Booster.exe`**)!
@@ -141,7 +150,7 @@ Download **`M0-Mod-Menu-v2.0.8-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Larp.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v2.0.8-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v2.0.9-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -160,7 +169,7 @@ All three main hotkeys can be customized in **`M0-Mod-Menu-Larp.exe`** (click-to
 | **`Shift + Insert`** | Toggle optional DLSS 5 Neural Engine *(if installed in `Larp\M0ModMenu\neural\`)* |
 | **Mouse** | Full hover, Left-Click select/adjust, Right-Click back, Scroll Wheel *(zero camera spin!)* |
 | **Keyboard** | Arrow keys / Numpad `8/2/4/6/5/0`, `Enter`, `Backspace` / `Esc`, `PgUp` / `PgDn` |
-| **Gamepad (XInput)** | **`LB + D-Pad Right`** toggle • `LB`/`RB` tabs • D-Pad navigate • `A` select • `B` back |
+| **Gamepad (Xbox + DualShock 4 / DualSense)** | Fully customizable in Launcher Keybinds & in-game (**HUD, Hotkeys & Themes**): default **`LB/L1 + D-Right`** menu • **`LB/L1 + D-Up`** trainer • **`LB/L1 + D-Left`** waypoint • `LB/L1`/`RB/R1` tabs • D-Pad navigate • `A/Cross` select • `B/Circle` back (native Sony USB/Bluetooth HID + XInput) |
 
 > **Zero Hotkey Collisions:** Reserves `F5` (Protagonist Swap), `F7`–`F10` (Larp native controls & settings) cleanly.
 
@@ -198,6 +207,7 @@ This runs the full workspace unit test suite (including the 6-PC hardware auto-t
 - `target\release\dxgi.dll`
 - `target\release\M0-Mod-Menu-Larp.exe` (self-contained Larp Full Edition: Performance Booster, AMDNR/DLSS 5 Hub, Live Picture Studio & Trainer)
 - `target\release\M0-Vodka-Booster.exe` (dedicated VODKA Booster Edition for `skuza-oss/vodka`: auto-detects `vodka.exe` & `launcher-config.json`, VODKA `settings.ini` anti-blur strips, Live Picture Studio & Trainer)
+- `target\release\VIctory-Bogdy-nvidia-Launcher.exe` (dedicated NVIDIA-oriented VIctory Bogdy Launcher & Booster: NVIDIA Streamline Crash Shield, 1:1 borderless fix, `ENV_AMD.ps1` + native `BOGDY_*` tuning, 1-click NV Shader Heap Fix, Direct Play with zero shader re-scan, Live Picture Studio & Trainer)
 - `target\release\M0-Trainer-Only.exe` (dedicated Trainer-Only + Live Picture Studio injector for Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports)
 
 ---

@@ -10,6 +10,7 @@ pub mod bcpack;
 pub mod bcn_decode;
 pub mod config;
 pub mod d3d12_quad;
+pub mod gamepad;
 pub mod governor;
 pub mod gpu;
 pub mod hdr_ctl;
@@ -77,6 +78,12 @@ static PENDING_MOUSE_PAN_MAG: AtomicU32 = AtomicU32::new(0);
 static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
 static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
 static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
+static OPEN_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_OPEN_PAD);
+static TRAINER_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_TRAINER_PAD);
+static WAYPOINT_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_WAYPOINT_PAD);
+static PAD_CAPTURE_SLOT_MIRROR: AtomicU8 = AtomicU8::new(0);
+static PAD_CAPTURE_HOLD_MIRROR: AtomicU32 = AtomicU32::new(0);
+static PAD_CONTROLLER_KIND_MIRROR: AtomicU8 = AtomicU8::new(0);
 static LAST_INTERNAL_INI_SAVE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 static FPS_CAP_MIRROR: AtomicU32 = AtomicU32::new(0);
@@ -372,6 +379,9 @@ fn sync_mirrors(menu: &BoostMenuState) {
     OPEN_VK_MIRROR.store(menu.cfg.open_vk, Ordering::Relaxed);
     TRAINER_VK_MIRROR.store(menu.cfg.trainer_vk, Ordering::Relaxed);
     WAYPOINT_VK_MIRROR.store(menu.cfg.waypoint_vk, Ordering::Relaxed);
+    OPEN_PAD_MIRROR.store(menu.cfg.open_pad, Ordering::Relaxed);
+    TRAINER_PAD_MIRROR.store(menu.cfg.trainer_pad, Ordering::Relaxed);
+    WAYPOINT_PAD_MIRROR.store(menu.cfg.waypoint_pad, Ordering::Relaxed);
     FPS_CAP_MIRROR.store(if mod_only { 0 } else { menu.cfg.fps_cap }, Ordering::Relaxed);
     neural_engine::report_host_pacing_hints(
         menu.hw.display_hz,
@@ -406,7 +416,7 @@ pub fn try_consume_telekinesis_wheel(delta: i32) -> bool {
 }
 
 fn sync_host_config_silent(cfg: &config::BoostConfig, hw: &config::HardwareProfile) {
-    if injector::is_vodka_process() {
+    if injector::is_vodka_process() || injector::is_bogdy_process() {
         let _ = injector::sync_to_larp_files(cfg, hw);
     } else {
         let _ = injector::sync_options_ini_at(&injector::resolve_options_ini_path(), cfg, hw);
@@ -833,6 +843,42 @@ pub fn waypoint_key_vk() -> u32 {
 }
 
 #[inline]
+pub fn open_pad_mask() -> u32 {
+    OPEN_PAD_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn trainer_pad_mask() -> u32 {
+    TRAINER_PAD_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn waypoint_pad_mask() -> u32 {
+    WAYPOINT_PAD_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn pad_capture_slot() -> u8 {
+    PAD_CAPTURE_SLOT_MIRROR.load(Ordering::Acquire)
+}
+
+#[inline]
+pub fn set_pad_capture_slot(slot: u8) {
+    PAD_CAPTURE_HOLD_MIRROR.store(0, Ordering::Relaxed);
+    PAD_CAPTURE_SLOT_MIRROR.store(slot, Ordering::Release);
+}
+
+#[inline]
+pub fn pad_capture_hold_mask() -> u32 {
+    PAD_CAPTURE_HOLD_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn detected_controller_kind() -> gamepad::ControllerKind {
+    gamepad::ControllerKind::from_u8(PAD_CONTROLLER_KIND_MIRROR.load(Ordering::Relaxed))
+}
+
+#[inline]
 pub fn fps_cap() -> u32 {
     if MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed) {
         return 0;
@@ -1017,7 +1063,13 @@ pub fn on_standalone_init(dll_dir: Option<PathBuf>) {
             "Trainer-Only injection mode active — universal GTA VI [F4] Trainer & Live Picture Settings ready (zero dxgi.dll proxy / INI edits)",
         );
     } else {
-        let host_label = if injector::is_vodka_process() { "VODKA" } else { "Larp" };
+        let host_label = if injector::is_bogdy_process() {
+            "VIctory Bogdy"
+        } else if injector::is_vodka_process() {
+            "VODKA"
+        } else {
+            "Larp"
+        };
         config::append_boost_log(&format!(
             "{host_label} Coexistence Full Mode active via mods\\M0ModMenu.dll — [{}] Booster + Visuals  |  [{}] Trainer (OptiScaler/AMDNR dxgi.dll untouched)",
             config::vk_display_name(cfg.open_vk),
@@ -1566,6 +1618,9 @@ fn sync_hotkeys_from_disk_cfg(menu: &mut BoostMenuState, disk: &config::BoostCon
     let keys_changed = menu.cfg.open_vk != disk.open_vk
         || menu.cfg.trainer_vk != disk.trainer_vk
         || menu.cfg.waypoint_vk != disk.waypoint_vk
+        || menu.cfg.open_pad != disk.open_pad
+        || menu.cfg.trainer_pad != disk.trainer_pad
+        || menu.cfg.waypoint_pad != disk.waypoint_pad
         || menu.cfg.mod_menu_only != disk.mod_menu_only;
     let ui_changed = menu.cfg.language != disk.language
         || menu.cfg.theme != disk.theme
@@ -1579,6 +1634,9 @@ fn sync_hotkeys_from_disk_cfg(menu: &mut BoostMenuState, disk: &config::BoostCon
     menu.cfg.open_vk = disk.open_vk;
     menu.cfg.trainer_vk = disk.trainer_vk;
     menu.cfg.waypoint_vk = disk.waypoint_vk;
+    menu.cfg.open_pad = disk.open_pad;
+    menu.cfg.trainer_pad = disk.trainer_pad;
+    menu.cfg.waypoint_pad = disk.waypoint_pad;
     menu.cfg.mod_menu_only = disk.mod_menu_only;
     menu.cfg.language = disk.language;
     menu.cfg.theme = disk.theme;
@@ -1742,57 +1800,6 @@ fn is_our_process_foreground() -> bool {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct XInputGamepad {
-    w_buttons: u16,
-    b_left_trigger: u8,
-    b_right_trigger: u8,
-    s_thumb_lx: i16,
-    s_thumb_ly: i16,
-    s_thumb_rx: i16,
-    s_thumb_ry: i16,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default, Clone, Copy)]
-struct XInputState {
-    dw_packet_number: u32,
-    gamepad: XInputGamepad,
-}
-
-#[cfg(windows)]
-type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
-
-#[cfg(windows)]
-fn resolve_xinput_get_state() -> Option<XInputGetStateFn> {
-    use windows_sys::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-    };
-    static FN: OnceLock<Option<XInputGetStateFn>> = OnceLock::new();
-    *FN.get_or_init(|| unsafe {
-        for dll in ["xinput1_4.dll\0", "xinput1_3.dll\0", "xinput9_1_0.dll\0"] {
-            let wide: Vec<u16> = dll.encode_utf16().collect();
-            let h = LoadLibraryExW(
-                wide.as_ptr(),
-                std::ptr::null_mut(),
-                LOAD_LIBRARY_SEARCH_SYSTEM32,
-            );
-            if !h.is_null()
-                && let Some(p) = GetProcAddress(h, b"XInputGetState\0".as_ptr())
-            {
-                return Some(std::mem::transmute::<
-                    unsafe extern "system" fn() -> isize,
-                    XInputGetStateFn,
-                >(p));
-            }
-        }
-        None
-    })
-}
-
-#[cfg(windows)]
 type RealGetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 
 #[cfg(windows)]
@@ -1835,15 +1842,16 @@ fn input_poll_loop() {
     let mut hold_since: [Option<Instant>; 22] = [None; 22];
     let mut last_rep: [Instant; 22] = [Instant::now(); 22];
 
-    let xinput = resolve_xinput_get_state();
-    let mut prev_pad_chord = false;
+    let mut pad_poller = gamepad::GamepadPoller::new();
+    let mut pad_capture = gamepad::PadCaptureState::new();
+    let mut active_capture_slot: u8 = 0;
+    let mut prev_pad_open_chord = false;
+    let mut prev_pad_trainer_chord = false;
     let mut prev_pad_tp_chord = false;
-    let mut prev_pad_buttons: u16 = 0;
+    let mut prev_pad_buttons: u32 = 0;
     // Hold-to-scroll for the D-pad (Up, Down, Left, Right), like holding an arrow key.
     let mut pad_hold_since: [Option<Instant>; 4] = [None; 4];
     let mut pad_last_rep: [Instant; 4] = [Instant::now(); 4];
-    let mut last_xinput_probe = Instant::now() - Duration::from_secs(2);
-    let mut connected_slot: Option<u32> = None;
     let mut trainer_autoload_done = false;
     let mut last_autoload_probe = Instant::now() - Duration::from_secs(2);
     let mut cam_vel_smooth: f32 = 0.0;
@@ -1860,6 +1868,13 @@ fn input_poll_loop() {
         // the world (runs even when HUD is off, menu is closed, or user Alt-Tabbed during load!).
         if last_autoload_probe.elapsed() >= Duration::from_secs(1) {
             last_autoload_probe = Instant::now();
+            if let Some(msg) = m0_trainer_engine::take_boot_restored_vehicle_toast() {
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                rt.menu.push_toast(msg, true);
+                rt.menu.rebuild_items();
+                rt.menu.dirty_ui = true;
+                sync_mirrors(&rt.menu);
+            }
             if !m0_trainer_engine::live_player_ready() {
                 trainer_autoload_done = false;
             } else if !trainer_autoload_done {
@@ -1902,10 +1917,16 @@ fn input_poll_loop() {
             prev_f5_down = false;
             prev_f6_down = false;
             prev_nav_down = [false; 22];
-            prev_pad_chord = false;
+            prev_pad_open_chord = false;
+            prev_pad_trainer_chord = false;
             prev_pad_tp_chord = false;
             prev_pad_buttons = 0;
             pad_hold_since = [None; 4];
+            if active_capture_slot != 0 {
+                active_capture_slot = 0;
+                pad_capture.reset();
+                set_pad_capture_slot(0);
+            }
             cam_vel_smooth = 0.0;
             PENDING_MOUSE_PAN_MAG.store(0, Ordering::Relaxed);
             CAMERA_MOTION_X1000.store(0, Ordering::Relaxed);
@@ -2006,7 +2027,13 @@ fn input_poll_loop() {
                         && (std::env::var("LARP_ASYNC_COMPUTE")
                             .ok()
                             .is_some_and(|v| v.trim() == "1")
+                            || std::env::var("BOGDY_ASYNC_COMPUTE")
+                                .ok()
+                                .is_some_and(|v| v.trim() == "1")
                             || std::env::var("LARP_FILLED_LEVELS")
+                                .ok()
+                                .is_some_and(|v| v.trim() == "1")
+                            || std::env::var("BOGDY_FILLED_LEVELS")
                                 .ok()
                                 .is_some_and(|v| v.trim() == "1"));
                     rt.menu.push_toast(
@@ -2041,137 +2068,293 @@ fn input_poll_loop() {
         prev_open_down = open_down;
 
         let mut rs_vel = 0.0f32;
-        if let Some(xi) = xinput {
-            let mut pad_st = XInputState::default();
-            let mut pad_ok = false;
-            if let Some(slot) = connected_slot {
-                if unsafe { xi(slot, &mut pad_st) } == 0 {
-                    pad_ok = true;
-                } else {
-                    connected_slot = None;
-                }
-            } else if last_xinput_probe.elapsed() >= Duration::from_secs(1) {
-                last_xinput_probe = Instant::now();
-                for slot in 0..4u32 {
-                    let mut st = XInputState::default();
-                    if unsafe { xi(slot, &mut st) } == 0 {
-                        connected_slot = Some(slot);
-                        pad_st = st;
-                        pad_ok = true;
-                        break;
-                    }
-                }
+        let pad = pad_poller.poll();
+        let prev_kind_u8 = PAD_CONTROLLER_KIND_MIRROR.swap(pad.kind as u8, Ordering::Relaxed);
+        if prev_kind_u8 != (pad.kind as u8) && is_menu_open() {
+            if let Ok(mut rt) = runtime().try_lock() {
+                rt.menu.rebuild_items();
+                rt.menu.dirty_ui = true;
             }
+        }
+        let pad_btns = if pad.connected { pad.buttons } else { 0 };
 
-            let pad_btns = if pad_ok { pad_st.gamepad.w_buttons } else { 0 };
-            if pad_ok && !is_menu_open() {
-                let lx = (f32::from(pad_st.gamepad.s_thumb_lx) / 32767.0).clamp(-1.0, 1.0);
-                let ly = (f32::from(pad_st.gamepad.s_thumb_ly) / 32767.0).clamp(-1.0, 1.0);
-                let rx = (f32::from(pad_st.gamepad.s_thumb_rx) / 32767.0).clamp(-1.0, 1.0);
-                let ry = (f32::from(pad_st.gamepad.s_thumb_ry) / 32767.0).clamp(-1.0, 1.0);
-                let r_mag = (rx * rx + ry * ry).sqrt();
-                if r_mag > 0.14 {
-                    rs_vel = ((r_mag - 0.14) / 0.86).clamp(0.0, 1.0);
-                }
-                m0_trainer_engine::sync_gamepad(
-                    xinput_to_gameinput_buttons(pad_btns),
-                    pad_st.gamepad.b_left_trigger,
-                    pad_st.gamepad.b_right_trigger,
-                    lx,
-                    ly,
-                );
+        // Live in-game Controller / DualShock / DualSense hotkey capture mode
+        let mut want_cap = pad_capture_slot();
+        if want_cap != 0 && !is_menu_open() {
+            set_pad_capture_slot(0);
+            pad_capture.reset();
+            active_capture_slot = 0;
+            want_cap = 0;
+        }
+        if want_cap != active_capture_slot {
+            active_capture_slot = want_cap;
+            if want_cap != 0 {
+                pad_capture.begin(pad_btns, Some(Duration::from_secs(7)), Instant::now());
             } else {
-                m0_trainer_engine::sync_gamepad(0, 0, 0, 0.0, 0.0);
+                pad_capture.reset();
+                PAD_CAPTURE_HOLD_MIRROR.store(0, Ordering::Relaxed);
             }
+        }
 
-            let chord = (pad_btns & 0x0108) == 0x0108;
-            if chord && !prev_pad_chord {
+        if active_capture_slot != 0 {
+            let mut finish_io = DeferredIo::None;
+            let esc_down = raw_key_down(0x1B);
+            let clear_down = raw_key_down(0x08) || raw_key_down(0x2E);
+            if esc_down {
+                set_pad_capture_slot(0);
+                pad_capture.reset();
+                active_capture_slot = 0;
                 let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                if rt.menu.cfg.mod_menu_only {
-                    rt.menu.toggle_trainer();
-                } else {
-                    rt.menu.toggle_open();
-                }
-                sync_mirrors(&rt.menu);
-            }
-            prev_pad_chord = chord;
-
-            // Controller version of F6 (Teleport to Waypoint): LB + D-pad Left, menu closed.
-            // LB has to be held first. The game's radio uses the opposite order (hold D-pad Left,
-            // then LB/RB to change station), which must not teleport.
-            let tp_chord = (pad_btns & 0x0104) == 0x0104;
-            let lb_held_first = (prev_pad_buttons & 0x0104) == 0x0100;
-            if tp_chord && !prev_pad_tp_chord && lb_held_first && !is_menu_open() {
-                let (msg, ok) = trainer_ui::trainer_quick_waypoint();
-                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                rt.menu.push_toast(msg, ok);
+                rt.menu.push_toast("Controller bind cancelled.", true);
+                rt.menu.rebuild_items();
                 rt.menu.dirty_ui = true;
                 sync_mirrors(&rt.menu);
-            }
-            prev_pad_tp_chord = tp_chord;
-
-            if is_menu_open() && !chord {
-                let mut newly = pad_btns & !prev_pad_buttons;
-                // Holding a D-pad direction repeats it: after 0.4 s, Up/Down every 70 ms and
-                // Left/Right (which change values live) every 110 ms. Only one direction at a time.
-                let now_pad = Instant::now();
-                let held_dirs = pad_btns & 0x000F;
-                for (i, bit) in [0x0001u16, 0x0002, 0x0004, 0x0008].into_iter().enumerate() {
-                    if (pad_btns & bit) == 0 || held_dirs.count_ones() != 1 {
-                        pad_hold_since[i] = None;
-                        continue;
-                    }
-                    if (newly & bit) != 0 {
-                        pad_hold_since[i] = Some(now_pad);
-                        pad_last_rep[i] = now_pad;
-                        continue;
-                    }
-                    let every = if bit <= 0x0002 { 70 } else { 110 };
-                    if let Some(t0) = pad_hold_since[i]
-                        && now_pad.duration_since(t0) >= Duration::from_millis(400)
-                        && now_pad.duration_since(pad_last_rep[i]) >= Duration::from_millis(every)
-                    {
-                        pad_last_rep[i] = now_pad;
-                        newly |= bit;
-                    }
+            } else if clear_down {
+                let slot = active_capture_slot;
+                set_pad_capture_slot(0);
+                pad_capture.reset();
+                active_capture_slot = 0;
+                let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                match slot {
+                    1 => rt.menu.cfg.open_pad = 0,
+                    2 => rt.menu.cfg.trainer_pad = 0,
+                    _ => rt.menu.cfg.waypoint_pad = 0,
                 }
-                if newly != 0 {
-                    let io = {
-                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                        let io = if (newly & 0x0100) != 0 {
-                            rt.menu.switch_mode_tab(false);
-                            DeferredIo::None
-                        } else if (newly & 0x0200) != 0 {
-                            rt.menu.switch_mode_tab(true);
-                            DeferredIo::None
-                        } else if (newly & 0x0001) != 0 {
-                            rt.menu.move_cursor(-1);
-                            DeferredIo::None
-                        } else if (newly & 0x0002) != 0 {
-                            rt.menu.move_cursor(1);
-                            DeferredIo::None
-                        } else if (newly & 0x0004) != 0 {
-                            rt.menu.activate(-1)
-                        } else if (newly & 0x0008) != 0 {
-                            rt.menu.activate(1)
-                        } else if (newly & 0x1000) != 0 {
-                            rt.menu.activate(0)
-                        } else if (newly & 0x2000) != 0 {
-                            rt.menu.go_back();
-                            DeferredIo::None
-                        } else {
-                            DeferredIo::None
-                        };
-                        sync_mirrors(&rt.menu);
-                        io
-                    };
-                    run_deferred_io(io);
-                }
+                rt.menu.cfg.sanitize_guardrails();
+                let label = match slot {
+                    1 => "Menu Controller",
+                    2 => "Trainer Controller",
+                    _ => "Waypoint Controller",
+                };
+                rt.menu.push_toast(format!("{label} set to [Off]"), true);
+                rt.menu.rebuild_items();
+                rt.menu.dirty_ui = true;
+                sync_mirrors(&rt.menu);
+                finish_io = DeferredIo::SaveIniSilent(rt.menu.cfg.clone());
             } else {
-                pad_hold_since = [None; 4];
+                match pad_capture.feed(pad_btns, Instant::now()) {
+                    gamepad::PadCaptureEvent::Idle => {}
+                    gamepad::PadCaptureEvent::Holding(m) => {
+                        if PAD_CAPTURE_HOLD_MIRROR.swap(m, Ordering::Relaxed) != m {
+                            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                            rt.menu.rebuild_items();
+                            rt.menu.dirty_ui = true;
+                        }
+                    }
+                    gamepad::PadCaptureEvent::Committed(m) => {
+                        let slot = active_capture_slot;
+                        set_pad_capture_slot(0);
+                        active_capture_slot = 0;
+                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        let ps = pad.kind.is_playstation()
+                            || rt.menu.cfg.prompts_mode == config::PromptsModeOpt::PlayStation;
+                        if !gamepad::is_safe_pad_bind(m, false) {
+                            let attempted = gamepad::pad_bind_display_name(m, ps);
+                            rt.menu.push_toast(
+                                format!(
+                                    "[{attempted}] alone conflicts with gameplay — hold 2 buttons (e.g. {}) or press Touchpad / Share / Mute!",
+                                    if ps { "L1 + R1, L3 + R3" } else { "LB + RB, LS + RS" }
+                                ),
+                                false,
+                            );
+                            rt.menu.rebuild_items();
+                            rt.menu.dirty_ui = true;
+                        } else {
+                            let mut open_p = rt.menu.cfg.open_pad;
+                            let mut trainer_p = rt.menu.cfg.trainer_pad;
+                            let mut wp_p = rt.menu.cfg.waypoint_pad;
+                            match slot {
+                                1 => {
+                                    let prev = open_p;
+                                    if trainer_p == m {
+                                        trainer_p = prev;
+                                    } else if wp_p == m {
+                                        wp_p = prev;
+                                    }
+                                    open_p = m;
+                                }
+                                2 => {
+                                    let prev = trainer_p;
+                                    if open_p == m {
+                                        open_p = prev;
+                                    } else if wp_p == m {
+                                        wp_p = prev;
+                                    }
+                                    trainer_p = m;
+                                }
+                                _ => {
+                                    let prev = wp_p;
+                                    if open_p == m {
+                                        open_p = prev;
+                                    } else if trainer_p == m {
+                                        trainer_p = prev;
+                                    }
+                                    wp_p = m;
+                                }
+                            }
+                            rt.menu.cfg.open_pad = open_p;
+                            rt.menu.cfg.trainer_pad = trainer_p;
+                            rt.menu.cfg.waypoint_pad = wp_p;
+                            rt.menu.cfg.sanitize_guardrails();
+                            let slot_lbl = match slot {
+                                1 => "Menu Controller",
+                                2 => "Trainer Controller",
+                                _ => "Waypoint Controller",
+                            };
+                            let bind_lbl = gamepad::pad_bind_display_name(m, ps);
+                            rt.menu
+                                .push_toast(format!("{slot_lbl} bound to [{bind_lbl}]"), true);
+                            rt.menu.rebuild_items();
+                            rt.menu.dirty_ui = true;
+                            sync_mirrors(&rt.menu);
+                            finish_io = DeferredIo::SaveIniSilent(rt.menu.cfg.clone());
+                        }
+                    }
+                    gamepad::PadCaptureEvent::TimedOut => {
+                        set_pad_capture_slot(0);
+                        active_capture_slot = 0;
+                        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                        rt.menu
+                            .push_toast("Controller bind timed out (no buttons pressed).", false);
+                        rt.menu.rebuild_items();
+                        rt.menu.dirty_ui = true;
+                    }
+                }
             }
+            run_deferred_io(finish_io);
             prev_pad_buttons = pad_btns;
+            // Sync keyboard nav prev states so releasing Esc/Enter never double-fires on exit
+            for (i, &vk) in NAV_VKS.iter().enumerate() {
+                prev_nav_down[i] = raw_key_down(vk as i32);
+                hold_since[i] = None;
+            }
+            continue;
         }
+
+        if pad.connected && !is_menu_open() {
+            let r_mag = (pad.rx * pad.rx + pad.ry * pad.ry).sqrt();
+            if r_mag > 0.14 {
+                rs_vel = ((r_mag - 0.14) / 0.86).clamp(0.0, 1.0);
+            }
+            m0_trainer_engine::sync_gamepad(
+                xinput_to_gameinput_buttons(pad.xinput_buttons()),
+                pad.lt,
+                pad.rt,
+                pad.lx,
+                pad.ly,
+            );
+        } else {
+            m0_trainer_engine::sync_gamepad(0, 0, 0, 0.0, 0.0);
+        }
+
+        let open_pad = open_pad_mask();
+        let trainer_pad = trainer_pad_mask();
+        let wp_pad = waypoint_pad_mask();
+
+        let open_chord = open_pad != 0 && (pad_btns & open_pad) == open_pad;
+        let trainer_chord = trainer_pad != 0 && (pad_btns & trainer_pad) == trainer_pad;
+        let tp_chord = wp_pad != 0 && (pad_btns & wp_pad) == wp_pad;
+        let mut any_pad_hotkey = false;
+
+        if open_chord && !prev_pad_open_chord {
+            any_pad_hotkey = true;
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            if rt.menu.cfg.mod_menu_only {
+                rt.menu.toggle_trainer();
+            } else {
+                rt.menu.toggle_open();
+            }
+            sync_mirrors(&rt.menu);
+        }
+        prev_pad_open_chord = open_chord;
+
+        if trainer_chord && !prev_pad_trainer_chord && !any_pad_hotkey {
+            any_pad_hotkey = true;
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.toggle_trainer();
+            sync_mirrors(&rt.menu);
+        }
+        prev_pad_trainer_chord = trainer_chord;
+
+        // Controller Waypoint Teleport (menu closed).
+        // When using the default LB/L1 + D-Left bind, LB/L1 must be held first so the game's
+        // radio wheel (hold D-Left, then tap L1/R1) never accidentally teleports.
+        let radio_safe = if wp_pad == gamepad::DEFAULT_WAYPOINT_PAD {
+            (prev_pad_buttons & gamepad::DEFAULT_WAYPOINT_PAD) == gamepad::PAD_LB
+        } else {
+            true
+        };
+        if tp_chord && !prev_pad_tp_chord && radio_safe && !is_menu_open() && !any_pad_hotkey {
+            any_pad_hotkey = true;
+            let (msg, ok) = trainer_ui::trainer_quick_waypoint();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.push_toast(msg, ok);
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        prev_pad_tp_chord = tp_chord;
+
+        if pad.connected && is_menu_open() && !open_chord && !trainer_chord && !any_pad_hotkey {
+            let mut newly = pad_btns & !prev_pad_buttons;
+            // Holding a D-pad direction repeats it: after 0.4 s, Up/Down every 70 ms and
+            // Left/Right (which change values live) every 110 ms. Only one direction at a time.
+            let now_pad = Instant::now();
+            let held_dirs = pad_btns & 0x000F;
+            for (i, bit) in [0x0001u32, 0x0002, 0x0004, 0x0008].into_iter().enumerate() {
+                if (pad_btns & bit) == 0 || held_dirs.count_ones() != 1 {
+                    pad_hold_since[i] = None;
+                    continue;
+                }
+                if (newly & bit) != 0 {
+                    pad_hold_since[i] = Some(now_pad);
+                    pad_last_rep[i] = now_pad;
+                    continue;
+                }
+                let every = if bit <= 0x0002 { 70 } else { 110 };
+                if let Some(t0) = pad_hold_since[i]
+                    && now_pad.duration_since(t0) >= Duration::from_millis(400)
+                    && now_pad.duration_since(pad_last_rep[i]) >= Duration::from_millis(every)
+                {
+                    pad_last_rep[i] = now_pad;
+                    newly |= bit;
+                }
+            }
+            if newly != 0 {
+                let io = {
+                    let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+                    let io = if (newly & gamepad::PAD_LB) != 0 {
+                        rt.menu.switch_mode_tab(false);
+                        DeferredIo::None
+                    } else if (newly & gamepad::PAD_RB) != 0 {
+                        rt.menu.switch_mode_tab(true);
+                        DeferredIo::None
+                    } else if (newly & gamepad::PAD_DPAD_UP) != 0 {
+                        rt.menu.move_cursor(-1);
+                        DeferredIo::None
+                    } else if (newly & gamepad::PAD_DPAD_DOWN) != 0 {
+                        rt.menu.move_cursor(1);
+                        DeferredIo::None
+                    } else if (newly & gamepad::PAD_DPAD_LEFT) != 0 {
+                        rt.menu.activate(-1)
+                    } else if (newly & gamepad::PAD_DPAD_RIGHT) != 0 {
+                        rt.menu.activate(1)
+                    } else if (newly & gamepad::PAD_A) != 0 {
+                        rt.menu.activate(0)
+                    } else if (newly & gamepad::PAD_B) != 0 {
+                        rt.menu.go_back();
+                        DeferredIo::None
+                    } else {
+                        DeferredIo::None
+                    };
+                    sync_mirrors(&rt.menu);
+                    io
+                };
+                run_deferred_io(io);
+            }
+        } else {
+            pad_hold_since = [None; 4];
+        }
+        prev_pad_buttons = pad_btns;
 
         // Smooth camera angular velocity envelope from Right-Stick + Raw Mouse Look:
         // fast ~16 ms attack catches the first pan frame; ~180 ms smooth decay covers

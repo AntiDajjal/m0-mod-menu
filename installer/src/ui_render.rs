@@ -831,6 +831,7 @@ impl LauncherRenderer {
 
         let (line1, line2, ed_lbl) = match state.edition {
             AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER", tr(lang, "VODKA EDITION")),
+            AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA", tr(lang, "BOGDY NVIDIA")),
             AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY", tr(lang, "ALL PC PORTS")),
             AppEdition::LarpSetup => ("M0 MOD", "MENU", tr(lang, "LARP EDITION")),
         };
@@ -1470,6 +1471,7 @@ impl LauncherRenderer {
         // =========================================================================
         let hero_title = match state.edition {
             AppEdition::VodkaBooster => "M0 VODKA BOOSTER",
+            AppEdition::VictoryBogdyNvidia => "M0 BOGDY NVIDIA",
             AppEdition::TrainerOnly => "M0 TRAINER ONLY",
             AppEdition::LarpSetup => "M0 MOD MENU",
         };
@@ -1480,11 +1482,16 @@ impl LauncherRenderer {
                 cx + 420,
                 FontRole::MonoBold,
                 9,
-                "B O O S T   •   O P T I M I Z E   •   P E R F O R M",
+                if state.is_bogdy() {
+                    "N V I D I A   •   S T R E A M L I N E   S H I E L D   •   D I R E C T   P L A Y"
+                } else {
+                    "B O O S T   •   O P T I M I Z E   •   P E R F O R M"
+                },
                 pal.text_muted,
             );
             let (h_top, h_bot) = match state.edition {
                 AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER"),
+                AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA"),
                 AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY"),
                 AppEdition::LarpSetup => ("M0 MOD", "MENU"),
             };
@@ -1939,7 +1946,9 @@ impl LauncherRenderer {
             cx + 340,
             FontRole::MonoBold,
             11,
-            if state.is_vodka() {
+            if state.is_bogdy() {
+                tr(lang, "VICTORY BOGDY FOLDER LOCATION")
+            } else if state.is_vodka() {
                 tr(lang, "VODKA FOLDER LOCATION")
             } else {
                 tr(lang, "LARP FOLDER LOCATION")
@@ -1949,7 +1958,9 @@ impl LauncherRenderer {
 
         let (vp_txt, vp_col) = if state.path_valid {
             (
-                if state.is_vodka() {
+                if state.is_bogdy() {
+                    tr(lang, "Valid VIctory Bogdy • Verified")
+                } else if state.is_vodka() {
                     tr(lang, "Valid VODKA Folder • Verified")
                 } else {
                     tr(lang, "Valid Larp Folder • Verified")
@@ -1958,7 +1969,9 @@ impl LauncherRenderer {
             )
         } else {
             (
-                if state.is_vodka() {
+                if state.is_bogdy() {
+                    tr(lang, "Select Bogdy folder (victory-amd.exe)")
+                } else if state.is_vodka() {
                     tr(lang, "Select VODKA folder containing vodka.exe")
                 } else {
                     tr(lang, "Select Larp folder containing bin\\larp.exe")
@@ -2002,7 +2015,9 @@ impl LauncherRenderer {
 
         if draw_path_text {
             let shown = if state.larp_path_text.is_empty() {
-                if state.is_vodka() {
+                if state.is_bogdy() {
+                    "D:\\VIctoryBogdy\\v2.5.0"
+                } else if state.is_vodka() {
                     "D:\\Games\\GTA VI\\vodka-win64"
                 } else {
                     "D:\\Games\\GTA VI\\Larp"
@@ -2082,6 +2097,23 @@ impl LauncherRenderer {
                 lang,
                 "OptiScaler / AMDNR detected — Installs Full Booster + Trainer via mods\\M0ModMenu.dll ([Home] Boost, [Insert] free!).",
             )
+        } else if state.is_bogdy() {
+            if state.mod_menu_only {
+                tr(
+                    lang,
+                    "Preserves dxgi.dll as dxgi_chain.dll (Bogdy F4-Only — leaves ENV_AMD.ps1 & settings.ini untouched).",
+                )
+            } else if state.bogdy_streamline_shield {
+                tr(
+                    lang,
+                    "NVIDIA Streamline Shield ON + 1:1 Swapchain • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
+                )
+            } else {
+                tr(
+                    lang,
+                    "NVIDIA Native Streamline Mode + 1:1 Swapchain • Syncs settings.ini & ENV_AMD.ps1 (preserves D: cache).",
+                )
+            }
         } else if state.is_vodka() {
             if state.mod_menu_only {
                 tr(
@@ -2501,7 +2533,13 @@ impl LauncherRenderer {
         };
         state.hit_rects.push((lx_rc, HitId::BtnLaunchX));
         state.hit_rects.push((ls_rc, HitId::BtnLaunchS));
-        let (l_lbl, r_lbl, l_hint) = if state.is_vodka() {
+        let (l_lbl, r_lbl, l_hint) = if state.is_bogdy() {
+            (
+                tr(lang, "▶ Direct Play"),
+                tr(lang, "▶ Bogdy App"),
+                tr(lang, "Instant NV boot • Zero shader re-scan"),
+            )
+        } else if state.is_vodka() {
             (
                 tr(lang, "▶ VODKA App"),
                 tr(lang, "▶ Direct Play"),
@@ -2684,6 +2722,12 @@ impl LauncherRenderer {
                     tr(lang, "UPDATE F4 MOD MENU ONLY")
                 } else {
                     tr(lang, "INSTALL F4 MOD MENU ONLY")
+                }
+            } else if state.is_bogdy() {
+                if state.already_installed {
+                    tr(lang, "UPDATE M0 FOR BOGDY NV")
+                } else {
+                    tr(lang, "INSTALL M0 FOR BOGDY NV")
                 }
             } else if state.is_vodka() {
                 if state.already_installed {
@@ -3693,28 +3737,66 @@ impl LauncherRenderer {
         let pad = 20;
         let cx = CONTENT_X + pad;
         let cw = CONTENT_W - pad * 2; // 684px
+        let ps_labels = state.pad_kind.is_playstation();
 
-        self.draw_text(cx, 58, cx + cw, FontRole::Title, 22, tr(lang, "Hotkey Matrix"), pal.text_primary);
+        self.draw_text(cx, 56, cx + cw - 210, FontRole::Title, 22, tr(lang, "Hotkey Matrix"), pal.text_primary);
+
+        // Live Xbox / DualShock 4 / DualSense connection pill (top-right)
+        let pad_badge_txt = if state.pad_kind.is_connected() {
+            format!("PAD: {}", state.pad_kind.badge())
+        } else {
+            "PAD: Xbox / DualShock / DualSense".to_owned()
+        };
+        let badge_w = (self.measure(FontRole::MonoBold, 10, &pad_badge_txt) + 26).min(248);
+        let badge_x = cx + cw - badge_w;
+        let badge_y = 58;
+        let badge_h = 24;
+        let badge_col = if state.pad_kind.is_playstation() {
+            Rgba::new(96, 165, 250, 255)
+        } else if state.pad_kind.is_connected() {
+            pal.success
+        } else {
+            pal.text_muted
+        };
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(badge_x, badge_y, badge_w, badge_h, 12, with_alpha(badge_col, 24));
+            c.stroke_rounded_rect(badge_x, badge_y, badge_w, badge_h, 12, with_alpha(badge_col, 115));
+            c.fill_circle_aa((badge_x + 12) as f32, (badge_y + 12) as f32, 3.2, badge_col);
+        }
+        self.draw_text(
+            badge_x + 20,
+            badge_y + 6,
+            badge_x + badge_w - 6,
+            FontRole::MonoBold,
+            10,
+            &pad_badge_txt,
+            if state.pad_kind.is_connected() { badge_col } else { pal.text_secondary },
+        );
+
         self.draw_text(
             cx,
-            86,
+            84,
             cx + cw,
             FontRole::UiReg,
             13,
-            tr(lang, "Click any keycap card below, then press a key to bind. Changes write cleanly to M0Config.ini."),
+            tr(lang, "Click any keycap or Controller/DualShock pill below, then press keys or controller buttons."),
             pal.text_secondary,
         );
 
         let gap = 14;
         let card_w = (cw - gap * 2) / 3;
-        let card_y = 126;
-        let card_h = 180;
+        let card_y = 118;
+        let card_h = 232;
         let slots = [
             (
                 1u8,
+                4u8,
                 HitId::KeyCardMenu,
+                HitId::PadCardMenu,
                 tr(lang, "M0 BOOST MENU"),
                 vk_display_name(state.open_vk),
+                state.open_pad,
                 if state.is_standalone_only() {
                     tr(lang, "Disabled (Trainer-Only Mode)")
                 } else if state.mod_menu_only {
@@ -3726,34 +3808,61 @@ impl LauncherRenderer {
             ),
             (
                 2u8,
+                5u8,
                 HitId::KeyCardTrainer,
+                HitId::PadCardTrainer,
                 tr(lang, "GTA VI TRAINER"),
                 vk_display_name(state.trainer_vk),
+                state.trainer_pad,
                 tr(lang, "Open Trainer & Swap"),
                 pal.accent,
             ),
             (
                 3u8,
+                6u8,
                 HitId::KeyCardWaypoint,
+                HitId::PadCardWaypoint,
                 tr(lang, "WAYPOINT TP"),
                 vk_display_name(state.waypoint_vk),
+                state.waypoint_pad,
                 tr(lang, "Instant map teleport"),
                 pal.accent_3,
             ),
         ];
 
-        for (i, (slot_id, hit, title, key_name, sub, accent)) in slots.iter().enumerate() {
+        for (i, (kb_slot, pad_slot, hit_kb, hit_pad, title, key_name, pad_mask, sub, accent)) in
+            slots.iter().enumerate()
+        {
             let x = cx + i as i32 * (card_w + gap);
             let rc = UiRect::new(x, card_y, card_w, card_h);
-            state.hit_rects.push((rc, *hit));
-            let capturing = state.capturing_slot == *slot_id;
-            let hovered = state.hover_id == *hit;
-            let pulse = if capturing { 0.55 + 0.45 * (state.anim_clock * 6.0).sin() } else { 1.0 };
+            state.hit_rects.push((rc, *hit_kb));
+
+            let pad_rc = UiRect::new(rc.x + 14, rc.y + 146, rc.w - 28, 70);
+            state.hit_rects.push((pad_rc, *hit_pad));
+
+            let cap_kb = state.capturing_slot == *kb_slot;
+            let cap_pad = state.capturing_slot == *pad_slot;
+            let capturing_any = cap_kb || cap_pad;
+            let hovered_kb = state.hover_id == *hit_kb;
+            let hovered_pad = state.hover_id == *hit_pad;
+            let pulse = if capturing_any {
+                0.55 + 0.45 * (state.anim_clock * 6.0).sin()
+            } else {
+                1.0
+            };
+            let pad_accent = if ps_labels {
+                Rgba::new(96, 165, 250, 255)
+            } else {
+                *accent
+            };
+
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                let brd = if capturing {
+                let brd = if cap_kb {
                     scale_alpha(pal.accent_2, pulse)
-                } else if hovered {
+                } else if cap_pad {
+                    scale_alpha(pad_accent, pulse)
+                } else if hovered_kb || hovered_pad {
                     with_alpha(*accent, 170)
                 } else {
                     pal.border
@@ -3763,9 +3872,9 @@ impl LauncherRenderer {
                         &mut c,
                         rc,
                         theme::RADIUS_CARD,
-                        if capturing {
+                        if capturing_any {
                             Rgba::new(34, 66, 122, 255)
-                        } else if hovered {
+                        } else if hovered_kb {
                             Rgba::new(28, 52, 96, 255)
                         } else {
                             Rgba::new(22, 42, 78, 255)
@@ -3782,50 +3891,173 @@ impl LauncherRenderer {
                         rc.w,
                         rc.h,
                         theme::RADIUS_CARD,
-                        if capturing { with_alpha(pal.accent_2, 30) } else if hovered { pal.card_alt } else { pal.card_bg },
+                        if cap_kb {
+                            with_alpha(pal.accent_2, 26)
+                        } else if hovered_kb {
+                            pal.card_alt
+                        } else {
+                            pal.card_bg
+                        },
                     );
                     c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, brd);
                 }
-                c.fill_circle_aa((rc.x + 16) as f32, (rc.y + 20) as f32, 3.2, *accent);
+                c.fill_circle_aa((rc.x + 16) as f32, (rc.y + 19) as f32, 3.2, *accent);
 
-                let kw = rc.w - 40;
-                let kh = 56;
-                let kx = rc.x + 20;
-                let ky = rc.y + 56;
+                // Keyboard keycap well
+                let kw = rc.w - 32;
+                let kh = 52;
+                let kx = rc.x + 16;
+                let ky = rc.y + 42;
                 c.fill_rounded_rect(kx, ky + 3, kw, kh, 10, Rgba::new(5, 7, 12, 210));
                 c.fill_rounded_rect(kx, ky, kw, kh, 10, pal.well_bg);
-                c.stroke_rounded_rect(kx, ky, kw, kh, 10, if capturing { scale_alpha(pal.accent_2, pulse) } else { with_alpha(*accent, 130) });
+                c.stroke_rounded_rect(
+                    kx,
+                    ky,
+                    kw,
+                    kh,
+                    10,
+                    if cap_kb {
+                        scale_alpha(pal.accent_2, pulse)
+                    } else {
+                        with_alpha(*accent, 130)
+                    },
+                );
                 c.fill_rect(kx + 12, ky + 1, kw - 24, 1, Rgba::new(255, 255, 255, 40));
+
+                // Controller / DualShock bind pill
+                c.fill_rounded_rect(
+                    pad_rc.x,
+                    pad_rc.y,
+                    pad_rc.w,
+                    pad_rc.h,
+                    10,
+                    if cap_pad {
+                        with_alpha(pad_accent, 36)
+                    } else if hovered_pad {
+                        with_alpha(pad_accent, 22)
+                    } else {
+                        pal.well_bg
+                    },
+                );
+                c.stroke_rounded_rect(
+                    pad_rc.x,
+                    pad_rc.y,
+                    pad_rc.w,
+                    pad_rc.h,
+                    10,
+                    if cap_pad {
+                        scale_alpha(pad_accent, pulse)
+                    } else if hovered_pad {
+                        with_alpha(pad_accent, 175)
+                    } else {
+                        with_alpha(pad_accent, 85)
+                    },
+                );
             }
-            self.draw_text(rc.x + 26, rc.y + 13, rc.x + rc.w - 10, FontRole::MonoBold, 11, title, pal.text_muted);
-            let cap_txt = if capturing { tr(lang, "Press any key...") } else { key_name };
-            let cap_px = if capturing { 13 } else { 19 };
-            let cap_role = if capturing { FontRole::UiBold } else { FontRole::MonoBold };
+
+            self.draw_text(
+                rc.x + 26,
+                rc.y + 12,
+                rc.x + rc.w - 10,
+                FontRole::MonoBold,
+                11,
+                title,
+                pal.text_muted,
+            );
+            let cap_txt = if cap_kb {
+                tr(lang, "Press key / pad...")
+            } else {
+                key_name
+            };
+            let cap_px = if cap_kb { 12 } else { 18 };
+            let cap_role = if cap_kb {
+                FontRole::UiBold
+            } else {
+                FontRole::MonoBold
+            };
             let tw = self.measure(cap_role, cap_px, cap_txt);
             self.draw_text(
                 rc.x + ((rc.w - tw) / 2).max(10),
-                rc.y + 56 + (56 - cap_px) / 2 - 2,
+                rc.y + 42 + (52 - cap_px) / 2 - 2,
                 rc.x + rc.w - 10,
                 cap_role,
                 cap_px,
                 cap_txt,
-                if capturing { pal.accent_2 } else { pal.text_primary },
+                if cap_kb { pal.accent_2 } else { pal.text_primary },
             );
-            let sw = self.measure(FontRole::UiReg, 12, sub);
-            self.draw_text(rc.x + ((rc.w - sw) / 2).max(8), rc.y + 134, rc.x + rc.w - 8, FontRole::UiReg, 12, sub, pal.text_muted);
+            let sw = self.measure(FontRole::UiReg, 11, sub);
+            self.draw_text(
+                rc.x + ((rc.w - sw) / 2).max(8),
+                rc.y + 104,
+                rc.x + rc.w - 8,
+                FontRole::UiReg,
+                11,
+                sub,
+                pal.text_muted,
+            );
+
+            // Controller / DualShock pill text
+            let pad_hdr = if ps_labels {
+                "DUALSHOCK / DUALSENSE"
+            } else {
+                "CONTROLLER / DUALSHOCK"
+            };
+            let phw = self.measure(FontRole::MonoBold, 9, pad_hdr);
+            self.draw_text(
+                pad_rc.x + ((pad_rc.w - phw) / 2).max(6),
+                pad_rc.y + 10,
+                pad_rc.x + pad_rc.w - 6,
+                FontRole::MonoBold,
+                9,
+                pad_hdr,
+                with_alpha(pad_accent, 220),
+            );
+            let pad_val = if cap_pad {
+                if state.pad_capture_hold != 0 {
+                    format!(
+                        "Hold: {}...",
+                        m0_mod_menu::gamepad::pad_bind_display_name(
+                            state.pad_capture_hold,
+                            ps_labels
+                        )
+                    )
+                } else {
+                    "Press Pad / DS4...".to_owned()
+                }
+            } else {
+                m0_mod_menu::gamepad::pad_bind_display_name(*pad_mask, ps_labels)
+            };
+            let pad_px = if cap_pad || pad_val.len() > 13 { 12 } else { 14 };
+            let pvw = self.measure(FontRole::MonoBold, pad_px, &pad_val);
+            self.draw_text(
+                pad_rc.x + ((pad_rc.w - pvw) / 2).max(6),
+                pad_rc.y + 34,
+                pad_rc.x + pad_rc.w - 6,
+                FontRole::MonoBold,
+                pad_px,
+                &pad_val,
+                if cap_pad {
+                    pad_accent
+                } else if *pad_mask == 0 {
+                    pal.text_muted
+                } else {
+                    pal.text_primary
+                },
+            );
         }
 
-        let guard_y = 326;
-        let guard_h = 92;
+        let guard_y = 368;
+        let guard_h = 104;
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             c.fill_rounded_rect(cx, guard_y, cw, guard_h, theme::RADIUS_CARD, with_alpha(pal.warning, 22));
             c.stroke_rounded_rect(cx, guard_y, cw, guard_h, theme::RADIUS_CARD, with_alpha(pal.warning, 105));
-            c.draw_warning_icon(cx + 24, guard_y + 28, pal.warning);
+            c.draw_warning_icon(cx + 24, guard_y + 26, pal.warning);
         }
-        self.draw_text(cx + 44, guard_y + 18, cx + cw - 16, FontRole::UiBold, 13, tr(lang, "Built-In Hotkey Conflict Guard"), pal.warning);
-        self.draw_text(cx + 44, guard_y + 42, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Larp reserves F5 & F7–F10 (blocked automatically). Press Esc to cancel key capture."), pal.text_secondary);
-        self.draw_text(cx + 44, guard_y + 62, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Press Backspace or Delete while capturing Waypoint to disable it  •  Tab switches Boost / Trainer."), pal.text_muted);
+        self.draw_text(cx + 44, guard_y + 14, cx + cw - 16, FontRole::UiBold, 13, tr(lang, "Built-In Hotkey & Controller Guard"), pal.warning);
+        self.draw_text(cx + 44, guard_y + 37, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Keyboard: F5 & F7–F10 reserved • Esc cancels capture • Backspace / Del disables slot."), pal.text_secondary);
+        self.draw_text(cx + 44, guard_y + 57, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Controller + DualShock 4 / DualSense (USB & BT): click any PAD pill (or keycap) and"), pal.text_secondary);
+        self.draw_text(cx + 44, guard_y + 75, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "hold 2 buttons together (L1+R1, L3+R3, LB+D-Up) or tap Touchpad / Mute / Share."), pal.text_muted);
 
         let bar_y = 516;
         let bar_h = 56;
@@ -4031,7 +4263,7 @@ impl LauncherRenderer {
         self.draw_toggle_row(row3_rc, HitId::ToggleAutoInstall, tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"), tr(lang, "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically."), state.toggle_auto_inst_t, pal.accent_2, state.hover_id, pal);
         self.draw_toggle_row(row4_rc, HitId::TogglePurge, tr(lang, "Delete saved M0ModMenu settings when uninstalling"), tr(lang, "Also removes M0Config.ini, saved slots, and Protagonist Swap settings."), state.toggle_purge_t, pal.warning, state.hover_id, pal);
 
-        // AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
+        // NVIDIA VIctory Bogdy Suite Card OR AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
         let info_y = 342;
         let info_h = 88;
         {
@@ -4052,6 +4284,83 @@ impl LauncherRenderer {
                 c.stroke_rounded_rect(cx, info_y, cw, info_h, theme::RADIUS_CARD, pal.border);
             }
         }
+        if state.is_bogdy() {
+            self.draw_text(
+                cx + 16,
+                info_y + 10,
+                cx + 380,
+                FontRole::MonoBold,
+                11,
+                tr(lang, "NVIDIA VICTORY BOGDY SUITE"),
+                pal.text_muted,
+            );
+            let (nv_badge_txt, nv_badge_col) = match (state.bogdy_streamline_shield, state.bogdy_nvprofile_ok) {
+                (true, Some(true)) => ("✓ Shield ON • Heap OK".to_owned(), pal.success),
+                (true, Some(false)) => ("⚠ Shield ON • Heap Needs Fix".to_owned(), pal.warning),
+                (true, None) => ("✓ Streamline Shield ON".to_owned(), pal.success),
+                (false, Some(true)) => ("Native Streamline • Heap OK".to_owned(), pal.accent_2),
+                (false, Some(false)) => ("⚠ Native SL • Heap Needs Fix".to_owned(), pal.warning),
+                (false, None) => ("Native Streamline Mode".to_owned(), pal.warning),
+            };
+            self.draw_text_right(
+                cx + cw - 16,
+                info_y + 10,
+                cx + 330,
+                FontRole::MonoBold,
+                10,
+                &nv_badge_txt,
+                nv_badge_col,
+            );
+            let cache_display = if state.bogdy_cache_dir.is_empty() {
+                "Cache: (Auto-detected from launcher-cache-dir.txt)".to_owned()
+            } else {
+                format!("Shader Cache: {}", state.bogdy_cache_dir)
+            };
+            self.draw_text_ellipsis(
+                cx + 16,
+                info_y + 28,
+                cx + cw - 16,
+                FontRole::MonoReg,
+                11,
+                &cache_display,
+                pal.text_muted,
+            );
+            let btn_y = info_y + 48;
+            let btn_h = 30;
+            let gap = 10;
+            let b1_w = 166;
+            let b2_w = 166;
+            let b3_w = 166;
+            let b4_w = (cw - 32 - b1_w - b2_w - b3_w - gap * 3).max(110);
+            let b1_rc = UiRect::new(cx + 16, btn_y, b1_w, btn_h);
+            let b2_rc = UiRect::new(b1_rc.x + b1_w + gap, btn_y, b2_w, btn_h);
+            let b3_rc = UiRect::new(b2_rc.x + b2_w + gap, btn_y, b3_w, btn_h);
+            let b4_rc = UiRect::new(b3_rc.x + b3_w + gap, btn_y, b4_w, btn_h);
+            state.hit_rects.push((b1_rc, HitId::BtnBogdyToggleShield));
+            state.hit_rects.push((b2_rc, HitId::BtnBogdyNvProfile));
+            state.hit_rects.push((b3_rc, HitId::BtnBogdyPatchEnv));
+            state.hit_rects.push((b4_rc, HitId::BtnBogdyOpenCache));
+
+            let (sh_lbl, sh_col) = if state.bogdy_streamline_shield {
+                ("✓ Shield: ON", pal.success)
+            } else {
+                ("Shield: OFF", pal.warning)
+            };
+            let (hp_lbl, hp_col) = match state.bogdy_nvprofile_ok {
+                Some(true) => ("✓ NV Heap OK", pal.success),
+                Some(false) => ("Fix NV Heap ↗", pal.warning),
+                None => ("NV Heap Fix ↗", pal.accent_2),
+            };
+            let (env_lbl, env_col) = if state.bogdy_env_patched {
+                ("✓ ENV_AMD Tuned", pal.success)
+            } else {
+                ("Patch ENV_AMD", pal.accent)
+            };
+            self.draw_themed_button(b1_rc, sh_lbl, sh_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleShield, state.pressed_id == HitId::BtnBogdyToggleShield);
+            self.draw_themed_button(b2_rc, hp_lbl, hp_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyNvProfile, state.pressed_id == HitId::BtnBogdyNvProfile);
+            self.draw_themed_button(b3_rc, env_lbl, env_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyPatchEnv, state.pressed_id == HitId::BtnBogdyPatchEnv);
+            self.draw_themed_button(b4_rc, "Open Cache ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyOpenCache, state.pressed_id == HitId::BtnBogdyOpenCache);
+        } else {
         self.draw_text(cx + 16, info_y + 10, cx + 380, FontRole::MonoBold, 11, tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"), pal.text_muted);
         let amd_badge_txt = if state.fsr_update_required || state.amdnr_update_required {
             tr(lang, "↑ Update Required").to_owned()
@@ -4131,6 +4440,7 @@ impl LauncherRenderer {
         self.draw_themed_button(amdnr_rc, amdnr_btn_label, amdnr_btn_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnInstallAmdnr, state.pressed_id == HitId::BtnInstallAmdnr);
         self.draw_themed_button(amdlss_rc, "AMDLSS5 ↗", pal.accent, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenAmdlss5, state.pressed_id == HitId::BtnOpenAmdlss5);
         self.draw_themed_button(nh_rc, "NeuralHub ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenNeuralHub, state.pressed_id == HitId::BtnOpenNeuralHub);
+        }
 
         // Danger Zone Card (y = 442..556, h = 114)
         let dz_y = 442;

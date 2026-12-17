@@ -866,7 +866,7 @@ impl NeuralParams {
     }
 }
 
-pub const WORKER_COLD_START_ACK_TIMEOUT_SECS: u64 = 60;
+pub const WORKER_COLD_START_ACK_TIMEOUT_SECS: u64 = 120;
 pub const RNSZ_DEBOUNCE_MS: u64 = 550;
 pub const LIVE_FG_DEBOUNCE_MS: u64 = 500;
 pub const WORKER_RESTART_DEBOUNCE_MS: u64 = 450;
@@ -1712,6 +1712,7 @@ mod win_impl {
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
     const D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL: i32 = 2;
@@ -2109,8 +2110,16 @@ mod win_impl {
     }
 
     fn build_unicode_env_block(overrides: &[(&str, Option<String>)]) -> Vec<u16> {
+        // Strip port-specific host env vars (`BOGDY_*`, `LARP_*`, `VICTORY_*`) so the isolated
+        // `nvngx.dll` worker never inherits stray game-engine switches.
         let mut pairs: Vec<(String, String)> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .filter(|(k, _)| {
+                let up = k.to_ascii_uppercase();
+                !up.starts_with("BOGDY_")
+                    && !up.starts_with("LARP_")
+                    && !up.starts_with("VICTORY_")
+            })
             .collect();
         for (k, val_opt) in overrides {
             pairs.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
@@ -2239,16 +2248,17 @@ mod win_impl {
         clear_active_child_if_pid(dead_pid);
     }
 
-    fn set_child_priority(handle: HANDLE, pid: u32, above_normal: bool, msg: &str) {
+    fn set_child_priority_split(
+        handle: HANDLE,
+        pid: u32,
+        cpu_prio: u32,
+        gpu_above_normal: bool,
+        msg: &str,
+    ) {
         if handle.is_null() {
             return;
         }
-        let cpu_prio = if above_normal {
-            ABOVE_NORMAL_PRIORITY_CLASS
-        } else {
-            NORMAL_PRIORITY_CLASS
-        };
-        let gpu_prio = if above_normal {
+        let gpu_prio = if gpu_above_normal {
             D3DKMT_SCHEDULINGPRIORITYCLASS_ABOVE_NORMAL
         } else {
             D3DKMT_SCHEDULINGPRIORITYCLASS_NORMAL
@@ -2269,22 +2279,48 @@ mod win_impl {
         crate::config::append_boost_log(&format!("[DLSS5] {msg} (pid={pid})"));
     }
 
-    fn raise_child_priority_to_above_normal(handle: HANDLE, pid: u32) {
-        set_child_priority(
+    fn step_down_init_high_priority_to_above_normal(handle: HANDLE, pid: u32) {
+        set_child_priority_split(
             handle,
             pid,
+            ABOVE_NORMAL_PRIORITY_CLASS,
+            true,
+            "NGX cold-start CACK complete — stepped worker CPU priority down from High to AboveNormal",
+        );
+    }
+
+    fn raise_child_priority_to_above_normal(handle: HANDLE, pid: u32) {
+        set_child_priority_split(
+            handle,
+            pid,
+            ABOVE_NORMAL_PRIORITY_CLASS,
             true,
             "Live FG >= 2x active — raised worker CPU/GPU priority to above_normal",
         );
     }
 
     fn lower_child_priority_to_normal(handle: HANDLE, pid: u32) {
-        set_child_priority(
-            handle,
-            pid,
-            false,
-            "NR-only active — lowered worker CPU/GPU priority to normal",
-        );
+        // VIctory Bogdy runs with `AboveNormal` process priority + `BOGDY_THIN_BOOST=highest`
+        // (priority 12) and `BOGDY_DSTORAGE_PRIORITY=above` (priority 11) — 25+ threads above
+        // `NORMAL_PRIORITY_CLASS` (8). Keep worker CPU at `ABOVE_NORMAL` on Bogdy so pipe/DDA
+        // polling never starves into `OUT1 timed out`, while still lowering GPU priority to normal.
+        if crate::injector::is_bogdy_process() {
+            set_child_priority_split(
+                handle,
+                pid,
+                ABOVE_NORMAL_PRIORITY_CLASS,
+                false,
+                "NR-only active (Bogdy) — lowered worker GPU priority to normal (CPU kept AboveNormal)",
+            );
+        } else {
+            set_child_priority_split(
+                handle,
+                pid,
+                NORMAL_PRIORITY_CLASS,
+                false,
+                "NR-only active — lowered worker CPU/GPU priority to normal",
+            );
+        }
     }
 
     /// Child process spawned with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` containing ONLY its 3 private
@@ -2760,6 +2796,10 @@ mod win_impl {
                         }
                     }
                     if line.contains("[pure]")
+                        || line.contains("[host]")
+                        || line.contains("[ngx]")
+                        || line.contains("[live]")
+                        || line.contains("[main]")
                         || line.contains("[failure]")
                         || line.contains("[dda]")
                         || line.contains("[cap]")
@@ -3061,8 +3101,13 @@ mod win_impl {
             }
             clear_pressure_backoff();
 
-            // Always spawn with ABOVE_NORMAL_PRIORITY_CLASS during NGX cold start so CACK succeeds cleanly.
-            let spawn_flags = CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS;
+            // Spawn at `HIGH_PRIORITY_CLASS` (priority 13) strictly for the brief `NVSDK_NGX_D3D12_Init`
+            // + `CreateFeature(18)` -> `CACK` cold start so single-threaded WinVerifyTrust / NGX OTA
+            // checks aren't starved past timeout by host games with 20+ AboveNormal/Highest threads
+            // (especially `victory-amd.exe` with `BOGDY_THIN_BOOST=highest` & `BOGDY_DSTORAGE_PRIORITY=above`),
+            // while remaining cleanly below `TimeCritical` (15) audio threads. Stepped down to
+            // `ABOVE_NORMAL_PRIORITY_CLASS` immediately after `CACK` returns!
+            let spawn_flags = CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS;
             let (mut child, mut stdin, stdout, stderr) = IsolatedChild::spawn(
                 &exe,
                 "--live",
@@ -3092,8 +3137,8 @@ mod win_impl {
                 return Err(format!("Failed sending D5V3 header: {e}"));
             }
 
-            // Wait up to 60s for NGX init + CreateFeature(18) -> CACK, reaping timed-out children
-            // until OS signals handle dead before any retry can spawn.
+            // Wait up to 120s for NGX init + CreateFeature(18) -> CACK (accommodates cold NGX OTA
+            // `nvngx_update.exe` checks while still detecting unexpected worker exit via EOF immediately).
             let cack = match wait_ack(
                 &rx,
                 CREATE_ACK_MAGIC,
@@ -3115,6 +3160,7 @@ mod win_impl {
                     "NGX DLSS 5 CreateFeature refused (0x{code:08X}, cat={cat})"
                 ));
             }
+            step_down_init_high_priority_to_above_normal(child.raw_handle(), child.pid());
 
             // `D5V3` cold-starts at 1 NR pass; record `nr_passes = 1` on `active_params` so if
             // the user requested `2x Cascade` (`params.nr_passes == 2`), `needs_rnsz()` emits an
@@ -3737,7 +3783,7 @@ mod win_impl {
             let win_rect = query_window_frame_rect(hwnd);
             let win_origin = win_rect.map(|(o, _)| o);
             let win_size = win_rect.map(|(_, s)| s);
-            let is_vodka = crate::injector::is_vodka_process();
+            let is_vodka = crate::injector::is_vodka_process() || crate::injector::is_bogdy_process();
             let effective_mode = if wgc_fallback_to_dda {
                 Dlss5CaptureMode::DdaDisplay
             } else if dda_fallback_to_wgc {
@@ -3747,7 +3793,7 @@ mod win_impl {
             };
             if is_vodka && effective_mode == Dlss5CaptureMode::WgcWindow {
                 crate::config::append_boost_log(
-                    "[DLSS5] Note: WGC capture on VODKA shares DWM with Streamline — DDA 10-bit is recommended for maximum stability",
+                    "[DLSS5] Note: WGC capture on VODKA/Bogdy shares DWM with Streamline — DDA 10-bit is recommended for maximum stability",
                 );
             }
             let (origin, init_size) = match effective_mode {
@@ -4635,7 +4681,7 @@ mod tests {
         assert_eq!(validate_rnsz_full_size(2560, 1440).unwrap(), (2560, 1440));
 
         // Timeout & overlay grace constants.
-        assert_eq!(WORKER_COLD_START_ACK_TIMEOUT_SECS, 60);
+        assert_eq!(WORKER_COLD_START_ACK_TIMEOUT_SECS, 120);
         assert!(OVERLAY_UNFOCUSED_SUSPEND_MS >= 4000);
         assert!(OVERLAY_POST_OPEN_GRACE_MS >= 3000);
     }

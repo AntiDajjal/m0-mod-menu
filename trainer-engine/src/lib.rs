@@ -68,7 +68,23 @@ pub use goofy::{
     ChaosEffectId, ChaosHudSlot, ChaosHudSnapshot, CursedRideConfig, GoofyManifest,
     LastGoofyAction, ResolvedAnim, ResolvedHash32, ResolvedHash64, ResolvedItem,
 };
-pub use hook::MainThreadCmd;
+pub use hook::{
+    MainThreadCmd, RegisteredVehicleUiRow, RegisteredVehiclesSnapshot,
+};
+
+#[inline]
+pub fn registered_vehicles_snapshot() -> RegisteredVehiclesSnapshot {
+    hook::registered_vehicles_snapshot()
+}
+
+#[inline]
+pub fn is_current_vehicle_registered() -> bool {
+    hook::is_current_vehicle_registered()
+}
+
+pub fn take_boot_restored_vehicle_toast() -> Option<String> {
+    hook::take_boot_restored_vehicle_toast()
+}
 pub use names::LocationEntry;
 
 #[inline]

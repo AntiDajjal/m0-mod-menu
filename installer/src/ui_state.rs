@@ -70,7 +70,9 @@ pub enum AppEdition {
     LarpSetup,
     /// `M0-Vodka-Booster.exe` — Dedicated VODKA Edition (`skuza-oss/vodka`: root `vodka.exe`, `mods\`, `launcher-config.json`, VODKA `settings.ini`).
     VodkaBooster,
-    /// `M0-Trainer-Only.exe` — Universal GTA VI Trainer & Picture Settings Injector for Darner, Victory, Foxhunter, Vodka, Larp & all PC ports.
+    /// `M0-VictoryBogdy-NVIDIA.exe` — Dedicated NVIDIA-oriented VIctory Bogdy Edition (`victory-amd.exe`, Streamline Crash Shield, Direct Play, `ENV_AMD.ps1` NVIDIA tuning, `nvprofile` heap fix).
+    VictoryBogdyNvidia,
+    /// `M0-Trainer-Only.exe` — Universal GTA VI Trainer & Picture Settings Injector for Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports.
     TrainerOnly,
 }
 
@@ -83,6 +85,11 @@ impl AppEdition {
     #[inline]
     pub const fn is_vodka(self) -> bool {
         matches!(self, Self::VodkaBooster)
+    }
+
+    #[inline]
+    pub const fn is_bogdy(self) -> bool {
+        matches!(self, Self::VictoryBogdyNvidia)
     }
 }
 
@@ -161,9 +168,16 @@ pub enum HitId {
     BtnInstallAmdnr,
     BtnOpenAmdlss5,
     BtnOpenNeuralHub,
+    BtnBogdyToggleShield,
+    BtnBogdyNvProfile,
+    BtnBogdyPatchEnv,
+    BtnBogdyOpenCache,
     KeyCardMenu,
     KeyCardTrainer,
     KeyCardWaypoint,
+    PadCardMenu,
+    PadCardTrainer,
+    PadCardWaypoint,
     BtnSaveKeys,
     LangEnglish,
     LangTurkish,
@@ -277,9 +291,19 @@ pub struct LauncherState {
     pub amdnr_launcher_ready: bool,
     pub amdnr_update_required: bool,
     pub amd_nr_backend: m0_mod_menu::amd_support::AmdNeuralBackend,
+    // VIctory Bogdy NVIDIA live status fields
+    pub bogdy_streamline_shield: bool,
+    pub bogdy_nvprofile_ok: Option<bool>,
+    pub bogdy_env_patched: bool,
+    pub bogdy_cache_dir: String,
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
+    pub open_pad: u32,
+    pub trainer_pad: u32,
+    pub waypoint_pad: u32,
+    pub pad_kind: m0_mod_menu::gamepad::ControllerKind,
+    pub pad_capture_hold: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     pub mod_menu_only: bool,
@@ -289,7 +313,8 @@ pub struct LauncherState {
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
     pub preset_dirty: bool,
-    /// `0` = idle, `1` = capturing Menu, `2` = Trainer, `3` = Waypoint.
+    /// `0` = idle, `1..=3` = capturing Keyboard (Menu/Trainer/Waypoint),
+    /// `4..=6` = capturing Controller/DualShock (Menu/Trainer/Waypoint).
     pub capturing_slot: u8,
     pub last_loaded_dir: Option<PathBuf>,
     pub last_loaded_cfg_mtime: Option<std::time::SystemTime>,
@@ -344,6 +369,11 @@ impl LauncherState {
         self.edition.is_vodka()
     }
 
+    #[inline]
+    pub const fn is_bogdy(&self) -> bool {
+        self.edition.is_bogdy()
+    }
+
     pub fn new(
         hw: HardwareProfile,
         initial_dir: Option<PathBuf>,
@@ -374,6 +404,21 @@ impl LauncherState {
         )
     }
 
+    pub fn new_bogdy(
+        hw: HardwareProfile,
+        initial_dir: Option<PathBuf>,
+        initial_hk: ops::HotkeySettings,
+        initial_preset: ops::PresetChoice,
+    ) -> Self {
+        Self::new_with_edition(
+            AppEdition::VictoryBogdyNvidia,
+            hw,
+            initial_dir,
+            initial_hk,
+            initial_preset,
+        )
+    }
+
     pub fn new_standalone(hw: HardwareProfile, initial_hk: ops::HotkeySettings) -> Self {
         Self::new_with_edition(
             AppEdition::TrainerOnly,
@@ -393,6 +438,7 @@ impl LauncherState {
     ) -> Self {
         let standalone_only = edition.is_standalone_only();
         let is_vodka = edition.is_vodka();
+        let is_bogdy = edition.is_bogdy();
         if standalone_only {
             initial_hk.mod_menu_only = true;
         }
@@ -407,7 +453,9 @@ impl LauncherState {
         let path_valid = !standalone_only && initial_dir.is_some();
         let already_installed = !standalone_only
             && initial_dir.as_deref().is_some_and(|d| {
-                if is_vodka {
+                if is_bogdy {
+                    ops::is_m0_installed_bogdy(d)
+                } else if is_vodka {
                     ops::is_m0_installed_vodka(d)
                 } else {
                     ops::is_m0_installed(d)
@@ -417,12 +465,39 @@ impl LauncherState {
             None
         } else {
             initial_dir.as_deref().and_then(|d| {
-                if is_vodka {
+                if is_bogdy {
+                    ops::detect_optiscaler_in_bogdy(d)
+                } else if is_vodka {
                     ops::detect_optiscaler_in_vodka(d)
                 } else {
                     ops::detect_optiscaler_in_larp(d)
                 }
             })
+        };
+        let bogdy_streamline_shield = if is_bogdy {
+            initial_dir
+                .as_deref()
+                .map(|d| ops::load_bogdy_streamline_shield(d, &hw))
+                .unwrap_or(true)
+        } else {
+            true
+        };
+        let bogdy_nvprofile_ok = if is_bogdy && hw.is_nvidia {
+            initial_dir.as_deref().and_then(ops::probe_bogdy_nvprofile_status)
+        } else {
+            None
+        };
+        let bogdy_env_patched = if is_bogdy {
+            initial_dir
+                .as_deref()
+                .is_some_and(ops::is_bogdy_env_amd_nvidia_patched)
+        } else {
+            false
+        };
+        let bogdy_cache_dir = if is_bogdy {
+            ops::resolve_bogdy_cache_dir().display().to_string()
+        } else {
+            String::new()
         };
         let dlss5_ready = !standalone_only
             && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
@@ -475,9 +550,18 @@ impl LauncherState {
             amdnr_launcher_ready,
             amdnr_update_required,
             amd_nr_backend,
+            bogdy_streamline_shield,
+            bogdy_nvprofile_ok,
+            bogdy_env_patched,
+            bogdy_cache_dir,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,
             waypoint_vk: initial_hk.waypoint_vk,
+            open_pad: initial_hk.open_pad,
+            trainer_pad: initial_hk.trainer_pad,
+            waypoint_pad: initial_hk.waypoint_pad,
+            pad_kind: m0_mod_menu::gamepad::ControllerKind::None,
+            pad_capture_hold: 0,
             auto_check_updates: initial_hk.auto_check_updates,
             auto_install_updates: initial_hk.auto_install_updates,
             mod_menu_only: initial_hk.mod_menu_only,
@@ -540,6 +624,36 @@ impl LauncherState {
                 LogSeverity::Success,
                 "M0 Trainer-Only Injector ready — supports Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all GTA VI PC ports!",
             );
+        } else if st.is_bogdy() {
+            if st.path_valid {
+                st.push_log(
+                    LogSeverity::Success,
+                    format!(
+                        "Auto-detected VIctory Bogdy folder: {} (Shader Cache: {})",
+                        st.larp_path_text, st.bogdy_cache_dir
+                    ),
+                );
+                if st.hw.is_nvidia {
+                    let shield_s = if st.bogdy_streamline_shield { "ON (Crash-Safe)" } else { "OFF (Native Streamline)" };
+                    let heap_s = match st.bogdy_nvprofile_ok {
+                        Some(true) => "OK (1024+ MiB)",
+                        Some(false) => "NOT SET (click Fix NV Shader Heap in Settings)",
+                        None => "Unchecked",
+                    };
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "NVIDIA Suite: Streamline Shield={shield_s} | Shader Heap={heap_s} | ENV_AMD.ps1={}",
+                            if st.bogdy_env_patched { "NVIDIA-Tuned" } else { "Stock (click Install to patch)" }
+                        ),
+                    );
+                }
+            } else {
+                st.push_log(
+                    LogSeverity::Warn,
+                    "Select or drag & drop your VIctory Bogdy folder (containing victory-amd.exe or v2.5.0\\) to install M0 NVIDIA Booster.",
+                );
+            }
         } else if st.is_vodka() {
             if st.path_valid {
                 st.push_log(
@@ -583,6 +697,9 @@ impl LauncherState {
             open_vk: self.open_vk,
             trainer_vk: self.trainer_vk,
             waypoint_vk: self.waypoint_vk,
+            open_pad: self.open_pad,
+            trainer_pad: self.trainer_pad,
+            waypoint_pad: self.waypoint_pad,
             auto_check_updates: self.auto_check_updates,
             auto_install_updates: self.auto_install_updates,
             mod_menu_only: self.mod_menu_only,
@@ -768,6 +885,7 @@ impl LauncherState {
                 > 0.002
             || (self.toggle_all_procs_t - if self.show_all_procs { 1.0 } else { 0.0 }).abs() > 0.002
             || self.capturing_slot != 0
+            || self.active_tab == NavTab::Keybinds
             || self.download.active
             || self.copied_log_until.is_some()
             || self.status_banner.is_some()

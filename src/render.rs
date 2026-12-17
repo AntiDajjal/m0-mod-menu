@@ -670,7 +670,7 @@ impl BoostRenderer {
         let ver_w = self.measure_width(FontKind::MonoBold, 11, &ver_txt) + 12;
         let title_max_x = (TAB_SWITCH_X - 8 - ver_w - 6).max(x + 120);
         let mut title_px = 18;
-        for cand in [18, 16, 15] {
+        for cand in [18, 16, 15, 14, 13] {
             title_px = cand;
             if self.measure_width(FontKind::Banner, cand, title_str) <= (title_max_x - (x + 64)) {
                 break;

@@ -929,6 +929,15 @@ fn own_body_hashes_for_lead(lead_idx: usize) -> &'static [u32] {
 }
 
 #[inline]
+fn other_body_hashes_for_lead(lead_idx: usize) -> &'static [u32] {
+    if lead_idx == 0 {
+        &JASON_BODY
+    } else {
+        &LUCIA_BODY
+    }
+}
+
+#[inline]
 fn is_core_body_cat(cat: u32) -> bool {
     matches!(
         cat,
@@ -942,8 +951,19 @@ fn is_own_core_body_item(lead_idx: usize, own_core: &[(u32, (u32, u32))], item: 
         || own_body_hashes_for_lead(lead_idx).contains(&item)
 }
 
-fn collect_missing_core_pieces_by_cat(
+/// Checks which core body/hair categories are missing from `incoming`.
+///
+/// When `strict_own_body` is `true` (used after an un-reverted protagonist swap or when healing
+/// swapped-character contamination), core body categories only count as present if their item hash
+/// belongs to `own_core` or `own_body_hashes_for_lead`.
+/// When `strict_own_body` is `false` (normal unswapped Lucia/Jason gameplay), ANY native core
+/// variant matching `CORE_BODYHEAD_CAT` / `CORE_BODYUPPERS_CAT` / `CORE_BODYLOWERS_CAT` that does
+/// not belong to the opposite protagonist counts as present — preventing false-positive stripping
+/// of valid vanilla GTA VI outfits whose body hashes differ from Story Outfit #1 (`0x2fc0cbac` /
+/// `0x303d6779`).
+fn collect_missing_core_pieces_by_cat_ex(
     lead_idx: usize,
+    strict_own_body: bool,
     own_core: &[(u32, (u32, u32))],
     incoming: &[(Option<u32>, u32)],
 ) -> Vec<(u32, u32)> {
@@ -959,11 +979,13 @@ fn collect_missing_core_pieces_by_cat(
             Some(crate::wardrobe::CAT_MASKS | 0x05e4_7ca6 | 0x119f_1244 | 0xb8f8_d0ae)
         )
     });
+    let incoming_has_bodyhead = incoming.iter().any(|&(c, _)| c == Some(CORE_BODYHEAD_CAT));
     let own_body = own_body_hashes_for_lead(lead_idx);
+    let other_body = other_body_hashes_for_lead(lead_idx);
     let mut missing = Vec::new();
     for &(core_cat, pair) in own_core {
         if core_cat == crate::wardrobe::CAT_HAIR {
-            if has_full_head_cover {
+            if has_full_head_cover || (!strict_own_body && incoming_has_bodyhead) {
                 continue;
             }
             // Keep any hairstyle already present (`CAT_HAIR`) so custom hairstyles are preserved
@@ -976,13 +998,16 @@ fn collect_missing_core_pieces_by_cat(
             }
             continue;
         }
-        // Require the protagonist's *own* core/body hash — never let a foreign NPC's body piece
-        // sharing the same category hash (e.g. Vicki/Mandy's bodyhead/bodyuppers/bodylowers on Lucia)
-        // satisfy the presence check!
+        if !strict_own_body && !is_core_body_cat(core_cat) {
+            continue;
+        }
         let present = if is_core_body_cat(core_cat) {
-            incoming
-                .iter()
-                .any(|&(c, item)| item == pair.0 || (c == Some(core_cat) && own_body.contains(&item)))
+            incoming.iter().any(|&(c, item)| {
+                item == pair.0
+                    || (c == Some(core_cat)
+                        && !other_body.contains(&item)
+                        && (!strict_own_body || own_body.contains(&item)))
+            })
         } else {
             incoming.iter().any(|&(c, item)| {
                 item == pair.0
@@ -996,10 +1021,21 @@ fn collect_missing_core_pieces_by_cat(
     missing
 }
 
-/// Returns `true` when `incoming` contains any core body piece (`bodyhead`/`bodyuppers`/`bodylowers`)
-/// whose item hash does not belong to this protagonist (`lead_idx`).
-fn has_foreign_core_body_pieces(
+#[cfg(test)]
+fn collect_missing_core_pieces_by_cat(
     lead_idx: usize,
+    own_core: &[(u32, (u32, u32))],
+    incoming: &[(Option<u32>, u32)],
+) -> Vec<(u32, u32)> {
+    collect_missing_core_pieces_by_cat_ex(lead_idx, true, own_core, incoming)
+}
+
+/// Returns `true` when `incoming` contains foreign core body pieces (`bodyhead`/`bodyuppers`/`bodylowers`).
+/// When `strict_own_body` is `false` (normal unswapped gameplay), only flags explicit opposite-lead
+/// body hashes so native GTA VI outfits using alternate Jason/Lucia body hashes are never stripped.
+fn has_foreign_core_body_pieces_ex(
+    lead_idx: usize,
+    strict_own_body: bool,
     own_core: &[(u32, (u32, u32))],
     incoming: &[(Option<u32>, u32)],
 ) -> bool {
@@ -1009,9 +1045,71 @@ fn has_foreign_core_body_pieces(
     if incoming.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT)) {
         return false;
     }
+    let other_body = other_body_hashes_for_lead(lead_idx);
     incoming.iter().any(|&(c, item)| {
-        c.is_some_and(is_core_body_cat) && !is_own_core_body_item(lead_idx, own_core, item)
+        c.is_some_and(is_core_body_cat)
+            && (other_body.contains(&item)
+                || (strict_own_body && !is_own_core_body_item(lead_idx, own_core, item)))
     })
+}
+
+#[cfg(test)]
+fn has_foreign_core_body_pieces(
+    lead_idx: usize,
+    own_core: &[(u32, (u32, u32))],
+    incoming: &[(Option<u32>, u32)],
+) -> bool {
+    has_foreign_core_body_pieces_ex(lead_idx, true, own_core, incoming)
+}
+
+/// Returns `true` when an unswapped protagonist repair MUST perform a full `StreamReq24` revert to
+/// `own_look` instead of splicing `own_core` via `compose_patched_look`:
+/// - When `own_look` has not been streamed resident yet (`!own_resident`) — splicing unstreamed
+///   `own_core` leaves head/arms/torso invisible!
+/// - When `stripped_fursuit` left a bare carcass (no core head/torso AND no clothes, or empty).
+/// - When `>= 2` core body slots are missing (e.g., eyes + teeth carcass from Kids Edition save).
+fn should_prefer_clean_own_look_revert(
+    stripped_fursuit: bool,
+    decoded: &[(Option<u32>, u32)],
+    missing_core_len: usize,
+    own_resident: bool,
+) -> bool {
+    if decoded.is_empty() {
+        return true;
+    }
+    if !own_resident && (stripped_fursuit || missing_core_len > 0) {
+        return true;
+    }
+    if missing_core_len >= 2 {
+        return true;
+    }
+    if stripped_fursuit {
+        let has_garment = decoded.iter().any(|&(c, _)| {
+            matches!(
+                c,
+                Some(
+                    crate::wardrobe::CAT_SHIRTS
+                        | crate::wardrobe::CAT_TSHIRTS
+                        | crate::wardrobe::CAT_TANKTOPS
+                        | crate::wardrobe::CAT_SWEATSHIRTS
+                        | crate::wardrobe::CAT_JACKETS
+                        | crate::wardrobe::CAT_HOODIES
+                        | crate::wardrobe::CAT_VESTS
+                        | crate::wardrobe::CAT_DRESS
+                        | crate::wardrobe::CAT_PANTS
+                        | crate::wardrobe::CAT_SHORTS
+                        | crate::wardrobe::CAT_SKIRTS
+                        | crate::wardrobe::CAT_UNDERWEAR_BRA
+                        | crate::wardrobe::CAT_UNDERWEAR_BOTTOM
+                )
+            )
+        });
+        let has_bodyhead = decoded.iter().any(|&(c, _)| c == Some(CORE_BODYHEAD_CAT));
+        if !has_bodyhead && !has_garment {
+            return true;
+        }
+    }
+    false
 }
 
 /// Builds a merged piece list for `compose_patched_look`:
@@ -2627,6 +2725,7 @@ mod win_impl {
         healed_state: AtomicUsize,
         healed_stale: AtomicBool,
         healed_cache: Mutex<Vec<HealedLookCache>>,
+        own_stream_loaded: AtomicBool,
         own_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
         swapped_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
         protected_headgear: Mutex<Vec<(u32, u32, u32)>>,
@@ -2663,6 +2762,7 @@ mod win_impl {
                 healed_state: AtomicUsize::new(0),
                 healed_stale: AtomicBool::new(false),
                 healed_cache: Mutex::new(Vec::new()),
+                own_stream_loaded: AtomicBool::new(false),
                 own_core_cache: Mutex::new(None),
                 swapped_core_cache: Mutex::new(None),
                 protected_headgear: Mutex::new(Vec::new()),
@@ -3767,13 +3867,24 @@ mod win_impl {
 
                 if pend.is_revert {
                     let own = self.own_look.load(Acquire);
+                    if own >= 0x1_0000 {
+                        let _ = ask_files_boot(self.number.load(Acquire) as u32, own);
+                    }
                     reset_repeat_guard();
                     let taken = own >= 0x1_0000 && self.dress_player(own, "default", true);
                     if taken || pend.ticks_left <= 1 {
                         if taken {
+                            self.own_stream_loaded.store(true, Release);
                             SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
                             SWAPPED[self.index].store(false, Relaxed);
                             LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
+                            if let Ok(mut hc) = self.healed_cache.lock() {
+                                hc.clear();
+                            }
+                            if let Ok(mut sc) = self.swapped_core_cache.lock() {
+                                *sc = None;
+                            }
+                            crate::invalidate_live_outfits_cache();
                         }
                         if let Ok(mut st) = self.stream.lock() {
                             let mut opt = Some(pend.req);
@@ -3992,6 +4103,26 @@ mod win_impl {
             all_taken
         }
 
+        fn is_own_look_resident(&self, own: usize) -> bool {
+            if own < 0x1_0000 || BASE.load(Relaxed) == 0 {
+                return false;
+            }
+            if !self.own_stream_loaded.load(Acquire) {
+                return false;
+            }
+            let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+            let record = unsafe { record_of_fn(own as *const u8) } as usize;
+            record >= 0x1_0000
+                && mem_u8(record + OUTFIT_RECORD_LOD_OFF).is_some_and(|lod| (lod & 0x03) == 0x03 || lod >= 0x03)
+        }
+
+        fn request_clean_own_revert(&self) {
+            LAST_UI_EDIT_MS.store(0, Relaxed);
+            LAST_LIVE_APPLY_MS.store(0, Relaxed);
+            PENDING_DEBOUNCE.store(false, Relaxed);
+            FORCE_REAPPLY[self.index].store(true, Relaxed);
+        }
+
         fn take_off(&self) {
             self.skin_retry.store(0, Relaxed);
             self.skin_worn.store(false, Release);
@@ -4004,19 +4135,25 @@ mod win_impl {
             self.look.store(0, Release);
             self.status.store(NOT_YET, Release);
             reset_repeat_guard();
-            // Retire any in-flight swap stream cleanly before reverting.
-            if let Ok(mut st) = self.stream.lock()
-                && let Some(old_pend) = st.pending.take()
-            {
-                let mut opt = Some(old_pend.req);
-                retire_stream_req_later(&mut st, &mut opt);
+            // Keep an already-running `StreamReq24` revert alive so rapid repeated Reset All Mods
+            // clicks don't abort in-flight `own_look` asset streaming mid-load!
+            if let Ok(mut st) = self.stream.lock() {
+                if st.pending.as_ref().is_some_and(|p| p.is_revert) {
+                    return;
+                }
+                if let Some(old_pend) = st.pending.take() {
+                    let mut opt = Some(old_pend.req);
+                    retire_stream_req_later(&mut st, &mut opt);
+                }
             }
             let own = self.own_look.load(Acquire);
             if !self.known() || own == 0 {
                 return;
             }
-            let taken = self.dress_player(own, "default", true);
-            if taken {
+            let protag_num = self.number.load(Acquire) as u32;
+            let _ = ask_files_boot(protag_num, own);
+            let resident = self.is_own_look_resident(own);
+            if resident && self.dress_player(own, "default", true) {
                 SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
                 SWAPPED[self.index].store(false, Relaxed);
                 LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
@@ -4036,11 +4173,11 @@ mod win_impl {
                 crate::invalidate_live_outfits_cache();
                 return;
             }
-            // Own default look was evicted from cache: stream it asynchronously via `StreamReq24`
-            // and retire `active_req` cleanly after it lands (zero invisible gap!).
+            // Own default look is not yet streamed resident (`rec_lod <= 0x01` or evicted): stream it
+            // asynchronously via `StreamReq24` BEFORE calling `DRESS`, keeping `active_req` alive
+            // until `is_stream_req_loaded` succeeds so meshes/faces NEVER vanish!
             let mut own12 = [0u8; 12];
             if mem_bytes(own, &mut own12) {
-                let protag_num = self.number.load(Acquire) as u32;
                 let req = enqueue_stream_req(protag_num, own12);
                 if let Ok(mut st) = self.stream.lock() {
                     st.pending = Some(PendingSwapStream {
@@ -4124,11 +4261,6 @@ mod win_impl {
                     if !core.iter().any(|&(_, p)| p.0 == piece.0) {
                         core.push((cat, piece));
                     }
-                } else if !lead_own_body.is_empty()
-                    && lead_own_body.contains(&piece.0)
-                    && !core.iter().any(|&(_, p)| p.0 == piece.0)
-                {
-                    core.push((cat_opt.unwrap_or(piece.0), piece));
                 }
             }
             if !core.is_empty()
@@ -4454,18 +4586,45 @@ mod win_impl {
                     &raw_decoded,
                 );
                 if stripped_fursuit && work_pieces.is_empty() {
-                    return Some(own);
+                    if self.is_own_look_resident(own as usize) {
+                        return Some(own);
+                    }
+                    self.request_clean_own_revert();
+                    return None;
                 }
                 let has_resolved_cats = decoded.iter().any(|(c, _)| c.is_some());
                 let own_core = self.own_core_pieces(own);
                 let missing_core = if !work_pieces.is_empty() && !own_core.is_empty() {
-                    collect_missing_core_pieces_by_cat(self.index, &own_core, &decoded)
+                    collect_missing_core_pieces_by_cat_ex(
+                        self.index,
+                        was_swapped,
+                        &own_core,
+                        &decoded,
+                    )
                 } else {
                     Vec::new()
                 };
                 let has_foreign_core = !work_pieces.is_empty()
                     && has_resolved_cats
-                    && has_foreign_core_body_pieces(self.index, &own_core, &decoded);
+                    && has_foreign_core_body_pieces_ex(
+                        self.index,
+                        was_swapped,
+                        &own_core,
+                        &decoded,
+                    );
+                let own_resident = self.is_own_look_resident(own as usize);
+                if should_prefer_clean_own_look_revert(
+                    stripped_fursuit,
+                    &decoded,
+                    missing_core.len(),
+                    own_resident,
+                ) {
+                    if own_resident {
+                        return Some(own);
+                    }
+                    self.request_clean_own_revert();
+                    return None;
+                }
 
                 let incoming_cats: Vec<Option<u32>> = decoded.iter().map(|&(c, _)| c).collect();
                 let tracked_head = if shield_on && !m0_bypass {
@@ -4514,7 +4673,11 @@ mod win_impl {
                         return Some(slot as u64);
                     }
                     if stripped_fursuit {
-                        return Some(own);
+                        if own_resident {
+                            return Some(own);
+                        }
+                        self.request_clean_own_revert();
+                        return None;
                     }
                     if !restored_head.is_empty() {
                         schedule_headgear_restore(self.index);
@@ -5200,6 +5363,7 @@ mod win_impl {
             }
             // Composed base skin & heal composer states expire across sessions — mark stale so
             // handles are released cleanly and re-allocated for this session.
+            lead.own_stream_loaded.store(false, Release);
             lead.skin_made.store(false, Relaxed);
             lead.skin_stale.store(true, Relaxed);
             lead.healed_stale.store(true, Relaxed);
@@ -5332,16 +5496,32 @@ mod win_impl {
                         &raw_decoded,
                     );
                     let own_core = lead.own_core_pieces(own);
+                    let was_swapped = swapped(i);
                     let has_cats = decoded.iter().any(|(c, _)| c.is_some());
                     let missing_core = if !own_core.is_empty() {
-                        collect_missing_core_pieces_by_cat(i, &own_core, &decoded)
+                        collect_missing_core_pieces_by_cat_ex(i, was_swapped, &own_core, &decoded)
                     } else {
                         Vec::new()
                     };
-                    let has_foreign_core =
-                        has_cats && has_foreign_core_body_pieces(i, &own_core, &decoded);
+                    let has_foreign_core = has_cats
+                        && has_foreign_core_body_pieces_ex(i, was_swapped, &own_core, &decoded);
+                    let own_resident = lead.is_own_look_resident(own as usize);
                     let mut healed_in_place = false;
-                    if (!missing_core.is_empty() || has_foreign_core || stripped_fursuit)
+                    if should_prefer_clean_own_look_revert(
+                        stripped_fursuit,
+                        &decoded,
+                        missing_core.len(),
+                        own_resident,
+                    ) {
+                        log_line(&format!(
+                            "auto-repair: restoring {} native outfit cleanly via StreamReq24 (stripped={}, missing={})",
+                            lead.name,
+                            stripped_fursuit,
+                            missing_core.len(),
+                        ));
+                        lead.request_clean_own_revert();
+                        healed_in_place = true;
+                    } else if (!missing_core.is_empty() || has_foreign_core || stripped_fursuit)
                         && !work_pieces.is_empty()
                     {
                         let in_id = u32::from_le_bytes([h12[0], h12[1], h12[2], h12[3]]);
@@ -5364,7 +5544,7 @@ mod win_impl {
                             healed_in_place = true;
                         }
                     } else if stripped_fursuit {
-                        FORCE_REAPPLY[i].store(true, Relaxed);
+                        lead.request_clean_own_revert();
                         healed_in_place = true;
                     }
                     if !healed_in_place {
@@ -5372,7 +5552,8 @@ mod win_impl {
                             i == 0 && (lucias_body(&work_pieces) || part_of_hers(&work_pieces));
                         let jason_bodiless = i == 1
                             && (!missing_core.is_empty()
-                                || (!jasons_body(&work_pieces)
+                                || (was_swapped
+                                    && !jasons_body(&work_pieces)
                                     && look_pieces(own).is_some_and(|whole| {
                                         let held = whole
                                             .iter()
@@ -5382,7 +5563,7 @@ mod win_impl {
                                     })));
                         let (needs_revert, _) = should_auto_repair_cold_save_outfit(
                             i,
-                            swapped(i),
+                            was_swapped,
                             true,
                             true,
                             lucia_ok,
@@ -5393,7 +5574,7 @@ mod win_impl {
                                 "auto-repair: detected corrupted/faceless {} save outfit — restoring full native body",
                                 lead.name
                             ));
-                            FORCE_REAPPLY[i].store(true, Relaxed);
+                            lead.request_clean_own_revert();
                         }
                     }
                 }
@@ -5825,7 +6006,12 @@ mod win_impl {
                             look_ptr = alloc_immutable_look_slot(&b12);
                         }
                         if look_ptr >= 0x1_0000 {
-                            let _ = lead.dress_player(look_ptr, "fursuit revert", false);
+                            let _ = ask_files_boot(lead.number.load(Acquire) as u32, look_ptr);
+                            if lead.is_own_look_resident(look_ptr) {
+                                let _ = lead.dress_player(look_ptr, "fursuit revert", false);
+                            } else {
+                                lead.request_clean_own_revert();
+                            }
                         }
                         break;
                     }
@@ -6601,6 +6787,72 @@ mod tests {
             filter_residual_fursuit_pieces(true, &[], &lioness_save_pieces, &lioness_save_decoded);
         assert!(!stripped_allow);
         assert_eq!(kept_p.len(), 3);
+
+        // 7. Healthy unswapped Jason/Lucia outfits with alternate native body hashes must NEVER
+        //    be falsely stripped/replaced (`strict_own_body=false`), AND bare eyes+teeth carcasses
+        //    or unstreamed `own_look` repairs must revert cleanly via `StreamReq24` instead of
+        //    splicing unstreamed `own_core` onto an invisible ped!
+        let jason_own_core = [
+            (CORE_BODYHEAD_CAT, (0x1111_0001, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0x1111_0002, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0x1111_0003, 0x0000_0001)),
+        ];
+        let jason_shirt_outfit = [
+            (Some(CORE_BODYHEAD_CAT), 0x8888_0001u32),
+            (Some(CORE_BODYUPPERS_CAT), 0x8888_0002u32),
+            (Some(CORE_BODYLOWERS_CAT), 0x8888_0003u32),
+            (Some(crate::wardrobe::CAT_TSHIRTS), 0x9999_0010u32),
+            (Some(crate::wardrobe::CAT_PANTS), 0x9999_0011u32),
+        ];
+        assert!(
+            collect_missing_core_pieces_by_cat_ex(1, false, &jason_own_core, &jason_shirt_outfit)
+                .is_empty()
+        );
+        assert!(!has_foreign_core_body_pieces_ex(
+            1,
+            false,
+            &jason_own_core,
+            &jason_shirt_outfit
+        ));
+        // Opposite-lead contamination (`LUCIA_BODY` item on Jason) is STILL caught even when unswapped!
+        let jason_with_lucia_head = [
+            (Some(CORE_BODYHEAD_CAT), LUCIA_BODY[0]),
+            (Some(CORE_BODYUPPERS_CAT), 0x8888_0002u32),
+            (Some(CORE_BODYLOWERS_CAT), 0x8888_0003u32),
+        ];
+        assert!(has_foreign_core_body_pieces_ex(
+            1,
+            false,
+            &jason_own_core,
+            &jason_with_lucia_head
+        ));
+        assert!(!collect_missing_core_pieces_by_cat_ex(
+            1,
+            false,
+            &jason_own_core,
+            &jason_with_lucia_head
+        )
+        .is_empty());
+
+        let eyes_teeth_carcass = [(None, 0xaaaa_1111u32), (None, 0xaaaa_2222u32)];
+        assert!(should_prefer_clean_own_look_revert(
+            true,
+            &eyes_teeth_carcass,
+            3,
+            true
+        ));
+        assert!(should_prefer_clean_own_look_revert(
+            false,
+            &jason_shirt_outfit,
+            1,
+            false
+        ));
+        assert!(!should_prefer_clean_own_look_revert(
+            true,
+            &jason_shirt_outfit,
+            0,
+            true
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

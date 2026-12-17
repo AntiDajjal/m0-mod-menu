@@ -22,6 +22,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=m0_setup.rc");
     println!("cargo:rerun-if-changed=m0_vodka.rc");
+    println!("cargo:rerun-if-changed=m0_bogdy.rc");
     println!("cargo:rerun-if-changed=m0_standalone.rc");
     println!("cargo:rerun-if-changed=m0_setup.manifest");
     println!("cargo:rerun-if-changed=../assets/m0_icon.ico");
@@ -74,6 +75,7 @@ fn main() {
         for (bin_name, rc_file, res_file) in [
             ("M0-Mod-Menu-Larp", "m0_setup.rc", "m0_setup.res"),
             ("M0-Vodka-Booster", "m0_vodka.rc", "m0_vodka.res"),
+            ("VIctory-Bogdy-nvidia-Launcher", "m0_bogdy.rc", "m0_bogdy.res"),
             ("M0-Trainer-Only", "m0_standalone.rc", "m0_standalone.res"),
         ] {
             let rc_path = manifest_dir.join(rc_file);

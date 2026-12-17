@@ -601,27 +601,102 @@ fn downscale_rgba_to_premul_bgra(
     out
 }
 
-/// Locates the GTA VI game root folder containing `data\ttdb\ui\ttdb_ui.ttpf`.
-/// Universal discovery order (zero hardcoded user paths):
-/// 1. `LARP_GAME_DIR` environment variable
-/// 2. `Larp\game-dir.txt` (UTF-8, BOM stripped — official Larp game directory pointer)
-/// 3. `Larp\options.ini` (`game_dir` / `game_root` / `package` / `game`)
-/// 4. Parent directory of `Larp\` (`Larp\..`) and `Larp\` itself
-pub fn resolve_game_root() -> Option<PathBuf> {
-    let mut cands = Vec::new();
-    if let Ok(env_dir) = std::env::var("LARP_GAME_DIR") {
-        let trimmed = env_dir.trim().trim_matches('"');
-        if !trimmed.is_empty() {
-            cands.push(PathBuf::from(trimmed));
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            '"' => return Some(out),
+            c => out.push(c),
         }
     }
+    None
+}
+
+fn looks_like_game_root(dir: &Path) -> bool {
+    dir.join("data")
+        .join("ttdb")
+        .join("ui")
+        .join("ttdb_ui.ttpf")
+        .is_file()
+}
+
+/// Locates the GTA VI game root folder containing `data\ttdb\ui\ttdb_ui.ttpf`.
+/// Universal discovery order across ALL GTA VI PC ports (zero hardcoded user paths):
+/// 1. Port environment variables (`BOGDY_GAME_DIR`, `LARP_GAME_DIR`, `VODKA_GAME_DIR`,
+///    `VICTORY_GAME_DIR`, `DARNER_GAME_DIR`)
+/// 2. Current process command-line arguments pointing to `game_scarlett_master.exe` or a game dir
+/// 3. `Larp\game-dir.txt` & `Larp\options.ini` (`game_dir` / `game_root` / `package` / `game`)
+/// 4. `%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` (`game_dir`) and
+///    `%APPDATA%\app.skuza.vodka\launcher-config.json` (`gameDir`)
+/// 5. Port root parents (`<port>\..`, `<port>\..\..`) and `<port>` itself
+pub fn resolve_game_root() -> Option<PathBuf> {
+    let mut cands: Vec<PathBuf> = Vec::new();
+    let mut push_cand = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !cands.iter().any(|e| e == &p) {
+            cands.push(p);
+        }
+    };
+
+    for env_key in [
+        "BOGDY_GAME_DIR",
+        "LARP_GAME_DIR",
+        "VODKA_GAME_DIR",
+        "VICTORY_GAME_DIR",
+        "DARNER_GAME_DIR",
+    ] {
+        if let Ok(env_dir) = std::env::var(env_key) {
+            let trimmed = env_dir.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                push_cand(PathBuf::from(trimmed));
+            }
+        }
+    }
+
+    // Command-line argument inspection (e.g., `victory-amd.exe run "D:\GTA VI\game_scarlett_master.exe"`
+    // or `vodka.exe --game-dir ...`): works on EVERY GTA VI PC port regardless of folder layout!
+    for arg in std::env::args_os().skip(1) {
+        let s = arg.to_string_lossy();
+        let clean = s.trim().trim_matches('"');
+        if clean.is_empty() || clean.starts_with('-') {
+            continue;
+        }
+        let p = PathBuf::from(clean);
+        if p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("game_scarlett_master.exe"))
+        {
+            if let Some(parent) = p.parent() {
+                push_cand(parent.to_path_buf());
+            }
+        } else if looks_like_game_root(&p) {
+            push_cand(p);
+        }
+    }
+
     let larp_root = config::resolve_larp_root();
     let game_dir_txt = larp_root.join("game-dir.txt");
     if let Ok(txt) = std::fs::read_to_string(&game_dir_txt) {
         for line in txt.lines() {
             let clean = line.trim_start_matches('\u{FEFF}').trim().trim_matches('"');
             if !clean.is_empty() && !clean.starts_with('#') && !clean.starts_with(';') {
-                cands.push(PathBuf::from(clean));
+                push_cand(PathBuf::from(clean));
                 break;
             }
         }
@@ -634,28 +709,48 @@ pub fn resolve_game_root() -> Option<PathBuf> {
                 if matches!(kl.as_str(), "game_dir" | "game_root" | "package" | "game") {
                     let p = PathBuf::from(v.trim().trim_matches('"'));
                     if p.is_dir() {
-                        cands.push(p);
+                        push_cand(p);
                     }
                 }
             }
         }
     }
-    if let Some(p) = larp_root.parent() {
-        cands.push(p.to_path_buf());
-    }
-    cands.push(larp_root);
 
-    for c in cands {
-        if c.join("data")
-            .join("ttdb")
-            .join("ui")
-            .join("ttdb_ui.ttpf")
-            .is_file()
+    // VIctory Bogdy launcher config (`%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` -> `game_dir`)
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let bogdy_cfg = PathBuf::from(local)
+            .join("VIctoryBogdy")
+            .join("launcher")
+            .join("config.json");
+        if let Ok(txt) = std::fs::read_to_string(&bogdy_cfg)
+            && let Some(dir) = extract_json_string_field(&txt, "game_dir")
+            && !dir.trim().is_empty()
         {
-            return Some(c);
+            push_cand(PathBuf::from(dir.trim()));
         }
     }
-    None
+    // VODKA launcher config (`%APPDATA%\app.skuza.vodka\launcher-config.json` -> `gameDir`)
+    if let Some(roaming) = std::env::var_os("APPDATA") {
+        let vodka_cfg = PathBuf::from(roaming)
+            .join("app.skuza.vodka")
+            .join("launcher-config.json");
+        if let Ok(txt) = std::fs::read_to_string(&vodka_cfg)
+            && let Some(dir) = extract_json_string_field(&txt, "gameDir")
+            && !dir.trim().is_empty()
+        {
+            push_cand(PathBuf::from(dir.trim()));
+        }
+    }
+
+    if let Some(p) = larp_root.parent() {
+        push_cand(p.to_path_buf());
+        if let Some(gp) = p.parent() {
+            push_cand(gp.to_path_buf());
+        }
+    }
+    push_cand(larp_root);
+
+    cands.into_iter().find(|c| looks_like_game_root(c))
 }
 
 fn cache_file_path() -> PathBuf {
@@ -1412,6 +1507,9 @@ fn ensure_index_loaded(st: &mut PreviewStore) {
     }
     st.ready = true;
     let Some(root) = resolve_game_root() else {
+        config::append_boost_log(
+            "[Preview] Could not locate data\\ttdb\\ui\\ttdb_ui.ttpf (set BOGDY_GAME_DIR / LARP_GAME_DIR for 2D showroom cards)",
+        );
         return;
     };
     let ttpf_path = root
@@ -1420,6 +1518,10 @@ fn ensure_index_loaded(st: &mut PreviewStore) {
         .join("ui")
         .join("ttdb_ui.ttpf");
     let Some(ttpf) = TtpfIndex::open(&ttpf_path) else {
+        config::append_boost_log(&format!(
+            "[Preview] Failed to parse {}",
+            ttpf_path.display()
+        ));
         return;
     };
     let bc_tables = bcpack::Tables::builtin().ok();
@@ -1432,6 +1534,13 @@ fn ensure_index_loaded(st: &mut PreviewStore) {
     } else {
         anml_map.len()
     };
+    config::append_boost_log(&format!(
+        "[Preview] Live 2D catalog ready from {} (vehicles={}, weapons={}, animals={})",
+        root.display(),
+        st.mapped_veh_count,
+        st.mapped_wpn_count,
+        st.mapped_anml_count
+    ));
     st.ttpf = Some(ttpf);
     st.bc_tables = bc_tables;
     st.veh_map = maps.veh_map;
@@ -1729,6 +1838,20 @@ fn decode_key_sync(key: PreviewKey) -> Option<Arc<VehThumb>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_bogdy_and_vodka_json_game_dir_paths() {
+        let bogdy = r#"{ "game_dir": "D:\\GTA VI v1.0.2.1", "ray_tracing": false }"#;
+        assert_eq!(
+            extract_json_string_field(bogdy, "game_dir").as_deref(),
+            Some(r"D:\GTA VI v1.0.2.1")
+        );
+        let vodka = r#"{ "gameDir": "D:\\GTA VI v1.0.2.1" }"#;
+        assert_eq!(
+            extract_json_string_field(vodka, "gameDir").as_deref(),
+            Some(r"D:\GTA VI v1.0.2.1")
+        );
+    }
 
     #[test]
     fn murmur3_and_joaat_match_rage9_known_vehicle_and_weapon_keys() {

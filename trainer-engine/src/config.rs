@@ -27,6 +27,28 @@ pub fn resolve_stuff_dir() -> PathBuf {
     PathBuf::from("M0ModMenu").join("trainer")
 }
 
+/// Shared cross-port persistent personal garage directory (`%LOCALAPPDATA%\M0ModMenu\garage\`).
+/// Survives game restarts, port upgrades (`v2.5.0` -> `v2.6.0`), switching between VIctory Bogdy /
+/// VODKA / Larp / Trainer-Only, and standalone cache cleanups!
+pub fn resolve_shared_garage_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| PathBuf::from(base).join("M0ModMenu").join("garage"))
+}
+
+/// Legacy Trainer-Only standalone trainer folder (`%LOCALAPPDATA%\M0ModMenu\standalone\trainer\`),
+/// checked during garage migration so previously registered rides carry over automatically.
+pub fn resolve_standalone_trainer_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(|base| {
+            PathBuf::from(base)
+                .join("M0ModMenu")
+                .join("standalone")
+                .join("trainer")
+        })
+}
+
 /// Minimal stub satisfying `trainer.rs`'s unused theme helpers without pulling Menyoo UI config.
 #[derive(Clone, Debug, Default)]
 pub struct MenyooConfig {

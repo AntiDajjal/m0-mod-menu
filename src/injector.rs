@@ -43,6 +43,8 @@ pub fn is_launcher_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
     lower.contains("launcher")
         || lower.starts_with("m0-vodka-booster")
+        || lower.starts_with("m0-victorybogdy")
+        || lower.starts_with("m0-bogdy")
         || lower.starts_with("m0-mod-menu-larp")
         || lower.starts_with("m0-mod-menu-setup")
         || lower.starts_with("m0-trainer-only")
@@ -61,9 +63,19 @@ pub fn is_vodka_exe_name(exe_name: &str) -> bool {
     lower.contains("vodka") && !is_launcher_exe_name(&lower)
 }
 
+/// Returns `true` when the executable is VIctory Bogdy's runtime (`victory-amd.exe`, etc.).
+pub fn is_bogdy_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    !is_launcher_exe_name(&lower)
+        && (lower.starts_with("victory-amd")
+            || lower.starts_with("victory-bogdy")
+            || lower.contains("bogdy"))
+}
+
 pub fn is_larp_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
-    !is_launcher_exe_name(&lower) && (lower.contains("larp") || lower.contains("vodka"))
+    !is_launcher_exe_name(&lower)
+        && (lower.contains("larp") || lower.contains("vodka") || is_bogdy_exe_name(&lower))
 }
 
 pub fn is_vodka_process() -> bool {
@@ -73,9 +85,28 @@ pub fn is_vodka_process() -> bool {
         .is_some_and(|n| is_vodka_exe_name(&n))
 }
 
+pub fn is_bogdy_process() -> bool {
+    if is_launcher_process() {
+        return false;
+    }
+    if std::env::var_os("BOGDY_GAME_DIR").is_some()
+        || std::env::var_os("BOGDY_DATA_DIR").is_some()
+        || std::env::var_os("BOGDY_CACHE_DIR").is_some()
+    {
+        return true;
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| is_bogdy_exe_name(&n))
+}
+
 pub fn is_larp_process() -> bool {
     if is_launcher_process() {
         return false;
+    }
+    if is_bogdy_process() {
+        return true;
     }
     if std::env::var_os("LARP_GAME_DIR").is_some()
         || std::env::var_os("LARP_DATA_DIR").is_some()
@@ -88,6 +119,143 @@ pub fn is_larp_process() -> bool {
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
         .is_some_and(|n| is_larp_exe_name(&n))
+}
+
+/// Keys owned by VIctory Bogdy's launcher / `ENV_AMD.ps1` / M0 Direct Play.
+/// Preserved when already supplied in the environment so cache/data/game/shield paths are never clobbered.
+const BOGDY_LAUNCHER_MANAGED_KEYS: &[&str] = &[
+    "BOGDY_GAME_DIR",
+    "BOGDY_DATA_DIR",
+    "BOGDY_CACHE_DIR",
+    "BOGDY_DLSS_PATH",
+    "BOGDY_FSR_PATH",
+    "BOGDY_XESS_PATH",
+    "BOGDY_STREAMLINE_DIR",
+    "BOGDY_SHADER_REPLACE",
+    "BOGDY_MODS_DIR",
+    "BOGDY_MNK_BINDINGS",
+    "BOGDY_GPU_VENDOR",
+    "BOGDY_RT",
+    "BOGDY_RESOLUTION",
+    "BOGDY_ULTRAWIDE",
+    "BOGDY_HDR",
+    "BOGDY_UPSCALER_SCALE_DEFAULT",
+    "BOGDY_FRAME_GENERATION_DEFAULT",
+    "BOGDY_FRAME_GENERATOR_START",
+    "BOGDY_PROMPTS",
+];
+
+fn is_bogdy_launcher_managed_key(key: &str) -> bool {
+    BOGDY_LAUNCHER_MANAGED_KEYS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(key))
+}
+
+/// Translates a Larp/VODKA `LARP_*` switch key/value into VIctory Bogdy's verified `BOGDY_*`
+/// environment key (matching `scripts\engine-switches.txt` in VIctory Bogdy V2.5.0).
+/// Returns `None` for Larp-only switches that `victory-amd.exe` does not read.
+pub fn larp_key_to_bogdy_key(
+    larp_key: &str,
+    val: &str,
+    streamline_shield: bool,
+) -> Option<(&'static str, String)> {
+    match larp_key {
+        "LARP_PIPELINE_WAIT_MS" => Some(("BOGDY_PIPELINE_WAIT_MS", val.to_owned())),
+        "LARP_KEEP_DRAWN_PIPELINES" => Some(("BOGDY_KEEP_DRAWN_PIPELINES", val.to_owned())),
+        "LARP_KEEP_WORLD_LOAD" => Some(("BOGDY_KEEP_WORLD_LOAD", val.to_owned())),
+        "LARP_KEEP_GRAPHICS_PIPELINES" => Some(("BOGDY_KEEP_GRAPHICS_PIPELINES", val.to_owned())),
+        "LARP_QUAD_PREWARM" => Some(("BOGDY_QUAD_PREWARM", val.to_owned())),
+        "LARP_RESIDENCY_PRIORITY" => Some(("BOGDY_RESIDENCY_PRIORITY", val.to_owned())),
+        "LARP_RESIDENCY_ALIAS_POOL" => Some(("BOGDY_RESIDENCY_ALIAS_POOL", val.to_owned())),
+        "LARP_WAIT_SPIN_US" => Some(("BOGDY_WAIT_SPIN_US", val.to_owned())),
+        "LARP_WEATHER_FIX" => Some(("BOGDY_WEATHER_FIX", val.to_owned())),
+        "LARP_PRELOAD_THREADS" => Some(("BOGDY_PRELOAD_THREADS", val.to_owned())),
+        "LARP_PIPELINE_HOLD_PRIORITY" => Some(("BOGDY_PIPELINE_HOLD_PRIORITY", val.to_owned())),
+        "LARP_SUBRENDER_WORKERS" => Some(("BOGDY_SUBRENDER_WORKERS", val.to_owned())),
+        "LARP_CORES" => Some(("BOGDY_CORES", val.to_owned())),
+        "LARP_DSTORAGE_STAGING_MB" => Some(("BOGDY_DSTORAGE_STAGING_MB", val.to_owned())),
+        "LARP_DSTORAGE_WORKERS" => Some(("BOGDY_DSTORAGE_WORKERS", val.to_owned())),
+        "LARP_DSTORAGE_CACHE_GB" => Some(("BOGDY_DSTORAGE_CACHE_GB", val.to_owned())),
+        "LARP_DSTORAGE_PRIORITY" => Some(("BOGDY_DSTORAGE_PRIORITY", val.to_owned())),
+        "LARP_INFLATE_CACHE_MB" => Some(("BOGDY_INFLATE_CACHE_MB", val.to_owned())),
+        "LARP_DSP_REVERB" => {
+            if matches!(val.trim(), "0" | "off" | "false") {
+                Some(("BOGDY_REVERB_BYPASS", "1".into()))
+            } else {
+                None
+            }
+        }
+        "LARP_ALIAS_SHARE" => Some(("BOGDY_ALIAS_SHARE", val.to_owned())),
+        "LARP_KEPT_MIPS_MB" => Some(("BOGDY_KEPT_MIPS_MB", val.to_owned())),
+        "LARP_RT_POSITIONS_MB" => Some(("BOGDY_RT_POSITIONS_MB", val.to_owned())),
+        "LARP_ONE_QUEUE" => Some(("BOGDY_ONE_QUEUE", val.to_owned())),
+        "LARP_RT_WHOLE" => Some(("BOGDY_RT_WHOLE", val.to_owned())),
+        "LARP_DLSS_PRESET" => Some(("BOGDY_DLSS_PRESET", val.to_owned())),
+        "LARP_HOST_FLOAT" => Some(("BOGDY_HOST_FLOAT", val.to_owned())),
+        "LARP_CVV" => Some(("BOGDY_CVV", val.to_owned())),
+        "LARP_REFLEX" => Some(("BOGDY_REFLEX", val.to_owned())),
+        "LARP_MFG_UNLOCKER" => (!streamline_shield)
+            .then(|| ("BOGDY_MFG_UNLOCKER", val.to_owned())),
+        "LARP_REFLEX2" | "LARP_LATEWARP" => (!streamline_shield)
+            .then(|| ("BOGDY_FRAME_WARP", val.to_owned())),
+        "LARP_FRAME_WARP_ORBIT" => (!streamline_shield)
+            .then(|| ("BOGDY_FRAME_WARP_ORBIT", val.to_owned())),
+        "LARP_FRAME_WARP_PITCH" => (!streamline_shield)
+            .then(|| ("BOGDY_FRAME_WARP_PITCH", val.to_owned())),
+        "LARP_UPSCALER" => Some(("BOGDY_UPSCALER", val.to_owned())),
+        "LARP_FRAME_GENERATOR" => {
+            if streamline_shield && val.eq_ignore_ascii_case("dlss") {
+                Some(("BOGDY_FRAME_GENERATOR", "fsr".into()))
+            } else {
+                Some(("BOGDY_FRAME_GENERATOR", val.to_owned()))
+            }
+        }
+        "LARP_TEXTURE_AT_CACHE" => Some(("BOGDY_TEXTURE_AT_CACHE", val.to_owned())),
+        "LARP_DISPLAY_MODE" => Some(("BOGDY_DISPLAY_MODE", val.to_owned())),
+        "LARP_BORDERLESS_COMPOSED" => Some(("BOGDY_BORDERLESS_COMPOSED", val.to_owned())),
+        "LARP_BORDERLESS_EXACT" => Some(("BOGDY_BORDERLESS_EXACT", val.to_owned())),
+        "LARP_NO_TEARING" => Some(("BOGDY_NO_TEARING", val.to_owned())),
+        "LARP_STRETCH" => Some(("BOGDY_BORDERLESS_STRETCH", val.to_owned())),
+        "LARP_HDR" => Some(("BOGDY_HDR", val.to_owned())),
+        "LARP_PROMPTS" => Some(("BOGDY_PROMPTS", val.to_owned())),
+        "LARP_FG_PACE_MADE" => Some(("BOGDY_FG_PACE_MADE", val.to_owned())),
+        "LARP_DS_TRIGGERS" => Some(("BOGDY_DS_TRIGGERS", val.to_owned())),
+        "LARP_PERF_OVERLAY" => Some(("BOGDY_PERF_OVERLAY", val.to_owned())),
+        "LARP_HIDE_PIPELINE_BANNER" => Some(("BOGDY_HIDE_PIPELINE_BANNER", val.to_owned())),
+        "LARP_VSYNC" => Some(("BOGDY_VSYNC", val.to_owned())),
+        "LARP_ASYNC_COMPUTE" => Some(("BOGDY_ASYNC_COMPUTE", val.to_owned())),
+        "LARP_FILLED_LEVELS" => Some(("BOGDY_FILLED_LEVELS", val.to_owned())),
+        "LARP_RT_FAST_TRACE" => Some(("BOGDY_RT_FAST_TRACE", val.to_owned())),
+        "LARP_DEFER_LISTS" => Some(("BOGDY_DEFER_LISTS", val.to_owned())),
+        "LARP_SEND_AS_PREPARED" => Some(("BOGDY_SEND_AS_PREPARED", val.to_owned())),
+        "LARP_THIN_THREADS" => Some(("BOGDY_THIN_THREADS", val.to_owned())),
+        "LARP_DRIVER_CACHE_TRIM" => Some(("BOGDY_DRIVER_CACHE_TRIM", val.to_owned())),
+        "LARP_OPT_FEED_UNLOCKED" => Some(("BOGDY_OPT_FEED_UNLOCKED", val.to_owned())),
+        "LARP_WAIT_PIPELINES" => Some(("BOGDY_WAIT_PIPELINES", val.to_owned())),
+        "LARP_PIPELINE_WORKERS" => Some(("BOGDY_PIPELINE_WORKERS", val.to_owned())),
+        "LARP_IN_WORLD_PIPELINE_WORKERS" => {
+            Some(("BOGDY_IN_WORLD_PIPELINE_WORKERS", val.to_owned()))
+        }
+        "LARP_DLSS_INT8" => Some(("BOGDY_DLSS_INT8", val.to_owned())),
+        "LARP_STREAMLINE_DIR" => (!streamline_shield)
+            .then(|| ("BOGDY_STREAMLINE_DIR", val.to_owned())),
+        "LARP_DLSS_PATH" => Some(("BOGDY_DLSS_PATH", val.to_owned())),
+        "LARP_RESOLUTION" => Some(("BOGDY_RESOLUTION", val.to_owned())),
+        _ => None,
+    }
+}
+
+/// Resolves the empty Streamline crash-shield directory for a VIctory Bogdy root.
+/// Prefers `<parent>\no-streamline` (e.g. `D:\VIctoryBogdy\no-streamline`) if present,
+/// otherwise `<bogdy_root>\M0ModMenu\no-streamline`.
+pub fn resolve_bogdy_no_streamline_dir(bogdy_root: &Path) -> PathBuf {
+    if let Some(parent) = bogdy_root.parent() {
+        let shared = parent.join("no-streamline");
+        if shared.is_dir() {
+            return shared;
+        }
+    }
+    bogdy_root.join("M0ModMenu").join("no-streamline")
 }
 
 /// Keys owned by `vodka-launcher.exe` (`MANAGED_LARP_ENV_KEYS`). M0 preserves values already
@@ -156,6 +324,21 @@ pub fn resolve_options_ini_path() -> PathBuf {
 }
 
 pub fn resolve_larp_settings_ini_path() -> PathBuf {
+    if is_bogdy_process() {
+        if let Ok(data) = std::env::var("BOGDY_DATA_DIR") {
+            let t = data.trim();
+            if !t.is_empty() {
+                return PathBuf::from(t).join("7952987A").join("settings.ini");
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(local)
+                .join("VIctoryBogdy")
+                .join("data")
+                .join("7952987A")
+                .join("settings.ini");
+        }
+    }
     if let Ok(data) = std::env::var("LARP_DATA_DIR") {
         let t = data.trim();
         if !t.is_empty() {
@@ -311,13 +494,15 @@ fn refresh_fg_cache() -> (bool, Option<u32>, Option<String>) {
 /// OFF in Larp's F10 menu unlocks M0's built-in DLSS 5 Frame Gen immediately (never shadowed by
 /// a stale `f10_picture_target` in `M0Config.ini`).
 pub fn live_framegen_state() -> LarpFgLiveState {
-    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATION") {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() {
-            return match parse_larp_fg_value(trimmed) {
-                Some(m) => LarpFgLiveState::Active(m),
-                None => LarpFgLiveState::ExplicitlyOff,
-            };
+    for env_key in ["BOGDY_FRAME_GENERATION", "LARP_FRAME_GENERATION"] {
+        if let Ok(env_val) = std::env::var(env_key) {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() {
+                return match parse_larp_fg_value(trimmed) {
+                    Some(m) => LarpFgLiveState::Active(m),
+                    None => LarpFgLiveState::ExplicitlyOff,
+                };
+            }
         }
     }
     let (exists, mult, _) = refresh_fg_cache();
@@ -341,10 +526,12 @@ pub fn active_framegen_multiplier() -> Option<u32> {
 }
 
 pub fn active_frame_generator_name() -> Option<String> {
-    if let Ok(env_val) = std::env::var("LARP_FRAME_GENERATOR") {
-        let trimmed = env_val.trim();
-        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
-            return Some(trimmed.to_ascii_uppercase());
+    for env_key in ["BOGDY_FRAME_GENERATOR", "LARP_FRAME_GENERATOR"] {
+        if let Ok(env_val) = std::env::var(env_key) {
+            let trimmed = env_val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("default") {
+                return Some(trimmed.to_ascii_uppercase());
+            }
         }
     }
     refresh_fg_cache().2
@@ -386,12 +573,17 @@ pub fn set_larp_f10_framegen_off_at(path: &Path) -> Result<String, String> {
     let mut out = lines.join("\n");
     out.push('\n');
     atomic_write_text(path, &out).map_err(|e| format!("write settings.ini failed: {e}"))?;
-    let had_env = std::env::var("LARP_FRAME_GENERATION")
-        .ok()
-        .as_deref()
-        .and_then(parse_larp_fg_value)
-        .is_some();
+    let had_env = ["BOGDY_FRAME_GENERATION", "LARP_FRAME_GENERATION"]
+        .into_iter()
+        .any(|k| {
+            std::env::var(k)
+                .ok()
+                .as_deref()
+                .and_then(parse_larp_fg_value)
+                .is_some()
+        });
     remove_env_var("LARP_FRAME_GENERATION");
+    remove_env_var("BOGDY_FRAME_GENERATION");
     invalidate_fg_cache();
     Ok(if had_env {
         "Larp F10 Frame Gen set OFF — DLSS 5 FG unlocked (also press F10 -> Frame Generation -> Off if live!)".into()
@@ -413,20 +605,33 @@ pub fn enforce_live_dlss5_fg_exclusion(cfg: &BoostConfig, hw: &HardwareProfile) 
     if !is_larp_process() || !hw.is_nvidia {
         return;
     }
+    let bogdy = is_bogdy_process();
     if std::env::var("LARP_FRAME_GENERATION").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
         remove_env_var("LARP_FRAME_GENERATION");
         invalidate_fg_cache();
     }
+    if std::env::var("BOGDY_FRAME_GENERATION").is_ok_and(|v| v.eq_ignore_ascii_case("off")) {
+        remove_env_var("BOGDY_FRAME_GENERATION");
+        invalidate_fg_cache();
+    }
     if cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2 {
-        set_env_var("LARP_REFLEX", "0");
-        set_env_var("LARP_REFLEX_SLEEP", "0");
-        set_env_var("LARP_MFG_UNLOCKER", "0");
+        if bogdy {
+            set_env_var("BOGDY_REFLEX", "0");
+            set_env_var("BOGDY_MFG_UNLOCKER", "0");
+        } else {
+            set_env_var("LARP_REFLEX", "0");
+            set_env_var("LARP_REFLEX_SLEEP", "0");
+            set_env_var("LARP_MFG_UNLOCKER", "0");
+        }
         invalidate_fg_cache();
-    } else if cfg.reflex_mode != ReflexMode::Off
-        && std::env::var("LARP_REFLEX").is_ok_and(|v| v == "0")
-    {
-        remove_env_var("LARP_REFLEX");
-        invalidate_fg_cache();
+    } else if cfg.reflex_mode != ReflexMode::Off {
+        if bogdy && std::env::var("BOGDY_REFLEX").is_ok_and(|v| v == "0") {
+            remove_env_var("BOGDY_REFLEX");
+            invalidate_fg_cache();
+        } else if !bogdy && std::env::var("LARP_REFLEX").is_ok_and(|v| v == "0") {
+            remove_env_var("LARP_REFLEX");
+            invalidate_fg_cache();
+        }
     }
 }
 
@@ -824,7 +1029,14 @@ impl PhaseABootFlags {
 }
 
 fn scrub_false_positive_debug_vars_with(mut on_scrub: impl FnMut(&str)) {
-    for k in ["LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"] {
+    for k in [
+        "LARP_D3D12_DEBUG",
+        "LARP_D3D12_GBV",
+        "LARP_D3D12_DRED",
+        "BOGDY_D3D12_DEBUG",
+        "BOGDY_D3D12_GBV",
+        "BOGDY_D3D12_DRED",
+    ] {
         if let Ok(val) = std::env::var(k) {
             let trimmed = val.trim().to_ascii_lowercase();
             if matches!(
@@ -849,6 +1061,7 @@ pub fn scrub_false_positive_debug_vars(rep: &mut InjectionReport) {
 fn apply_phase_a_flags_env(
     flags: PhaseABootFlags,
     vodka: bool,
+    bogdy: bool,
     mut on_set: impl FnMut(&str, &str),
 ) {
     if !flags.inject_enabled {
@@ -864,6 +1077,55 @@ fn apply_phase_a_flags_env(
             on_set(k, v);
         }
     };
+
+    if bogdy {
+        if flags.hdr_enabled {
+            set_early("BOGDY_HDR", "1");
+        } else {
+            remove_env_var("BOGDY_HDR");
+        }
+        set_early("BOGDY_DISPLAY_MODE", flags.display_mode.env_val());
+        if std::env::var_os("BOGDY_SWAPCHAIN_WINDOW").is_none() {
+            set_early("BOGDY_SWAPCHAIN_WINDOW", "0");
+        }
+        if flags.stretch_aspect {
+            set_early("BOGDY_BORDERLESS_STRETCH", "1");
+        } else {
+            remove_env_var("BOGDY_BORDERLESS_STRETCH");
+        }
+        match flags.borderless_flip {
+            crate::config::BorderlessFlipMode::Auto => {
+                remove_env_var("BOGDY_BORDERLESS_COMPOSED");
+                remove_env_var("BOGDY_BORDERLESS_EXACT");
+            }
+            crate::config::BorderlessFlipMode::ComposedDsc => {
+                remove_env_var("BOGDY_BORDERLESS_EXACT");
+                set_early("BOGDY_BORDERLESS_COMPOSED", "1");
+            }
+            crate::config::BorderlessFlipMode::ExactVrr => {
+                remove_env_var("BOGDY_BORDERLESS_COMPOSED");
+                set_early("BOGDY_BORDERLESS_EXACT", "1");
+            }
+        }
+        if std::env::var_os("BOGDY_NO_TEARING").is_none() && flags.no_tearing {
+            set_early("BOGDY_NO_TEARING", "1");
+        }
+        if flags.prompts_mode != crate::config::PromptsModeOpt::Auto {
+            set_early("BOGDY_PROMPTS", flags.prompts_mode.env_val());
+        }
+        if let Some(cores) = flags.cores_mode {
+            set_early("BOGDY_CORES", cores.env_val());
+        }
+        if std::env::var_os("BOGDY_DS_TRIGGERS").is_none() {
+            set_early("BOGDY_DS_TRIGGERS", if flags.ds_triggers { "1" } else { "0" });
+        }
+        if flags.dsp_reverb_bypass {
+            set_early("BOGDY_REVERB_BYPASS", "1");
+        } else {
+            remove_env_var("BOGDY_REVERB_BYPASS");
+        }
+        return;
+    }
 
     if flags.hdr_enabled {
         set_early("LARP_HDR", "1");
@@ -925,6 +1187,7 @@ pub fn apply_phase_a_boot_display_vars(cfg: &BoostConfig, rep: &mut InjectionRep
     apply_phase_a_flags_env(
         PhaseABootFlags::from_config(cfg),
         is_vodka_process(),
+        is_bogdy_process(),
         |k, v| rep.injected.push((k.to_owned(), v.to_owned())),
     );
 }
@@ -965,7 +1228,7 @@ pub fn apply_phase_a_loader_safe_in_dll_attach(dll_dir: Option<&Path>) {
         return;
     }
     scrub_false_positive_debug_vars_with(|_| {});
-    apply_phase_a_flags_env(flags, is_vodka_process(), |_, _| {});
+    apply_phase_a_flags_env(flags, is_vodka_process(), is_bogdy_process(), |_, _| {});
 }
 
 /// Phase A: runs on the very first DXGI call in `larp.exe` (before `CreateDXGIFactory` executes).
@@ -1049,6 +1312,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         }
     }
     let vodka = is_vodka_process();
+    let bogdy = is_bogdy_process();
     // Auto-clean any duplicate keys or misplaced [picture] keep_graphics_pipelines in settings.ini
     // before Larp reads it (zero disk writes when already clean!).
     let settings_path = resolve_larp_settings_ini_path();
@@ -1056,7 +1320,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         && cleaned > 0
     {
         crate::config::append_boost_log(&format!(
-            "[M0 Mod Menu] Cleaned {cleaned} duplicate/misplaced line(s) in Larp F10 settings.ini"
+            "[M0 Mod Menu] Cleaned {cleaned} duplicate/misplaced line(s) in F10 settings.ini"
         ));
     }
     if vodka && hw.is_amd {
@@ -1254,36 +1518,68 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     }
 
     let mut plan = build_switch_plan(cfg, hw);
-    if vodka {
-        apply_vodka_switch_plan_adjustments(&mut plan, cfg, hw);
-    }
-    for (k, v) in plan {
-        let existing = std::env::var(k).ok();
-        if vodka && is_vodka_launcher_managed_key(k) {
-            let force_reflex2_override = reflex2_on
-                && (matches!(k, "LARP_VSYNC" | "LARP_STREAMLINE_DIR" | "LARP_NO_TEARING")
-                    || (k == "LARP_MFG_UNLOCKER" && !cfg.reflex2_allow_fg));
-            let force_dlss5_fg_override = (dlss5_fg_active
-                || (hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg()))
-                && k == "LARP_MFG_UNLOCKER";
-            if !((hw.is_amd || cfg.dlss5_enabled) && k == "LARP_ASYNC_COMPUTE")
-                && !force_reflex2_override
-                && !force_dlss5_fg_override
-                && let Some(ref cur) = existing
-                && !cur.trim().is_empty()
-            {
-                rep.preserved_existing.push((k.to_owned(), cur.clone()));
-                continue;
+    if bogdy {
+        let bogdy_plan =
+            apply_bogdy_nvidia_switch_plan_adjustments_at(&plan, cfg, hw, &resolve_larp_root());
+        for (k, v) in bogdy_plan {
+            let existing = std::env::var(k).ok();
+            if is_bogdy_launcher_managed_key(k) {
+                let force_shield = hw.is_nvidia
+                    && cfg.bogdy_streamline_shield
+                    && k == "BOGDY_STREAMLINE_DIR"
+                    && existing
+                        .as_deref()
+                        .is_none_or(|cur| !cur.to_ascii_lowercase().contains("no-streamline"));
+                if !force_shield
+                    && let Some(ref cur) = existing
+                    && !cur.trim().is_empty()
+                {
+                    rep.preserved_existing.push((k.to_owned(), cur.clone()));
+                    continue;
+                }
+            }
+            let should_write = existing
+                .as_deref()
+                .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(&v));
+            if should_write {
+                set_env_var(k, &v);
+                rep.injected.push((k.to_owned(), v));
+            } else if let Some(cur) = existing {
+                rep.preserved_existing.push((k.to_owned(), cur));
             }
         }
-        let should_write = existing
-            .as_deref()
-            .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(&v));
-        if should_write {
-            set_env_var(k, &v);
-            rep.injected.push((k.to_owned(), v));
-        } else if let Some(cur) = existing {
-            rep.preserved_existing.push((k.to_owned(), cur));
+    } else {
+        if vodka {
+            apply_vodka_switch_plan_adjustments(&mut plan, cfg, hw);
+        }
+        for (k, v) in plan {
+            let existing = std::env::var(k).ok();
+            if vodka && is_vodka_launcher_managed_key(k) {
+                let force_reflex2_override = reflex2_on
+                    && (matches!(k, "LARP_VSYNC" | "LARP_STREAMLINE_DIR" | "LARP_NO_TEARING")
+                        || (k == "LARP_MFG_UNLOCKER" && !cfg.reflex2_allow_fg));
+                let force_dlss5_fg_override = (dlss5_fg_active
+                    || (hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg()))
+                    && k == "LARP_MFG_UNLOCKER";
+                if !((hw.is_amd || cfg.dlss5_enabled) && k == "LARP_ASYNC_COMPUTE")
+                    && !force_reflex2_override
+                    && !force_dlss5_fg_override
+                    && let Some(ref cur) = existing
+                    && !cur.trim().is_empty()
+                {
+                    rep.preserved_existing.push((k.to_owned(), cur.clone()));
+                    continue;
+                }
+            }
+            let should_write = existing
+                .as_deref()
+                .is_none_or(|cur| !cur.trim().eq_ignore_ascii_case(&v));
+            if should_write {
+                set_env_var(k, &v);
+                rep.injected.push((k.to_owned(), v));
+            } else if let Some(cur) = existing {
+                rep.preserved_existing.push((k.to_owned(), cur));
+            }
         }
     }
 
@@ -1313,25 +1609,39 @@ pub fn detect_env_traps(hw: &HardwareProfile) -> Vec<String> {
             .is_some_and(|s| s.trim().eq_ignore_ascii_case(v))
     };
 
-    if std::env::var("LARP_PIPELINE_WAIT_MS")
+    let wait_key = if is_bogdy_process() {
+        "BOGDY_PIPELINE_WAIT_MS"
+    } else {
+        "LARP_PIPELINE_WAIT_MS"
+    };
+    if std::env::var(wait_key)
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(0)
         == 0
     {
-        warnings.push(
-            "TIP: LARP_PIPELINE_WAIT_MS=0 — set to 3-4ms to eliminate late-shader driving hitches!"
-                .into(),
-        );
+        warnings.push(format!(
+            "TIP: {wait_key}=0 — set to 3-4ms to eliminate late-shader driving hitches!"
+        ));
     }
     if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
         warnings.push(
             "TRAP: LARP_D3D12_DEBUG is set — D3D12 debug layer cuts FPS by 30-60%!".into(),
         );
     }
+    if std::env::var_os("BOGDY_D3D12_DEBUG").is_some() {
+        warnings.push(
+            "TRAP: BOGDY_D3D12_DEBUG is set — D3D12 debug layer cuts FPS by 30-60%!".into(),
+        );
+    }
     if std::env::var_os("LARP_D3D12_GBV").is_some() {
         warnings.push(
             "TRAP: LARP_D3D12_GBV is set — GPU-Based Validation severely slows shaders!".into(),
+        );
+    }
+    if std::env::var_os("BOGDY_D3D12_GBV").is_some() {
+        warnings.push(
+            "TRAP: BOGDY_D3D12_GBV is set — GPU-Based Validation severely slows shaders!".into(),
         );
     }
     if std::env::var_os("LARP_EXPOSURE").is_some() || std::env::var_os("LARP_LANGUAGE").is_some() {
@@ -1730,8 +2040,12 @@ pub fn audit_live_switches_for(hw: &HardwareProfile) -> Vec<SwitchAuditRow> {
     rows.extend([
         check("LARP_PRELOAD_THREADS", "Preload Shader Workers", "any"),
         check("LARP_SUBRENDER_WORKERS", "Subrender Rec Threads", "any"),
+        check("LARP_THIN_THREADS", "Thin Translator Threads", "any"),
+        check("LARP_DEFER_LISTS", "Deferred Command Lists", "any"),
         check("LARP_CORES", "CPU Core Placement", "any"),
         check("LARP_DSTORAGE_STAGING_MB", "DirectStorage Staging", "*"),
+        check("LARP_DSTORAGE_PRIORITY", "DirectStorage Thread Prio", "any"),
+        check("LARP_INFLATE_CACHE_MB", "Zlib Inflate Cache (MB)", "any"),
         check("LARP_DSTORAGE_CACHE_GB", "DirectStorage Cache Cap", "any"),
         check("LARP_XMA_PRIORITY", "XMA Audio Priority", "2"),
         check("LARP_AUDIO_LOCK", "Audio Heap RAM Lock", "1"),
@@ -1769,7 +2083,8 @@ pub fn cached_nv_heap_status() -> NvHeapStatus {
         })
 }
 
-/// Queries `larp.exe nv-profile` once on a background thread (never blocks `Present()`).
+/// Queries `larp.exe nv-profile` (or `victory-amd.exe nvprofile` on VIctory Bogdy) once on a
+/// background thread (never blocks `Present()`).
 pub fn spawn_nv_heap_probe(is_nvidia: bool) {
     if !is_nvidia {
         if let Ok(mut g) = NV_HEAP_CACHE.get_or_init(|| Mutex::new(None)).lock() {
@@ -1783,8 +2098,50 @@ pub fn spawn_nv_heap_probe(is_nvidia: bool) {
     let _ = std::thread::Builder::new()
         .name("m0-nvprobe".into())
         .spawn(|| {
-            let larp_exe = resolve_bin_dir().join("larp.exe");
-            let status = if !larp_exe.is_file() {
+            let bin_dir = resolve_bin_dir();
+            let bogdy_exe = bin_dir.join("victory-amd.exe");
+            let larp_exe = bin_dir.join("larp.exe");
+            let status = if bogdy_exe.is_file() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    match std::process::Command::new(&bogdy_exe)
+                        .arg("nvprofile")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    {
+                        Ok(out) => {
+                            let code = out.status.code().unwrap_or(-1);
+                            if code == 0 || code == 3 {
+                                NvHeapStatus {
+                                    label: "1024+ MiB (Bogdy Profile OK)".into(),
+                                    ok: true,
+                                }
+                            } else if code == 2 {
+                                NvHeapStatus {
+                                    label: "Not Set (RUN FIX!)".into(),
+                                    ok: false,
+                                }
+                            } else {
+                                NvHeapStatus {
+                                    label: "Checked".into(),
+                                    ok: true,
+                                }
+                            }
+                        }
+                        Err(_) => NvHeapStatus {
+                            label: "Unavailable".into(),
+                            ok: true,
+                        },
+                    }
+                }
+                #[cfg(not(windows))]
+                NvHeapStatus {
+                    label: "N/A".into(),
+                    ok: true,
+                }
+            } else if !larp_exe.is_file() {
                 NvHeapStatus {
                     label: "larp.exe not found".into(),
                     ok: true,
@@ -1843,7 +2200,70 @@ pub fn spawn_nv_heap_probe(is_nvidia: bool) {
 }
 
 pub fn launch_nvidia_heap_fix() -> Result<String, String> {
-    let fix_cmd = resolve_larp_root().join("fix-nvidia-heap.cmd");
+    let root = resolve_larp_root();
+    if is_bogdy_process() || root.join("victory-amd.exe").is_file() {
+        let bogdy_exe = root.join("victory-amd.exe");
+        let cmd_candidates = [
+            root.join("Fix-NVIDIA-Profile-RunAsAdmin.cmd"),
+            root.parent()
+                .map(|p| p.join("Fix-NVIDIA-Profile-RunAsAdmin.cmd"))
+                .unwrap_or_default(),
+        ];
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            if let Some(fix_cmd) = cmd_candidates.into_iter().find(|p| p.is_file()) {
+                let dir = fix_cmd.parent().unwrap_or(&root);
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &format!(
+                            "Start-Process -FilePath '{}' -WorkingDirectory '{}' -Verb RunAs",
+                            fix_cmd.display().to_string().replace('\'', "''"),
+                            dir.display().to_string().replace('\'', "''")
+                        ),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+                    .map_err(|e| format!("Failed to elevate Fix-NVIDIA-Profile-RunAsAdmin.cmd: {e}"))?;
+                return Ok(
+                    "Opened elevated NVIDIA Shader Heap fix for victory-amd.exe (accept UAC prompt)!".into()
+                );
+            }
+            if bogdy_exe.is_file() {
+                std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-Command",
+                        &format!(
+                            "Start-Process -FilePath '{}' -ArgumentList 'nvprofile' -WorkingDirectory '{}' -Verb RunAs",
+                            bogdy_exe.display().to_string().replace('\'', "''"),
+                            root.display().to_string().replace('\'', "''")
+                        ),
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NEW_CONSOLE)
+                    .spawn()
+                    .map_err(|e| format!("Failed to elevate victory-amd.exe nvprofile: {e}"))?;
+                return Ok(
+                    "Launched elevated victory-amd.exe nvprofile (accept UAC prompt to set NVIDIA shader heap)!".into()
+                );
+            }
+        }
+    }
+    let fix_cmd = root.join("fix-nvidia-heap.cmd");
     if !fix_cmd.is_file() {
         return Err(format!("fix-nvidia-heap.cmd not found at {}", fix_cmd.display()));
     }
@@ -1854,7 +2274,7 @@ pub fn launch_nvidia_heap_fix() -> Result<String, String> {
         const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
         std::process::Command::new("cmd.exe")
             .args(["/C", &fix_cmd.to_string_lossy()])
-            .current_dir(resolve_larp_root())
+            .current_dir(&root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3242,10 +3662,13 @@ impl NvidiaDlssRuntimeStatus {
     }
 }
 
-/// Resolves the canonical Streamline staging directory for either Larp (`<Larp>\bin\streamline`)
-/// or VODKA (`<Vodka>\streamline`).
+/// Resolves the canonical Streamline staging directory for Larp (`<Larp>\bin\streamline`),
+/// VODKA (`<Vodka>\streamline`), or VIctory Bogdy (`<Bogdy>\streamline`).
 pub fn resolve_streamline_dir_for_root(root: &Path) -> PathBuf {
-    if root.join("vodka.exe").is_file() || root.join("vodka-launcher.exe").is_file() {
+    if root.join("vodka.exe").is_file()
+        || root.join("vodka-launcher.exe").is_file()
+        || root.join("victory-amd.exe").is_file()
+    {
         root.join("streamline")
     } else {
         root.join("bin").join("streamline")
@@ -3333,7 +3756,12 @@ pub fn detect_host_latewarp_support(root: &Path) -> bool {
 pub fn detect_nvidia_dlss_runtime(larp_root: &Path) -> NvidiaDlssRuntimeStatus {
     let bin = larp_root.join("bin");
     let mut dirs = Vec::with_capacity(8);
-    for env_key in ["LARP_DLSS_PATH", "LARP_STREAMLINE_DIR"] {
+    for env_key in [
+        "BOGDY_DLSS_PATH",
+        "BOGDY_STREAMLINE_DIR",
+        "LARP_DLSS_PATH",
+        "LARP_STREAMLINE_DIR",
+    ] {
         if let Ok(env_p) = std::env::var(env_key) {
             let t = env_p.trim();
             if !t.is_empty() {
@@ -3804,26 +4232,106 @@ pub fn resolve_vodka_resolution_from_launcher_config(vodka_root: &Path) -> Optio
     }
 }
 
+/// Detects whether a VODKA installation includes v0.7.6+ scheduler & DirectStorage inflate
+/// fixes (priority inheritance in `thin.rs`/`pipeline::make` removing the <=12T `LARP_DEFER_LISTS=0`
+/// stall workaround, plus `LARP_THIN_THREADS`, `LARP_INFLATE_CACHE_MB`, and `LARP_DSTORAGE_PRIORITY`).
+pub fn vodka_has_v076_scheduler(vodka_root: &Path) -> bool {
+    for dir in [Some(vodka_root), vodka_root.parent()].into_iter().flatten() {
+        let cl = dir.join("CHANGELOG.md");
+        if let Ok(txt) = std::fs::read_to_string(&cl) {
+            if txt.contains("## 0.7.6")
+                || txt.contains("## 0.7.7")
+                || txt.contains("## 0.7.8")
+                || txt.contains("## 0.7.9")
+                || txt.contains("## 0.8.")
+                || txt.contains("LARP_THIN_STREAM_YIELD")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Computes VODKA CPU scheduler & DirectStorage inflate env switches shared between `dxgi.dll`
+/// Phase B (`apply_vodka_switch_plan_adjustments_at`) and Direct Play (`vodka_direct_launch_env`).
+pub fn vodka_v076_scheduler_tuning(
+    hw: &HardwareProfile,
+    dstorage_thread_priority_low: bool,
+    has_v076_scheduler: bool,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    if has_v076_scheduler {
+        if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
+            // VODKA v0.7.6+ fixed 6C/12T priority starvation so deferred lists boost driving FPS cleanly.
+            out.push(("LARP_DEFER_LISTS", "1".into()));
+        } else if hw.logical_cpus > 12 {
+            out.push(("LARP_SEND_AS_PREPARED", "1".into()));
+        }
+        // Align thin translator count to physical cores on 8-16T non-hybrid CPUs (e.g. 6 on 5600X).
+        if !hw.is_intel_hybrid_cpu && (8..=16).contains(&hw.logical_cpus) {
+            let phys = (hw.logical_cpus / 2).clamp(4, 8);
+            out.push(("LARP_THIN_THREADS", phys.to_string()));
+        }
+        let inflate_mb = if hw.total_ram_mb >= 56_000 {
+            Some("1024")
+        } else if hw.total_ram_mb >= 28_000 {
+            Some("512")
+        } else if hw.total_ram_mb >= 20_000 {
+            Some("256")
+        } else if hw.total_ram_mb >= 14_000 {
+            Some("128")
+        } else {
+            None
+        };
+        if let Some(mb) = inflate_mb {
+            out.push(("LARP_INFLATE_CACHE_MB", mb.into()));
+        }
+        if !dstorage_thread_priority_low && hw.total_ram_mb >= 20_000 {
+            out.push(("LARP_DSTORAGE_PRIORITY", "match".into()));
+        }
+    } else if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
+        out.push(("LARP_OPT_FEED_UNLOCKED", "0".into()));
+        out.push(("LARP_DEFER_LISTS", "0".into()));
+    } else if hw.logical_cpus > 12 {
+        out.push(("LARP_SEND_AS_PREPARED", "1".into()));
+    }
+    if hw.total_ram_mb >= 28_000 {
+        out.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
+    }
+    out
+}
+
 /// Applies VODKA-specific env adjustments, DLSS/Streamline/resolution paths, CPU contention caps,
-/// and caps `LARP_RT_POSITIONS_MB` when DLSS 5 is active on GPUs <= 18 GiB.
+/// VODKA v0.7.6+ thin-scheduler/inflate optimizations, and caps `LARP_RT_POSITIONS_MB` when DLSS 5
+/// is active on GPUs <= 18 GiB.
 pub fn apply_vodka_switch_plan_adjustments(
     plan: &mut Vec<(&'static str, String)>,
     cfg: &BoostConfig,
     hw: &HardwareProfile,
 ) {
     let vodka_root = resolve_larp_root();
+    apply_vodka_switch_plan_adjustments_at(plan, cfg, hw, &vodka_root);
+}
+
+pub fn apply_vodka_switch_plan_adjustments_at(
+    plan: &mut Vec<(&'static str, String)>,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+    vodka_root: &Path,
+) {
     if hw.is_nvidia {
         plan.push(("LARP_RT_FAST_TRACE", "1".into()));
         if std::env::var_os("LARP_DLSS_PATH").is_none()
             && !plan.iter().any(|(k, _)| *k == "LARP_DLSS_PATH")
-            && let Some(dlss_dir) = resolve_vodka_dlss_dir(&vodka_root)
+            && let Some(dlss_dir) = resolve_vodka_dlss_dir(vodka_root)
         {
             plan.push(("LARP_DLSS_PATH", dlss_dir.to_string_lossy().into_owned()));
         }
         if std::env::var_os("LARP_STREAMLINE_DIR").is_none()
             && !plan.iter().any(|(k, _)| *k == "LARP_STREAMLINE_DIR")
         {
-            let sl_dir = resolve_streamline_dir_for_root(&vodka_root);
+            let sl_dir = resolve_streamline_dir_for_root(vodka_root);
             if sl_dir.join("sl.interposer.dll").is_file() {
                 plan.push((
                     "LARP_STREAMLINE_DIR",
@@ -3835,7 +4343,7 @@ pub fn apply_vodka_switch_plan_adjustments(
     if std::env::var_os("LARP_RESOLUTION").is_none()
         && !plan.iter().any(|(k, _)| *k == "LARP_RESOLUTION")
     {
-        let res = resolve_vodka_resolution_from_launcher_config(&vodka_root).or_else(|| {
+        let res = resolve_vodka_resolution_from_launcher_config(vodka_root).or_else(|| {
             (hw.display_w >= 1280 && hw.display_h >= 720)
                 .then(|| format!("{}x{}", hw.display_w, hw.display_h))
         });
@@ -3843,14 +4351,11 @@ pub fn apply_vodka_switch_plan_adjustments(
             plan.push(("LARP_RESOLUTION", r));
         }
     }
-    if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
-        plan.push(("LARP_OPT_FEED_UNLOCKED", "0".into()));
-        plan.push(("LARP_DEFER_LISTS", "0".into()));
-    } else if hw.logical_cpus > 12 {
-        plan.push(("LARP_SEND_AS_PREPARED", "1".into()));
-    }
-    if hw.total_ram_mb >= 28_000 {
-        plan.push(("LARP_DRIVER_CACHE_TRIM", "0".into()));
+    let has_v076 = vodka_has_v076_scheduler(vodka_root);
+    for (k, v) in vodka_v076_scheduler_tuning(hw, cfg.dstorage_thread_priority < 0, has_v076) {
+        if std::env::var_os(k).is_none() && !plan.iter().any(|(pk, _)| *pk == k) {
+            plan.push((k, v));
+        }
     }
     if hw.vram_mb >= 10_500 && !(cfg.dlss5_enabled && hw.vram_mb <= 18_432) {
         plan.push(("LARP_FILLED_LEVELS", "1".into()));
@@ -3928,6 +4433,301 @@ pub fn apply_vodka_switch_plan_adjustments(
         plan.push(("LARP_REFLEX_SLEEP", "0".into()));
         plan.push(("LARP_MFG_UNLOCKER", "0".into()));
     }
+}
+
+/// Builds VIctory Bogdy V2.5.0's NVIDIA-oriented `BOGDY_*` switch plan from M0's base
+/// `LARP_*` plan (`build_switch_plan`) + hardware profile:
+/// - Translates every valid `LARP_*` key to its verified `BOGDY_*` counterpart from `engine-switches.txt`.
+/// - Enforces `BOGDY_GPU_VENDOR=NVIDIA` and `BOGDY_SWAPCHAIN_WINDOW=0` (1:1 borderless swapchain).
+/// - Applies the **NVIDIA Streamline Crash Shield** (`BOGDY_STREAMLINE_DIR=<no-streamline>`) when
+///   `cfg.bogdy_streamline_shield` is ON so `sl.dlss_g.dll` never crashes `nvwgf2umx.dll` on RTX 50
+///   drivers while keeping native NGX DLSS (`dlss\nvngx_dlss.dll`, Preset M), NVAPI Reflex, and
+///   clean FSR 2x Frame Generation (`BOGDY_FSR_FG_PROXY=0`, `BOGDY_FSR_FG_PACING_TUNING=1`) intact.
+/// - Enables proven V2.5.0 CPU/streaming/NVIDIA memory switches skipped by upstream `ENV_AMD.ps1`
+///   (`BOGDY_NV_DLSSG_RELEASE_WHEN_OFF`, `BOGDY_NV_RESIDENCY_PRIORITY`, `BOGDY_DSTORAGE_STAGING_MB=256`,
+///   `BOGDY_DSTORAGE_PRIORITY=above`, `BOGDY_DSTORAGE_YIELD_MS=4`, `BOGDY_THIN_BOOST=highest`,
+///   `BOGDY_THIN_REWRITE_BOOST=1`, `BOGDY_OPT_VIEW_MIRROR=1`, `BOGDY_OPT_RELEASE_HELD=1`,
+///   `BOGDY_FEED_QUEUES=1`, `BOGDY_CORE_THREADS=main`, `BOGDY_COLD_SKIP=1`, `BOGDY_SUBRENDER_WORKERS`).
+pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
+    base_plan: &[(&'static str, String)],
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+    bogdy_root: &Path,
+) -> Vec<(&'static str, String)> {
+    let shield_on = hw.is_nvidia && cfg.bogdy_streamline_shield;
+    let mut out: Vec<(&'static str, String)> = Vec::with_capacity(base_plan.len() + 24);
+    fn upsert(out: &mut Vec<(&'static str, String)>, k: &'static str, v: String) {
+        if let Some(slot) = out.iter_mut().find(|(ek, _)| *ek == k) {
+            slot.1 = v;
+        } else {
+            out.push((k, v));
+        }
+    }
+
+    for (lk, lv) in base_plan {
+        if let Some((bk, bv)) = larp_key_to_bogdy_key(lk, lv, shield_on) {
+            upsert(&mut out, bk, bv);
+        }
+    }
+
+    if hw.is_nvidia {
+        upsert(&mut out, "BOGDY_GPU_VENDOR", "NVIDIA".into());
+        upsert(&mut out, "BOGDY_RT_FAST_TRACE", "1".into());
+        upsert(&mut out, "BOGDY_NV_DLSSG_RELEASE_WHEN_OFF", "1".into());
+        upsert(&mut out, "BOGDY_NV_RESIDENCY_PRIORITY", "1".into());
+        if !out.iter().any(|(k, _)| *k == "BOGDY_DLSS_PRESET") {
+            let preset = cfg.dlss_preset.env_val_opt().unwrap_or("M");
+            upsert(&mut out, "BOGDY_DLSS_PRESET", preset.to_owned());
+        }
+        if let Some(dlss_dir) = resolve_vodka_dlss_dir(bogdy_root) {
+            upsert(&mut out, "BOGDY_DLSS_PATH", dlss_dir.to_string_lossy().into_owned());
+        }
+        if shield_on {
+            let no_sl = resolve_bogdy_no_streamline_dir(bogdy_root);
+            let _ = std::fs::create_dir_all(&no_sl);
+            upsert(&mut out, "BOGDY_STREAMLINE_DIR", no_sl.to_string_lossy().into_owned());
+        } else {
+            let sl_dir = resolve_streamline_dir_for_root(bogdy_root);
+            if sl_dir.join("sl.interposer.dll").is_file() {
+                upsert(&mut out, "BOGDY_STREAMLINE_DIR", sl_dir.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    // Lock 1:1 picture-sized swapchain instead of window client area mismatch
+    upsert(&mut out, "BOGDY_SWAPCHAIN_WINDOW", "0".into());
+
+    // Proven VIctory Bogdy V2.5.0 streaming, hitch, and CPU overhead tuning (no AMD wave switches!)
+    upsert(&mut out, "BOGDY_DSTORAGE_STAGING_MB", "256".into());
+    upsert(&mut out, "BOGDY_DSTORAGE_PRIORITY", "above".into());
+    upsert(&mut out, "BOGDY_DSTORAGE_YIELD_MS", "4".into());
+    upsert(&mut out, "BOGDY_THIN_BOOST", "highest".into());
+    upsert(&mut out, "BOGDY_THIN_REWRITE_BOOST", "1".into());
+    upsert(&mut out, "BOGDY_OPT_VIEW_MIRROR", "1".into());
+    upsert(&mut out, "BOGDY_OPT_RELEASE_HELD", "1".into());
+    upsert(&mut out, "BOGDY_FEED_QUEUES", "1".into());
+    upsert(&mut out, "BOGDY_CORE_THREADS", "main".into());
+    upsert(&mut out, "BOGDY_COLD_SKIP", "1".into());
+    upsert(&mut out, "BOGDY_FSR_FG_PROXY", "0".into());
+    upsert(&mut out, "BOGDY_FSR_FG_PACING_TUNING", "1".into());
+
+    if cfg.keep_drawn_pipelines {
+        upsert(&mut out, "BOGDY_KEEP_DRAWN_PIPELINES", "1".into());
+    }
+    if cfg.keep_world_load {
+        upsert(&mut out, "BOGDY_KEEP_WORLD_LOAD", "1".into());
+    }
+    let wait_ms = if cfg.pipeline_wait_ms > 0 {
+        cfg.pipeline_wait_ms
+    } else {
+        3
+    };
+    upsert(&mut out, "BOGDY_PIPELINE_WAIT_MS", wait_ms.to_string());
+
+    if hw.logical_cpus > 0 && hw.logical_cpus <= 12 {
+        let bogdy_workers = match cfg.subrender_workers.env_val() {
+            Some("6") => "6",
+            Some("8") => "8",
+            _ => "5",
+        };
+        upsert(&mut out, "BOGDY_SUBRENDER_WORKERS", bogdy_workers.into());
+    }
+    if hw.vram_mb >= 15_000 {
+        upsert(&mut out, "BOGDY_KEPT_MIPS_MB", "2048".into());
+    } else if hw.vram_mb >= 10_000 {
+        upsert(&mut out, "BOGDY_KEPT_MIPS_MB", "1024".into());
+    }
+    if hw.total_ram_mb >= 28_000 {
+        upsert(&mut out, "BOGDY_DRIVER_CACHE_TRIM", "0".into());
+    }
+
+    upsert(
+        &mut out,
+        "BOGDY_HIDE_PIPELINE_BANNER",
+        if cfg.vodka_hide_pipeline_banner { "1" } else { "0" }.into(),
+    );
+    upsert(&mut out, "BOGDY_VSYNC", if cfg.vodka_vsync { "1" } else { "0" }.into());
+
+    let dlss5_fg_active = hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
+    if dlss5_fg_active {
+        upsert(&mut out, "BOGDY_REFLEX", "0".into());
+        upsert(&mut out, "BOGDY_MFG_UNLOCKER", "0".into());
+        upsert(&mut out, "BOGDY_ASYNC_COMPUTE", "0".into());
+    }
+
+    out
+}
+
+/// Syncs VIctory Bogdy's `<BOGDY_DATA_DIR>\7952987A\settings.ini` with NVIDIA-safe V2.5.0 settings:
+/// - Always uses `display_mode = borderless` (pairs with `BOGDY_SWAPCHAIN_WINDOW=0` for exact 1:1).
+/// - On NVIDIA: sets `upscaler = dlss`, `dlss_preset = M` (or chosen preset), `vsync = off` (unless
+///   explicitly requested), `scaling_mode = default` (prevents native 1/1 override traps), and
+///   `ray_reconstruction = off` unless RT + sufficient VRAM are active.
+/// - When Streamline Shield is ON: routes `frame_generator = fsr` so optional 2x FG works cleanly
+///   without loading `sl.dlss_g.dll`.
+/// - Never touches `options.ini` or launcher `config.json` (preserves built shader cache identity!).
+pub fn sync_bogdy_settings_ini_at(
+    path: &Path,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<(), String> {
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read Bogdy settings.ini failed: {e}")),
+    };
+    if path.is_file() {
+        let bak = path.with_extension("ini.pre-m0.bak");
+        if !bak.exists() {
+            let _ = std::fs::copy(path, &bak);
+        }
+    }
+
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let shield_on = hw.is_nvidia && cfg.bogdy_streamline_shield;
+    let dlss5_fg_excludes = hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
+
+    // 1:1 swapchain stability: borderless pairs cleanly with BOGDY_SWAPCHAIN_WINDOW=0
+    let disp_mode = match cfg.display_mode {
+        crate::config::DisplayModeOpt::Windowed => "windowed",
+        crate::config::DisplayModeOpt::Fullscreen | crate::config::DisplayModeOpt::Borderless => {
+            "borderless"
+        }
+    };
+    upsert_ini_key(&mut lines, Some("picture"), "display_mode", disp_mode);
+    upsert_ini_key(&mut lines, Some("picture"), "scaling_mode", "default");
+    upsert_ini_key(
+        &mut lines,
+        Some("picture"),
+        "vsync",
+        if cfg.vodka_vsync { "on" } else { "off" },
+    );
+
+    if hw.is_nvidia {
+        let up = match cfg.upscaler_choice.env_val() {
+            Some(v) => v,
+            None => "dlss",
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler", up);
+        let preset = cfg.dlss_preset.env_val_opt().unwrap_or("M").to_ascii_uppercase();
+        upsert_ini_key(&mut lines, Some("picture"), "dlss_preset", &preset);
+
+        let fg_backend = if shield_on {
+            "fsr"
+        } else {
+            cfg.frame_generator_choice.env_val().unwrap_or("dlss")
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "frame_generator", fg_backend);
+
+        let reflex_val = if cfg.reflex_mode == ReflexMode::Off || dlss5_fg_excludes {
+            "off"
+        } else if cfg.dlss5_enabled {
+            "on"
+        } else {
+            "boost"
+        };
+        // Remove trailing duplicate `reflex` that VIctory Bogdy's default-settings.ini places under [controls]
+        remove_ini_key(&mut lines, Some("controls"), "reflex");
+        upsert_ini_key(&mut lines, Some("picture"), "reflex", reflex_val);
+
+        // Keep Ray Reconstruction OFF whenever RT is disabled (in BOGDY_RT env OR Bogdy launcher config.json)
+        // or when VRAM-constrained by DLSS 5
+        let rt_env_off = std::env::var("BOGDY_RT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        let rt_launcher_off = std::env::var("BOGDY_RT").is_err()
+            && std::env::var_os("LOCALAPPDATA")
+                .map(|l| {
+                    PathBuf::from(l)
+                        .join("VIctoryBogdy")
+                        .join("launcher")
+                        .join("config.json")
+                })
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .is_some_and(|txt| {
+                    txt.find("\"ray_tracing\"")
+                        .and_then(|pos| txt[pos..].find(':').map(|c| &txt[pos + c + 1..]))
+                        .is_some_and(|rest| rest.trim_start().starts_with("false"))
+                });
+        let allow_rr = cfg.vodka_ray_reconstruction
+            && !rt_env_off
+            && !rt_launcher_off
+            && !(cfg.dlss5_enabled && (hw.vram_mb == 0 || hw.vram_mb <= 18_432));
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "ray_reconstruction",
+            if allow_rr { "on" } else { "off" },
+        );
+    }
+
+    if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
+        let up_mode = match cfg.f10_picture_target {
+            F10PictureTarget::SeriesX1440Balanced3xFg => "balanced",
+            F10PictureTarget::SeriesS1080NoFg | F10PictureTarget::SeriesS1080Quality2xFg => {
+                "performance"
+            }
+            _ => "quality",
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", up_mode);
+        let fg_val = if dlss5_fg_excludes || cfg.f10_picture_target.is_dlss5_no_fg() {
+            "off"
+        } else {
+            match cfg.f10_picture_target {
+                F10PictureTarget::SeriesS1080NoFg
+                | F10PictureTarget::SeriesS1440NoFg
+                | F10PictureTarget::SeriesX1080NoFg
+                | F10PictureTarget::SeriesX1440NoFg
+                | F10PictureTarget::SeriesX4kNoFg => "off",
+                F10PictureTarget::SeriesS1080Quality2xFg
+                | F10PictureTarget::SeriesS1440Quality2xFg
+                | F10PictureTarget::SeriesX1080Quality2xFg
+                | F10PictureTarget::SeriesX1440Quality2xFg => "2x",
+                F10PictureTarget::SeriesX1440Balanced3xFg
+                | F10PictureTarget::SeriesS1440MaxRtDlss5
+                | F10PictureTarget::SeriesS4kMaxRtDlss5
+                | F10PictureTarget::SeriesX4kQuality3xFg => {
+                    if shield_on { "2x" } else { "3x" }
+                }
+                F10PictureTarget::SeriesX1440MaxRtDlss5
+                | F10PictureTarget::SeriesX4kMaxRtDlss5 => {
+                    if shield_on { "2x" } else { "4x" }
+                }
+                _ => "off",
+            }
+        };
+        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", fg_val);
+        upsert_ini_key(&mut lines, Some("picture"), "frame_rate", "unlimited");
+        upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
+    } else if dlss5_fg_excludes {
+        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
+    }
+
+    if cfg.rs_anti_blur {
+        upsert_ini_key(&mut lines, Some("picture"), "motion_blur", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "vignette", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "aim_vignette", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "dark_edges", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
+    }
+
+    let sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off
+        || (cfg.dlss5_enabled && cfg.dlss5_pause_clarity)
+    {
+        "off"
+    } else if cfg.rs_anti_blur {
+        "0.2"
+    } else {
+        "default"
+    };
+    upsert_ini_key(&mut lines, Some("picture"), "upscaler_sharpening", sharp);
+
+    let _ = dedup_ini_sections(&mut lines);
+    let mut out = lines.join("\n");
+    out.push('\n');
+    atomic_write_text(path, &out).map_err(|e| format!("write Bogdy settings.ini failed: {e}"))?;
+    invalidate_fg_cache();
+    Ok(())
 }
 
 pub fn vodka_draw_scale_ini_val(pct: u32) -> &'static str {
@@ -5379,6 +6179,27 @@ pub fn sync_to_larp_files(
     hw: &HardwareProfile,
 ) -> Result<String, String> {
     let root = resolve_larp_root();
+    if is_bogdy_process() {
+        // VIctory Bogdy does NOT use options.ini — sync Bogdy F10 settings.ini & optional OptiScaler.ini only!
+        let mut synced: Vec<&'static str> = Vec::new();
+        let set_path = resolve_larp_settings_ini_path();
+        if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent || set_path.is_file() {
+            sync_bogdy_settings_ini_at(&set_path, cfg, hw)?;
+            synced.push("Bogdy settings.ini");
+        }
+        let opti_ini = [root.join("OptiScaler.ini"), root.join("bin").join("OptiScaler.ini")]
+            .into_iter()
+            .find(|p| p.is_file());
+        if let Some(ini) = opti_ini
+            && optimize_optiscaler_v10_ini_at(&ini, cfg, hw).is_ok()
+        {
+            synced.push("OptiScaler.ini");
+        }
+        if synced.is_empty() {
+            synced.push("M0Config.ini (VIctory Bogdy)");
+        }
+        return Ok(synced.join(" + "));
+    }
     if is_vodka_process() {
         // VODKA does NOT use options.ini — sync VODKA F10 settings.ini, launcher-config.json & OptiScaler.ini only!
         let mut synced: Vec<&'static str> = Vec::new();
@@ -5434,9 +6255,10 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
         .target_console()
         .unwrap_or_else(current_console_tier);
 
-    // VODKA relaunch path: re-invoke vodka.exe with its live CLI args (updating --console if
-    // target changed) and preserve launcher-managed LARP_* paths, or fall back to vodka-launcher.exe.
-    if is_vodka_process() {
+    // VODKA / VIctory Bogdy relaunch path: re-invoke active exe with its live CLI args (updating
+    // --console if target changed) and preserve launcher-managed env vars.
+    let bogdy_proc = is_bogdy_process();
+    if is_vodka_process() || bogdy_proc {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -5445,7 +6267,7 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
             const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
             let cur_exe = std::env::current_exe()
-                .map_err(|e| format!("Failed resolving vodka.exe path: {e}"))?;
+                .map_err(|e| format!("Failed resolving host exe path: {e}"))?;
             let raw_args: Vec<String> = std::env::args().skip(1).collect();
             let mut updated_args: Vec<String> = Vec::with_capacity(raw_args.len());
             let mut i = 0;
@@ -5462,15 +6284,26 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
                     i += 1;
                 }
             }
-            let launcher_exe = [
-                root.join("vodka-launcher.exe"),
-                cur_exe
-                    .parent()
-                    .unwrap_or(&root)
-                    .join("vodka-launcher.exe"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file());
+            let launcher_exe = if bogdy_proc {
+                [
+                    root.join("VIctory-Bogdy-Launcher.exe"),
+                    root.parent()
+                        .map(|p| p.join("VIctory-Bogdy-Launcher.exe"))
+                        .unwrap_or_default(),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            } else {
+                [
+                    root.join("vodka-launcher.exe"),
+                    cur_exe
+                        .parent()
+                        .unwrap_or(&root)
+                        .join("vodka-launcher.exe"),
+                ]
+                .into_iter()
+                .find(|p| p.is_file())
+            };
 
             let (relaunch_exe, relaunch_args) = if !updated_args.is_empty() {
                 (cur_exe, updated_args)
@@ -5478,7 +6311,7 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
                 (l, Vec::new())
             } else {
                 return Err(format!(
-                    "VODKA relaunch failed: neither active CLI args nor vodka-launcher.exe found in {}",
+                    "Relaunch failed: neither active CLI args nor launcher exe found in {}",
                     root.display()
                 ));
             };
@@ -5515,11 +6348,18 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
             .env("M0_VODKA_EXE", &relaunch_exe)
             .env("M0_VODKA_ARGS", relaunch_args.join("\n"));
 
-            // Scrub only M0 unmanaged LARP_* overrides so fresh M0Config.ini applies cleanly,
-            // while preserving vodka-launcher.exe's path variables (`LARP_GAME_DIR`, `LARP_DATA_DIR`, etc.).
+            // Scrub only M0 unmanaged LARP_* / BOGDY_* overrides so fresh M0Config.ini applies cleanly,
+            // while preserving launcher path variables (`*_GAME_DIR`, `*_DATA_DIR`, `*_CACHE_DIR`, etc.).
             for (k, _) in std::env::vars_os() {
                 let up = k.to_string_lossy().to_ascii_uppercase();
-                if (up.starts_with("LARP_") && !is_vodka_launcher_managed_key(&up))
+                if bogdy_proc {
+                    if (up.starts_with("BOGDY_") && !is_bogdy_launcher_managed_key(&up))
+                        || up.starts_with("LARP_")
+                        || up == "DARNER_HDR"
+                    {
+                        cmd.env_remove(&k);
+                    }
+                } else if (up.starts_with("LARP_") && !is_vodka_launcher_managed_key(&up))
                     || up == "DARNER_HDR"
                 {
                     cmd.env_remove(&k);
@@ -5528,7 +6368,7 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
 
             crate::hdr_ctl::mark_restarting_keep_hdr();
             cmd.spawn()
-                .map_err(|e| format!("Failed to spawn VODKA relauncher: {e}"))?;
+                .map_err(|e| format!("Failed to spawn relauncher: {e}"))?;
 
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_millis(150));
@@ -7618,6 +8458,22 @@ if ($opt['hdr'] -notin 'off', 'on') {
         let out = std::fs::read_to_string(&set_path).unwrap();
         assert!(out.contains("frame_generation = 2x"), "{out}");
         assert!(out.contains("small_cull_threshold = default"), "{out}");
+
+        // 4. VODKA v0.7.6+ scheduler detection unlocks LARP_DEFER_LISTS=1 + LARP_THIN_THREADS=6
+        //    + LARP_INFLATE_CACHE_MB=512 + LARP_DSTORAGE_PRIORITY=match on 6C/12T 32GB systems.
+        std::fs::write(
+            dir.join("CHANGELOG.md"),
+            "## 0.7.6 - Driving texture streaming & freeze fix\neliminate `LARP_DEFER_LISTS=0` workarounds\n",
+        )
+        .unwrap();
+        assert!(vodka_has_v076_scheduler(&dir));
+        let mut plan_v076 = build_switch_plan(&cfg, &hw);
+        apply_vodka_switch_plan_adjustments_at(&mut plan_v076, &cfg, &hw, &dir);
+        assert!(plan_v076.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "1"));
+        assert!(plan_v076.iter().any(|(k, v)| *k == "LARP_THIN_THREADS" && v == "6"));
+        assert!(plan_v076.iter().any(|(k, v)| *k == "LARP_INFLATE_CACHE_MB" && v == "512"));
+        assert!(plan_v076.iter().any(|(k, v)| *k == "LARP_DSTORAGE_PRIORITY" && v == "match"));
+        assert!(!plan_v076.iter().any(|(k, _)| *k == "LARP_OPT_FEED_UNLOCKED"));
         assert!(out.contains("hair_simulation_quality = default"), "{out}");
         assert!(out.contains("fur_display_quality = default"), "{out}");
         assert!(!out.contains("[layer]"), "{out}");
@@ -8008,6 +8864,85 @@ fur_display_quality = high
             resolve_stuff_dir_for_dll_dir(Some(&bin_dir)),
             Some(bin_dir.clone())
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bogdy_nvidia_exe_detection_switch_translation_and_settings_sync() {
+        assert!(is_bogdy_exe_name("victory-amd.exe"));
+        assert!(is_larp_exe_name("victory-amd.exe"));
+        assert!(!is_bogdy_exe_name("VIctory-Bogdy-Launcher.exe"));
+        assert!(is_launcher_exe_name("VIctory-Bogdy-Launcher.exe"));
+        assert!(is_launcher_exe_name("VIctory-Bogdy-nvidia-Launcher.exe"));
+        assert!(is_launcher_exe_name("M0-VictoryBogdy-NVIDIA.exe"));
+
+        assert_eq!(
+            larp_key_to_bogdy_key("LARP_DSP_REVERB", "0", true),
+            Some(("BOGDY_REVERB_BYPASS", "1".into()))
+        );
+        assert_eq!(
+            larp_key_to_bogdy_key("LARP_STRETCH", "1", true),
+            Some(("BOGDY_BORDERLESS_STRETCH", "1".into()))
+        );
+        assert_eq!(
+            larp_key_to_bogdy_key("LARP_FRAME_GENERATOR", "dlss", true),
+            Some(("BOGDY_FRAME_GENERATOR", "fsr".into()))
+        );
+        assert_eq!(
+            larp_key_to_bogdy_key("LARP_FRAME_GENERATOR", "dlss", false),
+            Some(("BOGDY_FRAME_GENERATOR", "dlss".into()))
+        );
+        assert_eq!(larp_key_to_bogdy_key("LARP_TRAINER", "1", true), None);
+
+        let dir = std::env::temp_dir().join(format!("m0_bogdy_nv_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ver_dir = dir.join("v2.5.0");
+        std::fs::create_dir_all(ver_dir.join("dlss")).unwrap();
+        std::fs::write(ver_dir.join("dlss").join("nvngx_dlss.dll"), b"MZ").unwrap();
+
+        let mut hw = HardwareProfile::default();
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_311,
+        });
+        hw.logical_cpus = 12;
+        hw.total_ram_mb = 32_768;
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.bogdy_streamline_shield = true;
+        let base = build_switch_plan(&cfg, &hw);
+        let bogdy_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&base, &cfg, &hw, &ver_dir);
+
+        let get = |k: &str| -> Option<&str> {
+            bogdy_plan
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("BOGDY_GPU_VENDOR"), Some("NVIDIA"));
+        assert_eq!(get("BOGDY_SWAPCHAIN_WINDOW"), Some("0"));
+        assert_eq!(get("BOGDY_NV_DLSSG_RELEASE_WHEN_OFF"), Some("1"));
+        assert_eq!(get("BOGDY_NV_RESIDENCY_PRIORITY"), Some("1"));
+        assert_eq!(get("BOGDY_SUBRENDER_WORKERS"), Some("5"));
+        assert_eq!(get("BOGDY_KEPT_MIPS_MB"), Some("2048"));
+        assert_eq!(get("BOGDY_FSR_FG_PROXY"), Some("0"));
+        assert!(
+            get("BOGDY_STREAMLINE_DIR")
+                .is_some_and(|p| p.to_ascii_lowercase().contains("no-streamline")),
+            "Streamline shield must redirect BOGDY_STREAMLINE_DIR to no-streamline"
+        );
+        assert!(bogdy_plan.iter().all(|(k, _)| k.starts_with("BOGDY_")));
+
+        let ini_path = dir.join("settings.ini");
+        sync_bogdy_settings_ini_at(&ini_path, &cfg, &hw).unwrap();
+        let ini_txt = std::fs::read_to_string(&ini_path).unwrap();
+        assert!(ini_txt.contains("display_mode = borderless"), "{ini_txt}");
+        assert!(ini_txt.contains("upscaler = dlss"), "{ini_txt}");
+        assert!(ini_txt.contains("frame_generator = fsr"), "{ini_txt}");
+        assert!(ini_txt.contains("scaling_mode = default"), "{ini_txt}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

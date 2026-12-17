@@ -18,7 +18,7 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Mod Menu v2.0.8 - Building Core DLL, Larp Setup, VODKA Booster, and Trainer
+echo  M0 Mod Menu v2.0.9 - Building Core DLL, Larp, VODKA, VIctory Bogdy NV ^& Trainer
 echo ============================================================================
 echo.
 
@@ -42,5 +42,6 @@ echo [M0] Build SUCCEEDED:
 echo   - %ROOT%target\release\dxgi.dll
 echo   - %ROOT%target\release\M0-Mod-Menu-Larp.exe
 echo   - %ROOT%target\release\M0-Vodka-Booster.exe
+echo   - %ROOT%target\release\VIctory-Bogdy-nvidia-Launcher.exe
 echo   - %ROOT%target\release\M0-Trainer-Only.exe
 exit /b 0

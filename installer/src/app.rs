@@ -106,6 +106,47 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
     let hk = ops::HotkeySettings::default();
     let mut renderer = ui_render::LauncherRenderer::new();
 
+    if edition == AppEdition::VictoryBogdyNvidia {
+        let bogdy_sample = PathBuf::from(r"D:\VIctoryBogdy\v2.5.0");
+        let mut st = LauncherState::new_bogdy(
+            hw,
+            Some(bogdy_sample),
+            hk,
+            ops::PresetChoice::SmartBalanced,
+        );
+        st.path_valid = true;
+        st.already_installed = true;
+        st.bogdy_streamline_shield = true;
+        st.bogdy_nvprofile_ok = Some(true);
+        st.bogdy_env_patched = true;
+        st.bogdy_cache_dir = r"D:\VIctoryBogdy\bogdy-cache".into();
+        st.update_state = UpdateState::UpToDate {
+            latest_tag: format!("v{APP_VERSION}"),
+        };
+
+        st.theme = ui_state::LauncherTheme::CyberViolet;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("bogdy_01_dashboard.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write bogdy_01_dashboard.png: {e}"))?;
+
+        st.active_tab = NavTab::Settings;
+        st.nav_pill_y = 4.0;
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("bogdy_02_settings.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write bogdy_02_settings.png: {e}"))?;
+        return Ok(());
+    }
+
     if edition == AppEdition::VodkaBooster {
         let vodka_sample = PathBuf::from(r"C:\Games\GTA VI\vodka-win64");
         let mut st = LauncherState::new_vodka(
@@ -732,7 +773,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
                 std::process::exit(1);
             }
         };
-        let install_res = if edition.is_vodka() {
+        let install_res = if edition.is_bogdy() {
+            ops::install_m0_bogdy(&p, &hw, hk)
+        } else if edition.is_vodka() {
             ops::install_m0_vodka(&p, &hw, hk)
         } else {
             ops::install_m0(&p, &hw, hk)
@@ -746,7 +789,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
                     && let Some(preset) = cli_preset
                     && preset != ops::PresetChoice::KeepCurrent
                 {
-                    let preset_res = if edition.is_vodka() {
+                    let preset_res = if edition.is_bogdy() {
+                        ops::apply_preset_to_bogdy(&p, &hw, hk, preset)
+                    } else if edition.is_vodka() {
                         ops::apply_preset_to_vodka(&p, &hw, hk, preset)
                     } else {
                         ops::apply_preset_to_larp(&p, &hw, hk, preset)
@@ -782,7 +827,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
         };
         let mut hw = HardwareProfile::detect_basic();
         hw.probe_dxgi_now();
-        let norm_dir = if edition.is_vodka() {
+        let norm_dir = if edition.is_bogdy() {
+            ops::normalize_bogdy_dir(&p)
+        } else if edition.is_vodka() {
             ops::normalize_vodka_dir(&p)
         } else {
             ops::normalize_larp_dir(&p)
@@ -807,7 +854,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
         if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-install")) {
             hk.auto_install_updates = false;
         }
-        let preset_res = if edition.is_vodka() {
+        let preset_res = if edition.is_bogdy() {
+            ops::apply_preset_to_bogdy(&p, &hw, hk, preset)
+        } else if edition.is_vodka() {
             ops::apply_preset_to_vodka(&p, &hw, hk, preset)
         } else {
             ops::apply_preset_to_larp(&p, &hw, hk, preset)
@@ -828,7 +877,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--uninstall") {
         let p = PathBuf::from(&args[2]);
         let purge = args.iter().any(|a| a.eq_ignore_ascii_case("--purge"));
-        let uninstall_res = if edition.is_vodka() {
+        let uninstall_res = if edition.is_bogdy() {
+            ops::uninstall_m0_bogdy(&p, purge)
+        } else if edition.is_vodka() {
             ops::uninstall_m0_vodka(&p, purge)
         } else {
             ops::uninstall_m0(&p, purge)
@@ -1024,6 +1075,7 @@ pub fn run_app(edition: ui_state::AppEdition) {
                 latest_tag,
                 setup_exe_url,
                 vodka_exe_url,
+                bogdy_exe_url,
                 standalone_exe_url,
                 sha256sums_url,
                 ..
@@ -1031,6 +1083,7 @@ pub fn run_app(edition: ui_state::AppEdition) {
                 let target_url = match edition {
                     ui_state::AppEdition::TrainerOnly => standalone_exe_url,
                     ui_state::AppEdition::VodkaBooster => vodka_exe_url,
+                    ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
                     ui_state::AppEdition::LarpSetup => setup_exe_url,
                 };
                 let Some(exe_url) = target_url else {
@@ -1223,6 +1276,9 @@ mod win_gui {
         scan_timer_active: Cell<bool>,
         ui: RefCell<LauncherState>,
         renderer: RefCell<LauncherRenderer>,
+        pad_poller: RefCell<m0_mod_menu::gamepad::GamepadPoller>,
+        pad_capture: RefCell<m0_mod_menu::gamepad::PadCaptureState>,
+        pad_cap_active_slot: Cell<u8>,
     }
 
     thread_local! {
@@ -1552,7 +1608,9 @@ mod win_gui {
                 ),
             );
             let p = PathBuf::from(st.larp_path_text.trim());
-            let norm = if st.is_vodka() {
+            let norm = if st.is_bogdy() {
+                ops::normalize_bogdy_dir(&p)
+            } else if st.is_vodka() {
                 ops::normalize_vodka_dir(&p)
             } else {
                 ops::normalize_larp_dir(&p)
@@ -1640,6 +1698,9 @@ mod win_gui {
             let keys_changed = st.open_vk != hk.open_vk
                 || st.trainer_vk != hk.trainer_vk
                 || st.waypoint_vk != hk.waypoint_vk
+                || st.open_pad != hk.open_pad
+                || st.trainer_pad != hk.trainer_pad
+                || st.waypoint_pad != hk.waypoint_pad
                 || st.mod_menu_only != hk.mod_menu_only;
             let other_changed = st.auto_check_updates != hk.auto_check_updates
                 || st.auto_install_updates != hk.auto_install_updates
@@ -1651,6 +1712,9 @@ mod win_gui {
             st.open_vk = hk.open_vk;
             st.trainer_vk = hk.trainer_vk;
             st.waypoint_vk = hk.waypoint_vk;
+            st.open_pad = hk.open_pad;
+            st.trainer_pad = hk.trainer_pad;
+            st.waypoint_pad = hk.waypoint_pad;
             st.mod_menu_only = hk.mod_menu_only;
             st.auto_check_updates = hk.auto_check_updates;
             st.auto_install_updates = hk.auto_install_updates;
@@ -1687,26 +1751,46 @@ mod win_gui {
             let mut st = ctx.ui.borrow_mut();
             st.larp_path_text = raw.clone();
             let is_vodka = st.is_vodka();
-            let norm = if is_vodka {
+            let is_bogdy = st.is_bogdy();
+            let norm = if is_bogdy {
+                ops::normalize_bogdy_dir(&PathBuf::from(raw.trim()))
+            } else if is_vodka {
                 ops::normalize_vodka_dir(&PathBuf::from(raw.trim()))
             } else {
                 ops::normalize_larp_dir(&PathBuf::from(raw.trim()))
             };
             st.path_valid = norm.is_some();
             st.already_installed = norm.as_deref().is_some_and(|d| {
-                if is_vodka {
+                if is_bogdy {
+                    ops::is_m0_installed_bogdy(d)
+                } else if is_vodka {
                     ops::is_m0_installed_vodka(d)
                 } else {
                     ops::is_m0_installed(d)
                 }
             });
             st.optiscaler_detected = norm.as_deref().and_then(|d| {
-                if is_vodka {
+                if is_bogdy {
+                    ops::detect_optiscaler_in_bogdy(d)
+                } else if is_vodka {
                     ops::detect_optiscaler_in_vodka(d)
                 } else {
                     ops::detect_optiscaler_in_larp(d)
                 }
             });
+            if is_bogdy {
+                st.bogdy_streamline_shield = norm
+                    .as_deref()
+                    .map(|d| ops::load_bogdy_streamline_shield(d, &st.hw))
+                    .unwrap_or(true);
+                st.bogdy_env_patched = norm
+                    .as_deref()
+                    .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
+                if st.hw.is_nvidia && st.bogdy_nvprofile_ok.is_none() {
+                    st.bogdy_nvprofile_ok = norm.as_deref().and_then(ops::probe_bogdy_nvprofile_status);
+                }
+                st.bogdy_cache_dir = ops::resolve_bogdy_cache_dir().display().to_string();
+            }
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
             st.dlss5_update_required = norm.as_deref().is_some_and(ops::is_dlss5_update_required);
             st.fsr_latest_ready = norm.as_deref().is_some_and(ops::is_fsr_latest_installed);
@@ -1729,6 +1813,9 @@ mod win_gui {
                 st.open_vk = hk.open_vk;
                 st.trainer_vk = hk.trainer_vk;
                 st.waypoint_vk = hk.waypoint_vk;
+                st.open_pad = hk.open_pad;
+                st.trainer_pad = hk.trainer_pad;
+                st.waypoint_pad = hk.waypoint_pad;
                 st.auto_check_updates = hk.auto_check_updates;
                 st.auto_install_updates = hk.auto_install_updates;
                 st.mod_menu_only = hk.mod_menu_only;
@@ -1767,9 +1854,33 @@ mod win_gui {
             if slot == 0 {
                 return false;
             }
-            // Escape cancels key capture cleanly
+            // Escape cancels key or controller capture cleanly
             if vk == 0x1B {
                 st.capturing_slot = 0;
+                st.pad_capture_hold = 0;
+                return true;
+            }
+            // Backspace or Delete disables Waypoint key (slot 3) OR any Controller/DualShock slot (4..=6)
+            if matches!(slot, 4..=6) {
+                if matches!(vk, 0x08 | 0x2E) {
+                    match slot {
+                        4 => st.open_pad = 0,
+                        5 => st.trainer_pad = 0,
+                        _ => st.waypoint_pad = 0,
+                    }
+                    st.capturing_slot = 0;
+                    st.pad_capture_hold = 0;
+                    st.keys_dirty = true;
+                    let slot_name = match slot {
+                        4 => "Menu Controller",
+                        5 => "Trainer Controller",
+                        _ => "Waypoint Controller",
+                    };
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("{slot_name} hotkey set to [Off]. Click 'Save Keys' to write M0Config.ini."),
+                    );
+                }
                 return true;
             }
             // Ignore pure modifier keys until an actual key is pressed
@@ -1864,6 +1975,134 @@ mod win_gui {
         }
     }
 
+    fn poll_gui_gamepad_tick(hwnd: HWND) -> bool {
+        let changed = with_app(|ctx| {
+            let pad = ctx.pad_poller.borrow_mut().poll();
+            let mut st = ctx.ui.borrow_mut();
+            let mut dirty = false;
+            if st.pad_kind != pad.kind {
+                st.pad_kind = pad.kind;
+                dirty = true;
+            }
+
+            let cur_slot = st.capturing_slot;
+            let prev_slot = ctx.pad_cap_active_slot.get();
+            if cur_slot != prev_slot {
+                ctx.pad_cap_active_slot.set(cur_slot);
+                let mut cap = ctx.pad_capture.borrow_mut();
+                if cur_slot != 0 {
+                    cap.begin(if pad.connected { pad.buttons } else { 0 }, None, Instant::now());
+                } else {
+                    cap.reset();
+                }
+                if st.pad_capture_hold != 0 {
+                    st.pad_capture_hold = 0;
+                    dirty = true;
+                }
+            }
+
+            if cur_slot != 0 && pad.connected {
+                let mut cap = ctx.pad_capture.borrow_mut();
+                match cap.feed(pad.buttons, Instant::now()) {
+                    m0_mod_menu::gamepad::PadCaptureEvent::Idle
+                    | m0_mod_menu::gamepad::PadCaptureEvent::TimedOut => {}
+                    m0_mod_menu::gamepad::PadCaptureEvent::Holding(m) => {
+                        // If the user clicked a Keyboard keycap card (1..=3) and pressed controller
+                        // buttons instead, seamlessly switch to its Controller/DualShock pill (4..=6)!
+                        if (1..=3).contains(&st.capturing_slot) {
+                            st.capturing_slot += 3;
+                            ctx.pad_cap_active_slot.set(st.capturing_slot);
+                            dirty = true;
+                        }
+                        if st.pad_capture_hold != m {
+                            st.pad_capture_hold = m;
+                            dirty = true;
+                        }
+                    }
+                    m0_mod_menu::gamepad::PadCaptureEvent::Committed(m) => {
+                        let effective_slot = if (4..=6).contains(&st.capturing_slot) {
+                            st.capturing_slot - 3
+                        } else {
+                            st.capturing_slot
+                        };
+                        st.capturing_slot = 0;
+                        st.pad_capture_hold = 0;
+                        ctx.pad_cap_active_slot.set(0);
+                        dirty = true;
+                        let ps = pad.kind.is_playstation();
+                        if !m0_mod_menu::gamepad::is_safe_pad_bind(m, false) {
+                            let attempted = m0_mod_menu::gamepad::pad_bind_display_name(m, ps);
+                            st.push_log(
+                                LogSeverity::Warn,
+                                format!(
+                                    "Controller button [{attempted}] alone conflicts with gameplay — hold 2 buttons together (e.g. {}) or tap Touchpad / Mute / Share!",
+                                    if ps { "L1 + R1, L3 + R3, L1 + D-Up" } else { "LB + RB, LS + RS, LB + D-Up" }
+                                ),
+                            );
+                        } else {
+                            let mut open_p = st.open_pad;
+                            let mut trainer_p = st.trainer_pad;
+                            let mut wp_p = st.waypoint_pad;
+                            match effective_slot {
+                                1 => {
+                                    let prev = open_p;
+                                    if trainer_p == m {
+                                        trainer_p = prev;
+                                    } else if wp_p == m {
+                                        wp_p = prev;
+                                    }
+                                    open_p = m;
+                                }
+                                2 => {
+                                    let prev = trainer_p;
+                                    if open_p == m {
+                                        open_p = prev;
+                                    } else if wp_p == m {
+                                        wp_p = prev;
+                                    }
+                                    trainer_p = m;
+                                }
+                                _ => {
+                                    let prev = wp_p;
+                                    if open_p == m {
+                                        open_p = prev;
+                                    } else if trainer_p == m {
+                                        trainer_p = prev;
+                                    }
+                                    wp_p = m;
+                                }
+                            }
+                            st.open_pad = open_p;
+                            st.trainer_pad = trainer_p;
+                            st.waypoint_pad = wp_p;
+                            st.keys_dirty = true;
+                            let slot_name = match effective_slot {
+                                1 => "M0 Boost Menu",
+                                2 => "GTA VI Trainer",
+                                _ => "Waypoint Teleport",
+                            };
+                            let bind_lbl = m0_mod_menu::gamepad::pad_bind_display_name(m, ps);
+                            st.push_log(
+                                LogSeverity::Success,
+                                format!(
+                                    "Bound {slot_name} ({}) -> [{bind_lbl}]. Click 'Save Keys' to apply.",
+                                    pad.kind.badge()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            dirty
+        })
+        .unwrap_or(false);
+
+        if changed {
+            request_repaint(hwnd);
+        }
+        changed
+    }
+
     fn pick_folder_dialog(owner: HWND, title: &str) -> Option<PathBuf> {
         let title_w = to_wide(title);
         unsafe {
@@ -1943,6 +2182,7 @@ mod win_gui {
                         html_url,
                         setup_exe_url,
                         vodka_exe_url,
+                        bogdy_exe_url,
                         standalone_exe_url,
                         sha256sums_url,
                         ..
@@ -1950,6 +2190,7 @@ mod win_gui {
                         let target_exe_url = match edition {
                             ui_state::AppEdition::TrainerOnly => standalone_exe_url,
                             ui_state::AppEdition::VodkaBooster => vodka_exe_url,
+                            ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
                             ui_state::AppEdition::LarpSetup => setup_exe_url,
                         };
                         if shift_down || target_exe_url.is_none() {
@@ -2055,20 +2296,24 @@ mod win_gui {
                 }
             }
             HitId::BtnBrowse => {
-                let is_vodka = with_app(|ctx| {
+                let (is_vodka, is_bogdy) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    st.is_vodka()
+                    (st.is_vodka(), st.is_bogdy())
                 })
-                .unwrap_or(false);
+                .unwrap_or((false, false));
                 // IMPORTANT: Drop all borrows BEFORE opening modal Windows folder dialog!
-                let prompt = if is_vodka {
+                let prompt = if is_bogdy {
+                    "Select your VIctory Bogdy folder (containing victory-amd.exe or v2.5.0)"
+                } else if is_vodka {
                     "Select your VODKA folder (containing vodka.exe)"
                 } else {
                     "Select your Larp folder (containing bin\\larp.exe)"
                 };
                 if let Some(chosen) = pick_folder_dialog(hwnd, prompt) {
-                    let resolved = if is_vodka {
+                    let resolved = if is_bogdy {
+                        ops::normalize_bogdy_dir(&chosen).unwrap_or(chosen)
+                    } else if is_vodka {
                         ops::normalize_vodka_dir(&chosen).unwrap_or(chosen)
                     } else {
                         ops::normalize_larp_dir(&chosen).unwrap_or(chosen)
@@ -2159,7 +2404,9 @@ mod win_gui {
                     let st = ctx.ui.borrow();
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let hk = st.current_hotkeys();
-                    if st.is_vodka() {
+                    if st.is_bogdy() {
+                        ops::apply_preset_to_bogdy(&p, &st.hw, hk, st.selected_preset)
+                    } else if st.is_vodka() {
                         ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
                     } else {
                         ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset)
@@ -2215,7 +2462,9 @@ mod win_gui {
                         && st.already_installed
                     {
                         let hk = st.current_hotkeys();
-                        let preset_res = if st.is_vodka() {
+                        let preset_res = if st.is_bogdy() {
+                            ops::apply_preset_to_bogdy(&p, &st.hw, hk, st.selected_preset)
+                        } else if st.is_vodka() {
                             ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
                         } else {
                             ops::apply_preset_to_larp(&p, &st.hw, hk, st.selected_preset)
@@ -2229,7 +2478,9 @@ mod win_gui {
                         }
                     } else if st.keys_dirty && !st.is_standalone_only() && st.path_valid {
                         let hk = st.current_hotkeys();
-                        let save_res = if st.is_vodka() {
+                        let save_res = if st.is_bogdy() {
+                            ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
+                        } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                         } else {
                             ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -2246,8 +2497,20 @@ mod win_gui {
                             Err(e) => return Err(e),
                         }
                     }
-                    let launched_vodka_direct = st.is_vodka() && series_s;
-                    let msg = if st.is_vodka() {
+                    let launched_direct =
+                        (st.is_vodka() && series_s) || (st.is_bogdy() && !series_s);
+                    let msg = if st.is_bogdy() {
+                        // Left button (BtnLaunchX) = Direct Play (NV, zero shader re-scan);
+                        // Right button (BtnLaunchS) = Official VIctory-Bogdy-Launcher.exe!
+                        let use_s = matches!(
+                            st.selected_preset,
+                            ops::PresetChoice::MaxFpsSeriesS
+                                | ops::PresetChoice::MaxRtSeriesS2k
+                                | ops::PresetChoice::MaxRtSeriesS4k
+                                | ops::PresetChoice::LowVramSafe
+                        );
+                        ops::launch_bogdy_game(&p, series_s, use_s)?
+                    } else if st.is_vodka() {
                         // Left button (BtnLaunchX) opens VODKA Launcher; right button (BtnLaunchS) Direct Play!
                         let direct_s = if series_s {
                             let use_s = matches!(
@@ -2266,7 +2529,7 @@ mod win_gui {
                         ops::launch_larp_game(&p, series_s)?
                     };
                     pre_lines.push(msg);
-                    Ok((pre_lines, launched_vodka_direct))
+                    Ok((pre_lines, launched_direct))
                 });
                 match res {
                     Some(Ok((lines, launched_vodka_direct))) => {
@@ -2310,12 +2573,17 @@ mod win_gui {
                     let path = PathBuf::from(st.larp_path_text.trim());
                     let hk = st.current_hotkeys();
                     let is_vodka = st.is_vodka();
-                    let mut lines = if is_vodka {
+                    let is_bogdy = st.is_bogdy();
+                    let mut lines = if is_bogdy {
+                        ops::install_m0_bogdy(&path, &st.hw, hk)?
+                    } else if is_vodka {
                         ops::install_m0_vodka(&path, &st.hw, hk)?
                     } else {
                         ops::install_m0(&path, &st.hw, hk)?
                     };
-                    let norm_dir = if is_vodka {
+                    let norm_dir = if is_bogdy {
+                        ops::normalize_bogdy_dir(&path)
+                    } else if is_vodka {
                         ops::normalize_vodka_dir(&path)
                     } else {
                         ops::normalize_larp_dir(&path)
@@ -2331,7 +2599,9 @@ mod win_gui {
                         && st.preset_dirty
                         && st.selected_preset != ops::PresetChoice::KeepCurrent
                     {
-                        let plines = if is_vodka {
+                        let plines = if is_bogdy {
+                            ops::apply_preset_to_bogdy(&path, &st.hw, saved_hk, st.selected_preset)?
+                        } else if is_vodka {
                             ops::apply_preset_to_vodka(&path, &st.hw, saved_hk, st.selected_preset)?
                         } else {
                             ops::apply_preset_to_larp(&path, &st.hw, saved_hk, st.selected_preset)?
@@ -2644,6 +2914,126 @@ mod win_gui {
                         }
                     });
             }
+            HitId::BtnBogdyToggleShield => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let next = !st.bogdy_streamline_shield;
+                    let r = ops::set_bogdy_streamline_shield(&p, &st.hw, next);
+                    if r.is_ok() {
+                        st.bogdy_streamline_shield = next;
+                        st.bogdy_env_patched = ops::normalize_bogdy_dir(&p)
+                            .as_deref()
+                            .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
+                    }
+                    (next, r)
+                });
+                match res {
+                    Some((next, Ok(lines))) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, l);
+                            }
+                            st.status_banner = Some((
+                                if next {
+                                    "✓ NVIDIA Streamline Shield ON (Crash-Safe)".into()
+                                } else {
+                                    "⚠ Streamline Shield OFF (Native Streamline active)".into()
+                                },
+                                next,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        });
+                    }
+                    Some((_, Err(err))) => {
+                        with_app(|ctx| {
+                            ctx.ui
+                                .borrow_mut()
+                                .push_log(LogSeverity::Error, format!("Shield Toggle Error: {err}"));
+                        });
+                    }
+                    None => {}
+                }
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyNvProfile => {
+                let res = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let Some(dir) = ops::normalize_bogdy_dir(&p) else {
+                        return Err("Select a valid VIctory Bogdy folder on Dashboard first.".into());
+                    };
+                    ops::run_bogdy_nvprofile_fix_elevated(&dir)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok(msg)) => {
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                "✓ Launched elevated NV Shader Heap fix (accept UAC)".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Error, err.clone());
+                            st.status_banner =
+                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(7)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyPatchEnv => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let Some(dir) = ops::normalize_bogdy_dir(&p) else {
+                        return Err("Select a valid VIctory Bogdy folder on Dashboard first.".into());
+                    };
+                    let r = ops::patch_bogdy_env_amd_nvidia(&dir, &st.hw, st.bogdy_streamline_shield);
+                    if r.is_ok() {
+                        st.bogdy_env_patched = true;
+                    }
+                    r
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok(msg)) => {
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                format!("✓ {msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Error, err.clone());
+                            st.status_banner =
+                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyOpenCache => {
+                let dir = ops::resolve_bogdy_cache_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                let res = ops::launch_local_executable(&dir);
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Ok(msg) => st.push_log(LogSeverity::Info, msg),
+                        Err(err) => st.push_log(LogSeverity::Warn, err),
+                    }
+                });
+                request_repaint(hwnd);
+            }
             HitId::KeyCardMenu | HitId::KeyCardTrainer | HitId::KeyCardWaypoint => {
                 let target_slot: u8 = match hit {
                     HitId::KeyCardMenu => 1,
@@ -2655,6 +3045,30 @@ mod win_gui {
                     if st.is_standalone_only() && target_slot == 1 {
                         return;
                     }
+                    st.pad_capture_hold = 0;
+                    st.capturing_slot = if st.capturing_slot == target_slot {
+                        0
+                    } else {
+                        target_slot
+                    };
+                });
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                request_repaint(hwnd);
+            }
+            HitId::PadCardMenu | HitId::PadCardTrainer | HitId::PadCardWaypoint => {
+                let target_slot: u8 = match hit {
+                    HitId::PadCardMenu => 4,
+                    HitId::PadCardTrainer => 5,
+                    _ => 6,
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if st.is_standalone_only() && target_slot == 4 {
+                        return;
+                    }
+                    st.pad_capture_hold = 0;
                     st.capturing_slot = if st.capturing_slot == target_slot {
                         0
                     } else {
@@ -2673,6 +3087,9 @@ mod win_gui {
                     let hk = st.current_hotkeys();
                     if st.is_standalone_only() {
                         ops::save_standalone_settings(&st.hw, hk)
+                    } else if st.is_bogdy() {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
                     } else if st.is_vodka() {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
@@ -2693,6 +3110,9 @@ mod win_gui {
                             st.open_vk = saved.open_vk;
                             st.trainer_vk = saved.trainer_vk;
                             st.waypoint_vk = saved.waypoint_vk;
+                            st.open_pad = saved.open_pad;
+                            st.trainer_pad = saved.trainer_pad;
+                            st.waypoint_pad = saved.waypoint_pad;
                             st.auto_check_updates = saved.auto_check_updates;
                             st.auto_install_updates = saved.auto_install_updates;
                             st.mod_menu_only = saved.mod_menu_only;
@@ -2763,7 +3183,9 @@ mod win_gui {
                         }
                     } else if st.path_valid {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_vodka() {
+                        let save_res = if st.is_bogdy() {
+                            ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
+                        } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                         } else {
                             ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -2914,7 +3336,9 @@ mod win_gui {
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_vodka() {
+                        let save_res = if st.is_bogdy() {
+                            ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
+                        } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                         } else {
                             ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -2955,7 +3379,9 @@ mod win_gui {
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_vodka() {
+                        let save_res = if st.is_bogdy() {
+                            ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
+                        } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                         } else {
                             ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -3032,16 +3458,18 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnDangerUninstall => {
-                let (valid, is_vodka) = with_app(|ctx| {
+                let (valid, is_vodka, is_bogdy) = with_app(|ctx| {
                     let st = ctx.ui.borrow();
-                    (st.path_valid, st.is_vodka())
+                    (st.path_valid, st.is_vodka(), st.is_bogdy())
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
                 if !valid {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            if is_vodka {
+                            if is_bogdy {
+                                "Select a valid VIctory Bogdy folder on the Dashboard before uninstalling."
+                            } else if is_vodka {
                                 "Select a valid VODKA folder on the Dashboard before uninstalling."
                             } else {
                                 "Select a valid Larp folder on the Dashboard before uninstalling."
@@ -3068,7 +3496,9 @@ mod win_gui {
                     st.confirm_uninstall_open = false;
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let purge = st.purge_on_uninstall;
-                    if st.is_vodka() {
+                    if st.is_bogdy() {
+                        ops::uninstall_m0_bogdy(&p, purge)
+                    } else if st.is_vodka() {
                         ops::uninstall_m0_vodka(&p, purge)
                     } else {
                         ops::uninstall_m0(&p, purge)
@@ -3564,6 +3994,16 @@ mod win_gui {
             }
             WM_TIMER => {
                 if wparam.0 == ANIM_TIMER_ID {
+                    let poll_pad = with_app(|ctx| {
+                        let st = ctx.ui.borrow();
+                        st.active_tab == NavTab::Keybinds || st.capturing_slot != 0
+                    })
+                    .unwrap_or(false);
+                    let pad_moved = if poll_pad {
+                        poll_gui_gamepad_tick(hwnd)
+                    } else {
+                        false
+                    };
                     let moved = with_app(|ctx| {
                         let mut st = ctx.ui.borrow_mut();
                         let now = Instant::now();
@@ -3574,12 +4014,13 @@ mod win_gui {
                     .unwrap_or(false);
                     sync_path_edit_visibility(hwnd);
                     sync_animation_timer(hwnd);
-                    if moved {
+                    if moved || pad_moved {
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
                 } else if wparam.0 == SCAN_TIMER_ID {
+                    let _ = poll_gui_gamepad_tick(hwnd);
                     run_standalone_scan_tick(hwnd);
                     sync_gui_hotkeys_from_disk(hwnd);
                 }
@@ -3635,6 +4076,7 @@ mod win_gui {
                         ref html_url,
                         ref setup_exe_url,
                         ref vodka_exe_url,
+                        ref bogdy_exe_url,
                         ref standalone_exe_url,
                         ref sha256sums_url,
                         ..
@@ -3643,6 +4085,7 @@ mod win_gui {
                         let target_url = match st.edition {
                             ui_state::AppEdition::TrainerOnly => standalone_exe_url.as_ref(),
                             ui_state::AppEdition::VodkaBooster => vodka_exe_url.as_ref(),
+                            ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url.as_ref(),
                             ui_state::AppEdition::LarpSetup => setup_exe_url.as_ref(),
                         };
                         if st.auto_install_updates
@@ -3871,8 +4314,14 @@ mod win_gui {
                         request_repaint(hwnd);
                         return LRESULT(0);
                     }
-                    let is_vodka = with_app(|ctx| ctx.ui.borrow().is_vodka()).unwrap_or(false);
-                    let display = if is_vodka {
+                    let (is_vodka, is_bogdy) = with_app(|ctx| {
+                        let st = ctx.ui.borrow();
+                        (st.is_vodka(), st.is_bogdy())
+                    })
+                    .unwrap_or((false, false));
+                    let display = if is_bogdy {
+                        ops::normalize_bogdy_dir(&dropped_path)
+                    } else if is_vodka {
                         ops::normalize_vodka_dir(&dropped_path)
                     } else {
                         ops::normalize_larp_dir(&dropped_path)
@@ -3965,16 +4414,21 @@ mod win_gui {
             )
         } else {
             let is_vodka = edition.is_vodka();
+            let is_bogdy = edition.is_bogdy();
             let dir = initial_arg
                 .and_then(|p| {
-                    if is_vodka {
+                    if is_bogdy {
+                        ops::normalize_bogdy_dir(&p)
+                    } else if is_vodka {
                         ops::normalize_vodka_dir(&p)
                     } else {
                         ops::normalize_larp_dir(&p)
                     }
                 })
                 .or_else(|| {
-                    if is_vodka {
+                    if is_bogdy {
+                        ops::auto_detect_bogdy_dir()
+                    } else if is_vodka {
                         ops::auto_detect_vodka_dir()
                     } else {
                         ops::auto_detect_larp_dir()
@@ -4020,6 +4474,7 @@ mod win_gui {
             let class_name = match edition {
                 ui_state::AppEdition::TrainerOnly => w!("M0ModMenuViceGlassStandaloneWnd"),
                 ui_state::AppEdition::VodkaBooster => w!("M0ModMenuViceGlassVodkaWnd"),
+                ui_state::AppEdition::VictoryBogdyNvidia => w!("M0ModMenuViceGlassBogdyNvidiaWnd"),
                 ui_state::AppEdition::LarpSetup => w!("M0ModMenuViceGlassSetupWnd"),
             };
             let app_icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default();
@@ -4045,6 +4500,9 @@ mod win_gui {
                 ),
                 ui_state::AppEdition::VodkaBooster => format!(
                     "M0 VODKA Booster v{APP_VERSION} — Auto-Tuning Booster, Picture Studio & Trainer"
+                ),
+                ui_state::AppEdition::VictoryBogdyNvidia => format!(
+                    "M0 VIctory Bogdy NVIDIA v{APP_VERSION} — NVIDIA Booster, Streamline Shield & Direct Play"
                 ),
                 ui_state::AppEdition::LarpSetup => format!(
                     "M0 Mod Menu v{APP_VERSION} — Full Setup (Booster + Trainer)"
@@ -4177,6 +4635,9 @@ mod win_gui {
                     scan_timer_active: Cell::new(false),
                     ui: RefCell::new(ui_state),
                     renderer: RefCell::new(renderer),
+                    pad_poller: RefCell::new(m0_mod_menu::gamepad::GamepadPoller::new()),
+                    pad_capture: RefCell::new(m0_mod_menu::gamepad::PadCaptureState::new()),
+                    pad_cap_active_slot: Cell::new(0),
                 });
             });
 
@@ -4201,16 +4662,26 @@ mod win_gui {
                     st.update_state = UpdateState::UpToDate {
                         latest_tag: format!("v{APP_VERSION}"),
                     };
-                    let host_running = if st.is_vodka() {
+                    let host_running = if st.is_bogdy() {
+                        ops::is_bogdy_running()
+                    } else if st.is_vodka() {
                         ops::is_vodka_running()
                     } else {
                         ops::is_larp_running()
                     };
-                    let host_name = if st.is_vodka() { "VODKA" } else { "Larp" };
+                    let host_name = if st.is_bogdy() {
+                        "VIctory Bogdy"
+                    } else if st.is_vodka() {
+                        "VODKA"
+                    } else {
+                        "Larp"
+                    };
                     if st.path_valid && st.already_installed && !host_running {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         let hk = st.current_hotkeys();
-                        let res = if st.is_vodka() {
+                        let res = if st.is_bogdy() {
+                            ops::install_m0_bogdy(&p, &st.hw, hk)
+                        } else if st.is_vodka() {
                             ops::install_m0_vodka(&p, &st.hw, hk)
                         } else {
                             ops::install_m0(&p, &st.hw, hk)

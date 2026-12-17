@@ -43,6 +43,7 @@ pub enum UpdateState {
         html_url: String,
         setup_exe_url: Option<String>,
         vodka_exe_url: Option<String>,
+        bogdy_exe_url: Option<String>,
         standalone_exe_url: Option<String>,
         manual_zip_url: Option<String>,
         sha256sums_url: Option<String>,
@@ -309,6 +310,7 @@ pub fn spawn_in_game_install_update(
                         sha256sums_url,
                         setup_exe_url,
                         vodka_exe_url,
+                        bogdy_exe_url,
                         standalone_exe_url,
                     } => {
                         let Some(zip_url) = manual_zip_url.clone() else {
@@ -361,6 +363,7 @@ pub fn spawn_in_game_install_update(
                                     html_url,
                                     setup_exe_url,
                                     vodka_exe_url,
+                                    bogdy_exe_url,
                                     standalone_exe_url,
                                     manual_zip_url,
                                     sha256sums_url,
@@ -578,9 +581,11 @@ fn extract_release_asset_urls(
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 ) {
     let mut setup_exe: Option<String> = None;
     let mut vodka_exe: Option<String> = None;
+    let mut bogdy_exe: Option<String> = None;
     let mut standalone_exe: Option<String> = None;
     let mut manual_zip: Option<String> = None;
     let mut sha256sums: Option<String> = None;
@@ -597,6 +602,11 @@ fn extract_release_asset_urls(
                 setup_exe = Some(url);
             } else if vodka_exe.is_none() && base == "m0-vodka-booster.exe" {
                 vodka_exe = Some(url);
+            } else if bogdy_exe.is_none()
+                && (base == "victory-bogdy-nvidia-launcher.exe"
+                    || base == "m0-victorybogdy-nvidia.exe")
+            {
+                bogdy_exe = Some(url);
             } else if standalone_exe.is_none()
                 && (base == "m0-trainer-only.exe" || base == "m0-mod-menu-standalone.exe")
             {
@@ -612,7 +622,7 @@ fn extract_release_asset_urls(
         }
         pos = start + 22;
     }
-    (setup_exe, vodka_exe, standalone_exe, manual_zip, sha256sums)
+    (setup_exe, vodka_exe, bogdy_exe, standalone_exe, manual_zip, sha256sums)
 }
 
 pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateState {
@@ -621,7 +631,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
     };
     let html_url = extract_json_string(json, "html_url")
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-    let (setup_exe_url, vodka_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
+    let (setup_exe_url, vodka_exe_url, bogdy_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
         extract_release_asset_urls(json);
 
     if is_newer_version(current_version, &tag) {
@@ -630,6 +640,7 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
             html_url,
             setup_exe_url,
             vodka_exe_url,
+            bogdy_exe_url,
             standalone_exe_url,
             manual_zip_url,
             sha256sums_url,
@@ -1706,6 +1717,7 @@ mod tests {
                     "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Vodka-Booster.exe"
                         .into()
                 ),
+                bogdy_exe_url: None,
                 standalone_exe_url: Some(
                     "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Trainer-Only.exe"
                         .into()

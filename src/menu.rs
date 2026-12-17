@@ -114,6 +114,7 @@ pub enum SubmenuId {
     TrainerVehicleCustoms,
     TrainerVehicleCustomize,
     TrainerVehicleCustomizeMore,
+    TrainerRegisteredVehicles,
     TrainerWeapons,
     TrainerWeaponArmory,
     TrainerTeleport,
@@ -159,6 +160,7 @@ impl SubmenuId {
                 | Self::TrainerVehicleCustoms
                 | Self::TrainerVehicleCustomize
                 | Self::TrainerVehicleCustomizeMore
+                | Self::TrainerRegisteredVehicles
                 | Self::TrainerWeapons
                 | Self::TrainerWeaponArmory
                 | Self::TrainerTeleport
@@ -231,6 +233,7 @@ impl SubmenuId {
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS",
             Self::TrainerVehicleCustomize => "CUSTOMIZE THIS CAR",
             Self::TrainerVehicleCustomizeMore => "MORE PARTS",
+            Self::TrainerRegisteredVehicles => "MY REGISTERED VEHICLES",
             Self::TrainerWeapons => "WEAPONS & FUN",
             Self::TrainerWeaponArmory => "WEAPON SELECTOR",
             Self::TrainerTeleport => "TELEPORT ATLAS",
@@ -283,6 +286,7 @@ impl SubmenuId {
             Self::TrainerVehicleCustoms => "VEHICLE CUSTOMS & MODS",
             Self::TrainerVehicleCustomize => "EVERY PAINT & THIS CAR'S PARTS",
             Self::TrainerVehicleCustomizeMore => "EVERY OTHER PART THIS CAR HAS",
+            Self::TrainerRegisteredVehicles => "PERSONAL CARS, BIKES, BOATS & AIRCRAFT",
             Self::TrainerWeapons => "ARSENAL & FUN GUNS",
             Self::TrainerWeaponArmory => "SELECT & EQUIP ANY WEAPON",
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
@@ -534,6 +538,9 @@ pub enum ItemAction {
     CycleOpenHotkey,
     CycleTrainerHotkey,
     CycleWaypointHotkey,
+    BindOpenPad,
+    BindTrainerPad,
+    BindWaypointPad,
     ToggleAutoCheckUpdates,
     ToggleAutoInstallUpdates,
     ToggleQuickHotkeys,
@@ -573,6 +580,11 @@ impl ItemAction {
                     | crate::trainer_ui::TrainerAction::ApplyNamedOutfit(_)
                     | crate::trainer_ui::TrainerAction::EquipWardrobePart(_, true)
                     | crate::trainer_ui::TrainerAction::UnlockVaultRadio
+                    | crate::trainer_ui::TrainerAction::RegisterCurrentVeh
+                    | crate::trainer_ui::TrainerAction::DeliverRegisteredVeh(_)
+                    | crate::trainer_ui::TrainerAction::WarpRegisteredVeh(_)
+                    | crate::trainer_ui::TrainerAction::SetActiveRegisteredVeh(_)
+                    | crate::trainer_ui::TrainerAction::UnregisterVeh(_)
             )
         )
     }
@@ -3802,6 +3814,60 @@ impl BoostMenuState {
                 }
                 save_auto = true;
             }
+            ItemAction::BindOpenPad => {
+                if delta == 0 {
+                    crate::set_pad_capture_slot(1);
+                    self.push_toast(
+                        "Press & release Controller / DualShock buttons (Esc = cancel, Backspace = Off)...",
+                        true,
+                    );
+                } else {
+                    self.cfg.open_pad = crate::gamepad::cycle_pad_choice(
+                        self.cfg.open_pad,
+                        delta,
+                        crate::gamepad::OPEN_PAD_CHOICES,
+                        self.cfg.trainer_pad,
+                        self.cfg.waypoint_pad,
+                    );
+                    save_auto = true;
+                }
+            }
+            ItemAction::BindTrainerPad => {
+                if delta == 0 {
+                    crate::set_pad_capture_slot(2);
+                    self.push_toast(
+                        "Press & release Controller / DualShock buttons for Trainer (Esc = cancel, Backspace = Off)...",
+                        true,
+                    );
+                } else {
+                    self.cfg.trainer_pad = crate::gamepad::cycle_pad_choice(
+                        self.cfg.trainer_pad,
+                        delta,
+                        crate::gamepad::TRAINER_PAD_CHOICES,
+                        self.cfg.open_pad,
+                        self.cfg.waypoint_pad,
+                    );
+                    save_auto = true;
+                }
+            }
+            ItemAction::BindWaypointPad => {
+                if delta == 0 {
+                    crate::set_pad_capture_slot(3);
+                    self.push_toast(
+                        "Press & release Controller / DualShock buttons for Waypoint (Esc = cancel, Backspace = Off)...",
+                        true,
+                    );
+                } else {
+                    self.cfg.waypoint_pad = crate::gamepad::cycle_pad_choice(
+                        self.cfg.waypoint_pad,
+                        delta,
+                        crate::gamepad::WAYPOINT_PAD_CHOICES,
+                        self.cfg.open_pad,
+                        self.cfg.trainer_pad,
+                    );
+                    save_auto = true;
+                }
+            }
             ItemAction::ToggleAutoCheckUpdates => {
                 self.cfg.auto_check_updates = !self.cfg.auto_check_updates;
                 save_auto = true;
@@ -4037,6 +4103,7 @@ impl BoostMenuState {
                         | SubmenuId::TrainerVehicleCustoms
                         | SubmenuId::TrainerVehicleCustomize
                         | SubmenuId::TrainerVehicleCustomizeMore
+                        | SubmenuId::TrainerRegisteredVehicles
                         | SubmenuId::TrainerWeapons
                         | SubmenuId::TrainerWeaponArmory
                         | SubmenuId::TrainerPeds
@@ -6437,7 +6504,28 @@ impl BoostMenuState {
                 items
             }
 
-            SubmenuId::HudThemes => vec![
+            SubmenuId::HudThemes => {
+                let pad_kind = crate::detected_controller_kind();
+                let ps_labels = pad_kind.is_playstation()
+                    || c.prompts_mode == crate::config::PromptsModeOpt::PlayStation;
+                let cap_slot = crate::pad_capture_slot();
+                let cap_hold = crate::pad_capture_hold_mask();
+                let fmt_pad_slot = |slot: u8, mask: u32| -> String {
+                    if cap_slot == slot {
+                        if cap_hold != 0 {
+                            format!(
+                                "Hold: {}...",
+                                crate::gamepad::pad_bind_display_name(cap_hold, ps_labels)
+                            )
+                        } else {
+                            "Press Pad / DS4...".to_owned()
+                        }
+                    } else {
+                        crate::gamepad::pad_bind_display_name(mask, ps_labels)
+                    }
+                };
+                let pad_badge = pad_kind.badge();
+                vec![
                 MenuItem::toggle(
                     "Telemetry HUD",
                     c.hud_enabled,
@@ -6519,6 +6607,36 @@ impl BoostMenuState {
                     "Default: F6 (instant teleport to map waypoint, or Off)",
                     "Works anytime in-world even with the menu closed.",
                 ),
+                MenuItem::value(
+                    "Menu Controller",
+                    fmt_pad_slot(1, c.open_pad),
+                    ItemAction::BindOpenPad,
+                    ApplyMode::LiveInstant,
+                    "Enter/Cross to assign any Xbox or DualShock combo; Left/Right presets",
+                    format!(
+                        "Detected: {pad_badge}. Supports Xbox XInput, DualShock 4 & DualSense (USB/BT). Hold 2 buttons (e.g. L1+R1, L3+R3) or press Touchpad/Mute."
+                    ),
+                ),
+                MenuItem::value(
+                    "Trainer Controller",
+                    fmt_pad_slot(2, c.trainer_pad),
+                    ItemAction::BindTrainerPad,
+                    ApplyMode::LiveInstant,
+                    "Enter/Cross to assign Trainer button combo; Left/Right presets",
+                    format!(
+                        "Detected: {pad_badge}. Opens Built-In GTA VI Trainer directly from Xbox, DualShock 4 or DualSense (Backspace = Off)."
+                    ),
+                ),
+                MenuItem::value(
+                    "Waypoint Controller",
+                    fmt_pad_slot(3, c.waypoint_pad),
+                    ItemAction::BindWaypointPad,
+                    ApplyMode::LiveInstant,
+                    "Enter/Cross to assign Waypoint TP combo; Left/Right presets",
+                    format!(
+                        "Detected: {pad_badge}. Instant map waypoint teleport (default L1/LB + D-Left is GTA radio-safe; Backspace = Off)."
+                    ),
+                ),
                 MenuItem::toggle(
                     "Auto-Check GitHub Updates",
                     c.auto_check_updates,
@@ -6558,7 +6676,8 @@ impl BoostMenuState {
                     "Clears >50ms stutter and hitch counters",
                     "Useful before a fresh driving test.",
                 ),
-            ],
+            ]
+            }
 
             SubmenuId::Diagnostics => {
                 let gov = governor::snapshot();

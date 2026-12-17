@@ -907,6 +907,19 @@ pub enum MainThreadCmd {
     ApplyStagedCustomCharacter,
     /// M0 v1.7.3: Snapshots current live hairstyle, hair color & facial hair into the Hair/Beard Lock watchdog.
     SnapshotLockedGrooming,
+    /// M0 Personal Registered Vehicle: marks current or nearby car/bike/quad/boat/heli/plane as owned.
+    RegisterCurrentVehicle,
+    /// M0 Personal Registered Vehicle: delivers live registered vehicle (or respawns/restores snapshot) and optionally warps inside.
+    DeliverRegisteredVehicle {
+        id: u64,
+        warp_inside: bool,
+    },
+    /// M0 Personal Registered Vehicle: switches the active slot in `registered_vehicles.json`.
+    SetActiveRegisteredVehicle(u64),
+    /// M0 Personal Registered Vehicle: removes a slot from `registered_vehicles.json`.
+    UnregisterVehicle(u64),
+    /// M0 Personal Registered Vehicle: toggles automatic restoration of active registered ride on restart.
+    SetAutoRestoreRegisteredVehicle(bool),
 }
 
 /// Live telemetry snapshot for Wave 6 features (Immobilizer/Keyless Bypass, Granular Body Morphs,
@@ -1158,6 +1171,7 @@ enum VehPostSpawn {
     Chaos(ChaosVehSpec),
     GhostPreview(u64),
     SavedCustom,
+    RegisteredVehicle(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3777,6 +3791,168 @@ impl PresetVehSpec {
             || (self.grip_mult - 1.0).abs() > 0.02
             || (self.fuel_rate - 1.0).abs() > 0.02
     }
+}
+
+/// Live UI row for one persistent personal registered vehicle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegisteredVehicleUiRow {
+    pub id: u64,
+    pub name: String,
+    pub type_tag: String,
+    pub plate: String,
+    pub is_active: bool,
+    pub is_live_in_world: bool,
+    pub is_current: bool,
+}
+
+/// Cached UI snapshot of the player's personal registered vehicles (zero disk I/O on render thread).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegisteredVehiclesSnapshot {
+    pub current_is_registered: bool,
+    pub current_type_tag: String,
+    pub current_label: String,
+    pub active_id: u64,
+    pub active_label: String,
+    pub active_tag: String,
+    pub active_live: bool,
+    pub auto_restore_on_boot: bool,
+    pub entries: Vec<RegisteredVehicleUiRow>,
+}
+
+#[derive(Clone, Debug)]
+struct LiveRegisteredVeh {
+    entry: trainer::RegisteredVehicleEntry,
+    veh: u64,
+    ent_id: u32,
+}
+
+#[derive(Default)]
+struct RegisteredVehRuntime {
+    loaded: bool,
+    store: trainer::RegisteredVehicleStore,
+    live_bindings: Vec<(u64, u64, u32)>,
+    boot_restore_done: bool,
+    boot_ready_ticks: u32,
+    sync_counter: u32,
+}
+
+static REGISTERED_VEH_RT: OnceLock<Mutex<RegisteredVehRuntime>> = OnceLock::new();
+static UI_REGISTERED_SNAPSHOT: OnceLock<Mutex<RegisteredVehiclesSnapshot>> = OnceLock::new();
+static PENDING_REGISTERED_VEH_POST: Mutex<Option<(u64, trainer::SavedCustomVehicle, Option<[f32; 4]>)>> =
+    Mutex::new(None);
+static BOOT_RESTORED_VEH_TOAST: Mutex<Option<String>> = Mutex::new(None);
+static CURRENT_VEH_IS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_boot_restored_vehicle_toast() -> Option<String> {
+    BOOT_RESTORED_VEH_TOAST.lock().ok().and_then(|mut g| g.take())
+}
+
+fn registered_veh_rt() -> &'static Mutex<RegisteredVehRuntime> {
+    REGISTERED_VEH_RT.get_or_init(|| Mutex::new(RegisteredVehRuntime::default()))
+}
+
+fn ui_registered_snapshot_lock() -> &'static Mutex<RegisteredVehiclesSnapshot> {
+    UI_REGISTERED_SNAPSHOT.get_or_init(|| Mutex::new(RegisteredVehiclesSnapshot::default()))
+}
+
+fn build_registered_snapshot(
+    rt: &RegisteredVehRuntime,
+    current_veh: Option<u64>,
+) -> RegisteredVehiclesSnapshot {
+    let cur_v = current_veh.unwrap_or(0);
+    let mut rows = Vec::with_capacity(rt.store.entries.len());
+    let mut current_is_registered = false;
+    let mut current_type_tag = String::new();
+    let mut current_label = String::new();
+    let mut active_label = String::new();
+    let mut active_tag = String::new();
+    let mut active_live = false;
+
+    for e in &rt.store.entries {
+        let bound_veh = rt
+            .live_bindings
+            .iter()
+            .find(|&&(id, _, _)| id == e.id)
+            .map_or(0, |&(_, v, _)| v);
+        let is_live = bound_veh > 0x10000;
+        let is_active = e.id == rt.store.active_id;
+        let is_current = cur_v > 0x10000 && bound_veh == cur_v;
+        if is_current {
+            current_is_registered = true;
+            current_type_tag = e.type_tag.clone();
+            current_label = e.vehicle.name.clone();
+        }
+        if is_active {
+            active_label = e.vehicle.name.clone();
+            active_tag = e.type_tag.clone();
+            active_live = is_live;
+        }
+        rows.push(RegisteredVehicleUiRow {
+            id: e.id,
+            name: e.vehicle.name.clone(),
+            type_tag: e.type_tag.clone(),
+            plate: e.vehicle.plate_text.clone(),
+            is_active,
+            is_live_in_world: is_live,
+            is_current,
+        });
+    }
+
+    RegisteredVehiclesSnapshot {
+        current_is_registered,
+        current_type_tag,
+        current_label,
+        active_id: rt.store.active_id,
+        active_label,
+        active_tag,
+        active_live,
+        auto_restore_on_boot: rt.store.auto_restore_on_boot,
+        entries: rows,
+    }
+}
+
+fn refresh_registered_snapshot_from_rt(rt: &RegisteredVehRuntime, current_veh: Option<u64>) {
+    let snap = build_registered_snapshot(rt, current_veh);
+    CURRENT_VEH_IS_REGISTERED.store(snap.current_is_registered, Ordering::Relaxed);
+    if let Ok(mut g) = ui_registered_snapshot_lock().lock() {
+        *g = snap;
+    }
+}
+
+fn ensure_registered_store_loaded_locked(rt: &mut RegisteredVehRuntime) {
+    if rt.loaded {
+        return;
+    }
+    rt.loaded = true;
+    rt.store = trainer::load_registered_vehicles_persistent(&crate::config::resolve_stuff_dir());
+    refresh_registered_snapshot_from_rt(rt, None);
+}
+
+pub fn registered_vehicles_snapshot() -> RegisteredVehiclesSnapshot {
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+    }
+    ui_registered_snapshot_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+#[inline]
+pub fn is_current_vehicle_registered() -> bool {
+    CURRENT_VEH_IS_REGISTERED.load(Ordering::Relaxed)
+}
+
+fn is_veh_registered_ptr(veh: u64, ent_id: u32) -> bool {
+    if veh <= 0x10000 || ent_id == 0 {
+        return false;
+    }
+    let Ok(rt) = registered_veh_rt().try_lock() else {
+        return false;
+    };
+    rt.live_bindings
+        .iter()
+        .any(|&(_, v, e)| v == veh && e == ent_id)
 }
 
 static PRESET_VEH_SPEC: Mutex<Option<PresetVehSpec>> = Mutex::new(None);
@@ -10104,6 +10280,9 @@ fn step_extra_powers_and_photo_freeze(
         }
     }
     step_delete_watch(base, rvas, tick);
+    if tick % 30 == 0 {
+        step_registered_vehicles(base, rvas, tick);
+    }
     step_temperament_verify(base, rvas);
     step_spawn_paint_settle(base, rvas);
     step_customize_rescan(base, rvas);
@@ -10595,12 +10774,25 @@ fn resolve_model_id_any(base: u64, rvas: &RvaTable, hash64: u64) -> u32 {
     model_id
 }
 
+/// Returns `(forward_meters, up_meters)` drop clearance scaled safely by `VehicleType`
+/// (`Plane/Blimp`, `Heli`, `Boat/Watercraft`, vs standard ground road vehicles).
+#[inline]
+pub(crate) fn spawn_clearance_for_vehicle_type(veh_type: Option<u8>) -> (f32, f32) {
+    match veh_type {
+        Some(1 | 6) => (11.5, 1.20),      // Plane / Blimp wing clearance
+        Some(5) => (9.5, 1.00),           // Helicopter rotor clearance
+        Some(9 | 10 | 11) => (8.5, 0.75), // Boat / Watercraft hull clearance
+        _ => (5.8, 0.55),                 // Cars / Bikes / Quads
+    }
+}
+
 /// Drops a newly spawned `CVehicle*` cleanly right in front of the player (unfrozen; skips the
 /// harsh downward velocity slam when `warp_inside == true` so driver-seat warp never glitches!).
 fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64, warp_inside: bool) {
     if veh < 0x10000 {
         return;
     }
+    let (fwd_dist, up_off) = spawn_clearance_for_vehicle_type(read_vehicle_type(veh, rvas));
     if let Some(ped) = read_local_ped(base, rvas)
         && let Some((right, fwd, _up, pos)) = trainer::read_entity_basis_and_pos(ped, rvas)
     {
@@ -10610,9 +10802,7 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64, warp_in
         let rlen = right[0].hypot(right[1]).max(0.001);
         let rx = right[0] / rlen;
         let ry = right[1] / rlen;
-        // Place 5.8m right in front of player at ground-drop height (+0.55m above ped feet)
-        // instead of the engine cheat's +2.0m floating sky offset!
-        let drop_pos = [pos[0] + fx * 5.8, pos[1] + fy * 5.8, pos[2] + 0.55];
+        let drop_pos = [pos[0] + fx * fwd_dist, pos[1] + fy * fwd_dist, pos[2] + up_off];
         let _ = teleport_entity_native(
             base,
             rvas,
@@ -10635,11 +10825,14 @@ fn drop_vehicle_in_front_of_player(base: u64, rvas: &RvaTable, veh: u64, warp_in
     }
 }
 
-/// Returns `true` for interactive/manual vehicle spawns (`None` or `SavedCustom`),
+/// Returns `true` for interactive/manual vehicle spawns (`None`, `SavedCustom`, or `RegisteredVehicle`),
 /// skipping high-frequency background spawns (`GhostPreview`, `Chaos`, `Launch`) from log breadcrumbs.
 #[inline]
 fn is_manual_veh_spawn(post: Option<VehPostSpawn>) -> bool {
-    matches!(post, None | Some(VehPostSpawn::SavedCustom))
+    matches!(
+        post,
+        None | Some(VehPostSpawn::SavedCustom | VehPostSpawn::RegisteredVehicle(_))
+    )
 }
 
 /// Appends one concise crash-diagnostic breadcrumb line to `menyooStuff/menyoo_proxy.log`
@@ -10744,6 +10937,9 @@ fn try_complete_veh_drop(
                     log_veh_spawn_breadcrumb(&format!(
                         "done saved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
                     ));
+                }
+                Some(VehPostSpawn::RegisteredVehicle(reg_id)) => {
+                    complete_registered_vehicle_spawn(base, rvas, veh, reg_id, warp_inside);
                 }
                 None => {
                     DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
@@ -12640,6 +12836,21 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::SnapshotLockedGrooming => {
             apply_snapshot_locked_grooming(base, rvas);
         }
+        MainThreadCmd::RegisterCurrentVehicle => {
+            register_current_vehicle_now(base, rvas);
+        }
+        MainThreadCmd::DeliverRegisteredVehicle { id, warp_inside } => {
+            deliver_registered_vehicle_now(base, rvas, id, warp_inside);
+        }
+        MainThreadCmd::SetActiveRegisteredVehicle(id) => {
+            set_active_registered_vehicle_now(base, rvas, id);
+        }
+        MainThreadCmd::UnregisterVehicle(id) => {
+            unregister_vehicle_now(base, rvas, id);
+        }
+        MainThreadCmd::SetAutoRestoreRegisteredVehicle(on) => {
+            set_auto_restore_registered_vehicle_now(base, rvas, on);
+        }
     }
 }
 
@@ -12731,6 +12942,11 @@ fn apply_disable_veh_cam_autocenter(base: u64, rvas: &RvaTable, disable: bool) {
 /// vehicle if `None`), ensuring 100% parity for paint IDs 0..=3, custom RGB, LSC mods, toggle mod
 /// bits (Turbo/Nitrous/Hydraulics/Subwoofer/Xenon), bulletproof tires, drift mode, neon, tint, plate,
 /// dirt, gloss, livery, extras, grip, fuel rate, god mode, and immobilizer/tracker settings!
+#[inline]
+pub(crate) fn should_apply_rgb_override(rgb: [u8; 3]) -> bool {
+    rgb != [0, 0, 0]
+}
+
 fn apply_saved_custom_vehicle_now(
     base: u64,
     rvas: &RvaTable,
@@ -12743,25 +12959,33 @@ fn apply_saved_custom_vehicle_now(
     {
         SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
     }
-    LAST_VEH_CUSTOM_RGB.store(
-        0x0100_0000u32
-            | (u32::from(v.primary_rgb[0]) << 16)
-            | (u32::from(v.primary_rgb[1]) << 8)
-            | u32::from(v.primary_rgb[2]),
-        Ordering::Relaxed,
-    );
-    apply_vehicle_primary_rgb_native(base, rvas, v.primary_rgb);
-    apply_vehicle_rgb_slot_f32(
-        base,
-        rvas,
-        [
-            f32::from(v.secondary_rgb[0]) / 255.0,
-            f32::from(v.secondary_rgb[1]) / 255.0,
-            f32::from(v.secondary_rgb[2]) / 255.0,
-        ],
-        true,
-        true,
-    );
+    let resolved_veh = target_veh.or_else(|| active_or_last_or_nearby_vehicle(base, rvas, 12.0));
+    let road_safe = resolved_veh.is_none_or(|veh| vehicle_is_road_class_safe(veh, rvas));
+    let has_paint_mod = |cat: u32| cat != 0 && v.mod_items.iter().any(|&(c, item)| c == cat && item != 0);
+
+    if should_apply_rgb_override(v.primary_rgb) && !has_paint_mod(rvas.veh_paint_cat_primary) {
+        LAST_VEH_CUSTOM_RGB.store(
+            0x0100_0000u32
+                | (u32::from(v.primary_rgb[0]) << 16)
+                | (u32::from(v.primary_rgb[1]) << 8)
+                | u32::from(v.primary_rgb[2]),
+            Ordering::Relaxed,
+        );
+        apply_vehicle_primary_rgb_native(base, rvas, v.primary_rgb);
+    }
+    if should_apply_rgb_override(v.secondary_rgb) && !has_paint_mod(rvas.veh_paint_cat_secondary) {
+        apply_vehicle_rgb_slot_f32(
+            base,
+            rvas,
+            [
+                f32::from(v.secondary_rgb[0]) / 255.0,
+                f32::from(v.secondary_rgb[1]) / 255.0,
+                f32::from(v.secondary_rgb[2]) / 255.0,
+            ],
+            true,
+            true,
+        );
+    }
     for (slot, &pid) in v.paint_ids.iter().enumerate() {
         if pid > 0 {
             apply_vehicle_paint_preset_id(base, rvas, slot as u8, pid);
@@ -12770,59 +12994,77 @@ fn apply_saved_custom_vehicle_now(
     if v.paint_ids[0] == 0 && v.paint_preset_idx > 0 {
         apply_vehicle_paint_preset_id(base, rvas, 0, v.paint_preset_idx.min(255) as u8);
     }
-    let eff_kit = if v.driving_style != 0 {
-        u32::from(v.driving_style)
-    } else {
-        v.mod_kit
-    };
-    apply_vehicle_mod_kit(base, rvas, eff_kit);
-    if v.driving_style != 0 {
-        apply_vehicle_driving_style_id(base, rvas, u32::from(v.driving_style));
-    }
-    if v.mod_bits_mask != 0 {
-        for bit in 0..64u32 {
-            if (v.mod_bits_mask & (1u64 << bit)) != 0 {
-                apply_vehicle_mod_bit(base, rvas, bit, true);
+    if road_safe {
+        let eff_kit = if v.driving_style != 0 {
+            u32::from(v.driving_style)
+        } else {
+            v.mod_kit
+        };
+        if eff_kit != 0 {
+            apply_vehicle_mod_kit(base, rvas, eff_kit);
+        }
+        if v.driving_style != 0 {
+            apply_vehicle_driving_style_id(base, rvas, u32::from(v.driving_style));
+        }
+        if v.mod_bits_mask != 0 {
+            for bit in 0..64u32 {
+                if (v.mod_bits_mask & (1u64 << bit)) != 0 {
+                    apply_vehicle_mod_bit(base, rvas, bit, true);
+                }
             }
         }
+        if v.bulletproof_tires {
+            apply_vehicle_bulletproof_tires(base, rvas, true);
+        }
+        if v.drift_mode {
+            apply_vehicle_drift_mode(base, rvas, true);
+        }
+        if v.neon_enabled || v.neon_channels != 0 {
+            apply_vehicle_neon_rgb(
+                base,
+                rvas,
+                [
+                    f32::from(v.neon_rgb[0]) / 255.0,
+                    f32::from(v.neon_rgb[1]) / 255.0,
+                    f32::from(v.neon_rgb[2]) / 255.0,
+                ],
+            );
+            let neon_ch = [
+                (v.neon_channels & 1) != 0,
+                (v.neon_channels & 2) != 0,
+                (v.neon_channels & 4) != 0,
+                (v.neon_channels & 8) != 0,
+            ];
+            apply_vehicle_neon_enabled(base, rvas, true);
+            apply_vehicle_neon_channels(base, rvas, neon_ch);
+        }
     }
-    apply_vehicle_bulletproof_tires(base, rvas, v.bulletproof_tires);
-    apply_vehicle_drift_mode(base, rvas, v.drift_mode);
     apply_vehicle_dirt_level(base, rvas, v.dirt_level);
-    apply_vehicle_god_mode(base, rvas, v.invincible);
-    apply_vehicle_neon_rgb(
-        base,
-        rvas,
-        [
-            f32::from(v.neon_rgb[0]) / 255.0,
-            f32::from(v.neon_rgb[1]) / 255.0,
-            f32::from(v.neon_rgb[2]) / 255.0,
-        ],
-    );
-    let neon_ch = [
-        (v.neon_channels & 1) != 0,
-        (v.neon_channels & 2) != 0,
-        (v.neon_channels & 4) != 0,
-        (v.neon_channels & 8) != 0,
-    ];
-    apply_vehicle_neon_enabled(base, rvas, v.neon_enabled || v.neon_channels != 0);
-    apply_vehicle_neon_channels(base, rvas, neon_ch);
+    if v.invincible {
+        apply_vehicle_god_mode(base, rvas, true);
+    }
     if v.window_tint > 0 {
         let tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
         apply_vehicle_tint_param(base, rvas, tint_param);
     }
     apply_vehicle_gloss(base, rvas, v.gloss);
-    apply_vehicle_livery(base, rvas, v.livery);
+    if v.livery > 0 {
+        apply_vehicle_livery(base, rvas, v.livery);
+    }
     if !v.plate_text.trim().is_empty()
-        && let Some(veh) = active_or_last_vehicle(base, rvas)
+        && let Some(veh) = resolved_veh
     {
         let plate8 = sanitize_license_plate_text(&v.plate_text);
         let len = plate8.iter().position(|&b| b == 0).unwrap_or(8);
         let text = std::str::from_utf8(&plate8[..len]).unwrap_or("");
         let _ = apply_vehicle_plate_text_on(base, rvas, veh, text);
     }
-    apply_vehicle_fuel_rate(base, rvas, v.fuel_rate);
-    apply_vehicle_grip_mult(base, rvas, v.grip_mult.clamp(0.25, 2.50));
+    if (v.fuel_rate - 1.0).abs() > 0.02 {
+        apply_vehicle_fuel_rate(base, rvas, v.fuel_rate);
+    }
+    if road_safe && (v.grip_mult - 1.0).abs() > 0.02 {
+        apply_vehicle_grip_mult(base, rvas, v.grip_mult.clamp(0.25, 2.50));
+    }
     DISABLE_CLONE_KEY_WAS_ACTIVE.store(v.disable_clone_key, Ordering::Relaxed);
     set_disable_veh_keyless_global(base, rvas, v.disable_clone_key);
     if v.disable_clone_key {
@@ -38907,7 +39149,7 @@ fn delete_my_spawned_vehicles(base: u64, rvas: &RvaTable, all: bool) -> u32 {
         let Ok(mut list) = MY_SPAWNED_VEHS.lock() else {
             return 0;
         };
-        list.retain(|&(v, e)| veh_ptr_still_is(base, rvas, v, e));
+        list.retain(|&(v, e)| veh_ptr_still_is(base, rvas, v, e) && !is_veh_registered_ptr(v, e));
         if all {
             std::mem::take(&mut *list)
         } else {
@@ -38944,6 +39186,576 @@ fn delete_my_spawned_vehicles(base: u64, rvas: &RvaTable, all: bool) -> u32 {
         cancel_spawn_paint_settle_for(veh);
     }
     removed
+}
+
+fn unlock_registered_vehicle_doors(base: u64, rvas: &RvaTable, veh: u64) {
+    if veh <= 0x10000 || rvas.fn_veh_set_lock_flag == 0 {
+        return;
+    }
+    if let Some(h) = get_entity_script_handle(base, rvas, veh) {
+        let f: extern "system" fn(*const trainer::ScriptHandle, u8) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_lock_flag) as usize) };
+        f(&h, veh_lock_flag_arg(false));
+    }
+}
+
+fn read_veh_shader_rgb(base: u64, rvas: &RvaTable, veh: u64, off: u64) -> Option<[u8; 3]> {
+    if veh <= 0x10000
+        || off == 0
+        || rvas.fn_get_veh_shader_effect == 0
+        || rvas.entity_draw_handler == 0
+    {
+        return None;
+    }
+    let dh = trainer::safe_read::<u64>((veh + rvas.entity_draw_handler) as usize)?;
+    if dh <= 0x10000 {
+        return None;
+    }
+    let get_fx: extern "system" fn(u64) -> u64 =
+        unsafe { std::mem::transmute((base + rvas.fn_get_veh_shader_effect) as usize) };
+    let fx = get_fx(dh);
+    if fx <= 0x10000 {
+        return None;
+    }
+    let f = trainer::safe_read::<[f32; 3]>((fx + off) as usize)?;
+    if !f.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some([
+        (f[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (f[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (f[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ])
+}
+
+fn snapshot_live_vehicle_custom(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    ent_id: u32,
+    hash64: u64,
+    friendly_name: &str,
+    veh_type: Option<u8>,
+) -> trainer::SavedCustomVehicle {
+    let security_cats = resolve_alarm_security_cat_hashes(rvas);
+    let mut mod_items: Vec<(u32, u32)> = Vec::new();
+    let mut cats = raw_vehicle_mod_categories(base, rvas, ent_id);
+    for paint_cat in [
+        rvas.veh_paint_cat_primary,
+        rvas.veh_paint_cat_secondary,
+        rvas.veh_paint_cat_tertiary,
+        rvas.veh_paint_cat_trim,
+    ] {
+        if paint_cat != 0 && !cats.contains(&paint_cat) {
+            cats.push(paint_cat);
+        }
+    }
+    for cat in cats {
+        if security_cats.contains(&cat) {
+            continue;
+        }
+        let item = read_veh_mod_in_category(base, rvas, ent_id, cat);
+        if item != 0 && !mod_items.iter().any(|&(c, _)| c == cat) {
+            mod_items.push((cat, item));
+        }
+    }
+
+    let primary_rgb = read_veh_shader_rgb(base, rvas, veh, rvas.veh_shader_rgb).unwrap_or([0, 0, 0]);
+    let secondary_rgb =
+        read_veh_shader_rgb(base, rvas, veh, rvas.veh_shader_rgb2).unwrap_or([0, 0, 0]);
+
+    let livery = if rvas.fn_veh_get_livery_byte != 0
+        && read_veh_variation_comp_any(base, rvas, veh) > 0x10000
+        && let Some(vh) = get_entity_script_handle(base, rvas, veh)
+    {
+        let get_liv: extern "system" fn(*const trainer::ScriptHandle) -> u8 =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_get_livery_byte) as usize) };
+        get_liv(&vh)
+    } else {
+        0
+    };
+
+    let road_safe = vehicle_is_road_class_safe(veh, rvas) && vehicle_supports_road_mods(veh_type);
+    let grip_bits = VEH_GRIP_MULT_OVERRIDE_BITS.load(Ordering::Relaxed);
+    let grip_mult = if road_safe && grip_bits != 0 {
+        f32::from_bits(grip_bits).clamp(0.25, 2.50)
+    } else {
+        1.0
+    };
+    let fuel_rate = {
+        let bits = DIAG_VEH_FUEL_RATE_BITS.load(Ordering::Relaxed);
+        let f = f32::from_bits(bits);
+        if bits != 0 && f.is_finite() {
+            f.clamp(0.0, 5.0)
+        } else {
+            1.0
+        }
+    };
+    let plate_text = read_vehicle_plate_text_live(base, rvas, veh).unwrap_or_default();
+
+    trainer::SavedCustomVehicle {
+        name: friendly_name.to_owned(),
+        hash64,
+        model_name: friendly_name.to_owned(),
+        primary_rgb,
+        secondary_rgb,
+        paint_preset_idx: 0,
+        paint_ids: [0; 4],
+        mod_kit: 0,
+        mod_items,
+        mod_bits_mask: 0,
+        dirt_level: 0.0,
+        invincible: (LOOP_MASK.load(Ordering::Relaxed) & LOOP_VEH_GOD) != 0,
+        bulletproof_tires: false,
+        drift_mode: false,
+        power_mult: 1.0,
+        plate_text,
+        window_tint: 0,
+        neon_enabled: false,
+        neon_rgb: [0, 224, 255],
+        neon_channels: 0,
+        extras_mask: 0,
+        gloss: 0.5,
+        livery,
+        fuel_rate,
+        driving_style: 0,
+        grip_mult,
+        disable_clone_key: true,
+        disable_tracker: true,
+    }
+}
+
+fn register_current_vehicle_now(base: u64, rvas: &RvaTable) {
+    let target = read_current_vehicle(base, rvas)
+        .filter(|&v| trainer::is_entity_live_in_pool(base, rvas, rvas.vehicle_pool, v))
+        .or_else(|| active_or_last_or_nearby_vehicle(base, rvas, 14.0));
+    let Some(veh) = target else {
+        return;
+    };
+    let Some(ent_id) = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if ent_id == 0 {
+        return;
+    }
+    let hash64 = read_entity_model_hash64(veh);
+    if hash64 == 0 {
+        return;
+    }
+    let veh_type = read_vehicle_type(veh, rvas);
+    let type_tag = trainer::vehicle_type_tag(veh_type).to_owned();
+    let friendly_name = crate::names::lookup_vehicle(hash64)
+        .unwrap_or_else(|| format!("{type_tag} 0x{:08X}", hash64 as u32));
+
+    // Immediately claim full ownership: strip factory alarm, immobilizer, GPS tracker & locks.
+    let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+    schedule_post_spawn_alarm_disarm(veh);
+    unlock_registered_vehicle_doors(base, rvas, veh);
+    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+
+    let custom =
+        snapshot_live_vehicle_custom(base, rvas, veh, ent_id, hash64, &friendly_name, veh_type);
+    let saved_pos = trainer::read_entity_basis_and_pos(veh, rvas).and_then(|(_, fwd, _, pos)| {
+        if pos.iter().all(|v| v.is_finite()) && (pos[0].abs() > 1.0 || pos[1].abs() > 1.0) {
+            let h = fwd[1].atan2(fwd[0]);
+            Some([pos[0], pos[1], pos[2], if h.is_finite() { h } else { 0.0 }])
+        } else {
+            None
+        }
+    });
+
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+        let existing_id = rt
+            .live_bindings
+            .iter()
+            .find(|&&(_, v, e)| v == veh && e == ent_id)
+            .map(|&(id, _, _)| id)
+            .unwrap_or(0);
+        let entry = trainer::RegisteredVehicleEntry {
+            id: existing_id,
+            veh_type: veh_type.unwrap_or(255),
+            type_tag,
+            saved_pos,
+            vehicle: custom,
+        };
+        let saved_id = trainer::upsert_registered_vehicle(&mut rt.store, entry);
+        rt.boot_restore_done = true;
+        let valid_ids: Vec<u64> = rt.store.entries.iter().map(|e| e.id).collect();
+        rt.live_bindings
+            .retain(|&(id, v, _)| valid_ids.contains(&id) && id != saved_id && v != veh);
+        rt.live_bindings.push((saved_id, veh, ent_id));
+        let _ =
+            trainer::save_registered_vehicles_persistent(&crate::config::resolve_stuff_dir(), &rt.store);
+        refresh_registered_snapshot_from_rt(&rt, Some(veh));
+    }
+}
+
+fn deliver_registered_vehicle_now(base: u64, rvas: &RvaTable, id: u64, warp_inside: bool) {
+    deliver_registered_vehicle_inner(base, rvas, id, warp_inside, false);
+}
+
+fn deliver_registered_vehicle_inner(
+    base: u64,
+    rvas: &RvaTable,
+    id: u64,
+    warp_inside: bool,
+    prefer_saved_pos: bool,
+) {
+    let mut spawn_req: Option<(u64, trainer::SavedCustomVehicle, Option<[f32; 4]>)> = None;
+    let mut live_veh: Option<(u64, u64, u32)> = None;
+
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+        let target_id = if id != 0 { id } else { rt.store.active_id };
+        let Some(entry) = rt.store.entries.iter().find(|e| e.id == target_id).cloned() else {
+            return;
+        };
+        let mut active_changed = false;
+        if rt.store.active_id != entry.id {
+            rt.store.active_id = entry.id;
+            active_changed = true;
+        }
+        if let Some(&(_, v, ent_id)) = rt.live_bindings.iter().find(|&&(eid, _, _)| eid == entry.id)
+            && veh_ptr_still_is(base, rvas, v, ent_id)
+        {
+            live_veh = Some((entry.id, v, ent_id));
+        } else {
+            rt.live_bindings.retain(|&(eid, _, _)| eid != entry.id);
+            let restore_pos = if prefer_saved_pos { entry.saved_pos } else { None };
+            spawn_req = Some((entry.id, entry.vehicle, restore_pos));
+        }
+        if active_changed {
+            let _ = trainer::save_registered_vehicles_persistent(
+                &crate::config::resolve_stuff_dir(),
+                &rt.store,
+            );
+        }
+        refresh_registered_snapshot_from_rt(&rt, read_current_vehicle(base, rvas));
+    }
+
+    if let Some((_reg_id, veh, _ent_id)) = live_veh {
+        let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+        schedule_post_spawn_alarm_disarm(veh);
+        unlock_registered_vehicle_doors(base, rvas, veh);
+        let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+        let already_in = read_current_vehicle(base, rvas) == Some(veh);
+        if !already_in {
+            eject_seated_npcs_from_vehicle(base, rvas, veh);
+            drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
+            if warp_inside {
+                let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+            }
+        }
+        if let Ok(rt) = registered_veh_rt().lock() {
+            refresh_registered_snapshot_from_rt(&rt, Some(veh));
+        }
+        return;
+    }
+
+    if let Some((reg_id, preset, restore_pos)) = spawn_req {
+        if let Ok(mut g) = PENDING_REGISTERED_VEH_POST.try_lock() {
+            *g = Some((reg_id, preset.clone(), restore_pos));
+        }
+        start_vehicle_spawn_ex(
+            base,
+            rvas,
+            preset.hash64,
+            true,
+            warp_inside,
+            Some(VehPostSpawn::RegisteredVehicle(reg_id)),
+        );
+    }
+}
+
+fn complete_registered_vehicle_spawn(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    reg_id: u64,
+    warp_inside: bool,
+) {
+    DIAG_LAST_SPAWNED_VEH.store(veh, Ordering::Relaxed);
+    let _ = disarm_vehicle_alarm_on(base, rvas, veh, true);
+    schedule_post_spawn_alarm_disarm(veh);
+    unlock_registered_vehicle_doors(base, rvas, veh);
+    let staged = PENDING_REGISTERED_VEH_POST
+        .try_lock()
+        .ok()
+        .and_then(|mut g| {
+            if g.as_ref().is_some_and(|(id, _, _)| *id == reg_id) {
+                g.take().map(|(_, p, pos)| (p, pos))
+            } else {
+                None
+            }
+        });
+    let mut placed_at_saved = false;
+    if !warp_inside
+        && let Some((_, Some([sx, sy, sz, sh]))) = staged.as_ref()
+        && let Some(ped) = read_local_ped(base, rvas)
+        && let Some((_, _, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas)
+    {
+        let dx = sx - ppos[0];
+        let dy = sy - ppos[1];
+        let dz = (sz - ppos[2]).abs();
+        let dist_xy = dx.hypot(dy);
+        // Restore right at the player's saved parking spot when they reloaded near it (within 200m).
+        if dist_xy >= 2.5 && dist_xy <= 200.0 && dz <= 20.0 {
+            let fx = sh.cos();
+            let fy = sh.sin();
+            let rx = fy;
+            let ry = -fx;
+            let _ = teleport_entity_native(
+                base,
+                rvas,
+                veh,
+                [*sx, *sy, *sz + 0.35],
+                Some(([rx, ry, 0.0], [fx, fy, 0.0])),
+                false,
+            );
+            if rvas.fn_phys_unfreeze != 0 {
+                let unfreeze: extern "system" fn(u64) =
+                    unsafe { std::mem::transmute((base + rvas.fn_phys_unfreeze) as usize) };
+                unfreeze(veh);
+            }
+            set_entity_velocity_native(base, rvas, veh, [0.0, 0.0, -1.0]);
+            placed_at_saved = true;
+        }
+    }
+    if !placed_at_saved {
+        drop_vehicle_in_front_of_player(base, rvas, veh, warp_inside);
+    }
+    if warp_inside {
+        let _ = warp_local_ped_into_vehicle_reliable(base, rvas, veh, 0);
+        clear_vehicle_alarm_bit_on(base, rvas, veh);
+    }
+    if let Some((p, _)) = staged {
+        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &p);
+    }
+    let _ = trainer::detach_last_spawned_vehicle(base, rvas);
+    let ent_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    if ent_id != 0
+        && let Ok(mut rt) = registered_veh_rt().lock()
+    {
+        ensure_registered_store_loaded_locked(&mut rt);
+        rt.live_bindings.retain(|&(id, v, _)| id != reg_id && v != veh);
+        rt.live_bindings.push((reg_id, veh, ent_id));
+        refresh_registered_snapshot_from_rt(&rt, read_current_vehicle(base, rvas).or(Some(veh)));
+    }
+}
+
+fn set_active_registered_vehicle_now(base: u64, rvas: &RvaTable, id: u64) {
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+        if rt.store.entries.iter().any(|e| e.id == id) {
+            rt.store.active_id = id;
+            let _ = trainer::save_registered_vehicles_persistent(
+                &crate::config::resolve_stuff_dir(),
+                &rt.store,
+            );
+            refresh_registered_snapshot_from_rt(&rt, active_or_last_vehicle(base, rvas));
+        }
+    }
+}
+
+fn set_auto_restore_registered_vehicle_now(base: u64, rvas: &RvaTable, on: bool) {
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+        if rt.store.auto_restore_on_boot != on {
+            rt.store.auto_restore_on_boot = on;
+            let _ = trainer::save_registered_vehicles_persistent(
+                &crate::config::resolve_stuff_dir(),
+                &rt.store,
+            );
+            refresh_registered_snapshot_from_rt(&rt, active_or_last_vehicle(base, rvas));
+        }
+    }
+}
+
+fn unregister_vehicle_now(base: u64, rvas: &RvaTable, id: u64) {
+    if let Ok(mut rt) = registered_veh_rt().lock() {
+        ensure_registered_store_loaded_locked(&mut rt);
+        if trainer::remove_registered_vehicle(&mut rt.store, id) {
+            rt.live_bindings.retain(|&(eid, _, _)| eid != id);
+            let _ = trainer::save_registered_vehicles_persistent(
+                &crate::config::resolve_stuff_dir(),
+                &rt.store,
+            );
+            refresh_registered_snapshot_from_rt(&rt, active_or_last_vehicle(base, rvas));
+        }
+    }
+}
+
+fn step_registered_vehicles(base: u64, rvas: &RvaTable, _tick: u64) {
+    let mut live_vehs: Vec<(u64, u64, u32)> = Vec::new();
+    let cur_driving = read_current_vehicle(base, rvas);
+    let cur = cur_driving.or_else(|| active_or_last_vehicle(base, rvas));
+    let mut boot_restore_req: Option<(u64, String, String, String)> = None;
+    let do_periodic_sync;
+    {
+        let Ok(mut rt) = registered_veh_rt().try_lock() else {
+            return;
+        };
+        ensure_registered_store_loaded_locked(&mut rt);
+        let before = rt.live_bindings.len();
+        rt.live_bindings
+            .retain(|&(_, v, e)| veh_ptr_still_is(base, rvas, v, e));
+        for &binding in &rt.live_bindings {
+            live_vehs.push(binding);
+        }
+        let changed = rt.live_bindings.len() != before
+            || CURRENT_VEH_IS_REGISTERED.load(Ordering::Relaxed)
+                != cur.is_some_and(|cv| live_vehs.iter().any(|&(_, v, _)| v == cv));
+        if changed {
+            refresh_registered_snapshot_from_rt(&rt, cur);
+        }
+
+        rt.sync_counter = rt.sync_counter.wrapping_add(1);
+        do_periodic_sync = (rt.sync_counter % 8) == 0 && !live_vehs.is_empty();
+
+        // Auto-restore the player's active registered ride once per fresh world load (~4s settle).
+        if !live_player_ready() {
+            rt.boot_ready_ticks = 0;
+        } else if !rt.boot_restore_done
+            && rt.store.auto_restore_on_boot
+            && rt.store.active_id != 0
+            && rt.live_bindings.is_empty()
+        {
+            rt.boot_ready_ticks = rt.boot_ready_ticks.saturating_add(1);
+            if rt.boot_ready_ticks >= 8 && cur_driving.is_none() && !has_pending_spawn() {
+                rt.boot_restore_done = true;
+                if let Some(entry) = rt
+                    .store
+                    .entries
+                    .iter()
+                    .find(|e| e.id == rt.store.active_id)
+                {
+                    boot_restore_req = Some((
+                        entry.id,
+                        entry.type_tag.clone(),
+                        entry.vehicle.name.clone(),
+                        entry.vehicle.plate_text.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    for &(_, v, _) in &live_vehs {
+        clear_vehicle_alarm_bit_on(base, rvas, v);
+        let _ = disable_vehicle_tracker_on(base, rvas, v, false);
+        let _ = bypass_vehicle_immobilizer_ex(base, rvas, v, false, false);
+    }
+
+    // Periodically auto-save live customizations (paint, LSC parts, plate, livery) & parked location
+    // of registered vehicles so edits survive unexpected crashes and restarts automatically!
+    if do_periodic_sync {
+        let mut updates: Vec<(u64, Option<[f32; 4]>, Option<trainer::SavedCustomVehicle>)> =
+            Vec::new();
+        for &(reg_id, v, ent_id) in &live_vehs {
+            let pos4 = trainer::read_entity_basis_and_pos(v, rvas).and_then(|(_, fwd, _, pos)| {
+                if pos.iter().all(|x| x.is_finite()) && (pos[0].abs() > 1.0 || pos[1].abs() > 1.0) {
+                    let h = fwd[1].atan2(fwd[0]);
+                    Some([pos[0], pos[1], pos[2], if h.is_finite() { h } else { 0.0 }])
+                } else {
+                    None
+                }
+            });
+            let live_snap = if cur == Some(v) {
+                let hash64 = read_entity_model_hash64(v);
+                if hash64 != 0 {
+                    let vt = read_vehicle_type(v, rvas);
+                    let name = crate::names::lookup_vehicle(hash64).unwrap_or_default();
+                    Some(snapshot_live_vehicle_custom(
+                        base, rvas, v, ent_id, hash64, &name, vt,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            updates.push((reg_id, pos4, live_snap));
+        }
+        if !updates.is_empty()
+            && let Ok(mut rt) = registered_veh_rt().try_lock()
+        {
+            let mut dirty = false;
+            for (reg_id, pos4, live_snap) in updates {
+                let Some(entry) = rt.store.entries.iter_mut().find(|e| e.id == reg_id) else {
+                    continue;
+                };
+                if let Some(p) = pos4 {
+                    let moved = match entry.saved_pos {
+                        Some(old) => {
+                            (p[0] - old[0]).hypot(p[1] - old[1]) > 3.0
+                                || (p[2] - old[2]).abs() > 1.5
+                        }
+                        None => true,
+                    };
+                    if moved {
+                        entry.saved_pos = Some(p);
+                        dirty = true;
+                    }
+                }
+                if let Some(mut snap) = live_snap
+                    && snap.hash64 == entry.vehicle.hash64
+                {
+                    if snap.name.is_empty() {
+                        snap.name = entry.vehicle.name.clone();
+                        snap.model_name = entry.vehicle.model_name.clone();
+                    }
+                    // Preserve custom flags not read back from live shader/LSC buffers
+                    snap.bulletproof_tires |= entry.vehicle.bulletproof_tires;
+                    snap.drift_mode |= entry.vehicle.drift_mode;
+                    if snap.power_mult <= 1.01 && entry.vehicle.power_mult > 1.01 {
+                        snap.power_mult = entry.vehicle.power_mult;
+                    }
+                    if !snap.neon_enabled && entry.vehicle.neon_enabled {
+                        snap.neon_enabled = true;
+                        snap.neon_rgb = entry.vehicle.neon_rgb;
+                        snap.neon_channels = entry.vehicle.neon_channels;
+                    }
+                    if snap.window_tint == 0 && entry.vehicle.window_tint != 0 {
+                        snap.window_tint = entry.vehicle.window_tint;
+                    }
+                    if snap.mod_items.is_empty() && !entry.vehicle.mod_items.is_empty() {
+                        snap.mod_items = entry.vehicle.mod_items.clone();
+                    }
+                    let mods_changed = snap.mod_items != entry.vehicle.mod_items
+                        || snap.primary_rgb != entry.vehicle.primary_rgb
+                        || snap.secondary_rgb != entry.vehicle.secondary_rgb
+                        || snap.plate_text != entry.vehicle.plate_text
+                        || snap.livery != entry.vehicle.livery
+                        || snap.invincible != entry.vehicle.invincible
+                        || (snap.grip_mult - entry.vehicle.grip_mult).abs() > 0.02;
+                    if mods_changed {
+                        entry.vehicle = snap;
+                        dirty = true;
+                    }
+                }
+            }
+            if dirty {
+                let _ = trainer::save_registered_vehicles_persistent(
+                    &crate::config::resolve_stuff_dir(),
+                    &rt.store,
+                );
+                refresh_registered_snapshot_from_rt(&rt, cur);
+            }
+        }
+    }
+
+    if let Some((reg_id, tag, name, plate)) = boot_restore_req {
+        deliver_registered_vehicle_inner(base, rvas, reg_id, false, true);
+        let plate_s = if plate.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", plate.trim())
+        };
+        if let Ok(mut g) = BOOT_RESTORED_VEH_TOAST.lock() {
+            *g = Some(format!("Personal Ride Restored: [{tag}] {name}{plate_s}"));
+        }
+    }
 }
 
 /// W8E: Grants any verified `g_ItemDB` inventory item (consumables, medical buffs, drugs,
@@ -40330,12 +41142,15 @@ fn step_pending_char_reset(base: u64, rvas: &RvaTable, tick: u64) {
                 apply_ped_outfit_handle_now(base, rvas, outfit_hash, tick);
             }
             job.phase = CharResetPhase::WaitFinalCleanup {
-                ready_at_ms: now_ms.saturating_add(540),
+                ready_at_ms: now_ms.saturating_add(1200),
             };
             true
         }
         CharResetPhase::WaitFinalCleanup { ready_at_ms } => {
-            if now_ms < ready_at_ms {
+            if now_ms < ready_at_ms
+                || (crate::protag_swap::has_pending_revert_stream()
+                    && now_ms < ready_at_ms.saturating_add(3000))
+            {
                 true
             } else {
                 if job.restore_default_outfit
@@ -40344,23 +41159,29 @@ fn step_pending_char_reset(base: u64, rvas: &RvaTable, tick: u64) {
                     && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
                     && ped_has_metaped(base, rvas, ped)
                 {
-                    // Trim leftover custom overlay/costume/bag categories AFTER default outfit commits
-                    // while leaving normal protagonist hair, shirt, pants, boots, and facial hair intact!
-                    const CUSTOM_RESET_STRIP_CATS: &[u32] = &[
+                    // Trim leftover custom overlay/costume/bag categories AFTER default outfit commits,
+                    // filtering by what is ACTUALLY equipped so vanilla outfits skip redundant rebuilds!
+                    let mut strip = vec![
                         crate::wardrobe::CAT_COSTUME,
                         crate::wardrobe::CAT_MASKS,
                         crate::wardrobe::CAT_BACKPACK,
                         crate::wardrobe::CAT_DUFFEL,
                     ];
-                    remove_metaped_categories_on_ped(base, rvas, ped, CUSTOM_RESET_STRIP_CATS);
-                    if read_ped_metaped_type(base, rvas, ped) == 1 {
-                        // On Lucia, also strip exposed nipple overlay & rebind chest anti-clip fit!
-                        remove_metaped_categories_on_ped(
-                            base,
-                            rvas,
-                            ped,
-                            &[crate::wardrobe::CAT_BODYNIPPLES],
-                        );
+                    let is_female = read_ped_metaped_type(base, rvas, ped) == 1;
+                    if is_female {
+                        strip.push(crate::wardrobe::CAT_BODYNIPPLES);
+                    }
+                    let to_remove = if let Some(equipped) =
+                        read_ped_equipped_categories(base, rvas, ped)
+                    {
+                        filter_equipped_conflict_cats(&strip, &equipped)
+                    } else {
+                        Vec::new()
+                    };
+                    if !to_remove.is_empty() {
+                        remove_metaped_categories_on_ped(base, rvas, ped, &to_remove);
+                    }
+                    if is_female {
                         apply_female_chest_anticlip_tuck(base, rvas, ped, 3, true);
                     }
                 }
@@ -52376,5 +53197,66 @@ mod tests {
             decide_wheel_swap_action(0, 0, false, 0x2222),
             WheelSwapFollowup::RollbackToBefore
         );
+    }
+
+    #[test]
+    fn registered_vehicle_helpers_cover_all_types_and_factory_paint_guard() {
+        // Non-road crafts get generous wing/rotor/hull drop clearance while road cars stay close.
+        assert_eq!(spawn_clearance_for_vehicle_type(Some(0)), (5.8, 0.55));
+        assert_eq!(spawn_clearance_for_vehicle_type(Some(9)), (8.5, 0.75));
+        assert_eq!(spawn_clearance_for_vehicle_type(Some(5)), (9.5, 1.00));
+        assert_eq!(spawn_clearance_for_vehicle_type(Some(1)), (11.5, 1.20));
+
+        // Factory-paint boats/planes snapshotted with [0,0,0] must not be repainted pure black.
+        assert!(!should_apply_rgb_override([0, 0, 0]));
+        assert!(should_apply_rgb_override([10, 12, 16]));
+        assert!(should_apply_rgb_override([0, 224, 255]));
+
+        // Live binding snapshot accurately reports [BOAT]/[PLANE]/[CAR] and active state.
+        let mut rt = RegisteredVehRuntime::default();
+        rt.store.entries.push(trainer::RegisteredVehicleEntry {
+            id: 7,
+            veh_type: 9,
+            type_tag: trainer::vehicle_type_tag(Some(9)).into(),
+            saved_pos: None,
+            vehicle: trainer::SavedCustomVehicle {
+                name: "Seashark".into(),
+                hash64: 0x1234,
+                model_name: "Seashark".into(),
+                primary_rgb: [0, 0, 0],
+                secondary_rgb: [0, 0, 0],
+                paint_preset_idx: 0,
+                paint_ids: [0; 4],
+                mod_kit: 0,
+                mod_items: Vec::new(),
+                mod_bits_mask: 0,
+                dirt_level: 0.0,
+                invincible: false,
+                bulletproof_tires: false,
+                drift_mode: false,
+                power_mult: 1.0,
+                plate_text: "BOAT07".into(),
+                window_tint: 0,
+                neon_enabled: false,
+                neon_rgb: [0, 0, 0],
+                neon_channels: 0,
+                extras_mask: 0,
+                gloss: 0.5,
+                livery: 0,
+                fuel_rate: 1.0,
+                driving_style: 0,
+                grip_mult: 1.0,
+                disable_clone_key: true,
+                disable_tracker: true,
+            },
+        });
+        rt.store.active_id = 7;
+        rt.live_bindings.push((7, 0x2000_0000, 99));
+        let snap = build_registered_snapshot(&rt, Some(0x2000_0000));
+        assert!(snap.current_is_registered);
+        assert_eq!(snap.current_type_tag, "BOAT");
+        assert!(snap.active_live);
+        assert_eq!(snap.entries.len(), 1);
+        assert!(snap.entries[0].is_current && snap.entries[0].is_live_in_world);
     }
 }

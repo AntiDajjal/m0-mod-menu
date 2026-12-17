@@ -605,6 +605,12 @@ pub enum TrainerAction {
     CloseAllDoors,
     RandomizePlate,
     BypassImmobilizerTracker,
+    RegisterCurrentVeh,
+    DeliverRegisteredVeh(u64),
+    WarpRegisteredVeh(u64),
+    SetActiveRegisteredVeh(u64),
+    UnregisterVeh(u64),
+    ToggleAutoRestoreRegisteredVeh,
 
     // Weapons & Fun Guns
     GiveAllWeapons,
@@ -4182,6 +4188,22 @@ pub fn build_trainer_items(
                         hook::my_spawned_vehicle_count()
                     ),
                 ),
+                MenuItem::submenu_badge(
+                    "My Registered Vehicles",
+                    SubmenuId::TrainerRegisteredVehicles,
+                    {
+                        let reg = eng::registered_vehicles_snapshot();
+                        if reg.entries.is_empty() {
+                            "EMPTY".into()
+                        } else {
+                            format!("{} SAVED", reg.entries.len())
+                        }
+                    },
+                    !eng::registered_vehicles_snapshot().entries.is_empty(),
+                    ApplyMode::LiveInstant,
+                    "Register any car, bike, boat, heli or plane as yours and summon anytime",
+                    "Keeps registered vehicles unlocked, alarm-free & protected across sessions.",
+                ),
                 MenuItem::value(
                     "Vehicle Class",
                     class_name,
@@ -4455,6 +4477,108 @@ pub fn build_trainer_items(
             rows
         }
 
+        SubmenuId::TrainerRegisteredVehicles => {
+            let reg = eng::registered_vehicles_snapshot();
+            let reg_btn_badge = if reg.current_is_registered {
+                format!("REGISTERED [{}]", reg.current_type_tag)
+            } else {
+                "MARK AS MINE".into()
+            };
+            let active_label = if reg.active_id != 0 {
+                format!(
+                    "[{}] {}{}",
+                    reg.active_tag,
+                    reg.active_label,
+                    if reg.active_live { " • LIVE" } else { " • STORED" }
+                )
+            } else {
+                "NONE".into()
+            };
+            let mut rows = vec![
+                MenuItem::value(
+                    "Register Current Vehicle as Mine",
+                    reg_btn_badge,
+                    act(TrainerAction::RegisterCurrentVeh),
+                    ApplyMode::Action,
+                    "Register ANY vehicle you're in or next to — car, bike, boat, heli or plane",
+                    "If already registered, updates its saved paint/parts/plate snapshot cleanly.",
+                ),
+                MenuItem::value(
+                    "Deliver Active Registered Ride",
+                    active_label,
+                    act(TrainerAction::DeliverRegisteredVeh(0)),
+                    ApplyMode::Action,
+                    "Summons your active registered vehicle right in front of you",
+                    "Works across sessions — respawns & restores saved customizations if despawned.",
+                ),
+                MenuItem::action_btn(
+                    "Warp Into Active Registered Ride",
+                    act(TrainerAction::WarpRegisteredVeh(0)),
+                    ApplyMode::Action,
+                    "Teleports directly into the driver/pilot/helm seat of your active personal ride",
+                    "Respawns your registered car, boat, heli or plane if it isn't currently spawned.",
+                ),
+                MenuItem::toggle(
+                    "Auto-Restore Ride on Restart",
+                    reg.auto_restore_on_boot,
+                    act(TrainerAction::ToggleAutoRestoreRegisteredVeh),
+                    ApplyMode::LiveInstant,
+                    "Auto-spawns your active personal ride at your last parked spot after every restart",
+                    "Saved globally in %LOCALAPPDATA%\\M0ModMenu\\garage\\ — survives restarts, updates & port switches, and auto-syncs paint/mods.",
+                ),
+            ];
+            if reg.active_id != 0 {
+                rows.push(MenuItem::action_btn(
+                    "Unregister Active Vehicle",
+                    act(TrainerAction::UnregisterVeh(reg.active_id)),
+                    ApplyMode::Action,
+                    "Removes the active vehicle from your persistent registered garage",
+                    "Never destroys the physical vehicle in the world.",
+                ));
+            }
+            rows.push(MenuItem::divider(&format!(
+                "PERSONAL GARAGE ({} / {})",
+                reg.entries.len(),
+                eng::trainer::MAX_REGISTERED_VEHICLES
+            )));
+            if reg.entries.is_empty() {
+                rows.push(MenuItem::status(
+                    "No Registered Vehicles Yet",
+                    "GET IN ANY RIDE",
+                    false,
+                    "Enter or stand near any car, boat, plane or heli and click Register above",
+                    "Your registered rides persist across restarts and stay unlocked & alarm-free.",
+                ));
+            } else {
+                for entry in &reg.entries {
+                    let badge = match (entry.is_active, entry.is_current, entry.is_live_in_world) {
+                        (_, true, _) => "IN THIS RIDE",
+                        (true, false, true) => "ACTIVE • LIVE",
+                        (true, false, false) => "ACTIVE • STORED",
+                        (false, false, true) => "LIVE",
+                        (false, false, false) => "STORED",
+                    };
+                    let plate_part = if entry.plate.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("  •  Plate: {}", entry.plate)
+                    };
+                    rows.push(MenuItem::value(
+                        &format!("[{}] {}", entry.type_tag, entry.name),
+                        badge,
+                        act(TrainerAction::SetActiveRegisteredVeh(entry.id)),
+                        ApplyMode::LiveInstant,
+                        "Click or press Enter to select this registered vehicle as active",
+                        format!(
+                            "Type: {}{}  •  Then click Deliver or Warp above anytime.",
+                            entry.type_tag, plate_part
+                        ),
+                    ));
+                }
+            }
+            rows
+        }
+
         SubmenuId::TrainerVehicleCustoms => {
             let pwr = VEH_POWER_MULTS[tr.veh_power_idx.min(VEH_POWER_MULTS.len() - 1)];
             let p1 = eng::VEHICLE_PAINT_PRESETS
@@ -4466,7 +4590,74 @@ pub fn build_trainer_items(
             let neon = eng::VEHICLE_PAINT_PRESETS
                 [tr.neon_color_idx.min(eng::VEHICLE_PAINT_PRESETS.len() - 1)]
             .0;
+            let reg = eng::registered_vehicles_snapshot();
+            let reg_btn_badge = if reg.current_is_registered {
+                format!("REGISTERED [{}]", reg.current_type_tag)
+            } else {
+                "MARK AS MINE".into()
+            };
+            let active_ride_badge = if reg.active_id != 0 {
+                format!("[{}] {}", reg.active_tag, reg.active_label)
+            } else {
+                "NONE".into()
+            };
+            let customize_row = if reg.current_is_registered {
+                MenuItem::submenu_badge(
+                    "Customize This Car",
+                    SubmenuId::TrainerVehicleCustomize,
+                    format!("REGISTERED [{}]", reg.current_type_tag),
+                    true,
+                    ApplyMode::LiveInstant,
+                    "Real paints & parts for the car you're in or just spawned",
+                    "Personal registered ride — paint, parts & parked position auto-save across restarts.",
+                )
+            } else {
+                MenuItem::submenu(
+                    "Customize This Car",
+                    SubmenuId::TrainerVehicleCustomize,
+                    ApplyMode::LiveInstant,
+                    "Real paints & parts for the car you're in or just spawned",
+                    "Only lists what that car actually has.",
+                )
+            };
             vec![
+                MenuItem::value(
+                    "Register Current Vehicle as Mine",
+                    reg_btn_badge,
+                    act(TrainerAction::RegisterCurrentVeh),
+                    ApplyMode::Action,
+                    "Marks ANY vehicle you are in or beside (car, bike, boat, heli, plane) as YOUR personal ride",
+                    "Strips factory alarm, immobilizer & GPS tracker, saves paint/parts/plate to disk & protects it from cleanup.",
+                ),
+                MenuItem::value(
+                    "Deliver My Registered Ride",
+                    active_ride_badge,
+                    act(TrainerAction::DeliverRegisteredVeh(0)),
+                    ApplyMode::Action,
+                    "Brings your active registered car, boat, heli or plane right in front of you",
+                    "Teleports your live ride directly to you, or spawns & restores your exact saved build if despawned.",
+                ),
+                MenuItem::action_btn(
+                    "Warp Into My Registered Ride",
+                    act(TrainerAction::WarpRegisteredVeh(0)),
+                    ApplyMode::Action,
+                    "Teleports directly into your registered vehicle's driver seat",
+                    "Respawns & restores your personal ride automatically if it is no longer in the world.",
+                ),
+                MenuItem::submenu_badge(
+                    "My Registered Vehicles",
+                    SubmenuId::TrainerRegisteredVehicles,
+                    if reg.entries.is_empty() {
+                        "EMPTY".into()
+                    } else {
+                        format!("{} SAVED", reg.entries.len())
+                    },
+                    !reg.entries.is_empty(),
+                    ApplyMode::LiveInstant,
+                    "Switch, summon, warp into or unregister saved personal vehicles",
+                    "Supports cars, bikes, quads, boats, helicopters, planes, blimps & trains.",
+                ),
+                MenuItem::divider("VEHICLE ACTIONS"),
                 MenuItem::action_btn(
                     "Fully Repair & Wash My Car",
                     act(TrainerAction::RepairAndWashVeh),
@@ -4474,13 +4665,7 @@ pub fn build_trainer_items(
                     "Fixes engine, body, glass & dirt on the car you're in",
                     "Restores your current vehicle to showroom condition.",
                 ),
-                MenuItem::submenu(
-                    "Customize This Car",
-                    SubmenuId::TrainerVehicleCustomize,
-                    ApplyMode::LiveInstant,
-                    "Real paints & parts for the car you're in or just spawned",
-                    "Only lists what that car actually has.",
-                ),
+                customize_row,
                 MenuItem::action_btn(
                     "Max Performance Upgrade",
                     act(TrainerAction::MaxUpgradeVeh),
@@ -7478,6 +7663,11 @@ pub fn execute_trainer_action(
             | CloseAllDoors
             | RandomizePlate
             | BypassImmobilizerTracker
+            | RegisterCurrentVeh
+            | DeliverRegisteredVeh(_)
+            | WarpRegisteredVeh(_)
+            | SetActiveRegisteredVeh(_)
+            | UnregisterVeh(_)
             | GiveAllWeapons
             | RefillAllAmmo
             | RemoveAllWeapons
@@ -8244,6 +8434,57 @@ pub fn execute_trainer_action(
             eng::enqueue(MainThreadCmd::BypassCurrentOrNearestVehCloneKey);
             eng::enqueue(MainThreadCmd::DisableCurrentOrNearestVehTracker);
             return Some(("Disarmed vehicle alarm, immobilizer & GPS tracker".into(), true));
+        }
+        RegisterCurrentVeh => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::RegisterCurrentVehicle);
+            return Some((
+                "Registered current vehicle as yours (alarm & tracker cleared)".into(),
+                true,
+            ));
+        }
+        DeliverRegisteredVeh(id) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::DeliverRegisteredVehicle {
+                id,
+                warp_inside: false,
+            });
+            crate::neural_engine::trigger_scene_reset();
+            return Some(("Delivering your registered vehicle ahead...".into(), true));
+        }
+        WarpRegisteredVeh(id) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::DeliverRegisteredVehicle {
+                id,
+                warp_inside: true,
+            });
+            crate::neural_engine::trigger_scene_reset();
+            return Some(("Warping into your registered vehicle...".into(), true));
+        }
+        SetActiveRegisteredVeh(id) => {
+            eng::enqueue(MainThreadCmd::SetActiveRegisteredVehicle(id));
+            return Some(("Selected active registered vehicle".into(), true));
+        }
+        UnregisterVeh(id) => {
+            eng::enqueue(MainThreadCmd::UnregisterVehicle(id));
+            return Some(("Removed vehicle from registered garage".into(), true));
+        }
+        ToggleAutoRestoreRegisteredVeh => {
+            let next = !eng::registered_vehicles_snapshot().auto_restore_on_boot;
+            eng::enqueue(MainThreadCmd::SetAutoRestoreRegisteredVehicle(next));
+            return Some((
+                format!(
+                    "Auto-Restore Registered Ride on Restart: {}",
+                    if next { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
         }
 
         // --- Weapons & Fun Guns ---
@@ -11108,5 +11349,50 @@ pub(crate) fn vehicle_doors_all_cmd(open: bool) -> MainThreadCmd {
             hook::VEH_DOOR_MODE_SHUT
         },
         door_idx: -1,
+    }
+}
+
+#[cfg(test)]
+mod registered_vehicle_ui_tests {
+    use super::*;
+
+    #[test]
+    fn registered_vehicle_menus_and_non_stepper_buttons_build_cleanly() {
+        let tr = TrainerUiState::default();
+
+        let customs = build_trainer_items(
+            SubmenuId::TrainerVehicleCustoms,
+            &tr,
+            crate::config::Language::English,
+        );
+        assert!(
+            customs
+                .iter()
+                .any(|it| it.action == ItemAction::Trainer(TrainerAction::RegisterCurrentVeh))
+        );
+        assert!(
+            customs
+                .iter()
+                .any(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerRegisteredVehicles))
+        );
+
+        let reg_menu = build_trainer_items(
+            SubmenuId::TrainerRegisteredVehicles,
+            &tr,
+            crate::config::Language::English,
+        );
+        assert!(
+            reg_menu
+                .iter()
+                .any(|it| it.action == ItemAction::Trainer(TrainerAction::DeliverRegisteredVeh(0)))
+        );
+        assert!(
+            reg_menu
+                .iter()
+                .any(|it| it.action == ItemAction::Trainer(TrainerAction::WarpRegisteredVeh(0)))
+        );
+        assert!(ItemAction::Trainer(TrainerAction::RegisterCurrentVeh).is_non_stepper_button());
+        assert!(ItemAction::Trainer(TrainerAction::DeliverRegisteredVeh(0)).is_non_stepper_button());
+        assert!(ItemAction::Trainer(TrainerAction::SetActiveRegisteredVeh(1)).is_non_stepper_button());
     }
 }

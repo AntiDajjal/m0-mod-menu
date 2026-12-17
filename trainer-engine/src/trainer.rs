@@ -91,6 +91,58 @@ pub struct SavedCustomVehicle {
     pub disable_tracker: bool,
 }
 
+/// Maximum number of personal registered vehicles persisted in `menyooStuff/registered_vehicles.json`.
+pub const MAX_REGISTERED_VEHICLES: usize = 12;
+
+/// Returns a short UI tag for any engine `VehicleType` (`0=Car`, `1=Plane`, `2=Quad`, `5=Heli`,
+/// `6=Blimp`, `7=Bike`, `8=Bicycle`, `9=Boat`, `10=Canoe`, `11=RowingBoat`, `12..=14=Train`).
+#[inline]
+pub fn vehicle_type_tag(veh_type: Option<u8>) -> &'static str {
+    match veh_type {
+        Some(0) => "CAR",
+        Some(1) => "PLANE",
+        Some(2) => "QUAD",
+        Some(5) => "HELI",
+        Some(6) => "BLIMP",
+        Some(7) => "BIKE",
+        Some(8) => "BICYCLE",
+        Some(9 | 10 | 11) => "BOAT",
+        Some(12..=14) => "TRAIN",
+        _ => "VEH",
+    }
+}
+
+/// Persistent personal registered vehicle entry (car, bike, quad, boat, helicopter, plane, blimp, or train).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegisteredVehicleEntry {
+    pub id: u64,
+    pub veh_type: u8,
+    pub type_tag: String,
+    /// Last known parked world position `[x, y, z, heading_rad]` so restarts restore it right where you left it.
+    pub saved_pos: Option<[f32; 4]>,
+    pub vehicle: SavedCustomVehicle,
+}
+
+/// Persistent garage of personal registered vehicles stored in `%LOCALAPPDATA%\M0ModMenu\garage\registered_vehicles.json`
+/// (mirrored to `<port>\M0ModMenu\trainer\registered_vehicles.json`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegisteredVehicleStore {
+    pub active_id: u64,
+    /// When `true` (default), automatically restores the active registered ride once the player loads into the world.
+    pub auto_restore_on_boot: bool,
+    pub entries: Vec<RegisteredVehicleEntry>,
+}
+
+impl Default for RegisteredVehicleStore {
+    fn default() -> Self {
+        Self {
+            active_id: 0,
+            auto_restore_on_boot: true,
+            entries: Vec::new(),
+        }
+    }
+}
+
 /// Persistent Spooner entity entry inside `menyooStuff/Spooner/<name>.json`.
 /// Supports full 6-DOF Menya-Car parent-child attachment persistence, bone selection, alpha & scale.
 #[derive(Clone, Debug, PartialEq)]
@@ -10488,23 +10540,14 @@ pub fn list_saved_vehicles(stuff_dir: &Path) -> Vec<String> {
     list_json_stems(&stuff_dir.join("Vehicles"))
 }
 
-/// Saves a custom vehicle preset cleanly to `menyooStuff/Vehicles/<name>.json`.
-pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::io::Result<()> {
-    let stem = sanitize_filename(&veh.name);
-    if stem.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "empty vehicle preset name",
-        ));
-    }
-    let dir = stuff_dir.join("Vehicles");
-    std::fs::create_dir_all(&dir)?;
+fn format_saved_custom_vehicle_json(name: &str, veh: &SavedCustomVehicle) -> String {
     let plate: String = veh
         .plate_text
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
         .take(8)
         .collect();
+    let name_esc = escape_json_str(name);
     let model_esc = escape_json_str(&veh.model_name);
     let mut mods_json = String::from("[");
     for (i, &(cat, item)) in veh.mod_items.iter().enumerate() {
@@ -10516,9 +10559,9 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         ));
     }
     mods_json.push(']');
-    let json = format!(
-        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"paint_ids\": [{}, {}, {}, {}],\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"mod_bits_mask\": \"0x{:016x}\",\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"bulletproof_tires\": {},\n  \"drift_mode\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {}\n}}\n",
-        stem,
+    format!(
+        "{{\n  \"name\": \"{}\",\n  \"hash64\": \"0x{:016x}\",\n  \"model_name\": \"{}\",\n  \"primary_rgb\": [{}, {}, {}],\n  \"secondary_rgb\": [{}, {}, {}],\n  \"paint_preset_idx\": {},\n  \"paint_ids\": [{}, {}, {}, {}],\n  \"mod_kit\": {},\n  \"mod_items\": {},\n  \"mod_bits_mask\": \"0x{:016x}\",\n  \"dirt_level\": {:.3},\n  \"invincible\": {},\n  \"bulletproof_tires\": {},\n  \"drift_mode\": {},\n  \"power_mult\": {:.2},\n  \"plate_text\": \"{}\",\n  \"window_tint\": {},\n  \"neon_enabled\": {},\n  \"neon_rgb\": [{}, {}, {}],\n  \"neon_channels\": {},\n  \"extras_mask\": \"0x{:08x}\",\n  \"gloss\": {:.2},\n  \"livery\": {},\n  \"fuel_rate\": {:.2},\n  \"driving_style\": {},\n  \"grip_mult\": {:.2},\n  \"disable_clone_key\": {},\n  \"disable_tracker\": {}\n}}",
+        name_esc,
         veh.hash64,
         model_esc,
         veh.primary_rgb[0],
@@ -10555,7 +10598,22 @@ pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::i
         if veh.grip_mult.is_finite() { veh.grip_mult } else { 1.0 }.clamp(0.25, 2.50),
         veh.disable_clone_key,
         veh.disable_tracker,
-    );
+    )
+}
+
+/// Saves a custom vehicle preset cleanly to `menyooStuff/Vehicles/<name>.json`.
+pub fn save_custom_vehicle(stuff_dir: &Path, veh: &SavedCustomVehicle) -> std::io::Result<()> {
+    let stem = sanitize_filename(&veh.name);
+    if stem.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty vehicle preset name",
+        ));
+    }
+    let dir = stuff_dir.join("Vehicles");
+    std::fs::create_dir_all(&dir)?;
+    let mut json = format_saved_custom_vehicle_json(&stem, veh);
+    json.push('\n');
     std::fs::write(dir.join(format!("{stem}.json")), json)
 }
 
@@ -10623,43 +10681,437 @@ fn parse_u32_f32_pair_array(text: &str, key: &str, k1: &str, k2: &str) -> Vec<(u
     out
 }
 
+fn parse_saved_custom_vehicle_json(text: &str, fallback_name: &str) -> SavedCustomVehicle {
+    let neon_channels = parse_json_hex(text, "neon_channels").unwrap_or(0x0F) as u8;
+    let paint_preset_idx = parse_json_hex(text, "paint_preset_idx").unwrap_or(0) as u16;
+    let paint_ids = parse_json_u8_array4(text, "paint_ids")
+        .unwrap_or([paint_preset_idx.min(255) as u8, 0, 0, 0]);
+    SavedCustomVehicle {
+        name: extract_json_str(text, "name").unwrap_or_else(|| fallback_name.to_owned()),
+        hash64: parse_json_hex(text, "hash64").unwrap_or(0),
+        model_name: extract_json_str(text, "model_name").unwrap_or_default(),
+        primary_rgb: parse_json_rgb(text, "primary_rgb").unwrap_or([0, 210, 255]),
+        secondary_rgb: parse_json_rgb(text, "secondary_rgb").unwrap_or([255, 68, 168]),
+        paint_preset_idx,
+        paint_ids,
+        mod_kit: parse_json_hex(text, "mod_kit").unwrap_or(0) as u32,
+        mod_items: parse_u32_pair_array(text, "mod_items", "cat", "item"),
+        mod_bits_mask: parse_json_hex(text, "mod_bits_mask").unwrap_or(0),
+        dirt_level: parse_json_f32(text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
+        invincible: parse_json_bool(text, "invincible").unwrap_or(false),
+        bulletproof_tires: parse_json_bool(text, "bulletproof_tires").unwrap_or(false),
+        drift_mode: parse_json_bool(text, "drift_mode").unwrap_or(false),
+        power_mult: parse_json_f32(text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
+        plate_text: extract_json_str(text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
+        window_tint: parse_json_hex(text, "window_tint").unwrap_or(0) as u8,
+        neon_enabled: parse_json_bool(text, "neon_enabled").unwrap_or(neon_channels != 0),
+        neon_rgb: parse_json_rgb(text, "neon_rgb").unwrap_or([0, 210, 255]),
+        neon_channels,
+        extras_mask: parse_json_hex(text, "extras_mask").unwrap_or(0) as u32,
+        gloss: parse_json_f32(text, "gloss").unwrap_or(0.5).clamp(0.0, 1.0),
+        livery: parse_json_hex(text, "livery").unwrap_or(0) as u8,
+        fuel_rate: parse_json_f32(text, "fuel_rate").unwrap_or(1.0).clamp(0.0, 5.0),
+        driving_style: parse_json_hex(text, "driving_style").unwrap_or(0) as u8,
+        grip_mult: parse_json_f32(text, "grip_mult").unwrap_or(1.0).clamp(0.25, 2.50),
+        disable_clone_key: parse_json_bool(text, "disable_clone_key").unwrap_or(false),
+        disable_tracker: parse_json_bool(text, "disable_tracker").unwrap_or(false),
+    }
+}
+
 /// Loads a custom vehicle preset from `menyooStuff/Vehicles/<name>.json`.
 pub fn load_custom_vehicle(stuff_dir: &Path, name: &str) -> Option<SavedCustomVehicle> {
     let text = std::fs::read_to_string(stuff_dir.join("Vehicles").join(format!("{name}.json"))).ok()?;
-    let neon_channels = parse_json_hex(&text, "neon_channels").unwrap_or(0x0F) as u8;
-    let paint_preset_idx = parse_json_hex(&text, "paint_preset_idx").unwrap_or(0) as u16;
-    let paint_ids = parse_json_u8_array4(&text, "paint_ids")
-        .unwrap_or([paint_preset_idx.min(255) as u8, 0, 0, 0]);
-    Some(SavedCustomVehicle {
-        name: extract_json_str(&text, "name").unwrap_or_else(|| name.to_owned()),
-        hash64: parse_json_hex(&text, "hash64").unwrap_or(0),
-        model_name: extract_json_str(&text, "model_name").unwrap_or_default(),
-        primary_rgb: parse_json_rgb(&text, "primary_rgb").unwrap_or([0, 210, 255]),
-        secondary_rgb: parse_json_rgb(&text, "secondary_rgb").unwrap_or([255, 68, 168]),
-        paint_preset_idx,
-        paint_ids,
-        mod_kit: parse_json_hex(&text, "mod_kit").unwrap_or(0) as u32,
-        mod_items: parse_u32_pair_array(&text, "mod_items", "cat", "item"),
-        mod_bits_mask: parse_json_hex(&text, "mod_bits_mask").unwrap_or(0),
-        dirt_level: parse_json_f32(&text, "dirt_level").unwrap_or(0.0).clamp(0.0, 1.0),
-        invincible: parse_json_bool(&text, "invincible").unwrap_or(false),
-        bulletproof_tires: parse_json_bool(&text, "bulletproof_tires").unwrap_or(false),
-        drift_mode: parse_json_bool(&text, "drift_mode").unwrap_or(false),
-        power_mult: parse_json_f32(&text, "power_mult").unwrap_or(1.0).clamp(0.5, 10.0),
-        plate_text: extract_json_str(&text, "plate_text").unwrap_or_else(|| "MENYOO".into()),
-        window_tint: parse_json_hex(&text, "window_tint").unwrap_or(0) as u8,
-        neon_enabled: parse_json_bool(&text, "neon_enabled").unwrap_or(neon_channels != 0),
-        neon_rgb: parse_json_rgb(&text, "neon_rgb").unwrap_or([0, 210, 255]),
-        neon_channels,
-        extras_mask: parse_json_hex(&text, "extras_mask").unwrap_or(0) as u32,
-        gloss: parse_json_f32(&text, "gloss").unwrap_or(0.5).clamp(0.0, 1.0),
-        livery: parse_json_hex(&text, "livery").unwrap_or(0) as u8,
-        fuel_rate: parse_json_f32(&text, "fuel_rate").unwrap_or(1.0).clamp(0.0, 5.0),
-        driving_style: parse_json_hex(&text, "driving_style").unwrap_or(0) as u8,
-        grip_mult: parse_json_f32(&text, "grip_mult").unwrap_or(1.0).clamp(0.25, 2.50),
-        disable_clone_key: parse_json_bool(&text, "disable_clone_key").unwrap_or(false),
-        disable_tracker: parse_json_bool(&text, "disable_tracker").unwrap_or(false),
-    })
+    Some(parse_saved_custom_vehicle_json(&text, name))
+}
+
+fn split_top_level_json_objects<'a>(slice: &'a str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let bytes = slice.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut obj_start = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = i;
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0 {
+                            out.push(&slice[obj_start..=i]);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn atomic_write_text_file(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!(
+        "json.tmp.{}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, content)?;
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        let src_w: Vec<u16> = tmp
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst_w: Vec<u16> = path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    #[cfg(not(windows))]
+    {
+        if std::fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, content)
+}
+
+fn parse_json_f32_array4(text: &str, key: &str) -> Option<[f32; 4]> {
+    let needle = format!("\"{key}\"");
+    let pos = text.find(&needle)?;
+    let rest = &text[pos + needle.len()..];
+    let open = rest.find('[')?;
+    let close = rest[open..].find(']')?;
+    let slice = &rest[open + 1..open + close];
+    let mut vals = [0.0f32; 4];
+    let mut count = 0usize;
+    for part in slice.split(',') {
+        if count >= 4 {
+            return None;
+        }
+        let v = part.trim().parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        vals[count] = v;
+        count += 1;
+    }
+    (count == 4).then_some(vals)
+}
+
+pub fn format_registered_vehicles_json(store: &RegisteredVehicleStore) -> String {
+    let mut json = format!(
+        "{{\n  \"active_id\": \"0x{:x}\",\n  \"auto_restore_on_boot\": {},\n  \"entries\": [\n",
+        store.active_id, store.auto_restore_on_boot
+    );
+    for (idx, e) in store.entries.iter().enumerate() {
+        if idx > 0 {
+            json.push_str(",\n");
+        }
+        let vjson = format_saved_custom_vehicle_json(&e.vehicle.name, &e.vehicle);
+        let tag_esc = escape_json_str(&e.type_tag);
+        let pos_line = match e.saved_pos {
+            Some([x, y, z, h]) if x.is_finite() && y.is_finite() && z.is_finite() && h.is_finite() => {
+                format!("      \"saved_pos\": [{x:.3}, {y:.3}, {z:.3}, {h:.4}],\n")
+            }
+            _ => String::new(),
+        };
+        json.push_str(&format!(
+            "    {{\n      \"id\": \"0x{:x}\",\n      \"veh_type\": {},\n      \"type_tag\": \"{}\",\n{}      \"vehicle\": {}\n    }}",
+            e.id,
+            e.veh_type,
+            tag_esc,
+            pos_line,
+            vjson.replace('\n', "\n      ")
+        ));
+    }
+    json.push_str("\n  ]\n}\n");
+    json
+}
+
+pub fn parse_registered_vehicles_json(text: &str) -> RegisteredVehicleStore {
+    let active_id = parse_json_hex(text, "active_id").unwrap_or(0);
+    let auto_restore_on_boot = parse_json_bool(text, "auto_restore_on_boot").unwrap_or(true);
+    let mut entries = Vec::new();
+    if let Some(pos) = text.find("\"entries\"") {
+        let rest = &text[pos + "\"entries\"".len()..];
+        if let Some(open) = rest.find('[') {
+            let tail = &rest[open..];
+            let bytes = tail.as_bytes();
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (i, &b) in bytes.iter().enumerate() {
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'[' => depth += 1,
+                        b']' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                end_idx = Some(i);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(end) = end_idx {
+                for obj in split_top_level_json_objects(&tail[1..end]) {
+                    let id = parse_json_hex(obj, "id").unwrap_or(0);
+                    let veh_type = parse_json_hex(obj, "veh_type").unwrap_or(255) as u8;
+                    let saved_pos = parse_json_f32_array4(obj, "saved_pos");
+                    let veh_slice = obj
+                        .find("\"vehicle\"")
+                        .and_then(|vp| obj[vp + "\"vehicle\"".len()..].find('{').map(|o| &obj[vp + "\"vehicle\"".len() + o..]))
+                        .unwrap_or(obj);
+                    let vehicle = parse_saved_custom_vehicle_json(veh_slice, "Personal Ride");
+                    let type_tag = extract_json_str(obj, "type_tag")
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            vehicle_type_tag((veh_type != 255).then_some(veh_type)).to_owned()
+                        });
+                    if id != 0 && vehicle.hash64 != 0 {
+                        entries.push(RegisteredVehicleEntry {
+                            id,
+                            veh_type,
+                            type_tag,
+                            saved_pos,
+                            vehicle,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let eff_active = if active_id != 0 && entries.iter().any(|e| e.id == active_id) {
+        active_id
+    } else {
+        entries.first().map_or(0, |e| e.id)
+    };
+    RegisteredVehicleStore {
+        active_id: eff_active,
+        auto_restore_on_boot,
+        entries,
+    }
+}
+
+/// Loads all persistent personal registered vehicles from `stuff_dir/registered_vehicles.json`.
+pub fn load_registered_vehicles(stuff_dir: &Path) -> RegisteredVehicleStore {
+    let path = stuff_dir.join("registered_vehicles.json");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return RegisteredVehicleStore::default();
+    };
+    parse_registered_vehicles_json(&text)
+}
+
+/// Atomically saves all persistent personal registered vehicles to `stuff_dir/registered_vehicles.json`.
+pub fn save_registered_vehicles(
+    stuff_dir: &Path,
+    store: &RegisteredVehicleStore,
+) -> std::io::Result<()> {
+    let path = stuff_dir.join("registered_vehicles.json");
+    atomic_write_text_file(&path, &format_registered_vehicles_json(store))
+}
+
+fn registered_entry_same_car(a: &RegisteredVehicleEntry, b: &RegisteredVehicleEntry) -> bool {
+    a.vehicle.hash64 == b.vehicle.hash64
+        && a.vehicle.plate_text.trim().eq_ignore_ascii_case(b.vehicle.plate_text.trim())
+        && a.vehicle.primary_rgb == b.vehicle.primary_rgb
+}
+
+/// Loads and merges personal registered vehicles across the shared cross-port garage
+/// (`%LOCALAPPDATA%\M0ModMenu\garage\`), the active port's `stuff_dir`, and legacy standalone
+/// storage so registered rides survive every restart, update, and port switch.
+pub fn load_registered_vehicles_with_shared(
+    stuff_dir: &Path,
+    shared_dir: Option<&Path>,
+    standalone_dir: Option<&Path>,
+) -> RegisteredVehicleStore {
+    let shared_exists = shared_dir
+        .is_some_and(|d| d.join("registered_vehicles.json").is_file());
+    let mut store = shared_dir
+        .map(load_registered_vehicles)
+        .unwrap_or_default();
+    let initial_len = store.entries.len();
+    let mut merged_any = false;
+
+    for extra_dir in [Some(stuff_dir), standalone_dir].into_iter().flatten() {
+        if shared_dir.is_some_and(|sd| sd == extra_dir) {
+            continue;
+        }
+        if !extra_dir.join("registered_vehicles.json").is_file() {
+            continue;
+        }
+        let extra = load_registered_vehicles(extra_dir);
+        if store.entries.is_empty() && !extra.entries.is_empty() {
+            store.auto_restore_on_boot = extra.auto_restore_on_boot;
+        }
+        for mut entry in extra.entries {
+            if !store
+                .entries
+                .iter()
+                .any(|existing| registered_entry_same_car(existing, &entry))
+            {
+                let was_active = extra.active_id == entry.id;
+                let keep_active = store.active_id;
+                entry.id = 0; // assign fresh non-colliding ID
+                let new_id = upsert_registered_vehicle(&mut store, entry);
+                if keep_active != 0 && !was_active {
+                    store.active_id = keep_active;
+                } else if was_active && keep_active == 0 {
+                    store.active_id = new_id;
+                }
+                merged_any = true;
+            }
+        }
+    }
+
+    if store.active_id == 0 {
+        store.active_id = store.entries.first().map_or(0, |e| e.id);
+    }
+
+    if !store.entries.is_empty()
+        && (merged_any || !shared_exists || store.entries.len() != initial_len)
+    {
+        let _ = save_registered_vehicles_with_shared(stuff_dir, shared_dir, &store);
+    }
+    store
+}
+
+/// Atomically persists the personal garage to BOTH `stuff_dir` and the cross-port `shared_dir`.
+pub fn save_registered_vehicles_with_shared(
+    stuff_dir: &Path,
+    shared_dir: Option<&Path>,
+    store: &RegisteredVehicleStore,
+) -> std::io::Result<()> {
+    let mut last_err = None;
+    if let Some(sd) = shared_dir {
+        if let Err(e) = save_registered_vehicles(sd, store) {
+            last_err = Some(e);
+        }
+    }
+    if shared_dir != Some(stuff_dir) {
+        if let Err(e) = save_registered_vehicles(stuff_dir, store) {
+            if last_err.is_none() {
+                last_err = Some(e);
+            }
+        }
+    }
+    match last_err {
+        Some(e) if shared_dir.is_none() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+pub fn load_registered_vehicles_persistent(stuff_dir: &Path) -> RegisteredVehicleStore {
+    load_registered_vehicles_with_shared(
+        stuff_dir,
+        crate::config::resolve_shared_garage_dir().as_deref(),
+        crate::config::resolve_standalone_trainer_dir().as_deref(),
+    )
+}
+
+pub fn save_registered_vehicles_persistent(
+    stuff_dir: &Path,
+    store: &RegisteredVehicleStore,
+) -> std::io::Result<()> {
+    save_registered_vehicles_with_shared(
+        stuff_dir,
+        crate::config::resolve_shared_garage_dir().as_deref(),
+        store,
+    )
+}
+
+/// Inserts or updates a registered vehicle entry (capped at `MAX_REGISTERED_VEHICLES`) and sets it active.
+pub fn upsert_registered_vehicle(
+    store: &mut RegisteredVehicleStore,
+    mut entry: RegisteredVehicleEntry,
+) -> u64 {
+    if entry.id == 0 {
+        let max_id = store.entries.iter().map(|e| e.id).max().unwrap_or(0);
+        entry.id = max_id.saturating_add(1).max(1);
+    }
+    let id = entry.id;
+    if let Some(pos) = store.entries.iter().position(|e| e.id == id) {
+        store.entries[pos] = entry;
+    } else {
+        while store.entries.len() >= MAX_REGISTERED_VEHICLES {
+            store.entries.remove(0);
+        }
+        store.entries.push(entry);
+    }
+    store.active_id = id;
+    id
+}
+
+/// Removes a registered vehicle by ID and promotes another entry to active if needed.
+pub fn remove_registered_vehicle(store: &mut RegisteredVehicleStore, id: u64) -> bool {
+    let before = store.entries.len();
+    store.entries.retain(|e| e.id != id);
+    if store.entries.len() == before {
+        return false;
+    }
+    if store.active_id == id {
+        store.active_id = store.entries.first().map_or(0, |e| e.id);
+    }
+    true
 }
 
 /// Lists saved Object Spooner scene names in `menyooStuff/Spooner/*.json`.
@@ -12708,5 +13160,118 @@ mod tests {
         assert_eq!(t.fn_ped_set_scale_override, 0x0105_0020);
         assert_eq!(t.fn_ped_clear_scale_override, 0x0105_0030);
         assert_eq!(t.populated_count(), base_count + 3);
+    }
+
+    #[test]
+    fn registered_vehicles_roundtrip_car_boat_plane() {
+        let dir = std::env::temp_dir().join(format!(
+            "menyoo_reg_veh_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir reg veh test");
+
+        assert_eq!(vehicle_type_tag(Some(0)), "CAR");
+        assert_eq!(vehicle_type_tag(Some(9)), "BOAT");
+        assert_eq!(vehicle_type_tag(Some(1)), "PLANE");
+        assert_eq!(vehicle_type_tag(Some(5)), "HELI");
+        assert_eq!(vehicle_type_tag(Some(7)), "BIKE");
+
+        let make_veh = |name: &str, hash64: u64, plate: &str| SavedCustomVehicle {
+            name: name.into(),
+            hash64,
+            model_name: name.into(),
+            primary_rgb: [12, 34, 56],
+            secondary_rgb: [200, 100, 50],
+            paint_preset_idx: 7,
+            paint_ids: [7, 12, 0, 0],
+            mod_kit: 0,
+            mod_items: vec![(0x1111_2222, 0x3333_4444), (0x5555_6666, 0x7777_8888)],
+            mod_bits_mask: 0x0400_0001,
+            dirt_level: 0.0,
+            invincible: true,
+            bulletproof_tires: true,
+            drift_mode: false,
+            power_mult: 1.5,
+            plate_text: plate.into(),
+            window_tint: 2,
+            neon_enabled: true,
+            neon_rgb: [0, 224, 255],
+            neon_channels: 0x0F,
+            extras_mask: 0,
+            gloss: 0.9,
+            livery: 2,
+            fuel_rate: 0.0,
+            driving_style: 0,
+            grip_mult: 1.25,
+            disable_clone_key: true,
+            disable_tracker: true,
+        };
+
+        let mut store = RegisteredVehicleStore::default();
+        let car_id = upsert_registered_vehicle(
+            &mut store,
+            RegisteredVehicleEntry {
+                id: 1,
+                veh_type: 0,
+                type_tag: vehicle_type_tag(Some(0)).into(),
+                saved_pos: Some([-5803.25, 1204.50, 42.10, 1.5708]),
+                vehicle: make_veh("Grotti Itali RSX", 0xAABB_CCDD_1122_3344, "M0CAR"),
+            },
+        );
+        let boat_id = upsert_registered_vehicle(
+            &mut store,
+            RegisteredVehicleEntry {
+                id: 2,
+                veh_type: 9,
+                type_tag: vehicle_type_tag(Some(9)).into(),
+                saved_pos: None,
+                vehicle: make_veh("Seashark", 0xCAFE_BABE_0000_0009, "M0BOAT"),
+            },
+        );
+        let plane_id = upsert_registered_vehicle(
+            &mut store,
+            RegisteredVehicleEntry {
+                id: 3,
+                veh_type: 1,
+                type_tag: vehicle_type_tag(Some(1)).into(),
+                saved_pos: None,
+                vehicle: make_veh("Mammoth Hydra", 0xDEAD_BEEF_0000_0001, "M0JET"),
+            },
+        );
+        assert_eq!(store.active_id, plane_id);
+        assert!(store.auto_restore_on_boot);
+        save_registered_vehicles(&dir, &store).expect("save registered vehicles");
+
+        let reloaded = load_registered_vehicles(&dir);
+        assert_eq!(reloaded.active_id, plane_id);
+        assert!(reloaded.auto_restore_on_boot);
+        assert_eq!(reloaded.entries.len(), 3);
+        assert_eq!(reloaded.entries[0].id, car_id);
+        assert_eq!(reloaded.entries[0].type_tag, "CAR");
+        assert!(reloaded.entries[0].saved_pos.is_some());
+        assert_eq!(reloaded.entries[0].vehicle.mod_items.len(), 2);
+        assert_eq!(reloaded.entries[1].id, boat_id);
+        assert_eq!(reloaded.entries[1].type_tag, "BOAT");
+        assert_eq!(reloaded.entries[1].vehicle.plate_text, "M0BOAT");
+        assert_eq!(reloaded.entries[2].id, plane_id);
+        assert_eq!(reloaded.entries[2].type_tag, "PLANE");
+
+        // Cross-port shared garage merge: car saved in standalone survives switch to Bogdy/Vodka/Larp!
+        let shared = dir.join("shared_garage");
+        let port_b = dir.join("port_bogdy");
+        let merged = load_registered_vehicles_with_shared(&port_b, Some(&shared), Some(&dir));
+        assert_eq!(merged.entries.len(), 3);
+        assert!(shared.join("registered_vehicles.json").is_file());
+        assert!(port_b.join("registered_vehicles.json").is_file());
+
+        assert!(remove_registered_vehicle(&mut store, plane_id));
+        assert_eq!(store.active_id, car_id);
+        assert_eq!(store.entries.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

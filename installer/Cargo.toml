@@ -1,6 +1,6 @@
 [package]
 name = "m0-setup"
-version = "2.0.8"
+version = "2.0.9"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
@@ -18,6 +18,10 @@ path = "src/main.rs"
 [[bin]]
 name = "M0-Vodka-Booster"
 path = "src/vodka_main.rs"
+
+[[bin]]
+name = "VIctory-Bogdy-nvidia-Launcher"
+path = "src/bogdy_main.rs"
 
 [[bin]]
 name = "M0-Trainer-Only"

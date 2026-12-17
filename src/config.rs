@@ -3328,6 +3328,10 @@ pub struct BoostConfig {
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
+    /// Unified Controller / DualShock / DualSense hotkey bitmasks (`0` = Off).
+    pub open_pad: u32,
+    pub trainer_pad: u32,
+    pub waypoint_pad: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     /// When `true`, M0 injects ONLY the `[F4]` GTA VI Trainer / Mod Menu and disables all
@@ -3484,6 +3488,9 @@ pub struct BoostConfig {
     pub vodka_draw_scale_pct: u32,
     pub vodka_crowd_density_pct: u32,
     pub vodka_traffic_density_pct: u32,
+    /// VIctory Bogdy NVIDIA Streamline crash shield (bypasses `sl.dlss_g.dll` swapchain hook
+    /// while keeping native NGX DLSS upscaling, NVAPI Reflex, and FSR 2x FG available).
+    pub bogdy_streamline_shield: bool,
     /// Runtime-only dirty bitmask of VODKA groups explicitly changed in M0.
     /// Never serialized to `M0Config.ini`.
     pub vodka_sync_mask: VodkaSyncMask,
@@ -3548,6 +3555,9 @@ impl BoostConfig {
             open_vk: 0x2D,    // Insert (zero collision with Larp F7-F10!)
             trainer_vk: 0x73, // F4 (Built-In GTA VI Trainer)
             waypoint_vk: 0x75, // F6 (Instant Waypoint Teleport, 0 = Off)
+            open_pad: crate::gamepad::DEFAULT_OPEN_PAD,
+            trainer_pad: crate::gamepad::DEFAULT_TRAINER_PAD,
+            waypoint_pad: crate::gamepad::DEFAULT_WAYPOINT_PAD,
             auto_check_updates: true,
             auto_install_updates: true,
             mod_menu_only: false,
@@ -3702,6 +3712,7 @@ impl BoostConfig {
             vodka_draw_scale_pct: 100,
             vodka_crowd_density_pct: 100,
             vodka_traffic_density_pct: 100,
+            bogdy_streamline_shield: true,
             vodka_sync_mask: VodkaSyncMask::NONE,
         };
         cfg.enforce_reflex2_mutual_exclusion(hw);
@@ -3758,6 +3769,9 @@ impl BoostConfig {
         let keep_vk = self.open_vk;
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
+        let keep_open_pad = self.open_pad;
+        let keep_trainer_pad = self.trainer_pad;
+        let keep_wp_pad = self.waypoint_pad;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
         let keep_mod_only = self.mod_menu_only;
@@ -3803,6 +3817,9 @@ impl BoostConfig {
         self.open_vk = keep_vk;
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
+        self.open_pad = keep_open_pad;
+        self.trainer_pad = keep_trainer_pad;
+        self.waypoint_pad = keep_wp_pad;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
         self.mod_menu_only = keep_mod_only;
@@ -3884,6 +3901,9 @@ impl BoostConfig {
         let keep_vk = self.open_vk;
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
+        let keep_open_pad = self.open_pad;
+        let keep_trainer_pad = self.trainer_pad;
+        let keep_wp_pad = self.waypoint_pad;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
         let keep_mod_only = self.mod_menu_only;
@@ -3975,6 +3995,9 @@ impl BoostConfig {
         self.open_vk = keep_vk;
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
+        self.open_pad = keep_open_pad;
+        self.trainer_pad = keep_trainer_pad;
+        self.waypoint_pad = keep_wp_pad;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
         self.mod_menu_only = keep_mod_only;
@@ -4457,6 +4480,31 @@ impl BoostConfig {
                 .find(|&k| k != self.trainer_vk && k != self.waypoint_vk)
                 .unwrap_or(0x2D);
         }
+        // Validate Controller / DualShock / DualSense hotkey bitmasks & prevent duplicates.
+        if !crate::gamepad::is_safe_pad_bind(self.open_pad, true) {
+            self.open_pad = crate::gamepad::DEFAULT_OPEN_PAD;
+        }
+        if !crate::gamepad::is_safe_pad_bind(self.trainer_pad, true)
+            || (self.trainer_pad != 0 && self.trainer_pad == self.open_pad)
+        {
+            self.trainer_pad = if self.open_pad != crate::gamepad::DEFAULT_TRAINER_PAD {
+                crate::gamepad::DEFAULT_TRAINER_PAD
+            } else {
+                0
+            };
+        }
+        if !crate::gamepad::is_safe_pad_bind(self.waypoint_pad, true)
+            || (self.waypoint_pad != 0
+                && (self.waypoint_pad == self.open_pad || self.waypoint_pad == self.trainer_pad))
+        {
+            self.waypoint_pad = if self.open_pad != crate::gamepad::DEFAULT_WAYPOINT_PAD
+                && self.trainer_pad != crate::gamepad::DEFAULT_WAYPOINT_PAD
+            {
+                crate::gamepad::DEFAULT_WAYPOINT_PAD
+            } else {
+                0
+            };
+        }
         self.render_thread_priority = self.render_thread_priority.clamp(-1, 2);
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
         self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
@@ -4597,6 +4645,9 @@ impl BoostConfig {
         cfg.open_vk = get_u32("open_vk", cfg.open_vk);
         cfg.trainer_vk = get_u32("trainer_vk", cfg.trainer_vk);
         cfg.waypoint_vk = get_u32("waypoint_vk", cfg.waypoint_vk);
+        cfg.open_pad = get_u32("open_pad", cfg.open_pad);
+        cfg.trainer_pad = get_u32("trainer_pad", cfg.trainer_pad);
+        cfg.waypoint_pad = get_u32("waypoint_pad", cfg.waypoint_pad);
         cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
         cfg.auto_install_updates = get_bool("auto_install_updates", cfg.auto_install_updates);
         cfg.mod_menu_only = get_bool("mod_menu_only", cfg.mod_menu_only);
@@ -4857,6 +4908,8 @@ impl BoostConfig {
             get_u32("vodka_crowd_density_pct", cfg.vodka_crowd_density_pct);
         cfg.vodka_traffic_density_pct =
             get_u32("vodka_traffic_density_pct", cfg.vodka_traffic_density_pct);
+        cfg.bogdy_streamline_shield =
+            get_bool("bogdy_streamline_shield", cfg.bogdy_streamline_shield);
 
         // One-time migration for configs written before v1.7.14 where NVIDIA defaulted to
         // reflex_sleep=1 (causing ~50 ms Streamline pre-tick sleep stalls) and Blackwell
@@ -4908,6 +4961,9 @@ impl BoostConfig {
              open_vk=0x{:02X}\r\n\
              trainer_vk=0x{:02X}\r\n\
              waypoint_vk=0x{:02X}\r\n\
+             open_pad=0x{:04X}\r\n\
+             trainer_pad=0x{:04X}\r\n\
+             waypoint_pad=0x{:04X}\r\n\
              auto_check_updates={}\r\n\
              auto_install_updates={}\r\n\
              mod_menu_only={}\r\n\
@@ -5065,7 +5121,8 @@ impl BoostConfig {
              vodka_hide_pipeline_banner={}\r\n\
              vodka_draw_scale_pct={}\r\n\
              vodka_crowd_density_pct={}\r\n\
-             vodka_traffic_density_pct={}\r\n",
+             vodka_traffic_density_pct={}\r\n\
+             bogdy_streamline_shield={}\r\n",
             env!("CARGO_PKG_VERSION"),
             self.auto_tuned_gpu,
             self.auto_tuned_vram_mb,
@@ -5074,6 +5131,9 @@ impl BoostConfig {
             self.open_vk,
             self.trainer_vk,
             self.waypoint_vk,
+            self.open_pad,
+            self.trainer_pad,
+            self.waypoint_pad,
             b_u8(self.auto_check_updates),
             b_u8(self.auto_install_updates),
             b_u8(self.mod_menu_only),
@@ -5218,6 +5278,7 @@ impl BoostConfig {
             self.vodka_draw_scale_pct,
             self.vodka_crowd_density_pct,
             self.vodka_traffic_density_pct,
+            b_u8(self.bogdy_streamline_shield),
         )
     }
 
