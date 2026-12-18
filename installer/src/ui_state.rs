@@ -158,6 +158,7 @@ pub enum HitId {
     BtnPresetNext,
     BtnPresetApply,
     PresetQuickAuto,
+    PresetQuickVisuals,
     PresetQuickBalanced,
     PresetQuickPerf,
     BtnLaunchX,
@@ -172,6 +173,10 @@ pub enum HitId {
     BtnBogdyNvProfile,
     BtnBogdyPatchEnv,
     BtnBogdyOpenCache,
+    BtnBogdyToggleRt,
+    BtnBogdyToggleSkipIntro,
+    BtnBogdyToggleDualSense,
+    BtnBogdyBridgeDlssNr,
     KeyCardMenu,
     KeyCardTrainer,
     KeyCardWaypoint,
@@ -296,6 +301,11 @@ pub struct LauncherState {
     pub bogdy_nvprofile_ok: Option<bool>,
     pub bogdy_env_patched: bool,
     pub bogdy_cache_dir: String,
+    pub bogdy_rt_enabled: bool,
+    pub bogdy_rt_prepared: bool,
+    pub bogdy_skip_intro: bool,
+    pub bogdy_dualsense_on: bool,
+    pub bogdy_dlssnr_ready: bool,
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
@@ -499,6 +509,29 @@ impl LauncherState {
         } else {
             String::new()
         };
+        let (bogdy_rt_enabled, bogdy_rt_prepared) = if is_bogdy && !cfg!(test) {
+            ops::probe_bogdy_rt_status()
+        } else {
+            (false, false)
+        };
+        let bogdy_skip_intro = if is_bogdy && !cfg!(test) {
+            ops::probe_bogdy_skip_intro()
+        } else {
+            false
+        };
+        let bogdy_dualsense_on = if is_bogdy {
+            initial_dir
+                .as_deref()
+                .map(|d| ops::load_bogdy_dualsense(d, &hw))
+                .unwrap_or(true)
+        } else {
+            false
+        };
+        let bogdy_dlssnr_ready = if is_bogdy {
+            initial_dir.as_deref().is_some_and(ops::is_bogdy_dlssnr_present)
+        } else {
+            false
+        };
         let dlss5_ready = !standalone_only
             && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
         let dlss5_update_required = !standalone_only
@@ -554,6 +587,11 @@ impl LauncherState {
             bogdy_nvprofile_ok,
             bogdy_env_patched,
             bogdy_cache_dir,
+            bogdy_rt_enabled,
+            bogdy_rt_prepared,
+            bogdy_skip_intro,
+            bogdy_dualsense_on,
+            bogdy_dlssnr_ready,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,
             waypoint_vk: initial_hk.waypoint_vk,

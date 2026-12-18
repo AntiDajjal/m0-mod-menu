@@ -120,6 +120,11 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         st.bogdy_nvprofile_ok = Some(true);
         st.bogdy_env_patched = true;
         st.bogdy_cache_dir = r"D:\VIctoryBogdy\bogdy-cache".into();
+        st.bogdy_rt_enabled = true;
+        st.bogdy_rt_prepared = true;
+        st.bogdy_skip_intro = true;
+        st.bogdy_dualsense_on = true;
+        st.bogdy_dlssnr_ready = true;
         st.update_state = UpdateState::UpToDate {
             latest_tag: format!("v{APP_VERSION}"),
         };
@@ -1233,6 +1238,7 @@ mod win_gui {
     const WM_APP_DLSS5_PROGRESS: u32 = WM_APP + 2;
     const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
     const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
+    const WM_APP_BOGDY_NVPROFILE_DONE: u32 = WM_APP + 5;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const SCAN_TIMER_ID: usize = 2;
@@ -1249,6 +1255,8 @@ mod win_gui {
     static DLSS5_RESULT: OnceLock<Mutex<Option<Result<Vec<String>, String>>>> = OnceLock::new();
     static SELF_UPDATE_RESULT: OnceLock<Mutex<Option<Result<updater::SelfUpdateResult, String>>>> =
         OnceLock::new();
+    static BOGDY_NVPROFILE_RESULT: OnceLock<Mutex<Option<ops::BogdyNvProfileOutcome>>> =
+        OnceLock::new();
 
     fn dlss5_progress_lock() -> &'static Mutex<Dlss5ProgressMsg> {
         DLSS5_PROGRESS.get_or_init(|| Mutex::new(Dlss5ProgressMsg::default()))
@@ -1260,6 +1268,10 @@ mod win_gui {
 
     fn self_update_result_lock() -> &'static Mutex<Option<Result<updater::SelfUpdateResult, String>>> {
         SELF_UPDATE_RESULT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn bogdy_nvprofile_result_lock() -> &'static Mutex<Option<ops::BogdyNvProfileOutcome>> {
+        BOGDY_NVPROFILE_RESULT.get_or_init(|| Mutex::new(None))
     }
 
     struct AppContext {
@@ -1786,10 +1798,21 @@ mod win_gui {
                 st.bogdy_env_patched = norm
                     .as_deref()
                     .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
-                if st.hw.is_nvidia && st.bogdy_nvprofile_ok.is_none() {
+                if st.hw.is_nvidia {
                     st.bogdy_nvprofile_ok = norm.as_deref().and_then(ops::probe_bogdy_nvprofile_status);
                 }
                 st.bogdy_cache_dir = ops::resolve_bogdy_cache_dir().display().to_string();
+                let (rt_on, rt_prep) = ops::probe_bogdy_rt_status();
+                st.bogdy_rt_enabled = rt_on;
+                st.bogdy_rt_prepared = rt_prep;
+                st.bogdy_skip_intro = ops::probe_bogdy_skip_intro();
+                st.bogdy_dualsense_on = norm
+                    .as_deref()
+                    .map(|d| ops::load_bogdy_dualsense(d, &st.hw))
+                    .unwrap_or(true);
+                st.bogdy_dlssnr_ready = norm
+                    .as_deref()
+                    .is_some_and(ops::is_bogdy_dlssnr_present);
             }
             st.dlss5_ready = norm.as_deref().is_some_and(ops::is_dlss5_installed);
             st.dlss5_update_required = norm.as_deref().is_some_and(ops::is_dlss5_update_required);
@@ -2237,6 +2260,25 @@ mod win_gui {
                     st.confirm_uninstall_open = false;
                     if next_tab == NavTab::Standalone {
                         st.refresh_standalone_procs();
+                    } else if next_tab == NavTab::Settings && st.is_bogdy() {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let norm = ops::normalize_bogdy_dir(&p);
+                        if st.hw.is_nvidia && st.bogdy_nvprofile_ok != Some(true) {
+                            st.bogdy_nvprofile_ok = norm
+                                .as_deref()
+                                .and_then(ops::probe_bogdy_nvprofile_status);
+                        }
+                        let (rt_on, rt_prep) = ops::probe_bogdy_rt_status();
+                        st.bogdy_rt_enabled = rt_on;
+                        st.bogdy_rt_prepared = rt_prep;
+                        st.bogdy_skip_intro = ops::probe_bogdy_skip_intro();
+                        st.bogdy_dualsense_on = norm
+                            .as_deref()
+                            .map(|d| ops::load_bogdy_dualsense(d, &st.hw))
+                            .unwrap_or(st.bogdy_dualsense_on);
+                        st.bogdy_dlssnr_ready = norm
+                            .as_deref()
+                            .is_some_and(ops::is_bogdy_dlssnr_present);
                     }
                 });
                 if next_tab == NavTab::Keybinds {
@@ -2353,8 +2395,12 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
-            HitId::PresetQuickAuto | HitId::PresetQuickBalanced | HitId::PresetQuickPerf => {
+            HitId::PresetQuickAuto
+            | HitId::PresetQuickVisuals
+            | HitId::PresetQuickBalanced
+            | HitId::PresetQuickPerf => {
                 let next = match hit {
+                    HitId::PresetQuickVisuals => ops::PresetChoice::MaxVisualsRt,
                     HitId::PresetQuickBalanced => ops::PresetChoice::SeriesXBalanced,
                     HitId::PresetQuickPerf => ops::PresetChoice::MaxFpsSeriesS,
                     _ => ops::PresetChoice::SmartBalanced,
@@ -2958,34 +3004,52 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnBogdyNvProfile => {
-                let res = with_app(|ctx| {
-                    let st = ctx.ui.borrow();
+                let target_dir = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let Some(dir) = ops::normalize_bogdy_dir(&p) else {
-                        return Err("Select a valid VIctory Bogdy folder on Dashboard first.".into());
+                        let err = "Select a valid VIctory Bogdy folder on Dashboard first.";
+                        st.push_log(LogSeverity::Error, err);
+                        st.status_banner = Some((
+                            format!("✗ {err}"),
+                            false,
+                            Instant::now() + Duration::from_secs(7),
+                        ));
+                        return None;
                     };
-                    ops::run_bogdy_nvprofile_fix_elevated(&dir)
-                });
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    match res {
-                        Some(Ok(msg)) => {
-                            st.push_log(LogSeverity::Success, msg.clone());
-                            st.status_banner = Some((
-                                "✓ Launched elevated NV Shader Heap fix (accept UAC)".into(),
-                                true,
-                                Instant::now() + Duration::from_secs(7),
-                            ));
-                        }
-                        Some(Err(err)) => {
-                            st.push_log(LogSeverity::Error, err.clone());
-                            st.status_banner =
-                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(7)));
-                        }
-                        None => {}
-                    }
-                });
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Checking / applying NVIDIA Shader Heap profile ({})...",
+                            dir.join("victory-amd.exe").display()
+                        ),
+                    );
+                    st.status_banner = Some((
+                        "Checking / applying NVIDIA Shader Heap (accept UAC if prompted)...".into(),
+                        true,
+                        Instant::now() + Duration::from_secs(15),
+                    ));
+                    Some(dir)
+                })
+                .flatten();
                 request_repaint(hwnd);
+                if let Some(dir) = target_dir {
+                    let hwnd_raw = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let outcome = ops::run_bogdy_nvprofile_fix_elevated_and_wait(&dir);
+                        if let Ok(mut g) = bogdy_nvprofile_result_lock().lock() {
+                            *g = Some(outcome);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_APP_BOGDY_NVPROFILE_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                }
             }
             HitId::BtnBogdyPatchEnv => {
                 let res = with_app(|ctx| {
@@ -3030,6 +3094,153 @@ mod win_gui {
                     match res {
                         Ok(msg) => st.push_log(LogSeverity::Info, msg),
                         Err(err) => st.push_log(LogSeverity::Warn, err),
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyToggleRt => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let next = !st.bogdy_rt_enabled;
+                    let r = ops::set_bogdy_ray_tracing(&p, &st.hw, next);
+                    if r.is_ok() {
+                        st.bogdy_rt_enabled = next;
+                        let (_, prep) = ops::probe_bogdy_rt_status();
+                        st.bogdy_rt_prepared = prep;
+                    }
+                    (next, r)
+                });
+                match res {
+                    Some((next, Ok(lines))) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, l);
+                            }
+                            st.status_banner = Some((
+                                if next {
+                                    "✓ Bogdy Hardware RT Enabled (with Ray Reconstruction)".into()
+                                } else {
+                                    "✓ Bogdy Fast Raster Mode Enabled".into()
+                                },
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        });
+                    }
+                    Some((_, Err(err))) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(LogSeverity::Error, format!("Bogdy RT Toggle Error: {err}"));
+                            st.status_banner =
+                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        });
+                    }
+                    None => {}
+                }
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyToggleSkipIntro => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let next = !st.bogdy_skip_intro;
+                    let r = ops::set_bogdy_skip_intro(next);
+                    if r.is_ok() {
+                        st.bogdy_skip_intro = next;
+                    }
+                    (next, r)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some((next, Ok(msg))) => {
+                            st.push_log(LogSeverity::Success, msg);
+                            st.status_banner = Some((
+                                if next {
+                                    "✓ Bogdy Skip Intro Enabled".into()
+                                } else {
+                                    "✓ Bogdy Intro Videos Restored".into()
+                                },
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Some((_, Err(err))) => {
+                            st.push_log(LogSeverity::Error, err.clone());
+                            st.status_banner =
+                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyToggleDualSense => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let next = !st.bogdy_dualsense_on;
+                    let r = ops::set_bogdy_dualsense(&p, &st.hw, next);
+                    if r.is_ok() {
+                        st.bogdy_dualsense_on = next;
+                    }
+                    (next, r)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some((next, Ok(msg))) => {
+                            st.push_log(LogSeverity::Success, msg);
+                            st.status_banner = Some((
+                                if next {
+                                    "✓ Native DualSense Haptics & Adaptive Triggers ON".into()
+                                } else {
+                                    "Native DualSense Haptics OFF".into()
+                                },
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Some((_, Err(err))) => {
+                            st.push_log(LogSeverity::Error, err.clone());
+                            st.status_banner =
+                                Some((format!("✗ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBogdyBridgeDlssNr => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let r = ops::bridge_bogdy_dlssnr_from_vodka(&p);
+                    if r.is_ok() {
+                        st.bogdy_dlssnr_ready = ops::normalize_bogdy_dir(&p)
+                            .as_deref()
+                            .is_some_and(ops::is_bogdy_dlssnr_present);
+                    }
+                    r
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok(msg)) => {
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                "✓ VODKA DLSS Neural Rendering Ready in Bogdy!".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Warn, err.clone());
+                            st.status_banner =
+                                Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(7)));
+                        }
+                        None => {}
                     }
                 });
                 request_repaint(hwnd);
@@ -4248,6 +4459,35 @@ mod win_gui {
                     }
                 });
                 refresh_path_status(hwnd, None);
+                LRESULT(0)
+            }
+            WM_APP_BOGDY_NVPROFILE_DONE => {
+                let outcome = bogdy_nvprofile_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(res) = outcome {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.bogdy_nvprofile_ok = res.status;
+                        let sev = if res.ok {
+                            LogSeverity::Success
+                        } else {
+                            LogSeverity::Warn
+                        };
+                        st.push_log(sev, res.message.clone());
+                        st.status_banner = Some((
+                            if res.ok {
+                                "✓ NV Shader Heap Verified OK".into()
+                            } else {
+                                format!("⚠ {}", res.message)
+                            },
+                            res.ok,
+                            Instant::now() + Duration::from_secs(8),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                }
                 LRESULT(0)
             }
             WM_CTLCOLOREDIT => {

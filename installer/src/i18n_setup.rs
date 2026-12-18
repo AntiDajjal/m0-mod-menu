@@ -30,7 +30,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "Maks RT Series S — 2K",
             PresetChoice::MaxRtSeriesX4k => "Maks RT Series X — 4K",
             PresetChoice::MaxRtSeriesS4k => "Maks RT Series S — 4K",
-            PresetChoice::MaxVisualsRt => "Maks Görsel (Series X 4K)",
+            PresetChoice::MaxVisualsRt => "Üst Düzey Görsel (Ultra RT 4K)",
             PresetChoice::LowVramSafe => "Düşük VRAM Güvenli (8-12G)",
             PresetChoice::Dlss5Neural => "DLSS 5 Neural (F10 FG Yok)",
             PresetChoice::StockClean => "Stok Temiz (A/B Kıyasla)",
@@ -44,7 +44,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "满光追 Series S — 2K",
             PresetChoice::MaxRtSeriesX4k => "满光追 Series X — 4K",
             PresetChoice::MaxRtSeriesS4k => "满光追 Series S — 4K",
-            PresetChoice::MaxVisualsRt => "极致画质 (Series X 4K+3x)",
+            PresetChoice::MaxVisualsRt => "顶级画质 (Ultra RT 4K)",
             PresetChoice::LowVramSafe => "低显存安全模式 (8-12GB)",
             PresetChoice::Dlss5Neural => "DLSS 5 神经网络 (无 F10 FG)",
             PresetChoice::StockClean => "纯净原版 (A/B 对比)",
@@ -65,7 +65,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "1440p Series S Maks RT + 3x FG (Daha düşük VRAM/CPU yükü)",
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X Maks RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S Maks RT + 3x FG (Akıcı 4K RT)",
-            PresetChoice::MaxVisualsRt => "En üst kalite — 4K Series X Tam RT + DLAA + 3x FG",
+            PresetChoice::MaxVisualsRt => "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
             PresetChoice::LowVramSafe => "8-12 GB kartlar için güvenli — Series S + 1080p + 2x FG",
             PresetChoice::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen — F10 FG, Reflex 2 ve ek ayarlar kapalı",
             PresetChoice::StockClean => "Tüm M0 iyileştirmelerini kapatır, saf Larp ile kıyaslar",
@@ -79,7 +79,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "2K Series S 满光追 + 3x 帧生成 (更低显存与 CPU 负载)",
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X 满光追 + 4x 帧生成 (RTX 4090 / 5090)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S 满光追 + 3x 帧生成 (流畅 4K 光追)",
-            PresetChoice::MaxVisualsRt => "最高画质 — 4K Series X 全光追 + DLAA + 3x 帧生成",
+            PresetChoice::MaxVisualsRt => "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 3x FG",
             PresetChoice::LowVramSafe => "8-12GB 显存安全档 — Series S + 1080p + 2x 帧生成",
             PresetChoice::Dlss5Neural => "NVIDIA 专属 DLSS 5 神经网络超清 — 自动关闭 F10 帧生成与冲突调优",
             PresetChoice::StockClean => "关闭全部 M0 加速开关，方便与原版 Larp 帧数对比",
@@ -110,8 +110,8 @@ pub fn preset_name_for_hw(
             (PresetChoice::MaxRtSeriesX4k, 1440) => "Maks RT Series X — 1440p",
             (PresetChoice::MaxRtSeriesS4k, 1080) => "Maks RT Series S — 1080p",
             (PresetChoice::MaxRtSeriesS4k, 1440) => "Maks RT Series S — 1440p",
-            (PresetChoice::MaxVisualsRt, 1080) => "Maks Görsel (Series X 1080p)",
-            (PresetChoice::MaxVisualsRt, 1440) => "Maks Görsel (Series X 1440p)",
+            (PresetChoice::MaxVisualsRt, 1080) => "Üst Düzey Görsel (Ultra RT 1080p)",
+            (PresetChoice::MaxVisualsRt, 1440) => "Üst Düzey Görsel (Ultra RT 1440p)",
             _ => preset_name(lang, preset),
         },
         Language::Chinese => match (preset, res) {
@@ -128,8 +128,8 @@ pub fn preset_name_for_hw(
             (PresetChoice::MaxRtSeriesX4k, 1440) => "满光追 Series X — 2K",
             (PresetChoice::MaxRtSeriesS4k, 1080) => "满光追 Series S — 1080p",
             (PresetChoice::MaxRtSeriesS4k, 1440) => "满光追 Series S — 2K",
-            (PresetChoice::MaxVisualsRt, 1080) => "极致画质 (Series X 1080p)",
-            (PresetChoice::MaxVisualsRt, 1440) => "极致画质 (Series X 2K)",
+            (PresetChoice::MaxVisualsRt, 1080) => "顶级画质 (Ultra RT 1080p)",
+            (PresetChoice::MaxVisualsRt, 1440) => "顶级画质 (Ultra RT 1440p)",
             _ => preset_name(lang, preset),
         },
     }
@@ -161,10 +161,10 @@ pub fn preset_summary_for_hw(
                 "1080p Series S Maks RT + 2x FG (Daha düşük VRAM/CPU yükü)"
             }
             (PresetChoice::MaxVisualsRt, 1080) => {
-                "1080p Series X Ultra Görsel + 2x FG + Netlik keskinleştirme"
+                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG"
             }
             (PresetChoice::MaxVisualsRt, 1440) => {
-                "1440p Series X Ultra Görsel + 2x FG + Netlik keskinleştirme"
+                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG"
             }
             _ => preset_summary(lang, preset),
         },
@@ -185,10 +185,10 @@ pub fn preset_summary_for_hw(
                 "1080p Series S 满光追 + 2x 帧生成 (更低显存与 CPU 负载)"
             }
             (PresetChoice::MaxVisualsRt, 1080) => {
-                "最高画质 — 1080p Series X 全光追 + 2x 帧生成"
+                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 2x FG"
             }
             (PresetChoice::MaxVisualsRt, 1440) => {
-                "最高画质 — 2K Series X 全光追 + 2x 帧生成"
+                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 2x FG"
             }
             _ => preset_summary(lang, preset),
         },
@@ -458,8 +458,13 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Apply" => "Uygula",
         "Auto-Tune" => "Oto-Ayar",
         "(Smart Balanced)" => "(Akıllı Denge)",
+        "(Smart)" => "(Akıllı)",
+        "Top Visuals" => "Üst Görsel",
+        "(Ultra RT)" => "(Ultra RT)",
         "Balanced" => "Dengeli",
         "Performance" => "Performans",
+        "Max FPS" => "Maks FPS",
+        "ULTRA RT" => "ULTRA RT",
         "DIRECT LAUNCH" => "DOĞRUDAN BAŞLAT",
         "Or use series-x / s.cmd" => "Veya series-x / s.cmd kullanın",
         "▶ VODKA App" => "▶ VODKA",
@@ -882,8 +887,13 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Apply" => "应用",
         "Auto-Tune" => "智能调优",
         "(Smart Balanced)" => "(智能均衡)",
+        "(Smart)" => "(智能)",
+        "Top Visuals" => "顶级画质",
+        "(Ultra RT)" => "(Ultra RT)",
         "Balanced" => "均衡画质",
         "Performance" => "极致帧率",
+        "Max FPS" => "极限帧率",
+        "ULTRA RT" => "ULTRA RT",
         "DIRECT LAUNCH" => "快速启动游戏",
         "Or use series-x / s.cmd" => "或使用 series-x / s.cmd 启动",
         "▶ VODKA App" => "▶ 启动器",

@@ -716,17 +716,36 @@ pub fn resolve_game_root() -> Option<PathBuf> {
         }
     }
 
-    // VIctory Bogdy launcher config (`%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` -> `game_dir`)
+    // larp-more-better (`lmb.toml` -> `game_dir` / `game_path` / `game`)
+    let lmb_toml = larp_root.join("lmb.toml");
+    if let Ok(txt) = std::fs::read_to_string(&lmb_toml) {
+        for raw_line in txt.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if let Some((k, v)) = line.split_once('=') {
+                let kl = k.trim().to_ascii_lowercase();
+                if matches!(kl.as_str(), "game_dir" | "game_path" | "game") {
+                    let cleaned = v.trim().trim_matches(['"', '\'']).trim();
+                    if !cleaned.is_empty() {
+                        push_cand(PathBuf::from(cleaned));
+                    }
+                }
+            }
+        }
+    }
+    // VIctory Bogdy & VIctory Suspect launcher configs (`%LOCALAPPDATA%\VIctory*\launcher\config.json` -> `game_dir`)
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let bogdy_cfg = PathBuf::from(local)
-            .join("VIctoryBogdy")
-            .join("launcher")
-            .join("config.json");
-        if let Ok(txt) = std::fs::read_to_string(&bogdy_cfg)
-            && let Some(dir) = extract_json_string_field(&txt, "game_dir")
-            && !dir.trim().is_empty()
-        {
-            push_cand(PathBuf::from(dir.trim()));
+        let local_pb = PathBuf::from(local);
+        for app_dir in ["VIctoryBogdy", "VIctorySuspect"] {
+            let app_cfg = local_pb
+                .join(app_dir)
+                .join("launcher")
+                .join("config.json");
+            if let Ok(txt) = std::fs::read_to_string(&app_cfg)
+                && let Some(dir) = extract_json_string_field(&txt, "game_dir")
+                && !dir.trim().is_empty()
+            {
+                push_cand(PathBuf::from(dir.trim()));
+            }
         }
     }
     // VODKA launcher config (`%APPDATA%\app.skuza.vodka\launcher-config.json` -> `gameDir`)

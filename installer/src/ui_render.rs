@@ -2331,30 +2331,37 @@ impl LauncherRenderer {
                 state.pressed_id == HitId::BtnPresetApply,
             );
 
-            // 3 Visual Preset Quick-Tiles below dedicated selector bar
+            // 4 Visual Preset Quick-Tiles below dedicated selector bar
             let tile_y = row3_y + 67;
             let tile_h = 46;
-            let tile_gap = 8;
-            let tile_w = (left_w - 24 - tile_gap * 2) / 3; // 135px
+            let tile_gap = 6;
+            let tile_w = (left_w - 24 - tile_gap * 3) / 4; // ~100px each
             let tiles = [
                 (
                     HitId::PresetQuickAuto,
                     tr(lang, "Auto-Tune"),
-                    tr(lang, "(Smart Balanced)"),
+                    tr(lang, "(Smart)"),
                     state.selected_preset == crate::ops::PresetChoice::SmartBalanced,
                     0u8,
                 ),
                 (
+                    HitId::PresetQuickVisuals,
+                    tr(lang, "Top Visuals"),
+                    tr(lang, "(Ultra RT)"),
+                    state.selected_preset == crate::ops::PresetChoice::MaxVisualsRt,
+                    3u8,
+                ),
+                (
                     HitId::PresetQuickBalanced,
                     tr(lang, "Balanced"),
-                    "(Series X 2K)",
+                    "(Series X)",
                     state.selected_preset == crate::ops::PresetChoice::SeriesXBalanced,
                     1u8,
                 ),
                 (
                     HitId::PresetQuickPerf,
-                    tr(lang, "Performance"),
-                    "(Max FPS)",
+                    tr(lang, "Max FPS"),
+                    "(Series S)",
                     state.selected_preset == crate::ops::PresetChoice::MaxFpsSeriesS,
                     2u8,
                 ),
@@ -2445,28 +2452,29 @@ impl LauncherRenderer {
                             },
                         );
                     }
-                    let icx = trc.x + 16;
+                    let icx = trc.x + 12;
                     let icy = trc.y + trc.h / 2;
                     let icol = if *active { pal.text_primary } else { pal.text_secondary };
                     match icon_kind {
                         0 => draw_icon_bolt(&mut c, icx, icy, icol),
                         1 => draw_icon_scales(&mut c, icx, icy, icol),
+                        3 => draw_icon_sparkle(&mut c, icx, icy, if *active { pal.text_primary } else { pal.accent_3 }),
                         _ => draw_icon_rocket(&mut c, icx, icy, icol),
                     }
                 }
                 self.draw_text_ellipsis(
-                    trc.x + 28,
+                    trc.x + 22,
                     trc.y + 8,
-                    trc.x + trc.w - 6,
+                    trc.x + trc.w - 5,
                     FontRole::UiBold,
-                    11,
+                    10,
                     title,
                     pal.text_primary,
                 );
                 self.draw_text_ellipsis(
-                    trc.x + 28,
+                    trc.x + 22,
                     trc.y + 24,
-                    trc.x + trc.w - 6,
+                    trc.x + trc.w - 5,
                     FontRole::UiReg,
                     9,
                     sub,
@@ -3592,8 +3600,8 @@ impl LauncherRenderer {
                     | PresetChoice::LowVramSafe => ("Series S", pal.accent_2),
                     PresetChoice::SeriesXBalanced
                     | PresetChoice::MaxRtSeriesX2k
-                    | PresetChoice::MaxRtSeriesX4k
-                    | PresetChoice::MaxVisualsRt => ("Series X", pal.accent),
+                    | PresetChoice::MaxRtSeriesX4k => ("Series X", pal.accent),
+                    PresetChoice::MaxVisualsRt => (tr(lang, "ULTRA RT"), pal.accent_3),
                     PresetChoice::StockClean => ("A/B", pal.text_muted),
                     PresetChoice::KeepCurrent => ("CUSTOM", pal.text_muted),
                     _ => ("AUTO", pal.accent_2),
@@ -3645,6 +3653,12 @@ impl LauncherRenderer {
                 PresetChoice::Dlss5Neural => "DLSS 5 Neural • F10 FG OFF • Reflex 1 • Extra Tweaks OFF",
                 PresetChoice::StockClean => "Vanilla engine defaults • Zero M0 overrides",
                 PresetChoice::KeepCurrent => "Preserves your current M0Config.ini & F10 settings",
+                PresetChoice::MaxVisualsRt if state.hw.is_nvidia => {
+                    "Ultra GI & RT • DLSS M • Ray Recon • Mip -0.5 • Cinema HDR"
+                }
+                PresetChoice::MaxVisualsRt => {
+                    "Ultra GI & RT • Full Tex • Mip -0.5 • Cinema HDR • Anti-Blur"
+                }
                 _ if state.hw.is_nvidia && state.hw.gpu_arch == GpuArch::NvidiaBlackwell => {
                     "DLSS 4.5 (Model M) • No Blur + Sharp • Reflex 2 Auto"
                 }
@@ -4265,7 +4279,7 @@ impl LauncherRenderer {
 
         // NVIDIA VIctory Bogdy Suite Card OR AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
         let info_y = 342;
-        let info_h = 88;
+        let info_h = if state.is_bogdy() { 126 } else { 88 };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             if pal.is_plush {
@@ -4294,18 +4308,23 @@ impl LauncherRenderer {
                 tr(lang, "NVIDIA VICTORY BOGDY SUITE"),
                 pal.text_muted,
             );
+            let rt_short = if state.bogdy_rt_enabled {
+                if state.bogdy_rt_prepared { "RT: HW" } else { "RT: HW*" }
+            } else {
+                "RT: Raster"
+            };
             let (nv_badge_txt, nv_badge_col) = match (state.bogdy_streamline_shield, state.bogdy_nvprofile_ok) {
-                (false, Some(true)) => ("✓ VODKA DLSS FG • Heap OK".to_owned(), pal.success),
-                (false, Some(false)) => ("⚠ VODKA DLSS FG • Heap Needs Fix".to_owned(), pal.warning),
-                (false, None) => ("✓ VODKA DLSS FG Ready".to_owned(), pal.success),
-                (true, Some(true)) => ("Shield ON (No FG) • Heap OK".to_owned(), pal.accent_2),
-                (true, Some(false)) => ("⚠ Shield ON • Heap Needs Fix".to_owned(), pal.warning),
-                (true, None) => ("Shield ON (No FG)".to_owned(), pal.accent_2),
+                (false, Some(true)) => (format!("✓ VODKA DLSS FG • Heap OK • {rt_short}"), pal.success),
+                (false, Some(false)) => (format!("⚠ VODKA DLSS FG • Heap Needs Fix • {rt_short}"), pal.warning),
+                (false, None) => (format!("✓ VODKA DLSS FG • {rt_short}"), pal.success),
+                (true, Some(true)) => (format!("Shield ON • Heap OK • {rt_short}"), pal.accent_2),
+                (true, Some(false)) => (format!("⚠ Shield ON • Heap Needs Fix • {rt_short}"), pal.warning),
+                (true, None) => (format!("Shield ON (No FG) • {rt_short}"), pal.accent_2),
             };
             self.draw_text_right(
                 cx + cw - 16,
                 info_y + 10,
-                cx + 330,
+                cx + 250,
                 FontRole::MonoBold,
                 10,
                 &nv_badge_txt,
@@ -4326,6 +4345,7 @@ impl LauncherRenderer {
                 pal.text_muted,
             );
             let btn_y = info_y + 48;
+            let btn2_y = info_y + 84;
             let btn_h = 30;
             let gap = 10;
             let b1_w = 166;
@@ -4336,10 +4356,18 @@ impl LauncherRenderer {
             let b2_rc = UiRect::new(b1_rc.x + b1_w + gap, btn_y, b2_w, btn_h);
             let b3_rc = UiRect::new(b2_rc.x + b2_w + gap, btn_y, b3_w, btn_h);
             let b4_rc = UiRect::new(b3_rc.x + b3_w + gap, btn_y, b4_w, btn_h);
+            let r2_b1_rc = UiRect::new(cx + 16, btn2_y, b1_w, btn_h);
+            let r2_b2_rc = UiRect::new(r2_b1_rc.x + b1_w + gap, btn2_y, b2_w, btn_h);
+            let r2_b3_rc = UiRect::new(r2_b2_rc.x + b2_w + gap, btn2_y, b3_w, btn_h);
+            let r2_b4_rc = UiRect::new(r2_b3_rc.x + b3_w + gap, btn2_y, b4_w, btn_h);
             state.hit_rects.push((b1_rc, HitId::BtnBogdyToggleShield));
             state.hit_rects.push((b2_rc, HitId::BtnBogdyNvProfile));
             state.hit_rects.push((b3_rc, HitId::BtnBogdyPatchEnv));
             state.hit_rects.push((b4_rc, HitId::BtnBogdyOpenCache));
+            state.hit_rects.push((r2_b1_rc, HitId::BtnBogdyToggleRt));
+            state.hit_rects.push((r2_b2_rc, HitId::BtnBogdyToggleSkipIntro));
+            state.hit_rects.push((r2_b3_rc, HitId::BtnBogdyToggleDualSense));
+            state.hit_rects.push((r2_b4_rc, HitId::BtnBogdyBridgeDlssNr));
 
             let (sh_lbl, sh_col) = if state.bogdy_streamline_shield {
                 ("DLSS FG: Shield", pal.warning)
@@ -4356,10 +4384,34 @@ impl LauncherRenderer {
             } else {
                 ("Patch ENV_AMD", pal.accent)
             };
+            let (rt_lbl, rt_col) = if state.bogdy_rt_enabled {
+                ("✓ RT: Hardware", pal.success)
+            } else {
+                ("RT: Fast Raster", pal.accent_2)
+            };
+            let (intro_lbl, intro_col) = if state.bogdy_skip_intro {
+                ("✓ Skip Intro: ON", pal.success)
+            } else {
+                ("Skip Intro: OFF", pal.text_secondary)
+            };
+            let (ds_lbl, ds_col) = if state.bogdy_dualsense_on {
+                ("✓ DualSense: ON", pal.success)
+            } else {
+                ("DualSense: OFF", pal.text_secondary)
+            };
+            let (nr_lbl, nr_col) = if state.bogdy_dlssnr_ready {
+                ("✓ DLSS NR OK", pal.success)
+            } else {
+                ("Bridge DLSS NR", pal.accent_3)
+            };
             self.draw_themed_button(b1_rc, sh_lbl, sh_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleShield, state.pressed_id == HitId::BtnBogdyToggleShield);
             self.draw_themed_button(b2_rc, hp_lbl, hp_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyNvProfile, state.pressed_id == HitId::BtnBogdyNvProfile);
             self.draw_themed_button(b3_rc, env_lbl, env_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyPatchEnv, state.pressed_id == HitId::BtnBogdyPatchEnv);
             self.draw_themed_button(b4_rc, "Open Cache ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyOpenCache, state.pressed_id == HitId::BtnBogdyOpenCache);
+            self.draw_themed_button(r2_b1_rc, rt_lbl, rt_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleRt, state.pressed_id == HitId::BtnBogdyToggleRt);
+            self.draw_themed_button(r2_b2_rc, intro_lbl, intro_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleSkipIntro, state.pressed_id == HitId::BtnBogdyToggleSkipIntro);
+            self.draw_themed_button(r2_b3_rc, ds_lbl, ds_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleDualSense, state.pressed_id == HitId::BtnBogdyToggleDualSense);
+            self.draw_themed_button(r2_b4_rc, nr_lbl, nr_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyBridgeDlssNr, state.pressed_id == HitId::BtnBogdyBridgeDlssNr);
         } else {
         self.draw_text(cx + 16, info_y + 10, cx + 380, FontRole::MonoBold, 11, tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"), pal.text_muted);
         let amd_badge_txt = if state.fsr_update_required || state.amdnr_update_required {
@@ -4442,8 +4494,8 @@ impl LauncherRenderer {
         self.draw_themed_button(nh_rc, "NeuralHub ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenNeuralHub, state.pressed_id == HitId::BtnOpenNeuralHub);
         }
 
-        // Danger Zone Card (y = 442..556, h = 114)
-        let dz_y = 442;
+        // Danger Zone Card (y = 442..556 on standard; y = 478..592 on 2-row Bogdy suite)
+        let dz_y = if state.is_bogdy() { 478 } else { 442 };
         let dz_h = 114;
         let uninst_rc = UiRect::new(cx + cw - 184, dz_y + 66, 168, 36);
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
@@ -5185,6 +5237,19 @@ fn draw_icon_gauge(c: &mut CanvasBuf<'_>, x: i32, y: i32, col: Rgba) {
     }
     draw_line_aa(c, cx, cy, cx + 4.0, cy - 4.0, 0.85, col);
     c.fill_circle_aa(cx, cy, 1.5, col);
+}
+
+/// Procedural crisp vector icon: 4-point sparkle/diamond centered at `(cx, cy)`.
+fn draw_icon_sparkle(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
+    draw_line_aa(c, cx as f32, (cy - 6) as f32, (cx + 2) as f32, (cy - 2) as f32, 0.9, col);
+    draw_line_aa(c, (cx + 2) as f32, (cy - 2) as f32, (cx + 6) as f32, cy as f32, 0.9, col);
+    draw_line_aa(c, (cx + 6) as f32, cy as f32, (cx + 2) as f32, (cy + 2) as f32, 0.9, col);
+    draw_line_aa(c, (cx + 2) as f32, (cy + 2) as f32, cx as f32, (cy + 6) as f32, 0.9, col);
+    draw_line_aa(c, cx as f32, (cy + 6) as f32, (cx - 2) as f32, (cy + 2) as f32, 0.9, col);
+    draw_line_aa(c, (cx - 2) as f32, (cy + 2) as f32, (cx - 6) as f32, cy as f32, 0.9, col);
+    draw_line_aa(c, (cx - 6) as f32, cy as f32, (cx - 2) as f32, (cy - 2) as f32, 0.9, col);
+    draw_line_aa(c, (cx - 2) as f32, (cy - 2) as f32, cx as f32, (cy - 6) as f32, 0.9, col);
+    c.fill_circle_aa(cx as f32, cy as f32, 1.4, col);
 }
 
 /// Procedural crisp vector icon: Lightning bolt centered at `(cx, cy)`.

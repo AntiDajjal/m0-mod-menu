@@ -1808,7 +1808,7 @@ impl PresetChoice {
 
     /// Ordered preset cards for the Presets UI grid, filtered to the user's GPU & monitor tier.
     pub fn visible_grid_for_hw(hw: &HardwareProfile) -> Vec<PresetChoice> {
-        let mut presets = vec![PresetChoice::SmartBalanced];
+        let mut presets = vec![PresetChoice::SmartBalanced, PresetChoice::MaxVisualsRt];
         if hw.is_nvidia {
             presets.push(PresetChoice::Dlss5Neural);
         }
@@ -1821,7 +1821,6 @@ impl PresetChoice {
             presets.push(PresetChoice::MaxRtSeriesS4k);
         }
         presets.extend([
-            PresetChoice::MaxVisualsRt,
             PresetChoice::LowVramSafe,
             PresetChoice::StockClean,
             PresetChoice::KeepCurrent,
@@ -1901,9 +1900,9 @@ impl PresetChoice {
             (Self::MaxRtSeriesS4k, 1080) => "Max RT Series S — Max (1080p)",
             (Self::MaxRtSeriesS4k, 1440) => "Max RT Series S — Max (1440p)",
             (Self::MaxRtSeriesS4k, _) => "Max RT Series S — 4K (2160p)",
-            (Self::MaxVisualsRt, 1080) => "Max Visuals (Series X 1080p)",
-            (Self::MaxVisualsRt, 1440) => "Max Visuals (Series X 1440p)",
-            (Self::MaxVisualsRt, _) => "Max Visuals (Series X 4K + 3x)",
+            (Self::MaxVisualsRt, 1080) => "Top-Notch Visuals (Ultra RT 1080p)",
+            (Self::MaxVisualsRt, 1440) => "Top-Notch Visuals (Ultra RT 1440p)",
+            (Self::MaxVisualsRt, _) => "Top-Notch Visuals (Ultra RT 4K)",
             _ => self.name(),
         }
     }
@@ -1920,9 +1919,9 @@ impl PresetChoice {
             (Self::MaxRtSeriesX2k, _) => "1440p Series X Full RT + 4x FG (Shader-hash-safe City RT)",
             (Self::MaxRtSeriesS2k, 1080) => "1080p Series S Max RT + 2x FG (Lower VRAM & CPU draw calls)",
             (Self::MaxRtSeriesS2k, _) => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
-            (Self::MaxVisualsRt, 1080) => "1080p Series X Ultra Visuals + 2x FG + Neural Clarity sharpening",
-            (Self::MaxVisualsRt, 1440) => "1440p Series X Ultra Visuals + 2x FG + Neural Clarity sharpening",
-            (Self::MaxVisualsRt, _) => "4K Series X Ultra Visuals + 3x FG + Neural Clarity sharpening",
+            (Self::MaxVisualsRt, 1080) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG",
+            (Self::MaxVisualsRt, 1440) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG",
+            (Self::MaxVisualsRt, _) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
             _ => self.summary(),
         }
     }
@@ -1983,7 +1982,9 @@ impl PresetChoice {
             "max-rt-s-2k" => Some(Self::MaxRtSeriesS2k),
             "max-rt-x-4k" | "max-rt-4k" | "4k" => Some(Self::MaxRtSeriesX4k),
             "max-rt-s-4k" => Some(Self::MaxRtSeriesS4k),
-            "max-visuals" | "visuals" | "cinema" => Some(Self::MaxVisualsRt),
+            "max-visuals" | "visuals" | "cinema" | "top-visuals" | "top-notch" | "ultra-rt" => {
+                Some(Self::MaxVisualsRt)
+            }
             "low-vram" | "lowvram" | "8gb" | "safe" => Some(Self::LowVramSafe),
             "dlss5" | "dlss-5" | "dlss5-neural" => Some(Self::Dlss5Neural),
             "stock" | "clean" | "stock-clean" => Some(Self::StockClean),
@@ -2001,7 +2002,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS2k => "Max RT Series S — 2K (1440p)",
             Self::MaxRtSeriesX4k => "Max RT Series X — 4K (2160p)",
             Self::MaxRtSeriesS4k => "Max RT Series S — 4K (2160p)",
-            Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
+            Self::MaxVisualsRt => "Top-Notch Visuals (Ultra RT 4K)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
             Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
@@ -2018,7 +2019,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS2k => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
             Self::MaxRtSeriesX4k => "4K 2160p Series X Max RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             Self::MaxRtSeriesS4k => "4K 2160p Series S Max RT + 3x FG (Smooth 4K RT w/ headroom)",
-            Self::MaxVisualsRt => "4K Series X Ultra Visuals + 3x FG + Neural Clarity sharpening",
+            Self::MaxVisualsRt => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
             Self::LowVramSafe => "Safe 8-12 GB VRAM cap + shared alias + 512M mips (Series S)",
             Self::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen (F10 FG, Reflex 2 & extra tweaks OFF)",
             Self::StockClean => "100% vanilla Larp defaults — zero M0 engine overrides",
@@ -2623,13 +2624,17 @@ pub fn normalize_larp_dir(raw: &Path) -> Option<PathBuf> {
         return None;
     }
     let p = PathBuf::from(trimmed);
-    if p.join("bin").join("larp.exe").is_file() {
+    if p.join("bin").join("larp.exe").is_file()
+        || p.join("bin").join("larp-znver5.exe").is_file()
+    {
         return Some(p);
     }
-    if p.join("Larp").join("bin").join("larp.exe").is_file() {
+    if p.join("Larp").join("bin").join("larp.exe").is_file()
+        || p.join("Larp").join("bin").join("larp-znver5.exe").is_file()
+    {
         return Some(p.join("Larp"));
     }
-    if p.join("larp.exe").is_file()
+    if (p.join("larp.exe").is_file() || p.join("larp-znver5.exe").is_file())
         && p.file_name()
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
         && let Some(parent) = p.parent()
@@ -3033,9 +3038,15 @@ fn remove_dir_all_safe(dir: &Path, label: &str) -> Result<(), String> {
     }
 }
 
-/// Returns true if `larp.exe` or `game_scarlett_master.exe` is currently running.
+/// Returns true if `larp.exe`, `larp-znver5.exe`, `lmb.exe`, or `game_scarlett_master.exe` is currently running.
 pub fn is_larp_running() -> bool {
-    find_running_process(&["larp.exe", "game_scarlett_master.exe"]).is_some()
+    find_running_process(&[
+        "larp.exe",
+        "larp-znver5.exe",
+        "lmb.exe",
+        "game_scarlett_master.exe",
+    ])
+    .is_some()
 }
 
 /// Checks if M0 Mod Menu is already installed in `larp_dir` (either as `bin\dxgi.dll` proxy or
@@ -3085,10 +3096,41 @@ pub fn install_m0(
     let dst_dll = bin_dir.join("dxgi.dll");
     let chain_dll = bin_dir.join("dxgi_chain.dll");
     let mods_m0_dll = mods_dir.join("M0ModMenu.dll");
+    let is_lmb = m0_mod_menu::injector::is_lmb_root(&larp_dir);
     let optiscaler_hit = detect_optiscaler_in_bin(&bin_dir);
     let mut hk = hk;
 
-    if let Some(ref opti_where) = optiscaler_hit {
+    if is_lmb {
+        log.push(
+            "larp-more-better (LMB) detected — installing crash-free mods\\M0ModMenu.dll in [F4] Trainer + Live Picture Studio mode!".into(),
+        );
+        if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+            if chain_dll.is_file() {
+                let _ = remove_or_retire_locked_file(&dst_dll, "conflicting M0 bin\\dxgi.dll");
+                let _ = std::fs::rename(&chain_dll, &dst_dll);
+                log.push("Restored bin\\dxgi_chain.dll -> bin\\dxgi.dll".into());
+            } else {
+                let _ = remove_or_retire_locked_file(&dst_dll, "conflicting M0 bin\\dxgi.dll")?;
+                log.push(
+                    "Removed conflicting M0 bin\\dxgi.dll (LMB owns bin\\dxgi.dll + mods\\ loader)"
+                        .into(),
+                );
+            }
+        }
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&bin_dir, "dxgi.dll");
+
+        std::fs::create_dir_all(&mods_dir)
+            .map_err(|e| format!("Failed to create {}: {e}", mods_dir.display()))?;
+        write_file_replacing_locked(&mods_m0_dll, &dxgi_bytes, "mods\\M0ModMenu.dll").map_err(|e| {
+            format!("{e} (make sure LMB / larp.exe is closed and folder is writable)")
+        })?;
+        hk.mod_menu_only = true;
+        log.push(format!(
+            "Installed LMB-native M0 Mod Menu ({:.2} MB) -> {}",
+            dxgi_bytes.len() as f64 / (1024.0 * 1024.0),
+            mods_m0_dll.display()
+        ));
+    } else if let Some(ref opti_where) = optiscaler_hit {
         log.push(format!(
             "OptiScaler / AMDNR detected ({opti_where}) — using crash-free Larp\\mods\\M0ModMenu.dll coexistence!"
         ));
@@ -4191,7 +4233,12 @@ pub fn vodka_direct_launch_env(
     {
         envs.push(("LARP_XESS_PATH", xess_dir.to_string_lossy().into_owned()));
     }
-    if vodka_dir.join("mods").is_dir() {
+    if let Some((sp_mods, non_mp_count)) = stage_singleplayer_mods_dir(vodka_dir) {
+        envs.push(("LARP_MODS_DIR", sp_mods.to_string_lossy().into_owned()));
+        if non_mp_count == 0 {
+            envs.push(("LARP_NO_MODS", "1".into()));
+        }
+    } else if vodka_dir.join("mods").is_dir() {
         envs.push((
             "LARP_MODS_DIR",
             vodka_dir.join("mods").to_string_lossy().into_owned(),
@@ -4278,6 +4325,14 @@ pub fn vodka_direct_launch_env(
         }
         if m0_cfg.dsp_reverb_bypass {
             envs.push(("LARP_DSP_REVERB", "0".into()));
+        }
+        if m0_cfg.ultra_rt_visuals {
+            if let Some((_, rt_slot)) = envs.iter_mut().find(|(k, _)| *k == "LARP_RT") {
+                *rt_slot = "hardware".into();
+            } else {
+                envs.push(("LARP_RT", "hardware".into()));
+            }
+            envs.push(("LARP_MIP_BIAS", "-0.5".into()));
         }
     }
     let dlss5_fg_active = hw.is_nvidia && m0_cfg.dlss5_enabled && m0_cfg.dlss5_fg_mult >= 2;
@@ -4879,6 +4934,105 @@ pub fn run_bogdy_nvprofile_fix_elevated(bogdy_dir: &Path) -> Result<String, Stri
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct BogdyNvProfileOutcome {
+    pub status: Option<bool>,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// Verifies `victory-amd.exe nvprofile` and, if not already set, launches `victory-amd.exe nvprofile`
+/// elevated via UAC (`Start-Process -Verb RunAs -Wait -PassThru`), then re-probes the live NVIDIA DRS state.
+/// Safe to run on a background worker thread so the Win32 UI never blocks.
+pub fn run_bogdy_nvprofile_fix_elevated_and_wait(bogdy_dir: &Path) -> BogdyNvProfileOutcome {
+    let _ = ensure_bogdy_nvprofile_cmd(bogdy_dir);
+    if probe_bogdy_nvprofile_status(bogdy_dir) == Some(true) {
+        return BogdyNvProfileOutcome {
+            status: Some(true),
+            ok: true,
+            message: "NVIDIA Shader Heap profile is verified OK (0x001ABC0F = 0x40000000).".into(),
+        };
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let exe = bogdy_dir.join("victory-amd.exe");
+        if !exe.is_file() {
+            return BogdyNvProfileOutcome {
+                status: None,
+                ok: false,
+                message: format!("victory-amd.exe not found inside {}", bogdy_dir.display()),
+            };
+        }
+
+        let ps = format!(
+            "$p = Start-Process -FilePath '{}' -ArgumentList 'nvprofile' -WorkingDirectory '{}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
+            exe.display().to_string().replace('\'', "''"),
+            bogdy_dir.display().to_string().replace('\'', "''"),
+        );
+
+        let out = match std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return BogdyNvProfileOutcome {
+                    status: probe_bogdy_nvprofile_status(bogdy_dir),
+                    ok: false,
+                    message: format!("Failed launching elevated NVIDIA Shader Heap fix: {e}"),
+                };
+            }
+        };
+
+        let live_status = probe_bogdy_nvprofile_status(bogdy_dir);
+        if live_status == Some(true) {
+            return BogdyNvProfileOutcome {
+                status: Some(true),
+                ok: true,
+                message: "NVIDIA Shader Heap profile applied & verified OK (0x001ABC0F = 0x40000000)!".into(),
+            };
+        }
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.to_ascii_lowercase().contains("cancel") {
+            return BogdyNvProfileOutcome {
+                status: live_status,
+                ok: false,
+                message: "UAC prompt was cancelled — click Fix NV Heap again and click Yes (or right-click Fix-NVIDIA-Profile-RunAsAdmin.cmd -> Run as administrator).".into(),
+            };
+        }
+
+        let ec = out
+            .status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unknown".into());
+        BogdyNvProfileOutcome {
+            status: live_status,
+            ok: false,
+            message: format!(
+                "NVIDIA Shader Heap still reports not set (exit {ec}). Close victory-amd.exe / NVIDIA App / Profile Inspector and run Fix-NVIDIA-Profile-RunAsAdmin.cmd as Administrator."
+            ),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        BogdyNvProfileOutcome {
+            status: None,
+            ok: false,
+            message: "Elevated nvprofile fix is supported on Windows only.".into(),
+        }
+    }
+}
+
 /// Exact 6 Streamline / DLSS-G DLLs used by VODKA (`<Vodka>\streamline\`).
 /// Crucially omits `sl.dlss.dll` so NVIDIA DLSS Super Resolution runs via NGX directly without
 /// Streamline SR interposer conflicts.
@@ -5013,6 +5167,12 @@ pub fn patch_bogdy_env_amd_nvidia(
         )
     };
 
+    let tdr_guard_block = if hw.vram_mb > 0 && hw.vram_mb <= 18_432 {
+        "            'BOGDY_SEND_AS_PREPARED'          = '0'\r\n"
+    } else {
+        ""
+    };
+
     let nv_block = format!(
         "    # 4. NVIDIA anti-crash & CPU/VRAM tuning (managed by M0-VictoryBogdy-NVIDIA; backup: ENV_AMD.ps1.orig.bak).\r\n\
          \x20   # Caller-provided BOGDY_* values always win.\r\n\
@@ -5020,8 +5180,17 @@ pub fn patch_bogdy_env_amd_nvidia(
          \x20       $nv = [ordered]@{{\r\n\
          {streamline_block}\
          \x20           'BOGDY_SWAPCHAIN_WINDOW'          = '0'\r\n\
+         \x20           'BOGDY_HOST_NVIDIA'               = '1'\r\n\
+         \x20           'BOGDY_F16_NATIVE'                = '1'\r\n\
+         \x20           'BOGDY_GPU_UPLOAD'                = '1'\r\n\
          \x20           'BOGDY_NV_DLSSG_RELEASE_WHEN_OFF' = '1'\r\n\
          \x20           'BOGDY_NV_RESIDENCY_PRIORITY'     = '1'\r\n\
+         \x20           'BOGDY_NV_PRELOAD_L3'             = '1'\r\n\
+         \x20           'BOGDY_NV_HOLD_FREED_VIEWS'       = '1'\r\n\
+         \x20           'BOGDY_NV_ALIAS_SHARE_BY_NEED'    = '1'\r\n\
+         \x20           'BOGDY_THROTTLE_NV_COMPILER'      = '1'\r\n\
+         \x20           'BOGDY_SHARPENER'                 = 'rcas'\r\n\
+         {tdr_guard_block}\
          \x20           'BOGDY_DSTORAGE_STAGING_MB'       = '256'\r\n\
          \x20           'BOGDY_DSTORAGE_PRIORITY'         = 'above'\r\n\
          \x20           'BOGDY_DSTORAGE_YIELD_MS'         = '4'\r\n\
@@ -5377,6 +5546,11 @@ pub fn install_m0_bogdy(
                 Err(e) => log.push(format!("Note: ENV_AMD.ps1 patch skipped ({e})")),
             }
         }
+        if hw.is_nvidia && !is_bogdy_dlssnr_present(&bogdy_dir) {
+            if let Ok(msg) = bridge_bogdy_dlssnr_from_vodka(&bogdy_dir) {
+                log.push(msg);
+            }
+        }
     } else {
         log.push("F4 Mod Menu Only mode active — skipped Boost tweaks, ENV_AMD.ps1 & settings.ini edits.".into());
     }
@@ -5429,6 +5603,9 @@ pub fn apply_preset_to_bogdy(
         cfg.apply_preset(sp, hw);
     }
     cfg.bogdy_streamline_shield = keep_shield;
+    if hw.is_nvidia && !cfg.bogdy_streamline_shield {
+        cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
+    }
     cfg.open_vk = hk.open_vk;
     cfg.trainer_vk = hk.trainer_vk;
     cfg.waypoint_vk = hk.waypoint_vk;
@@ -5467,11 +5644,22 @@ pub fn apply_preset_to_bogdy(
     }
 
     if hw.is_nvidia && !cfg.bogdy_streamline_shield {
-        cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
         if let Ok((_, stage_logs)) = stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir) {
             for l in stage_logs {
                 log.push(l);
             }
+        }
+    }
+    if cfg.ultra_rt_visuals {
+        let rt_off = find_bogdy_launcher_config()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|txt| json_extract_bool_field(&txt, "ray_tracing"))
+            == Some(false);
+        if rt_off {
+            log.push(
+                "Tip: Enable RAY TRACING once in VIctory-Bogdy-Launcher.exe (rebuilds RT shaders) to unlock Hardware RT + Ray Reconstruction on Bogdy."
+                    .into(),
+            );
         }
     }
     if bogdy_dir.join("scripts").join("ENV_AMD.ps1").is_file() {
@@ -5544,6 +5732,327 @@ fn json_extract_bool_field(json: &str, key: &str) -> Option<bool> {
     }
 }
 
+pub fn json_patch_bool_field(json: &mut String, key: &str, value: bool) -> bool {
+    let needle = format!("\"{key}\"");
+    let Some(pos) = json.find(&needle) else {
+        return false;
+    };
+    let rest_offset = pos + needle.len();
+    let Some(colon_rel) = json[rest_offset..].find(':') else {
+        return false;
+    };
+    let after_colon = rest_offset + colon_rel + 1;
+    let ws = json[after_colon..]
+        .bytes()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let val_start = after_colon + ws;
+    let tok = if json[val_start..].starts_with("true") {
+        "true"
+    } else if json[val_start..].starts_with("false") {
+        "false"
+    } else {
+        return false;
+    };
+    let replacement = if value { "true" } else { "false" };
+    if tok == replacement {
+        return false;
+    }
+    json.replace_range(val_start..val_start + tok.len(), replacement);
+    true
+}
+
+pub fn is_bogdy_rt_shaders_prepared_in_json(json: &str) -> bool {
+    let Some(pos) = json.find("\"rt_prepared\"") else {
+        return false;
+    };
+    let rest = &json[pos + "\"rt_prepared\"".len()..];
+    let Some(open_rel) = rest.find('{') else {
+        return false;
+    };
+    let obj = &rest[open_rel + 1..];
+    let mut depth = 1usize;
+    let mut end_rel = None;
+    for (idx, b) in obj.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end_rel = Some(idx);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    end_rel.is_some_and(|e| !obj[..e].trim().is_empty())
+}
+
+/// Probes `%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` for `(ray_tracing_on, rt_shaders_prepared)`.
+pub fn probe_bogdy_rt_status() -> (bool, bool) {
+    let Some(cfg_p) = find_bogdy_launcher_config() else {
+        return (false, false);
+    };
+    let Ok(txt) = std::fs::read_to_string(&cfg_p) else {
+        return (false, false);
+    };
+    let rt_on = json_extract_bool_field(&txt, "ray_tracing").unwrap_or(false);
+    let prepared = is_bogdy_rt_shaders_prepared_in_json(&txt);
+    (rt_on, prepared)
+}
+
+/// Toggles Hardware Ray Tracing in `%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` and
+/// re-syncs `%LOCALAPPDATA%\VIctoryBogdy\data\7952987A\settings.ini` (`ray_tracing`, `ray_reconstruction`,
+/// and `[untested]` RT keys).
+pub fn set_bogdy_ray_tracing(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    enabled: bool,
+) -> Result<Vec<String>, String> {
+    let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find victory-amd.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let mut log = Vec::new();
+    let mut prepared = false;
+    if let Some(cfg_p) = find_bogdy_launcher_config()
+        && let Ok(mut txt) = std::fs::read_to_string(&cfg_p)
+    {
+        prepared = is_bogdy_rt_shaders_prepared_in_json(&txt);
+        let changed = json_patch_bool_field(&mut txt, "ray_tracing", enabled)
+            | json_patch_bool_field(&mut txt, "rt_chosen", true);
+        if changed {
+            m0_mod_menu::config::atomic_write_text(&cfg_p, &txt)
+                .map_err(|e| format!("Failed updating {}: {e}", cfg_p.display()))?;
+        }
+        log.push(format!(
+            "Set Bogdy Hardware RT -> {} in {}",
+            if enabled { "ON (hardware)" } else { "OFF (fast raster)" },
+            cfg_p.display()
+        ));
+    }
+
+    let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
+    if let Some(parent) = f10_ini.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(existing) = std::fs::read_to_string(&f10_ini) {
+        let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+        injector::upsert_ini_key(&mut lines, None, "ray_tracing", if enabled { "on" } else { "off" });
+        let mut out = lines.join("\n");
+        out.push('\n');
+        let _ = m0_mod_menu::config::atomic_write_text(&f10_ini, &out);
+    }
+    let m0_cfg = BoostConfig::load(&bogdy_dir.join("M0ModMenu"), hw);
+    let _ = injector::sync_bogdy_settings_ini_at(&f10_ini, &m0_cfg, hw);
+    if enabled && !prepared {
+        log.push(
+            "Note: First launch with Hardware RT ON will build RT shaders in bogdy-cache."
+                .into(),
+        );
+    }
+    Ok(log)
+}
+
+pub fn probe_bogdy_skip_intro() -> bool {
+    find_bogdy_launcher_config()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|txt| json_extract_bool_field(&txt, "skip_intro"))
+        .unwrap_or(false)
+}
+
+pub fn set_bogdy_skip_intro(enabled: bool) -> Result<String, String> {
+    if let Some(cfg_p) = find_bogdy_launcher_config()
+        && let Ok(mut txt) = std::fs::read_to_string(&cfg_p)
+        && json_patch_bool_field(&mut txt, "skip_intro", enabled)
+    {
+        m0_mod_menu::config::atomic_write_text(&cfg_p, &txt)
+            .map_err(|e| format!("Failed updating {}: {e}", cfg_p.display()))?;
+    }
+    let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
+    if f10_ini.is_file()
+        && let Ok(existing) = std::fs::read_to_string(&f10_ini)
+    {
+        let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+        injector::upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "skip_intro",
+            if enabled { "on" } else { "off" },
+        );
+        let mut out = lines.join("\n");
+        out.push('\n');
+        m0_mod_menu::config::atomic_write_text(&f10_ini, &out)
+            .map_err(|e| format!("Failed updating {}: {e}", f10_ini.display()))?;
+    }
+    Ok(format!(
+        "VIctory Bogdy Skip Intro set -> {}",
+        if enabled { "ON (VICTORY_SKIP_INTRO=1)" } else { "OFF" }
+    ))
+}
+
+pub fn load_bogdy_dualsense(bogdy_dir: &Path, hw: &HardwareProfile) -> bool {
+    BoostConfig::load(&bogdy_dir.join("M0ModMenu"), hw).ds_triggers
+}
+
+pub fn set_bogdy_dualsense(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    enabled: bool,
+) -> Result<String, String> {
+    let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find victory-amd.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = bogdy_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    cfg.ds_triggers = enabled;
+    cfg.save(&m0_dir)
+        .map_err(|e| format!("Failed saving {}: {e}", m0_dir.join("M0Config.ini").display()))?;
+    Ok(format!(
+        "VIctory Bogdy Native DualSense (Haptics/Triggers/Lightbar) -> {}",
+        if enabled { "ON" } else { "OFF" }
+    ))
+}
+
+fn is_leonidamp_mod_entry(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "eagle-eye.dll" | "eagle-eye.dll.bak" | "eagle-eye" | "kerosene"
+    )
+}
+
+fn mods_dir_contains_leonidamp(mods_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(mods_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| is_leonidamp_mod_entry(&e.file_name().to_string_lossy()))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let src_p = entry.path();
+        let dst_p = dst.join(name);
+        if src_p.is_dir() {
+            copy_dir_recursive(&src_p, &dst_p)?;
+        } else if src_p.is_file() {
+            std::fs::copy(&src_p, &dst_p)?;
+        }
+    }
+    Ok(())
+}
+
+/// When `<port_dir>\mods` contains LeonidaMP files (`eagle-eye.dll`, `eagle-eye\`, `Kerosene\`),
+/// mirrors non-multiplayer mods (such as `BogdyMenu.asi` or `ViceHook.dll`) into
+/// `<port_dir>\M0ModMenu\mods-sp` while omitting LeonidaMP and leaving `<port_dir>\mods` untouched
+/// so LeonidaMP Launchers continue to work when launched explicitly.
+pub fn stage_singleplayer_mods_dir(port_dir: &Path) -> Option<(PathBuf, usize)> {
+    let mods_dir = port_dir.join("mods");
+    if !mods_dir.is_dir() || !mods_dir_contains_leonidamp(&mods_dir) {
+        return None;
+    }
+    let sp_dir = port_dir.join("M0ModMenu").join("mods-sp");
+    let _ = std::fs::remove_dir_all(&sp_dir);
+    let _ = std::fs::create_dir_all(&sp_dir);
+    let mut non_mp_count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(&mods_dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if is_leonidamp_mod_entry(&name) {
+                continue;
+            }
+            let src_p = entry.path();
+            if src_p.is_file()
+                && src_p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("log"))
+            {
+                continue;
+            }
+            let dst_p = sp_dir.join(&fname);
+            if src_p.is_dir() {
+                if copy_dir_recursive(&src_p, &dst_p).is_ok() {
+                    non_mp_count += 1;
+                }
+            } else if src_p.is_file() && std::fs::copy(&src_p, &dst_p).is_ok() {
+                non_mp_count += 1;
+            }
+        }
+    }
+    Some((sp_dir, non_mp_count))
+}
+
+pub fn is_bogdy_dlssnr_present(bogdy_dir: &Path) -> bool {
+    let p = bogdy_dir.join("dlss").join("nvngx_dlssnr.dll");
+    p.is_file() && validate_pe64_dll(&p).is_ok()
+}
+
+pub fn bridge_bogdy_dlssnr_from_vodka(raw_path: &Path) -> Result<String, String> {
+    let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find victory-amd.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let dst = bogdy_dir.join("dlss").join("nvngx_dlssnr.dll");
+    if dst.is_file() && validate_pe64_dll(&dst).is_ok() {
+        return Ok(format!(
+            "VODKA nvngx_dlssnr.dll already active -> {}",
+            dst.display()
+        ));
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(vodka_dir) = auto_detect_vodka_dir() {
+        candidates.push(vodka_dir.join("dlss").join("nvngx_dlssnr.dll"));
+        candidates.push(vodka_dir.join("nvngx_dlssnr.dll"));
+    }
+    if let Some(cfg_p) = find_bogdy_launcher_config()
+        && let Ok(txt) = std::fs::read_to_string(&cfg_p)
+        && let Some(gd) = json_extract_string_field(&txt, "game_dir")
+    {
+        let gdp = PathBuf::from(gd.trim());
+        candidates.push(gdp.join("Vodka").join("dlss").join("nvngx_dlssnr.dll"));
+        candidates.push(gdp.join("vodka").join("dlss").join("nvngx_dlssnr.dll"));
+    }
+    let Some(src) = candidates
+        .into_iter()
+        .find(|p| p.is_file() && validate_pe64_dll(p).is_ok())
+    else {
+        return Err(
+            "Could not locate VODKA's nvngx_dlssnr.dll automatically. Place nvngx_dlssnr.dll in your Bogdy dlss\\ folder or install VODKA beside GTA VI."
+                .into(),
+        );
+    };
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+    }
+    std::fs::copy(&src, &dst).map_err(|e| {
+        format!(
+            "Failed copying {} -> {}: {e}",
+            src.display(),
+            dst.display()
+        )
+    })?;
+    Ok(format!(
+        "Bridged VODKA DLSS Neural Rendering ({}) -> {}",
+        src.display(),
+        dst.display()
+    ))
+}
+
 /// Builds the complete NVIDIA-oriented `BOGDY_*` Direct Play environment for `victory-amd.exe`.
 /// Keeps shader cache manifest identity aligned with `launcher\config.json` (`ray_tracing`) so
 /// pre-built shaders in `D:\VIctoryBogdy\bogdy-cache` load immediately with zero recompile.
@@ -5577,6 +6086,12 @@ pub fn bogdy_nvidia_direct_launch_env(
         .unwrap_or_default();
     let rt_on = json_extract_bool_field(&lcfg_txt, "ray_tracing").unwrap_or(false);
     upsert("BOGDY_RT", if rt_on { "hardware" } else { "off" }.into());
+    if !rt_on {
+        upsert("BOGDY_RR", "off".into());
+    }
+    if json_extract_bool_field(&lcfg_txt, "skip_intro").unwrap_or(false) {
+        upsert("VICTORY_SKIP_INTRO", "1".into());
+    }
 
     // Resolve output resolution from settings.ini or primary display
     let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
@@ -5614,7 +6129,12 @@ pub fn bogdy_nvidia_direct_launch_env(
     if bogdy_dir.join("xess").is_dir() {
         upsert("BOGDY_XESS_PATH", bogdy_dir.join("xess").to_string_lossy().into_owned());
     }
-    if bogdy_dir.join("mods").is_dir() {
+    if let Some((sp_mods, non_mp_count)) = stage_singleplayer_mods_dir(bogdy_dir) {
+        upsert("BOGDY_MODS_DIR", sp_mods.to_string_lossy().into_owned());
+        if non_mp_count == 0 {
+            upsert("BOGDY_NO_MODS", "1".into());
+        }
+    } else if bogdy_dir.join("mods").is_dir() {
         upsert("BOGDY_MODS_DIR", bogdy_dir.join("mods").to_string_lossy().into_owned());
     }
     if bogdy_dir.join("bindings.ini").is_file() {
@@ -5622,6 +6142,9 @@ pub fn bogdy_nvidia_direct_launch_env(
             "BOGDY_MNK_BINDINGS",
             bogdy_dir.join("bindings.ini").to_string_lossy().into_owned(),
         );
+    }
+    if !rt_on {
+        envs.retain(|(k, _)| *k != "BOGDY_RR_PREWARM_SR");
     }
     envs
 }
@@ -5803,6 +6326,14 @@ pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
     {
         return Some("VODKA");
     }
+    if lower_exe == "lmb.exe"
+        || lower_exe.starts_with("lmb-")
+        || lower_exe.starts_with("lmb_")
+        || lower_exe.starts_with("larp-more-better")
+        || lower_exe.starts_with("larp-znver5")
+    {
+        return Some("LMB");
+    }
     if lower_exe == "larp.exe"
         || lower_exe.starts_with("larp-")
         || lower_exe.starts_with("larp_")
@@ -5871,6 +6402,9 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "m0-victorybogdy-nvidia.exe"
             | "victory-bogdy-nvidia-launcher.exe"
             | "victory-bogdy-launcher.exe"
+            | "victory-suspect-launcher.exe"
+            | "larp-launcher.exe"
+            | "vodka-launcher.exe"
             | "m0-mod-menu-standalone.exe"
             | "m0-trainer-only.exe"
     )
@@ -5906,9 +6440,14 @@ fn inspect_process_modules(pid: u32) -> (bool, bool, bool, bool) {
                 .unwrap_or(entry.szModule.len());
             let name = String::from_utf16_lossy(&entry.szModule[..end]).to_ascii_lowercase();
             if name.starts_with("larp-image-")
+                || name.starts_with("lmb-image-")
                 || name.starts_with("darner-image-")
                 || name.starts_with("clancy-image-")
                 || name.starts_with("victory-image-")
+                || name.starts_with("bogdy-image-")
+                || name.starts_with("vodka-image-")
+                || name.starts_with("suspect-image-")
+                || name.starts_with("foxhunter-image-")
                 || name.contains("game_scarlett")
             {
                 has_title_image = true;
@@ -7663,6 +8202,9 @@ mod tests {
         assert_eq!(classify_port_exe("vodka_port.exe"), Some("VODKA"));
         assert_eq!(classify_port_exe("larp.exe"), Some("LARP"));
         assert_eq!(classify_port_exe("larpcity.exe"), Some("LARP"));
+        assert_eq!(classify_port_exe("larp-znver5.exe"), Some("LMB"));
+        assert_eq!(classify_port_exe("lmb.exe"), Some("LMB"));
+        assert_eq!(classify_port_exe("larp-more-better.exe"), Some("LMB"));
         assert_eq!(classify_port_exe("clancy.exe"), Some("CLANCY"));
         assert_eq!(classify_port_exe("game_scarlett_master.exe"), Some("GTA VI"));
         assert_eq!(classify_port_exe("gta6_pc.exe"), Some("GTA VI"));
@@ -7671,6 +8213,28 @@ mod tests {
         assert!(is_noisy_system_exe("m0-mod-menu-larp.exe"));
         assert!(is_noisy_system_exe("m0-mod-menu-setup.exe"));
         assert!(is_noisy_system_exe("m0-mod-menu-standalone.exe"));
+        assert!(is_noisy_system_exe("larp-launcher.exe"));
+        assert!(is_noisy_system_exe("victory-suspect-launcher.exe"));
+
+        // LMB root should install cleanly into mods\M0ModMenu.dll with mod_menu_only=true and full names.json!
+        let lmb_tmp = std::env::temp_dir().join(format!("m0_lmb_install_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&lmb_tmp);
+        std::fs::create_dir_all(lmb_tmp.join("bin")).unwrap();
+        std::fs::write(lmb_tmp.join("bin").join("larp-znver5.exe"), b"stub").unwrap();
+        std::fs::write(lmb_tmp.join("lmb.toml"), b"version = \"0.6.3\"\n").unwrap();
+        std::fs::write(lmb_tmp.join("bin").join("dxgi.dll"), b"M0ModMenuProxyMarker").unwrap();
+        let norm = normalize_larp_dir(&lmb_tmp).expect("normalize LMB dir");
+        assert_eq!(norm, lmb_tmp);
+        let lmb_log = install_m0(&lmb_tmp, &HardwareProfile::default(), HotkeySettings::default())
+            .expect("install M0 into LMB root");
+        assert!(lmb_log.iter().any(|l| l.contains("larp-more-better (LMB) detected")), "{lmb_log:?}");
+        assert!(lmb_tmp.join("mods").join("M0ModMenu.dll").is_file());
+        assert!(!lmb_tmp.join("bin").join("dxgi.dll").exists());
+        assert!(lmb_tmp.join("M0ModMenu").join("trainer").join("names.json").is_file());
+        assert!(lmb_tmp.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        let lmb_cfg = BoostConfig::load_from_file(&lmb_tmp.join("M0ModMenu").join("M0Config.ini"), &HardwareProfile::default());
+        assert!(lmb_cfg.mod_menu_only);
+        let _ = std::fs::remove_dir_all(&lmb_tmp);
 
         let tmp = std::env::temp_dir().join(format!("m0_standalone_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -8464,7 +9028,7 @@ mod tests {
         assert!(!grid_1080.contains(&PresetChoice::MaxRtSeriesS4k));
         assert_eq!(
             PresetChoice::MaxVisualsRt.display_name(&hw_1080),
-            "Max Visuals (Series X 1080p)"
+            "Top-Notch Visuals (Ultra RT 1080p)"
         );
         assert_eq!(
             PresetChoice::MaxRtSeriesX2k.display_name(&hw_1080),
@@ -8480,7 +9044,7 @@ mod tests {
         assert!(grid_4k.contains(&PresetChoice::MaxRtSeriesS4k));
         assert_eq!(
             PresetChoice::MaxVisualsRt.display_name(&hw_4k),
-            "Max Visuals (Series X 4K + 3x)"
+            "Top-Notch Visuals (Ultra RT 4K)"
         );
     }
 
@@ -8637,6 +9201,23 @@ mod tests {
         assert!(patched_vodka.contains("Mode=VODKA-DLSS-FG"), "{patched_vodka}");
         assert!(patched_vodka.contains("BOGDY_FG_PACE_MADE"), "{patched_vodka}");
         assert!(patched_vodka.contains("BOGDY_MFG_STREAMLINE_MOST"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_HOST_NVIDIA"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_NV_PRELOAD_L3"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_NV_HOLD_FREED_VIEWS"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_NV_ALIAS_SHARE_BY_NEED"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_THROTTLE_NV_COMPILER"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_GPU_UPLOAD"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_SHARPENER"), "{patched_vodka}");
+        assert!(patched_vodka.contains("BOGDY_SEND_AS_PREPARED"), "{patched_vodka}");
+
+        let mut sample_json = "{\n  \"ray_tracing\": false,\n  \"rt_chosen\": false,\n  \"skip_intro\": false,\n  \"rt_prepared\": {\n  }\n}\n".to_owned();
+        assert!(!is_bogdy_rt_shaders_prepared_in_json(&sample_json));
+        assert!(json_patch_bool_field(&mut sample_json, "ray_tracing", true));
+        assert!(json_patch_bool_field(&mut sample_json, "skip_intro", true));
+        assert_eq!(json_extract_bool_field(&sample_json, "ray_tracing"), Some(true));
+        assert_eq!(json_extract_bool_field(&sample_json, "skip_intro"), Some(true));
+        let prep_json = "{\"rt_prepared\": {\"v2.5.0\": true}}";
+        assert!(is_bogdy_rt_shaders_prepared_in_json(prep_json));
 
         let staged_nv = v25.join("M0ModMenu").join("streamline-nv");
         for dll in BOGDY_VODKA_STREAMLINE_FILES {
@@ -8662,5 +9243,97 @@ mod tests {
         assert!(env_shield.iter().any(|(k, v)| *k == "BOGDY_STREAMLINE_DIR" && v.to_ascii_lowercase().contains("no-streamline")));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn max_visuals_rt_placed_second_in_grid_and_sets_vodka_direct_launch_env() {
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+        let grid = PresetChoice::visible_grid_for_hw(&hw);
+        assert_eq!(grid[0], PresetChoice::SmartBalanced);
+        assert_eq!(grid[1], PresetChoice::MaxVisualsRt);
+
+        let tmp = std::env::temp_dir().join(format!("m0_vodka_ultra_env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("M0ModMenu")).unwrap();
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        cfg.save(&tmp.join("M0ModMenu")).unwrap();
+
+        let envs = vodka_direct_launch_env(&tmp, &tmp, "{\"launch\":{\"rt\":\"off\"}}", &hw);
+        assert!(envs.iter().any(|(k, v)| *k == "LARP_RT" && v == "hardware"), "{envs:?}");
+        assert!(envs.iter().any(|(k, v)| *k == "LARP_MIP_BIAS" && v == "-0.5"), "{envs:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn singleplayer_direct_launch_isolates_leonidamp_mods_while_preserving_original() {
+        let hw = HardwareProfile::default();
+        let base = std::env::temp_dir().join(format!("m0_sp_mp_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        // 1. VODKA with only LeonidaMP mods -> staged empty mods-sp + LARP_NO_MODS=1, original intact
+        let vodka = base.join("vodka");
+        std::fs::create_dir_all(vodka.join("mods").join("eagle-eye")).unwrap();
+        std::fs::create_dir_all(vodka.join("mods").join("Kerosene")).unwrap();
+        std::fs::write(vodka.join("mods").join("eagle-eye.dll"), b"MZ").unwrap();
+        std::fs::write(vodka.join("mods").join("eagle-eye").join("hud.ini"), b"hud").unwrap();
+        std::fs::write(vodka.join("mods").join("Kerosene").join("k.txt"), b"k").unwrap();
+
+        let v_env = vodka_direct_launch_env(&vodka, &vodka, "{}", &hw);
+        assert!(
+            v_env
+                .iter()
+                .any(|(k, v)| *k == "LARP_MODS_DIR" && v.ends_with("M0ModMenu\\mods-sp")),
+            "{v_env:?}"
+        );
+        assert!(v_env.iter().any(|(k, v)| *k == "LARP_NO_MODS" && v == "1"), "{v_env:?}");
+        assert!(vodka.join("mods").join("eagle-eye.dll").is_file());
+        assert!(!vodka.join("M0ModMenu").join("mods-sp").join("eagle-eye.dll").exists());
+        assert!(!vodka.join("M0ModMenu").join("mods-sp").join("Kerosene").exists());
+
+        // 2. Bogdy with LeonidaMP + SP trainer (BogdyMenu.asi, ViceHook.dll) -> mirrors SP mods only
+        let bogdy = base.join("bogdy");
+        std::fs::create_dir_all(bogdy.join("mods").join("Kerosene")).unwrap();
+        std::fs::create_dir_all(bogdy.join("mods").join("BogdyMenu")).unwrap();
+        std::fs::write(bogdy.join("mods").join("eagle-eye.dll"), b"MZ").unwrap();
+        std::fs::write(bogdy.join("mods").join("Kerosene").join("k.txt"), b"k").unwrap();
+        std::fs::write(bogdy.join("mods").join("BogdyMenu.asi"), b"asi").unwrap();
+        std::fs::write(bogdy.join("mods").join("ViceHook.dll"), b"hook").unwrap();
+        std::fs::write(bogdy.join("mods").join("ViceHook.log"), b"log").unwrap();
+        std::fs::write(bogdy.join("mods").join("BogdyMenu").join("cfg.ini"), b"cfg").unwrap();
+
+        let b_env = bogdy_nvidia_direct_launch_env(&bogdy, &hw);
+        assert!(
+            b_env
+                .iter()
+                .any(|(k, v)| *k == "BOGDY_MODS_DIR" && v.ends_with("M0ModMenu\\mods-sp")),
+            "{b_env:?}"
+        );
+        assert!(!b_env.iter().any(|(k, _)| *k == "BOGDY_NO_MODS"), "{b_env:?}");
+        let sp = bogdy.join("M0ModMenu").join("mods-sp");
+        assert!(sp.join("BogdyMenu.asi").is_file());
+        assert!(sp.join("ViceHook.dll").is_file());
+        assert!(sp.join("BogdyMenu").join("cfg.ini").is_file());
+        assert!(!sp.join("ViceHook.log").exists());
+        assert!(!sp.join("eagle-eye.dll").exists());
+        assert!(!sp.join("Kerosene").exists());
+        assert!(bogdy.join("mods").join("eagle-eye.dll").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

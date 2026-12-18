@@ -416,6 +416,9 @@ pub fn try_consume_telekinesis_wheel(delta: i32) -> bool {
 }
 
 fn sync_host_config_silent(cfg: &config::BoostConfig, hw: &config::HardwareProfile) {
+    if injector::is_lmb_process() {
+        return;
+    }
     if injector::is_vodka_process() || injector::is_bogdy_process() {
         let _ = injector::sync_to_larp_files(cfg, hw);
     } else {
@@ -991,14 +994,20 @@ pub fn on_dxgi_early_init(dll_dir: Option<PathBuf>) {
     if let Some(dir) = dll_dir {
         config::set_base_dir(dir);
     }
-    let (cfg, hw) = {
-        let rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        (rt.menu.cfg.clone(), rt.menu.hw.clone())
+    let (cfg, hw, lmb_host) = {
+        let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        let lmb = injector::is_lmb_process();
+        if lmb {
+            rt.menu.cfg.mod_menu_only = true;
+        }
+        (rt.menu.cfg.clone(), rt.menu.hw.clone(), lmb)
     };
     if cfg.mod_menu_only {
-        config::append_boost_log(
-            "F4 Mod Menu Only mode active — skipped Phase A Larp INI/env performance injection",
-        );
+        config::append_boost_log(if lmb_host {
+            "larp-more-better (LMB) host detected — F4 Trainer + Live Picture Studio mode active (LarpCity Boost/INI overrides disabled)"
+        } else {
+            "F4 Mod Menu Only mode active — skipped Phase A Larp INI/env performance injection"
+        });
         return;
     }
     injector::apply_phase_a_early(&cfg, &hw);
@@ -1019,9 +1028,10 @@ pub fn on_standalone_init(dll_dir: Option<PathBuf>) {
         config::set_base_dir(dir);
     }
     let larp_host = injector::is_larp_process();
+    let lmb_host = injector::is_lmb_process();
     let cfg = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-        if !larp_host {
+        if !larp_host || lmb_host {
             rt.menu.cfg.mod_menu_only = true;
         }
         if rt.menu.cfg.mod_menu_only {
@@ -1155,6 +1165,9 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
     let hwnd = ACTIVE_HWND.load(Ordering::Acquire);
     let (cfg, hw_snap, is_nv, should_save) = {
         let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+        if injector::is_lmb_process() {
+            rt.menu.cfg.mod_menu_only = true;
+        }
         let mut saved = false;
         let disp_changed = if hwnd != 0 {
             rt.menu.hw.update_display_for_hwnd(hwnd)

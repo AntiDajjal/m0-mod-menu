@@ -1850,7 +1850,7 @@ impl SmartPreset {
             Self::MaxRtSeriesS2k => "Max RT — Series S (2K / 1440p)",
             Self::MaxRtSeriesX4k => "Max RT — Series X (4K / 2160p)",
             Self::MaxRtSeriesS4k => "Max RT — Series S (4K / 2160p)",
-            Self::MaxVisualsRt => "Max Visuals (Series X 4K + 3x)",
+            Self::MaxVisualsRt => "Top-Notch Visuals (Ultra RT + Cinema)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
             Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
@@ -1866,7 +1866,7 @@ impl SmartPreset {
             Self::MaxRtSeriesS2k => "MAX RT S 2K",
             Self::MaxRtSeriesX4k => "MAX RT X 4K",
             Self::MaxRtSeriesS4k => "MAX RT S 4K",
-            Self::MaxVisualsRt => "MAX 4K RT",
+            Self::MaxVisualsRt => "TOP VISUALS",
             Self::LowVramSafe => "LOW VRAM",
             Self::Dlss5Neural => "DLSS 5 NEURAL",
             Self::StockClean => "STOCK A/B",
@@ -3481,6 +3481,7 @@ pub struct BoostConfig {
 
     // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
     pub vodka_ray_reconstruction: bool,
+    pub ultra_rt_visuals: bool,
     pub vodka_sharpener: VodkaSharpenerMode,
     pub vodka_async_compute: bool,
     pub vodka_vsync: bool,
@@ -3705,6 +3706,7 @@ impl BoostConfig {
             dlss5_fg_ui_protect: false,
 
             vodka_ray_reconstruction: hw.is_nvidia,
+            ultra_rt_visuals: false,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
             vodka_async_compute: !hw.is_amd,
             vodka_vsync: false,
@@ -4105,6 +4107,8 @@ impl BoostConfig {
             }
         };
 
+        self.ultra_rt_visuals = false;
+
         match preset {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
@@ -4259,23 +4263,40 @@ impl BoostConfig {
                 } else {
                     F10PictureTarget::SeriesX1440Quality2xFg
                 };
+                apply_nvidia_standard_defaults(self);
+                self.ultra_rt_visuals = true;
+                self.dlss_preset = if hw.is_nvidia {
+                    DlssPresetMode::ModelM
+                } else {
+                    self.dlss_preset
+                };
                 self.stream_budget_mb = hw.recommended_stream_budget_mb();
                 self.alias_share = hw.recommended_alias_share();
                 self.kept_mips_mb = hw.recommended_kept_mips_mb();
                 self.rt_positions_mb = hw.recommended_rt_positions_mb();
                 self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
-                self.neural_clarity = if hw.is_amd {
-                    NeuralClarityMode::Off
-                } else {
-                    NeuralClarityMode::Cinematic
-                };
+                // Use native RCAS 0.3 + Cinema HDR without NeuralClarity double-sharpening.
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 self.rs_anti_blur = true;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_async_compute = !hw.is_amd;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
-                apply_nvidia_standard_defaults(self);
+                self.frame_generator_choice = if hw.is_nvidia {
+                    FrameGeneratorChoiceMode::Dlss
+                } else {
+                    FrameGeneratorChoiceMode::Auto
+                };
+                self.reflex_mode = if hw.is_nvidia {
+                    ReflexMode::Reflex1
+                } else {
+                    ReflexMode::Off
+                };
+                self.dlss5_enabled = false;
+                self.dlss5_fg_mult = 0;
+                self.picture = PictureSettings::from_preset(PicturePreset::CinemaHdr);
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = if hw.is_low_refresh_panel() {
@@ -4896,6 +4917,7 @@ impl BoostConfig {
 
         cfg.vodka_ray_reconstruction =
             get_bool("vodka_ray_reconstruction", cfg.vodka_ray_reconstruction);
+        cfg.ultra_rt_visuals = get_bool("ultra_rt_visuals", cfg.ultra_rt_visuals);
         if let Some(v) = map.get("vodka_sharpener") {
             cfg.vodka_sharpener = VodkaSharpenerMode::from_str(v);
         }
@@ -5115,6 +5137,7 @@ impl BoostConfig {
              \r\n\
              [VodkaSettings]\r\n\
              vodka_ray_reconstruction={}\r\n\
+             ultra_rt_visuals={}\r\n\
              vodka_sharpener={}\r\n\
              vodka_async_compute={}\r\n\
              vodka_vsync={}\r\n\
@@ -5271,6 +5294,7 @@ impl BoostConfig {
             self.picture.vignette_pct,
             b_u8(self.picture.split_compare),
             b_u8(self.vodka_ray_reconstruction),
+            b_u8(self.ultra_rt_visuals),
             self.vodka_sharpener.ini_val(),
             b_u8(self.vodka_async_compute),
             b_u8(self.vodka_vsync),
@@ -6412,5 +6436,47 @@ mod tests {
         assert_eq!(c4k.f10_picture_target, F10PictureTarget::SeriesS4kMaxRtDlss5);
         c4k.apply_preset(SmartPreset::MaxRtDlss5CitySafe, &hw_4k);
         assert_eq!(c4k.f10_picture_target, F10PictureTarget::SeriesX1440MaxRtDlss5);
+    }
+
+    #[test]
+    fn max_visuals_rt_enables_ultra_visuals_cinema_hdr_and_roundtrips() {
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        assert!(!cfg.ultra_rt_visuals);
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        assert!(cfg.ultra_rt_visuals);
+        assert_eq!(cfg.picture.preset, PicturePreset::CinemaHdr);
+        assert_eq!(cfg.neural_clarity, NeuralClarityMode::Off);
+        assert_eq!(cfg.vodka_sharpener, VodkaSharpenerMode::Rcas);
+        assert_eq!(cfg.reflex_mode, ReflexMode::Reflex1);
+        assert_eq!(cfg.dlss_preset, DlssPresetMode::ModelM);
+        assert!(cfg.vodka_ray_reconstruction);
+
+        let dir = std::env::temp_dir().join(format!("m0_cfg_ultra_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.save(&dir).unwrap();
+        let reloaded = BoostConfig::load(&dir, &hw);
+        assert!(reloaded.ultra_rt_visuals);
+        assert_eq!(reloaded.picture.preset, PicturePreset::CinemaHdr);
+
+        let mut switched = reloaded;
+        switched.apply_preset(SmartPreset::SmartBalanced, &hw);
+        assert!(!switched.ultra_rt_visuals);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

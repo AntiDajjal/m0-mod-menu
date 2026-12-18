@@ -72,10 +72,48 @@ pub fn is_bogdy_exe_name(exe_name: &str) -> bool {
             || lower.contains("bogdy"))
 }
 
+pub fn is_lmb_root(root: &Path) -> bool {
+    root.join("lmb.toml").is_file()
+        || root.join("larp-launcher.exe").is_file()
+        || root.join("bin").join("larp-znver5.exe").is_file()
+        || (root.join("env.ini").is_file()
+            && (root.join("bin").join("larp.exe").is_file()
+                || root.join("bin").join("larp-znver5.exe").is_file()))
+}
+
+pub fn is_lmb_process() -> bool {
+    if is_launcher_process() || is_vodka_process() || is_bogdy_process() {
+        return false;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase())
+            && (name == "larp-znver5.exe"
+                || name == "lmb.exe"
+                || name.starts_with("lmb-")
+                || name.starts_with("lmb_")
+                || name.starts_with("larp-more-better"))
+        {
+            return true;
+        }
+        if let Some(dir) = exe.parent()
+            && (is_lmb_root(dir) || dir.parent().is_some_and(is_lmb_root))
+        {
+            return true;
+        }
+    }
+    let root = crate::config::resolve_larp_root();
+    is_lmb_root(&root)
+}
+
 pub fn is_larp_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
     !is_launcher_exe_name(&lower)
-        && (lower.contains("larp") || lower.contains("vodka") || is_bogdy_exe_name(&lower))
+        && (lower.contains("larp")
+            || lower == "lmb.exe"
+            || lower.starts_with("lmb-")
+            || lower.starts_with("lmb_")
+            || lower.contains("vodka")
+            || is_bogdy_exe_name(&lower))
 }
 
 pub fn is_vodka_process() -> bool {
@@ -191,6 +229,7 @@ pub fn larp_key_to_bogdy_key(
         "LARP_ONE_QUEUE" => Some(("BOGDY_ONE_QUEUE", val.to_owned())),
         "LARP_RT_WHOLE" => Some(("BOGDY_RT_WHOLE", val.to_owned())),
         "LARP_DLSS_PRESET" => Some(("BOGDY_DLSS_PRESET", val.to_owned())),
+        "LARP_MIP_BIAS" => Some(("BOGDY_MIP_BIAS", val.to_owned())),
         "LARP_HOST_FLOAT" => Some(("BOGDY_HOST_FLOAT", val.to_owned())),
         "LARP_CVV" => Some(("BOGDY_CVV", val.to_owned())),
         "LARP_REFLEX" => Some(("BOGDY_REFLEX", val.to_owned())),
@@ -793,6 +832,9 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
     {
         plan.push(("LARP_DLSS_PRESET", preset.to_owned()));
     }
+    if cfg.ultra_rt_visuals {
+        plan.push(("LARP_MIP_BIAS", "-0.5".into()));
+    }
     let dlss5_no_f10_fg = hw.is_nvidia && cfg.f10_picture_target.is_dlss5_no_fg();
     let dlss5_fg_active = hw.is_nvidia && cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
     let dlss5_excludes_larp_fg = dlss5_no_f10_fg || dlss5_fg_active;
@@ -1235,7 +1277,7 @@ fn resolve_stuff_dir_for_dll_dir(dll_dir: Option<&Path>) -> Option<PathBuf> {
 /// and display boot switches take effect on a fresh build's 1st launch.
 /// Uses ONLY `kernel32` file I/O + env APIs (never touches `OnceLock`, `Mutex`, DXGI, or CCD).
 pub fn apply_phase_a_loader_safe_in_dll_attach(dll_dir: Option<&Path>) {
-    if is_launcher_process() || !is_larp_process() {
+    if is_launcher_process() || !is_larp_process() || is_lmb_process() {
         return;
     }
     let flags = resolve_stuff_dir_for_dll_dir(dll_dir)
@@ -1258,10 +1300,11 @@ pub fn apply_phase_a_early(cfg: &BoostConfig, _hw: &HardwareProfile) {
         return;
     }
     let larp = is_larp_process();
+    let lmb = is_lmb_process();
     let mut rep = report_lock().lock().unwrap_or_else(|e| e.into_inner());
     rep.phase_a_ran = true;
     rep.is_larp_host = larp;
-    if !larp {
+    if !larp || lmb {
         return;
     }
     // Always protect larp.exe from accidental `=0` D3D12 debug layer activation!
@@ -1290,11 +1333,12 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
         return;
     }
     let larp = is_larp_process();
+    let lmb = is_lmb_process();
     let mut rep = report_lock().lock().unwrap_or_else(|e| e.into_inner());
     rep.phase_b_ran = true;
     rep.is_larp_host = larp;
 
-    if !larp || !cfg.inject_enabled {
+    if !larp || lmb || !cfg.inject_enabled {
         return;
     }
 
@@ -2596,7 +2640,7 @@ fn upsert_ini_key_styled(
     }
 }
 
-fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
+pub fn upsert_ini_key(lines: &mut Vec<String>, section: Option<&str>, key: &str, value: &str) {
     upsert_ini_key_styled(lines, section, key, value, false);
 }
 
@@ -4121,6 +4165,9 @@ fn sync_f10_settings_ini_at_impl(
             }
         }
     }
+    if cfg.ultra_rt_visuals && !for_vodka {
+        upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+    }
 
     // Scrub obsolete pre-v1.3 renamed keys so settings.ini never accumulates unknown-key noise.
     for &legacy in LEGACY_RENAMED_UNTESTED_KEYS {
@@ -4498,9 +4545,41 @@ pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
 
     if hw.is_nvidia {
         upsert(&mut out, "BOGDY_GPU_VENDOR", "NVIDIA".into());
+        upsert(&mut out, "BOGDY_HOST_NVIDIA", "1".into());
+        upsert(&mut out, "BOGDY_F16_NATIVE", "1".into());
+        upsert(&mut out, "BOGDY_GPU_UPLOAD", "1".into());
         upsert(&mut out, "BOGDY_RT_FAST_TRACE", "1".into());
         upsert(&mut out, "BOGDY_NV_DLSSG_RELEASE_WHEN_OFF", "1".into());
         upsert(&mut out, "BOGDY_NV_RESIDENCY_PRIORITY", "1".into());
+        upsert(&mut out, "BOGDY_NV_PRELOAD_L3", "1".into());
+        upsert(&mut out, "BOGDY_NV_HOLD_FREED_VIEWS", "1".into());
+        upsert(&mut out, "BOGDY_NV_ALIAS_SHARE_BY_NEED", "1".into());
+        upsert(&mut out, "BOGDY_THROTTLE_NV_COMPILER", "1".into());
+        upsert(
+            &mut out,
+            "BOGDY_SHARPENER",
+            if cfg.vodka_sharpener == crate::config::VodkaSharpenerMode::Rcas {
+                "rcas"
+            } else {
+                "cas"
+            }
+            .into(),
+        );
+        let rt_env_off = std::env::var("BOGDY_RT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+        if cfg.ultra_rt_visuals
+            && cfg.vodka_ray_reconstruction
+            && !rt_env_off
+            && !(cfg.dlss5_enabled && (hw.vram_mb == 0 || hw.vram_mb <= 18_432))
+        {
+            upsert(&mut out, "BOGDY_RR", "on".into());
+            upsert(&mut out, "BOGDY_RR_PREWARM_SR", "1".into());
+        }
+        if hw.vram_mb > 0 && hw.vram_mb <= 18_432 {
+            // Prevents DXGI_ERROR_DEVICE_HUNG / nvlddmkm Event 153 TDR under heavy FG on <=18 GB RTX
+            upsert(&mut out, "BOGDY_SEND_AS_PREPARED", "0".into());
+        }
         if !out.iter().any(|(k, _)| *k == "BOGDY_DLSS_PRESET") {
             let preset = cfg.dlss_preset.env_val_opt().unwrap_or("M");
             upsert(&mut out, "BOGDY_DLSS_PRESET", preset.to_owned());
@@ -4552,6 +4631,20 @@ pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
     upsert(&mut out, "BOGDY_COLD_SKIP", "1".into());
     upsert(&mut out, "BOGDY_FSR_FG_PROXY", "0".into());
     upsert(&mut out, "BOGDY_FSR_FG_PACING_TUNING", "1".into());
+
+    if cfg.ultra_rt_visuals {
+        upsert(&mut out, "BOGDY_MIP_BIAS", "-0.5".into());
+    }
+
+    if cfg.ds_triggers {
+        upsert(&mut out, "BOGDY_DUALSENSE", "1".into());
+        upsert(&mut out, "BOGDY_DS_HAPTICS", "1".into());
+        upsert(&mut out, "BOGDY_DS_TRIGGERS", "1".into());
+        upsert(&mut out, "BOGDY_DS_LIGHTBAR", "1".into());
+    } else {
+        upsert(&mut out, "BOGDY_DS_TRIGGERS", "0".into());
+        upsert(&mut out, "BOGDY_DS_HAPTICS", "0".into());
+    }
 
     if cfg.keep_drawn_pipelines {
         upsert(&mut out, "BOGDY_KEEP_DRAWN_PIPELINES", "1".into());
@@ -4645,6 +4738,25 @@ pub fn sync_bogdy_settings_ini_at(
         if cfg.vodka_vsync { "on" } else { "off" },
     );
 
+    let rt_env_off = std::env::var("BOGDY_RT")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
+    let rt_launcher_off = std::env::var("BOGDY_RT").is_err()
+        && std::env::var_os("LOCALAPPDATA")
+            .map(|l| {
+                PathBuf::from(l)
+                    .join("VIctoryBogdy")
+                    .join("launcher")
+                    .join("config.json")
+            })
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .is_some_and(|txt| {
+                txt.find("\"ray_tracing\"")
+                    .and_then(|pos| txt[pos..].find(':').map(|c| &txt[pos + c + 1..]))
+                    .is_some_and(|rest| rest.trim_start().starts_with("false"))
+            });
+    let rt_is_off = rt_env_off || rt_launcher_off;
+
     if hw.is_nvidia {
         let up = match cfg.upscaler_choice.env_val() {
             Some(v) => v,
@@ -4674,26 +4786,8 @@ pub fn sync_bogdy_settings_ini_at(
 
         // Keep Ray Reconstruction OFF whenever RT is disabled (in BOGDY_RT env OR Bogdy launcher config.json)
         // or when VRAM-constrained by DLSS 5
-        let rt_env_off = std::env::var("BOGDY_RT")
-            .ok()
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("off"));
-        let rt_launcher_off = std::env::var("BOGDY_RT").is_err()
-            && std::env::var_os("LOCALAPPDATA")
-                .map(|l| {
-                    PathBuf::from(l)
-                        .join("VIctoryBogdy")
-                        .join("launcher")
-                        .join("config.json")
-                })
-                .and_then(|p| std::fs::read_to_string(p).ok())
-                .is_some_and(|txt| {
-                    txt.find("\"ray_tracing\"")
-                        .and_then(|pos| txt[pos..].find(':').map(|c| &txt[pos + c + 1..]))
-                        .is_some_and(|rest| rest.trim_start().starts_with("false"))
-                });
         let allow_rr = cfg.vodka_ray_reconstruction
-            && !rt_env_off
-            && !rt_launcher_off
+            && !rt_is_off
             && !(cfg.dlss5_enabled && (hw.vram_mb == 0 || hw.vram_mb <= 18_432));
         upsert_ini_key(
             &mut lines,
@@ -4702,6 +4796,9 @@ pub fn sync_bogdy_settings_ini_at(
             if allow_rr { "on" } else { "off" },
         );
     }
+
+    let ultra_fg_cap_2x =
+        cfg.ultra_rt_visuals && hw.is_nvidia && hw.vram_mb > 0 && hw.vram_mb <= 18_432;
 
     if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
         let up_mode = match cfg.f10_picture_target {
@@ -4732,11 +4829,11 @@ pub fn sync_bogdy_settings_ini_at(
                 | F10PictureTarget::SeriesS1440MaxRtDlss5
                 | F10PictureTarget::SeriesS4kMaxRtDlss5
                 | F10PictureTarget::SeriesX4kQuality3xFg => {
-                    if shield_on { "2x" } else { "3x" }
+                    if shield_on || ultra_fg_cap_2x { "2x" } else { "3x" }
                 }
                 F10PictureTarget::SeriesX1440MaxRtDlss5
                 | F10PictureTarget::SeriesX4kMaxRtDlss5 => {
-                    if shield_on { "2x" } else { "4x" }
+                    if shield_on || ultra_fg_cap_2x { "2x" } else { "4x" }
                 }
                 _ => "off",
             }
@@ -4746,16 +4843,26 @@ pub fn sync_bogdy_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
     } else if dlss5_fg_excludes || (shield_on && hw.is_nvidia) {
         upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "off");
-    } else if hw.is_nvidia
-        && !lines.iter().any(|l| {
+    } else if hw.is_nvidia {
+        let has_fg_key = lines.iter().any(|l| {
             let t = l.trim();
             !t.starts_with(';')
                 && !t.starts_with('#')
                 && t.split_once('=')
                     .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("frame_generation"))
-        })
-    {
-        upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "2x");
+        });
+        let exceeds_2x = lines.iter().any(|l| {
+            let t = l.trim();
+            !t.starts_with(';')
+                && !t.starts_with('#')
+                && t.split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("frame_generation")
+                        && matches!(v.trim().to_ascii_lowercase().as_str(), "3x" | "4x")
+                })
+        });
+        if !has_fg_key || (ultra_fg_cap_2x && exceeds_2x) {
+            upsert_ini_key(&mut lines, Some("picture"), "frame_generation", "2x");
+        }
     }
 
     if cfg.rs_anti_blur {
@@ -4766,10 +4873,61 @@ pub fn sync_bogdy_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "heat_haze", "off");
     }
 
+    // Scrub stray [picture] copies of keys that Bogdy defines strictly under [untested]
+    for key in [
+        "global_illumination_quality",
+        "reflection_quality",
+        "manual_mip_bias",
+    ] {
+        remove_ini_key(&mut lines, Some("picture"), key);
+    }
+
+    if cfg.ultra_rt_visuals {
+        upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+        upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
+        upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
+
+        for (k, v) in [
+            ("global_illumination_quality", "ultra"),
+            ("reflection_quality", "ultra"),
+            ("lighting_quality", "ultra"),
+            ("directional_shadow_quality", "ultra"),
+            ("local_shadow_quality", "ultra"),
+            ("shadow_soft_shadows", "ultra"),
+            ("volumetrics_quality", "ultra"),
+            ("subsurface_scatter_quality", "ultra"),
+            ("pom_quality", "ultra"),
+            ("water_quality", "ultra"),
+            ("mirror_quality", "ultra"),
+            ("texture_streaming_quality", "ultra"),
+            ("ped_max_texture_quality", "ultra"),
+            ("weapon_max_texture_quality", "ultra"),
+            ("max_tex_upgrades_per_frame", "20"),
+            ("lod_scale", "1.5"),
+            ("grass_lod", "1.5"),
+            ("manual_mip_bias", "-0.5"),
+        ] {
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+        if !rt_is_off {
+            for (k, v) in [
+                ("bvh_quality", "ultra"),
+                ("rt_directional_shadows", "ultra"),
+                ("rt_local_shadows", "ultra"),
+                ("rt_dynamic_shadows", "on"),
+            ] {
+                upsert_ini_key(&mut lines, Some("untested"), k, v);
+            }
+        }
+    }
+
     let sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off
         || (cfg.dlss5_enabled && cfg.dlss5_pause_clarity)
     {
         "off"
+    } else if cfg.ultra_rt_visuals {
+        "0.3"
     } else if cfg.rs_anti_blur {
         "0.2"
     } else {
@@ -4898,6 +5056,8 @@ pub fn sync_vodka_settings_ini_at(
     if full_sync || mask.contains(VodkaSyncMask::SHARPENING) {
         let target_sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off {
             "off"
+        } else if cfg.ultra_rt_visuals && !cfg.dlss5_enabled {
+            "0.3"
         } else {
             "default"
         };
@@ -5039,6 +5199,13 @@ pub fn sync_vodka_settings_ini_at(
             "fur_display_quality",
         ] {
             upsert_ini_key(&mut lines, Some("untested"), key, "default");
+        }
+        if cfg.ultra_rt_visuals {
+            upsert_ini_key(&mut lines, Some("picture"), "global_illumination_quality", "ultra");
+            upsert_ini_key(&mut lines, Some("picture"), "reflection_quality", "ultra");
+            upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+            upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+            upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
         }
     }
 
@@ -5555,6 +5722,15 @@ pub fn patch_vodka_launcher_config_at(
             changed += 1;
         }
     }
+    if cfg.ultra_rt_visuals && full_sync {
+        if json_patch_launch_field(&mut text, "rt", &json_escape_str_val("hardware")) {
+            changed += 1;
+        }
+        if json_patch_launch_field(&mut text, "mipBias", "-0.5") {
+            changed += 1;
+        }
+    }
+
     if (full_sync || mask.contains(VodkaSyncMask::LAUNCHER_BANNER))
         && json_patch_launch_field(
             &mut text,
@@ -9033,5 +9209,133 @@ fur_display_quality = high
         assert!(ini_txt.contains("scaling_mode = default"), "{ini_txt}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_visuals_rt_syncs_vodka_and_bogdy_ultra_gi_reflections_mip_bias() {
+        let dir = std::env::temp_dir().join(format!("m0_inj_ultra_rt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_384,
+        });
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(crate::config::SmartPreset::MaxVisualsRt, &hw);
+        cfg.bogdy_streamline_shield = false;
+
+        let vodka_ini = dir.join("vodka_settings.ini");
+        sync_vodka_settings_ini_at(&vodka_ini, &cfg, &hw).unwrap();
+        let v_ini_txt = std::fs::read_to_string(&vodka_ini).unwrap();
+        assert!(v_ini_txt.contains("global_illumination_quality = ultra"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("reflection_quality = ultra"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("neural_rendering = on"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("ray_reconstruction = on"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("texture_detail = full"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("upscaler_sharpener = rcas"), "{v_ini_txt}");
+        assert!(v_ini_txt.contains("upscaler_sharpening = 0.3"), "{v_ini_txt}");
+
+        let lcfg = dir.join("launcher-config.json");
+        std::fs::write(
+            &lcfg,
+            "{\"launch\":{\"console\":\"series-x\",\"resolution\":\"2560x1440\",\"rt\":\"off\",\"mipBias\":0,\"dlssPreset\":\"K\",\"allowTearing\":true,\"vsync\":false}}\n",
+        )
+        .unwrap();
+        patch_vodka_launcher_config_at(&lcfg, &cfg, &hw).unwrap();
+        let lcfg_txt = std::fs::read_to_string(&lcfg).unwrap();
+        assert!(lcfg_txt.contains("\"rt\":\"hardware\""), "{lcfg_txt}");
+        assert!(lcfg_txt.contains("\"mipBias\":-0.5"), "{lcfg_txt}");
+        assert!(lcfg_txt.contains("\"dlssPreset\":\"M\""), "{lcfg_txt}");
+
+        let bogdy_ini = dir.join("bogdy_settings.ini");
+        // Seed legacy stray [picture] keys and 4x FG to test scrubbing and TDR 2x cap on 16 GB RTX.
+        std::fs::write(
+            &bogdy_ini,
+            "[picture]\nframe_generation = 4x\nglobal_illumination_quality = ultra\nreflection_quality = ultra\nmanual_mip_bias = -0.5\n[untested]\nglobal_illumination_quality = default\nreflection_quality = default\nmanual_mip_bias = default\n",
+        )
+        .unwrap();
+        sync_bogdy_settings_ini_at(&bogdy_ini, &cfg, &hw).unwrap();
+        let b_ini_txt = std::fs::read_to_string(&bogdy_ini).unwrap();
+        let (pic_sec, unt_sec) = b_ini_txt
+            .split_once("[untested]")
+            .expect("Bogdy settings.ini must contain [untested] section");
+        assert!(!pic_sec.contains("global_illumination_quality"), "{pic_sec}");
+        assert!(!pic_sec.contains("reflection_quality"), "{pic_sec}");
+        assert!(!pic_sec.contains("manual_mip_bias"), "{pic_sec}");
+        assert!(pic_sec.contains("neural_rendering = on"), "{pic_sec}");
+        assert!(pic_sec.contains("texture_detail = full"), "{pic_sec}");
+        assert!(pic_sec.contains("upscaler_sharpening = 0.3"), "{pic_sec}");
+        assert!(pic_sec.contains("frame_generator = dlss"), "{pic_sec}");
+        assert!(pic_sec.contains("frame_generation = 2x"), "16GB RTX must clamp Ultra RT FG to 2x: {pic_sec}");
+
+        assert!(unt_sec.contains("global_illumination_quality = ultra"), "{unt_sec}");
+        assert!(unt_sec.contains("reflection_quality = ultra"), "{unt_sec}");
+        assert!(unt_sec.contains("lighting_quality = ultra"), "{unt_sec}");
+        assert!(unt_sec.contains("volumetrics_quality = ultra"), "{unt_sec}");
+        assert!(unt_sec.contains("pom_quality = ultra"), "{unt_sec}");
+        assert!(unt_sec.contains("lod_scale = 1.5"), "{unt_sec}");
+        assert!(unt_sec.contains("manual_mip_bias = -0.5"), "{unt_sec}");
+
+        let base_plan = build_switch_plan(&cfg, &hw);
+        assert!(base_plan.contains(&("LARP_MIP_BIAS", "-0.5".into())));
+        let bogdy_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&base_plan, &cfg, &hw, &dir);
+        assert!(bogdy_plan.contains(&("BOGDY_MIP_BIAS", "-0.5".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_HOST_NVIDIA", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_F16_NATIVE", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_GPU_UPLOAD", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_NV_PRELOAD_L3", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_NV_HOLD_FREED_VIEWS", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_NV_ALIAS_SHARE_BY_NEED", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_THROTTLE_NV_COMPILER", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_SHARPENER", "rcas".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_SEND_AS_PREPARED", "0".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_DUALSENSE", "1".into())));
+        assert!(bogdy_plan.contains(&("BOGDY_DS_HAPTICS", "1".into())));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lmb_root_detection_identifies_lmb_without_confusing_larpcity() {
+        let root = std::env::temp_dir().join(format!("m0_lmb_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("larp.exe"), b"stub").unwrap();
+        assert!(!is_lmb_root(&root));
+
+        std::fs::write(root.join("lmb.toml"), b"version = \"0.6.3\"\n").unwrap();
+        assert!(is_lmb_root(&root));
+        let _ = std::fs::remove_file(root.join("lmb.toml"));
+        assert!(!is_lmb_root(&root));
+
+        std::fs::write(root.join("larp-launcher.exe"), b"stub").unwrap();
+        assert!(is_lmb_root(&root));
+        let _ = std::fs::remove_file(root.join("larp-launcher.exe"));
+
+        std::fs::write(bin.join("larp-znver5.exe"), b"stub").unwrap();
+        assert!(is_lmb_root(&root));
+        let _ = std::fs::remove_file(bin.join("larp-znver5.exe"));
+
+        std::fs::write(root.join("env.ini"), b"[env]\n").unwrap();
+        assert!(is_lmb_root(&root));
+
+        assert!(is_larp_exe_name("larp-znver5.exe"));
+        assert!(is_larp_exe_name("lmb.exe"));
+        assert!(!is_larp_exe_name("larp-launcher.exe"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
