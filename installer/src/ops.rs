@@ -2119,6 +2119,9 @@ pub fn apply_preset_to_larp(
             Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
         }
     }
+    if cfg.ultra_rt_visuals {
+        log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&larp_dir, hw, false, false));
+    }
     log.push(format!(
         "READY! Click 'LAUNCH {}' below, or run your normal series-x.cmd / series-s.cmd launcher anytime.",
         preset.preferred_launcher_hint().to_ascii_uppercase()
@@ -4154,6 +4157,9 @@ pub fn apply_preset_to_vodka(
             Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
         }
     }
+    if cfg.ultra_rt_visuals {
+        log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&vodka_dir, hw, false, true));
+    }
 
     log.push("READY! Click 'VODKA Launcher' or 'Direct Play' below to run VODKA with M0 Booster!".into());
     Ok(log)
@@ -5651,6 +5657,7 @@ pub fn apply_preset_to_bogdy(
         }
     }
     if cfg.ultra_rt_visuals {
+        log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&bogdy_dir, hw, true, false));
         let rt_off = find_bogdy_launcher_config()
             .and_then(|p| std::fs::read_to_string(p).ok())
             .and_then(|txt| json_extract_bool_field(&txt, "ray_tracing"))
@@ -6000,6 +6007,13 @@ pub fn is_bogdy_dlssnr_present(bogdy_dir: &Path) -> bool {
 }
 
 pub fn bridge_bogdy_dlssnr_from_vodka(raw_path: &Path) -> Result<String, String> {
+    bridge_bogdy_dlssnr_from_vodka_inner(raw_path, true)
+}
+
+fn bridge_bogdy_dlssnr_from_vodka_inner(
+    raw_path: &Path,
+    allow_host_scan: bool,
+) -> Result<String, String> {
     let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
         format!(
             "Could not find victory-amd.exe inside:\r\n{}",
@@ -6013,25 +6027,35 @@ pub fn bridge_bogdy_dlssnr_from_vodka(raw_path: &Path) -> Result<String, String>
             dst.display()
         ));
     }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(vodka_dir) = auto_detect_vodka_dir() {
-        candidates.push(vodka_dir.join("dlss").join("nvngx_dlssnr.dll"));
-        candidates.push(vodka_dir.join("nvngx_dlssnr.dll"));
-    }
-    if let Some(cfg_p) = find_bogdy_launcher_config()
-        && let Ok(txt) = std::fs::read_to_string(&cfg_p)
-        && let Some(gd) = json_extract_string_field(&txt, "game_dir")
-    {
-        let gdp = PathBuf::from(gd.trim());
-        candidates.push(gdp.join("Vodka").join("dlss").join("nvngx_dlssnr.dll"));
-        candidates.push(gdp.join("vodka").join("dlss").join("nvngx_dlssnr.dll"));
+    let mut candidates: Vec<PathBuf> = vec![bogdy_dir
+        .join("M0ModMenu")
+        .join("neural")
+        .join("nvngx_dlssnr.dll")];
+    if allow_host_scan {
+        if let Some(nr_dir) =
+            neural_engine::resolve_runtime_dir_from(&bogdy_dir.join("M0ModMenu"), &bogdy_dir)
+        {
+            candidates.push(nr_dir.join("nvngx_dlssnr.dll"));
+        }
+        if let Some(vodka_dir) = auto_detect_vodka_dir() {
+            candidates.push(vodka_dir.join("dlss").join("nvngx_dlssnr.dll"));
+            candidates.push(vodka_dir.join("nvngx_dlssnr.dll"));
+        }
+        if let Some(cfg_p) = find_bogdy_launcher_config()
+            && let Ok(txt) = std::fs::read_to_string(&cfg_p)
+            && let Some(gd) = json_extract_string_field(&txt, "game_dir")
+        {
+            let gdp = PathBuf::from(gd.trim());
+            candidates.push(gdp.join("Vodka").join("dlss").join("nvngx_dlssnr.dll"));
+            candidates.push(gdp.join("vodka").join("dlss").join("nvngx_dlssnr.dll"));
+        }
     }
     let Some(src) = candidates
         .into_iter()
         .find(|p| p.is_file() && validate_pe64_dll(p).is_ok())
     else {
         return Err(
-            "Could not locate VODKA's nvngx_dlssnr.dll automatically. Place nvngx_dlssnr.dll in your Bogdy dlss\\ folder or install VODKA beside GTA VI."
+            "Could not locate nvngx_dlssnr.dll automatically. Click 'DOWNLOAD DLSS 5' in M0, place nvngx_dlssnr.dll in your Bogdy dlss\\ folder, or install VODKA beside GTA VI."
                 .into(),
         );
     };
@@ -6051,6 +6075,113 @@ pub fn bridge_bogdy_dlssnr_from_vodka(raw_path: &Path) -> Result<String, String>
         src.display(),
         dst.display()
     ))
+}
+
+pub fn is_dlss5_nr_available_for_mode(raw_path: &Path, is_bogdy: bool, is_vodka: bool) -> bool {
+    if is_bogdy {
+        let Some(dir) = normalize_bogdy_dir(raw_path) else {
+            return false;
+        };
+        return is_bogdy_dlssnr_present(&dir)
+            || dir
+                .join("M0ModMenu")
+                .join("neural")
+                .join("nvngx_dlssnr.dll")
+                .is_file()
+            || neural_engine::resolve_runtime_dir_from(&dir.join("M0ModMenu"), &dir).is_some();
+    }
+    if is_vodka {
+        let Some(dir) = normalize_vodka_dir(raw_path) else {
+            return false;
+        };
+        return vodka_exe_dir(&dir)
+            .join("dlss")
+            .join("nvngx_dlssnr.dll")
+            .is_file()
+            || dir.join("dlss").join("nvngx_dlssnr.dll").is_file()
+            || dir
+                .join("M0ModMenu")
+                .join("neural")
+                .join("nvngx_dlssnr.dll")
+                .is_file()
+            || neural_engine::resolve_runtime_dir_from(&dir.join("M0ModMenu"), &dir).is_some();
+    }
+    let Some(dir) = normalize_larp_dir(raw_path) else {
+        return false;
+    };
+    neural_engine::resolve_runtime_dir_from(&dir.join("M0ModMenu"), &dir).is_some()
+}
+
+pub fn ensure_or_warn_dlssnr_for_ultra_visuals(
+    root_dir: &Path,
+    hw: &HardwareProfile,
+    is_bogdy: bool,
+    is_vodka: bool,
+) -> Vec<String> {
+    ensure_or_warn_dlssnr_for_ultra_visuals_inner(root_dir, hw, is_bogdy, is_vodka, true)
+}
+
+fn ensure_or_warn_dlssnr_for_ultra_visuals_inner(
+    root_dir: &Path,
+    hw: &HardwareProfile,
+    is_bogdy: bool,
+    is_vodka: bool,
+    allow_host_scan: bool,
+) -> Vec<String> {
+    if !hw.is_nvidia {
+        return Vec::new();
+    }
+    if is_bogdy {
+        if is_bogdy_dlssnr_present(root_dir) {
+            return Vec::new();
+        }
+        return match bridge_bogdy_dlssnr_from_vodka_inner(root_dir, allow_host_scan) {
+            Ok(msg) => vec![msg],
+            Err(_) => vec![
+                "WARN: Top-Notch Visuals active (Ultra GI/RT/Mip/HDR), but dlss\\nvngx_dlssnr.dll (DLSS 5 Neural Rendering) is missing — click 'DOWNLOAD DLSS 5' or Settings -> 'Bridge DLSS NR' for the full neural look."
+                    .into(),
+            ],
+        };
+    }
+    if is_vodka {
+        let dst = vodka_exe_dir(root_dir).join("dlss").join("nvngx_dlssnr.dll");
+        if dst.is_file() && validate_pe64_dll(&dst).is_ok() {
+            return Vec::new();
+        }
+        let mut cands = vec![root_dir
+            .join("M0ModMenu")
+            .join("neural")
+            .join("nvngx_dlssnr.dll")];
+        if allow_host_scan
+            && let Some(nr_dir) =
+                neural_engine::resolve_runtime_dir_from(&root_dir.join("M0ModMenu"), root_dir)
+        {
+            cands.push(nr_dir.join("nvngx_dlssnr.dll"));
+        }
+        if let Some(src) = cands
+            .into_iter()
+            .find(|p| p.is_file() && validate_pe64_dll(p).is_ok())
+        {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::copy(&src, &dst).is_ok() {
+                return vec![format!("Auto-bridged DLSS 5 Neural Rendering -> {}", dst.display())];
+            }
+        }
+        return vec![
+            "WARN: Top-Notch Visuals active (Ultra GI/RT/Mip/HDR), but dlss\\nvngx_dlssnr.dll (DLSS 5 Neural Rendering) is missing — click 'DOWNLOAD DLSS 5' in M0 or VODKA's DLSS downloader for full Neural Rendering."
+                .into(),
+        ];
+    }
+    if neural_engine::resolve_runtime_dir_from(&root_dir.join("M0ModMenu"), root_dir).is_some() {
+        Vec::new()
+    } else {
+        vec![
+            "WARN: Top-Notch Visuals applied (Ultra RT/Mip/Cinema HDR) — optional DLSS 5 runtime not installed yet; click 'DOWNLOAD DLSS 5' anytime to enable DLSS 5 Neural Rendering."
+                .into(),
+        ]
+    }
 }
 
 /// Builds the complete NVIDIA-oriented `BOGDY_*` Direct Play environment for `victory-amd.exe`.
@@ -9333,6 +9464,80 @@ mod tests {
         assert!(!sp.join("eagle-eye.dll").exists());
         assert!(!sp.join("Kerosene").exists());
         assert!(bogdy.join("mods").join("eagle-eye.dll").is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ultra_visuals_dlssnr_auto_bridge_and_amber_warning() {
+        let base = std::env::temp_dir().join(format!("m0_dlssnr_warn_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.is_nvidia = true;
+        hw_nv.is_amd = false;
+
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.is_nvidia = false;
+        hw_amd.is_amd = true;
+
+        // 1. AMD emits NO DLSS 5 warning even without nvngx_dlssnr.dll
+        let bogdy = base.join("bogdy");
+        std::fs::create_dir_all(bogdy.join("M0ModMenu").join("neural")).unwrap();
+        std::fs::write(bogdy.join("victory-amd.exe"), b"MZ").unwrap();
+        assert!(ensure_or_warn_dlssnr_for_ultra_visuals(&bogdy, &hw_amd, true, false).is_empty());
+
+        // 2. Missing nvngx_dlssnr.dll on NVIDIA emits non-blocking WARN lines for Bogdy and VODKA
+        let bogdy_warn =
+            ensure_or_warn_dlssnr_for_ultra_visuals_inner(&bogdy, &hw_nv, true, false, false);
+        assert!(
+            bogdy_warn.iter().any(|l| l.starts_with("WARN:")),
+            "Bogdy NVIDIA missing DLSS NR must warn: {bogdy_warn:?}"
+        );
+
+        let vodka = base.join("vodka");
+        std::fs::create_dir_all(vodka.join("M0ModMenu").join("neural")).unwrap();
+        std::fs::write(vodka.join("vodka.exe"), b"MZ").unwrap();
+        let vodka_warn =
+            ensure_or_warn_dlssnr_for_ultra_visuals_inner(&vodka, &hw_nv, false, true, false);
+        assert!(
+            vodka_warn.iter().any(|l| l.starts_with("WARN:")),
+            "VODKA NVIDIA missing DLSS NR must warn: {vodka_warn:?}"
+        );
+
+        // 3. Valid PE64 DLL in M0ModMenu\neural\nvngx_dlssnr.dll auto-bridges into dlss\ with zero warning
+        let pe64_stub = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll").unwrap();
+        std::fs::write(
+            vodka.join("M0ModMenu").join("neural").join("nvngx.dll"),
+            &pe64_stub,
+        )
+        .unwrap();
+        std::fs::write(
+            vodka.join("M0ModMenu").join("neural").join("nvngx_dlssnr.dll"),
+            &pe64_stub,
+        )
+        .unwrap();
+        assert!(is_dlss5_nr_available_for_mode(&vodka, false, true));
+        let vodka_ok =
+            ensure_or_warn_dlssnr_for_ultra_visuals_inner(&vodka, &hw_nv, false, true, false);
+        assert!(
+            !vodka_ok.iter().any(|l| l.starts_with("WARN:")),
+            "VODKA with M0ModMenu\\neural should auto-bridge without warning: {vodka_ok:?}"
+        );
+        assert!(vodka.join("dlss").join("nvngx_dlssnr.dll").is_file());
+
+        std::fs::write(
+            bogdy.join("M0ModMenu").join("neural").join("nvngx_dlssnr.dll"),
+            &pe64_stub,
+        )
+        .unwrap();
+        let bogdy_ok =
+            ensure_or_warn_dlssnr_for_ultra_visuals_inner(&bogdy, &hw_nv, true, false, false);
+        assert!(
+            !bogdy_ok.iter().any(|l| l.starts_with("WARN:")),
+            "Bogdy with M0ModMenu\\neural should auto-bridge without warning: {bogdy_ok:?}"
+        );
+        assert!(bogdy.join("dlss").join("nvngx_dlssnr.dll").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }

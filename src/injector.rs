@@ -4883,7 +4883,9 @@ pub fn sync_bogdy_settings_ini_at(
     }
 
     if cfg.ultra_rt_visuals {
-        upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+        if hw.is_nvidia {
+            upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+        }
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
         upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
@@ -5203,7 +5205,9 @@ pub fn sync_vodka_settings_ini_at(
         if cfg.ultra_rt_visuals {
             upsert_ini_key(&mut lines, Some("picture"), "global_illumination_quality", "ultra");
             upsert_ini_key(&mut lines, Some("picture"), "reflection_quality", "ultra");
-            upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+            if hw.is_nvidia {
+                upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+            }
             upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
             upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
         }
@@ -9303,6 +9307,27 @@ fur_display_quality = high
         assert!(bogdy_plan.contains(&("BOGDY_SEND_AS_PREPARED", "0".into())));
         assert!(bogdy_plan.contains(&("BOGDY_DUALSENSE", "1".into())));
         assert!(bogdy_plan.contains(&("BOGDY_DS_HAPTICS", "1".into())));
+
+        // AMD GPUs must NOT receive `neural_rendering = on` under Ultra RT Visuals, while keeping Ultra GI/Reflections/Textures.
+        let mut hw_amd = HardwareProfile::default();
+        hw_amd.is_amd = true;
+        hw_amd.is_nvidia = false;
+        let vodka_amd_ini = dir.join("vodka_amd_settings.ini");
+        std::fs::write(&vodka_amd_ini, "neural_rendering = off\n").unwrap();
+        sync_vodka_settings_ini_at(&vodka_amd_ini, &cfg, &hw_amd).unwrap();
+        let v_amd_txt = std::fs::read_to_string(&vodka_amd_ini).unwrap();
+        assert!(!v_amd_txt.contains("neural_rendering = on"), "{v_amd_txt}");
+        assert!(v_amd_txt.contains("global_illumination_quality = ultra"), "{v_amd_txt}");
+        assert!(v_amd_txt.contains("texture_detail = full"), "{v_amd_txt}");
+
+        let bogdy_amd_ini = dir.join("bogdy_amd_settings.ini");
+        std::fs::write(&bogdy_amd_ini, "[picture]\n[untested]\n").unwrap();
+        sync_bogdy_settings_ini_at(&bogdy_amd_ini, &cfg, &hw_amd).unwrap();
+        let b_amd_txt = std::fs::read_to_string(&bogdy_amd_ini).unwrap();
+        assert!(!b_amd_txt.contains("neural_rendering = on"), "{b_amd_txt}");
+        assert!(b_amd_txt.contains("texture_detail = full"), "{b_amd_txt}");
+        assert!(b_amd_txt.contains("global_illumination_quality = ultra"), "{b_amd_txt}");
+        assert!(b_amd_txt.contains("reflection_quality = ultra"), "{b_amd_txt}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

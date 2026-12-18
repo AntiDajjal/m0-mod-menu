@@ -2420,6 +2420,19 @@ mod win_gui {
                             psum,
                         ),
                     );
+                    if next == ops::PresetChoice::MaxVisualsRt
+                        && st.hw.is_nvidia
+                        && !ops::is_dlss5_nr_available_for_mode(
+                            &PathBuf::from(st.larp_path_text.trim()),
+                            st.is_bogdy(),
+                            st.is_vodka(),
+                        )
+                    {
+                        st.push_log(
+                            LogSeverity::Warn,
+                            "⚠ Top-Notch Visuals: DLSS 5 Neural Rendering (nvngx_dlssnr.dll) not found yet — Ultra GI/RT/Mip/HDR still work, or click 'DOWNLOAD DLSS 5' for full neural rendering.",
+                        );
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -2442,6 +2455,19 @@ mod win_gui {
                             next.preferred_launcher_hint(),
                         ),
                     );
+                    if next == ops::PresetChoice::MaxVisualsRt
+                        && st.hw.is_nvidia
+                        && !ops::is_dlss5_nr_available_for_mode(
+                            &PathBuf::from(st.larp_path_text.trim()),
+                            st.is_bogdy(),
+                            st.is_vodka(),
+                        )
+                    {
+                        st.push_log(
+                            LogSeverity::Warn,
+                            "⚠ Top-Notch Visuals: DLSS 5 Neural Rendering (nvngx_dlssnr.dll) not found yet — Ultra GI/RT/Mip/HDR still work, or click 'DOWNLOAD DLSS 5' for full neural rendering.",
+                        );
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -2464,14 +2490,26 @@ mod win_gui {
                             let mut st = ctx.ui.borrow_mut();
                             st.preset_dirty = false;
                             st.keys_dirty = false;
-                            let banner = format!(
-                                "✓ Applied preset: {}",
-                                st.selected_preset.display_name(&st.hw)
-                            );
+                            let has_warn = lines.iter().any(|l| l.starts_with("WARN:"));
+                            let banner = if has_warn {
+                                format!(
+                                    "✓ Applied {} (⚠ DLSS 5 optional — see log)",
+                                    st.selected_preset.display_name(&st.hw)
+                                )
+                            } else {
+                                format!(
+                                    "✓ Applied preset: {}",
+                                    st.selected_preset.display_name(&st.hw)
+                                )
+                            };
                             st.status_banner =
                                 Some((banner, true, Instant::now() + Duration::from_secs(5)));
                             for l in lines {
-                                st.push_log(LogSeverity::Success, l);
+                                if let Some(msg) = l.strip_prefix("WARN:") {
+                                    st.push_log(LogSeverity::Warn, format!("⚠ {}", msg.trim()));
+                                } else {
+                                    st.push_log(LogSeverity::Success, l);
+                                }
                             }
                         });
                     }
