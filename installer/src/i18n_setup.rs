@@ -65,7 +65,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "1440p Series S Maks RT + 3x FG (Daha düşük VRAM/CPU yükü)",
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X Maks RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S Maks RT + 3x FG (Akıcı 4K RT)",
-            PresetChoice::MaxVisualsRt => "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
+            PresetChoice::MaxVisualsRt => "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Otomatik Gündüz/Gece • 3x FG",
             PresetChoice::LowVramSafe => "8-12 GB kartlar için güvenli — Series S + 1080p + 2x FG",
             PresetChoice::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen — F10 FG, Reflex 2 ve ek ayarlar kapalı",
             PresetChoice::StockClean => "Tüm M0 iyileştirmelerini kapatır, saf Larp ile kıyaslar",
@@ -79,7 +79,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesS2k => "2K Series S 满光追 + 3x 帧生成 (更低显存与 CPU 负载)",
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X 满光追 + 4x 帧生成 (RTX 4090 / 5090)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S 满光追 + 3x 帧生成 (流畅 4K 光追)",
-            PresetChoice::MaxVisualsRt => "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 3x FG",
+            PresetChoice::MaxVisualsRt => "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 日夜自动视觉 • 3x FG",
             PresetChoice::LowVramSafe => "8-12GB 显存安全档 — Series S + 1080p + 2x 帧生成",
             PresetChoice::Dlss5Neural => "NVIDIA 专属 DLSS 5 神经网络超清 — 自动关闭 F10 帧生成与冲突调优",
             PresetChoice::StockClean => "关闭全部 M0 加速开关，方便与原版 Larp 帧数对比",
@@ -161,10 +161,10 @@ pub fn preset_summary_for_hw(
                 "1080p Series S Maks RT + 2x FG (Daha düşük VRAM/CPU yükü)"
             }
             (PresetChoice::MaxVisualsRt, 1080) => {
-                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG"
+                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Otomatik Gündüz/Gece • 2x FG"
             }
             (PresetChoice::MaxVisualsRt, 1440) => {
-                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG"
+                "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Otomatik Gündüz/Gece • 2x FG"
             }
             _ => preset_summary(lang, preset),
         },
@@ -185,10 +185,10 @@ pub fn preset_summary_for_hw(
                 "1080p Series S 满光追 + 2x 帧生成 (更低显存与 CPU 负载)"
             }
             (PresetChoice::MaxVisualsRt, 1080) => {
-                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 2x FG"
+                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 日夜自动视觉 • 2x FG"
             }
             (PresetChoice::MaxVisualsRt, 1440) => {
-                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 电影 HDR • 2x FG"
+                "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 日夜自动视觉 • 2x FG"
             }
             _ => preset_summary(lang, preset),
         },

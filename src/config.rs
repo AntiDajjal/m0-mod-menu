@@ -1217,6 +1217,7 @@ pub enum PicturePreset {
     CinemaHdr = 4,
     NightClarity = 5,
     Custom = 6,
+    AutoDayNight = 7,
 }
 
 impl PicturePreset {
@@ -1229,6 +1230,7 @@ impl PicturePreset {
             Self::CinemaHdr => "Cinema HDR",
             Self::NightClarity => "Night Clarity",
             Self::Custom => "Custom",
+            Self::AutoDayNight => "Auto (Day/Night)",
         }
     }
 
@@ -1240,6 +1242,7 @@ impl PicturePreset {
             4 => Self::CinemaHdr,
             5 => Self::NightClarity,
             6 => Self::Custom,
+            7 => Self::AutoDayNight,
             _ => Self::Off,
         }
     }
@@ -1252,13 +1255,25 @@ impl PicturePreset {
             "4" | "cinema" | "cinemahdr" | "cinema hdr" => Self::CinemaHdr,
             "5" | "night" | "nightclarity" | "night clarity" => Self::NightClarity,
             "6" | "custom" => Self::Custom,
+            "7" | "auto" | "autodaynight" | "auto day/night" | "auto (day/night)" | "day/night" => {
+                Self::AutoDayNight
+            }
             _ => Self::Off,
         }
     }
 
     pub fn next_selectable(self, delta: i32) -> Self {
-        let base = if self == Self::Custom { 0i32 } else { self as i32 };
-        Self::from_u8((base + delta).rem_euclid(6) as u8)
+        const ORDER: [PicturePreset; 7] = [
+            PicturePreset::Off,
+            PicturePreset::AutoDayNight,
+            PicturePreset::Natural,
+            PicturePreset::CrispNoBlur,
+            PicturePreset::VividLeonida,
+            PicturePreset::CinemaHdr,
+            PicturePreset::NightClarity,
+        ];
+        let base = ORDER.iter().position(|&p| p == self).unwrap_or(0) as i32;
+        ORDER[(base + delta).rem_euclid(ORDER.len() as i32) as usize]
     }
 }
 
@@ -1363,7 +1378,7 @@ impl PictureSettings {
                 vignette_pct: -10,
                 split_compare: false,
             },
-            PicturePreset::CinemaHdr => Self {
+            PicturePreset::CinemaHdr | PicturePreset::AutoDayNight => Self {
                 preset,
                 sharpen_pct: 35,
                 clarity_pct: 35,
@@ -1404,6 +1419,71 @@ impl PictureSettings {
         } else {
             keep_split
         };
+    }
+
+    pub fn night_blend_factor(hour: u8, minute: u8) -> f32 {
+        let mins = (hour.min(23) as f32) * 60.0 + (minute.min(59) as f32);
+        if (390.0..=1110.0).contains(&mins) {
+            0.0
+        } else if mins > 1110.0 && mins < 1170.0 {
+            let t = ((mins - 1110.0) / 60.0).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else if (330.0..390.0).contains(&mins) {
+            let t = ((390.0 - mins) / 60.0).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        } else {
+            1.0
+        }
+    }
+
+    pub fn auto_phase_label(clock_hm: Option<(u8, u8)>) -> &'static str {
+        let Some((h, m)) = clock_hm else {
+            return "Auto (Day Cinema)";
+        };
+        let t = Self::night_blend_factor(h, m);
+        if t <= 0.01 {
+            "Auto • Day Cinema"
+        } else if t >= 0.99 {
+            "Auto • Night Clarity"
+        } else if h >= 12 {
+            "Auto • Dusk Blend"
+        } else {
+            "Auto • Dawn Blend"
+        }
+    }
+
+    pub fn resolve_effective(&self, clock_hm: Option<(u8, u8)>) -> Self {
+        if self.preset != PicturePreset::AutoDayNight {
+            return *self;
+        }
+        let t = clock_hm
+            .map(|(h, m)| Self::night_blend_factor(h, m))
+            .unwrap_or(0.0);
+        let day = Self::from_preset(PicturePreset::CinemaHdr);
+        let night = Self::from_preset(PicturePreset::NightClarity);
+        let lerp_u8 = |a: u8, b: u8| -> u8 {
+            ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(0.0, 255.0) as u8
+        };
+        let lerp_i8 = |a: i8, b: i8| -> i8 {
+            ((a as f32) + ((b as f32) - (a as f32)) * t).round().clamp(-128.0, 127.0) as i8
+        };
+        let mut out = Self {
+            preset: PicturePreset::AutoDayNight,
+            sharpen_pct: lerp_u8(day.sharpen_pct, night.sharpen_pct),
+            clarity_pct: lerp_u8(day.clarity_pct, night.clarity_pct),
+            dehaze_pct: lerp_u8(day.dehaze_pct, night.dehaze_pct),
+            brightness_pct: lerp_i8(day.brightness_pct, night.brightness_pct),
+            contrast_pct: lerp_i8(day.contrast_pct, night.contrast_pct),
+            gamma_pct: lerp_u8(day.gamma_pct, night.gamma_pct),
+            vibrance_pct: lerp_i8(day.vibrance_pct, night.vibrance_pct),
+            saturation_pct: lerp_i8(day.saturation_pct, night.saturation_pct),
+            temperature_pct: lerp_i8(day.temperature_pct, night.temperature_pct),
+            shadow_lift_pct: lerp_i8(day.shadow_lift_pct, night.shadow_lift_pct),
+            vignette_pct: lerp_i8(day.vignette_pct, night.vignette_pct),
+            split_compare: self.split_compare,
+        };
+        out.clamp_all();
+        out
     }
 
     pub fn clamp_all(&mut self) {
@@ -3708,7 +3788,7 @@ impl BoostConfig {
             vodka_ray_reconstruction: hw.is_nvidia,
             ultra_rt_visuals: false,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
-            vodka_async_compute: !hw.is_amd,
+            vodka_async_compute: false,
             vodka_vsync: false,
             vodka_hide_pipeline_banner: false,
             vodka_draw_scale_pct: 100,
@@ -4114,7 +4194,7 @@ impl BoostConfig {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -4140,7 +4220,7 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
@@ -4171,7 +4251,7 @@ impl BoostConfig {
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -4231,7 +4311,7 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -4280,7 +4360,7 @@ impl BoostConfig {
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 self.rs_anti_blur = true;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
@@ -4296,7 +4376,7 @@ impl BoostConfig {
                 };
                 self.dlss5_enabled = false;
                 self.dlss5_fg_mult = 0;
-                self.picture = PictureSettings::from_preset(PicturePreset::CinemaHdr);
+                self.picture = PictureSettings::from_preset(PicturePreset::AutoDayNight);
             }
             SmartPreset::LowVramSafe => {
                 self.f10_picture_target = if hw.is_low_refresh_panel() {
@@ -4311,7 +4391,7 @@ impl BoostConfig {
                 self.dstorage_staging_mb = 32;
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.vodka_ray_reconstruction = hw.is_nvidia;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 85;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
@@ -4449,7 +4529,7 @@ impl BoostConfig {
                 self.dlss5_split_pct = 0;
                 self.vodka_ray_reconstruction = hw.is_nvidia;
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
-                self.vodka_async_compute = !hw.is_amd;
+                self.vodka_async_compute = false;
                 self.vodka_vsync = false;
                 self.vodka_hide_pipeline_banner = false;
                 self.vodka_draw_scale_pct = 100;
@@ -6459,7 +6539,7 @@ mod tests {
         assert!(!cfg.ultra_rt_visuals);
         cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
         assert!(cfg.ultra_rt_visuals);
-        assert_eq!(cfg.picture.preset, PicturePreset::CinemaHdr);
+        assert_eq!(cfg.picture.preset, PicturePreset::AutoDayNight);
         assert_eq!(cfg.neural_clarity, NeuralClarityMode::Off);
         assert_eq!(cfg.vodka_sharpener, VodkaSharpenerMode::Rcas);
         assert_eq!(cfg.reflex_mode, ReflexMode::Reflex1);
@@ -6472,11 +6552,74 @@ mod tests {
         cfg.save(&dir).unwrap();
         let reloaded = BoostConfig::load(&dir, &hw);
         assert!(reloaded.ultra_rt_visuals);
-        assert_eq!(reloaded.picture.preset, PicturePreset::CinemaHdr);
+        assert_eq!(reloaded.picture.preset, PicturePreset::AutoDayNight);
 
         let mut switched = reloaded;
         switched.apply_preset(SmartPreset::SmartBalanced, &hw);
         assert!(!switched.ultra_rt_visuals);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_day_night_blends_cinema_hdr_day_and_night_clarity_night() {
+        assert!((PictureSettings::night_blend_factor(12, 0) - 0.0).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(18, 30) - 0.0).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(19, 0) - 0.5).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(19, 30) - 1.0).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(23, 30) - 1.0).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(2, 0) - 1.0).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(6, 0) - 0.5).abs() < 1e-5);
+        assert!((PictureSettings::night_blend_factor(6, 30) - 0.0).abs() < 1e-5);
+
+        let day = PictureSettings::from_preset(PicturePreset::CinemaHdr);
+        let night = PictureSettings::from_preset(PicturePreset::NightClarity);
+        let mut auto = PictureSettings::from_preset(PicturePreset::AutoDayNight);
+        auto.split_compare = true;
+
+        let eff_none = auto.resolve_effective(None);
+        assert_eq!(eff_none.sharpen_pct, day.sharpen_pct);
+        assert_eq!(eff_none.shadow_lift_pct, day.shadow_lift_pct);
+        assert!(eff_none.split_compare);
+
+        let eff_day = auto.resolve_effective(Some((14, 0)));
+        assert_eq!(eff_day.sharpen_pct, day.sharpen_pct);
+        assert_eq!(eff_day.gamma_pct, day.gamma_pct);
+        assert_eq!(eff_day.shadow_lift_pct, day.shadow_lift_pct);
+
+        let eff_dusk = auto.resolve_effective(Some((19, 0)));
+        assert_eq!(eff_dusk.sharpen_pct, 40);
+        assert_eq!(eff_dusk.brightness_pct, 4);
+        assert_eq!(eff_dusk.shadow_lift_pct, 8);
+
+        let eff_night = auto.resolve_effective(Some((23, 0)));
+        assert_eq!(eff_night.sharpen_pct, night.sharpen_pct);
+        assert_eq!(eff_night.gamma_pct, night.gamma_pct);
+        assert_eq!(eff_night.brightness_pct, night.brightness_pct);
+        assert_eq!(eff_night.shadow_lift_pct, night.shadow_lift_pct);
+        assert_eq!(eff_night.vignette_pct, night.vignette_pct);
+        assert!(eff_night.split_compare);
+
+        assert_eq!(PictureSettings::auto_phase_label(None), "Auto (Day Cinema)");
+        assert_eq!(PictureSettings::auto_phase_label(Some((12, 0))), "Auto • Day Cinema");
+        assert_eq!(PictureSettings::auto_phase_label(Some((19, 0))), "Auto • Dusk Blend");
+        assert_eq!(PictureSettings::auto_phase_label(Some((23, 0))), "Auto • Night Clarity");
+        assert_eq!(PictureSettings::auto_phase_label(Some((6, 0))), "Auto • Dawn Blend");
+
+        // next_selectable includes AutoDayNight between Off and Natural
+        let p1 = PicturePreset::Off.next_selectable(1);
+        assert_eq!(p1, PicturePreset::AutoDayNight);
+        assert_eq!(p1.next_selectable(1), PicturePreset::Natural);
+
+        // INI roundtrip preserves pic_preset=7 (AutoDayNight)
+        let dir = std::env::temp_dir().join(format!("m0_auto_dn_ini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.picture.apply_preset(PicturePreset::AutoDayNight);
+        cfg.save(&dir).unwrap();
+        let loaded = BoostConfig::load(&dir, &hw);
+        assert_eq!(loaded.picture.preset, PicturePreset::AutoDayNight);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

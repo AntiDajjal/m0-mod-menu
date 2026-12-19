@@ -563,12 +563,40 @@ pub fn take_due_headgear_restore_for_ped(base_mp_type: u8, now_ms_val: u64) -> V
 }
 
 /// Increments the telemetry counter for Cutscene Mask Shield restores performed on the main tick.
+pub(crate) fn needs_main_tick_fallback() -> bool {
+    #[cfg(windows)]
+    {
+        if !HOOKS_INSTALLED.load(Acquire) {
+            return false;
+        }
+        let last = LAST_TICK_MS.load(Acquire);
+        let stale = last != 0 && now_ms().saturating_sub(last) >= 250;
+        let urgent = FORCE_REAPPLY[0].load(Relaxed)
+            || FORCE_REAPPLY[1].load(Relaxed)
+            || PENDING_DEBOUNCE.load(Relaxed);
+        stale || (last == 0 && urgent)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+pub(crate) fn tick_fallback_from_main_thread() {
+    #[cfg(windows)]
+    if needs_main_tick_fallback() {
+        win_impl::run_tick_inner(true);
+    }
+}
+
 pub fn record_cutscene_mask_saved_restore() {
     #[cfg(windows)]
     win_impl::record_cutscene_mask_saved_restore();
 }
 
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
+static LAST_TICK_MS: AtomicU64 = AtomicU64::new(0);
+static FALLBACK_TICK_LOGGED: AtomicBool = AtomicBool::new(false);
 static EXTERNAL_DLL_SEEN: AtomicBool = AtomicBool::new(false);
 static STATUS_NOTE: Mutex<String> = Mutex::new(String::new());
 /// Captured Win32 thread ID of RAGE9's main simulation thread (the ONLY thread with valid TLS
@@ -588,6 +616,42 @@ static PENDING_HEADGEAR_RESTORE: [AtomicBool; LEADS] =
     [AtomicBool::new(false), AtomicBool::new(false)];
 static PENDING_HEADGEAR_RESTORE_AFTER_MS: [AtomicU64; LEADS] =
     [AtomicU64::new(0), AtomicU64::new(0)];
+/// Deferred main-thread body check armed after an off-thread live Wardrobe/store outfit passes
+/// on a swapped lead, so native lead body leaks are healed once the outfit lands on `local_player()`.
+static PENDING_SWAPPED_BODY_CHECK_AT_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static PENDING_SWAPPED_BODY_RECHECK_AT_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static PENDING_OWN_BODY_CHECK_AT_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static PENDING_OWN_BODY_RECHECK_AT_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static LAST_LIVE_BODY_WATCH_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static LAST_LIVE_BODY_HEAL_MS: [AtomicU64; LEADS] =
+    [AtomicU64::new(0), AtomicU64::new(0)];
+static LAST_HEALED_FP: [AtomicU32; LEADS] = [AtomicU32::new(0), AtomicU32::new(0)];
+static HEAL_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+static OWN_SNAP_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+static OWN_BODY_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+static SWAPPED_BODY_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
+static PENDING_HEAL_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+static WARDROBE_REJECT_LOGS: AtomicU32 = AtomicU32::new(0);
+static WARDROBE_LIVE_ALLOW_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn format_pairs_hex(pairs: &[(u32, u32)]) -> String {
+    let mut out = String::new();
+    for (i, &(ih, vh)) in pairs.iter().take(64).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("{ih:#010x}:{vh:#010x}"));
+    }
+    if pairs.len() > 64 {
+        out.push_str(&format!(", ...(+{})", pairs.len() - 64));
+    }
+    out
+}
 
 /// Exact Win64 ABI 24-byte `strRequest` struct for GTA VI 1.0.2.1 `request_model_and_look_async`
 /// (`0x007a0f90`), `is_stream_req_loaded` (`0x051e7ff0`), `resolve_stream_req_look` (`0x05bafb50`),
@@ -755,21 +819,24 @@ impl RepeatGuard {
 ///   bodiless floating-T-shirt save outfit can NEVER slip through on load!
 /// - `custom_dressed == true` (sticky in-game flag set ONLY by intentional M0 Wardrobe / Outfits /
 ///   Full Body Clothes styling; cleared on every cold session load): allows custom multi-slot
-///   outfits as long as at least 1 core swapped body/head piece remains (`held >= 1`) and
-///   `!is_lucias_body`!
+///   outfits as long as at least 1 core swapped body/head piece remains (`swapped_core_held >= 1 || held >= 1`)
+///   and `!has_native_body`!
 /// - Otherwise (`!custom_dressed` — in-game wardrobe/shops & save-loads):
 ///   - `Wardrobe::Off`: NEVER allowed through (always wears the selected character look).
-///   - Requires at least 50% of the swapped character's pieces (`held * 2 >= worn_total`), which
-///     still blocks bodiless floating-shirt save-loads (`15/35 = 42.9%`) while allowing full
-///     multi-slot shirt + jacket + pants + shoes + hat changes in in-game shops/wardrobes!
-///   - On `Wardrobe::Auto` (Lucia), also rejects outfits containing Lucia's own body parts.
+///   - Allows in-game shops/closets whenever either `swapped_core_held >= 1` (swapped character's
+///     own core head/upper/lower body is intact, even if all stock garments & colorways changed!)
+///     OR at least 50% of the swapped character's stock pieces remain (`held * 2 >= worn_total`),
+///     which keeps cold bodiless save-loads (`swapped_core_held == 0`, `15/35 = 42.9%`) blocked.
+///   - On `Wardrobe::Auto`, also rejects unhealed outfits containing the native lead's body parts.
 fn should_allow_composed_outfit_ex(
     mode: Wardrobe,
     custom_dressed: bool,
+    bodiless_guard: bool,
     pieces_available: bool,
-    is_lucias_body: bool,
+    has_native_body: bool,
     held: usize,
     worn_total: usize,
+    swapped_core_held: usize,
 ) -> bool {
     if custom_dressed {
         // Worker-thread `BUILD_PED` has no RAGE9 TLS to decode pieces: when this lead is actively
@@ -777,62 +844,589 @@ fn should_allow_composed_outfit_ex(
         if !pieces_available {
             return true;
         }
-        if worn_total == 0 {
+        if worn_total == 0 && swapped_core_held == 0 {
             return false;
         }
-        return !is_lucias_body && held >= 1;
+        return !has_native_body && (swapped_core_held >= 1 || (worn_total > 0 && held >= 1));
     }
-    if !pieces_available || worn_total == 0 {
-        return false;
+    if !pieces_available {
+        return !bodiless_guard && mode != Wardrobe::Off;
     }
     if mode == Wardrobe::Off {
         return false;
     }
-    let bodiless = !is_lucias_body && held * 2 < worn_total;
+    let has_body = swapped_core_held >= 1 || (worn_total > 0 && held * 2 >= worn_total);
+    let bodiless = !has_native_body && !has_body;
+    if !has_body && !has_native_body {
+        return false;
+    }
     match mode {
         Wardrobe::On => !bodiless,
-        Wardrobe::Auto => !is_lucias_body && !bodiless,
+        Wardrobe::Auto => !has_native_body && !bodiless,
         Wardrobe::Off => false,
     }
 }
 
-/// Builds a healed composed piece list when female clothing/outfits accidentally inject `LUCIA_BODY`
-/// items onto a swapped character (`Lucia -> Vicki` etc.) that is actively M0 custom-dressed:
-/// prepends missing swapped character core body pieces, strips `LUCIA_BODY` hashes (and any core-body
-/// slot belonging to Lucia instead of the swapped character), and preserves all chosen garments.
+fn has_native_lead_body(lead_idx: usize, pieces: &[(u32, u32)]) -> bool {
+    let own_body = own_body_hashes_for_lead(lead_idx);
+    pieces.iter().any(|&(item, _)| own_body.contains(&item))
+}
+
+#[inline]
+fn is_strict_native_lead_core(lead_idx: usize, item: u32) -> bool {
+    if lead_idx == 0 {
+        // Lucia's exact core upper/lower body meshes (`0x0156_dbab` is shared `metaped_body_nipples_f_base`!).
+        matches!(item, 0x6675_a3a8 | 0x07d2_7af3 | 0x06be_d6f8)
+    } else {
+        JASON_BODY.contains(&item)
+    }
+}
+
+fn looks_like_same_core_body(a: &[(u32, (u32, u32))], b: &[(u32, (u32, u32))]) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    let matches = a
+        .iter()
+        .filter(|&&(_, (ih, _))| b.iter().any(|&(_, (bh, _))| bh == ih))
+        .count();
+    matches * 4 >= a.len() * 3
+}
+
+fn has_native_lead_head_in_core(lead_idx: usize, core: &[(u32, (u32, u32))]) -> bool {
+    core.iter().any(|&(cat, (item, _))| {
+        cat == CORE_BODYHEAD_CAT
+            && ((lead_idx == 0 && item == LUCIA_BODY[0])
+                || (lead_idx != 0 && JASON_BODY.contains(&item)))
+    })
+}
+
+fn count_swapped_core_item_matches(
+    swapped_core: &[(u32, (u32, u32))],
+    pieces: &[(u32, u32)],
+) -> usize {
+    swapped_core
+        .iter()
+        .filter(|&&(_, (core_item, _))| pieces.iter().any(|&(item, _)| item == core_item))
+        .count()
+}
+
+fn has_missing_core_cat(
+    core: &[(u32, (u32, u32))],
+    pieces: &[(u32, u32)],
+    decoded: &[(Option<u32>, u32)],
+    cat: u32,
+) -> bool {
+    let Some(&(_, (core_item, _))) = core.iter().find(|&&(c, _)| c == cat) else {
+        return false;
+    };
+    let has_exact = pieces.iter().any(|&(ih, _)| ih == core_item);
+    let has_cat = decoded.iter().any(|&(c, _)| c == Some(cat));
+    !has_exact && !has_cat
+}
+
+/// Returns `(needs_heal, had_native_core)` for a composed outfit on a swapped lead:
+/// detects BOTH native lead core-body leaks AND bodiless store `BUY & WEAR` outfits that
+/// drop the swapped character's head/torso/legs without inserting `LUCIA_BODY`.
+fn needs_swapped_body_heal(
+    lead_idx: usize,
+    swapped_core: &[(u32, (u32, u32))],
+    pieces: &[(u32, u32)],
+    decoded: &[(Option<u32>, u32)],
+) -> (bool, bool) {
+    if swapped_core.is_empty() || pieces.is_empty() {
+        return (false, false);
+    }
+    if decoded.iter().any(|&(c, _)| {
+        matches!(
+            c,
+            Some(COSTUME_FULL_CAT) | Some(crate::wardrobe::CAT_COSTUME)
+        )
+    }) {
+        return (false, false);
+    }
+    let had_native_core = pieces.iter().any(|&(ih, _)| {
+        is_strict_native_lead_core(lead_idx, ih)
+            && !swapped_core.iter().any(|&(_, (ch, _))| ch == ih)
+    });
+    let swapped_head = swapped_core
+        .iter()
+        .find(|&&(c, _)| c == CORE_BODYHEAD_CAT)
+        .map(|&(_, (ih, _))| ih);
+    let missing_swapped_head =
+        swapped_head.is_some_and(|h| !pieces.iter().any(|&(ih, _)| ih == h));
+    let missing_swapped_upper =
+        has_missing_core_cat(swapped_core, pieces, decoded, CORE_BODYUPPERS_CAT);
+    let missing_swapped_lower =
+        has_missing_core_cat(swapped_core, pieces, decoded, CORE_BODYLOWERS_CAT);
+    let core_held = count_swapped_core_item_matches(swapped_core, pieces);
+    let missing_swapped_body = swapped_core.len() >= 3 && core_held * 2 < swapped_core.len();
+    (
+        had_native_core
+            || missing_swapped_head
+            || missing_swapped_upper
+            || missing_swapped_lower
+            || missing_swapped_body,
+        had_native_core,
+    )
+}
+
+/// Detects bodiless store/closet outfits on unswapped Lucia/Jason where fewer than half of the
+/// real live anatomical pieces (`own_live_core`, captured when intact with `>= 4` composer-native
+/// entries) survived composition (e.g. Ferruccio Tucci Finery floating dress + stilettos + teeth + eyes),
+/// or where any core head/upper/lower anatomical category disappeared entirely.
+fn needs_own_live_body_heal(
+    own_live_core: &[(u32, (u32, u32))],
+    pieces: &[(u32, u32)],
+    decoded: &[(Option<u32>, u32)],
+) -> bool {
+    if own_live_core.len() < 4 || pieces.is_empty() {
+        return false;
+    }
+    if decoded.iter().any(|&(c, _)| {
+        matches!(
+            c,
+            Some(COSTUME_FULL_CAT) | Some(crate::wardrobe::CAT_COSTUME)
+        )
+    }) {
+        return false;
+    }
+    if has_missing_core_cat(own_live_core, pieces, decoded, CORE_BODYHEAD_CAT)
+        || has_missing_core_cat(own_live_core, pieces, decoded, CORE_BODYUPPERS_CAT)
+        || has_missing_core_cat(own_live_core, pieces, decoded, CORE_BODYLOWERS_CAT)
+    {
+        return true;
+    }
+    let core_held = count_swapped_core_item_matches(own_live_core, pieces);
+    core_held * 2 < own_live_core.len()
+}
+
+/// Verified GTA VI 1.0.2.1 wearable clothing, hair, grooming, tattoo, and accessory category hashes
+/// (from Modmee `people_slots.inc` `PLACES[55]` + `wardrobe.rs` + `protag_swap.rs` headgear cats).
+/// Foreign non-wearable NPC anatomy / skin / shape / body-cut slots (`0x2b7f9bc8`, `0x6dd0c267`,
+/// `0x767601ee`, `0xe740422f`, `0xe52a2d00`, `0x1e047664`, etc.) are intentionally excluded!
+fn is_wearable_or_grooming_cat(cat: u32) -> bool {
+    matches!(
+        cat,
+        // Clothing (Modmee PLACES[55] + wardrobe.rs)
+        0x0242_a48f // Makeup
+            | 0x0f32_7cc6 // Piercings & Earrings
+            | 0x119f_1244 // Helmets
+            | 0x129c_4311 // Facial Hair / Stubble
+            | 0x192e_2c0b // Watches
+            | 0x1a19_ee85 // Mustache
+            | 0x1b2a_e76c // Piercings & Earrings
+            | 0x1b3e_549c // Shirts
+            | 0x1d4c_528a // Pants
+            | 0x1fa3_2872 // Bodysuits & Swimsuits
+            | 0x284f_1925 // Necklaces & Chains
+            | 0x3459_6ce1 // T-Shirts & Tops
+            | 0x3f50_f104 // Tank Tops / T-Shirts & Tops
+            | 0x435c_1aa9 // Facial Hair & Brow Color
+            | 0x44d2_709f // Facial Hair / Beard
+            | 0x485e_e834 // Vests
+            | 0x4e34_7dc1 // Shorts
+            | 0x5438_003c // Hairstyles
+            | 0x596d_bab8 // Outfits & Uniforms / Costumes
+            | 0x637b_c818 // Makeup
+            | 0x690f_fee0 // Sweatshirts
+            | 0x70d4_be6a // Hoodies
+            | 0x7505_ef42 // Masks
+            | 0x768b_c00a // Bikini Bottoms & Leggings / Underwear Bottom
+            | 0x7751_84b7 // Chest Hair
+            | 0x777e_c6ef // Boots / Shoes
+            | 0x7939_aa29 // Rings
+            | 0x7a4c_dfc3 // Glasses
+            | 0x7b42_0f92 // Socks
+            | 0x7fe8_4e9e // Watches
+            | 0x7fea_21f5 // Tattoos
+            | 0x83bc_550a // Hair Color
+            | 0x864b_03ae // Hairstyles
+            | 0x9173_11a8 // Shorts
+            | 0x96b7_9275 // T-Shirts & Tops
+            | 0x9925_c067 // Hats & Caps
+            | 0x9ee0_c21a // Duffel Bag
+            | 0xa0d2_7180 // Backpack
+            | 0xa0e3_ab7f // Skirts
+            | 0xa997_270c // Bras & Bikini Tops
+            | 0xaa76_2282 // Glasses
+            | 0xac64_1c9a // Vests & Gilets
+            | 0xac82_ad6b // Dresses & Jumpsuits
+            | 0xb1b1_9590 // Grills
+            | 0xb717_4333 // T-Shirts & Tops
+            | 0xb7f3_eca1 // Nails
+            | 0xb82d_0dba // Jackets & Coats
+            | 0xb8f8_d0ae // Hats & Caps
+            | 0xbcc9_a791 // Headphones & Earbuds
+            | 0xbf71_8b3a // Masks
+            | 0xc946_9a2b // Nails
+            | 0xcc22_98f7 // Piercings & Earrings
+            | 0xd45c_c3ce // Makeup
+            | 0xd49a_5421 // Glasses / Shades
+            | 0xd7c6_badd // Shoes
+            | 0xe067_789f // Dresses & Jumpsuits
+            | 0xe42f_a6f7 // Bracelets
+            | 0xeabe_0032 // Gloves
+            | 0xef5a_87f3 // Full Costume
+            | 0xf693_cf81 // Facial Hair
+            | 0xf8bb_65be // Body Armor
+            | 0x05e4_7ca6 // Full Head Mask
+    )
+}
+
+/// Returns `true` when an incoming store/wardrobe item from `base_pieces` is safe to keep on top
+/// of a healed intact character core: drops `SRC_NOISE_LAYER` (`0xbdee_046e`) and unclassified
+/// non-wearable NPC anatomy/appearance/body-cut pieces that would clip or hide arms/torso.
+fn should_keep_store_base_piece(item: u32, cat_opt: Option<u32>) -> bool {
+    if item == SRC_NOISE_LAYER {
+        return false;
+    }
+    if cat_opt.is_some_and(is_wearable_or_grooming_cat) {
+        return true;
+    }
+    crate::names::lookup_wardrobe_item(item).is_some()
+}
+
+/// Prepends all kept anatomical base pieces from `own_live_core` (returning `(merged, core_added_len)`)
+/// while preserving 100% of verified equipped store garments, normalizing `0` variation hashes to
+/// `METAPED_DEFAULT_VAR` (`0x44e2_1c90`), and dropping `SRC_NOISE_LAYER` (`0xbdee_046e`) and
+/// foreign non-wearable NPC appearance/body-cut layers.
+fn build_healed_own_live_body_pieces_with_core_len(
+    own_live_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+) -> (Vec<(u32, u32)>, usize) {
+    let has_full_head_mask = base_decoded.iter().any(|&(c, _)| {
+        matches!(
+            c,
+            Some(crate::wardrobe::CAT_MASKS | 0x05e4_7ca6 | 0x119f_1244 | 0xb8f8_d0ae)
+        )
+    });
+    let has_hair = base_decoded
+        .iter()
+        .any(|&(c, _)| c == Some(crate::wardrobe::CAT_HAIR));
+    let mut merged = Vec::with_capacity(own_live_core.len() + base_pieces.len());
+    for &(core_cat, pair) in own_live_core {
+        if core_cat == crate::wardrobe::CAT_HAIR && (has_hair || has_full_head_mask) {
+            continue;
+        }
+        if pair.0 == SRC_NOISE_LAYER || merged.iter().any(|&(eh, _)| eh == pair.0) {
+            continue;
+        }
+        let base_var = base_pieces
+            .iter()
+            .find(|&&(item, _)| item == pair.0)
+            .map(|&(_, v)| v)
+            .unwrap_or(0);
+        let var = if base_var != 0 {
+            base_var
+        } else if pair.1 != 0 {
+            pair.1
+        } else {
+            METAPED_DEFAULT_VAR
+        };
+        merged.push((pair.0, var));
+    }
+    let core_added_len = merged.len();
+    for (idx, &(item, raw_var)) in base_pieces.iter().enumerate() {
+        if item == SRC_NOISE_LAYER || merged.iter().any(|&(eh, _)| eh == item) {
+            continue;
+        }
+        let cat_opt = base_decoded.get(idx).and_then(|d| d.0);
+        if !should_keep_store_base_piece(item, cat_opt) {
+            continue;
+        }
+        let var = if raw_var != 0 {
+            raw_var
+        } else {
+            METAPED_DEFAULT_VAR
+        };
+        merged.push((item, var));
+    }
+    (merged, core_added_len)
+}
+
+/// Prepends every anatomical base piece from `own_live_core` while preserving 100% of
+/// the equipped store garments, dresses, shoes, jewelry, and accessories.
+fn build_healed_own_live_body_pieces(
+    own_live_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+) -> Vec<(u32, u32)> {
+    build_healed_own_live_body_pieces_with_core_len(own_live_core, base_pieces, base_decoded).0
+}
+
+fn pieces_fingerprint(pieces: &[(u32, u32)]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &(item, var) in pieces {
+        for b in item.to_le_bytes().into_iter().chain(var.to_le_bytes()) {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    }
+    h.max(1)
+}
+
+/// Replaces fallback/unvalidated `var_hash` entries in `core` with exact RAGE9-native variation
+/// hashes from the character's stock `look_pieces()` whenever the item hash matches.
+fn apply_stock_var_hashes(core: &mut [(u32, (u32, u32))], stock_pieces: &[(u32, u32)]) {
+    for (_, (item, var)) in core.iter_mut() {
+        if let Some(&(_, sv)) = stock_pieces.iter().find(|&&(ih, _)| ih == *item) {
+            *var = sv;
+        }
+    }
+}
+
+/// Extracts composer-native core body pairs from stock `look_pieces()`, filtering out removable
+/// store clothes and dropping raw `mp_data` internal drawable sub-assets that RAGE9's composer
+/// `(c.add)` rejects. Falls back to `live_core` with stock `var_hash` sync when `stock_pieces` is empty.
+fn extract_composer_native_core(
+    stock_pieces: &[(u32, u32)],
+    live_core: &[(u32, (u32, u32))],
+    live_all: &[(u32, u32)],
+) -> Vec<(u32, (u32, u32))> {
+    if !stock_pieces.is_empty() {
+        let live_clothes: Vec<u32> = live_all
+            .iter()
+            .filter(|&&(ih, _)| !live_core.iter().any(|&(_, (ch, _))| ch == ih))
+            .map(|&(ih, _)| ih)
+            .collect();
+        let mut from_stock: Vec<(u32, (u32, u32))> = Vec::with_capacity(stock_pieces.len());
+        for &(ih, vh) in stock_pieces {
+            if from_stock.iter().any(|&(_, (eh, _))| eh == ih) {
+                continue;
+            }
+            if let Some(&(cat, _)) = live_core.iter().find(|&&(_, (ch, _))| ch == ih) {
+                from_stock.push((cat, (ih, vh)));
+                continue;
+            }
+            if live_clothes.contains(&ih) {
+                continue;
+            }
+            let wi_opt = crate::names::lookup_wardrobe_item(ih);
+            if wi_opt.as_ref().is_some_and(|wi| !wi.grooming) {
+                continue;
+            }
+            let cat = wi_opt.map(|wi| wi.cat_hash).unwrap_or(0);
+            from_stock.push((cat, (ih, vh)));
+        }
+        if from_stock.len() >= 4 {
+            return from_stock;
+        }
+    }
+    let mut out = live_core.to_vec();
+    apply_stock_var_hashes(&mut out, stock_pieces);
+    out
+}
+
+/// Verified GTA VI 1.0.2.1 base MetaPed variation hash (`WD_BASE` in Modmee `wear.inc:91`).
+const METAPED_DEFAULT_VAR: u32 = 0x44e2_1c90;
+/// Corrupted noise layer item hash documented in Modmee `plugin.cpp:197` (`SRC_NOISE_LAYER`).
+const SRC_NOISE_LAYER: u32 = 0xbdee_046e;
+
+/// Anti-nude safety guard: when non-core clothing items were requested after `merged[..check_core]`,
+/// guarantees at least one non-core clothing item actually survived inside `entry_pairs`.
+fn composer_preserved_clothes(
+    entry_pairs: &[(u32, u32)],
+    merged: &[(u32, u32)],
+    check_core: usize,
+) -> bool {
+    if check_core >= merged.len() {
+        return true;
+    }
+    let core_slice = &merged[..check_core];
+    let non_core: Vec<u32> = merged[check_core..]
+        .iter()
+        .map(|&(ih, _)| ih)
+        .filter(|ih| !core_slice.iter().any(|&(cih, _)| cih == *ih))
+        .collect();
+    if non_core.is_empty() {
+        return true;
+    }
+    non_core
+        .iter()
+        .any(|ih| entry_pairs.iter().any(|&(eh, _)| eh == *ih))
+}
+
+/// Hard safety gate before calling `(c.make)` and `dress_player()`: verifies that RAGE9's composer
+/// actually accepted enough items (and enough prepended core body items when healing) so the
+/// 0-piece handle `0xa9b35519:0xb138004a` can NEVER turn a protagonist invisible.
+fn composer_accept_result_valid(
+    entry_count: usize,
+    requested: usize,
+    prepend_core_count: usize,
+    core_in_entry: usize,
+) -> bool {
+    if requested == 0 || entry_count < 3.min(requested) {
+        return false;
+    }
+    if prepend_core_count > 0 {
+        core_in_entry >= 3.min(prepend_core_count) && entry_count >= 6.min(requested)
+    } else {
+        entry_count * 2 >= requested
+    }
+}
+
+/// Hard safety gate before calling `(c.make)` and `dress_player()`: rejects empty or mostly
+/// rejected composed outfit states so RAGE9's 0-piece handle `0xa9b35519:0xb138004a` can NEVER
+/// turn a protagonist invisible.
+#[cfg_attr(not(test), allow(dead_code))]
+fn composer_accept_count_valid(accepted: usize, requested: usize) -> bool {
+    composer_accept_result_valid(accepted, requested, 0, 0)
+}
+
+/// Maximum live composer states retained in `Lead::healed_states` so back-to-back wardrobe
+/// preview items never release the outfit handle currently worn by the showcase ped.
+const MAX_HEALED_STATES: usize = 8;
+
+/// Removes and returns the oldest composer state handle when `states` has reached `max_states`.
+fn evict_oldest_state_if_full(states: &mut Vec<u32>, max_states: usize) -> Option<u32> {
+    if max_states == 0 || states.is_empty() || states.len() < max_states {
+        return None;
+    }
+    Some(states.remove(0))
+}
+
+/// Returns `true` when an async healed outfit is already streaming for the exact same live
+/// bodiless piece fingerprint, so the tick does not spam duplicate composer requests.
+fn should_skip_pending_recompose(pending_fp: Option<u32>, current_fp: u32) -> bool {
+    current_fp != 0 && pending_fp == Some(current_fp)
+}
+
+/// Builds a healed composed piece list (returning `(merged, core_added_len)`) when in-game
+/// clothing stores or outfits accidentally inject native lead body items (`LUCIA_BODY` on P0 /
+/// `JASON_BODY` on P1) or drop core body meshes on a swapped character:
+/// - prepends all kept swapped character core body pieces (normalizing `0` variation hashes to
+///   `METAPED_DEFAULT_VAR` and inheriting non-zero `base_var` when the item is already present),
+/// - strips `SRC_NOISE_LAYER` (`0xbdee_046e`), native lead body hashes, and foreign core-body slots,
+/// - avoids false collisions on `core_cat == 0`,
+/// - returns exact `core_added_len` so `composer_accept_result_valid` and
+///   `composer_preserved_clothes` measure the real prepended core slice.
+fn build_healed_swapped_custom_pieces_with_core_len(
+    lead_idx: usize,
+    swapped_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+    incoming_had_native_body: bool,
+) -> (Vec<(u32, u32)>, usize) {
+    let own_body = own_body_hashes_for_lead(lead_idx);
+    let has_full_head_mask = base_decoded.iter().any(|&(c, _)| {
+        matches!(
+            c,
+            Some(crate::wardrobe::CAT_MASKS | 0x05e4_7ca6 | 0x119f_1244 | 0xb8f8_d0ae)
+        )
+    });
+    let mut merged = Vec::with_capacity(swapped_core.len() + base_pieces.len());
+    for &(core_cat, pair) in swapped_core {
+        if pair.0 == SRC_NOISE_LAYER || merged.iter().any(|&(eh, _)| eh == pair.0) {
+            continue;
+        }
+        if core_cat == crate::wardrobe::CAT_HAIR {
+            if has_full_head_mask {
+                continue;
+            }
+            let has_other_swapped_hair = !incoming_had_native_body
+                && base_pieces
+                    .iter()
+                    .zip(base_decoded.iter())
+                    .any(|(&(item, _), &(c, _))| {
+                        item != pair.0
+                            && c == Some(crate::wardrobe::CAT_HAIR)
+                            && !own_body.contains(&item)
+                    });
+            if has_other_swapped_hair {
+                continue;
+            }
+        } else if core_cat != 0
+            && is_wearable_or_grooming_cat(core_cat)
+            && base_pieces
+                .iter()
+                .zip(base_decoded.iter())
+                .any(|(&(item, _), &(c, _))| {
+                    item != pair.0 && c == Some(core_cat) && !own_body.contains(&item)
+                })
+        {
+            continue;
+        }
+        let base_var = base_pieces
+            .iter()
+            .find(|&&(item, _)| item == pair.0)
+            .map(|&(_, v)| v)
+            .unwrap_or(0);
+        let var = if base_var != 0 {
+            base_var
+        } else if pair.1 != 0 {
+            pair.1
+        } else {
+            METAPED_DEFAULT_VAR
+        };
+        merged.push((pair.0, var));
+    }
+    let core_added_len = merged.len();
+    let core_has_hair = swapped_core
+        .iter()
+        .any(|&(c, _)| c == crate::wardrobe::CAT_HAIR);
+    for (idx, &(item, raw_var)) in base_pieces.iter().enumerate() {
+        if item == SRC_NOISE_LAYER || merged.iter().any(|&(eh, _)| eh == item) {
+            continue;
+        }
+        if own_body.contains(&item) && !swapped_core.iter().any(|&(_, pair)| pair.0 == item) {
+            continue;
+        }
+        let cat_opt = base_decoded.get(idx).and_then(|d| d.0);
+        if incoming_had_native_body
+            && core_has_hair
+            && cat_opt == Some(crate::wardrobe::CAT_HAIR)
+            && !swapped_core.iter().any(|&(_, pair)| pair.0 == item)
+        {
+            continue;
+        }
+        if cat_opt.is_some_and(is_core_body_cat)
+            && !swapped_core.is_empty()
+            && !swapped_core.iter().any(|&(_, pair)| pair.0 == item)
+        {
+            continue;
+        }
+        if !should_keep_store_base_piece(item, cat_opt) {
+            continue;
+        }
+        let var = if raw_var != 0 {
+            raw_var
+        } else {
+            METAPED_DEFAULT_VAR
+        };
+        merged.push((item, var));
+    }
+    (merged, core_added_len)
+}
+
+/// Builds a healed composed piece list when in-game clothing stores or outfits accidentally inject
+/// native lead body items (`LUCIA_BODY` on P0 / `JASON_BODY` on P1) onto a swapped character.
+#[cfg_attr(not(test), allow(dead_code))]
+fn build_healed_swapped_custom_pieces_for_lead(
+    lead_idx: usize,
+    swapped_core: &[(u32, (u32, u32))],
+    base_pieces: &[(u32, u32)],
+    base_decoded: &[(Option<u32>, u32)],
+    incoming_had_native_body: bool,
+) -> Vec<(u32, u32)> {
+    build_healed_swapped_custom_pieces_with_core_len(
+        lead_idx,
+        swapped_core,
+        base_pieces,
+        base_decoded,
+        incoming_had_native_body,
+    )
+    .0
+}
+
+#[cfg(test)]
 fn build_healed_swapped_custom_pieces(
     swapped_core: &[(u32, (u32, u32))],
     base_pieces: &[(u32, u32)],
     base_decoded: &[(Option<u32>, u32)],
 ) -> Vec<(u32, u32)> {
-    let mut merged = Vec::with_capacity(swapped_core.len() + base_pieces.len());
-    for &(core_cat, pair) in swapped_core {
-        let already = base_pieces
-            .iter()
-            .zip(base_decoded.iter())
-            .any(|(&(item, _), &(c, _))| {
-                item == pair.0 || (c == Some(core_cat) && !LUCIA_BODY.contains(&item))
-            });
-        if !already && !merged.contains(&pair) {
-            merged.push(pair);
-        }
-    }
-    for (idx, &p) in base_pieces.iter().enumerate() {
-        if LUCIA_BODY.contains(&p.0) {
-            continue;
-        }
-        let cat_opt = base_decoded.get(idx).and_then(|d| d.0);
-        if cat_opt.is_some_and(is_core_body_cat)
-            && !swapped_core.is_empty()
-            && !swapped_core.iter().any(|&(_, pair)| pair.0 == p.0)
-        {
-            continue;
-        }
-        if !merged.contains(&p) {
-            merged.push(p);
-        }
-    }
-    merged
+    build_healed_swapped_custom_pieces_for_lead(0, swapped_core, base_pieces, base_decoded, true)
 }
 
 #[cfg(test)]
@@ -843,7 +1437,16 @@ fn should_allow_composed_outfit(
     held: usize,
     worn_total: usize,
 ) -> bool {
-    should_allow_composed_outfit_ex(mode, false, pieces_available, is_lucias_body, held, worn_total)
+    should_allow_composed_outfit_ex(
+        mode,
+        false,
+        true,
+        pieces_available,
+        is_lucias_body,
+        held,
+        worn_total,
+        0,
+    )
 }
 
 /// Pure decision for whether a cold save-load composed (`kind == 3`) outfit on an unswapped
@@ -982,6 +1585,16 @@ fn collect_missing_core_pieces_by_cat_ex(
     let incoming_has_bodyhead = incoming.iter().any(|&(c, _)| c == Some(CORE_BODYHEAD_CAT));
     let own_body = own_body_hashes_for_lead(lead_idx);
     let other_body = other_body_hashes_for_lead(lead_idx);
+    let has_native_bodyhead = incoming
+        .iter()
+        .any(|&(c, item)| c == Some(CORE_BODYHEAD_CAT) && !other_body.contains(&item));
+    if !strict_own_body
+        && !incoming.iter().any(|(c, _)| c.is_some())
+        && incoming.iter().any(|&(_, item)| own_body.contains(&item))
+        && !incoming.iter().any(|&(_, item)| other_body.contains(&item))
+    {
+        return Vec::new();
+    }
     let mut missing = Vec::new();
     for &(core_cat, pair) in own_core {
         if core_cat == crate::wardrobe::CAT_HAIR {
@@ -999,6 +1612,13 @@ fn collect_missing_core_pieces_by_cat_ex(
             continue;
         }
         if !strict_own_body && !is_core_body_cat(core_cat) {
+            continue;
+        }
+        if !strict_own_body
+            && has_native_bodyhead
+            && incoming.len() >= 2
+            && matches!(core_cat, CORE_BODYUPPERS_CAT | CORE_BODYLOWERS_CAT)
+        {
             continue;
         }
         let present = if is_core_body_cat(core_cat) {
@@ -1641,13 +2261,17 @@ pub fn set_character(lead: usize, index: usize) -> &'static str {
     let _held = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let r = roster(l);
     let clamped = index.min(r.len() - 1);
+    let prev_def_look = default_look_for_id(r[character_index(l)].id);
     let def_look = default_look_for_id(r[clamped].id);
     CHARACTER[l].store(clamped, Relaxed);
     LOOK[l].store(def_look, Relaxed);
     CUSTOM_DRESSED[l].store(false, Release);
+    SAVE_LOAD_BODILESS_GUARD[l].store(false, Release);
     if def_look > 0 {
         // Keep pinned fursuit / costume looks locked so in-game save outfits never override them.
         WARDROBE[l].store(0, Relaxed);
+    } else if prev_def_look > 0 && WARDROBE[l].load(Relaxed) == 0 {
+        WARDROBE[l].store(if l == 0 { 2 } else { 1 }, Relaxed);
     }
     if r[clamped].key != 0 {
         SWAPPED[l].store(true, Relaxed);
@@ -1680,12 +2304,16 @@ pub fn cycle_character(lead: usize, delta: i32) -> &'static str {
     } else {
         (cur as i32 + step).rem_euclid(q as i32) as usize
     };
+    let prev_def_look = default_look_for_id(r[cur].id);
     let def_look = default_look_for_id(r[next].id);
     CHARACTER[l].store(next, Relaxed);
     LOOK[l].store(def_look, Relaxed);
     CUSTOM_DRESSED[l].store(false, Release);
+    SAVE_LOAD_BODILESS_GUARD[l].store(false, Release);
     if def_look > 0 {
         WARDROBE[l].store(0, Relaxed);
+    } else if prev_def_look > 0 && WARDROBE[l].load(Relaxed) == 0 {
+        WARDROBE[l].store(if l == 0 { 2 } else { 1 }, Relaxed);
     }
     if r[next].key != 0 {
         SWAPPED[l].store(true, Relaxed);
@@ -1720,8 +2348,7 @@ pub fn cycle_look(lead: usize, delta: i32) -> Option<(usize, usize)> {
     let next = (look(l) as i32 + step).rem_euclid(total as i32) as usize;
     LOOK[l].store(next, Relaxed);
     CUSTOM_DRESSED[l].store(false, Release);
-    // Keeping a picked outfit switches that lead's wardrobe OFF so the game doesn't overwrite it.
-    WARDROBE[l].store(0, Relaxed);
+    SAVE_LOAD_BODILESS_GUARD[l].store(false, Release);
     FORCE_REAPPLY[l].store(true, Relaxed);
     mark_ui_edited();
     save_locked();
@@ -1808,6 +2435,18 @@ pub fn reset_both_to_default() {
     WARDROBE[1].store(1, Relaxed);
     CUSTOM_DRESSED[0].store(false, Release);
     CUSTOM_DRESSED[1].store(false, Release);
+    PENDING_SWAPPED_BODY_CHECK_AT_MS[0].store(0, Release);
+    PENDING_SWAPPED_BODY_CHECK_AT_MS[1].store(0, Release);
+    PENDING_SWAPPED_BODY_RECHECK_AT_MS[0].store(0, Release);
+    PENDING_SWAPPED_BODY_RECHECK_AT_MS[1].store(0, Release);
+    PENDING_OWN_BODY_CHECK_AT_MS[0].store(0, Release);
+    PENDING_OWN_BODY_CHECK_AT_MS[1].store(0, Release);
+    PENDING_OWN_BODY_RECHECK_AT_MS[0].store(0, Release);
+    PENDING_OWN_BODY_RECHECK_AT_MS[1].store(0, Release);
+    LAST_LIVE_BODY_HEAL_MS[0].store(0, Release);
+    LAST_LIVE_BODY_HEAL_MS[1].store(0, Release);
+    LAST_HEALED_FP[0].store(0, Release);
+    LAST_HEALED_FP[1].store(0, Release);
     M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
     PLACES.store(false, Relaxed);
     PERSIST_SWAP.store(false, Relaxed);
@@ -1837,6 +2476,18 @@ pub fn force_repair_protagonist_bodies() {
     WARDROBE[1].store(1, Relaxed);
     CUSTOM_DRESSED[0].store(false, Release);
     CUSTOM_DRESSED[1].store(false, Release);
+    PENDING_SWAPPED_BODY_CHECK_AT_MS[0].store(0, Release);
+    PENDING_SWAPPED_BODY_CHECK_AT_MS[1].store(0, Release);
+    PENDING_SWAPPED_BODY_RECHECK_AT_MS[0].store(0, Release);
+    PENDING_SWAPPED_BODY_RECHECK_AT_MS[1].store(0, Release);
+    PENDING_OWN_BODY_CHECK_AT_MS[0].store(0, Release);
+    PENDING_OWN_BODY_CHECK_AT_MS[1].store(0, Release);
+    PENDING_OWN_BODY_RECHECK_AT_MS[0].store(0, Release);
+    PENDING_OWN_BODY_RECHECK_AT_MS[1].store(0, Release);
+    LAST_LIVE_BODY_HEAL_MS[0].store(0, Release);
+    LAST_LIVE_BODY_HEAL_MS[1].store(0, Release);
+    LAST_HEALED_FP[0].store(0, Release);
+    LAST_HEALED_FP[1].store(0, Release);
     M0_WARDROBE_BYPASS_UNTIL_MS.store(0, Release);
     PLACES.store(false, Relaxed);
     PERSIST_SWAP.store(false, Relaxed);
@@ -2657,6 +3308,7 @@ mod win_impl {
         entry_of: unsafe extern "C" fn(u32) -> u64,
         recompute: unsafe extern "C" fn(u64),
         make: unsafe extern "C" fn(*mut u8, u64, u8, *const u8, *const u8, *const u8),
+        request: unsafe extern "C" fn(u32, i32, *const u8, *const u8) -> u8,
         lock: unsafe extern "C" fn(usize),
         unlock: unsafe extern "C" fn(usize),
         the_lock: usize,
@@ -2672,6 +3324,7 @@ mod win_impl {
                 entry_of: std::mem::transmute(at(0x0277_2490)),
                 recompute: std::mem::transmute(at(0x0277_43b0)),
                 make: std::mem::transmute(at(0x007a_0e80)),
+                request: std::mem::transmute(at(0x0279_93d0)),
                 lock: std::mem::transmute(at(0x0000_4b40)),
                 unlock: std::mem::transmute(at(0x04d9_dab0)),
                 the_lock: at(0x0789_5ab8),
@@ -2686,6 +3339,22 @@ mod win_impl {
         out_id: u32,
         out_filed: u32,
         out_slot: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct PendingHealedDress {
+        slot: usize,
+        in_id: u32,
+        in_filed: u32,
+        raw_fp: u32,
+        ped_hint: u64,
+        what: &'static str,
+        was_swapped: bool,
+        created_at_ms: u64,
+        ticks_elapsed: u32,
+        ticks_left: u32,
+        retry_wait: u8,
+        files_asked: bool,
     }
 
     struct Lead {
@@ -2721,13 +3390,19 @@ mod win_impl {
         skin_made: AtomicBool,
         skin_stale: AtomicBool,
         skin_retry: AtomicUsize,
-        /// Dedicated composer state for in-place head/body & cutscene-headgear healing on unswapped leads.
-        healed_state: AtomicUsize,
+        /// Ring buffer of live composer states for in-place head/body & cutscene-headgear healing
+        /// so back-to-back wardrobe previews never free the outfit currently on the showcase ped.
+        healed_states: Mutex<Vec<u32>>,
         healed_stale: AtomicBool,
         healed_cache: Mutex<Vec<HealedLookCache>>,
+        pending_heal: Mutex<Option<PendingHealedDress>>,
         own_stream_loaded: AtomicBool,
         own_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
+        own_live_core: Mutex<Vec<(u32, (u32, u32))>>,
+        own_dressed_at_ms: AtomicU64,
         swapped_core_cache: Mutex<Option<(usize, Vec<(u32, (u32, u32))>)>>,
+        swapped_live_snapshot_look: AtomicUsize,
+        swapped_dressed_at_ms: AtomicU64,
         protected_headgear: Mutex<Vec<(u32, u32, u32)>>,
         seen: Mutex<Option<(u64, usize, bool)>>,
     }
@@ -2759,12 +3434,17 @@ mod win_impl {
                 skin_made: AtomicBool::new(false),
                 skin_stale: AtomicBool::new(false),
                 skin_retry: AtomicUsize::new(0),
-                healed_state: AtomicUsize::new(0),
+                healed_states: Mutex::new(Vec::new()),
                 healed_stale: AtomicBool::new(false),
                 healed_cache: Mutex::new(Vec::new()),
+                pending_heal: Mutex::new(None),
                 own_stream_loaded: AtomicBool::new(false),
                 own_core_cache: Mutex::new(None),
+                own_live_core: Mutex::new(Vec::new()),
+                own_dressed_at_ms: AtomicU64::new(0),
                 swapped_core_cache: Mutex::new(None),
+                swapped_live_snapshot_look: AtomicUsize::new(0),
+                swapped_dressed_at_ms: AtomicU64::new(0),
                 protected_headgear: Mutex::new(Vec::new()),
                 seen: Mutex::new(None),
             }
@@ -2812,15 +3492,15 @@ mod win_impl {
         if let Ok(mut hc) = lead.healed_cache.lock() {
             hc.clear();
         }
-        if let Ok(mut sc) = lead.swapped_core_cache.lock() {
-            *sc = None;
-        }
     }
 
     pub fn invalidate_unswapped_headgear_cats(cats: &[u32]) {
         for lead in &LEAD_STATE {
             if let Ok(mut hc) = lead.healed_cache.lock() {
                 hc.clear();
+            }
+            if let Ok(mut ph) = lead.pending_heal.lock() {
+                *ph = None;
             }
             if let Ok(mut hg) = lead.protected_headgear.lock() {
                 if cats.is_empty() {
@@ -2903,7 +3583,7 @@ mod win_impl {
             .unwrap_or_default()
     }
 
-    pub fn record_cutscene_mask_saved_restore() {
+pub fn record_cutscene_mask_saved_restore() {
         let n = CUTSCENE_MASKS_SAVED.fetch_add(1, Relaxed) + 1;
         if n <= 8 || n % 100 == 0 {
             log_line(&format!(
@@ -2944,7 +3624,8 @@ mod win_impl {
         }
         type LookupItem = unsafe extern "system" fn(u8, u32) -> u64;
         let f: LookupItem = unsafe { std::mem::transmute(at(LOOKUP_ITEM)) };
-        for probe_mp in [mp_type, 1u8.saturating_sub(mp_type)] {
+        let probes = if mp_type == 0 { [0u8, 1u8] } else { [0u8, mp_type] };
+        for probe_mp in probes {
             let def = unsafe { f(probe_mp, item_hash) } as usize;
             if def >= 0x1_0000
                 && let Some(cat) = mem_u32(def + ITEM_DEF_CAT_OFF)
@@ -3277,6 +3958,37 @@ mod win_impl {
         main != 0 && unsafe { GetCurrentThreadId() } == main
     }
 
+    fn is_look_record_alive(look_ptr: usize) -> bool {
+        if look_ptr < 0x1_0000 || BASE.load(Relaxed) == 0 || !is_main_thread() {
+            return false;
+        }
+        let mut call_look = Sixteen([0u8; 16]);
+        if !mem_bytes(look_ptr, &mut call_look.0[..12]) {
+            return false;
+        }
+        let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+        let record = unsafe { record_of_fn(call_look.0.as_ptr()) } as usize;
+        record >= 0x1_0000 && mem_u64(record + 0x3d8).is_some()
+    }
+
+    fn look_ready_lod(look_ptr: usize) -> Option<(u8, u8)> {
+        if look_ptr < 0x1_0000 || BASE.load(Relaxed) == 0 || !is_main_thread() {
+            return None;
+        }
+        let mut call_look = Sixteen([0u8; 16]);
+        if !mem_bytes(look_ptr, &mut call_look.0[..12]) {
+            return None;
+        }
+        let record_of_fn: OutfitRecordOf = unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+        let record = unsafe { record_of_fn(call_look.0.as_ptr()) } as usize;
+        if record < 0x1_0000 || mem_u64(record + 0x3d8).is_none() {
+            return None;
+        }
+        let lod_flags = mem_u8(record + OUTFIT_RECORD_LOD_OFF).unwrap_or(0);
+        let valid_lod = crate::hook::adjust_appearance_lod_mask(call_look.0[10], lod_flags)?;
+        Some((valid_lod, lod_flags))
+    }
+
     /// Cleanly destroys a `Box<StreamReq24>` via RAGE9's `stream_req_dtor` (`0x05da07d0`),
     /// releasing its streaming refcounts so swapping 50+ characters never saturates RAGE9's pool!
     fn release_stream_req(req_opt: &mut Option<Box<StreamReq24>>) {
@@ -3367,6 +4079,12 @@ mod win_impl {
         }
         let mut key12 = [0u8; 12];
         if !mem_bytes(look, &mut key12) {
+            return false;
+        }
+        // Never invoke stock RPF loader `LOAD_LOOK` (`0x05ba_fa20`) on dynamically composed
+        // `c.request` handles (`kind == 3`): `c.request` already streams them, and `LOAD_LOOK`
+        // asserts (`0x80000003` at `larp-image+0x9d9c1f`) when given a composed handle!
+        if (key12[8] & 0x0f) == 3 {
             return false;
         }
         let id = u32::from_le_bytes([key12[0], key12[1], key12[2], key12[3]]);
@@ -3718,8 +4436,8 @@ mod win_impl {
             let look_ptr = alloc_immutable_look_slot(&b12);
             if skin.is_none() {
                 let _ = ask_files_boot(self.number.load(Acquire) as u32, look_ptr);
-                self.note_pieces(look_ptr);
             }
+            self.note_pieces(look_ptr);
             self.skin_worn.store(skin.is_some(), Release);
             self.skin_retry.store(0, Relaxed);
             self.filed.store(filed as usize, Release);
@@ -3730,6 +4448,7 @@ mod win_impl {
             self.look.store(look_ptr, Release);
             self.status.store(READY, Release);
             self.other.store(key, Release);
+            let _ = self.swapped_core_pieces();
             log_line(&format!(
                 "{} wears (boot): {who} (model {}, look {index}/{count}{})",
                 self.name,
@@ -3881,9 +4600,18 @@ mod win_impl {
                             if let Ok(mut hc) = self.healed_cache.lock() {
                                 hc.clear();
                             }
+                            if let Ok(mut ph) = self.pending_heal.lock() {
+                                *ph = None;
+                            }
                             if let Ok(mut sc) = self.swapped_core_cache.lock() {
                                 *sc = None;
                             }
+                            if let Ok(mut oc_live) = self.own_live_core.lock() {
+                                oc_live.clear();
+                            }
+                            self.own_dressed_at_ms.store(now_ms().max(1), Release);
+                            LAST_HEALED_FP[self.index].store(0, Release);
+                            self.swapped_live_snapshot_look.store(0, Release);
                             crate::invalidate_live_outfits_cache();
                         }
                         if let Ok(mut st) = self.stream.lock() {
@@ -3937,9 +4665,7 @@ mod win_impl {
                             is_skin = true;
                         }
                         let new_slot = alloc_immutable_look_slot(&final12);
-                        if !is_skin {
-                            self.note_pieces(new_slot);
-                        }
+                        self.note_pieces(new_slot);
                         pend.resolved_slot = new_slot;
                         pend.resolved_is_skin = is_skin;
 
@@ -3952,9 +4678,21 @@ mod win_impl {
                         self.other_record.store(pend.other_record, Release);
                         self.stand_in_asked.store(false, Relaxed);
                         self.loaded.store(true, Relaxed);
+                        self.swapped_live_snapshot_look.store(0, Release);
+                        self.swapped_dressed_at_ms.store(0, Release);
+                        if let Ok(mut hc) = self.healed_cache.lock() {
+                            hc.clear();
+                        }
+                        if let Ok(mut ph) = self.pending_heal.lock() {
+                            *ph = None;
+                        }
+                        if let Ok(mut sc) = self.swapped_core_cache.lock() {
+                            *sc = None;
+                        }
                         self.look.store(new_slot, Release);
                         self.status.store(READY, Release);
                         self.other.store(pend.key, Release);
+                        let _ = self.swapped_core_pieces();
                     }
 
                     reset_repeat_guard();
@@ -3965,6 +4703,11 @@ mod win_impl {
                     // force-dress mid-stream mission/AnimScene world peds (their looks are routed
                     // safely through RAGE9's own `outfit_entered`/`build_entered` hooks!).
                     let taken = self.dress_player(pend.resolved_slot, what, false);
+                    if taken {
+                        self.swapped_dressed_at_ms.store(now_ms().max(1), Release);
+                        LAST_HEALED_FP[self.index].store(0, Release);
+                        SAVE_LOAD_BODILESS_GUARD[self.index].store(false, Release);
+                    }
                     if taken || is_skin || pend.ticks_left <= 1 {
                         self.skin_retry.store(if is_skin && !taken { 60 } else { 0 }, Relaxed);
                         LAST_LIVE_APPLY_MS.store(now_ms().max(1), Relaxed);
@@ -4027,23 +4770,9 @@ mod win_impl {
             false
         }
 
-        fn dress_player(&self, look_ptr: usize, what: &str, include_world_peds: bool) -> bool {
-            if !is_main_thread() || look_ptr < 0x1_0000 {
+        fn dress_ped_list(&self, targets: &[u64], look_ptr: usize, what: &str) -> bool {
+            if !is_main_thread() || look_ptr < 0x1_0000 || targets.is_empty() {
                 return false;
-            }
-            let record_u64 = self.record.load(Acquire) as u64;
-            let targets = if include_world_peds {
-                find_live_lead_peds(record_u64)
-            } else {
-                let player = local_player();
-                if player >= 0x1_0000 && mem_u64(player as usize + 0x20) == Some(record_u64) {
-                    vec![player]
-                } else {
-                    Vec::new()
-                }
-            };
-            if targets.is_empty() {
-                return true;
             }
             let mut call_look = Sixteen([0u8; 16]);
             if !mem_bytes(look_ptr, &mut call_look.0[..12]) {
@@ -4074,7 +4803,10 @@ mod win_impl {
             let player = local_player();
             let mut all_taken = true;
             let mut world_hits = 0usize;
-            for ped in targets {
+            for &ped in targets {
+                if ped < 0x1_0000 {
+                    continue;
+                }
                 if ped != player {
                     world_hits += 1;
                 }
@@ -4101,6 +4833,27 @@ mod win_impl {
                 if all_taken { "taken" } else { "deferred" }
             ));
             all_taken
+        }
+
+        fn dress_player(&self, look_ptr: usize, what: &str, include_world_peds: bool) -> bool {
+            if !is_main_thread() || look_ptr < 0x1_0000 {
+                return false;
+            }
+            let record_u64 = self.record.load(Acquire) as u64;
+            let targets = if include_world_peds {
+                find_live_lead_peds(record_u64)
+            } else {
+                let player = local_player();
+                if player >= 0x1_0000 && mem_u64(player as usize + 0x20) == Some(record_u64) {
+                    vec![player]
+                } else {
+                    Vec::new()
+                }
+            };
+            if targets.is_empty() {
+                return true;
+            }
+            self.dress_ped_list(&targets, look_ptr, what)
         }
 
         fn is_own_look_resident(&self, own: usize) -> bool {
@@ -4134,6 +4887,13 @@ mod win_impl {
             self.filed.store(0, Release);
             self.look.store(0, Release);
             self.status.store(NOT_YET, Release);
+            self.swapped_dressed_at_ms.store(0, Release);
+            PENDING_SWAPPED_BODY_CHECK_AT_MS[self.index].store(0, Release);
+            PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+            PENDING_OWN_BODY_CHECK_AT_MS[self.index].store(0, Release);
+            PENDING_OWN_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+            LAST_LIVE_BODY_HEAL_MS[self.index].store(0, Release);
+            LAST_HEALED_FP[self.index].store(0, Release);
             reset_repeat_guard();
             // Keep an already-running `StreamReq24` revert alive so rapid repeated Reset All Mods
             // clicks don't abort in-flight `own_look` asset streaming mid-load!
@@ -4160,9 +4920,17 @@ mod win_impl {
                 if let Ok(mut hc) = self.healed_cache.lock() {
                     hc.clear();
                 }
+                if let Ok(mut ph) = self.pending_heal.lock() {
+                    *ph = None;
+                }
                 if let Ok(mut sc) = self.swapped_core_cache.lock() {
                     *sc = None;
                 }
+                if let Ok(mut oc_live) = self.own_live_core.lock() {
+                    oc_live.clear();
+                }
+                self.own_dressed_at_ms.store(now_ms().max(1), Release);
+                self.swapped_live_snapshot_look.store(0, Release);
                 if let Ok(mut hg) = self.protected_headgear.lock() {
                     hg.clear();
                 }
@@ -4202,7 +4970,10 @@ mod win_impl {
         }
 
         fn files_this_session(&self, look_ptr: u64) {
-            if self.loaded.swap(true, Relaxed) || look_ptr == 0 {
+            if look_ptr == 0 || mem_u8(look_ptr as usize + 8).is_some_and(|k| (k & 0x0f) == 3) {
+                return;
+            }
+            if self.loaded.swap(true, Relaxed) {
                 return;
             }
             let files = if look_ptr as usize == self.look.load(Acquire) {
@@ -4281,6 +5052,155 @@ mod win_impl {
             )
         }
 
+        fn refresh_own_snapshot_from_live_ped(&self) {
+            if !is_main_thread() || self.is_ready_to_wear() {
+                return;
+            }
+            if SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire) || swapped(self.index) {
+                return;
+            }
+            let dressed_at = self.own_dressed_at_ms.load(Acquire);
+            if dressed_at != 0 && now_ms().saturating_sub(dressed_at) < 300 {
+                return;
+            }
+            if self
+                .own_live_core
+                .lock()
+                .is_ok_and(|g| g.len() >= 4)
+            {
+                return;
+            }
+            let ped = local_player();
+            if ped < 0x1_0000
+                || mem_u64(ped as usize + 0x20) != Some(self.record.load(Acquire) as u64)
+            {
+                return;
+            }
+            let Some((core, all_pieces)) =
+                crate::hook::read_live_ped_metaped_core_and_pieces(ped)
+            else {
+                return;
+            };
+            if core.len() < 12 {
+                return;
+            }
+            let own = self.own_look.load(Acquire) as u64;
+            let stock = if own >= 0x1_0000 {
+                look_pieces(own).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let live_core_len = core.len();
+            let stock_len = stock.len();
+            let composer_core = extract_composer_native_core(&stock, &core, &all_pieces);
+            if composer_core.len() < 4 {
+                return;
+            }
+            let core_len = composer_core.len();
+            let total_len = all_pieces.len();
+            let diag_pairs: Vec<(u32, u32)> = composer_core.iter().map(|&(_, p)| p).collect();
+            if let Ok(mut g) = self.own_live_core.lock() {
+                *g = composer_core;
+            }
+            log_line(&format!(
+                "own-core snapshot ({}): {core_len} composer-native core (live_core={live_core_len}, stock={stock_len}) / {total_len} total pieces",
+                self.name
+            ));
+            if OWN_SNAP_DIAG_COUNT.fetch_add(1, Relaxed) < 3 {
+                log_line(&format!(
+                    "own-core items ({}): [{}]",
+                    self.name,
+                    format_pairs_hex(&diag_pairs)
+                ));
+                log_line(&format!(
+                    "own-live all ({}): [{}]",
+                    self.name,
+                    format_pairs_hex(&all_pieces)
+                ));
+            }
+        }
+
+        fn refresh_swapped_snapshot_from_live_ped(&self) {
+            if !is_main_thread() || !self.is_ready_to_wear() {
+                return;
+            }
+            let look_key = self.look.load(Acquire);
+            if look_key < 0x1_0000 {
+                return;
+            }
+            if self.swapped_live_snapshot_look.load(Acquire) == look_key {
+                return;
+            }
+            let dressed_at = self.swapped_dressed_at_ms.load(Acquire);
+            if dressed_at != 0 && now_ms().saturating_sub(dressed_at) < 250 {
+                return;
+            }
+            let ped = local_player();
+            if ped < 0x1_0000
+                || mem_u64(ped as usize + 0x20) != Some(self.record.load(Acquire) as u64)
+            {
+                return;
+            }
+            let Some((mut core, mut all_pieces)) =
+                crate::hook::read_live_ped_metaped_core_and_pieces(ped)
+            else {
+                return;
+            };
+            if core.len() < 12 {
+                return;
+            }
+            let files = self.files_look() as u64;
+            let stock = if files >= 0x1_0000 {
+                look_pieces(files).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !stock.is_empty() {
+                apply_stock_var_hashes(&mut core, &stock);
+                for (ih, vh) in &mut all_pieces {
+                    if let Some(&(_, sv)) = stock.iter().find(|&&(sih, _)| sih == *ih) {
+                        *vh = sv;
+                    }
+                }
+            }
+            if character(self.index).key != self.key {
+                let own_snap = self
+                    .own_live_core
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if own_snap.len() >= 4 {
+                    if looks_like_same_core_body(&own_snap, &core) {
+                        return;
+                    }
+                } else if core
+                    .iter()
+                    .any(|&(_, (ih, _))| is_strict_native_lead_core(self.index, ih))
+                {
+                    return;
+                }
+            }
+            let live_core_len = core.len();
+            let stock_len = stock.len();
+            let composer_core = extract_composer_native_core(&stock, &core, &all_pieces);
+            if composer_core.len() < 4 {
+                return;
+            }
+            let core_len = composer_core.len();
+            let total_len = all_pieces.len();
+            if let Ok(mut g) = self.swapped_core_cache.lock() {
+                *g = Some((look_key, composer_core));
+            }
+            if let Ok(mut wp) = self.wearing_pieces.lock() {
+                *wp = all_pieces;
+            }
+            self.swapped_live_snapshot_look.store(look_key, Release);
+            log_line(&format!(
+                "swapped-core snapshot ({}): {core_len} composer-native core (live_core={live_core_len}, stock={stock_len}) / {total_len} total pieces",
+                self.name
+            ));
+        }
+
         fn swapped_core_pieces(&self) -> Vec<(u32, (u32, u32))> {
             let eff_mp = self.swapped_effective_mp_type();
             let look_now = self.look.load(Acquire) as u64;
@@ -4326,12 +5246,344 @@ mod win_impl {
         }
 
         fn sync_protected_headgear_from_pieces(&self, pieces: &[(u32, u32)]) {
-            let mp_type = if self.index == 0 { 1u8 } else { 0u8 };
+            let mp_type = if self.is_ready_to_wear() {
+                self.swapped_effective_mp_type()
+            } else if self.index == 0 {
+                1u8
+            } else {
+                0u8
+            };
             let decoded: Vec<(Option<u32>, u32)> = pieces
                 .iter()
                 .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
                 .collect();
             self.sync_protected_headgear_from_decoded(pieces, &decoded);
+        }
+
+        fn try_heal_swapped_native_body(
+            &self,
+            id: u32,
+            filed: u32,
+            pieces: &[(u32, u32)],
+            incoming_had_native_body: bool,
+            tag: &str,
+        ) -> Option<u64> {
+            if !is_main_thread() {
+                return None;
+            }
+            let swapped_core = self.swapped_core_pieces();
+            if swapped_core.is_empty() {
+                return None;
+            }
+            let eff_mp = self.swapped_effective_mp_type();
+            let decoded: Vec<(Option<u32>, u32)> = pieces
+                .iter()
+                .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
+                .collect();
+            let (merged, core_added_len) = build_healed_swapped_custom_pieces_with_core_len(
+                self.index,
+                &swapped_core,
+                pieces,
+                &decoded,
+                incoming_had_native_body,
+            );
+            let slot = self.compose_merged_look_with_cache(
+                id,
+                filed,
+                &merged,
+                tag,
+                core_added_len,
+                0,
+            )? as u64;
+            Some(slot)
+        }
+
+        fn pending_heal_raw_fp(&self) -> Option<u32> {
+            self.pending_heal
+                .try_lock()
+                .ok()
+                .and_then(|g| g.map(|p| p.raw_fp))
+        }
+
+        fn queue_or_dress_healed_look(
+            &self,
+            slot: usize,
+            in_id: u32,
+            in_filed: u32,
+            raw_fp: u32,
+            ped_hint: u64,
+            what: &'static str,
+            was_swapped: bool,
+        ) -> bool {
+            if !is_main_thread() || slot < 0x1_0000 {
+                return false;
+            }
+            let record_u64 = self.record.load(Acquire) as u64;
+            let live_peds = find_live_lead_peds(record_u64);
+            let mut targets = Vec::new();
+            if ped_hint >= 0x1_0000 && live_peds.contains(&ped_hint) {
+                targets.push(ped_hint);
+            }
+            if !live_peds.is_empty() {
+                let swapped_core = if was_swapped {
+                    self.swapped_core_pieces()
+                } else {
+                    Vec::new()
+                };
+                let own_live = if !was_swapped {
+                    self.own_live_core
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mp_type = if was_swapped {
+                    self.swapped_effective_mp_type()
+                } else if self.index == 0 {
+                    1u8
+                } else {
+                    0u8
+                };
+                for ped in live_peds {
+                    if targets.contains(&ped) {
+                        continue;
+                    }
+                    if ped_hint == 0 {
+                        targets.push(ped);
+                        continue;
+                    }
+                    if let Some((_, all_pieces)) =
+                        crate::hook::read_live_ped_metaped_core_and_pieces(ped)
+                    {
+                        let decoded: Vec<(Option<u32>, u32)> = all_pieces
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
+                            .collect();
+                        let need = if was_swapped {
+                            needs_swapped_body_heal(self.index, &swapped_core, &all_pieces, &decoded)
+                                .0
+                        } else {
+                            needs_own_live_body_heal(&own_live, &all_pieces, &decoded)
+                        };
+                        if need {
+                            targets.push(ped);
+                        }
+                    }
+                }
+            }
+            if let Some((valid_lod, rec_lod)) = look_ready_lod(slot) {
+                if targets.is_empty() {
+                    if let Ok(mut ph) = self.pending_heal.lock() {
+                        *ph = None;
+                    }
+                    return true;
+                }
+                if self.dress_ped_list(&targets, slot, what) {
+                    let cur = now_ms().max(1);
+                    LAST_LIVE_BODY_HEAL_MS[self.index].store(cur, Release);
+                    if raw_fp != 0 {
+                        LAST_HEALED_FP[self.index].store(raw_fp, Release);
+                    }
+                    if was_swapped {
+                        PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+                    } else {
+                        PENDING_OWN_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+                    }
+                    if let Ok(mut ph) = self.pending_heal.lock() {
+                        *ph = None;
+                    }
+                    let _ = (valid_lod, rec_lod);
+                    return true;
+                }
+            }
+            // Composed `c.request` handles are already queued for streaming by RAGE9's composer;
+            // never pass them to `LOAD_LOOK` (`ask_files_boot`).
+            let files_asked = true;
+            let now = now_ms().max(1);
+            if let Ok(mut ph) = self.pending_heal.lock() {
+                *ph = Some(PendingHealedDress {
+                    slot,
+                    in_id,
+                    in_filed,
+                    raw_fp,
+                    ped_hint,
+                    what,
+                    was_swapped,
+                    created_at_ms: now,
+                    ticks_elapsed: 0,
+                    ticks_left: 240,
+                    retry_wait: 0,
+                    files_asked,
+                });
+            }
+            let n = PENDING_HEAL_LOG_COUNT.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n % 50 == 0 {
+                let rec_lod_str = if let Some((_, rl)) = look_ready_lod(slot) {
+                    format!("{rl:#04x}")
+                } else {
+                    "not-ready".to_string()
+                };
+                log_line(&format!(
+                    "auto-heal streaming ({what}): {} {in_id:#010x}:{in_filed:#010x} ped={ped_hint:#x} targets={} rec_lod={rec_lod_str}",
+                    self.name,
+                    targets.len()
+                ));
+            }
+            false
+        }
+
+        fn step_pending_heal(&self) -> bool {
+            if !is_main_thread() {
+                return false;
+            }
+            let mut pend = {
+                let Ok(mut g) = self.pending_heal.try_lock() else {
+                    return false;
+                };
+                let Some(p) = g.take() else {
+                    return false;
+                };
+                p
+            };
+            if pend.was_swapped != self.is_ready_to_wear() || (pend.was_swapped && restore()) {
+                return false;
+            }
+            pend.ticks_elapsed = pend.ticks_elapsed.saturating_add(1);
+            if pend.retry_wait > 0 {
+                pend.retry_wait -= 1;
+                pend.ticks_left = pend.ticks_left.saturating_sub(1);
+                if pend.ticks_left > 0
+                    && let Ok(mut g) = self.pending_heal.lock()
+                    && g.is_none()
+                {
+                    *g = Some(pend);
+                }
+                return false;
+            }
+            if let Some((valid_lod, rec_lod)) = look_ready_lod(pend.slot) {
+                let record_u64 = self.record.load(Acquire) as u64;
+                let live_peds = find_live_lead_peds(record_u64);
+                let swapped_core = if pend.was_swapped {
+                    self.swapped_core_pieces()
+                } else {
+                    Vec::new()
+                };
+                let own_live = if !pend.was_swapped {
+                    self.own_live_core
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mp_type = if pend.was_swapped {
+                    self.swapped_effective_mp_type()
+                } else if self.index == 0 {
+                    1u8
+                } else {
+                    0u8
+                };
+                let mut targets = Vec::new();
+                for ped in &live_peds {
+                    let Some((_, all_pieces)) =
+                        crate::hook::read_live_ped_metaped_core_and_pieces(*ped)
+                    else {
+                        continue;
+                    };
+                    let decoded: Vec<(Option<u32>, u32)> = all_pieces
+                        .iter()
+                        .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
+                        .collect();
+                    let need = if pend.was_swapped {
+                        needs_swapped_body_heal(self.index, &swapped_core, &all_pieces, &decoded).0
+                    } else {
+                        needs_own_live_body_heal(&own_live, &all_pieces, &decoded)
+                    };
+                    if need {
+                        if pend.raw_fp != 0
+                            && *ped == pend.ped_hint
+                            && pieces_fingerprint(&all_pieces) != pend.raw_fp
+                        {
+                            // Player switched to a newer garment while streaming: drop stale heal!
+                            return false;
+                        }
+                        targets.push(*ped);
+                    }
+                }
+                if targets.is_empty()
+                    && pend.raw_fp == 0
+                    && pend.ped_hint != 0
+                    && live_peds.contains(&pend.ped_hint)
+                    && pend.ticks_elapsed <= 30
+                {
+                    targets.push(pend.ped_hint);
+                }
+                if targets.is_empty() {
+                    return false;
+                }
+                if self.dress_ped_list(&targets, pend.slot, pend.what) {
+                    let cur = now_ms().max(1);
+                    LAST_LIVE_BODY_HEAL_MS[self.index].store(cur, Release);
+                    if pend.raw_fp != 0 {
+                        LAST_HEALED_FP[self.index].store(pend.raw_fp, Release);
+                    }
+                    if pend.was_swapped {
+                        PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+                    } else {
+                        PENDING_OWN_BODY_RECHECK_AT_MS[self.index].store(0, Release);
+                    }
+                    log_line(&format!(
+                        "auto-heal applied ({}) after {}f ({}ms): {} ped(s), look_lod={valid_lod:#04x}, rec_lod={rec_lod:#04x}",
+                        pend.what,
+                        pend.ticks_elapsed,
+                        cur.saturating_sub(pend.created_at_ms),
+                        targets.len()
+                    ));
+                    return true;
+                }
+                if pend.ticks_left > 1 {
+                    pend.retry_wait = 4;
+                    pend.ticks_left -= 1;
+                    if let Ok(mut g) = self.pending_heal.lock()
+                        && g.is_none()
+                    {
+                        *g = Some(pend);
+                    }
+                }
+                return false;
+            }
+            if !pend.files_asked {
+                pend.files_asked = true;
+            }
+            if pend.ticks_left <= 1 {
+                let mut call_look = Sixteen([0u8; 16]);
+                let orig_lod = if mem_bytes(pend.slot, &mut call_look.0[..12]) {
+                    call_look.0[10]
+                } else {
+                    0
+                };
+                let record_of_fn: OutfitRecordOf =
+                    unsafe { std::mem::transmute(at(OUTFIT_RECORD_OF)) };
+                let rec = unsafe { record_of_fn(call_look.0.as_ptr()) } as usize;
+                let rec_lod = if rec >= 0x1_0000 {
+                    mem_u8(rec + OUTFIT_RECORD_LOD_OFF).unwrap_or(0)
+                } else {
+                    0
+                };
+                log_line(&format!(
+                    "auto-heal stream timeout ({}): {} {}f rec={rec:#x} rec_lod={rec_lod:#04x} orig_lod={orig_lod:#04x}",
+                    pend.what, self.name, pend.ticks_elapsed
+                ));
+                return false;
+            }
+            pend.ticks_left -= 1;
+            if let Ok(mut g) = self.pending_heal.lock()
+                && g.is_none()
+            {
+                *g = Some(pend);
+            }
+            false
         }
 
         fn compose_merged_look_with_cache(
@@ -4346,35 +5598,151 @@ mod win_impl {
             if !is_main_thread() || BASE.load(Relaxed) == 0 || merged.is_empty() {
                 return None;
             }
+            let stale = self.healed_stale.swap(false, Relaxed);
+            if !stale
+                && let Ok(hc) = self.healed_cache.lock()
+                && let Some(hit) = hc.iter().find(|e| e.in_id == in_id && e.in_filed == in_filed)
+                && is_look_record_alive(hit.out_slot)
+            {
+                return Some(hit.out_slot);
+            }
             let c = composer();
             let mut out = Sixteen([0; 16]);
             let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
-            let stale = self.healed_stale.swap(false, Relaxed);
             let mut made = false;
+            let mut req_ok = false;
+            let mut clothes_ok = false;
+            let mut add_ok = 0usize;
+            let mut entry_count = 0usize;
+            let mut core_in_entry = 0usize;
+            let pre_clear: Option<u32> = None;
+            let mut post_clear: Option<u32> = None;
+            let mut reused = 0u8;
+            let used_state;
+            let mut rejected: Vec<(u32, u32)> = Vec::new();
+            let mut entry_pairs: Vec<(u32, u32)> = Vec::new();
+            let check_core = prepend_len.min(merged.len());
+            if stale {
+                if let Ok(mut hc) = self.healed_cache.lock() {
+                    hc.clear();
+                }
+                if let Ok(mut ph) = self.pending_heal.lock() {
+                    *ph = None;
+                }
+            }
             unsafe {
                 (c.lock)(c.the_lock);
-                let mut state = self.healed_state.load(Relaxed) as u32;
-                if state != 0 && stale {
-                    (c.clear)(state);
-                    (c.release)(state);
-                    state = 0;
-                }
-                if state == 0 {
-                    let (mut fresh, mut reused) = (0u32, 0u8);
-                    (c.alloc)(&mut fresh, &mut reused, 1);
-                    if fresh != 0 && fresh != u32::MAX {
-                        state = fresh;
+                if stale
+                    && let Ok(mut states) = self.healed_states.lock()
+                {
+                    for old in states.drain(..) {
+                        if old != 0 {
+                            (c.clear)(old);
+                            (c.release)(old);
+                        }
                     }
-                    self.healed_state.store(state as usize, Relaxed);
                 }
-                if state != 0 {
+                let mut state = 0u32;
+                let mut fresh = 0u32;
+                (c.alloc)(&mut fresh, &mut reused, 1);
+                if fresh != 0 && fresh != u32::MAX && (fresh & 0xffff) != 0xffff {
+                    state = fresh;
                     (c.clear)(state);
+                    let entry_fresh = (c.entry_of)(state) as usize;
+                    post_clear = if entry_fresh >= 0x1_0000 {
+                        mem_u32(entry_fresh + 0x4c)
+                    } else {
+                        None
+                    };
+                    if post_clear != Some(0) {
+                        let mut dirty_pairs = Vec::new();
+                        if entry_fresh >= 0x1_0000
+                            && let (Some(dc), Some(dp)) =
+                                (post_clear, mem_u64(entry_fresh + 0x50))
+                            && dp >= 0x1_0000
+                        {
+                            for k in 0..(dc as usize).min(128) {
+                                if let (Some(ih), Some(vh)) = (
+                                    mem_u32(dp as usize + k * 8),
+                                    mem_u32(dp as usize + k * 8 + 4),
+                                ) {
+                                    dirty_pairs.push((ih, vh));
+                                }
+                            }
+                        }
+                        log_line(&format!(
+                            "composer-state DIRTY ({tag}): fresh state={state} reused={reused} post_clear={post_clear:?} dirty[{}]=[{}] — releasing & aborting",
+                            dirty_pairs.len(),
+                            format_pairs_hex(&dirty_pairs)
+                        ));
+                        (c.release)(state);
+                        state = 0;
+                    }
+                }
+                used_state = state;
+                let mut valid = false;
+                if state != 0 {
                     for piece in merged {
-                        let pair = [piece.0, piece.1];
-                        (c.add)(pair.as_ptr(), state, 0, 0);
+                        let v0 = if piece.1 != 0 {
+                            piece.1
+                        } else {
+                            METAPED_DEFAULT_VAR
+                        };
+                        let pair = [piece.0, v0];
+                        if (c.add)(pair.as_ptr(), state, 0, 0) != 0 {
+                            add_ok += 1;
+                        } else if v0 != METAPED_DEFAULT_VAR {
+                            let fallback = [piece.0, METAPED_DEFAULT_VAR];
+                            if (c.add)(fallback.as_ptr(), state, 0, 0) != 0 {
+                                add_ok += 1;
+                            } else {
+                                rejected.push((piece.0, v0));
+                            }
+                        } else {
+                            rejected.push((piece.0, v0));
+                        }
                     }
                     let entry = (c.entry_of)(state) as usize;
                     if entry >= 0x1_0000 && mem_u32(entry + 4).is_some() {
+                        entry_count = mem_u32(entry + 0x4c).unwrap_or(0) as usize;
+                        let pairs_ptr = mem_u64(entry + 0x50).unwrap_or(0) as usize;
+                        if pairs_ptr >= 0x1_0000 {
+                            let core_slice = &merged[..check_core];
+                            for k in 0..entry_count.min(128) {
+                                if let Some(eh) = mem_u32(pairs_ptr + k * 8) {
+                                    let ev = mem_u32(pairs_ptr + k * 8 + 4).unwrap_or(0);
+                                    entry_pairs.push((eh, ev));
+                                    if check_core > 0
+                                        && core_slice.iter().any(|&(cih, _)| cih == eh)
+                                    {
+                                        core_in_entry += 1;
+                                    }
+                                }
+                            }
+                        }
+                        clothes_ok = composer_preserved_clothes(&entry_pairs, merged, check_core);
+                        valid = add_ok > 0
+                            && composer_accept_result_valid(
+                                entry_count,
+                                merged.len(),
+                                check_core,
+                                core_in_entry,
+                            )
+                            && clothes_ok;
+                    }
+                }
+                if valid {
+                    (c.unlock)(c.the_lock);
+                    req_ok = (c.request)(state, 6, blocks[0].as_ptr(), blocks[1].as_ptr()) != 0;
+                    (c.lock)(c.the_lock);
+                    let entry = (c.entry_of)(state) as usize;
+                    if req_ok && entry >= 0x1_0000 {
+                        let _ = mem_bytes(entry, &mut out.0[..12]);
+                    }
+                    if (!req_ok || out.0[..8] == [0u8; 8])
+                        && entry >= 0x1_0000
+                        && mem_u32(entry + 4).is_some()
+                    {
                         ((entry + 4) as *mut u32)
                             .write_unaligned((in_filed ^ 0x5a5a_0027).max(1));
                         (c.recompute)(entry as u64);
@@ -4386,12 +5754,60 @@ mod win_impl {
                             blocks[0].as_ptr(),
                             blocks[1].as_ptr(),
                         );
-                        made = out.0[..8] != [0u8; 8];
+                    }
+                    let out_id = u32::from_le_bytes([out.0[0], out.0[1], out.0[2], out.0[3]]);
+                    let out_filed = u32::from_le_bytes([out.0[4], out.0[5], out.0[6], out.0[7]]);
+                    made = out.0[..8] != [0u8; 8]
+                        && !(out_id == 0xa9b3_5519 && out_filed == 0xb138_004a);
+                }
+                if state != 0 {
+                    if made {
+                        if let Ok(mut states) = self.healed_states.lock() {
+                            if let Some(old) = evict_oldest_state_if_full(&mut states, MAX_HEALED_STATES)
+                                && old != 0
+                            {
+                                (c.clear)(old);
+                                (c.release)(old);
+                            }
+                            states.push(state);
+                        } else {
+                            (c.clear)(state);
+                            (c.release)(state);
+                        }
+                    } else {
+                        (c.clear)(state);
+                        (c.release)(state);
                     }
                 }
                 (c.unlock)(c.the_lock);
             }
+            if HEAL_DIAG_COUNT.fetch_add(1, Relaxed) < 6 {
+                log_line(&format!(
+                    "heal-diag ({tag}): state={used_state} reused={reused} pre_clear={pre_clear:?} post_clear={post_clear:?} entry={entry_count}/{} core_in={core_in_entry}/{check_core} add_ok={add_ok} clothes_ok={clothes_ok} req_ok={req_ok}",
+                    merged.len()
+                ));
+                log_line(&format!(
+                    "heal-diag merged[{}]: [{}]",
+                    merged.len(),
+                    format_pairs_hex(merged)
+                ));
+                log_line(&format!(
+                    "heal-diag rejected[{}]: [{}]",
+                    rejected.len(),
+                    format_pairs_hex(&rejected)
+                ));
+                log_line(&format!(
+                    "heal-diag entry[{}]: [{}]",
+                    entry_pairs.len(),
+                    format_pairs_hex(&entry_pairs)
+                ));
+            }
             if !made {
+                log_line(&format!(
+                    "auto-heal ({tag}) ABORTED: {} state={used_state} post_clear={post_clear:?} accepted={entry_count}/{} (core_in={core_in_entry}/{check_core}, add_ok={add_ok}, clothes_ok={clothes_ok}, req_ok={req_ok}) — refusing invisible/nude dress",
+                    self.name,
+                    merged.len()
+                ));
                 return None;
             }
             let out_id = u32::from_le_bytes([out.0[0], out.0[1], out.0[2], out.0[3]]);
@@ -4401,7 +5817,7 @@ mod win_impl {
             let slot = alloc_immutable_look_slot(&b12);
             if let Ok(mut hc) = self.healed_cache.lock() {
                 hc.retain(|e| !(e.in_id == in_id && e.in_filed == in_filed));
-                if hc.len() >= 4 {
+                if hc.len() >= 16 {
                     hc.remove(0);
                 }
                 hc.push(HealedLookCache {
@@ -4413,8 +5829,9 @@ mod win_impl {
                 });
             }
             log_line(&format!(
-                "auto-heal ({tag}): {} {in_id:#010x}:{in_filed:#010x} (+core={prepend_len}, +head={headgear_len}) -> {out_id:#010x}:{out_filed:#010x}",
+                "auto-heal ({tag}): {} {in_id:#010x}:{in_filed:#010x} (+core={prepend_len}, +head={headgear_len}, accepted={entry_count}/{} (core_in={core_in_entry}/{check_core}, add_ok={add_ok})) -> {out_id:#010x}:{out_filed:#010x}",
                 self.name,
+                merged.len(),
             ));
             Some(slot)
         }
@@ -4458,6 +5875,10 @@ mod win_impl {
         }
 
         fn worn(&self, appearance: u64) -> Option<u64> {
+            self.worn_for_ped(0, appearance)
+        }
+
+        fn worn_for_ped(&self, ped_hint: u64, appearance: u64) -> Option<u64> {
             if appearance < 0x1_0000 {
                 return None;
             }
@@ -4470,13 +5891,37 @@ mod win_impl {
                         return None;
                     }
                     if let Some(hit) = hc.iter().find(|e| e.in_id == id && e.in_filed == filed) {
-                        return Some(hit.out_slot as u64);
+                        let out_slot = hit.out_slot;
+                        drop(hc);
+                        if look_ready_lod(out_slot).is_some() {
+                            return Some(out_slot as u64);
+                        }
+                        if is_main_thread() && is_look_record_alive(out_slot) {
+                            let _ = self.queue_or_dress_healed_look(
+                                out_slot,
+                                id,
+                                filed,
+                                0,
+                                ped_hint,
+                                "cached-own-heal",
+                                false,
+                            );
+                        }
+                        return None;
                     }
                 }
                 let shield_on = cutscene_mask_shield_on();
                 let m0_bypass = is_m0_wardrobe_bypass_active();
                 let own = self.own_look.load(Acquire) as u64;
                 if !composed {
+                    let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire);
+                    if !m0_bypass && !bodiless_guard {
+                        let t = now_ms();
+                        PENDING_OWN_BODY_CHECK_AT_MS[self.index]
+                            .store(t.saturating_add(40), Release);
+                        PENDING_OWN_BODY_RECHECK_AT_MS[self.index]
+                            .store(t.saturating_add(350), Release);
+                    }
                     if m0_bypass || !shield_on {
                         return None;
                     }
@@ -4542,6 +5987,13 @@ mod win_impl {
                 let was_swapped = swapped(self.index);
                 let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire);
                 let Some(pieces) = look_pieces(appearance) else {
+                    if !is_main_thread() {
+                        let t = now_ms();
+                        PENDING_OWN_BODY_CHECK_AT_MS[self.index]
+                            .store(t.saturating_add(40), Release);
+                        PENDING_OWN_BODY_RECHECK_AT_MS[self.index]
+                            .store(t.saturating_add(350), Release);
+                    }
                     if shield_on
                         && self
                             .protected_headgear
@@ -4558,7 +6010,7 @@ mod win_impl {
                         false,
                         false,
                     );
-                    if queue_check && !is_main_thread() {
+                    if queue_check && (bodiless_guard || was_swapped) && !is_main_thread() {
                         let mut h12 = [0u8; 12];
                         if mem_bytes(appearance as usize, &mut h12)
                             && let Ok(mut slot) = PENDING_REVERT_CHECK[self.index].try_lock()
@@ -4687,6 +6139,50 @@ mod win_impl {
                 if m0_bypass {
                     return None;
                 }
+                if !bodiless_guard && !was_swapped {
+                    let own_live = self
+                        .own_live_core
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    if own_live.len() >= 4
+                        && needs_own_live_body_heal(&own_live, &work_pieces, &decoded)
+                    {
+                        let (merged, core_added_len) =
+                            build_healed_own_live_body_pieces_with_core_len(
+                                &own_live,
+                                &work_pieces,
+                                &decoded,
+                            );
+                        if let Some(slot) = self.compose_merged_look_with_cache(
+                            id,
+                            filed,
+                            &merged,
+                            "own-bodiless-store-heal",
+                            core_added_len,
+                            0,
+                        ) {
+                            if look_ready_lod(slot).is_some() {
+                                return Some(slot as u64);
+                            }
+                            let _ = self.queue_or_dress_healed_look(
+                                slot,
+                                id,
+                                filed,
+                                0,
+                                ped_hint,
+                                "own-bodiless-store-heal",
+                                false,
+                            );
+                            let t = now_ms();
+                            PENDING_OWN_BODY_CHECK_AT_MS[self.index]
+                                .store(t.saturating_add(40), Release);
+                            PENDING_OWN_BODY_RECHECK_AT_MS[self.index]
+                                .store(t.saturating_add(350), Release);
+                            return None;
+                        }
+                    }
+                }
                 let lucia_has_full_costume =
                     self.index == 0 && decoded.iter().any(|(c, _)| *c == Some(COSTUME_FULL_CAT));
                 let lucia_ok = self.index == 0
@@ -4731,18 +6227,87 @@ mod win_impl {
                     return None;
                 }
                 if let Some(hit) = hc.iter().find(|e| e.in_id == id && e.in_filed == filed) {
-                    return Some(hit.out_slot as u64);
+                    let out_slot = hit.out_slot;
+                    drop(hc);
+                    if look_ready_lod(out_slot).is_some() {
+                        return Some(out_slot as u64);
+                    }
+                    if is_main_thread() && is_look_record_alive(out_slot) {
+                        let _ = self.queue_or_dress_healed_look(
+                            out_slot,
+                            id,
+                            filed,
+                            0,
+                            ped_hint,
+                            "cached-swapped-heal",
+                            true,
+                        );
+                    }
+                    return None;
                 }
             }
             // M0 v2.0.1: Always let intentional M0 Wardrobe / Outfits / Story Outfits / Burka /
             // Tattoo composes pass cleanly across ALL handle kinds (`kind == 1`, `kind == 3`,
             // `kind == 4/0` Story Outfits) before checking `if composed`!
             if is_m0_wardrobe_bypass_active() {
-                if composed
-                    && is_main_thread()
-                    && let Some(pieces) = look_pieces(appearance)
-                {
-                    self.sync_protected_headgear_from_pieces(&pieces);
+                if composed {
+                    if is_main_thread()
+                        && let Some(pieces) = look_pieces(appearance)
+                    {
+                        self.refresh_swapped_snapshot_from_live_ped();
+                        self.sync_protected_headgear_from_pieces(&pieces);
+                        let swapped_core = self.swapped_core_pieces();
+                        let eff_mp = self.swapped_effective_mp_type();
+                        let decoded: Vec<(Option<u32>, u32)> = pieces
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
+                            .collect();
+                        let (needs_heal, had_native_core) =
+                            needs_swapped_body_heal(self.index, &swapped_core, &pieces, &decoded);
+                        if needs_heal
+                            && let Some(healed) = self.try_heal_swapped_native_body(
+                                id,
+                                filed,
+                                &pieces,
+                                had_native_core,
+                                if had_native_core {
+                                    "m0-bypass-body-heal"
+                                } else {
+                                    "m0-bypass-bodiless-heal"
+                                },
+                            )
+                        {
+                            let slot = healed as usize;
+                            if look_ready_lod(slot).is_some() {
+                                return Some(healed);
+                            }
+                            let _ = self.queue_or_dress_healed_look(
+                                slot,
+                                id,
+                                filed,
+                                0,
+                                ped_hint,
+                                if had_native_core {
+                                    "m0-bypass-body-heal"
+                                } else {
+                                    "m0-bypass-bodiless-heal"
+                                },
+                                true,
+                            );
+                            let t = now_ms();
+                            PENDING_SWAPPED_BODY_CHECK_AT_MS[self.index]
+                                .store(t.saturating_add(40), Release);
+                            PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index]
+                                .store(t.saturating_add(350), Release);
+                            return None;
+                        }
+                    } else if !is_main_thread() {
+                        let t = now_ms();
+                        PENDING_SWAPPED_BODY_CHECK_AT_MS[self.index]
+                            .store(t.saturating_add(40), Release);
+                        PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index]
+                            .store(t.saturating_add(350), Release);
+                    }
                 }
                 return None;
             }
@@ -4751,30 +6316,67 @@ mod win_impl {
                 let custom_dressed = CUSTOM_DRESSED[self.index].load(Acquire);
                 if mode != Wardrobe::Off || custom_dressed {
                     let pieces = look_pieces(appearance);
-                    let hers = self.index == 0 && pieces.as_ref().is_some_and(|p| lucias_body(p));
-                    if hers
-                        && custom_dressed
-                        && is_main_thread()
+                    if pieces.is_some() && is_main_thread() {
+                        self.refresh_swapped_snapshot_from_live_ped();
+                    }
+                    let has_native_body = pieces
+                        .as_ref()
+                        .is_some_and(|p| has_native_lead_body(self.index, p));
+                    let swapped_core = if pieces.is_some() {
+                        self.swapped_core_pieces()
+                    } else {
+                        Vec::new()
+                    };
+                    let swapped_core_held = pieces
+                        .as_ref()
+                        .map_or(0, |p| count_swapped_core_item_matches(&swapped_core, p));
+                    let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[self.index].load(Acquire);
+                    if is_main_thread()
+                        && (custom_dressed || !bodiless_guard)
+                        && !swapped_core.is_empty()
                         && let Some(ref p) = pieces
                     {
-                        let swapped_core = self.swapped_core_pieces();
-                        if !swapped_core.is_empty() {
-                            let eff_mp = self.swapped_effective_mp_type();
-                            let decoded: Vec<(Option<u32>, u32)> = p
-                                .iter()
-                                .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
-                                .collect();
-                            let merged =
-                                build_healed_swapped_custom_pieces(&swapped_core, p, &decoded);
-                            if let Some(slot) = self.compose_merged_look_with_cache(
+                        let eff_mp = self.swapped_effective_mp_type();
+                        let decoded: Vec<(Option<u32>, u32)> = p
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
+                            .collect();
+                        let (needs_heal, had_native_core) =
+                            needs_swapped_body_heal(self.index, &swapped_core, p, &decoded);
+                        if needs_heal {
+                            let tag = if !had_native_core && !has_native_body {
+                                "swapped-bodiless-heal"
+                            } else if custom_dressed {
+                                "swapped-custom-body-heal"
+                            } else {
+                                "swapped-store-body-heal"
+                            };
+                            if let Some(healed) = self.try_heal_swapped_native_body(
                                 id,
                                 filed,
-                                &merged,
-                                "swapped-custom-body-heal",
-                                swapped_core.len(),
-                                0,
+                                p,
+                                had_native_core || has_native_body,
+                                tag,
                             ) {
-                                return Some(slot as u64);
+                                let slot = healed as usize;
+                                if look_ready_lod(slot).is_some() {
+                                    return Some(healed);
+                                }
+                                let _ = self.queue_or_dress_healed_look(
+                                    slot,
+                                    id,
+                                    filed,
+                                    0,
+                                    ped_hint,
+                                    tag,
+                                    true,
+                                );
+                                let t = now_ms();
+                                PENDING_SWAPPED_BODY_CHECK_AT_MS[self.index]
+                                    .store(t.saturating_add(40), Release);
+                                PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index]
+                                    .store(t.saturating_add(350), Release);
+                                return None;
                             }
                         }
                     }
@@ -4790,15 +6392,56 @@ mod win_impl {
                             }
                         }
                     }
-                    if should_allow_composed_outfit_ex(
-                        mode,
-                        custom_dressed,
-                        pieces.is_some(),
-                        hers,
-                        held,
-                        of,
-                    ) {
+                    let allow_uncached_live_store = !bodiless_guard
+                        && !has_native_body
+                        && swapped_core.is_empty()
+                        && of == 0
+                        && pieces.as_ref().is_some_and(|p| !p.is_empty());
+                    if allow_uncached_live_store
+                        || should_allow_composed_outfit_ex(
+                            mode,
+                            custom_dressed,
+                            bodiless_guard,
+                            pieces.is_some(),
+                            has_native_body,
+                            held,
+                            of,
+                            swapped_core_held,
+                        )
+                    {
+                        if is_main_thread()
+                            && let Some(ref p) = pieces
+                        {
+                            self.sync_protected_headgear_from_pieces(p);
+                        } else if pieces.is_none() {
+                            let t = now_ms();
+                            PENDING_SWAPPED_BODY_CHECK_AT_MS[self.index]
+                                .store(t.saturating_add(40), Release);
+                            PENDING_SWAPPED_BODY_RECHECK_AT_MS[self.index]
+                                .store(t.saturating_add(350), Release);
+                            let n = WARDROBE_LIVE_ALLOW_LOGS.fetch_add(1, Relaxed) + 1;
+                            if n <= 8 || n % 100 == 0 {
+                                let tid = unsafe { GetCurrentThreadId() };
+                                let main_tid = MAIN_TID.load(Relaxed);
+                                log_line(&format!(
+                                    "wardrobe-allow-live ({}): {id:#010x}:{filed:#010x} mode={mode:?} custom={custom_dressed} tid={tid}/main={main_tid}",
+                                    self.name
+                                ));
+                            }
+                        }
                         return None;
+                    }
+                    let n = WARDROBE_REJECT_LOGS.fetch_add(1, Relaxed) + 1;
+                    if n <= 12 || n % 100 == 0 {
+                        let plen = pieces.as_ref().map_or(0, Vec::len);
+                        let main = is_main_thread();
+                        let tid = unsafe { GetCurrentThreadId() };
+                        let main_tid = MAIN_TID.load(Relaxed);
+                        log_line(&format!(
+                            "wardrobe-reject ({}): {id:#010x}:{filed:#010x} mode={mode:?} custom={custom_dressed} guard={bodiless_guard} main={main} tid={tid}/main_tid={main_tid} pieces={plen} native={has_native_body} core={swapped_core_held}/{} worn={held}/{of}",
+                            self.name,
+                            swapped_core.len()
+                        ));
                     }
                 }
             }
@@ -5150,7 +6793,8 @@ mod win_impl {
             }
             unlock(the_lock);
         }
-        if let Ok(mut seen) = PIECES_SEEN.lock()
+        if pieces.as_ref().is_some_and(|p| !p.is_empty())
+            && let Ok(mut seen) = PIECES_SEEN.lock()
             && seen.len() < 4096
         {
             seen.push(((id, filed), pieces.clone()));
@@ -5204,18 +6848,20 @@ mod win_impl {
             return;
         };
         record_protected_ped_tag(regs.rcx, Some(lead.index));
-        if let Some(look_ptr) = lead.worn(regs.rdx) {
-            let n = OUTFIT_INTERCEPTS.fetch_add(1, Relaxed) + 1;
-            if n <= 15 || n % 200 == 0 {
-                let id = mem_u32(regs.rdx as usize).unwrap_or(0);
-                let filed = mem_u32(regs.rdx as usize + 4).unwrap_or(0);
-                let kind = mem_u32(regs.rdx as usize + 8).unwrap_or(0);
-                let caller_rva = regs.ret.wrapping_sub(BASE.load(Relaxed) as u64);
-                log_line(&format!(
-                    "{} intercept #{n}: replaced {id:#010x}:{filed:#010x} kind={kind:#010x} from game+{caller_rva:#x} (wardrobe={:?})",
-                    lead.name,
-                    wardrobe(lead.index)
-                ));
+        if let Some(look_ptr) = lead.worn_for_ped(regs.rcx, regs.rdx) {
+            if look_ptr == lead.look.load(Acquire) as u64 {
+                let n = OUTFIT_INTERCEPTS.fetch_add(1, Relaxed) + 1;
+                if n <= 15 || n % 200 == 0 {
+                    let id = mem_u32(regs.rdx as usize).unwrap_or(0);
+                    let filed = mem_u32(regs.rdx as usize + 4).unwrap_or(0);
+                    let kind = mem_u32(regs.rdx as usize + 8).unwrap_or(0);
+                    let caller_rva = regs.ret.wrapping_sub(BASE.load(Relaxed) as u64);
+                    log_line(&format!(
+                        "{} intercept #{n}: replaced {id:#010x}:{filed:#010x} kind={kind:#010x} from game+{caller_rva:#x} (wardrobe={:?})",
+                        lead.name,
+                        wardrobe(lead.index)
+                    ));
+                }
             }
             lead.files_this_session(look_ptr);
             regs.rdx = look_ptr;
@@ -5245,7 +6891,7 @@ mod win_impl {
             return;
         };
         // Accepted wardrobe/shop outfits return `None` here and NEVER touch `RepeatGuard`!
-        let Some(target_look) = lead.worn(regs.rdx) else {
+        let Some(target_look) = lead.worn_for_ped(regs.rcx, regs.rdx) else {
             return;
         };
         let mut look_bytes = [0u8; 12];
@@ -5304,7 +6950,7 @@ mod win_impl {
             }
             return;
         };
-        if let Some(look_ptr) = lead.worn(regs.rdx) {
+        if let Some(look_ptr) = lead.worn_for_ped(regs.rcx, regs.rdx) {
             lead.files_this_session(look_ptr);
             regs.rdx = look_ptr;
         }
@@ -5324,6 +6970,7 @@ mod win_impl {
             *last = None;
         }
         reset_repeat_guard();
+        FALLBACK_TICK_LOGGED.store(false, Relaxed);
         FURSUIT_PLAYER_PROTECT.store(false, Release);
         FURSUIT_CHASE_SLOT.store(0, Release);
         FURSUIT_LIONESS_SLOT.store(0, Release);
@@ -5346,10 +6993,28 @@ mod win_impl {
         for lead in &LEAD_STATE {
             SAVE_LOAD_BODILESS_GUARD[lead.index].store(true, Release);
             CUSTOM_DRESSED[lead.index].store(false, Release);
+            PENDING_SWAPPED_BODY_CHECK_AT_MS[lead.index].store(0, Release);
+            PENDING_SWAPPED_BODY_RECHECK_AT_MS[lead.index].store(0, Release);
+            PENDING_OWN_BODY_CHECK_AT_MS[lead.index].store(0, Release);
+            PENDING_OWN_BODY_RECHECK_AT_MS[lead.index].store(0, Release);
+            LAST_LIVE_BODY_HEAL_MS[lead.index].store(0, Release);
+            LAST_HEALED_FP[lead.index].store(0, Release);
+            lead.own_dressed_at_ms.store(0, Release);
+            lead.swapped_live_snapshot_look.store(0, Release);
+            lead.swapped_dressed_at_ms.store(0, Release);
+            if let Ok(mut oc_live) = lead.own_live_core.lock() {
+                oc_live.clear();
+            }
+            if let Ok(mut sc) = lead.swapped_core_cache.lock() {
+                *sc = None;
+            }
             lead.skin_retry.store(0, Relaxed);
             lead.loaded.store(false, Relaxed);
             if let Ok(mut hc) = lead.healed_cache.lock() {
                 hc.clear();
+            }
+            if let Ok(mut ph) = lead.pending_heal.lock() {
+                *ph = None;
             }
             if let Ok(mut oc) = lead.own_core_cache.lock() {
                 *oc = None;
@@ -5408,7 +7073,14 @@ mod win_impl {
     ///    `stream_req_dtor(prev_active_req)`) so swaps finish instantaneously with zero pool leaks!
     /// 3. Enforces 500 ms UI debounce & 800 ms live-apply cooldown for new UI selections.
     /// 4. Retries freshly composed Base Skin gently on the main thread.
-    unsafe extern "C" fn tick(_regs: *mut Regs) {
+    struct InTickGuard;
+    impl Drop for InTickGuard {
+        fn drop(&mut self) {
+            IN_TICK.store(false, Release);
+        }
+    }
+
+    pub(super) fn run_tick_inner(from_fallback: bool) {
         let tid = unsafe { GetCurrentThreadId() };
         if MAIN_TID.load(Relaxed) != tid {
             MAIN_TID.store(tid, Relaxed);
@@ -5418,21 +7090,231 @@ mod win_impl {
                 "built-in protagonist swap alpha 2.0 tick active (main_tid={tid}, managed StreamReq24)"
             ));
         }
-        if IN_TICK.swap(true, Relaxed) {
+        if IN_TICK.swap(true, Acquire) {
             return;
         }
+        let _in_tick = InTickGuard;
+        if from_fallback && !FALLBACK_TICK_LOGGED.swap(true, Relaxed) {
+            log_line("protag_swap: main-tick fallback active (EVERY_FRAME_SITE quiet >250ms)");
+        }
+        LAST_TICK_MS.store(now_ms().max(1), Release);
         // Never dress or swap protagonist outfits while the player is morphed into an animal!
         if crate::hook::is_animal_player() {
-            IN_TICK.store(false, Relaxed);
             return;
         }
 
         let cur_ms = now_ms();
 
-        // Step active `StreamReq24` streams, Base Skin retries, and deferred worker checks EVERY tick!
+        // Step active `StreamReq24` streams, async healed outfits, Base Skin retries, and deferred worker checks EVERY tick!
         for lead in &LEAD_STATE {
             let i = lead.index;
             let _ = lead.step_stream();
+            let _ = lead.step_pending_heal();
+            if !restore() && lead.is_ready_to_wear() {
+                lead.refresh_swapped_snapshot_from_live_ped();
+                let due1 = PENDING_SWAPPED_BODY_CHECK_AT_MS[i].load(Acquire);
+                let due2 = PENDING_SWAPPED_BODY_RECHECK_AT_MS[i].load(Acquire);
+                let fire1 = due1 != 0 && cur_ms >= due1;
+                let fire2 = due2 != 0 && cur_ms >= due2;
+                let last_watch = LAST_LIVE_BODY_WATCH_MS[i].load(Acquire);
+                let last_heal = LAST_LIVE_BODY_HEAL_MS[i].load(Acquire);
+                let watch_due = lead.swapped_live_snapshot_look.load(Acquire)
+                    == lead.look.load(Acquire)
+                    && cur_ms.saturating_sub(last_watch) >= 250
+                    && cur_ms.saturating_sub(last_heal) >= 400;
+                if fire1 || fire2 || watch_due {
+                    if fire1 {
+                        PENDING_SWAPPED_BODY_CHECK_AT_MS[i].store(0, Release);
+                    }
+                    if fire2 {
+                        PENDING_SWAPPED_BODY_RECHECK_AT_MS[i].store(0, Release);
+                    }
+                    if watch_due {
+                        LAST_LIVE_BODY_WATCH_MS[i].store(cur_ms.max(1), Release);
+                    }
+                    let record_u64 = lead.record.load(Acquire) as u64;
+                    let live_peds = find_live_lead_peds(record_u64);
+                    let swapped_core = lead.swapped_core_pieces();
+                    let eff_mp = lead.swapped_effective_mp_type();
+                    let pending_fp = lead.pending_heal_raw_fp();
+                    let mut any_needed = false;
+                    for ped in live_peds {
+                        let Some((_, all_pieces)) =
+                            crate::hook::read_live_ped_metaped_core_and_pieces(ped)
+                        else {
+                            continue;
+                        };
+                        let decoded: Vec<(Option<u32>, u32)> = all_pieces
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(eff_mp, item), item))
+                            .collect();
+                        let (needs_heal, had_native_core) =
+                            needs_swapped_body_heal(i, &swapped_core, &all_pieces, &decoded);
+                        if !needs_heal {
+                            continue;
+                        }
+                        any_needed = true;
+                        let raw_fp = pieces_fingerprint(&all_pieces);
+                        if should_skip_pending_recompose(pending_fp, raw_fp) {
+                            break;
+                        }
+                        if LAST_HEALED_FP[i].load(Acquire) == raw_fp
+                            && cur_ms.saturating_sub(last_heal) < 1500
+                        {
+                            break;
+                        }
+                        if SWAPPED_BODY_DIAG_COUNT.fetch_add(1, Relaxed) < 6 {
+                            let core_held =
+                                count_swapped_core_item_matches(&swapped_core, &all_pieces);
+                            let sw_pairs: Vec<(u32, u32)> =
+                                swapped_core.iter().map(|&(_, p)| p).collect();
+                            log_line(&format!(
+                                "swapped-heal-trigger ({}): ped={ped:#x} native={had_native_core} core_held={core_held}/{} swapped_core=[{}] all_pieces=[{}]",
+                                lead.name,
+                                swapped_core.len(),
+                                format_pairs_hex(&sw_pairs),
+                                format_pairs_hex(&all_pieces)
+                            ));
+                        }
+                        let (merged, core_added_len) =
+                            build_healed_swapped_custom_pieces_with_core_len(
+                                i,
+                                &swapped_core,
+                                &all_pieces,
+                                &decoded,
+                                had_native_core,
+                            );
+                        let fp = pieces_fingerprint(&merged);
+                        let tag = if had_native_core {
+                            "tick-swapped-native-heal"
+                        } else {
+                            "tick-swapped-bodiless-heal"
+                        };
+                        if let Some(slot) = lead.compose_merged_look_with_cache(
+                            fp,
+                            fp ^ 0x9e37_79b9,
+                            &merged,
+                            tag,
+                            core_added_len,
+                            0,
+                        ) {
+                            let _ = lead.queue_or_dress_healed_look(
+                                slot,
+                                fp,
+                                fp ^ 0x9e37_79b9,
+                                raw_fp,
+                                ped,
+                                "auto-heal swapped store",
+                                true,
+                            );
+                        }
+                        break;
+                    }
+                    if !any_needed && pending_fp.is_none() {
+                        LAST_HEALED_FP[i].store(0, Release);
+                    }
+                }
+            } else if !lead.is_ready_to_wear() {
+                lead.refresh_own_snapshot_from_live_ped();
+                let due1 = PENDING_OWN_BODY_CHECK_AT_MS[i].load(Acquire);
+                let due2 = PENDING_OWN_BODY_RECHECK_AT_MS[i].load(Acquire);
+                let fire1 = due1 != 0 && cur_ms >= due1;
+                let fire2 = due2 != 0 && cur_ms >= due2;
+                let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[i].load(Acquire);
+                let last_watch = LAST_LIVE_BODY_WATCH_MS[i].load(Acquire);
+                let last_heal = LAST_LIVE_BODY_HEAL_MS[i].load(Acquire);
+                let own_live = lead
+                    .own_live_core
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let watch_due = own_live.len() >= 4
+                    && !bodiless_guard
+                    && cur_ms.saturating_sub(last_watch) >= 250
+                    && cur_ms.saturating_sub(last_heal) >= 400;
+                if own_live.len() >= 4 && (fire1 || fire2 || watch_due) {
+                    if fire1 {
+                        PENDING_OWN_BODY_CHECK_AT_MS[i].store(0, Release);
+                    }
+                    if fire2 {
+                        PENDING_OWN_BODY_RECHECK_AT_MS[i].store(0, Release);
+                    }
+                    if watch_due {
+                        LAST_LIVE_BODY_WATCH_MS[i].store(cur_ms.max(1), Release);
+                    }
+                    let record_u64 = lead.record.load(Acquire) as u64;
+                    let live_peds = find_live_lead_peds(record_u64);
+                    let mp_type = if i == 0 { 1u8 } else { 0u8 };
+                    let pending_fp = lead.pending_heal_raw_fp();
+                    let mut any_needed = false;
+                    for ped in live_peds {
+                        let Some((_, all_pieces)) =
+                            crate::hook::read_live_ped_metaped_core_and_pieces(ped)
+                        else {
+                            continue;
+                        };
+                        let decoded: Vec<(Option<u32>, u32)> = all_pieces
+                            .iter()
+                            .map(|&(item, _)| (item_cat_hash(mp_type, item), item))
+                            .collect();
+                        if !needs_own_live_body_heal(&own_live, &all_pieces, &decoded) {
+                            continue;
+                        }
+                        any_needed = true;
+                        let raw_fp = pieces_fingerprint(&all_pieces);
+                        if should_skip_pending_recompose(pending_fp, raw_fp) {
+                            break;
+                        }
+                        if LAST_HEALED_FP[i].load(Acquire) == raw_fp
+                            && cur_ms.saturating_sub(last_heal) < 1500
+                        {
+                            break;
+                        }
+                        if OWN_BODY_DIAG_COUNT.fetch_add(1, Relaxed) < 6 {
+                            let core_held =
+                                count_swapped_core_item_matches(&own_live, &all_pieces);
+                            let own_pairs: Vec<(u32, u32)> =
+                                own_live.iter().map(|&(_, p)| p).collect();
+                            log_line(&format!(
+                                "own-heal-trigger ({}): ped={ped:#x} core_held={core_held}/{} own_live=[{}] all_pieces=[{}]",
+                                lead.name,
+                                own_live.len(),
+                                format_pairs_hex(&own_pairs),
+                                format_pairs_hex(&all_pieces)
+                            ));
+                        }
+                        let (merged, core_added_len) =
+                            build_healed_own_live_body_pieces_with_core_len(
+                                &own_live,
+                                &all_pieces,
+                                &decoded,
+                            );
+                        let fp = pieces_fingerprint(&merged);
+                        if let Some(slot) = lead.compose_merged_look_with_cache(
+                            fp,
+                            fp ^ 0x9e37_79b9,
+                            &merged,
+                            "tick-own-bodiless-heal",
+                            core_added_len,
+                            0,
+                        ) {
+                            let _ = lead.queue_or_dress_healed_look(
+                                slot,
+                                fp,
+                                fp ^ 0x9e37_79b9,
+                                raw_fp,
+                                ped,
+                                "auto-heal own store",
+                                false,
+                            );
+                        }
+                        break;
+                    }
+                    if !any_needed && pending_fp.is_none() {
+                        LAST_HEALED_FP[i].store(0, Release);
+                    }
+                }
+            }
 
             // Base Skin rapid retry (every 10th frame up to 60 frames, Alpha 2.0 `wears.rs:1202`).
             let left = lead.skin_retry.load(Relaxed);
@@ -5497,6 +7379,13 @@ mod win_impl {
                     );
                     let own_core = lead.own_core_pieces(own);
                     let was_swapped = swapped(i);
+                    let bodiless_guard = SAVE_LOAD_BODILESS_GUARD[i].load(Acquire);
+                    let has_native_head = decoded.iter().any(|&(c, item)| {
+                        c == Some(CORE_BODYHEAD_CAT) && !other_body_hashes_for_lead(i).contains(&item)
+                    });
+                    if !bodiless_guard && !was_swapped && !stripped_fursuit && has_native_head {
+                        continue;
+                    }
                     let has_cats = decoded.iter().any(|(c, _)| c.is_some());
                     let missing_core = if !own_core.is_empty() {
                         collect_missing_core_pieces_by_cat_ex(i, was_swapped, &own_core, &decoded)
@@ -5589,7 +7478,6 @@ mod win_impl {
             last_apply == 0 || cur_ms.saturating_sub(last_apply) >= LIVE_APPLY_COOLDOWN_MS;
 
         if !edit_settled || !cooldown_ok {
-            IN_TICK.store(false, Relaxed);
             return;
         }
 
@@ -5654,7 +7542,10 @@ mod win_impl {
         } else {
             PENDING_DEBOUNCE.store(false, Relaxed);
         }
-        IN_TICK.store(false, Relaxed);
+    }
+
+    unsafe extern "C" fn tick(_regs: *mut Regs) {
+        run_tick_inner(false);
     }
 
     fn code_ready(base: usize) -> bool {
@@ -6112,8 +8003,10 @@ mod tests {
 
         let look_res = cycle_look(0, 3);
         assert_eq!(look_res, Some((3, 0)));
-        assert_eq!(wardrobe(0), Wardrobe::Off);
+        assert_eq!(wardrobe(0), Wardrobe::Auto);
 
+        assert!(!toggle_wardrobe(0));
+        assert_eq!(wardrobe(0), Wardrobe::Off);
         assert!(toggle_wardrobe(0));
         assert_ne!(wardrobe(0), Wardrobe::Off);
 
@@ -6395,25 +8288,153 @@ mod tests {
         reset_both_to_default();
 
         // 1. Multi-slot clothing changes (shirt + pants + shoes + hat on a 16-piece NPC = 10/16 >= 50%)
-        //    are ALLOWED under Wardrobe::On and Wardrobe::Auto, while bodiless 15/35 save-loads stay BLOCKED.
+        //    AND full store/closet outfit changes that keep swapped core pieces (`swapped_core_held >= 1`,
+        //    even when stock `held == 2 / 16 < 50%`) are ALLOWED under Wardrobe::On and Wardrobe::Auto,
+        //    while cold bodiless 15/35 save-loads (`swapped_core_held == 0`) stay BLOCKED.
         assert!(should_allow_composed_outfit(Wardrobe::On, true, false, 10, 16));
         assert!(should_allow_composed_outfit(Wardrobe::Auto, true, false, 10, 16));
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::Auto,
+            false,
+            true,
+            true,
+            false,
+            2,
+            16,
+            2
+        ));
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::On,
+            false,
+            true,
+            true,
+            false,
+            2,
+            16,
+            1
+        ));
         assert!(!should_allow_composed_outfit(Wardrobe::Auto, true, false, 15, 35));
         assert!(!should_allow_composed_outfit(Wardrobe::On, true, false, 15, 35));
 
         // 2. Sticky M0 Wardrobe custom-dressed swapped character keeps custom clothes even with Wardrobe::Off,
         //    even when worker-thread `BUILD_PED` cannot decode pieces (`pieces_available == false`),
-        //    and strips `LUCIA_BODY` hashes in-place instead of snapping back to Vicki's original look.
-        assert!(should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 6, 35));
-        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, true, 6, 35));
-        assert!(!should_allow_composed_outfit_ex(Wardrobe::Off, true, true, false, 0, 35));
-        assert!(should_allow_composed_outfit_ex(Wardrobe::Off, true, false, false, 6, 35));
+        //    and strips native lead body hashes in-place for both P0 (`LUCIA_BODY`) and P1 (`JASON_BODY`).
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            true,
+            true,
+            true,
+            false,
+            6,
+            35,
+            0
+        ));
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            true,
+            true,
+            true,
+            false,
+            0,
+            0,
+            2
+        ));
+        assert!(!should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            true,
+            true,
+            true,
+            true,
+            6,
+            35,
+            2
+        ));
+        assert!(!should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            true,
+            true,
+            true,
+            false,
+            0,
+            35,
+            0
+        ));
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            true,
+            true,
+            false,
+            false,
+            6,
+            35,
+            0
+        ));
+        // Live gameplay off-thread store/closet pass (`bodiless_guard == false`, `pieces_available == false`):
+        // ALLOWED for Wardrobe::Auto & On, BLOCKED for Wardrobe::Off; cold save-loads stay fail-CLOSED.
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::Auto,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            0
+        ));
+        assert!(should_allow_composed_outfit_ex(
+            Wardrobe::On,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            0
+        ));
+        assert!(!should_allow_composed_outfit_ex(
+            Wardrobe::Off,
+            false,
+            false,
+            false,
+            false,
+            0,
+            0,
+            0
+        ));
+        assert!(!should_allow_composed_outfit_ex(
+            Wardrobe::Auto,
+            false,
+            true,
+            false,
+            false,
+            0,
+            0,
+            0
+        ));
+        assert!(!should_allow_composed_outfit_ex(
+            Wardrobe::On,
+            false,
+            true,
+            false,
+            false,
+            0,
+            0,
+            0
+        ));
 
         let vicki_core = [
             (CORE_BODYHEAD_CAT, (0xaaaa_1001, 0x0000_0001)),
             (CORE_BODYUPPERS_CAT, (0xaaaa_1002, 0x0000_0001)),
             (CORE_BODYLOWERS_CAT, (0xaaaa_1003, 0x0000_0001)),
         ];
+        // Verify swapped core matching ignores colorway `var_hash`.
+        assert_eq!(
+            count_swapped_core_item_matches(
+                &vicki_core,
+                &[(0xaaaa_1001, 0xDEAD_BEEF), (0xbbbb_2002, 5)]
+            ),
+            1
+        );
         let contaminated_custom = [
             (LUCIA_BODY[0], 1),             // accidentally pulled from female outfit/wardrobe
             (0xaaaa_1002, 1),               // Vicki upper
@@ -6433,6 +8454,67 @@ mod tests {
         assert!(healed_custom.contains(&(0xaaaa_1003, 1)));
         assert!(healed_custom.contains(&(0xbbbb_2001, 3)));
         assert!(healed_custom.contains(&(0xbbbb_2002, 5)));
+
+        // P1 (`Jason -> Boobie`) strips `JASON_BODY` and restores Boobie's core body alongside store garments.
+        let boobie_core = [
+            (CORE_BODYHEAD_CAT, (0xcccc_1001, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0xcccc_1002, 0x0000_0001)),
+        ];
+        let jason_store_pieces = [
+            (JASON_BODY[0], 1),
+            (0xdddd_3001, 2),
+        ];
+        let jason_store_decoded = [
+            (Some(CORE_BODYHEAD_CAT), JASON_BODY[0]),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xdddd_3001),
+        ];
+        let healed_jason = build_healed_swapped_custom_pieces_for_lead(
+            1,
+            &boobie_core,
+            &jason_store_pieces,
+            &jason_store_decoded,
+            true,
+        );
+        assert!(!healed_jason.iter().any(|&(item, _)| JASON_BODY.contains(&item)));
+        assert!(healed_jason.contains(&(0xcccc_1001, 1)));
+        assert!(healed_jason.contains(&(0xcccc_1002, 1)));
+        assert!(healed_jason.contains(&(0xdddd_3001, 2)));
+
+        // Mandy in Bargain World (`LUCIA_BODY` + Lucia hair + Hawaiian shirt + denim shorts):
+        // strips `LUCIA_BODY` AND Lucia's hair, injects Mandy's head/body/hair, keeps store clothes.
+        let mandy_core = [
+            (CORE_BODYHEAD_CAT, (0xeeee_1001, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0xeeee_1002, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0xeeee_1003, 0x0000_0001)),
+            (crate::wardrobe::CAT_HAIR, (0xeeee_1004, 0x0000_0001)),
+        ];
+        let mandy_store_pieces = [
+            (LUCIA_BODY[0], 1),
+            (0x9999_00aa, 1), // Lucia hair injected by store preview
+            (0x8888_0001, 7), // Hawaiian shirt (Red Octopus & Corals)
+            (0x8888_0002, 3), // Denim shorts
+        ];
+        let mandy_store_decoded = [
+            (Some(CORE_BODYHEAD_CAT), LUCIA_BODY[0]),
+            (Some(crate::wardrobe::CAT_HAIR), 0x9999_00aa),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0x8888_0001),
+            (Some(crate::wardrobe::CAT_SHORTS), 0x8888_0002),
+        ];
+        let healed_mandy = build_healed_swapped_custom_pieces_for_lead(
+            0,
+            &mandy_core,
+            &mandy_store_pieces,
+            &mandy_store_decoded,
+            true,
+        );
+        assert!(!healed_mandy.iter().any(|&(item, _)| LUCIA_BODY.contains(&item)));
+        assert!(!healed_mandy.iter().any(|&(item, _)| item == 0x9999_00aa));
+        assert!(healed_mandy.contains(&(0xeeee_1001, 1)));
+        assert!(healed_mandy.contains(&(0xeeee_1002, 1)));
+        assert!(healed_mandy.contains(&(0xeeee_1003, 1)));
+        assert!(healed_mandy.contains(&(0xeeee_1004, 1)));
+        assert!(healed_mandy.contains(&(0x8888_0001, 7)));
+        assert!(healed_mandy.contains(&(0x8888_0002, 3)));
 
         // 3. Effective MetaPed rig flips cleanly for cross-gender swaps and stays native for same-rig swaps.
         assert_eq!(active_swap_effective_mp_type(1), None);
@@ -6853,6 +8935,455 @@ mod tests {
             0,
             true
         ));
+
+        // 8. Mid-cutscene / covered story outfit on unswapped Lucia/Jason (`CORE_BODYHEAD_CAT`
+        //    present + garments, omitting `bodyuppers`/`bodylowers` under dresses/jackets/cutscene
+        //    meshes) must NEVER trigger false `missing=2` auto-repair; faceless saves & post-swap
+        //    (`strict_own_body=true`) still catch missing slots!
+        let lucia_own_core = [
+            (CORE_BODYHEAD_CAT, (0x0156_dbab, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0x06be_d6f8, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0x07d2_7af3, 0x0000_0001)),
+        ];
+        let lucia_covered_cutscene = [
+            (Some(CORE_BODYHEAD_CAT), LUCIA_BODY[0]),
+            (Some(crate::wardrobe::CAT_DRESS), 0xaaaa_2001u32),
+        ];
+        assert!(
+            collect_missing_core_pieces_by_cat_ex(
+                0,
+                false,
+                &lucia_own_core,
+                &lucia_covered_cutscene
+            )
+            .is_empty()
+        );
+        let lucia_faceless_save = [
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xaaaa_0001u32),
+            (Some(crate::wardrobe::CAT_PANTS), 0xaaaa_0002u32),
+        ];
+        assert!(
+            collect_missing_core_pieces_by_cat_ex(0, false, &lucia_own_core, &lucia_faceless_save)
+                .contains(&(0x0156_dbab, 0x0000_0001))
+        );
+        assert!(
+            collect_missing_core_pieces_by_cat_ex(
+                0,
+                true,
+                &lucia_own_core,
+                &lucia_covered_cutscene
+            )
+            .contains(&(0x06be_d6f8, 0x0000_0001))
+        );
+
+        // 9. Cycling a swapped character's outfit index (`cycle_look`) must NOT silently turn
+        //    Wardrobe OFF (`Wardrobe::Auto` / `Wardrobe::On` stay intact).
+        WARDROBE[0].store(2, Relaxed);
+        let _ = set_character(0, 1);
+        assert_eq!(wardrobe(0), Wardrobe::Auto);
+        assert!(cycle_look(0, 1).is_some());
+        assert_eq!(wardrobe(0), Wardrobe::Auto);
+        WARDROBE[0].store(1, Relaxed);
+        assert!(cycle_look(0, 1).is_some());
+        assert_eq!(wardrobe(0), Wardrobe::On);
+        reset_both_to_default();
+
+        // 10. Swapped-core snapshot ignores shared female anatomy hashes from LUCIA_BODY[3..],
+        //     detects bodiless Bargain World BUY & WEAR outfits (native=false, core=0/3), skips
+        //     full-body costumes, and heals Vicki's head/upper/lower/hair while keeping garments.
+        let shared_female_teeth = LUCIA_BODY[3];
+        let vicki_full_core = [
+            (CORE_BODYHEAD_CAT, (0xaaaa_1001, 0x0000_0001)),
+            (CORE_BODYUPPERS_CAT, (0xaaaa_1002, 0x0000_0001)),
+            (CORE_BODYLOWERS_CAT, (0xaaaa_1003, 0x0000_0001)),
+            (crate::wardrobe::CAT_HAIR, (0xaaaa_1004, 0x0000_0001)),
+            (0x2222_3333, (shared_female_teeth, 0x0000_0001)),
+        ];
+        assert!(!has_native_lead_head_in_core(0, &vicki_full_core));
+        assert!(has_native_lead_head_in_core(
+            0,
+            &[(CORE_BODYHEAD_CAT, (LUCIA_BODY[0], 1))]
+        ));
+        let vicki_preview_ok = [
+            (0xaaaa_1001, 1),
+            (0xaaaa_1002, 1),
+            (0xaaaa_1003, 1),
+            (0xaaaa_1004, 1),
+            (0xbbbb_5001, 2),
+        ];
+        let vicki_preview_decoded = [
+            (Some(CORE_BODYHEAD_CAT), 0xaaaa_1001),
+            (Some(CORE_BODYUPPERS_CAT), 0xaaaa_1002),
+            (Some(CORE_BODYLOWERS_CAT), 0xaaaa_1003),
+            (Some(crate::wardrobe::CAT_HAIR), 0xaaaa_1004),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xbbbb_5001),
+        ];
+        assert_eq!(
+            needs_swapped_body_heal(0, &vicki_full_core, &vicki_preview_ok, &vicki_preview_decoded),
+            (false, false)
+        );
+        let bodiless_buy_wear = [
+            (shared_female_teeth, 1),
+            (0xbbbb_5001, 2), // yellow crop top
+            (0xbbbb_5002, 3), // jeans
+        ];
+        let bodiless_buy_decoded = [
+            (Some(0x2222_3333), shared_female_teeth),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0xbbbb_5001),
+            (Some(crate::wardrobe::CAT_PANTS), 0xbbbb_5002),
+        ];
+        assert_eq!(
+            needs_swapped_body_heal(0, &vicki_full_core, &bodiless_buy_wear, &bodiless_buy_decoded),
+            (true, false)
+        );
+        let full_costume = [(0xcccc_9001, 1)];
+        let full_costume_decoded = [(Some(crate::wardrobe::CAT_COSTUME), 0xcccc_9001)];
+        assert_eq!(
+            needs_swapped_body_heal(0, &vicki_full_core, &full_costume, &full_costume_decoded),
+            (false, false)
+        );
+        let healed_vicki = build_healed_swapped_custom_pieces_for_lead(
+            0,
+            &vicki_full_core,
+            &bodiless_buy_wear,
+            &bodiless_buy_decoded,
+            false,
+        );
+        assert!(healed_vicki.contains(&(0xaaaa_1001, 1)));
+        assert!(healed_vicki.contains(&(0xaaaa_1002, 1)));
+        assert!(healed_vicki.contains(&(0xaaaa_1003, 1)));
+        assert!(healed_vicki.contains(&(0xaaaa_1004, 1)));
+        assert!(healed_vicki.contains(&(shared_female_teeth, 1)));
+        assert!(healed_vicki.contains(&(0xbbbb_5001, 2)));
+        assert!(healed_vicki.contains(&(0xbbbb_5002, 3)));
+        assert_ne!(pieces_fingerprint(&healed_vicki), 0);
+
+        // Updated strict native lead core excludes shared nipples hash `0x0156_dbab` and matches
+        // Lucia's real upper/lower protag meshes (`0x6675_a3a8`, `0x07d2_7af3`).
+        assert!(!is_strict_native_lead_core(0, 0x0156_dbab));
+        assert!(is_strict_native_lead_core(0, 0x6675_a3a8));
+        assert!(is_strict_native_lead_core(0, 0x07d2_7af3));
+        assert!(looks_like_same_core_body(&vicki_full_core, &vicki_full_core));
+
+        // 11. Unswapped Lucia/Jason bodiless store outfit heal (Ferruccio Tucci Finery):
+        //     intact body (15/16) is untouched; floating dress + stilettos + teeth (2/16) triggers
+        //     heal restoring all 16 anatomical pieces while preserving dress & stilettos;
+        //     full-body costume (CAT_COSTUME) is exempt.
+        let lucia_live_core: Vec<(u32, (u32, u32))> = (0..16u32)
+            .map(|k| (0x3817_131d, (0x7000_0000 + k, 1)))
+            .collect();
+        let lucia_tucci_intact: Vec<(u32, u32)> = (0..15u32)
+            .map(|k| (0x7000_0000 + k, 1))
+            .chain([(0xd000_0001, 2), (0xd000_0002, 3)])
+            .collect();
+        let lucia_tucci_intact_dec: Vec<(Option<u32>, u32)> = lucia_tucci_intact
+            .iter()
+            .map(|&(ih, _)| (Some(0x3817_131d), ih))
+            .collect();
+        assert!(!needs_own_live_body_heal(
+            &lucia_live_core,
+            &lucia_tucci_intact,
+            &lucia_tucci_intact_dec
+        ));
+        let lucia_tucci_invisible = [
+            (0x7000_0000, 1), // teeth
+            (0x7000_0001, 1), // eyes
+            (0xd000_0001, 2), // strapless dress
+            (0xd000_0002, 3), // stilettos
+        ];
+        let lucia_tucci_invisible_dec = [
+            (Some(0x3817_131d), 0x7000_0000),
+            (Some(0x3817_131d), 0x7000_0001),
+            (Some(crate::wardrobe::CAT_DRESS), 0xd000_0001),
+            (Some(crate::wardrobe::CAT_SHOES), 0xd000_0002),
+        ];
+        assert!(needs_own_live_body_heal(
+            &lucia_live_core,
+            &lucia_tucci_invisible,
+            &lucia_tucci_invisible_dec
+        ));
+        let healed_lucia = build_healed_own_live_body_pieces(
+            &lucia_live_core,
+            &lucia_tucci_invisible,
+            &lucia_tucci_invisible_dec,
+        );
+        for k in 0..16u32 {
+            assert!(healed_lucia.contains(&(0x7000_0000 + k, 1)));
+        }
+        assert!(healed_lucia.contains(&(0xd000_0001, 2)));
+        assert!(healed_lucia.contains(&(0xd000_0002, 3)));
+        assert!(!needs_own_live_body_heal(
+            &lucia_live_core,
+            &full_costume,
+            &full_costume_decoded
+        ));
+
+        // 12. Composer variation sync & empty-handle hard guard (`0xa9b35519:0xb138004a`).
+        let mut core_to_sync = vec![
+            (0x3817_131d, (0x7000_0001u32, 0u32)),
+            (0x3817_131d, (0x7000_0002u32, 0xDEAD_BEEFu32)),
+            (0x3817_131d, (0x7000_9999u32, 0x0000_0007u32)),
+        ];
+        apply_stock_var_hashes(
+            &mut core_to_sync,
+            &[(0x7000_0001, 0x1111_2222), (0x7000_0002, 0x3333_4444)],
+        );
+        assert_eq!(core_to_sync[0].1.1, 0x1111_2222);
+        assert_eq!(core_to_sync[1].1.1, 0x3333_4444);
+        assert_eq!(core_to_sync[2].1.1, 0x0000_0007);
+
+        assert!(!composer_accept_count_valid(0, 25));
+        assert!(!composer_accept_count_valid(2, 25));
+        assert!(!composer_accept_count_valid(10, 25));
+        assert!(composer_accept_count_valid(13, 25));
+        assert!(composer_accept_count_valid(25, 25));
+        assert!(composer_accept_count_valid(2, 2));
+
+        // 13. Composer-native core extraction & core-presence accept validation:
+        //     keeps anatomical core items (with stock var_hashes), drops removable clothes and
+        //     uncomposable mp_data sub-assets, falls back when stock_pieces is empty, and
+        //     allows valid partial accepts (20/44) when core body items landed in the entry.
+        let stock_pieces = [
+            (0x7000_0001u32, 0x1111_0001u32), // head (in live_core)
+            (0x7000_0002u32, 0x1111_0002u32), // torso (in live_core)
+            (0x7000_0003u32, 0x1111_0003u32), // legs (in live_core)
+            (0x7000_0004u32, 0x1111_0004u32), // arms (in live_core)
+            (0x8000_0001u32, 0x2222_0001u32), // shirt worn in live_all only (dropped)
+            (0x8000_0002u32, 0x2222_0002u32), // non-core item not in live_all (kept)
+        ];
+        let live_core_with_sub = [
+            (0x3817_131d, (0x7000_0001, 0)),
+            (0x3817_131d, (0x7000_0002, 0)),
+            (0x4492_5bfd, (0x7000_0003, 0)),
+            (0x3817_131d, (0x7000_0004, 0)),
+            (0x3817_131d, (0x9999_0001, 0)), // mp_data internal sub-asset (dropped)
+        ];
+        let live_all_with_clothes = [
+            (0x7000_0001, 0),
+            (0x7000_0002, 0),
+            (0x7000_0003, 0),
+            (0x7000_0004, 0),
+            (0x9999_0001, 0),
+            (0x8000_0001, 5), // removable shirt
+        ];
+        let native_core = extract_composer_native_core(
+            &stock_pieces,
+            &live_core_with_sub,
+            &live_all_with_clothes,
+        );
+        assert!(native_core.contains(&(0x3817_131d, (0x7000_0001, 0x1111_0001))));
+        assert!(native_core.contains(&(0x3817_131d, (0x7000_0002, 0x1111_0002))));
+        assert!(native_core.contains(&(0x4492_5bfd, (0x7000_0003, 0x1111_0003))));
+        assert!(native_core.contains(&(0x3817_131d, (0x7000_0004, 0x1111_0004))));
+        assert!(native_core.iter().any(|&(_, (ih, _))| ih == 0x8000_0002));
+        assert!(!native_core.iter().any(|&(_, (ih, _))| ih == 0x8000_0001));
+        assert!(!native_core.iter().any(|&(_, (ih, _))| ih == 0x9999_0001));
+
+        let fallback_core =
+            extract_composer_native_core(&[], &live_core_with_sub, &live_all_with_clothes);
+        assert_eq!(fallback_core.len(), live_core_with_sub.len());
+
+        assert!(composer_accept_result_valid(20, 44, 24, 12));
+        assert!(!composer_accept_result_valid(20, 44, 24, 0));
+        assert!(!composer_accept_result_valid(0, 44, 24, 0));
+        assert!(!composer_accept_result_valid(5, 44, 24, 5));
+
+        // 14. Modmee default variation normalization, noise-layer strip, and anti-nude guard:
+        //     `var_hash = 0` becomes `METAPED_DEFAULT_VAR` (`0x44e2_1c90`), `SRC_NOISE_LAYER`
+        //     (`0xbdee_046e`) is stripped, exact `core_added_len` is returned, and
+        //     `composer_preserved_clothes` blocks dressing bare body when clothes were requested.
+        let core_for_nude = [
+            (0x3817_131d, (0x7000_0001u32, METAPED_DEFAULT_VAR)),
+            (0x3817_131d, (0x7000_0002u32, METAPED_DEFAULT_VAR)),
+            (0x4492_5bfd, (0x7000_0003u32, METAPED_DEFAULT_VAR)),
+            (0x3817_131d, (0x7000_0004u32, 0u32)),
+        ];
+        let store_with_zero_var = [
+            (SRC_NOISE_LAYER, 0u32),
+            (0x2b5a_b8c1u32, 0u32), // pants with var=0
+            (0xd205_d43au32, 0x1234_5678u32), // shoes with explicit var
+        ];
+        let store_dec = [
+            (None, SRC_NOISE_LAYER),
+            (Some(crate::wardrobe::CAT_PANTS), 0x2b5a_b8c1u32),
+            (Some(crate::wardrobe::CAT_SHOES), 0xd205_d43au32),
+        ];
+        let (healed_norm, core_added) = build_healed_own_live_body_pieces_with_core_len(
+            &core_for_nude,
+            &store_with_zero_var,
+            &store_dec,
+        );
+        assert_eq!(core_added, 4);
+        assert!(healed_norm.contains(&(0x7000_0004, METAPED_DEFAULT_VAR)));
+        assert!(healed_norm.contains(&(0x2b5a_b8c1, METAPED_DEFAULT_VAR)));
+        assert!(healed_norm.contains(&(0xd205_d43a, 0x1234_5678)));
+        assert!(!healed_norm.iter().any(|&(ih, _)| ih == SRC_NOISE_LAYER));
+
+        let bare_only_entry = [
+            (0x7000_0001u32, METAPED_DEFAULT_VAR),
+            (0x7000_0002u32, METAPED_DEFAULT_VAR),
+            (0x7000_0003u32, METAPED_DEFAULT_VAR),
+            (0x7000_0004u32, METAPED_DEFAULT_VAR),
+        ];
+        let dressed_entry = [
+            (0x7000_0001u32, METAPED_DEFAULT_VAR),
+            (0x2b5a_b8c1u32, METAPED_DEFAULT_VAR),
+        ];
+        assert!(!composer_preserved_clothes(&bare_only_entry, &healed_norm, core_added));
+        assert!(composer_preserved_clothes(&dressed_entry, &healed_norm, core_added));
+        assert!(composer_preserved_clothes(&bare_only_entry, &bare_only_entry, 4));
+
+        // 15. Swapped piece builder normalization, non-clothing core retention, foreign-layer
+        //     stripping (`SRC_NOISE_LAYER` + unclassified NPC anatomy/body-cut items), missing
+        //     core-category detection (head/upper/lower even when >=50% non-torso pieces remain),
+        //     state ring eviction, and pending-heal fingerprint deduplication.
+        let sw_core_cat0 = [
+            (CORE_BODYHEAD_CAT, (0x5555_0001u32, 0u32)),
+            (CORE_BODYUPPERS_CAT, (0x5555_0002u32, METAPED_DEFAULT_VAR)),
+            (CORE_BODYLOWERS_CAT, (0x5555_0003u32, 0x1111_0003u32)),
+            (0x2b7f_9bc8u32, (0x3f39_c350u32, 0u32)), // Vicki non-clothing slot (never evicted!)
+            (0u32, (0x5555_0005u32, METAPED_DEFAULT_VAR)),
+            (0u32, (0x5555_0006u32, METAPED_DEFAULT_VAR)),
+        ];
+        let sw_store_pieces = [
+            (SRC_NOISE_LAYER, 0u32),
+            (0x5555_0003u32, 0x2222_0003u32), // inherits non-zero base_var
+            (0x14e0_819eu32, METAPED_DEFAULT_VAR), // foreign Lucia NPC slot 0x2b7f_9bc8 (dropped!)
+            (0x9d40_f390u32, METAPED_DEFAULT_VAR), // foreign Lucia shape slot 0x1e04_7664 (dropped!)
+            (0x6666_0001u32, 0u32),          // unknown non-wearable item with cat == None (dropped!)
+            (0x6666_0002u32, 0x3333_0002u32), // shirt
+            (0xa28d_f068u32, METAPED_DEFAULT_VAR), // tattoo (0x7fea_21f5, kept!)
+        ];
+        let sw_store_dec = [
+            (None, SRC_NOISE_LAYER),
+            (Some(CORE_BODYLOWERS_CAT), 0x5555_0003u32),
+            (Some(0x2b7f_9bc8u32), 0x14e0_819eu32),
+            (Some(0x1e04_7664u32), 0x9d40_f390u32),
+            (None, 0x6666_0001u32),
+            (Some(crate::wardrobe::CAT_SHIRTS), 0x6666_0002u32),
+            (Some(0x7fea_21f5u32), 0xa28d_f068u32),
+        ];
+        let (sw_merged, sw_core_len) = build_healed_swapped_custom_pieces_with_core_len(
+            0,
+            &sw_core_cat0,
+            &sw_store_pieces,
+            &sw_store_dec,
+            false,
+        );
+        assert_eq!(sw_core_len, 6);
+        assert!(sw_merged.contains(&(0x5555_0001, METAPED_DEFAULT_VAR)));
+        assert!(sw_merged.contains(&(0x5555_0003, 0x2222_0003)));
+        assert!(sw_merged.contains(&(0x3f39_c350, METAPED_DEFAULT_VAR)));
+        assert!(!sw_merged.iter().any(|&(ih, _)| ih == 0x14e0_819e));
+        assert!(!sw_merged.iter().any(|&(ih, _)| ih == 0x9d40_f390));
+        assert!(!sw_merged.iter().any(|&(ih, _)| ih == 0x6666_0001));
+        assert!(sw_merged.contains(&(0x6666_0002, 0x3333_0002)));
+        assert!(sw_merged.contains(&(0xa28d_f068, METAPED_DEFAULT_VAR)));
+        assert!(!sw_merged.iter().any(|&(ih, _)| ih == SRC_NOISE_LAYER));
+
+        // Own-live heal also drops foreign non-wearable items while keeping store clothes + tattoos.
+        let (own_merged, own_core_len) = build_healed_own_live_body_pieces_with_core_len(
+            &sw_core_cat0,
+            &sw_store_pieces,
+            &sw_store_dec,
+        );
+        assert_eq!(own_core_len, 6);
+        assert!(!own_merged.iter().any(|&(ih, _)| ih == 0x14e0_819e));
+        assert!(!own_merged.iter().any(|&(ih, _)| ih == 0x9d40_f390));
+        assert!(!own_merged.iter().any(|&(ih, _)| ih == 0x6666_0001));
+        assert!(own_merged.contains(&(0x6666_0002, 0x3333_0002)));
+        assert!(own_merged.contains(&(0xa28d_f068, METAPED_DEFAULT_VAR)));
+
+        assert!(should_keep_store_base_piece(0x9c36_858f, Some(crate::wardrobe::CAT_SHIRTS)));
+        assert!(should_keep_store_base_piece(0x5d85_91e7, Some(crate::wardrobe::CAT_PANTS)));
+        assert!(should_keep_store_base_piece(0xb22b_5d81, Some(crate::wardrobe::CAT_SHOES)));
+        assert!(should_keep_store_base_piece(0xa28d_f068, Some(0x7fea_21f5)));
+        assert!(!should_keep_store_base_piece(SRC_NOISE_LAYER, None));
+        assert!(!should_keep_store_base_piece(0x14e0_819e, Some(0x2b7f_9bc8)));
+        assert!(!should_keep_store_base_piece(0xe50b_1137, Some(0x6dd0_c267)));
+        assert!(!should_keep_store_base_piece(0x1959_e557, Some(0x7676_01ee)));
+        assert!(!should_keep_store_base_piece(0x03ff_7512, Some(0xe740_422f)));
+        assert!(!should_keep_store_base_piece(0xa58d_2940, Some(0xe52a_2d00)));
+        assert!(composer_preserved_clothes(
+            &[
+                (0x5555_0001, METAPED_DEFAULT_VAR),
+                (0x6666_0002, 0x3333_0002),
+            ],
+            &sw_merged,
+            sw_core_len,
+        ));
+        assert!(!composer_preserved_clothes(
+            &[(0x5555_0001, METAPED_DEFAULT_VAR)],
+            &sw_merged,
+            sw_core_len,
+        ));
+
+        // Missing upper torso triggers swapped & own heal even when 5/6 (>=50%) core items survive.
+        let missing_upper_pieces = [
+            (0x5555_0001u32, METAPED_DEFAULT_VAR),
+            (0x5555_0003u32, METAPED_DEFAULT_VAR),
+            (0x5555_0004u32, METAPED_DEFAULT_VAR),
+            (0x5555_0005u32, METAPED_DEFAULT_VAR),
+            (0x5555_0006u32, METAPED_DEFAULT_VAR),
+        ];
+        let missing_upper_dec = [
+            (Some(CORE_BODYHEAD_CAT), 0x5555_0001u32),
+            (Some(CORE_BODYLOWERS_CAT), 0x5555_0003u32),
+            (None, 0x5555_0004u32),
+            (None, 0x5555_0005u32),
+            (None, 0x5555_0006u32),
+        ];
+        assert!(
+            needs_swapped_body_heal(0, &sw_core_cat0, &missing_upper_pieces, &missing_upper_dec).0
+        );
+        assert!(needs_own_live_body_heal(
+            &sw_core_cat0,
+            &missing_upper_pieces,
+            &missing_upper_dec
+        ));
+
+        // Full costume suppresses both swapped & own missing-upper triggers.
+        let costume_dec = [
+            (Some(CORE_BODYHEAD_CAT), 0x5555_0001u32),
+            (Some(crate::wardrobe::CAT_COSTUME), 0x9999_0001u32),
+        ];
+        assert!(!needs_swapped_body_heal(0, &sw_core_cat0, &missing_upper_pieces, &costume_dec).0);
+        assert!(!needs_own_live_body_heal(&sw_core_cat0, &missing_upper_pieces, &costume_dec));
+
+        // Missing lower legs triggers swapped & own heal even when 5/6 (>=50%) core items survive.
+        let missing_lower_pieces = [
+            (0x5555_0001u32, METAPED_DEFAULT_VAR),
+            (0x5555_0002u32, METAPED_DEFAULT_VAR),
+            (0x5555_0004u32, METAPED_DEFAULT_VAR),
+            (0x5555_0005u32, METAPED_DEFAULT_VAR),
+            (0x5555_0006u32, METAPED_DEFAULT_VAR),
+        ];
+        let missing_lower_dec = [
+            (Some(CORE_BODYHEAD_CAT), 0x5555_0001u32),
+            (Some(CORE_BODYUPPERS_CAT), 0x5555_0002u32),
+            (None, 0x5555_0004u32),
+            (None, 0x5555_0005u32),
+            (None, 0x5555_0006u32),
+        ];
+        assert!(
+            needs_swapped_body_heal(0, &sw_core_cat0, &missing_lower_pieces, &missing_lower_dec).0
+        );
+        assert!(needs_own_live_body_heal(
+            &sw_core_cat0,
+            &missing_lower_pieces,
+            &missing_lower_dec
+        ));
+
+        // Ring eviction & pending fingerprint deduplication.
+        let mut ring = vec![10u32, 20, 30];
+        assert_eq!(evict_oldest_state_if_full(&mut ring, 4), None);
+        ring.push(40);
+        assert_eq!(evict_oldest_state_if_full(&mut ring, 4), Some(10));
+        assert_eq!(ring, vec![20, 30, 40]);
+        assert!(should_skip_pending_recompose(Some(0x1234), 0x1234));
+        assert!(!should_skip_pending_recompose(Some(0x1234), 0x5678));
+        assert!(!should_skip_pending_recompose(None, 0x1234));
+        assert!(!should_skip_pending_recompose(Some(0), 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

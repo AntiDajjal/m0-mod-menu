@@ -466,7 +466,7 @@ impl Default for TrainerUiState {
             wave_survival_on: false,
             wardrobe_nearest_npc: false,
             wardrobe_gender_idx: 0,
-            wardrobe_live_preview: false,
+            wardrobe_live_preview: true,
             wardrobe_smart_fit: true,
             wardrobe_jacket_layer: true,
             tops_slot_idx: 0,

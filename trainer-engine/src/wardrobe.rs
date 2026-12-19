@@ -333,6 +333,152 @@ pub fn clear_group_categories(group: u8, extra_bag_cats: [u32; 5]) -> Vec<u32> {
     }
 }
 
+/// Verified modest non-nude fallback garments from `assets/trainer/names.json` used by the
+/// always-on backend No-Nude Guard whenever removing/stripping clothes would expose a nude
+/// top (female) or nude bottom (female & male).
+pub const NO_NUDE_FEMALE_TOP_FALLBACKS: [u32; 4] = [
+    0x1745_1fe9, // Black Bra #01 (CAT_UNDERWEAR_BRA)
+    0x2e61_2e46, // Black Bra #02 (CAT_UNDERWEAR_BRA)
+    0x9a69_4ae1, // Casual Bra (CAT_UNDERWEAR_BRA)
+    0x243a_54e4, // Black Casual Tank Top #02 (CAT_TANKTOPS)
+];
+pub const NO_NUDE_FEMALE_BOTTOM_FALLBACKS: [u32; 4] = [
+    0xcfa2_d15f, // Black Boxers Underwear #03 (CAT_UNDERWEAR_BOTTOM)
+    0xafea_d15f, // Black Briefs Underwear #01 (CAT_UNDERWEAR_BOTTOM)
+    0xf543_4f36, // Black Briefs Underwear #03 (CAT_UNDERWEAR_BOTTOM)
+    0xdae6_9af9, // Black Casual Shorts (CAT_SHORTS)
+];
+pub const NO_NUDE_MALE_BOTTOM_FALLBACKS: [u32; 4] = [
+    0x4f17_7835, // Black Boxers Underwear #01 (CAT_UNDERWEAR_BOTTOM)
+    0x8b5c_736e, // Black Boxers Underwear #02 (CAT_UNDERWEAR_BOTTOM)
+    0xb01f_da7c, // Black Briefs Underwear #02 (CAT_UNDERWEAR_BOTTOM)
+    0x47d5_1af3, // Black Branded Shorts #01 (CAT_SHORTS)
+];
+
+/// Returns `true` when `cat` covers the upper torso / chest.
+/// Set `include_outerwear = false` for removal planning so removing an inner shirt under an open
+/// jacket still equips a modest bra/tank underneath; set `true` for the passive watchdog so stock
+/// outfits with closed jackets/coats never false-trigger.
+#[inline]
+pub fn is_upper_cover_cat(cat: u32, include_outerwear: bool) -> bool {
+    if matches!(
+        cat,
+        CAT_SHIRTS
+            | CAT_TSHIRTS
+            | 0x3459_6ce1 // T-Shirts & Tops alt
+            | 0x96b7_9275 // T-Shirts & Tops alt
+            | CAT_TANKTOPS
+            | CAT_SWEATSHIRTS
+            | CAT_HOODIES
+            | CAT_UNDERWEAR_BRA
+            | 0x1fa3_2872 // Bodysuits & Swimsuits
+            | CAT_DRESS
+            | CAT_COSTUME
+            | 0xef5a_87f3 // Full Costume
+            | 0xf8bb_65be // Body Armor
+    ) {
+        return true;
+    }
+    include_outerwear
+        && matches!(
+            cat,
+            CAT_JACKETS
+                | CAT_VESTS
+                | 0xac64_1c9a // Vests & Gilets alt
+        )
+}
+
+/// Returns `true` when `cat` covers the lower body / waist / pelvis.
+#[inline]
+pub fn is_lower_cover_cat(cat: u32) -> bool {
+    matches!(
+        cat,
+        CAT_PANTS
+            | CAT_SHORTS
+            | 0x4e34_7dc1 // Shorts alt
+            | CAT_SKIRTS
+            | CAT_UNDERWEAR_BOTTOM
+            | CAT_DRESS
+            | 0x1fa3_2872 // Bodysuits & Swimsuits
+            | CAT_COSTUME
+            | 0xef5a_87f3 // Full Costume
+    )
+}
+
+/// Returns `(need_top_cover, need_bottom_cover)` for `mp_type` (`1 = Female`, `0 = Male`)
+/// given the ped's equipped category hashes.
+#[inline]
+pub fn no_nude_missing_coverage(
+    mp_type: u8,
+    equipped_cats: &[u32],
+    include_outerwear: bool,
+) -> (bool, bool) {
+    let need_top_cover =
+        mp_type == 1 && !equipped_cats.iter().any(|&c| is_upper_cover_cat(c, include_outerwear));
+    let need_bottom_cover = !equipped_cats.iter().any(|&c| is_lower_cover_cat(c));
+    (need_top_cover, need_bottom_cover)
+}
+
+/// Result of planning a clothing removal under the backend No-Nude Guard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoNudeRemovalPlan {
+    pub safe_remove_cats: Vec<u32>,
+    pub need_top_fallback: bool,
+    pub need_bottom_fallback: bool,
+}
+
+/// Plans a safe, non-nude removal from `equipped_cats`. Preserves already-worn bra/underwear if
+/// removing them would expose the character instead of stripping and re-equipping them, and flags
+/// whether a modest top/bottom fallback must be equipped first.
+pub fn plan_no_nude_removal(
+    mp_type: u8,
+    equipped_cats: &[u32],
+    requested_remove: &[u32],
+) -> NoNudeRemovalPlan {
+    let mut safe_remove_cats = Vec::with_capacity(requested_remove.len());
+    for &c in requested_remove {
+        if c != 0 && !safe_remove_cats.contains(&c) {
+            safe_remove_cats.push(c);
+        }
+    }
+    let remaining: Vec<u32> = equipped_cats
+        .iter()
+        .copied()
+        .filter(|&c| c != 0 && !safe_remove_cats.contains(&c))
+        .collect();
+    let (mut need_top, mut need_bottom) = no_nude_missing_coverage(mp_type, &remaining, false);
+    if need_top
+        && safe_remove_cats.contains(&CAT_UNDERWEAR_BRA)
+        && equipped_cats.contains(&CAT_UNDERWEAR_BRA)
+    {
+        safe_remove_cats.retain(|&c| c != CAT_UNDERWEAR_BRA);
+        need_top = false;
+    }
+    if need_bottom
+        && safe_remove_cats.contains(&CAT_UNDERWEAR_BOTTOM)
+        && equipped_cats.contains(&CAT_UNDERWEAR_BOTTOM)
+    {
+        safe_remove_cats.retain(|&c| c != CAT_UNDERWEAR_BOTTOM);
+        need_bottom = false;
+    }
+    NoNudeRemovalPlan {
+        safe_remove_cats,
+        need_top_fallback: need_top,
+        need_bottom_fallback: need_bottom,
+    }
+}
+
+/// Returns the ordered modest fallback item hash candidates for `(mp_type, is_top)`.
+#[inline]
+pub fn no_nude_fallback_candidates(mp_type: u8, is_top: bool) -> &'static [u32] {
+    match (mp_type, is_top) {
+        (1, true) => &NO_NUDE_FEMALE_TOP_FALLBACKS,
+        (1, false) => &NO_NUDE_FEMALE_BOTTOM_FALLBACKS,
+        (0, false) => &NO_NUDE_MALE_BOTTOM_FALLBACKS,
+        _ => &[],
+    }
+}
+
 /// Target for Live 3D On-Ped Hover Try-On Preview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WardrobePreviewTarget {
@@ -725,5 +871,82 @@ mod tests {
         assert!(pants_post.contains(&CAT_SHORTS));
         assert!(!pants_post.contains(&CAT_BODYNIPPLES));
         assert!(!pants_post.contains(&CAT_HAIR));
+    }
+
+    #[test]
+    fn no_nude_guard_covers_female_top_and_both_bottoms_without_false_positives() {
+        // Female Remove Top / Shirt on [T-Shirt, Pants] -> needs top fallback, removes shirt cleanly.
+        let p = plan_no_nude_removal(1, &[CAT_TSHIRTS, CAT_PANTS], &[CAT_SHIRTS, CAT_TSHIRTS, CAT_TANKTOPS, CAT_SWEATSHIRTS]);
+        assert!(p.need_top_fallback);
+        assert!(!p.need_bottom_fallback);
+        assert!(p.safe_remove_cats.contains(&CAT_TSHIRTS));
+
+        // Female Remove Top / Shirt under open Jacket -> still needs bra/tank fallback underneath!
+        let p = plan_no_nude_removal(1, &[CAT_JACKETS, CAT_TSHIRTS, CAT_PANTS], &[CAT_TSHIRTS]);
+        assert!(p.need_top_fallback);
+        assert!(!p.need_bottom_fallback);
+
+        // Female & Male Remove Bottoms -> both need modest bottom fallback.
+        let pf = plan_no_nude_removal(1, &[CAT_TSHIRTS, CAT_PANTS], &[CAT_PANTS, CAT_SHORTS, CAT_SKIRTS]);
+        assert!(!pf.need_top_fallback);
+        assert!(pf.need_bottom_fallback);
+        let pm = plan_no_nude_removal(0, &[CAT_TSHIRTS, CAT_PANTS], &[CAT_PANTS, CAT_SHORTS, CAT_SKIRTS]);
+        assert!(!pm.need_top_fallback);
+        assert!(pm.need_bottom_fallback);
+
+        // Male Remove Top / Shirt -> shirtless male allowed (no fallback required).
+        let p = plan_no_nude_removal(0, &[CAT_TSHIRTS, CAT_PANTS], &[CAT_TSHIRTS]);
+        assert!(!p.need_top_fallback);
+        assert!(!p.need_bottom_fallback);
+
+        // Female Remove Dress when dress is the only garment -> BOTH fallbacks needed.
+        let p = plan_no_nude_removal(1, &[CAT_DRESS], &[CAT_DRESS]);
+        assert!(p.need_top_fallback);
+        assert!(p.need_bottom_fallback);
+
+        // Female Remove Bra while wearing T-Shirt -> removes bra cleanly with no fallback.
+        let p = plan_no_nude_removal(1, &[CAT_TSHIRTS, CAT_UNDERWEAR_BRA, CAT_PANTS], &[CAT_UNDERWEAR_BRA]);
+        assert!(!p.need_top_fallback);
+        assert!(!p.need_bottom_fallback);
+        assert_eq!(p.safe_remove_cats, vec![CAT_UNDERWEAR_BRA]);
+
+        // Female Remove Bra when bra is the only upper layer -> keeps bra!
+        let p = plan_no_nude_removal(1, &[CAT_UNDERWEAR_BRA, CAT_PANTS], &[CAT_UNDERWEAR_BRA]);
+        assert!(p.safe_remove_cats.is_empty());
+        assert!(!p.need_top_fallback);
+
+        // Male Remove Underwear Bottom when boxers are the only lower layer -> keeps boxers!
+        let p = plan_no_nude_removal(0, &[CAT_UNDERWEAR_BOTTOM], &[CAT_UNDERWEAR_BOTTOM]);
+        assert!(p.safe_remove_cats.is_empty());
+        assert!(!p.need_bottom_fallback);
+
+        // One-piece outfits (Dress / Bodysuit / Full Costume / Fursuit) cover BOTH top & bottom.
+        for one_piece in [CAT_DRESS, 0x1fa3_2872, 0xef5a_87f3, CAT_COSTUME] {
+            assert_eq!(no_nude_missing_coverage(1, &[one_piece], false), (false, false));
+            assert_eq!(no_nude_missing_coverage(0, &[one_piece], false), (false, false));
+        }
+
+        // Passive watchdog (`include_outerwear = true`) treats jackets as upper cover.
+        assert_eq!(no_nude_missing_coverage(1, &[CAT_JACKETS, CAT_PANTS], true), (false, false));
+        assert_eq!(no_nude_missing_coverage(1, &[CAT_JACKETS, CAT_PANTS], false), (true, false));
+
+        // Verify all fallback candidate slices match expectations and exist in names.json.
+        assert_eq!(no_nude_fallback_candidates(1, true), &NO_NUDE_FEMALE_TOP_FALLBACKS);
+        assert_eq!(no_nude_fallback_candidates(1, false), &NO_NUDE_FEMALE_BOTTOM_FALLBACKS);
+        assert_eq!(no_nude_fallback_candidates(0, false), &NO_NUDE_MALE_BOTTOM_FALLBACKS);
+        assert!(no_nude_fallback_candidates(0, true).is_empty());
+
+        let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/trainer");
+        let _ = crate::names::reload(&assets_dir);
+        for &h in NO_NUDE_FEMALE_TOP_FALLBACKS
+            .iter()
+            .chain(NO_NUDE_FEMALE_BOTTOM_FALLBACKS.iter())
+            .chain(NO_NUDE_MALE_BOTTOM_FALLBACKS.iter())
+        {
+            assert!(
+                crate::names::lookup_wardrobe_item(h).is_some(),
+                "No-Nude fallback hash 0x{h:08x} missing from names.json"
+            );
+        }
     }
 }

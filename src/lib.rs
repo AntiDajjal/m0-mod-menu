@@ -59,6 +59,7 @@ static MOD_MENU_ONLY_MIRROR: AtomicBool = AtomicBool::new(false);
 static TOAST_ACTIVE_MIRROR: AtomicBool = AtomicBool::new(true);
 static QUICK_HOTKEYS_MIRROR: AtomicBool = AtomicBool::new(true);
 static NEURAL_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(0);
+static PIC_PRESET_MIRROR: AtomicU8 = AtomicU8::new(0);
 static PIC_SHARPEN_MIRROR: AtomicU8 = AtomicU8::new(0);
 static PIC_CLARITY_MIRROR: AtomicU8 = AtomicU8::new(0);
 static PIC_DEHAZE_MIRROR: AtomicU8 = AtomicU8::new(0);
@@ -361,7 +362,11 @@ fn sync_mirrors(menu: &BoostMenuState) {
         },
         Ordering::Relaxed,
     );
-    let pic = menu.cfg.picture;
+    PIC_PRESET_MIRROR.store(menu.cfg.picture.preset as u8, Ordering::Relaxed);
+    let pic = menu
+        .cfg
+        .picture
+        .resolve_effective(m0_trainer_engine::cached_world_clock_hm());
     PIC_SHARPEN_MIRROR.store(pic.sharpen_pct, Ordering::Relaxed);
     PIC_CLARITY_MIRROR.store(pic.clarity_pct, Ordering::Relaxed);
     PIC_DEHAZE_MIRROR.store(pic.dehaze_pct, Ordering::Relaxed);
@@ -781,20 +786,30 @@ pub fn neural_clarity_params() -> Option<[f32; 12]> {
     if neural_engine::should_pause_clarity_shader() {
         return None;
     }
-    let pic = config::PictureSettings {
-        preset: config::PicturePreset::Custom,
-        sharpen_pct: PIC_SHARPEN_MIRROR.load(Ordering::Relaxed),
-        clarity_pct: PIC_CLARITY_MIRROR.load(Ordering::Relaxed),
-        dehaze_pct: PIC_DEHAZE_MIRROR.load(Ordering::Relaxed),
-        brightness_pct: PIC_BRIGHTNESS_MIRROR.load(Ordering::Relaxed),
-        contrast_pct: PIC_CONTRAST_MIRROR.load(Ordering::Relaxed),
-        gamma_pct: PIC_GAMMA_MIRROR.load(Ordering::Relaxed),
-        vibrance_pct: PIC_VIBRANCE_MIRROR.load(Ordering::Relaxed),
-        saturation_pct: PIC_SATURATION_MIRROR.load(Ordering::Relaxed),
-        temperature_pct: PIC_TEMPERATURE_MIRROR.load(Ordering::Relaxed),
-        shadow_lift_pct: PIC_SHADOW_LIFT_MIRROR.load(Ordering::Relaxed),
-        vignette_pct: PIC_VIGNETTE_MIRROR.load(Ordering::Relaxed),
-        split_compare: PIC_SPLIT_MIRROR.load(Ordering::Relaxed),
+    let preset = config::PicturePreset::from_u8(PIC_PRESET_MIRROR.load(Ordering::Relaxed));
+    let pic = if preset == config::PicturePreset::AutoDayNight {
+        config::PictureSettings {
+            preset,
+            split_compare: PIC_SPLIT_MIRROR.load(Ordering::Relaxed),
+            ..config::PictureSettings::from_preset(preset)
+        }
+        .resolve_effective(m0_trainer_engine::cached_world_clock_hm())
+    } else {
+        config::PictureSettings {
+            preset: config::PicturePreset::Custom,
+            sharpen_pct: PIC_SHARPEN_MIRROR.load(Ordering::Relaxed),
+            clarity_pct: PIC_CLARITY_MIRROR.load(Ordering::Relaxed),
+            dehaze_pct: PIC_DEHAZE_MIRROR.load(Ordering::Relaxed),
+            brightness_pct: PIC_BRIGHTNESS_MIRROR.load(Ordering::Relaxed),
+            contrast_pct: PIC_CONTRAST_MIRROR.load(Ordering::Relaxed),
+            gamma_pct: PIC_GAMMA_MIRROR.load(Ordering::Relaxed),
+            vibrance_pct: PIC_VIBRANCE_MIRROR.load(Ordering::Relaxed),
+            saturation_pct: PIC_SATURATION_MIRROR.load(Ordering::Relaxed),
+            temperature_pct: PIC_TEMPERATURE_MIRROR.load(Ordering::Relaxed),
+            shadow_lift_pct: PIC_SHADOW_LIFT_MIRROR.load(Ordering::Relaxed),
+            vignette_pct: PIC_VIGNETTE_MIRROR.load(Ordering::Relaxed),
+            split_compare: PIC_SPLIT_MIRROR.load(Ordering::Relaxed),
+        }
     };
     compute_picture_and_motion_params(
         pic,

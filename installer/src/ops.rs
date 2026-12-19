@@ -1919,9 +1919,9 @@ impl PresetChoice {
             (Self::MaxRtSeriesX2k, _) => "1440p Series X Full RT + 4x FG (Shader-hash-safe City RT)",
             (Self::MaxRtSeriesS2k, 1080) => "1080p Series S Max RT + 2x FG (Lower VRAM & CPU draw calls)",
             (Self::MaxRtSeriesS2k, _) => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
-            (Self::MaxVisualsRt, 1080) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG",
-            (Self::MaxVisualsRt, 1440) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 2x FG",
-            (Self::MaxVisualsRt, _) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
+            (Self::MaxVisualsRt, 1080) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 2x FG",
+            (Self::MaxVisualsRt, 1440) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 2x FG",
+            (Self::MaxVisualsRt, _) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 3x FG",
             _ => self.summary(),
         }
     }
@@ -2019,7 +2019,7 @@ impl PresetChoice {
             Self::MaxRtSeriesS2k => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
             Self::MaxRtSeriesX4k => "4K 2160p Series X Max RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             Self::MaxRtSeriesS4k => "4K 2160p Series S Max RT + 3x FG (Smooth 4K RT w/ headroom)",
-            Self::MaxVisualsRt => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Cinema HDR • 3x FG",
+            Self::MaxVisualsRt => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 3x FG",
             Self::LowVramSafe => "Safe 8-12 GB VRAM cap + shared alias + 512M mips (Series S)",
             Self::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen (F10 FG, Reflex 2 & extra tweaks OFF)",
             Self::StockClean => "100% vanilla Larp defaults — zero M0 engine overrides",
@@ -4023,6 +4023,11 @@ pub fn install_m0_vodka(
     if !hk.mod_menu_only {
         let install_cfg = BoostConfig::load(&m0_dir, hw);
         let data_dir = resolve_vodka_data_dir(&vodka_dir);
+    // Clear stale NR session lock after a prior crash when no vodka.exe instance is running.
+    let nr_lock = data_dir.join("7952987A").join("nr-session.lock");
+    if nr_lock.is_file() && !is_vodka_running() {
+        let _ = std::fs::remove_file(&nr_lock);
+    }
         let f10_ini = data_dir.join("7952987A").join("settings.ini");
         if install_cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
             || f10_ini.is_file()
@@ -4117,6 +4122,11 @@ pub fn apply_preset_to_vodka(
 
     // Sync VODKA's <dataDir>\7952987A\settings.ini (never touches options.ini!)
     let data_dir = resolve_vodka_data_dir(&vodka_dir);
+    // Clear stale NR session lock after a prior crash when no vodka.exe instance is running.
+    let nr_lock = data_dir.join("7952987A").join("nr-session.lock");
+    if nr_lock.is_file() && !is_vodka_running() {
+        let _ = std::fs::remove_file(&nr_lock);
+    }
     let f10_ini = data_dir.join("7952987A").join("settings.ini");
     if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
         || f10_ini.is_file()
@@ -4187,6 +4197,19 @@ pub fn uninstall_m0_vodka(raw_path: &Path, purge_config: bool) -> Result<Vec<Str
 
 /// Builds VODKA Direct Play runtime env overrides (`LARP_RESOLUTION`, `LARP_DLSS_PATH`,
 /// `LARP_STREAMLINE_DIR`, `LARP_FSR_PATH`, `LARP_XESS_PATH`, and Ryzen 6C/12T contention guards).
+fn vodka_json_dlss_int8_enabled(cfg_txt: &str) -> bool {
+    if json_extract_bool_field(cfg_txt, "dlssInt8") == Some(true) {
+        return true;
+    }
+    json_extract_string_field(cfg_txt, "dlssInt8").is_some_and(|raw| {
+        let t = raw.trim();
+        !t.is_empty()
+            && !t.eq_ignore_ascii_case("off")
+            && !t.eq_ignore_ascii_case("false")
+            && t != "0"
+    })
+}
+
 pub fn vodka_direct_launch_env(
     vodka_dir: &Path,
     exe_dir: &Path,
@@ -4200,6 +4223,10 @@ pub fn vodka_direct_launch_env(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "hardware".to_owned());
     envs.push(("LARP_RT", rt_val));
+    let ultrawide_on = json_extract_bool_field(cfg_txt, "ultrawide").unwrap_or(false);
+    if ultrawide_on {
+        envs.push(("LARP_ULTRAWIDE", "1".into()));
+    }
     let res = json_extract_string_field(cfg_txt, "resolution")
         .and_then(|raw| {
             let trimmed = raw.trim();
@@ -4209,7 +4236,7 @@ pub fn vodka_direct_launch_env(
             (w >= 1280 && h >= 720).then(|| format!("{w}x{h}"))
         })
         .or_else(|| {
-            (hw.display_w >= 1280 && hw.display_h >= 720)
+            (!ultrawide_on && hw.display_w >= 1280 && hw.display_h >= 720)
                 .then(|| format!("{}x{}", hw.display_w, hw.display_h))
         });
     if let Some(r) = res {
@@ -4345,6 +4372,8 @@ pub fn vodka_direct_launch_env(
     if hw.is_nvidia {
         if !m0_cfg.reflex_sleep || dlss5_fg_active {
             envs.push(("LARP_REFLEX_SLEEP", "0".into()));
+            envs.push(("LARP_SL_REFLEX_SLEEP", "0".into()));
+            envs.push(("LARP_REFLEX_CPU_SLEEP", "never".into()));
         }
         let reflex2_on = hw.supports_reflex2()
             && m0_cfg.reflex_mode == m0_mod_menu::config::ReflexMode::Reflex2FrameWarp;
@@ -4356,14 +4385,6 @@ pub fn vodka_direct_launch_env(
                 envs.push(("LARP_FG_BACKEND", "streamline".into()));
                 envs.push(("LARP_REFLEX2", "1".into()));
                 envs.push(("LARP_LATEWARP", "1".into()));
-                if !m0_cfg.reflex2_allow_fg {
-                    // Leave `LARP_FRAME_GENERATION` unset so F10 stays live-editable (`settings.ini` sets off).
-                    envs.push(("LARP_MFG_UNLOCKER", "0".into()));
-                } else if m0_cfg.mfg_unlocker
-                    && hw.gpu_arch != m0_mod_menu::config::GpuArch::NvidiaBlackwell
-                {
-                    envs.push(("LARP_MFG_UNLOCKER", "1".into()));
-                }
                 if m0_cfg.reflex2_anti_smear {
                     envs.push(("LARP_FRAME_WARP_ORBIT", "0".into()));
                     envs.push(("LARP_FRAME_WARP_PITCH", "0".into()));
@@ -4383,8 +4404,27 @@ pub fn vodka_direct_launch_env(
             }
             _ => {}
         }
-        if dlss5_fg_active && !reflex2_on {
+        let is_blackwell = hw.gpu_arch == m0_mod_menu::config::GpuArch::NvidiaBlackwell;
+        let is_ada = hw.gpu_arch == m0_mod_menu::config::GpuArch::NvidiaAda;
+        let is_rtx20_30 = matches!(
+            hw.gpu_arch,
+            m0_mod_menu::config::GpuArch::NvidiaTuring | m0_mod_menu::config::GpuArch::NvidiaAmpere
+        );
+        let int8_fg_on = is_rtx20_30 && vodka_json_dlss_int8_enabled(cfg_txt);
+        let fg_blocked = dlss5_fg_active || (reflex2_on && !m0_cfg.reflex2_allow_fg);
+        if fg_blocked {
+            // Leave `LARP_FRAME_GENERATION` unset so F10 stays live-editable (`settings.ini` sets off).
             envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+        } else if int8_fg_on {
+            envs.push(("LARP_DLSS_INT8_FG", "1".into()));
+            envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+        } else if is_ada && m0_cfg.dlss5_enabled {
+            envs.push(("LARP_MFG_UNLOCKER", "0".into()));
+        } else if !is_blackwell
+            && (m0_cfg.mfg_unlocker
+                || json_extract_bool_field(cfg_txt, "useMfgUnlocker") == Some(true))
+        {
+            envs.push(("LARP_MFG_UNLOCKER", "1".into()));
         }
     }
     let has_v076 = m0_mod_menu::injector::vodka_has_v076_scheduler(vodka_dir)
@@ -4483,6 +4523,11 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
         }
     };
     let data_dir = resolve_vodka_data_dir(&vodka_dir);
+    // Clear stale NR session lock after a prior crash when no vodka.exe instance is running.
+    let nr_lock = data_dir.join("7952987A").join("nr-session.lock");
+    if nr_lock.is_file() && !is_vodka_running() {
+        let _ = std::fs::remove_file(&nr_lock);
+    }
 
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -9016,22 +9061,25 @@ mod tests {
         assert!(direct_env.iter().any(|(k, _)| *k == "LARP_XESS_PATH"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_OPT_FEED_UNLOCKED" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "0"));
-        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_DRIVER_CACHE_TRIM" && v == "0"));
+        assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_DRIVER_CACHE_TRIM"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_REFLEX_SLEEP" && v == "0"));
-        assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_SEND_AS_PREPARED"));
+        assert!(direct_env.iter().any(|(k, v)| *k == "LARP_SEND_AS_PREPARED" && v == "0"));
+        assert!(!direct_env.iter().any(|(k, _)| *k == "LARP_THIN_THREADS"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_ORBIT" && v == "0"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_PITCH" && v == "0"));
 
-        // Verify VODKA v0.7.6+ scheduler detection emits LARP_DEFER_LISTS=1, LARP_THIN_THREADS=6,
-        // LARP_INFLATE_CACHE_MB=512, and LARP_DSTORAGE_PRIORITY=match in Direct Play env.
+        // Verify VODKA v0.7.6+ scheduler detection keeps LARP_DEFER_LISTS=0 / LARP_SEND_AS_PREPARED=0
+        // and omits LARP_THIN_THREADS on NVIDIA while emitting inflate cache + DStorage priority.
         std::fs::write(
             vodka.join("CHANGELOG.md"),
             "## 0.7.6 - Driving texture streaming\nLARP_THIN_STREAM_YIELD\n",
         )
         .unwrap();
         let env_076 = vodka_direct_launch_env(&vodka, &vodka, "", &hw_5600x);
-        assert!(env_076.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "1"));
-        assert!(env_076.iter().any(|(k, v)| *k == "LARP_THIN_THREADS" && v == "6"));
+        assert!(env_076.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "0"));
+        assert!(env_076.iter().any(|(k, v)| *k == "LARP_SEND_AS_PREPARED" && v == "0"));
+        assert!(!env_076.iter().any(|(k, _)| *k == "LARP_THIN_THREADS"));
+        assert!(env_076.iter().any(|(k, v)| *k == "LARP_OPT_FEED_UNLOCKED" && v == "0"));
         assert!(env_076.iter().any(|(k, v)| *k == "LARP_INFLATE_CACHE_MB" && v == "512"));
         assert!(env_076.iter().any(|(k, v)| *k == "LARP_DSTORAGE_PRIORITY" && v == "match"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_AHEAD" && v == "0.7"));
@@ -9233,14 +9281,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("M0ModMenu")).unwrap();
         std::fs::write(tmp.join("vodka.exe"), b"MZ").unwrap();
-        let ini_path = tmp.join("M0ModMenu").join("M0Config.ini");
+        let ini_dir = tmp.join("M0ModMenu");
 
         // 1. Reflex 2 (`reflex2_allow_fg = false`)
         let mut cfg = BoostConfig::for_hardware(&hw);
         cfg.reflex_mode = m0_mod_menu::config::ReflexMode::Reflex2FrameWarp;
         cfg.reflex2_allow_fg = false;
         cfg.dlss5_enabled = false;
-        cfg.save(&ini_path).unwrap();
+        cfg.save(&ini_dir).unwrap();
         let r2_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
         assert!(
             !r2_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
@@ -9251,7 +9299,7 @@ mod tests {
         cfg.reflex_mode = m0_mod_menu::config::ReflexMode::Reflex1;
         cfg.dlss5_enabled = true;
         cfg.dlss5_fg_mult = 2;
-        cfg.save(&ini_path).unwrap();
+        cfg.save(&ini_dir).unwrap();
         let dlss5_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
         assert!(
             !dlss5_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
@@ -9261,7 +9309,7 @@ mod tests {
         // 3. Reflex 1 + DLSS 5 OFF
         cfg.dlss5_enabled = false;
         cfg.dlss5_fg_mult = 0;
-        cfg.save(&ini_path).unwrap();
+        cfg.save(&ini_dir).unwrap();
         let clean_env = vodka_direct_launch_env(&tmp, &tmp, "", &hw);
         assert!(
             !clean_env.iter().any(|(k, _)| *k == "LARP_FRAME_GENERATION"),
@@ -9540,5 +9588,98 @@ mod tests {
         assert!(bogdy.join("dlss").join("nvngx_dlssnr.dll").is_file());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn vodka_v081_direct_launch_env_reflex_ultrawide_and_int8_fg() {
+        let tmp = std::env::temp_dir().join(format!("m0_vodka_v081_ops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("M0ModMenu")).unwrap();
+        std::fs::write(tmp.join("vodka.exe"), b"MZ").unwrap();
+        let ini_dir = tmp.join("M0ModMenu");
+
+        // 1. RTX 5060 Ti: Reflex Sleep split + Ultrawide Auto + no MFGUnlocker
+        let mut hw_50 = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 3840,
+            display_h: 1600,
+            ..HardwareProfile::default()
+        };
+        hw_50.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_050,
+        });
+        let mut cfg_50 = BoostConfig::for_hardware(&hw_50);
+        cfg_50.reflex_sleep = false;
+        cfg_50.mfg_unlocker = true;
+        cfg_50.save(&ini_dir).unwrap();
+        let env_50 = vodka_direct_launch_env(
+            &tmp,
+            &tmp,
+            r#"{"launch":{"ultrawide":true,"resolution":"auto","useMfgUnlocker":true}}"#,
+            &hw_50,
+        );
+        assert!(env_50.iter().any(|(k, v)| *k == "LARP_SL_REFLEX_SLEEP" && v == "0"));
+        assert!(env_50.iter().any(|(k, v)| *k == "LARP_REFLEX_CPU_SLEEP" && v == "never"));
+        assert!(env_50.iter().any(|(k, v)| *k == "LARP_ULTRAWIDE" && v == "1"));
+        assert!(!env_50.iter().any(|(k, _)| *k == "LARP_RESOLUTION"));
+        assert!(!env_50.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "1"));
+
+        // 2. RTX 3070 (Ampere) + dlssInt8: "auto-precision" -> LARP_DLSS_INT8_FG=1 & LARP_MFG_UNLOCKER=0
+        let mut hw_30 = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_30.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 3070".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2484,
+            vram_mb: 8_192,
+        });
+        let mut cfg_30 = BoostConfig::for_hardware(&hw_30);
+        cfg_30.mfg_unlocker = true;
+        cfg_30.dlss5_enabled = false;
+        cfg_30.save(&ini_dir).unwrap();
+        let env_30 = vodka_direct_launch_env(
+            &tmp,
+            &tmp,
+            r#"{"launch":{"ultrawide":false,"dlssInt8":"auto-precision","useMfgUnlocker":true}}"#,
+            &hw_30,
+        );
+        assert!(env_30.iter().any(|(k, v)| *k == "LARP_DLSS_INT8_FG" && v == "1"));
+        assert!(env_30.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
+        assert_eq!(env_30.iter().filter(|(k, _)| *k == "LARP_MFG_UNLOCKER").count(), 1);
+
+        // 3. RTX 4080 (Ada) + DLSS 5 (openNR) -> LARP_MFG_UNLOCKER=0
+        let mut hw_40 = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            ..HardwareProfile::default()
+        };
+        hw_40.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2704,
+            vram_mb: 16_384,
+        });
+        let mut cfg_40 = BoostConfig::for_hardware(&hw_40);
+        cfg_40.mfg_unlocker = true;
+        cfg_40.dlss5_enabled = true;
+        cfg_40.dlss5_fg_mult = 0;
+        cfg_40.save(&ini_dir).unwrap();
+        let env_40 = vodka_direct_launch_env(
+            &tmp,
+            &tmp,
+            r#"{"launch":{"ultrawide":false,"dlssInt8":"off","useMfgUnlocker":true}}"#,
+            &hw_40,
+        );
+        assert!(env_40.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
+        assert!(!env_40.iter().any(|(k, _)| *k == "LARP_DLSS_INT8_FG"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -464,6 +464,7 @@ pub enum ItemAction {
     CycleRsMotionSharpness,
     CyclePicturePreset,
     ApplyCrispNoBlurQuick,
+    ApplyAutoDayNightQuick,
     AdjustPicSharpen,
     AdjustPicClarity,
     AdjustPicDehaze,
@@ -1421,6 +1422,27 @@ impl BoostMenuState {
         let Some(action) = self.items.get(idx).map(|it| it.action) else {
             return DeferredIo::None;
         };
+        if self.cfg.picture.preset == crate::config::PicturePreset::AutoDayNight
+            && matches!(
+                action,
+                ItemAction::AdjustPicSharpen
+                    | ItemAction::AdjustPicClarity
+                    | ItemAction::AdjustPicDehaze
+                    | ItemAction::AdjustPicBrightness
+                    | ItemAction::AdjustPicContrast
+                    | ItemAction::AdjustPicGamma
+                    | ItemAction::AdjustPicVibrance
+                    | ItemAction::AdjustPicSaturation
+                    | ItemAction::AdjustPicTemperature
+                    | ItemAction::AdjustPicShadowLift
+                    | ItemAction::AdjustPicVignette
+            )
+        {
+            self.cfg.picture = self
+                .cfg
+                .picture
+                .resolve_effective(m0_trainer_engine::cached_world_clock_hm());
+        }
         self.cursor = idx;
         let f = frac.clamp(0.0, 1.0);
         let pick_u32 = |vals: &[u32]| -> u32 {
@@ -3143,7 +3165,26 @@ impl BoostMenuState {
                 );
                 save_auto = true;
             }
+            ItemAction::ApplyAutoDayNightQuick => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg
+                    .picture
+                    .apply_preset(crate::config::PicturePreset::AutoDayNight);
+                self.push_toast(
+                    "Auto Day/Night APPLIED (Day: Cinema HDR • Night: Night Clarity • Smooth Dawn/Dusk Blend)!",
+                    true,
+                );
+                save_auto = true;
+            }
             ItemAction::AdjustPicSharpen => {
+                if self.cfg.picture.preset == crate::config::PicturePreset::AutoDayNight {
+                    self.cfg.picture = self
+                        .cfg
+                        .picture
+                        .resolve_effective(m0_trainer_engine::cached_world_clock_hm());
+                }
                 let d = if delta == 0 { 1 } else { delta };
                 let next = (self.cfg.picture.sharpen_pct as i32 + d * 5).clamp(0, 100) as u8;
                 self.cfg.picture.sharpen_pct = next;
@@ -4111,13 +4152,17 @@ impl BoostMenuState {
                         | SubmenuId::TrainerChaosRoulette
                         | SubmenuId::TrainerEquippedParts
                         | SubmenuId::TrainerBodyStudio
-                ) {
+                ) || (self.submenu == SubmenuId::TrainerPicture
+                    && self.cfg.picture.preset == crate::config::PicturePreset::AutoDayNight)
+                {
                     self.rebuild_items();
                 }
                 self.dirty_ui = true;
             }
         } else if self.open
-            && matches!(self.submenu, SubmenuId::Diagnostics | SubmenuId::Dlss5Engine)
+            && (matches!(self.submenu, SubmenuId::Diagnostics | SubmenuId::Dlss5Engine)
+                || (self.submenu == SubmenuId::PictureStudio
+                    && self.cfg.picture.preset == crate::config::PicturePreset::AutoDayNight))
             && self.last_diag_refresh.elapsed()
                 >= if self.submenu == SubmenuId::Dlss5Engine {
                     Duration::from_millis(350)
@@ -6966,7 +7011,27 @@ impl BoostMenuState {
 
     fn build_picture_studio_items(&self) -> Vec<MenuItem> {
         let c = &self.cfg;
-        let p = c.picture;
+        let clock_hm = m0_trainer_engine::cached_world_clock_hm();
+        let p = c.picture.resolve_effective(clock_hm);
+        let is_auto_dn = c.picture.preset == crate::config::PicturePreset::AutoDayNight;
+        let preset_val = if is_auto_dn {
+            crate::config::PictureSettings::auto_phase_label(clock_hm).to_owned()
+        } else {
+            c.picture.preset.name().to_owned()
+        };
+        let preset_detail = if is_auto_dn {
+            if let Some((h, m)) = clock_hm {
+                let pct = (crate::config::PictureSettings::night_blend_factor(h, m) * 100.0)
+                    .round() as u32;
+                format!(
+                    "Live clock {h:02}:{m:02} (Night blend {pct}%) — Cinema HDR by day (06:30-18:30), Night Clarity at night (19:30-05:30)."
+                )
+            } else {
+                "Waiting for live world clock — using Day Cinema HDR until game world loads, then auto-blends to Night Clarity at night.".to_owned()
+            }
+        } else {
+            "Zero restart — works live in SDR, HDR10 & scRGB across Darner, Victory, Foxhunter, Vodka & Larp.".to_owned()
+        };
         let fmt_signed = |v: i8| -> String {
             if v > 0 {
                 format!("+{v}%")
@@ -6991,11 +7056,18 @@ impl BoostMenuState {
         vec![
             MenuItem::value(
                 "Picture Preset",
-                p.preset.name(),
+                preset_val,
                 ItemAction::CyclePicturePreset,
                 ApplyMode::LiveInstant,
-                "Instant curated looks: No Blur + Sharp, Natural, Vivid Leonida, Cinema HDR, Night Clarity",
-                "Zero restart — works live in SDR, HDR10 & scRGB across Darner, Victory, Foxhunter, Vodka & Larp.",
+                "Instant curated looks: Auto (Day/Night), No Blur + Sharp, Natural, Vivid Leonida, Cinema HDR, Night Clarity",
+                preset_detail,
+            ),
+            MenuItem::action_btn(
+                "1-Click Auto Day/Night (Cinema <-> Night)",
+                ItemAction::ApplyAutoDayNightQuick,
+                ApplyMode::LiveInstant,
+                "Daytime: Cinema HDR  |  Nighttime: Night Clarity  |  Smooth 1h Dawn/Dusk Blend",
+                "Reads GTA VI's live in-game clock lock-free — automatically shifts from Cinema HDR in daylight to Night Clarity after sunset.",
             ),
             MenuItem::action_btn(
                 "1-Click No Blur + Sharp Look",
@@ -8290,17 +8362,17 @@ mod tests {
     }
 
     #[test]
-    fn wardrobe_hover_does_not_auto_select_until_enter_or_click() {
+    fn wardrobe_live_preview_enabled_by_default_and_toggles_cleanly() {
         let _ = m0_trainer_engine::names::reload(std::path::Path::new("assets/trainer"));
         let hw = HardwareProfile::default();
         let cfg = BoostConfig::for_hardware(&hw);
         let mut menu = BoostMenuState::new(cfg, hw);
         menu.open = true;
 
-        // Default MUST be hover auto-equip OFF so moving cursor never equips items automatically!
+        // Default is live 3D on-ped hover try-on preview ON!
         assert!(
-            !menu.trainer.wardrobe_live_preview,
-            "wardrobe_live_preview must default to false (equip only on Enter/Click)"
+            menu.trainer.wardrobe_live_preview,
+            "wardrobe_live_preview must default to true (live 3D try-on on hover)"
         );
 
         menu.submenu = SubmenuId::TrainerClothingTops;
@@ -8316,18 +8388,18 @@ mod tests {
             })
             .expect("Tops department must list wearable items");
 
-        // Moving cursor / hovering onto an item MUST NOT set wardrobe_preview_target,
-        // while still rendering the right-hand 2D Studio swatch card!
+        // Hovering an item sets wardrobe_preview_target AND renders the right-hand Studio card
+        // with live preview active.
         menu.cursor = item_idx;
         menu.sync_vehicle_preview();
         assert!(
-            menu.wardrobe_preview_target.is_none(),
-            "hovering a wardrobe item with default settings must never auto-equip / preview onto ped"
+            !menu.wardrobe_preview_target.is_none(),
+            "hovering a wardrobe item with default settings must activate live 3D try-on preview"
         );
         let card = menu
             .selected_wardrobe_card()
-            .expect("2D Studio swatch card must still render on hover");
-        assert_eq!(card.live_preview_state, 0);
+            .expect("2D Studio swatch card must render on hover");
+        assert_ne!(card.live_preview_state, 0);
 
         // Clicking the garment name (left side) must return delta=0 (equip default colorway),
         // while clicking the right-hand arrows returns -1 / +1!
@@ -8336,10 +8408,14 @@ mod tests {
         assert_eq!(menu.hit_test_value_click_delta(right_edge - 150, item_idx), -1);
         assert_eq!(menu.hit_test_value_click_delta(right_edge - 20, item_idx), 1);
 
-        // Opting in explicitly to Hover Auto-Try-On enables preview targets cleanly.
-        menu.trainer.wardrobe_live_preview = true;
+        // Toggling live preview OFF clears preview targets while keeping the 2D Studio card.
+        menu.trainer.wardrobe_live_preview = false;
         menu.sync_vehicle_preview();
-        assert!(!menu.wardrobe_preview_target.is_none());
+        assert!(menu.wardrobe_preview_target.is_none());
+        let card_off = menu
+            .selected_wardrobe_card()
+            .expect("2D Studio swatch card must still render when live preview is off");
+        assert_eq!(card_off.live_preview_state, 0);
     }
 
     #[test]
@@ -9373,5 +9449,39 @@ mod tests {
             assert!(!dirty_paint.is_empty());
             assert!(renderer.pixels.iter().any(|&p| p != 0));
         }
+    }
+
+    #[test]
+    fn auto_day_night_quick_button_and_live_clock_mirror_params() {
+        use crate::config::{HardwareProfile, NeuralClarityMode, PicturePreset};
+
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.neural_clarity = NeuralClarityMode::Off;
+        cfg.rs_anti_blur = false;
+
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.submenu = SubmenuId::TrainerPicture;
+        menu.rebuild_items();
+        let idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::ApplyAutoDayNightQuick)
+            .expect("Auto Day/Night quick button must exist in TrainerPicture");
+        menu.cursor = idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.cfg.picture.preset, PicturePreset::AutoDayNight);
+
+        m0_trainer_engine::hook::store_cached_world_clock_hm(12, 0);
+        crate::sync_mirrors(&menu);
+        let p_day = crate::neural_clarity_params().expect("Day AutoDayNight params active");
+
+        m0_trainer_engine::hook::store_cached_world_clock_hm(23, 0);
+        let p_night = crate::neural_clarity_params().expect("Night AutoDayNight params active");
+        assert!(
+            p_night[2] > p_day[2] && p_night[4] > p_day[4] && p_night[10] < p_day[10],
+            "Night Clarity must lift shadows/brightness & remove vignette vs Day Cinema: day={p_day:?} night={p_night:?}"
+        );
+        m0_trainer_engine::hook::store_cached_world_clock_hm(-1, -1);
     }
 }

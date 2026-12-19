@@ -106,6 +106,11 @@ pub fn is_auto_sober_guard_enabled() -> bool {
 }
 
 #[inline]
+pub fn cached_world_clock_hm() -> Option<(u8, u8)> {
+    hook::cached_world_clock_hm()
+}
+
+#[inline]
 pub fn goofy_managed_entity_count() -> u32 {
     hook::goofy_managed_entity_count()
 }
@@ -978,6 +983,9 @@ pub fn poll_telemetry_if_due() {
         (st.title_base, st.rvas.clone())
     };
     let wt = trainer::poll_world_telemetry(base, &rvas);
+    if let Some((h, m, _)) = wt.clock_hms {
+        hook::store_cached_world_clock_hm(h, m);
+    }
     // NEVER invoke GTA VI's `get_ped_health_comp` from the Input Polling Thread (`F4`) or
     // D3D12 Present Thread: its lazy allocator (`create=1` -> `0x0052a0ba`) dereferences RAGE9 TLS
     // `gs:[0x58]`, which is NULL on non-engine threads (instant `0xC0000005` / `exit -1073741819`).

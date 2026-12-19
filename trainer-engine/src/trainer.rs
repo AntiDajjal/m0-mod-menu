@@ -5529,6 +5529,9 @@ pub fn direct_set_clock_time(
     let ok1 = safe_write::<i32>((cb + rvas.clock_hour) as usize, hour.rem_euclid(24));
     let ok2 = safe_write::<i32>((cb + rvas.clock_minute) as usize, minute.rem_euclid(60));
     let ok3 = safe_write::<i32>((cb + rvas.clock_second) as usize, second.rem_euclid(60));
+    if ok1 && ok2 {
+        crate::hook::store_cached_world_clock_hm(hour.rem_euclid(24), minute.rem_euclid(60));
+    }
     if ok1 && ok2 && ok3 {
         Ok(())
     } else {
