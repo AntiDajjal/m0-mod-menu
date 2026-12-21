@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -2192,7 +2192,51 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
         });
     }
 
+    m0_mod_menu::live_bench::record_present_frame_fast();
+    let bench_sampling = m0_mod_menu::live_bench::is_sampling_active();
     if !m0_mod_menu::has_overlay_to_draw() {
+        if bench_sampling {
+            if let Some(ctx_arc) = resolve_swapchain_ctx(sc_raw, true) {
+                if let Ok(mut ctx_guard) = ctx_arc.lock() {
+                    if ctx_guard.mem_last_time.elapsed() >= Duration::from_millis(250) {
+                        ctx_guard.mem_last_time = Instant::now();
+                        let (mut vram_used, mut vram_budget, mut shared_vram) = (0u32, 0u32, 0u32);
+                        if let Some(ref adapter) = ctx_guard.adapter3 {
+                            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                            if unsafe {
+                                adapter.QueryVideoMemoryInfo(
+                                    0,
+                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                    &mut local,
+                                )
+                            }
+                            .is_ok()
+                            {
+                                vram_used = (local.CurrentUsage / (1024 * 1024)) as u32;
+                                vram_budget = (local.Budget / (1024 * 1024)) as u32;
+                            }
+                            let mut nonlocal = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+                            if unsafe {
+                                adapter.QueryVideoMemoryInfo(
+                                    0,
+                                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+                                    &mut nonlocal,
+                                )
+                            }
+                            .is_ok()
+                            {
+                                shared_vram = (nonlocal.CurrentUsage / (1024 * 1024)) as u32;
+                            }
+                        }
+                        m0_mod_menu::live_bench::update_vram_sample(
+                            vram_used,
+                            vram_budget,
+                            shared_vram,
+                        );
+                    }
+                }
+            }
+        }
         return;
     }
 
@@ -2209,7 +2253,8 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
         return;
     }
 
-    if ctx.mem_last_time.elapsed() >= Duration::from_millis(500) {
+    let mem_poll_ms = if bench_sampling { 250 } else { 500 };
+    if ctx.mem_last_time.elapsed() >= Duration::from_millis(mem_poll_ms) {
         ctx.mem_last_time = Instant::now();
         let (mut vram_used, mut vram_budget, mut shared_vram) = (0u32, 0u32, 0u32);
         if let Some(ref adapter) = ctx.adapter3 {
@@ -2230,6 +2275,9 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
             {
                 shared_vram = (nonlocal.CurrentUsage / (1024 * 1024)) as u32;
             }
+        }
+        if bench_sampling {
+            m0_mod_menu::live_bench::update_vram_sample(vram_used, vram_budget, shared_vram);
         }
         let (ws, commit, free_ram, total_ram) =
             m0_mod_menu::telemetry::query_process_and_system_ram();
@@ -3071,8 +3119,9 @@ fn subclassed_wndproc_intercept(
 }
 
 // ---------------------------------------------------------------------------
-// Input Isolation IAT Hooks (`user32!GetAsyncKeyState` + `xinput!XInputGetState`)
-// Stops Arrow Up / D-Pad Up from opening the GTA VI phone when the menu is open!
+// Input Isolation IAT Hooks (`user32`, `xinput`, `kernel32` -> SDL3 & Sony HID)
+// Stops Arrow Up / D-Pad Up from opening the GTA VI phone when the menu is open
+// across Keyboard, Xbox/SDL3, Native DualShock 4/DualSense HID, and XInput!
 // ---------------------------------------------------------------------------
 
 static IAT_INPUT_HOOKED: Once = Once::new();
@@ -3083,6 +3132,107 @@ static ORIG_GET_RAW_INPUT_DATA: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SET_WINDOW_LONG_PTR_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_WINDOW_LONG_PTR_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_GET_STATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_XINPUT_GET_STATE_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
+static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_OVERLAPPED_RESULT: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_OVERLAPPED_RESULT_EX: AtomicUsize = AtomicUsize::new(0);
+static ORIG_CLOSE_HANDLE: AtomicUsize = AtomicUsize::new(0);
+static SDL_HOOK_LOGGED: AtomicBool = AtomicBool::new(false);
+static SONY_HID_LOGGED: AtomicBool = AtomicBool::new(false);
+
+struct SonyHidSlot {
+    handle: AtomicUsize,
+    kind: AtomicU8, // 0 = empty, 1 = DS4, 2 = DualSense
+    pending_ov: AtomicUsize,
+    pending_buf: AtomicUsize,
+    pending_len: AtomicUsize,
+}
+
+impl SonyHidSlot {
+    const fn empty() -> Self {
+        Self {
+            handle: AtomicUsize::new(0),
+            kind: AtomicU8::new(0),
+            pending_ov: AtomicUsize::new(0),
+            pending_buf: AtomicUsize::new(0),
+            pending_len: AtomicUsize::new(0),
+        }
+    }
+}
+
+static SONY_HID_SLOTS: [SonyHidSlot; 8] = [
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+    SonyHidSlot::empty(),
+];
+
+#[inline]
+fn find_sony_hid_slot(h: usize) -> Option<&'static SonyHidSlot> {
+    if h == 0 {
+        return None;
+    }
+    SONY_HID_SLOTS
+        .iter()
+        .find(|slot| slot.handle.load(Ordering::Acquire) == h && slot.kind.load(Ordering::Relaxed) != 0)
+}
+
+fn register_sony_hid_handle(h: usize, is_dualsense: bool) {
+    if h == 0 {
+        return;
+    }
+    let kind_val = if is_dualsense { 2u8 } else { 1u8 };
+    for slot in &SONY_HID_SLOTS {
+        if slot.handle.load(Ordering::Acquire) == h {
+            slot.pending_ov.store(0, Ordering::Relaxed);
+            slot.pending_buf.store(0, Ordering::Relaxed);
+            slot.pending_len.store(0, Ordering::Relaxed);
+            slot.kind.store(kind_val, Ordering::Release);
+            return;
+        }
+    }
+    for slot in &SONY_HID_SLOTS {
+        if slot
+            .handle
+            .compare_exchange(0, h, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.pending_ov.store(0, Ordering::Relaxed);
+            slot.pending_buf.store(0, Ordering::Relaxed);
+            slot.pending_len.store(0, Ordering::Relaxed);
+            slot.kind.store(kind_val, Ordering::Release);
+            if !SONY_HID_LOGGED.swap(true, Ordering::AcqRel) {
+                proxy_log(&format!(
+                    "[M0 Mod Menu] Tracking native Sony {} HID handle — controller D-Pad/Phone isolation active.",
+                    if is_dualsense { "DualSense" } else { "DualShock 4" }
+                ));
+            }
+            return;
+        }
+    }
+}
+
+fn unregister_sony_hid_handle(h: usize) {
+    if h == 0 {
+        return;
+    }
+    for slot in &SONY_HID_SLOTS {
+        if slot.handle.load(Ordering::Acquire) == h {
+            slot.kind.store(0, Ordering::Release);
+            slot.pending_ov.store(0, Ordering::Relaxed);
+            slot.pending_buf.store(0, Ordering::Relaxed);
+            slot.pending_len.store(0, Ordering::Relaxed);
+            slot.handle.store(0, Ordering::Release);
+        }
+    }
+}
 
 type GetAsyncKeyStateFn = unsafe extern "system" fn(i32) -> i16;
 type GetKeyStateFn = unsafe extern "system" fn(i32) -> i16;
@@ -3096,6 +3246,24 @@ type GetRawInputDataFn = unsafe extern "system" fn(
 ) -> u32;
 type SetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32, isize) -> isize;
 type GetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32) -> isize;
+type GetProcAddressFn = unsafe extern "system" fn(*mut c_void, *const u8) -> *const c_void;
+type SdlGetGamepadButtonFn = unsafe extern "system" fn(*mut c_void, i32) -> u8;
+type CreateFileWFn = unsafe extern "system" fn(
+    *const u16,
+    u32,
+    u32,
+    *const c_void,
+    u32,
+    u32,
+    *mut c_void,
+) -> *mut c_void;
+type ReadFileFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
+type GetOverlappedResultFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, i32) -> i32;
+type GetOverlappedResultExFn =
+    unsafe extern "system" fn(*mut c_void, *mut c_void, *mut u32, u32, i32) -> i32;
+type CloseHandleFn = unsafe extern "system" fn(*mut c_void) -> i32;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -3284,6 +3452,262 @@ unsafe extern "system" fn hook_xinput_get_state(
     res
 }
 
+unsafe extern "system" fn hook_xinput_get_state_ex(
+    dw_user_index: u32,
+    p_state: *mut XInputStateRaw,
+) -> u32 {
+    let orig_ptr = ORIG_XINPUT_GET_STATE_EX.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 1167; // ERROR_DEVICE_NOT_CONNECTED
+    }
+    let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(dw_user_index, p_state) };
+    if res == 0 && !p_state.is_null() {
+        let mask = m0_mod_menu::xinput_suppress_mask();
+        if mask != 0 {
+            unsafe {
+                (*p_state).gamepad.w_buttons &= !mask;
+            }
+        }
+    }
+    res
+}
+
+unsafe extern "system" fn hook_sdl_get_gamepad_button(gamepad: *mut c_void, button: i32) -> u8 {
+    if m0_mod_menu::should_block_sdl_gamepad_button(button) {
+        return 0;
+    }
+    let orig_ptr = ORIG_SDL_GET_GAMEPAD_BUTTON.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SdlGetGamepadButtonFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(gamepad, button) }
+}
+
+#[inline]
+unsafe fn cstr_eq_bounded(ptr: *const u8, expected: &[u8]) -> bool {
+    for (i, &b) in expected.iter().enumerate() {
+        let ch = unsafe { *ptr.add(i) };
+        if ch != b {
+            return false;
+        }
+    }
+    unsafe { *ptr.add(expected.len()) == 0 }
+}
+
+unsafe extern "system" fn hook_get_proc_address(
+    h_module: *mut c_void,
+    lp_proc_name: *const u8,
+) -> *const c_void {
+    let orig_ptr = ORIG_GET_PROC_ADDRESS.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return std::ptr::null();
+    }
+    let orig: GetProcAddressFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(h_module, lp_proc_name) };
+    if res.is_null() || (lp_proc_name as usize) <= 0xFFFF {
+        return res;
+    }
+    let first = unsafe { *lp_proc_name };
+    if first == b'S' && unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadButton") } {
+        let hook_addr = hook_sdl_get_gamepad_button as *const () as usize;
+        if (res as usize) != hook_addr {
+            ORIG_SDL_GET_GAMEPAD_BUTTON.store(res as usize, Ordering::Release);
+            if !SDL_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
+                proxy_log("[M0 Mod Menu] Hooked SDL3!SDL_GetGamepadButton via GetProcAddress — controller D-Pad/Phone isolation active.");
+            }
+            return hook_addr as *const c_void;
+        }
+    } else if first == b'X' && unsafe { cstr_eq_bounded(lp_proc_name, b"XInputGetState") } {
+        let hook_addr = hook_xinput_get_state as *const () as usize;
+        if (res as usize) != hook_addr {
+            ORIG_XINPUT_GET_STATE.store(res as usize, Ordering::Release);
+            return hook_addr as *const c_void;
+        }
+    }
+    res
+}
+
+unsafe extern "system" fn hook_create_file_w(
+    lp_file_name: *const u16,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes: *const c_void,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    h_template_file: *mut c_void,
+) -> *mut c_void {
+    let orig_ptr = ORIG_CREATE_FILE_W.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return (-1isize) as *mut c_void;
+    }
+    let orig: CreateFileWFn = unsafe { std::mem::transmute(orig_ptr) };
+    let h = unsafe {
+        orig(
+            lp_file_name,
+            dw_desired_access,
+            dw_share_mode,
+            lp_security_attributes,
+            dw_creation_disposition,
+            dw_flags_and_attributes,
+            h_template_file,
+        )
+    };
+    let invalid = (-1isize) as *mut c_void;
+    if !h.is_null() && h != invalid && !lp_file_name.is_null() {
+        // Fast prefix check for `\\?\hid#` (case-insensitive) before scanning full path.
+        let prefix = b"\\\\?\\hid#";
+        let mut maybe_hid = true;
+        for (i, &b) in prefix.iter().enumerate() {
+            let cu = unsafe { *lp_file_name.add(i) };
+            if cu == 0 || cu > 0x7F || !(cu as u8).eq_ignore_ascii_case(&b) {
+                maybe_hid = false;
+                break;
+            }
+        }
+        if maybe_hid {
+            let mut len = 8usize;
+            while len < 260 && unsafe { *lp_file_name.add(len) } != 0 {
+                len += 1;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(lp_file_name, len) };
+            if let Some(is_dualsense) =
+                m0_mod_menu::gamepad::classify_sony_hid_device_path_w(slice)
+            {
+                register_sony_hid_handle(h as usize, is_dualsense);
+            }
+        }
+    }
+    h
+}
+
+unsafe extern "system" fn hook_read_file(
+    h_file: *mut c_void,
+    lp_buffer: *mut c_void,
+    n_bytes_to_read: u32,
+    lp_bytes_read: *mut u32,
+    lp_overlapped: *mut c_void,
+) -> i32 {
+    let orig_ptr = ORIG_READ_FILE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: ReadFileFn = unsafe { std::mem::transmute(orig_ptr) };
+    let Some(slot) = find_sony_hid_slot(h_file as usize) else {
+        return unsafe { orig(h_file, lp_buffer, n_bytes_to_read, lp_bytes_read, lp_overlapped) };
+    };
+    let is_dualsense = slot.kind.load(Ordering::Relaxed) == 2;
+    if !lp_overlapped.is_null() && !lp_buffer.is_null() {
+        slot.pending_buf.store(lp_buffer as usize, Ordering::Relaxed);
+        slot.pending_len.store(n_bytes_to_read as usize, Ordering::Relaxed);
+        slot.pending_ov.store(lp_overlapped as usize, Ordering::Release);
+    }
+    let ok = unsafe { orig(h_file, lp_buffer, n_bytes_to_read, lp_bytes_read, lp_overlapped) };
+    if ok != 0 && !lp_buffer.is_null() {
+        if !lp_overlapped.is_null() {
+            slot.pending_ov.store(0, Ordering::Release);
+        }
+        let actual = if !lp_bytes_read.is_null() {
+            unsafe { *lp_bytes_read as usize }
+        } else {
+            0
+        }
+        .min(n_bytes_to_read as usize);
+        let mask = m0_mod_menu::xinput_suppress_mask();
+        if actual >= 10 && mask != 0 {
+            let slice = unsafe { std::slice::from_raw_parts_mut(lp_buffer as *mut u8, actual) };
+            let _ = m0_mod_menu::gamepad::mask_sony_hid_report_in_place(slice, is_dualsense, mask);
+        }
+    }
+    ok
+}
+
+#[inline]
+unsafe fn maybe_mask_completed_sony_overlapped(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_bytes_transferred: *mut u32,
+) {
+    if lp_overlapped.is_null() || lp_bytes_transferred.is_null() {
+        return;
+    }
+    let Some(slot) = find_sony_hid_slot(h_file as usize) else {
+        return;
+    };
+    if slot.pending_ov.load(Ordering::Acquire) != (lp_overlapped as usize) {
+        return;
+    }
+    let buf_ptr = slot.pending_buf.load(Ordering::Relaxed) as *mut u8;
+    let buf_cap = slot.pending_len.load(Ordering::Relaxed);
+    let is_dualsense = slot.kind.load(Ordering::Relaxed) == 2;
+    slot.pending_ov.store(0, Ordering::Release);
+    let mask = m0_mod_menu::xinput_suppress_mask();
+    if buf_ptr.is_null() || mask == 0 {
+        return;
+    }
+    let actual = unsafe { *lp_bytes_transferred as usize }.min(buf_cap);
+    if actual >= 10 {
+        let slice = unsafe { std::slice::from_raw_parts_mut(buf_ptr, actual) };
+        let _ = m0_mod_menu::gamepad::mask_sony_hid_report_in_place(slice, is_dualsense, mask);
+    }
+}
+
+unsafe extern "system" fn hook_get_overlapped_result(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_bytes_transferred: *mut u32,
+    b_wait: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe { orig(h_file, lp_overlapped, lp_bytes_transferred, b_wait) };
+    if ok != 0 {
+        unsafe { maybe_mask_completed_sony_overlapped(h_file, lp_overlapped, lp_bytes_transferred) };
+    }
+    ok
+}
+
+unsafe extern "system" fn hook_get_overlapped_result_ex(
+    h_file: *mut c_void,
+    lp_overlapped: *mut c_void,
+    lp_bytes_transferred: *mut u32,
+    dw_milliseconds: u32,
+    b_alertable: i32,
+) -> i32 {
+    let orig_ptr = ORIG_GET_OVERLAPPED_RESULT_EX.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: GetOverlappedResultExFn = unsafe { std::mem::transmute(orig_ptr) };
+    let ok = unsafe {
+        orig(
+            h_file,
+            lp_overlapped,
+            lp_bytes_transferred,
+            dw_milliseconds,
+            b_alertable,
+        )
+    };
+    if ok != 0 {
+        unsafe { maybe_mask_completed_sony_overlapped(h_file, lp_overlapped, lp_bytes_transferred) };
+    }
+    ok
+}
+
+unsafe extern "system" fn hook_close_handle(h_object: *mut c_void) -> i32 {
+    unregister_sony_hid_handle(h_object as usize);
+    let orig_ptr = ORIG_CLOSE_HANDLE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: CloseHandleFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(h_object) }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct ImageImportDescriptor {
@@ -3373,6 +3797,13 @@ fn install_input_iat_hooks() {
             let mut hooked_swlp = false;
             let mut hooked_gwlp = false;
             let mut hooked_xinput = false;
+            let mut hooked_xinput_ex = false;
+            let mut hooked_gpa = false;
+            let mut hooked_cfw = false;
+            let mut hooked_rf = false;
+            let mut hooked_gor = false;
+            let mut hooked_gorex = false;
+            let mut hooked_ch = false;
 
             let mut desc = (hmod + import_rva) as *const ImageImportDescriptor;
             while (*desc).name != 0 && (*desc).first_thunk != 0 {
@@ -3382,7 +3813,12 @@ fn install_input_iat_hooks() {
                 let is_xinput = dll == "xinput1_4.dll"
                     || dll == "xinput1_3.dll"
                     || dll == "xinput9_1_0.dll";
-                if is_user32 || is_xinput {
+                let is_kernel32 = dll == "kernel32.dll"
+                    || dll.starts_with("api-ms-win-core-libraryloader-")
+                    || dll.starts_with("api-ms-win-core-file-")
+                    || dll.starts_with("api-ms-win-core-io-")
+                    || dll.starts_with("api-ms-win-core-handle-");
+                if is_user32 || is_xinput || is_kernel32 {
                     // Never fall back to `first_thunk` at runtime — its entries are already resolved
                     // function addresses, not name RVAs!
                     if (*desc).original_first_thunk == 0 {
@@ -3448,7 +3884,59 @@ fn install_input_iat_hooks() {
                                     &ORIG_XINPUT_GET_STATE,
                                     hook_xinput_get_state as *const () as usize,
                                 );
+                            } else if is_kernel32 {
+                                match fn_name.as_str() {
+                                    "GetProcAddress" => {
+                                        hooked_gpa |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_GET_PROC_ADDRESS,
+                                            hook_get_proc_address as *const () as usize,
+                                        );
+                                    }
+                                    "CreateFileW" => {
+                                        hooked_cfw |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_CREATE_FILE_W,
+                                            hook_create_file_w as *const () as usize,
+                                        );
+                                    }
+                                    "ReadFile" => {
+                                        hooked_rf |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_READ_FILE,
+                                            hook_read_file as *const () as usize,
+                                        );
+                                    }
+                                    "GetOverlappedResult" => {
+                                        hooked_gor |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_GET_OVERLAPPED_RESULT,
+                                            hook_get_overlapped_result as *const () as usize,
+                                        );
+                                    }
+                                    "GetOverlappedResultEx" => {
+                                        hooked_gorex |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_GET_OVERLAPPED_RESULT_EX,
+                                            hook_get_overlapped_result_ex as *const () as usize,
+                                        );
+                                    }
+                                    "CloseHandle" => {
+                                        hooked_ch |= patch_iat_slot(
+                                            iat_thunk,
+                                            &ORIG_CLOSE_HANDLE,
+                                            hook_close_handle as *const () as usize,
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
+                        } else if is_xinput && (*orig_thunk & 0xFFFF) == 100 {
+                            hooked_xinput_ex |= patch_iat_slot(
+                                iat_thunk,
+                                &ORIG_XINPUT_GET_STATE_EX,
+                                hook_xinput_get_state_ex as *const () as usize,
+                            );
                         }
                         orig_thunk = orig_thunk.add(1);
                         iat_thunk = iat_thunk.add(1);
@@ -3457,8 +3945,21 @@ fn install_input_iat_hooks() {
                 desc = desc.add(1);
             }
             proxy_log(&format!(
-                "[M0 Mod Menu] Input isolation IAT hooks: GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} GetRawInputData={} SetWindowLongPtrW={} GetWindowLongPtrW={} XInputGetState={}",
-                hooked_gaks, hooked_gks, hooked_gkbs, hooked_raw, hooked_swlp, hooked_gwlp, hooked_xinput
+                "[M0 Mod Menu] Input isolation IAT hooks: GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} GetRawInputData={} SetWindowLongPtrW={} GetWindowLongPtrW={} XInputGetState={} XInputGetStateEx={} GetProcAddress={} CreateFileW={} ReadFile={} GetOverlappedResult={} GetOverlappedResultEx={} CloseHandle={}",
+                hooked_gaks,
+                hooked_gks,
+                hooked_gkbs,
+                hooked_raw,
+                hooked_swlp,
+                hooked_gwlp,
+                hooked_xinput,
+                hooked_xinput_ex,
+                hooked_gpa,
+                hooked_cfw,
+                hooked_rf,
+                hooked_gor,
+                hooked_gorex,
+                hooked_ch
             ));
         }
     });

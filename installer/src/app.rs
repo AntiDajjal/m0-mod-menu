@@ -82,11 +82,11 @@ fn parse_cli_preset(args: &[String]) -> Result<Option<ops::PresetChoice>, String
     while i < args.len() {
         if args[i].eq_ignore_ascii_case("--preset") {
             let Some(val) = args.get(i + 1) else {
-                return Err("Missing value after --preset (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)".into());
+                return Err("Missing value after --preset (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, max-visuals, ps5-pro, low-vram, dlss5, stock)".into());
             };
             let Some(choice) = ops::PresetChoice::from_cli(val) else {
                 return Err(format!(
-                    "Unknown preset '{val}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)"
+                    "Unknown preset '{val}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, max-visuals, ps5-pro, low-vram, dlss5, stock)"
                 ));
             };
             return Ok(Some(choice));
@@ -653,9 +653,262 @@ fn cleanup_previous_setup_backups_async() {
         });
 }
 
+struct CliBenchArgs {
+    vodka_dir: Option<PathBuf>,
+    cfg: m0_mod_menu::live_bench::BenchConfig,
+    report_path: Option<PathBuf>,
+}
+
+fn parse_cli_benchmark_args(args: &[String]) -> Result<Option<CliBenchArgs>, String> {
+    if !args.iter().any(|a| a.eq_ignore_ascii_case("--benchmark")) {
+        return Ok(None);
+    }
+    let mut vodka_dir: Option<PathBuf> = None;
+    let mut cfg = m0_mod_menu::live_bench::BenchConfig::default();
+    cfg.auto_launch = false;
+    let mut report_path: Option<PathBuf> = None;
+    let mut i = 1usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.eq_ignore_ascii_case("--benchmark") {
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with("--")
+            {
+                vodka_dir = Some(PathBuf::from(next));
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--optimize") {
+            let Some(v) = args.get(i + 1) else {
+                return Err("Missing value after --optimize (max-fps | max-visual | balanced)".into());
+            };
+            cfg.target = m0_mod_menu::live_bench::BenchTarget::from_cli(v).ok_or_else(|| {
+                format!("Invalid --optimize target '{v}' (valid: max-fps, max-visual, balanced)")
+            })?;
+            i += 2;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--depth") {
+            let Some(v) = args.get(i + 1) else {
+                return Err("Missing value after --depth (quick | thorough)".into());
+            };
+            cfg.depth = m0_mod_menu::live_bench::SweepDepth::from_cli(v).ok_or_else(|| {
+                format!("Invalid --depth value '{v}' (valid: quick, thorough)")
+            })?;
+            cfg.warmup_ms = cfg.depth.warmup_ms();
+            cfg.sample_ms = cfg.depth.sample_ms();
+            i += 2;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--target-fps") {
+            let Some(v) = args.get(i + 1) else {
+                return Err("Missing value after --target-fps".into());
+            };
+            let fps: f32 = v
+                .parse()
+                .map_err(|_| format!("Invalid --target-fps '{v}'"))?;
+            cfg.target_fps_floor = fps.clamp(15.0, 240.0);
+            i += 2;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--vram-headroom-mb") {
+            let Some(v) = args.get(i + 1) else {
+                return Err("Missing value after --vram-headroom-mb".into());
+            };
+            let mb: u32 = v
+                .parse()
+                .map_err(|_| format!("Invalid --vram-headroom-mb '{v}'"))?;
+            cfg.vram_headroom_mb = mb.clamp(256, 8192);
+            i += 2;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--launch") {
+            cfg.auto_launch = true;
+            i += 1;
+            continue;
+        }
+        if a.eq_ignore_ascii_case("--report") {
+            let Some(v) = args.get(i + 1) else {
+                return Err("Missing path after --report".into());
+            };
+            report_path = Some(PathBuf::from(v));
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(Some(CliBenchArgs {
+        vodka_dir,
+        cfg,
+        report_path,
+    }))
+}
+
+fn export_bench_report_files(
+    report: &m0_mod_menu::live_bench::BenchmarkReport,
+    base_dir_or_file: &Path,
+) -> Result<(PathBuf, PathBuf), String> {
+    let (json_path, txt_path) = if base_dir_or_file
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        if let Some(parent) = base_dir_or_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create report dir: {e}"))?;
+        }
+        (
+            base_dir_or_file.to_path_buf(),
+            base_dir_or_file.with_extension("txt"),
+        )
+    } else {
+        std::fs::create_dir_all(base_dir_or_file)
+            .map_err(|e| format!("create report dir: {e}"))?;
+        let stem = format!("live_bench_{}", report.timestamp_unix);
+        (
+            base_dir_or_file.join(format!("{stem}.json")),
+            base_dir_or_file.join(format!("{stem}.txt")),
+        )
+    };
+    std::fs::write(&json_path, report.to_json()).map_err(|e| format!("write JSON report: {e}"))?;
+    std::fs::write(&txt_path, report.to_human_summary())
+        .map_err(|e| format!("write text report: {e}"))?;
+    Ok((json_path, txt_path))
+}
+
 pub fn run_app(edition: ui_state::AppEdition) {
     let args: Vec<String> = std::env::args().collect();
     cleanup_previous_setup_backups_async();
+
+    // Headless CLI Live Graphics Benchmark & Auto-Optimizer for VODKA
+    match parse_cli_benchmark_args(&args) {
+        Ok(Some(bargs)) => {
+            #[cfg(windows)]
+            {
+                use std::sync::atomic::AtomicBool;
+                use m0_mod_menu::live_bench::{BenchPipeClient, PIPE_NAME};
+
+                let raw_dir = match bargs.vodka_dir.or_else(ops::auto_detect_vodka_dir) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("[M0 ERROR] Could not find VODKA folder. Pass --benchmark \"<vodka_dir>\".");
+                        std::process::exit(1);
+                    }
+                };
+                let Some(vodka_dir) = ops::normalize_vodka_dir(&raw_dir) else {
+                    eprintln!("[M0 ERROR] Invalid VODKA folder (missing vodka.exe): {}", raw_dir.display());
+                    std::process::exit(1);
+                };
+                let data_dir = ops::resolve_vodka_data_dir(&vodka_dir);
+                let settings_ini = data_dir.join("7952987A").join("settings.ini");
+                let launcher_cfg = ops::find_vodka_launcher_config(&vodka_dir);
+                let cancel = AtomicBool::new(false);
+
+                println!(
+                    "[M0] Live Benchmark: {} | Target={} | Depth={} | 1%Floor={:.0} FPS | VRAM>={} MB",
+                    vodka_dir.display(),
+                    bargs.cfg.target.display_name(),
+                    bargs.cfg.depth.display_name(),
+                    bargs.cfg.target_fps_floor,
+                    bargs.cfg.vram_headroom_mb
+                );
+                let mut client = match BenchPipeClient::connect(PIPE_NAME) {
+                    Ok(c) => c,
+                    Err(first_err) => {
+                        if !ops::is_vodka_running() && bargs.cfg.auto_launch {
+                            println!("[M0] Launching VODKA via ops::launch_vodka_game...");
+                            if let Err(e) = ops::launch_vodka_game(&vodka_dir, None) {
+                                eprintln!("[M0 ERROR] Launch failed: {e}");
+                                std::process::exit(1);
+                            }
+                            let start = std::time::Instant::now();
+                            loop {
+                                if let Ok(c) = BenchPipeClient::connect(PIPE_NAME) {
+                                    break c;
+                                }
+                                if start.elapsed() > std::time::Duration::from_secs(90) {
+                                    eprintln!("[M0 ERROR] Timed out waiting for VODKA benchmark pipe.");
+                                    std::process::exit(1);
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(500));
+                            }
+                        } else {
+                            eprintln!("[M0 ERROR] {first_err}");
+                            std::process::exit(1);
+                        }
+                    }
+                };
+                let wait_start = std::time::Instant::now();
+                loop {
+                    match client.ping() {
+                        Ok((ready, _in_world, frames)) if ready && frames > 30 => break,
+                        Ok(_) if wait_start.elapsed() < std::time::Duration::from_secs(90) => {
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                        Ok((ready, _, frames)) => {
+                            eprintln!("[M0 ERROR] Game not ready (bridge_ready={ready}, frames={frames}). Load into world first.");
+                            std::process::exit(1);
+                        }
+                        Err(e) => {
+                            eprintln!("[M0 ERROR] Pipe ping failed: {e}");
+                            std::process::exit(1);
+                        }
+                    }
+                }
+                match m0_mod_menu::live_bench::run_live_benchmark_session(
+                    &vodka_dir,
+                    &settings_ini,
+                    launcher_cfg.as_deref(),
+                    &bargs.cfg,
+                    &cancel,
+                    &mut client,
+                    |upd| {
+                        println!(
+                            "[M0] [{}/{}] {} — {} (Avg {:.1} | 1% {:.1} | p99 {:.1} ms | VRAM {}/{})",
+                            upd.trial_idx,
+                            upd.trial_total,
+                            upd.phase_label,
+                            upd.active_label,
+                            upd.live_metrics.avg_fps,
+                            upd.live_metrics.one_pct_low_fps,
+                            upd.live_metrics.p99_ms,
+                            upd.live_metrics.vram_used_mb,
+                            upd.live_metrics.vram_budget_mb
+                        );
+                    },
+                ) {
+                    Ok(report) => {
+                        println!("{}", report.to_human_summary());
+                        if let Some(ref rp) = bargs.report_path {
+                            match export_bench_report_files(&report, rp) {
+                                Ok((j, t)) => println!("[M0] Report saved: {} & {}", j.display(), t.display()),
+                                Err(e) => eprintln!("[M0 WARN] Could not export report: {e}"),
+                            }
+                        }
+                        std::process::exit(0);
+                    }
+                    Err(e) => {
+                        eprintln!("[M0 ERROR] Benchmark failed (rolled back): {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = bargs;
+                eprintln!("[M0 ERROR] Live Benchmark requires Windows.");
+                std::process::exit(1);
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("[M0 ERROR] {e}");
+            std::process::exit(1);
+        }
+    }
 
     // Developer visual QA snapshot mode (renders all Vice Glass desktop views to PNGs)
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--snapshot-gui") {
@@ -765,6 +1018,21 @@ pub fn run_app(edition: ui_state::AppEdition) {
         }
     }
 
+    // Safe Launch one-run recovery CLI mode (no FG/RT/RR, scale=0.5, saved config untouched)
+    if args.len() >= 3 && args[1].eq_ignore_ascii_case("--safe-start") {
+        let p = PathBuf::from(&args[2]);
+        match ops::safe_launch_game(&p, edition) {
+            Ok(msg) => {
+                println!("[M0] {msg}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("[M0 ERROR] {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     // Optional silent CLI mode for mod managers / power users
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--install") {
         let p = PathBuf::from(&args[2]);
@@ -825,7 +1093,7 @@ pub fn run_app(edition: ui_state::AppEdition) {
         let p = PathBuf::from(&args[2]);
         let Some(preset) = ops::PresetChoice::from_cli(&args[3]) else {
             eprintln!(
-                "[M0 ERROR] Unknown preset '{}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, stock)",
+                "[M0 ERROR] Unknown preset '{}' (valid: auto, max-fps, series-x, max-rt-x-2k, max-rt-s-2k, max-rt-x-4k, max-rt-s-4k, max-visuals, ps5-pro, low-vram, dlss5, stock)",
                 args[3]
             );
             std::process::exit(1);
@@ -1239,9 +1507,12 @@ mod win_gui {
     const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
     const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
     const WM_APP_BOGDY_NVPROFILE_DONE: u32 = WM_APP + 5;
+    const WM_APP_BENCH_PROGRESS: u32 = WM_APP + 6;
+    const WM_APP_BENCH_DONE: u32 = WM_APP + 7;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const SCAN_TIMER_ID: usize = 2;
+    const CLOSE_ON_PLAY_TIMER_ID: usize = 3;
     const CF_UNICODETEXT_FMT: u32 = 13;
 
     #[derive(Clone, Default)]
@@ -1257,6 +1528,165 @@ mod win_gui {
         OnceLock::new();
     static BOGDY_NVPROFILE_RESULT: OnceLock<Mutex<Option<ops::BogdyNvProfileOutcome>>> =
         OnceLock::new();
+    static BENCH_PROGRESS: OnceLock<Mutex<Option<m0_mod_menu::live_bench::BenchProgressUpdate>>> =
+        OnceLock::new();
+    static BENCH_DONE: OnceLock<
+        Mutex<Option<Result<m0_mod_menu::live_bench::BenchmarkReport, String>>>,
+    > = OnceLock::new();
+    static BENCH_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn bench_progress_lock()
+        -> &'static Mutex<Option<m0_mod_menu::live_bench::BenchProgressUpdate>>
+    {
+        BENCH_PROGRESS.get_or_init(|| Mutex::new(None))
+    }
+
+    fn bench_done_lock()
+        -> &'static Mutex<Option<Result<m0_mod_menu::live_bench::BenchmarkReport, String>>>
+    {
+        BENCH_DONE.get_or_init(|| Mutex::new(None))
+    }
+
+    fn spawn_live_benchmark_worker(
+        hwnd: HWND,
+        vodka_dir: PathBuf,
+        cfg: m0_mod_menu::live_bench::BenchConfig,
+    ) {
+        let hwnd_raw = hwnd.0 as usize;
+        BENCH_CANCEL.store(false, std::sync::atomic::Ordering::Release);
+        std::thread::spawn(move || {
+            use m0_mod_menu::live_bench::{BenchPipeClient, PIPE_NAME};
+            use std::sync::atomic::Ordering;
+
+            let post_progress = |upd: m0_mod_menu::live_bench::BenchProgressUpdate| {
+                if let Ok(mut g) = bench_progress_lock().lock() {
+                    *g = Some(upd);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_BENCH_PROGRESS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            };
+            let post_done = |res: Result<m0_mod_menu::live_bench::BenchmarkReport, String>| {
+                if let Ok(mut g) = bench_done_lock().lock() {
+                    *g = Some(res);
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_BENCH_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            };
+
+            let data_dir = ops::resolve_vodka_data_dir(&vodka_dir);
+            let settings_ini = data_dir.join("7952987A").join("settings.ini");
+            let launcher_cfg = ops::find_vodka_launcher_config(&vodka_dir);
+
+            let mut client = match BenchPipeClient::connect(PIPE_NAME) {
+                Ok(c) => c,
+                Err(_) => {
+                    if !ops::is_vodka_running() {
+                        post_progress(m0_mod_menu::live_bench::BenchProgressUpdate {
+                            phase_label: "Launching VODKA".into(),
+                            trial_idx: 0,
+                            trial_total: 0,
+                            active_label: "Starting vodka.exe...".into(),
+                            active_diff: "Waiting for M0 DX12 pipe".into(),
+                            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
+                            baseline: None,
+                            best_so_far: None,
+                            finished_report: None,
+                            error: None,
+                            aborted: false,
+                        });
+                        if let Err(e) = ops::launch_vodka_game(&vodka_dir, None) {
+                            post_done(Err(format!("Could not launch VODKA: {e}")));
+                            return;
+                        }
+                    }
+                    let start = Instant::now();
+                    loop {
+                        if BENCH_CANCEL.load(Ordering::Acquire) {
+                            post_done(Err("Cancelled while waiting for VODKA".into()));
+                            return;
+                        }
+                        if let Ok(c) = BenchPipeClient::connect(PIPE_NAME) {
+                            break c;
+                        }
+                        if start.elapsed() > Duration::from_secs(90) {
+                            post_done(Err(
+                                "Timed out waiting for VODKA live benchmark pipe (is M0 dxgi.dll installed?)."
+                                    .into(),
+                            ));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                }
+            };
+
+            let wait_start = Instant::now();
+            loop {
+                if BENCH_CANCEL.load(Ordering::Acquire) {
+                    let _ = client.abort_and_rollback();
+                    post_done(Err("Cancelled by user".into()));
+                    return;
+                }
+                match client.ping() {
+                    Ok((ready, _in_world, frames)) if ready && frames > 30 => break,
+                    Ok((ready, _, frames)) => {
+                        post_progress(m0_mod_menu::live_bench::BenchProgressUpdate {
+                            phase_label: "Waiting for world".into(),
+                            trial_idx: 0,
+                            trial_total: 0,
+                            active_label: if ready {
+                                format!("Warming up frames ({frames}/30)...")
+                            } else {
+                                "Waiting for SettingsManager hook...".into()
+                            },
+                            active_diff: String::new(),
+                            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
+                            baseline: None,
+                            best_so_far: None,
+                            finished_report: None,
+                            error: None,
+                            aborted: false,
+                        });
+                        if wait_start.elapsed() > Duration::from_secs(90) {
+                            post_done(Err(
+                                "Timed out waiting for VODKA to enter world with SettingsManager hook ready."
+                                    .into(),
+                            ));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Err(e) => {
+                        post_done(Err(format!("VODKA pipe ping failed: {e}")));
+                        return;
+                    }
+                }
+            }
+
+            let res = m0_mod_menu::live_bench::run_live_benchmark_session(
+                &vodka_dir,
+                &settings_ini,
+                launcher_cfg.as_deref(),
+                &cfg,
+                &BENCH_CANCEL,
+                &mut client,
+                post_progress,
+            );
+            post_done(res);
+        });
+    }
 
     fn dlss5_progress_lock() -> &'static Mutex<Dlss5ProgressMsg> {
         DLSS5_PROGRESS.get_or_init(|| Mutex::new(Dlss5ProgressMsg::default()))
@@ -1827,6 +2257,9 @@ mod win_gui {
                 .as_deref()
                 .map(ops::detect_amd_nr_backend)
                 .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None);
+            st.recent_crash_note = norm
+                .as_deref()
+                .and_then(|d| ops::detect_recent_crash_log(d, st.is_vodka(), st.is_bogdy()));
 
             if let Some(ref dir) = norm
                 && st.last_loaded_dir.as_ref() != Some(dir)
@@ -2245,12 +2678,14 @@ mod win_gui {
             | HitId::NavPresets
             | HitId::NavStandalone
             | HitId::NavKeybinds
-            | HitId::NavSettings => {
+            | HitId::NavSettings
+            | HitId::NavBenchmark => {
                 let next_tab = match hit {
                     HitId::NavDashboard => NavTab::Dashboard,
                     HitId::NavPresets => NavTab::Presets,
                     HitId::NavStandalone => NavTab::Standalone,
                     HitId::NavKeybinds => NavTab::Keybinds,
+                    HitId::NavBenchmark => NavTab::Benchmark,
                     _ => NavTab::Settings,
                 };
                 with_app(|ctx| {
@@ -2260,25 +2695,32 @@ mod win_gui {
                     st.confirm_uninstall_open = false;
                     if next_tab == NavTab::Standalone {
                         st.refresh_standalone_procs();
-                    } else if next_tab == NavTab::Settings && st.is_bogdy() {
+                    } else if next_tab == NavTab::Settings {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let norm = ops::normalize_bogdy_dir(&p);
-                        if st.hw.is_nvidia && st.bogdy_nvprofile_ok != Some(true) {
-                            st.bogdy_nvprofile_ok = norm
+                        st.recent_crash_note = if st.path_valid {
+                            ops::detect_recent_crash_log(&p, st.is_vodka(), st.is_bogdy())
+                        } else {
+                            None
+                        };
+                        if st.is_bogdy() {
+                            let norm = ops::normalize_bogdy_dir(&p);
+                            if st.hw.is_nvidia && st.bogdy_nvprofile_ok != Some(true) {
+                                st.bogdy_nvprofile_ok = norm
+                                    .as_deref()
+                                    .and_then(ops::probe_bogdy_nvprofile_status);
+                            }
+                            let (rt_on, rt_prep) = ops::probe_bogdy_rt_status();
+                            st.bogdy_rt_enabled = rt_on;
+                            st.bogdy_rt_prepared = rt_prep;
+                            st.bogdy_skip_intro = ops::probe_bogdy_skip_intro();
+                            st.bogdy_dualsense_on = norm
                                 .as_deref()
-                                .and_then(ops::probe_bogdy_nvprofile_status);
+                                .map(|d| ops::load_bogdy_dualsense(d, &st.hw))
+                                .unwrap_or(st.bogdy_dualsense_on);
+                            st.bogdy_dlssnr_ready = norm
+                                .as_deref()
+                                .is_some_and(ops::is_bogdy_dlssnr_present);
                         }
-                        let (rt_on, rt_prep) = ops::probe_bogdy_rt_status();
-                        st.bogdy_rt_enabled = rt_on;
-                        st.bogdy_rt_prepared = rt_prep;
-                        st.bogdy_skip_intro = ops::probe_bogdy_skip_intro();
-                        st.bogdy_dualsense_on = norm
-                            .as_deref()
-                            .map(|d| ops::load_bogdy_dualsense(d, &st.hw))
-                            .unwrap_or(st.bogdy_dualsense_on);
-                        st.bogdy_dlssnr_ready = norm
-                            .as_deref()
-                            .is_some_and(ops::is_bogdy_dlssnr_present);
                     }
                 });
                 if next_tab == NavTab::Keybinds {
@@ -2617,7 +3059,7 @@ mod win_gui {
                 });
                 match res {
                     Some(Ok((lines, launched_vodka_direct))) => {
-                        with_app(|ctx| {
+                        let should_close = with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             let banner = lines
                                 .last()
@@ -2628,8 +3070,14 @@ mod win_gui {
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
                             }
-                        });
-                        if launched_vodka_direct {
+                            st.close_on_play && !st.bench.running
+                        })
+                        .unwrap_or(false);
+                        if should_close {
+                            unsafe {
+                                let _ = SetTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID, 1500, None);
+                            }
+                        } else if launched_vodka_direct {
                             unsafe {
                                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
                             }
@@ -3699,6 +4147,255 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
+            HitId::BenchTargetMaxFps
+            | HitId::BenchTargetMaxVisual
+            | HitId::BenchTargetBalanced => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if !st.bench.running {
+                        st.bench.target = match hit {
+                            HitId::BenchTargetMaxFps => m0_mod_menu::live_bench::BenchTarget::MaxFps,
+                            HitId::BenchTargetMaxVisual => {
+                                m0_mod_menu::live_bench::BenchTarget::MaxVisual
+                            }
+                            _ => m0_mod_menu::live_bench::BenchTarget::BestBalanced,
+                        };
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BenchDepthQuick | HitId::BenchDepthThorough => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if !st.bench.running {
+                        st.bench.depth = if hit == HitId::BenchDepthThorough {
+                            m0_mod_menu::live_bench::SweepDepth::Thorough
+                        } else {
+                            m0_mod_menu::live_bench::SweepDepth::Quick
+                        };
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BenchFpsFloorPrev | HitId::BenchFpsFloorNext => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if !st.bench.running {
+                        st.bench
+                            .step_fps_floor(if hit == HitId::BenchFpsFloorNext { 1 } else { -1 });
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BenchVramHeadroomPrev | HitId::BenchVramHeadroomNext => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if !st.bench.running {
+                        st.bench.step_vram_headroom(if hit == HitId::BenchVramHeadroomNext {
+                            1
+                        } else {
+                            -1
+                        });
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBenchStart => {
+                let launch_args: Option<(PathBuf, m0_mod_menu::live_bench::BenchConfig)> =
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        if st.bench.running {
+                            return None;
+                        }
+                        let raw = PathBuf::from(st.larp_path_text.trim());
+                        let Some(vodka_dir) = ops::normalize_vodka_dir(&raw) else {
+                            let msg = "Select a valid VODKA folder (containing vodka.exe) first.".to_owned();
+                            st.bench.status_note = msg.clone();
+                            st.bench.status_is_err = true;
+                            st.push_log(LogSeverity::Warn, msg);
+                            return None;
+                        };
+                        if !ops::is_m0_installed_vodka(&vodka_dir) {
+                            st.push_log(
+                                LogSeverity::Warn,
+                                "M0 dxgi.dll not yet installed in VODKA — install first if pipe connection times out.",
+                            );
+                        }
+                        let cfg = st.bench.to_bench_config();
+                        st.bench.running = true;
+                        st.bench.status_is_err = false;
+                        st.bench.phase_label = "Starting".into();
+                        st.bench.trial_idx = 0;
+                        st.bench.trial_total = 0;
+                        st.bench.active_label = "Connecting to VODKA...".into();
+                        st.bench.active_diff.clear();
+                        st.bench.last_export_path = None;
+                        st.bench.progress_t = 0.0;
+                        st.push_log(
+                            LogSeverity::Info,
+                            format!(
+                                "Starting Live Benchmark ({}, {}, 1% floor {:.0} FPS, VRAM headroom {} MB)...",
+                                cfg.target.display_name(),
+                                cfg.depth.display_name(),
+                                cfg.target_fps_floor,
+                                cfg.vram_headroom_mb
+                            ),
+                        );
+                        Some((vodka_dir, cfg))
+                    })
+                    .flatten();
+                if let Some((vodka_dir, cfg)) = launch_args {
+                    spawn_live_benchmark_worker(hwnd, vodka_dir, cfg);
+                    sync_animation_timer(hwnd);
+                }
+                request_repaint(hwnd);
+            }
+            HitId::BtnBenchCancel => {
+                BENCH_CANCEL.store(true, std::sync::atomic::Ordering::Release);
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if st.bench.running {
+                        st.bench.status_note = "Cancelling & rolling back baseline...".into();
+                        st.bench.status_is_err = false;
+                        st.push_log(LogSeverity::Warn, "Live Benchmark cancel requested — rolling back...");
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBenchApplyWinner => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if st.bench.running {
+                        return;
+                    }
+                    let Some(ref rep) = st.bench.last_report else {
+                        return;
+                    };
+                    let raw = PathBuf::from(st.larp_path_text.trim());
+                    let Some(vodka_dir) = ops::normalize_vodka_dir(&raw) else {
+                        st.bench.status_note = "Select a valid VODKA folder first.".into();
+                        st.bench.status_is_err = true;
+                        return;
+                    };
+                    let ini = ops::resolve_vodka_data_dir(&vodka_dir)
+                        .join("7952987A")
+                        .join("settings.ini");
+                    let win = rep.winner.settings.clone();
+                    match m0_mod_menu::live_bench::apply_and_persist_vodka_winner(&ini, &win) {
+                        Ok(()) => {
+                            if let Ok(mut cli) = m0_mod_menu::live_bench::BenchPipeClient::connect(
+                                m0_mod_menu::live_bench::PIPE_NAME,
+                            ) {
+                                let _ = cli.apply_final(&win);
+                            }
+                            let msg = "✓ Winning live settings applied & persisted to settings.ini".to_owned();
+                            st.bench.status_note = msg.clone();
+                            st.bench.status_is_err = false;
+                            st.push_log(LogSeverity::Success, msg);
+                        }
+                        Err(e) => {
+                            let msg = format!("Apply failed: {e}");
+                            st.bench.status_note = msg.clone();
+                            st.bench.status_is_err = true;
+                            st.push_log(LogSeverity::Error, msg);
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnBenchExportReport => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let Some(ref rep) = st.bench.last_report else {
+                        return;
+                    };
+                    let raw = PathBuf::from(st.larp_path_text.trim());
+                    let base = ops::normalize_vodka_dir(&raw)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                        .join("M0ModMenu")
+                        .join("reports");
+                    match export_bench_report_files(rep, &base) {
+                        Ok((jp, tp)) => {
+                            st.bench.last_export_path = Some(jp.display().to_string());
+                            st.bench.status_is_err = false;
+                            st.push_log(
+                                LogSeverity::Success,
+                                format!(
+                                    "Exported benchmark report: {} and {}",
+                                    jp.display(),
+                                    tp.display()
+                                ),
+                            );
+                        }
+                        Err(e) => {
+                            let msg = format!("Export failed: {e}");
+                            st.bench.status_note = msg.clone();
+                            st.bench.status_is_err = true;
+                            st.push_log(LogSeverity::Error, msg);
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::ToggleCloseOnPlay => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.close_on_play = !st.close_on_play;
+                    ops::save_close_on_play(st.close_on_play);
+                    let state_str = if st.close_on_play { "ON" } else { "OFF" };
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("Close launcher automatically when game starts: {state_str}"),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnSafeLaunch => {
+                let (valid, p, edition) = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    (st.path_valid, PathBuf::from(st.larp_path_text.trim()), st.edition)
+                })
+                .unwrap_or((false, PathBuf::new(), ui_state::AppEdition::LarpSetup));
+                if !valid {
+                    with_app(|ctx| {
+                        ctx.ui.borrow_mut().push_log(
+                            LogSeverity::Error,
+                            "Select a valid game folder on the Dashboard before Safe Launch.",
+                        );
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                match ops::safe_launch_game(&p, edition) {
+                    Ok(msg) => {
+                        let should_close = with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.status_banner = Some((
+                                format!("✓ {msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                            st.push_log(LogSeverity::Success, msg);
+                            st.close_on_play && !st.bench.running
+                        })
+                        .unwrap_or(false);
+                        if should_close {
+                            unsafe {
+                                let _ = SetTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID, 1500, None);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        with_app(|ctx| {
+                            ctx.ui.borrow_mut().push_log(
+                                LogSeverity::Error,
+                                format!("Safe Launch Error: {e}"),
+                            );
+                        });
+                    }
+                }
+                request_repaint(hwnd);
+            }
             HitId::TogglePurge => {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
@@ -4272,6 +4969,11 @@ mod win_gui {
                     let _ = poll_gui_gamepad_tick(hwnd);
                     run_standalone_scan_tick(hwnd);
                     sync_gui_hotkeys_from_disk(hwnd);
+                } else if wparam.0 == CLOSE_ON_PLAY_TIMER_ID {
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID);
+                        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 }
                 LRESULT(0)
             }
@@ -4528,6 +5230,66 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
+            WM_APP_BENCH_PROGRESS => {
+                if let Some(upd) = bench_progress_lock().lock().ok().and_then(|mut g| g.take()) {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.bench.phase_label = upd.phase_label;
+                        st.bench.trial_idx = upd.trial_idx;
+                        st.bench.trial_total = upd.trial_total;
+                        st.bench.active_label = upd.active_label;
+                        st.bench.active_diff = upd.active_diff;
+                        if upd.live_metrics.avg_fps > 0.0 || upd.live_metrics.vram_budget_mb > 0 {
+                            st.bench.live_metrics = upd.live_metrics;
+                        }
+                        if upd.baseline.is_some() {
+                            st.bench.baseline = upd.baseline;
+                        }
+                        if upd.best_so_far.is_some() {
+                            st.bench.best_so_far = upd.best_so_far;
+                        }
+                    });
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_BENCH_DONE => {
+                if let Some(res) = bench_done_lock().lock().ok().and_then(|mut g| g.take()) {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.bench.running = false;
+                        st.bench.phase_label.clear();
+                        match res {
+                            Ok(report) => {
+                                let d_fps =
+                                    report.winner.metrics.avg_fps - report.baseline.metrics.avg_fps;
+                                let msg = format!(
+                                    "✓ Benchmark complete — Winner '{}' ({:+.1} FPS, 1% Low {:.1} FPS)",
+                                    report.winner.label, d_fps, report.winner.metrics.one_pct_low_fps
+                                );
+                                st.bench.status_note = msg.clone();
+                                st.bench.status_is_err = false;
+                                st.bench.live_metrics = report.winner.metrics.clone();
+                                st.bench.baseline = Some(report.baseline.clone());
+                                st.bench.best_so_far = Some(report.winner.clone());
+                                st.bench.last_report = Some(report);
+                                st.bench.progress_t = 1.0;
+                                st.push_log(LogSeverity::Success, msg);
+                            }
+                            Err(err) => {
+                                let msg = format!("Benchmark aborted (baseline restored): {err}");
+                                st.bench.status_note = msg.clone();
+                                st.bench.status_is_err = true;
+                                st.bench.active_diff.clear();
+                                st.push_log(LogSeverity::Warn, msg);
+                            }
+                        }
+                    });
+                    sync_animation_timer(hwnd);
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 with_app(|ctx| unsafe {
@@ -4633,9 +5395,11 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                BENCH_CANCEL.store(true, std::sync::atomic::Ordering::Release);
                 with_app(|ctx| unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                     let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
+                    let _ = KillTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID);
                     let _ = DeleteObject(ctx.brush_well_obsidian.into());
                     let _ = DeleteObject(ctx.brush_well_plush.into());
                     let _ = DeleteObject(ctx.brush_well_vice.into());
@@ -5070,5 +5834,43 @@ mod win_gui {
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bench_cli_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cli_benchmark_flags_handles_all_options() {
+        let args = vec![
+            "M0-Vodka-Booster.exe".into(),
+            "--benchmark".into(),
+            r"D:\GTA VI\Vodka".into(),
+            "--optimize".into(),
+            "max-visual".into(),
+            "--depth".into(),
+            "thorough".into(),
+            "--target-fps".into(),
+            "55".into(),
+            "--vram-headroom-mb".into(),
+            "1536".into(),
+            "--launch".into(),
+            "--report".into(),
+            r"D:\reports\out.json".into(),
+        ];
+        let parsed = parse_cli_benchmark_args(&args)
+            .expect("valid flags")
+            .expect("benchmark active");
+        assert_eq!(parsed.vodka_dir.unwrap(), PathBuf::from(r"D:\GTA VI\Vodka"));
+        assert_eq!(parsed.cfg.target, m0_mod_menu::live_bench::BenchTarget::MaxVisual);
+        assert_eq!(parsed.cfg.depth, m0_mod_menu::live_bench::SweepDepth::Thorough);
+        assert!((parsed.cfg.target_fps_floor - 55.0).abs() < 0.01);
+        assert_eq!(parsed.cfg.vram_headroom_mb, 1536);
+        assert!(parsed.cfg.auto_launch);
+        assert_eq!(parsed.report_path.unwrap(), PathBuf::from(r"D:\reports\out.json"));
+
+        assert!(parse_cli_benchmark_args(&["exe".into(), "--install".into()]).unwrap().is_none());
+        assert!(parse_cli_benchmark_args(&["exe".into(), "--benchmark".into(), "--optimize".into(), "invalid".into()]).is_err());
     }
 }

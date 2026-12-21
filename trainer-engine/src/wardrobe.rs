@@ -303,6 +303,23 @@ pub fn should_use_replace_mode(
     false
 }
 
+/// Returns `true` for any hair, hair dye, or facial-hair MetaPed category.
+#[inline]
+pub fn is_grooming_cat(cat_hash: u32) -> bool {
+    matches!(
+        cat_hash,
+        CAT_HAIR | CAT_HAIRCOLOR | CAT_BEARD | CAT_MUSTACHE | CAT_STUBBLE
+    )
+}
+
+/// Categories where applying a new style should clear the old same-category grooming piece
+/// immediately before `MERGE` apply so two hairstyles/beards never stack on top of each other.
+/// (`CAT_HAIRCOLOR` is excluded so hair dye tints the worn hair without clearing it.)
+#[inline]
+pub fn is_grooming_swap_cat(cat_hash: u32) -> bool {
+    matches!(cat_hash, CAT_HAIR | CAT_BEARD | CAT_MUSTACHE | CAT_STUBBLE)
+}
+
 /// Maps a quick-clear slot group ID (`CLEAR_GROUP_*`) to the exact MetaPed category hashes to remove.
 pub fn clear_group_categories(group: u8, extra_bag_cats: [u32; 5]) -> Vec<u32> {
     match group {
@@ -948,5 +965,17 @@ mod tests {
                 "No-Nude fallback hash 0x{h:08x} missing from names.json"
             );
         }
+    }
+
+    #[test]
+    fn grooming_category_helpers_preserve_haircolor_merge() {
+        for c in [CAT_HAIR, CAT_BEARD, CAT_MUSTACHE, CAT_STUBBLE] {
+            assert!(is_grooming_cat(c));
+            assert!(is_grooming_swap_cat(c));
+        }
+        assert!(is_grooming_cat(CAT_HAIRCOLOR));
+        assert!(!is_grooming_swap_cat(CAT_HAIRCOLOR));
+        assert!(!is_grooming_cat(CAT_SHIRTS));
+        assert!(!is_grooming_swap_cat(CAT_SHIRTS));
     }
 }

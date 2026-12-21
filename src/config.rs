@@ -1218,6 +1218,7 @@ pub enum PicturePreset {
     NightClarity = 5,
     Custom = 6,
     AutoDayNight = 7,
+    PhotorealOvercast = 8,
 }
 
 impl PicturePreset {
@@ -1231,6 +1232,7 @@ impl PicturePreset {
             Self::NightClarity => "Night Clarity",
             Self::Custom => "Custom",
             Self::AutoDayNight => "Auto (Day/Night)",
+            Self::PhotorealOvercast => "Photoreal Overcast",
         }
     }
 
@@ -1243,6 +1245,7 @@ impl PicturePreset {
             5 => Self::NightClarity,
             6 => Self::Custom,
             7 => Self::AutoDayNight,
+            8 => Self::PhotorealOvercast,
             _ => Self::Off,
         }
     }
@@ -1258,12 +1261,14 @@ impl PicturePreset {
             "7" | "auto" | "autodaynight" | "auto day/night" | "auto (day/night)" | "day/night" => {
                 Self::AutoDayNight
             }
+            "8" | "photoreal" | "overcast" | "photorealovercast" | "photoreal overcast"
+            | "reallife" | "real-life" => Self::PhotorealOvercast,
             _ => Self::Off,
         }
     }
 
     pub fn next_selectable(self, delta: i32) -> Self {
-        const ORDER: [PicturePreset; 7] = [
+        const ORDER: [PicturePreset; 8] = [
             PicturePreset::Off,
             PicturePreset::AutoDayNight,
             PicturePreset::Natural,
@@ -1271,6 +1276,7 @@ impl PicturePreset {
             PicturePreset::VividLeonida,
             PicturePreset::CinemaHdr,
             PicturePreset::NightClarity,
+            PicturePreset::PhotorealOvercast,
         ];
         let base = ORDER.iter().position(|&p| p == self).unwrap_or(0) as i32;
         ORDER[(base + delta).rem_euclid(ORDER.len() as i32) as usize]
@@ -1406,6 +1412,21 @@ impl PictureSettings {
                 temperature_pct: 0,
                 shadow_lift_pct: 22,
                 vignette_pct: -20,
+                split_compare: false,
+            },
+            PicturePreset::PhotorealOvercast => Self {
+                preset,
+                sharpen_pct: 40,
+                clarity_pct: 55,
+                dehaze_pct: 25,
+                brightness_pct: 4,
+                contrast_pct: 16,
+                gamma_pct: 96,
+                vibrance_pct: -15,
+                saturation_pct: -28,
+                temperature_pct: -14,
+                shadow_lift_pct: -8,
+                vignette_pct: 18,
                 split_compare: false,
             },
         }
@@ -1901,13 +1922,14 @@ pub enum SmartPreset {
     MaxRtSeriesX4k,
     MaxRtSeriesS4k,
     MaxVisualsRt,
+    Ps5ProQuality,
     LowVramSafe,
     Dlss5Neural,
     StockClean,
 }
 
 impl SmartPreset {
-    pub const CYCLE_ORDER: [SmartPreset; 11] = [
+    pub const CYCLE_ORDER: [SmartPreset; 12] = [
         SmartPreset::SmartBalanced,
         SmartPreset::MaxFpsSeriesS,
         SmartPreset::SeriesXBalanced,
@@ -1916,6 +1938,7 @@ impl SmartPreset {
         SmartPreset::MaxRtSeriesX4k,
         SmartPreset::MaxRtSeriesS4k,
         SmartPreset::MaxVisualsRt,
+        SmartPreset::Ps5ProQuality,
         SmartPreset::LowVramSafe,
         SmartPreset::Dlss5Neural,
         SmartPreset::StockClean,
@@ -1931,6 +1954,7 @@ impl SmartPreset {
             Self::MaxRtSeriesX4k => "Max RT — Series X (4K / 2160p)",
             Self::MaxRtSeriesS4k => "Max RT — Series S (4K / 2160p)",
             Self::MaxVisualsRt => "Top-Notch Visuals (Ultra RT + Cinema)",
+            Self::Ps5ProQuality => "PS5 Pro Quality (12 GB+ RT)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
             Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
@@ -1947,6 +1971,7 @@ impl SmartPreset {
             Self::MaxRtSeriesX4k => "MAX RT X 4K",
             Self::MaxRtSeriesS4k => "MAX RT S 4K",
             Self::MaxVisualsRt => "TOP VISUALS",
+            Self::Ps5ProQuality => "PS5 PRO",
             Self::LowVramSafe => "LOW VRAM",
             Self::Dlss5Neural => "DLSS 5 NEURAL",
             Self::StockClean => "STOCK A/B",
@@ -1985,6 +2010,7 @@ impl ActiveProfile {
             Self::Template(SmartPreset::MaxRtSeriesX4k) => "max_rt_x_4k",
             Self::Template(SmartPreset::MaxRtSeriesS4k) => "max_rt_s_4k",
             Self::Template(SmartPreset::MaxVisualsRt) => "max_4k_rt",
+            Self::Template(SmartPreset::Ps5ProQuality) => "ps5_pro",
             Self::Template(SmartPreset::LowVramSafe) => "low_vram",
             Self::Template(SmartPreset::Dlss5Neural) => "dlss5_neural",
             Self::Template(SmartPreset::StockClean) => "stock_clean",
@@ -2007,6 +2033,7 @@ impl ActiveProfile {
             "max_rt_x_4k" => Self::Template(SmartPreset::MaxRtSeriesX4k),
             "max_rt_s_4k" => Self::Template(SmartPreset::MaxRtSeriesS4k),
             "max_4k_rt" => Self::Template(SmartPreset::MaxVisualsRt),
+            "ps5_pro" | "ps5" | "ps5-pro" => Self::Template(SmartPreset::Ps5ProQuality),
             "low_vram" => Self::Template(SmartPreset::LowVramSafe),
             "dlss5_neural" => Self::Template(SmartPreset::Dlss5Neural),
             "stock_clean" => Self::Template(SmartPreset::StockClean),
@@ -2113,6 +2140,10 @@ impl F10PictureTarget {
             | Self::SeriesX1440Dlss5NoFg
             | Self::SeriesX4kDlss5NoFg => Some("series-x"),
         }
+    }
+
+    pub fn is_series_s(self) -> bool {
+        self.target_console() == Some("series-s")
     }
 
     pub fn target_resolution(self) -> Option<&'static str> {
@@ -2977,6 +3008,26 @@ impl HardwareProfile {
         self.display_hz > 0 && self.display_hz <= 75
     }
 
+    /// True on AMD Radeon RX 9000 (RDNA 4) cards (used for clean RT local shadows & FSR FG proxy).
+    pub fn is_amd_rx_9000(&self) -> bool {
+        if !self.is_amd {
+            return false;
+        }
+        let g = self.gpu_name.to_ascii_lowercase();
+        g.contains("9060")
+            || g.contains("9070")
+            || g.contains("9080")
+            || g.contains("9090")
+            || g.contains("rx 90")
+            || g.contains("rdna 4")
+    }
+
+    /// True when detected VRAM is strictly below 12 GiB using `ps5.rs` rounding (`(mb + 512) / 1024`).
+    /// Unknown VRAM (`0`) returns `false` so warnings never fire blindly.
+    pub fn is_under_12gb_vram(&self) -> bool {
+        self.vram_mb > 0 && (self.vram_mb + 512) / 1024 < 12
+    }
+
     /// Updates `(display_w, display_h, display_hz, windows_hdr_active, hdr_supported)` for the
     /// monitor actually hosting `hwnd` (multi-monitor aware). Returns `true` when any field changed.
     pub fn update_display_for_hwnd(&mut self, hwnd: usize) -> bool {
@@ -3562,6 +3613,7 @@ pub struct BoostConfig {
     // --- VODKA Edition Additional Settings (`settings.ini` + `launcher-config.json`) ---
     pub vodka_ray_reconstruction: bool,
     pub ultra_rt_visuals: bool,
+    pub ps5_pro_quality: bool,
     pub vodka_sharpener: VodkaSharpenerMode,
     pub vodka_async_compute: bool,
     pub vodka_vsync: bool,
@@ -3787,6 +3839,7 @@ impl BoostConfig {
 
             vodka_ray_reconstruction: hw.is_nvidia,
             ultra_rt_visuals: false,
+            ps5_pro_quality: false,
             vodka_sharpener: VodkaSharpenerMode::Rcas,
             vodka_async_compute: false,
             vodka_vsync: false,
@@ -4188,6 +4241,7 @@ impl BoostConfig {
         };
 
         self.ultra_rt_visuals = false;
+        self.ps5_pro_quality = false;
 
         match preset {
             SmartPreset::SmartBalanced => {
@@ -4316,6 +4370,51 @@ impl BoostConfig {
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
                 apply_nvidia_standard_defaults(self);
+            }
+            SmartPreset::Ps5ProQuality => {
+                // Inspired by VIctory Bogdy V3.0 `ps5.rs` & larp-more-better `PS5 Pro.ini`:
+                // Series X Hardware RT + High/Ultra shadows/BVH + VRS off (12 GB+ VRAM recommended).
+                let res = hw.display_res_tier();
+                let low_hz = hw.is_low_refresh_panel();
+                self.f10_picture_target = if res == 1080 {
+                    if low_hz {
+                        F10PictureTarget::SeriesX1080NoFg
+                    } else {
+                        F10PictureTarget::SeriesX1080Quality2xFg
+                    }
+                } else if res == 2160 {
+                    if low_hz {
+                        F10PictureTarget::SeriesX4kNoFg
+                    } else {
+                        F10PictureTarget::SeriesX4kQuality3xFg
+                    }
+                } else if low_hz {
+                    F10PictureTarget::SeriesX1440NoFg
+                } else {
+                    F10PictureTarget::SeriesX1440Quality2xFg
+                };
+                apply_nvidia_standard_defaults(self);
+                self.ps5_pro_quality = true;
+                self.ultra_rt_visuals = false;
+                self.dlss_preset = if hw.is_nvidia {
+                    DlssPresetMode::ModelM
+                } else {
+                    self.dlss_preset
+                };
+                self.stream_budget_mb = hw.recommended_stream_budget_mb();
+                self.alias_share = hw.recommended_alias_share();
+                self.kept_mips_mb = hw.recommended_kept_mips_mb();
+                self.rt_positions_mb = hw.recommended_rt_positions_mb();
+                self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
+                self.neural_clarity = NeuralClarityMode::Off;
+                self.vodka_sharpener = VodkaSharpenerMode::Rcas;
+                self.rs_anti_blur = true;
+                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_async_compute = false;
+                self.weather_fix = true;
+                self.vodka_draw_scale_pct = 100;
+                self.vodka_crowd_density_pct = 100;
+                self.vodka_traffic_density_pct = 100;
             }
             SmartPreset::MaxVisualsRt => {
                 let res = hw.display_res_tier();
@@ -4998,6 +5097,7 @@ impl BoostConfig {
         cfg.vodka_ray_reconstruction =
             get_bool("vodka_ray_reconstruction", cfg.vodka_ray_reconstruction);
         cfg.ultra_rt_visuals = get_bool("ultra_rt_visuals", cfg.ultra_rt_visuals);
+        cfg.ps5_pro_quality = get_bool("ps5_pro_quality", cfg.ps5_pro_quality);
         if let Some(v) = map.get("vodka_sharpener") {
             cfg.vodka_sharpener = VodkaSharpenerMode::from_str(v);
         }
@@ -5218,6 +5318,7 @@ impl BoostConfig {
              [VodkaSettings]\r\n\
              vodka_ray_reconstruction={}\r\n\
              ultra_rt_visuals={}\r\n\
+             ps5_pro_quality={}\r\n\
              vodka_sharpener={}\r\n\
              vodka_async_compute={}\r\n\
              vodka_vsync={}\r\n\
@@ -5375,6 +5476,7 @@ impl BoostConfig {
             b_u8(self.picture.split_compare),
             b_u8(self.vodka_ray_reconstruction),
             b_u8(self.ultra_rt_visuals),
+            b_u8(self.ps5_pro_quality),
             self.vodka_sharpener.ini_val(),
             b_u8(self.vodka_async_compute),
             b_u8(self.vodka_vsync),
@@ -6561,6 +6663,45 @@ mod tests {
     }
 
     #[test]
+    fn ps5_pro_quality_preset_and_hw_helpers_roundtrip() {
+        let mut hw_rx9 = HardwareProfile::default();
+        hw_rx9.is_amd = true;
+        hw_rx9.is_nvidia = false;
+        hw_rx9.gpu_name = "AMD Radeon RX 9070 XT".into();
+        hw_rx9.vram_mb = 16_304;
+        assert!(hw_rx9.is_amd_rx_9000());
+        assert!(!hw_rx9.is_under_12gb_vram());
+
+        let mut hw_8g = HardwareProfile::default();
+        hw_8g.is_nvidia = true;
+        hw_8g.vram_mb = 8_176;
+        assert!(!hw_8g.is_amd_rx_9000());
+        assert!(hw_8g.is_under_12gb_vram());
+
+        let mut cfg = BoostConfig::for_hardware(&hw_rx9);
+        cfg.apply_preset(SmartPreset::Ps5ProQuality, &hw_rx9);
+        assert!(cfg.ps5_pro_quality);
+        assert!(!cfg.ultra_rt_visuals);
+        assert_eq!(cfg.active_profile, ActiveProfile::Template(SmartPreset::Ps5ProQuality));
+        assert_eq!(cfg.active_profile.to_ini_str(), "ps5_pro");
+
+        let dir = std::env::temp_dir().join(format!("m0_cfg_ps5_pro_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        cfg.save(&dir).unwrap();
+        let reloaded = BoostConfig::load(&dir, &hw_rx9);
+        assert!(reloaded.ps5_pro_quality);
+        assert!(!reloaded.ultra_rt_visuals);
+        assert_eq!(reloaded.active_profile, ActiveProfile::Template(SmartPreset::Ps5ProQuality));
+
+        let mut back = reloaded;
+        back.apply_preset(SmartPreset::MaxVisualsRt, &hw_rx9);
+        assert!(!back.ps5_pro_quality);
+        assert!(back.ultra_rt_visuals);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn auto_day_night_blends_cinema_hdr_day_and_night_clarity_night() {
         assert!((PictureSettings::night_blend_factor(12, 0) - 0.0).abs() < 1e-5);
         assert!((PictureSettings::night_blend_factor(18, 30) - 0.0).abs() < 1e-5);
@@ -6620,6 +6761,43 @@ mod tests {
         cfg.save(&dir).unwrap();
         let loaded = BoostConfig::load(&dir, &hw);
         assert_eq!(loaded.picture.preset, PicturePreset::AutoDayNight);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn photoreal_overcast_preset_roundtrip_and_values() {
+        let p = PictureSettings::from_preset(PicturePreset::PhotorealOvercast);
+        assert_eq!(p.preset, PicturePreset::PhotorealOvercast);
+        assert_eq!(p.sharpen_pct, 40);
+        assert_eq!(p.clarity_pct, 55);
+        assert_eq!(p.dehaze_pct, 25);
+        assert_eq!(p.brightness_pct, 4);
+        assert_eq!(p.contrast_pct, 16);
+        assert_eq!(p.gamma_pct, 96);
+        assert_eq!(p.vibrance_pct, -15);
+        assert_eq!(p.saturation_pct, -28);
+        assert_eq!(p.temperature_pct, -14);
+        assert_eq!(p.shadow_lift_pct, -8);
+        assert_eq!(p.vignette_pct, 18);
+        assert!(!p.split_compare);
+        assert!(!p.is_neutral());
+
+        assert_eq!(PicturePreset::from_u8(8), PicturePreset::PhotorealOvercast);
+        for alias in ["8", "photoreal", "overcast", "photorealovercast", "photoreal overcast", "reallife", "real-life"] {
+            assert_eq!(PicturePreset::from_str(alias), PicturePreset::PhotorealOvercast);
+        }
+        assert_eq!(PicturePreset::NightClarity.next_selectable(1), PicturePreset::PhotorealOvercast);
+        assert_eq!(PicturePreset::PhotorealOvercast.next_selectable(1), PicturePreset::Off);
+
+        let dir = std::env::temp_dir().join(format!("m0_photoreal_ini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.picture.apply_preset(PicturePreset::PhotorealOvercast);
+        cfg.save(&dir).unwrap();
+        let loaded = BoostConfig::load(&dir, &hw);
+        assert_eq!(loaded.picture, p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

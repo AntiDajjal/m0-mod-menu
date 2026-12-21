@@ -883,6 +883,7 @@ impl BoostRenderer {
                     crate::config::SmartPreset::MaxVisualsRt
                     | crate::config::SmartPreset::MaxRtDlss5CitySafe
                     | crate::config::SmartPreset::MaxRtSeriesX4k => "QUALITY RT",
+                    crate::config::SmartPreset::Ps5ProQuality => "PS5 PRO",
                     crate::config::SmartPreset::MaxRtSeriesS2k
                     | crate::config::SmartPreset::MaxRtSeriesS4k => "SERIES S RT",
                     crate::config::SmartPreset::LowVramSafe => "LOW-VRAM",

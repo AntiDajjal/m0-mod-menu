@@ -335,6 +335,13 @@ const VODKA_LAUNCHER_MANAGED_KEYS: &[&str] = &[
     "LARP_DLSS_INT8_FG",
     "LARP_RAIN_FIX",
     "LARP_OVERLAY_OPACITY",
+    "LARP_NO_LETTERBOX",
+    "LARP_MODS_DIR_ONLY",
+    "LARP_FRAME_PACING",
+    "LARP_COLOR_FILTER",
+    "LARP_PANEL_POSITION",
+    "LARP_MENU_SCALE",
+    "LARP_PANEL_KEY",
 ];
 
 fn is_vodka_launcher_managed_key(key: &str) -> bool {
@@ -4182,6 +4189,15 @@ fn sync_f10_settings_ini_at_impl(
     }
     if cfg.ultra_rt_visuals && !for_vodka {
         upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+    } else if cfg.ps5_pro_quality && !for_vodka {
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+        upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
+        for &(k, v) in PS5_PRO_SETTINGS {
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    }
+    if hw.is_amd_rx_9000() && !for_vodka {
+        upsert_ini_key(&mut lines, Some("untested"), "rt_local_shadows", "low");
     }
 
     // Scrub obsolete pre-v1.3 renamed keys so settings.ini never accumulates unknown-key noise.
@@ -4372,7 +4388,27 @@ pub fn vodka_has_v076_scheduler(vodka_root: &Path) -> bool {
                 || txt.contains("## 0.7.8")
                 || txt.contains("## 0.7.9")
                 || txt.contains("## 0.8.")
+                || txt.contains("## 0.9.")
+                || txt.contains("## 1.")
                 || txt.contains("LARP_THIN_STREAM_YIELD")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detects whether a VODKA installation is v0.9.0+ (adds `LARP_MODS_DIR_ONLY`,
+/// smooth frame pacing `frame_pacing`/`LARP_FRAME_PACING`, `color_filter`, and default-on `rainFix`).
+pub fn vodka_has_v090_runtime(vodka_root: &Path) -> bool {
+    for dir in [Some(vodka_root), vodka_root.parent()].into_iter().flatten() {
+        let cl = dir.join("CHANGELOG.md");
+        if let Ok(txt) = std::fs::read_to_string(&cl) {
+            if txt.contains("## 0.9.")
+                || txt.contains("## 1.")
+                || txt.contains("LARP_MODS_DIR_ONLY")
+                || txt.contains("LARP_FRAME_PACING")
             {
                 return true;
             }
@@ -4741,9 +4777,41 @@ pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
     upsert(&mut out, "BOGDY_FEED_QUEUES", "1".into());
     upsert(&mut out, "BOGDY_CORE_THREADS", "main".into());
     upsert(&mut out, "BOGDY_COLD_SKIP", "1".into());
-    upsert(&mut out, "BOGDY_FSR_FG_PROXY", "0".into());
+    // VIctory Bogdy V3.0.0 / V2.7.0 / V2.6.0 verified runtime stutter-fix & fast-load switches
+    upsert(&mut out, "BOGDY_LIST_FENCE_EARLY_STALE", "2048".into());
+    upsert(&mut out, "BOGDY_LIST_FENCE_RELEASE_BATCH", "4096".into());
+    upsert(&mut out, "BOGDY_PIPELINE_PACK", "1".into());
+    upsert(&mut out, "BOGDY_TEX_KEEP_HOT", "1".into());
+    upsert(&mut out, "BOGDY_COPY_SLAB_REUSE", "1".into());
+    upsert(&mut out, "BOGDY_EMPTY_LIST_FAST", "1".into());
+    upsert(&mut out, "BOGDY_HIRES_SLEEP", "1".into());
+    upsert(&mut out, "BOGDY_CONST_BARRIER_MERGE", "1".into());
+    upsert(&mut out, "BOGDY_ASYNC_SAVES", "1".into());
+    upsert(&mut out, "BOGDY_RETIRE_HOLD", "1".into());
+    upsert(&mut out, "BOGDY_IDLE_SCRATCH_FREE", "1".into());
+    upsert(&mut out, "BOGDY_EMPTY_HEAP_RELEASE_S", "10".into());
+    upsert(&mut out, "BOGDY_CARD_HEAP_AHEAD", "1".into());
+    upsert(&mut out, "BOGDY_MIP_BIAS_SANITIZE", "1".into());
+    upsert(&mut out, "BOGDY_IDLE_BACKOFF", "1".into());
+    upsert(&mut out, "BOGDY_CRASH_MINIDUMP", "1".into());
+    if hw.is_amd {
+        upsert(&mut out, "BOGDY_AMD_NIGHT_BARRIER", "1".into());
+        upsert(&mut out, "BOGDY_AMD_KEPT_GHOSTS", "1".into());
+        upsert(&mut out, "BOGDY_FSR_HUDLESS", "1".into());
+        if hw.is_amd_rx_9000() {
+            upsert(&mut out, "BOGDY_FSR_FG_PROXY", "1".into());
+            upsert(&mut out, "BOGDY_FSR_FG_PROXY_HUDLESS", "1".into());
+        } else {
+            upsert(&mut out, "BOGDY_FSR_FG_PROXY", "0".into());
+        }
+    } else {
+        upsert(&mut out, "BOGDY_FSR_FG_PROXY", "0".into());
+    }
     upsert(&mut out, "BOGDY_FSR_FG_PACING_TUNING", "1".into());
 
+    if cfg.ps5_pro_quality {
+        upsert(&mut out, "BOGDY_PRESET_PS5", "1".into());
+    }
     if cfg.ultra_rt_visuals {
         upsert(&mut out, "BOGDY_MIP_BIAS", "-0.5".into());
     }
@@ -5034,6 +5102,26 @@ pub fn sync_bogdy_settings_ini_at(
                 upsert_ini_key(&mut lines, Some("untested"), k, v);
             }
         }
+    } else if cfg.ps5_pro_quality {
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+        upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
+        for &(k, v) in PS5_PRO_SETTINGS {
+            if rt_is_off
+                && matches!(
+                    k,
+                    "bvh_quality"
+                        | "rt_directional_shadows"
+                        | "rt_lod_light_shadows"
+                        | "rt_dynamic_shadows"
+                )
+            {
+                continue;
+            }
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    }
+    if hw.is_amd_rx_9000() && !rt_is_off {
+        upsert_ini_key(&mut lines, Some("untested"), "rt_local_shadows", "low");
     }
 
     let sharp = if cfg.neural_clarity != crate::config::NeuralClarityMode::Off
@@ -5056,6 +5144,54 @@ pub fn sync_bogdy_settings_ini_at(
     invalidate_fg_cache();
     Ok(())
 }
+
+pub const PS5_PRO_SETTINGS: &[(&str, &str)] = &[
+    ("global_illumination_quality", "high"),
+    ("reflection_quality", "high"),
+    ("mirror_quality", "high"),
+    ("lighting_quality", "high"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "high"),
+    ("shadow_soft_shadows", "high"),
+    ("directional_screen_space_shadow_quality", "2"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("bvh_quality", "ultra"),
+    ("rt_directional_shadows", "low"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("particle_quality", "high"),
+    ("subsurface_scatter_quality", "high"),
+    ("tessellation", "high"),
+    ("volumetrics_quality", "medium"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("water_quality", "high"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("damage_models_enabled", "on"),
+    ("decal_quality", "high"),
+    ("deepsurface_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("pom_quality", "high"),
+    ("texture_streaming_quality", "medium"),
+    ("ped_max_texture_quality", "high"),
+    ("ped_prop_max_texture_quality", "high"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("weapon_max_texture_quality", "medium"),
+    ("tree_tessellation_enabled", "off"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "off"),
+    ("timecycle_quality", "medium"),
+    ("async_compute_enabled", "off"),
+];
 
 pub fn vodka_draw_scale_ini_val(pct: u32) -> &'static str {
     if pct <= 55 {
@@ -5290,10 +5426,11 @@ pub fn sync_vodka_settings_ini_at(
         }
     }
 
-    // Remove keys that vodka.exe does not read (6 unknown keys + resolution) so settings.ini stays clean.
+    // Remove keys that vodka.exe does not read (including anisotropy, which is Bogdy-only) so settings.ini stays clean.
     for key in ["resolution", "weather_fix", "film_grain"] {
         remove_ini_key(&mut lines, Some("picture"), key);
     }
+    remove_ini_key(&mut lines, None, "anisotropy");
     for key in [
         "texture_level_bias",
         "texture_upgrades_a_frame",
@@ -5321,7 +5458,14 @@ pub fn sync_vodka_settings_ini_at(
                 upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
             }
             upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
-            upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
+        } else if cfg.ps5_pro_quality {
+            upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+            for &(k, v) in PS5_PRO_SETTINGS {
+                upsert_ini_key(&mut lines, Some("untested"), k, v);
+            }
+        }
+        if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
+            upsert_ini_key(&mut lines, Some("untested"), "rt_local_shadows", "low");
         }
     }
 
@@ -5843,6 +5987,13 @@ pub fn patch_vodka_launcher_config_at(
             changed += 1;
         }
         if json_patch_launch_field(&mut text, "mipBias", "-0.5") {
+            changed += 1;
+        }
+    } else if cfg.ps5_pro_quality && full_sync {
+        if json_patch_launch_field(&mut text, "rt", &json_escape_str_val("hardware")) {
+            changed += 1;
+        }
+        if json_patch_launch_field(&mut text, "weatherFix", "true") {
             changed += 1;
         }
     }
@@ -8839,6 +8990,43 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(amd_v076.iter().any(|(k, v)| *k == "LARP_DEFER_LISTS" && v == "1"));
         assert!(amd_v076.iter().any(|(k, v)| *k == "LARP_THIN_THREADS" && v == "4"));
         assert!(amd_v076.iter().any(|(k, v)| *k == "LARP_INFLATE_CACHE_MB" && v == "512"));
+
+        // 5. VODKA v0.9.0+ / v1.x detection & v0.8.1 negative check.
+        let v090_dir = dir.join("v090");
+        std::fs::create_dir_all(&v090_dir).unwrap();
+        std::fs::write(v090_dir.join("CHANGELOG.md"), "## 0.9.0 - Smooth frame pacing\n").unwrap();
+        assert!(vodka_has_v076_scheduler(&v090_dir));
+        assert!(vodka_has_v090_runtime(&v090_dir));
+
+        let v100_dir = dir.join("v100");
+        std::fs::create_dir_all(&v100_dir).unwrap();
+        std::fs::write(v100_dir.join("CHANGELOG.md"), "## 1.0.0 - Stable\n").unwrap();
+        assert!(vodka_has_v076_scheduler(&v100_dir));
+        assert!(vodka_has_v090_runtime(&v100_dir));
+
+        let v081_dir = dir.join("v081");
+        std::fs::create_dir_all(&v081_dir).unwrap();
+        std::fs::write(v081_dir.join("CHANGELOG.md"), "## 0.8.1 - Prior release\n").unwrap();
+        assert!(vodka_has_v076_scheduler(&v081_dir));
+        assert!(!vodka_has_v090_runtime(&v081_dir));
+
+        // 6. VODKA ultra_rt_visuals scrubs stale anisotropy and preserves v0.9.0 live keys.
+        let v090_ini = dir.join("v090_settings.ini");
+        std::fs::write(
+            &v090_ini,
+            "upscaler = dlss\nanisotropy = 16x\nframe_pacing = on\ncolor_filter = 50%\nneural_rendering_style = photoreal\nrain_fix = on\n",
+        )
+        .unwrap();
+        let mut ultra_cfg = crate::config::BoostConfig::for_hardware(&hw);
+        ultra_cfg.ultra_rt_visuals = true;
+        ultra_cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
+        sync_vodka_settings_ini_at(&v090_ini, &ultra_cfg, &hw).unwrap();
+        let v090_out = std::fs::read_to_string(&v090_ini).unwrap();
+        assert!(!v090_out.contains("anisotropy"), "stale anisotropy must be scrubbed: {v090_out}");
+        assert!(v090_out.contains("frame_pacing = on"), "{v090_out}");
+        assert!(v090_out.contains("color_filter = 50%"), "{v090_out}");
+        assert!(v090_out.contains("neural_rendering_style = photoreal"), "{v090_out}");
+        assert!(v090_out.contains("rain_fix = on"), "{v090_out}");
         assert!(amd_v076.iter().any(|(k, v)| *k == "LARP_DSTORAGE_PRIORITY" && v == "match"));
         assert!(out.contains("hair_simulation_quality = default"), "{out}");
         assert!(out.contains("fur_display_quality = default"), "{out}");
@@ -9459,6 +9647,72 @@ fur_display_quality = high
         assert!(b_amd_txt.contains("texture_detail = full"), "{b_amd_txt}");
         assert!(b_amd_txt.contains("global_illumination_quality = ultra"), "{b_amd_txt}");
         assert!(b_amd_txt.contains("reflection_quality = ultra"), "{b_amd_txt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ps5_pro_preset_and_rx9000_fixes_and_bogdy_v3_switches_sync_cleanly() {
+        let dir = std::env::temp_dir().join(format!("m0_ps5_pro_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hw_nv = HardwareProfile::default();
+        hw_nv.is_nvidia = true;
+        hw_nv.is_amd = false;
+        hw_nv.vram_mb = 16_050;
+        let mut cfg = crate::config::BoostConfig::for_hardware(&hw_nv);
+        cfg.apply_preset(crate::config::SmartPreset::Ps5ProQuality, &hw_nv);
+
+        let v_ini = dir.join("vodka_ps5.ini");
+        std::fs::write(&v_ini, "upscaler = dlss\n").unwrap();
+        sync_vodka_settings_ini_at(&v_ini, &cfg, &hw_nv).unwrap();
+        let v_txt = std::fs::read_to_string(&v_ini).unwrap();
+        assert!(v_txt.contains("bvh_quality = ultra"), "{v_txt}");
+        assert!(v_txt.contains("vrs_enabled = off"), "{v_txt}");
+        assert!(v_txt.contains("global_illumination_quality = high"), "{v_txt}");
+        assert!(v_txt.contains("volumetrics_quality = medium"), "{v_txt}");
+        assert!(!v_txt.contains("anisotropy"), "VODKA settings.ini must not write anisotropy: {v_txt}");
+
+        let b_ini = dir.join("bogdy_ps5.ini");
+        std::fs::write(&b_ini, "[picture]\n[untested]\n").unwrap();
+        sync_bogdy_settings_ini_at(&b_ini, &cfg, &hw_nv).unwrap();
+        let b_txt = std::fs::read_to_string(&b_ini).unwrap();
+        assert!(b_txt.contains("anisotropy = 16x"), "{b_txt}");
+        assert!(b_txt.contains("bvh_quality = ultra"), "{b_txt}");
+        assert!(b_txt.contains("vrs_enabled = off"), "{b_txt}");
+
+        let nv_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&[], &cfg, &hw_nv, &dir);
+        assert!(nv_plan.contains(&("BOGDY_PRESET_PS5", "1".into())));
+        assert!(nv_plan.contains(&("BOGDY_LIST_FENCE_EARLY_STALE", "2048".into())));
+        assert!(nv_plan.contains(&("BOGDY_LIST_FENCE_RELEASE_BATCH", "4096".into())));
+        assert!(nv_plan.contains(&("BOGDY_PIPELINE_PACK", "1".into())));
+        assert!(nv_plan.contains(&("BOGDY_TEX_KEEP_HOT", "1".into())));
+        assert!(nv_plan.contains(&("BOGDY_COPY_SLAB_REUSE", "1".into())));
+        assert!(nv_plan.contains(&("BOGDY_FSR_FG_PROXY", "0".into())));
+
+        // AMD RX 9000 gets rt_local_shadows=low + FSR FG proxy + night barrier
+        let mut hw_rx9 = HardwareProfile::default();
+        hw_rx9.is_amd = true;
+        hw_rx9.is_nvidia = false;
+        hw_rx9.gpu_name = "AMD Radeon RX 9070 XT".into();
+        hw_rx9.vram_mb = 16_304;
+        let rx_ini = dir.join("bogdy_rx9.ini");
+        std::fs::write(&rx_ini, "[picture]\n[untested]\n").unwrap();
+        sync_bogdy_settings_ini_at(&rx_ini, &cfg, &hw_rx9).unwrap();
+        let rx_txt = std::fs::read_to_string(&rx_ini).unwrap();
+        assert!(rx_txt.contains("rt_local_shadows = low"), "{rx_txt}");
+
+        let rx_v_ini = dir.join("vodka_rx9.ini");
+        std::fs::write(&rx_v_ini, "upscaler = fsr\n").unwrap();
+        sync_vodka_settings_ini_at(&rx_v_ini, &cfg, &hw_rx9).unwrap();
+        let rx_v_txt = std::fs::read_to_string(&rx_v_ini).unwrap();
+        assert!(rx_v_txt.contains("rt_local_shadows = low"), "{rx_v_txt}");
+
+        let rx_plan = apply_bogdy_nvidia_switch_plan_adjustments_at(&[], &cfg, &hw_rx9, &dir);
+        assert!(rx_plan.contains(&("BOGDY_FSR_FG_PROXY", "1".into())));
+        assert!(rx_plan.contains(&("BOGDY_FSR_FG_PROXY_HUDLESS", "1".into())));
+        assert!(rx_plan.contains(&("BOGDY_AMD_NIGHT_BARRIER", "1".into())));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

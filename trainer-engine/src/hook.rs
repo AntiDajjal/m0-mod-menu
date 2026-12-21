@@ -2721,6 +2721,21 @@ pub fn set_no_nude_guard(enabled: bool) {
     NO_NUDE_GUARD_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
+/// Allows cross-rig hairstyles, hair dyes & facial hair (`CAT_HAIR` / `CAT_HAIRCOLOR` / `CAT_BEARD`
+/// / `CAT_MUSTACHE` / `CAT_STUBBLE`) across normal & swapped characters without relaxing clothing's
+/// strict-rig anti-clip guard.
+static GROOMING_ALLOW_CROSS_RIG: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+pub fn grooming_allow_cross_rig() -> bool {
+    GROOMING_ALLOW_CROSS_RIG.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn set_grooming_allow_cross_rig(allow: bool) {
+    GROOMING_ALLOW_CROSS_RIG.store(allow, Ordering::Relaxed);
+}
+
 /// Live 3D On-Ped Hover Preview state + pre-preview baseline snapshot for clean Back/Close revert.
 #[derive(Clone, Debug, Default)]
 struct WardrobePreviewSnapshot {
@@ -30402,6 +30417,7 @@ struct QueuedMetaPedItem {
     nearest_npc: bool,
     target_ped: u64,
     force_stack: bool,
+    is_preview: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -30414,6 +30430,7 @@ struct ActiveMetaPedStream {
     handle12b: [u8; 12],
     ticks_left: u16,
     force_stack: bool,
+    is_preview: bool,
     use_replace: Option<bool>,
     /// Conflicting *other* under-layer categories trimmed +240 ms AFTER the new garment has
     /// already appeared on the ped (NEVER strips clothes before equipping — zero nude frames!).
@@ -31721,6 +31738,45 @@ fn enqueue_metaped_item_on_main_ex(
     nearest_npc: bool,
     force_stack: bool,
 ) {
+    enqueue_metaped_item_on_main_internal(
+        base,
+        rvas,
+        item_hash,
+        var_hash,
+        nearest_npc,
+        force_stack,
+        false,
+    );
+}
+
+fn enqueue_metaped_preview_item_on_main(
+    base: u64,
+    rvas: &RvaTable,
+    item_hash: u32,
+    var_hash: u32,
+    nearest_npc: bool,
+    force_stack: bool,
+) {
+    enqueue_metaped_item_on_main_internal(
+        base,
+        rvas,
+        item_hash,
+        var_hash,
+        nearest_npc,
+        force_stack,
+        true,
+    );
+}
+
+fn enqueue_metaped_item_on_main_internal(
+    base: u64,
+    rvas: &RvaTable,
+    item_hash: u32,
+    var_hash: u32,
+    nearest_npc: bool,
+    force_stack: bool,
+    is_preview: bool,
+) {
     if item_hash == 0 {
         return;
     }
@@ -31781,6 +31837,7 @@ fn enqueue_metaped_item_on_main_ex(
                 prev.item_hash == item_hash
                     && prev.var_hash == var_hash
                     && prev.nearest_npc == nearest_npc
+                    && prev.is_preview == is_preview
             }) {
                 return;
             }
@@ -31790,6 +31847,7 @@ fn enqueue_metaped_item_on_main_ex(
                 nearest_npc,
                 target_ped,
                 force_stack,
+                is_preview,
             });
             METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
             HAS_METAPED_WORK.store(true, Ordering::Release);
@@ -31998,6 +32056,12 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             }
             // Apply the new garment FIRST so the ped is NEVER stripped nude before clothing appears;
             // ONLY trim protruding other-slot under-layers +240 ms AFTER the garment has committed!
+            // For single-slot grooming (`CAT_HAIR`, `CAT_BEARD`, `CAT_MUSTACHE`, `CAT_STUBBLE`),
+            // evict ONLY that same grooming category right before `MERGE` apply so two haircuts
+            // never stack/clip while leaving all clothing and body meshes 100% untouched.
+            if !act.force_stack && crate::wardrobe::is_grooming_swap_cat(act.cat_hash) {
+                remove_metaped_categories_on_ped(base, rvas, act.ped, &[act.cat_hash]);
+            }
             if invoke_apply_metaped_item_ped(
                 base,
                 rvas,
@@ -32007,7 +32071,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 act.use_replace,
             ) {
                 let is_local = read_local_ped(base, rvas) == Some(act.ped);
-                if is_local {
+                if is_local && !act.is_preview {
                     let base_mp = read_ped_metaped_type(base, rvas, act.ped);
                     crate::protag_swap::note_equipped_headgear_item(
                         base_mp,
@@ -32137,11 +32201,13 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
     let wardrobe_entry = crate::names::lookup_wardrobe_item(item.item_hash);
     let is_tattoo = crate::names::lookup_tattoo(item.item_hash).is_some();
     let (smart_fit, jacket_layer, allow_cross_gender) = wardrobe_fit_settings();
-    if let Some(ref wi) = wardrobe_entry
-        && !crate::wardrobe::is_gender_compatible(mp_type, &wi.gender, allow_cross_gender)
-    {
-        METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
-        return;
+    if let Some(ref wi) = wardrobe_entry {
+        let item_allow_cross = allow_cross_gender
+            || (wi.grooming && GROOMING_ALLOW_CROSS_RIG.load(Ordering::Relaxed));
+        if !crate::wardrobe::is_gender_compatible(mp_type, &wi.gender, item_allow_cross) {
+            METAPED_REJECTED_COUNT.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     let use_replace_override = if let Some(ref wi) = wardrobe_entry {
         Some(crate::wardrobe::should_use_replace_mode(
@@ -32218,6 +32284,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         return;
     }
     if is_local_player
+        && !item.is_preview
         && let Some(ref wi) = wardrobe_entry
         && wi.grooming
         && wi.cat_hash != 0
@@ -32329,6 +32396,9 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
         if is_local_player && !item.force_stack && !is_groom_or_head_cover {
             snapshot_pre_equip_grooming_for_ped(base, rvas, ped, true, 480, 1050);
         }
+        if !item.force_stack && crate::wardrobe::is_grooming_swap_cat(item_cat_hash) {
+            remove_metaped_categories_on_ped(base, rvas, ped, &[item_cat_hash]);
+        }
         if invoke_apply_metaped_item_ped(
             base,
             rvas,
@@ -32337,7 +32407,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             item.force_stack,
             use_replace_override,
         ) {
-            if is_local_player {
+            if is_local_player && !item.is_preview {
                 crate::protag_swap::note_equipped_headgear_item(
                     base_mp,
                     item.item_hash,
@@ -32401,6 +32471,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             handle12b,
             ticks_left: 90,
             force_stack: item.force_stack,
+            is_preview: item.is_preview,
             use_replace: use_replace_override,
             conflict_cats,
             conflict_count: conflict_count as u8,
@@ -40569,6 +40640,7 @@ fn step_lock_grooming_watchdog(base: u64, rvas: &RvaTable) {
         || METAPED_QUEUE_LEN.load(Ordering::Relaxed) > 0
         || HAS_PENDING_CUSTOM_CHAR.load(Ordering::Relaxed)
         || HAS_PENDING_CHAR_RESET.load(Ordering::Relaxed)
+        || WARDROBE_PREVIEW_ACTIVE_HASH.load(Ordering::Relaxed) != 0
     {
         return;
     }
@@ -42004,8 +42076,20 @@ fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
             .copied()
             .filter(|&c| c != 0 && !is_protected_base_body_cat(rvas, c))
             .collect();
-        // Remove all non-protected categories touched by hover previews in chunks of 16.
-        for chunk in safe_cats.chunks(16) {
+        // Avoid removing a grooming slot up front when we already have a baseline piece to swap in
+        // (same-frame swap in `step_metaped_item_queue` prevents bald flashes during revert!).
+        let remove_now_cats: Vec<u32> = safe_cats
+            .iter()
+            .copied()
+            .filter(|&c| {
+                !(crate::wardrobe::is_grooming_swap_cat(c)
+                    && snap
+                        .parts
+                        .iter()
+                        .any(|p| p.item_hash != 0 && p.category_hash == c))
+            })
+            .collect();
+        for chunk in remove_now_cats.chunks(16) {
             remove_metaped_categories_on_ped(base, rvas, ped, chunk);
         }
         // Re-equip any baseline parts that belonged to those touched categories.
@@ -42013,13 +42097,14 @@ fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
             if p.item_hash != 0
                 && (p.category_hash == 0 || safe_cats.contains(&p.category_hash))
             {
+                let force_stack = !crate::wardrobe::is_grooming_swap_cat(p.category_hash);
                 enqueue_metaped_item_on_main_ex(
                     base,
                     rvas,
                     p.item_hash,
                     p.var_hash,
                     snap.nearest_npc,
-                    true,
+                    force_stack,
                 );
             }
         }
@@ -42069,7 +42154,7 @@ fn step_wardrobe_live_preview(base: u64, rvas: &RvaTable, menu_open: bool) {
                     }
                     WARDROBE_PREVIEW_ACTIVE_HASH.store(item_hash, Ordering::Relaxed);
                     WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
-                    enqueue_metaped_item_on_main_ex(
+                    enqueue_metaped_preview_item_on_main(
                         base,
                         rvas,
                         item_hash,
@@ -50368,6 +50453,13 @@ mod tests {
         assert_eq!(metaped_apply_replace_flag(&single_item, false), 2);
         assert_eq!(metaped_apply_replace_flag(&full_outfit, true), 1);
         assert_eq!(metaped_apply_replace_flag(&full_outfit, false), 1);
+
+        // Grooming cross-rig unlock defaults ON and toggles cleanly without affecting clothing guard.
+        assert!(grooming_allow_cross_rig());
+        set_grooming_allow_cross_rig(false);
+        assert!(!grooming_allow_cross_rig());
+        set_grooming_allow_cross_rig(true);
+        assert!(grooming_allow_cross_rig());
 
         // W8G: Ghost preview debounce (>= 350 ms) suppresses rapid scroll churn & cleanly despawns on close.
         let mut ctrl = GhostPreviewController::default();

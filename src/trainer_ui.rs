@@ -377,6 +377,7 @@ pub struct TrainerUiState {
     pub grooming_slot_idx: usize,
     pub grooming_style_idx: usize,
     pub grooming_page: usize,
+    pub grooming_all_rigs: bool,
     pub outfit_collection_idx: usize,
     pub outfit_page: usize,
     pub tattoo_area_idx: usize,
@@ -487,6 +488,7 @@ impl Default for TrainerUiState {
             grooming_slot_idx: 0,
             grooming_style_idx: 0,
             grooming_page: 0,
+            grooming_all_rigs: true,
             outfit_collection_idx: 0,
             outfit_page: 0,
             tattoo_area_idx: 0,
@@ -822,6 +824,7 @@ pub enum TrainerAction {
     CycleLastEquippedVariant,
     CycleGroomingSlot,
     CycleGroomingPage,
+    ToggleGroomingAllRigs,
     CycleOutfitCollection,
     CycleOutfitPage,
     ApplyNamedOutfit(u32),
@@ -2338,7 +2341,11 @@ fn filtered_clothing_items_with_styles(
 fn filtered_grooming_items_with_styles(
     tr: &TrainerUiState,
 ) -> (Vec<String>, Vec<eng::names::WardrobeItemEntry>) {
-    let gcode = effective_wardrobe_gender_code_for_state(tr);
+    let gcode = if tr.grooming_all_rigs {
+        "all"
+    } else {
+        effective_wardrobe_gender_code_for_state(tr)
+    };
     let slot_key = GROOMING_SLOTS
         .get(tr.grooming_slot_idx)
         .map(|s| s.1)
@@ -3445,6 +3452,20 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "9,987 Clothes, Hair/Beards, 353 Outfits, 1,458 Tattoos, 27 Body Morphs & Saves",
                 "Full clothing manager + live body sculptor with saved JSON outfits & NPC styling.",
+            ));
+            let groom_cnt = eng::names::wardrobe_items_filtered("all", true).len();
+            rows.push(MenuItem::submenu_badge(
+                "Hair & Barber Salon (Live Preview)",
+                SubmenuId::TrainerGroomingStudio,
+                if groom_cnt > 0 {
+                    format!("{groom_cnt}")
+                } else {
+                    "SALON".to_owned()
+                },
+                groom_cnt > 0,
+                ApplyMode::LiveInstant,
+                "All 593 Hairstyles, 322 Dyes, Beards & Mustaches with live 3D hover preview",
+                "Works on normal & swapped characters plus Nearest NPC — zero auto-haircut fight!",
             ));
 
             rows.push(if cash_cap {
@@ -7040,7 +7061,36 @@ pub fn build_trainer_items(
                 .unwrap_or("Strict Active Rig");
             let lock_hair_on = eng::is_loop_ex(hook::LOOP_EX_LOCK_GROOMING);
             let locked_groom_cnt = hook::locked_grooming_count();
+            let target_lbl = if tr.wardrobe_nearest_npc {
+                "Nearest NPC"
+            } else {
+                "Player"
+            };
             let mut rows = vec![
+                MenuItem::toggle(
+                    "Live 3D Salon Preview (Hover)",
+                    tr.wardrobe_live_preview,
+                    act(TrainerAction::ToggleWardrobeLivePreview),
+                    ApplyMode::LiveInstant,
+                    "Hover any hairstyle, dye, or beard to preview it live on the character (Back reverts)",
+                    "Safe preview mode: never overwrites Lock Hair & Beard until you press Enter/Click.",
+                ),
+                MenuItem::value(
+                    "Salon Target",
+                    target_lbl,
+                    act(TrainerAction::ToggleWardrobeTargetNpc),
+                    ApplyMode::LiveInstant,
+                    "Apply & preview hairstyles on your character (normal or swapped) or Nearest NPC",
+                    "Works identically on Lucia, Jason, swapped story/custom characters, and NPCs.",
+                ),
+                MenuItem::toggle(
+                    "All Hairstyles & Cuts (Cross-Rig)",
+                    tr.grooming_all_rigs,
+                    act(TrainerAction::ToggleGroomingAllRigs),
+                    ApplyMode::LiveInstant,
+                    "Unlocks ALL 593 hairstyles, 322 hair colors & 142 facial hairs on any character",
+                    "Turn OFF to follow Wardrobe's Strict Active Rig / Gender filter.",
+                ),
                 MenuItem::toggle(
                     "Lock Hair & Beard (Stop Auto Haircut)",
                     lock_hair_on,
@@ -7068,8 +7118,12 @@ pub fn build_trainer_items(
                     slot_lbl,
                     act(TrainerAction::CycleGroomingSlot),
                     ApplyMode::LiveInstant,
-                    "All Grooming | Hairstyles | Hair Colors (322) | Beards | Mustaches | Stubble",
-                    format!("{total} rig-matched salon items."),
+                    "All Grooming | Hairstyles | Hair Colors | Beards | Mustaches | Stubble",
+                    if tr.grooming_all_rigs {
+                        format!("{total} salon items (all rigs unlocked).")
+                    } else {
+                        format!("{total} rig-matched salon items.")
+                    },
                 ),
                 MenuItem::value(
                     "Style Sub-Filter",
@@ -7084,8 +7138,15 @@ pub fn build_trainer_items(
                     g_lbl,
                     act(TrainerAction::CycleWardrobeGender),
                     ApplyMode::LiveInstant,
-                    "Strict Active Rig keeps Lucia hairstyles & Jason beards cleanly separated",
+                    "Applies when All Hairstyles & Cuts (Cross-Rig) is OFF",
                     format!("Active Rig: {}", active_metaped_gender_label(tr)),
+                ),
+                MenuItem::action_btn(
+                    "Remove Hairstyle (Bald)",
+                    act(TrainerAction::ClearSlotGroupNow(eng::wardrobe::CLEAR_GROUP_HAIR)),
+                    ApplyMode::Action,
+                    "Clears current hairstyle cleanly without affecting clothes or facial hair",
+                    "Instant bald / clean head reset.",
                 ),
                 MenuItem::action_btn(
                     "Remove Facial Hair (Clean Shave)",
@@ -10602,6 +10663,20 @@ pub fn execute_trainer_action(
                 .max(1);
             tr.grooming_page = step_idx(tr.grooming_page, total_pages, delta);
             return None;
+        }
+        ToggleGroomingAllRigs => {
+            tr.grooming_all_rigs = !tr.grooming_all_rigs;
+            tr.grooming_style_idx = 0;
+            tr.grooming_page = 0;
+            hook::set_grooming_allow_cross_rig(tr.grooming_all_rigs);
+            return Some((
+                if tr.grooming_all_rigs {
+                    "All Hairstyles & Cuts UNLOCKED (Cross-Rig ON)!".into()
+                } else {
+                    "Hairstyles filtered to Active Rig / Gender".into()
+                },
+                true,
+            ));
         }
         CycleOutfitCollection => {
             tr.outfit_collection_idx =

@@ -465,6 +465,7 @@ pub enum ItemAction {
     CyclePicturePreset,
     ApplyCrispNoBlurQuick,
     ApplyAutoDayNightQuick,
+    ApplyPhotorealOvercastQuick,
     AdjustPicSharpen,
     AdjustPicClarity,
     AdjustPicDehaze,
@@ -1947,6 +1948,11 @@ impl BoostMenuState {
                 self.submenu = target;
                 self.cursor = 0;
                 if target == SubmenuId::TrainerWardrobeHub || target.is_wardrobe_preview_submenu() {
+                    if target == SubmenuId::TrainerGroomingStudio {
+                        m0_trainer_engine::hook::set_grooming_allow_cross_rig(
+                            self.trainer.grooming_all_rigs,
+                        );
+                    }
                     if m0_trainer_engine::status().attached {
                         let _ = m0_trainer_engine::enqueue(
                             m0_trainer_engine::MainThreadCmd::RefreshActivePedMetaType,
@@ -3140,7 +3146,9 @@ impl BoostMenuState {
                 let d = if delta == 0 { 1 } else { delta };
                 let next = self.cfg.picture.preset.next_selectable(d);
                 self.cfg.picture.apply_preset(next);
-                if next == crate::config::PicturePreset::CrispNoBlur {
+                if next == crate::config::PicturePreset::CrispNoBlur
+                    || next == crate::config::PicturePreset::PhotorealOvercast
+                {
                     self.cfg.rs_anti_blur = true;
                     self.cfg
                         .mark_vodka_sync(crate::config::VodkaSyncMask::ANTI_BLUR);
@@ -3176,6 +3184,57 @@ impl BoostMenuState {
                     "Auto Day/Night APPLIED (Day: Cinema HDR • Night: Night Clarity • Smooth Dawn/Dusk Blend)!",
                     true,
                 );
+                save_auto = true;
+            }
+            ItemAction::ApplyPhotorealOvercastQuick => {
+                if delta != 0 {
+                    return DeferredIo::None;
+                }
+                self.cfg
+                    .picture
+                    .apply_preset(crate::config::PicturePreset::PhotorealOvercast);
+                self.cfg.rs_anti_blur = true;
+                self.cfg.rs_motion_sharpness_pct = 100;
+                self.cfg
+                    .mark_vodka_sync(crate::config::VodkaSyncMask::ANTI_BLUR);
+                let weathers = m0_trainer_engine::weathers();
+                let picked = weathers
+                    .iter()
+                    .find(|w| {
+                        w.short_name.eq_ignore_ascii_case("OVERCAST")
+                            || w.name.eq_ignore_ascii_case("Overcast")
+                    })
+                    .or_else(|| {
+                        weathers.iter().find(|w| {
+                            w.short_name.eq_ignore_ascii_case("HEAVYCLOUDS")
+                                || w.name.eq_ignore_ascii_case("Heavy Clouds")
+                        })
+                    })
+                    .or_else(|| {
+                        weathers.iter().find(|w| {
+                            w.short_name.eq_ignore_ascii_case("CLOUDS")
+                                || w.name.eq_ignore_ascii_case("Clouds")
+                        })
+                    });
+                if let Some(w) = picked {
+                    let _ = m0_trainer_engine::enqueue(
+                        m0_trainer_engine::MainThreadCmd::ForceWeather {
+                            prev: w.id,
+                            next: w.id,
+                            interp: 0.0,
+                            lock: false,
+                        },
+                    );
+                    self.push_toast(
+                        "Photoreal Overcast APPLIED (Cool Real-Life Grade + Anti-Blur + Overcast Sky)!",
+                        true,
+                    );
+                } else {
+                    self.push_toast(
+                        "Photoreal Overcast APPLIED (Cool Real-Life Grade + Anti-Blur)!",
+                        true,
+                    );
+                }
                 save_auto = true;
             }
             ItemAction::AdjustPicSharpen => {
@@ -4523,6 +4582,13 @@ impl BoostMenuState {
                         hw.recommended_upscaler().to_ascii_uppercase(),
                         if hw.is_low_refresh_panel() { "No FG (60Hz)".to_owned() } else { format!("{}x {} FG", c.effective_max_fg_mult(hw).min(3), hw.recommended_frame_generator().to_ascii_uppercase()) },
                     ),
+                ),
+                MenuItem::action_btn(
+                    "PS5 Pro Quality (12 GB+ RT)",
+                    ItemAction::ApplyPreset(SmartPreset::Ps5ProQuality),
+                    ApplyMode::Action,
+                    "VIctory Bogdy V3 PS5 Pro RT/High preset (12 GB+ VRAM recommended)",
+                    "Series X Hardware RT, High/Ultra shadows & BVH, VRS off, Medium volumetrics, 16x Aniso & Weather Fix.",
                 ),
                 MenuItem::action_btn(
                     "Low-VRAM Safe (6-12 GB)",
@@ -7059,7 +7125,7 @@ impl BoostMenuState {
                 preset_val,
                 ItemAction::CyclePicturePreset,
                 ApplyMode::LiveInstant,
-                "Instant curated looks: Auto (Day/Night), No Blur + Sharp, Natural, Vivid Leonida, Cinema HDR, Night Clarity",
+                "Instant curated looks: Auto (Day/Night), No Blur + Sharp, Natural, Vivid Leonida, Cinema HDR, Night Clarity, Photoreal Overcast",
                 preset_detail,
             ),
             MenuItem::action_btn(
@@ -7075,6 +7141,13 @@ impl BoostMenuState {
                 ApplyMode::LiveInstant,
                 "Eliminates TAA/motion softness with Luma RCAS 60% + Clarity 45% + De-Haze 20% + Anti-Vignette",
                 "Also enables Motion-Adaptive Camera Anti-Blur (0 halos, zero chroma fringing on neon & hair).",
+            ),
+            MenuItem::action_btn(
+                "1-Click Photoreal Overcast (Real-Life)",
+                ItemAction::ApplyPhotorealOvercastQuick,
+                ApplyMode::LiveInstant,
+                "Desaturated cool slate grade + Clarity 55% + Anti-Blur 100% + shifts sky to Overcast",
+                "Matches diffuse real-camera overcast lighting so glossy car paint, wet concrete & taillights pop naturally.",
             ),
             MenuItem::toggle(
                 "Before / After Split Compare",
@@ -8130,6 +8203,43 @@ mod tests {
 
         menu.go_back();
         assert_eq!(menu.submenu, SubmenuId::TrainerHome);
+
+        // Verify direct Hair & Barber Salon shortcut on TrainerHome + Cross-Rig toggle in salon.
+        let salon_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerGroomingStudio))
+            .expect("TrainerHome must expose Hair & Barber Salon shortcut");
+        menu.cursor = salon_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.submenu, SubmenuId::TrainerGroomingStudio);
+        assert!(menu.trainer.grooming_all_rigs);
+        assert!(m0_trainer_engine::hook::grooming_allow_cross_rig());
+
+        let toggle_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action
+                    == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleGroomingAllRigs)
+            })
+            .expect("TrainerGroomingStudio must expose ToggleGroomingAllRigs");
+        menu.cursor = toggle_idx;
+        let _ = menu.activate(0);
+        assert!(!menu.trainer.grooming_all_rigs);
+        assert!(!m0_trainer_engine::hook::grooming_allow_cross_rig());
+        let _ = menu.activate(0);
+        assert!(menu.trainer.grooming_all_rigs);
+        assert!(m0_trainer_engine::hook::grooming_allow_cross_rig());
+        if let Some(first_hair) = menu.items.iter().position(|it| {
+            matches!(
+                it.action,
+                ItemAction::Trainer(crate::trainer_ui::TrainerAction::EquipWardrobePart(_, false))
+            )
+        }) {
+            menu.cursor = first_hair;
+            assert!(!menu.selected_wardrobe_preview_target().is_none());
+        }
     }
 
     #[test]
@@ -8802,6 +8912,26 @@ mod tests {
         assert_eq!(menu.cfg.picture.dehaze_pct, 20);
         assert_eq!(menu.cfg.picture.vignette_pct, -15);
         assert!(menu.cfg.rs_anti_blur);
+
+        // 1-click Photoreal Overcast applies cool desaturated real-life grade + Anti-Blur 100%
+        let photo_idx = menu
+            .items
+            .iter()
+            .position(|it| it.action == ItemAction::ApplyPhotorealOvercastQuick)
+            .expect("1-Click Photoreal Overcast button missing");
+        menu.cursor = photo_idx;
+        let _ = menu.activate(0);
+        assert_eq!(menu.cfg.picture.preset, PicturePreset::PhotorealOvercast);
+        assert_eq!(menu.cfg.picture.saturation_pct, -28);
+        assert_eq!(menu.cfg.picture.temperature_pct, -14);
+        assert_eq!(menu.cfg.picture.clarity_pct, 55);
+        assert_eq!(menu.cfg.picture.vignette_pct, 18);
+        assert!(menu.cfg.rs_anti_blur);
+        assert_eq!(menu.cfg.rs_motion_sharpness_pct, 100);
+
+        // Re-apply CrispNoBlur before scrubbing slider check
+        menu.cursor = quick_idx;
+        let _ = menu.activate(0);
 
         // Slider scrubbing switches preset to Custom & updates shader params immediately
         let vib_idx = menu

@@ -164,6 +164,294 @@ pub fn save_launcher_theme(theme: crate::ui_state::LauncherTheme) {
     }
 }
 
+fn launcher_close_on_play_pref_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
+    Some(
+        PathBuf::from(base)
+            .join("M0ModMenu")
+            .join("launcher_close_on_play.txt"),
+    )
+}
+
+pub fn load_saved_close_on_play() -> bool {
+    let Some(p) = launcher_close_on_play_pref_path() else {
+        return false;
+    };
+    let Ok(txt) = std::fs::read_to_string(p) else {
+        return false;
+    };
+    matches!(txt.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+pub fn save_close_on_play(on: bool) {
+    if let Some(p) = launcher_close_on_play_pref_path() {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(p, if on { "1" } else { "0" });
+    }
+}
+
+/// Checks recent `crashes.log` files (modified within the last 10 minutes) for the active edition.
+/// Returns a short user-facing warning suggesting Safe Launch when a recent crash is found.
+pub fn detect_recent_crash_log(raw_path: &Path, is_vodka: bool, is_bogdy: bool) -> Option<String> {
+    let mut candidates = Vec::new();
+    if is_bogdy {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = PathBuf::from(local).join("VIctoryBogdy");
+            candidates.push(l.join("amd-preload-v1").join("logs").join("crashes.log"));
+            candidates.push(l.join("logs").join("crashes.log"));
+        }
+        candidates.push(raw_path.join("logs").join("crashes.log"));
+        candidates.push(raw_path.join("crashes.log"));
+    } else if is_vodka {
+        if let Some(vd) = normalize_vodka_dir(raw_path) {
+            let dd = resolve_vodka_data_dir(&vd);
+            candidates.push(dd.join("logs").join("crashes.log"));
+            candidates.push(vd.join("logs").join("crashes.log"));
+            candidates.push(vd.join("crashes.log"));
+        }
+    } else {
+        candidates.push(raw_path.join("logs").join("crashes.log"));
+        candidates.push(raw_path.join("crashes.log"));
+    }
+
+    let now = std::time::SystemTime::now();
+    for p in candidates {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
+        let Ok(mtime) = meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(mtime) else {
+            continue;
+        };
+        if age.as_secs() <= 600 {
+            let mins = age.as_secs() / 60;
+            let age_str = if mins == 0 {
+                format!("{}s ago", age.as_secs())
+            } else {
+                format!("{mins}m ago")
+            };
+            return Some(format!(
+                "Recent crash detected ({age_str}) in crashes.log — try Safe Launch (No FG/RT)."
+            ));
+        }
+    }
+    None
+}
+
+/// Applies one-run Safe Launch recovery overrides to a launch environment vector without mutating
+/// saved `settings.ini` or `M0Config.ini` (inspired by VIctory Bogdy Launcher 2.2.0 `safemode.rs`).
+pub fn apply_safe_launch_env(envs: &mut Vec<(&'static str, String)>, is_bogdy: bool) {
+    envs.retain(|(k, _)| {
+        !matches!(
+            *k,
+            "BOGDY_PRESET_PS5"
+                | "BOGDY_XESS_FG"
+                | "BOGDY_RR_PREWARM_SR"
+                | "LARP_PRESET_PS5"
+                | "LARP_XESS_FG"
+        )
+    });
+    let mut upsert = |k: &'static str, v: String| {
+        if let Some(slot) = envs.iter_mut().find(|(ek, _)| *ek == k) {
+            slot.1 = v;
+        } else {
+            envs.push((k, v));
+        }
+    };
+    if is_bogdy {
+        upsert("BOGDY_FRAME_GENERATION", "off".into());
+        upsert("BOGDY_XESS_FG", "0".into());
+        upsert("BOGDY_RR", "off".into());
+        upsert("BOGDY_UPSCALER_SCALE", "0.5".into());
+        upsert(
+            "VICTORY_F10_START",
+            "!frame_generation=off;!frame_generator=fsr;!upscaler=fsr;!fsr_version=3.1;!upscaler_mode=performance;!ray_tracing=off;!texture_detail=1 level down;!antilag2=off".into(),
+        );
+    } else {
+        upsert("LARP_FRAME_GENERATION", "off".into());
+        upsert("LARP_XESS_FG", "0".into());
+        upsert("LARP_RT", "off".into());
+        upsert("LARP_RR", "off".into());
+        upsert("LARP_UPSCALER_SCALE", "0.5".into());
+        upsert("LARP_MFG_UNLOCKER", "0".into());
+    }
+}
+
+/// Launches the game once in Safe Launch recovery mode (FG=off, RT=off, RR=off, scale=0.5,
+/// `BOGDY_PRESET_PS5` & `BOGDY_XESS_FG` stripped, stale `nr-session.lock` cleared) without
+/// modifying any saved configuration file.
+#[cfg(windows)]
+pub fn safe_launch_game(
+    raw_path: &Path,
+    edition: crate::ui_state::AppEdition,
+) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    if edition.is_bogdy() {
+        let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
+            format!(
+                "Select a valid VIctory Bogdy folder first (missing victory-amd.exe in {}).",
+                raw_path.display()
+            )
+        })?;
+        if is_bogdy_running() {
+            return Err(
+                "victory-amd.exe is already running! Close the active game window before Safe Launch."
+                    .into(),
+            );
+        }
+        let bogdy_exe = bogdy_dir.join("victory-amd.exe");
+        let game_dir = resolve_bogdy_game_dir(&bogdy_dir).ok_or_else(|| {
+            "Could not locate game_scarlett_master.exe for VIctory Bogdy Safe Launch.".to_owned()
+        })?;
+        let data_dir = resolve_bogdy_data_dir();
+        let cache_dir = resolve_bogdy_cache_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let nr_lock = data_dir.join("7952987A").join("nr-session.lock");
+        if nr_lock.is_file() {
+            let _ = std::fs::remove_file(&nr_lock);
+        }
+        remove_zone_identifier(&bogdy_exe);
+        let mut cmd = std::process::Command::new(&bogdy_exe);
+        cmd.arg("run")
+            .arg(game_dir.join("game_scarlett_master.exe"))
+            .arg("--execute")
+            .arg("--console")
+            .arg("series-x")
+            .arg("--")
+            .arg("-skipToIIS")
+            .current_dir(&bogdy_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        scrub_bogdy_env(&mut cmd);
+        cmd.env("BOGDY_GAME_DIR", &game_dir);
+        cmd.env("BOGDY_DATA_DIR", &data_dir);
+        cmd.env("BOGDY_CACHE_DIR", &cache_dir);
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
+        let mut envs = bogdy_nvidia_direct_launch_env(&bogdy_dir, &hw);
+        apply_safe_launch_env(&mut envs, true);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to start Safe Launch ({}): {e}", bogdy_exe.display()))?;
+        return Ok(
+            "Safe Launch started (VIctory Bogdy — FG/RT/RR OFF, scale 0.5; saved config untouched)."
+                .into(),
+        );
+    }
+
+    if edition.is_vodka() {
+        let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
+            format!(
+                "Select a valid VODKA folder first (missing vodka.exe in {}).",
+                raw_path.display()
+            )
+        })?;
+        if is_vodka_running() {
+            return Err(
+                "vodka.exe is already running! Close the active game window before Safe Launch."
+                    .into(),
+            );
+        }
+        let exe_dir = vodka_exe_dir(&vodka_dir);
+        let vodka_exe = exe_dir.join("vodka.exe");
+        let cfg_txt = find_vodka_launcher_config(&vodka_dir)
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let game_dir = json_extract_string_field(&cfg_txt, "gameDir")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.join("game_scarlett_master.exe").is_file())
+            .or_else(|| {
+                vodka_dir
+                    .join("game_scarlett_master.exe")
+                    .is_file()
+                    .then(|| vodka_dir.clone())
+            })
+            .or_else(|| {
+                vodka_dir
+                    .parent()
+                    .filter(|p| p.join("game_scarlett_master.exe").is_file())
+                    .map(|p| p.to_path_buf())
+            })
+            .ok_or_else(|| {
+                "Could not locate game_scarlett_master.exe for VODKA Safe Launch.".to_owned()
+            })?;
+        let data_dir = resolve_vodka_data_dir(&vodka_dir);
+        let nr_lock = data_dir.join("7952987A").join("nr-session.lock");
+        if nr_lock.is_file() {
+            let _ = std::fs::remove_file(&nr_lock);
+        }
+        remove_zone_identifier(&vodka_exe);
+        let mut cmd = std::process::Command::new(&vodka_exe);
+        cmd.arg("run")
+            .arg(game_dir.join("game_scarlett_master.exe"))
+            .arg("--execute")
+            .arg("--console")
+            .arg("series-x")
+            .arg("--")
+            .arg("-skipToIIS")
+            .current_dir(&exe_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+        scrub_larp_env(&mut cmd);
+        cmd.env("LARP_GAME_DIR", &game_dir);
+        cmd.env("LARP_DATA_DIR", &data_dir);
+        let mut hw = HardwareProfile::detect_basic();
+        hw.probe_dxgi_now();
+        let mut envs = vodka_direct_launch_env(&vodka_dir, &exe_dir, &cfg_txt, &hw);
+        apply_safe_launch_env(&mut envs, false);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Failed to start Safe Launch ({}): {e}", vodka_exe.display()))?;
+        return Ok(
+            "Safe Launch started (VODKA — FG/RT/RR OFF, scale 0.5; saved config untouched).".into(),
+        );
+    }
+
+    // Larp / fallback
+    let larp_dir = normalize_larp_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Select a valid Larp folder first (missing bin\\larp.exe in {}).",
+            raw_path.display()
+        )
+    })?;
+    let nr_lock = larp_dir.join("data").join("7952987A").join("nr-session.lock");
+    if nr_lock.is_file() && !is_larp_running() {
+        let _ = std::fs::remove_file(&nr_lock);
+    }
+    let msg = launch_larp_game(&larp_dir, true)?;
+    Ok(format!("Safe Launch (Series S): {msg}"))
+}
+
+#[cfg(not(windows))]
+pub fn safe_launch_game(
+    _raw_path: &Path,
+    _edition: crate::ui_state::AppEdition,
+) -> Result<String, String> {
+    Err("Safe Launch is supported on Windows only.".into())
+}
+
 /// Detects any installed AMD DLSS 5 Neural Rendering backend (`AMDNR 0.3.5.8.30`, `AMDLSS5`,
 /// `NeuralHub`, `DLSSNR-AMD`).
 pub fn detect_amd_nr_backend(larp_dir: &Path) -> m0_mod_menu::amd_support::AmdNeuralBackend {
@@ -1762,10 +2050,11 @@ pub enum PresetChoice {
     LowVramSafe = 9,
     Dlss5Neural = 10,
     StockClean = 11,
+    Ps5ProQuality = 12,
 }
 
 impl PresetChoice {
-    pub const ALL: [PresetChoice; 12] = [
+    pub const ALL: [PresetChoice; 13] = [
         PresetChoice::KeepCurrent,
         PresetChoice::SmartBalanced,
         PresetChoice::MaxFpsSeriesS,
@@ -1775,6 +2064,7 @@ impl PresetChoice {
         PresetChoice::MaxRtSeriesX4k,
         PresetChoice::MaxRtSeriesS4k,
         PresetChoice::MaxVisualsRt,
+        PresetChoice::Ps5ProQuality,
         PresetChoice::LowVramSafe,
         PresetChoice::Dlss5Neural,
         PresetChoice::StockClean,
@@ -1808,7 +2098,11 @@ impl PresetChoice {
 
     /// Ordered preset cards for the Presets UI grid, filtered to the user's GPU & monitor tier.
     pub fn visible_grid_for_hw(hw: &HardwareProfile) -> Vec<PresetChoice> {
-        let mut presets = vec![PresetChoice::SmartBalanced, PresetChoice::MaxVisualsRt];
+        let mut presets = vec![
+            PresetChoice::SmartBalanced,
+            PresetChoice::MaxVisualsRt,
+            PresetChoice::Ps5ProQuality,
+        ];
         if hw.is_nvidia {
             presets.push(PresetChoice::Dlss5Neural);
         }
@@ -1855,7 +2149,7 @@ impl PresetChoice {
                     1440
                 }
             }
-            Self::MaxVisualsRt => {
+            Self::MaxVisualsRt | Self::Ps5ProQuality => {
                 if hw.vram_mb > 0 && hw.vram_mb < 10_500 {
                     1080
                 } else if r == 1080 {
@@ -1903,6 +2197,9 @@ impl PresetChoice {
             (Self::MaxVisualsRt, 1080) => "Top-Notch Visuals (Ultra RT 1080p)",
             (Self::MaxVisualsRt, 1440) => "Top-Notch Visuals (Ultra RT 1440p)",
             (Self::MaxVisualsRt, _) => "Top-Notch Visuals (Ultra RT 4K)",
+            (Self::Ps5ProQuality, 1080) => "PS5 Pro Quality (1080p RT)",
+            (Self::Ps5ProQuality, 1440) => "PS5 Pro Quality (1440p RT)",
+            (Self::Ps5ProQuality, _) => "PS5 Pro Quality (4K RT)",
             _ => self.name(),
         }
     }
@@ -1922,6 +2219,9 @@ impl PresetChoice {
             (Self::MaxVisualsRt, 1080) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 2x FG",
             (Self::MaxVisualsRt, 1440) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 2x FG",
             (Self::MaxVisualsRt, _) => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 3x FG",
+            (Self::Ps5ProQuality, 1080) => "PS5 Pro RT parity • Full textures • Crisp AA • 2x FG (12 GB+ rec.)",
+            (Self::Ps5ProQuality, 1440) => "PS5 Pro RT parity • Full textures • High LOD/Vol • 2x FG (12 GB+ rec.)",
+            (Self::Ps5ProQuality, _) => "PS5 Pro RT parity • Full textures • High LOD/Vol • 3x FG (12 GB+ rec.)",
             _ => self.summary(),
         }
     }
@@ -1949,6 +2249,7 @@ impl PresetChoice {
             Self::MaxRtSeriesX4k => Some(SmartPreset::MaxRtSeriesX4k),
             Self::MaxRtSeriesS4k => Some(SmartPreset::MaxRtSeriesS4k),
             Self::MaxVisualsRt => Some(SmartPreset::MaxVisualsRt),
+            Self::Ps5ProQuality => Some(SmartPreset::Ps5ProQuality),
             Self::LowVramSafe => Some(SmartPreset::LowVramSafe),
             Self::Dlss5Neural => Some(SmartPreset::Dlss5Neural),
             Self::StockClean => Some(SmartPreset::StockClean),
@@ -1965,6 +2266,7 @@ impl PresetChoice {
             ActiveProfile::Template(SmartPreset::MaxRtSeriesX4k) => Self::MaxRtSeriesX4k,
             ActiveProfile::Template(SmartPreset::MaxRtSeriesS4k) => Self::MaxRtSeriesS4k,
             ActiveProfile::Template(SmartPreset::MaxVisualsRt) => Self::MaxVisualsRt,
+            ActiveProfile::Template(SmartPreset::Ps5ProQuality) => Self::Ps5ProQuality,
             ActiveProfile::Template(SmartPreset::LowVramSafe) => Self::LowVramSafe,
             ActiveProfile::Template(SmartPreset::Dlss5Neural) => Self::Dlss5Neural,
             ActiveProfile::Template(SmartPreset::StockClean) => Self::StockClean,
@@ -1985,6 +2287,7 @@ impl PresetChoice {
             "max-visuals" | "visuals" | "cinema" | "top-visuals" | "top-notch" | "ultra-rt" => {
                 Some(Self::MaxVisualsRt)
             }
+            "ps5" | "ps5-pro" | "ps5_pro" | "ps5-pro-quality" => Some(Self::Ps5ProQuality),
             "low-vram" | "lowvram" | "8gb" | "safe" => Some(Self::LowVramSafe),
             "dlss5" | "dlss-5" | "dlss5-neural" => Some(Self::Dlss5Neural),
             "stock" | "clean" | "stock-clean" => Some(Self::StockClean),
@@ -2003,6 +2306,7 @@ impl PresetChoice {
             Self::MaxRtSeriesX4k => "Max RT Series X — 4K (2160p)",
             Self::MaxRtSeriesS4k => "Max RT Series S — 4K (2160p)",
             Self::MaxVisualsRt => "Top-Notch Visuals (Ultra RT 4K)",
+            Self::Ps5ProQuality => "PS5 Pro Quality (12 GB+ RT)",
             Self::LowVramSafe => "Low-VRAM Safe (8-12 GB)",
             Self::Dlss5Neural => "DLSS 5 Neural (No F10 FG)",
             Self::StockClean => "Stock Clean (A/B Compare)",
@@ -2020,6 +2324,7 @@ impl PresetChoice {
             Self::MaxRtSeriesX4k => "4K 2160p Series X Max RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             Self::MaxRtSeriesS4k => "4K 2160p Series S Max RT + 3x FG (Smooth 4K RT w/ headroom)",
             Self::MaxVisualsRt => "Ultra GI & Reflections • Ray Recon • Mip -0.5 • Auto Day/Night • 3x FG",
+            Self::Ps5ProQuality => "PS5 Pro RT parity • Full textures • High LOD/Vol • 12 GB+ VRAM rec.",
             Self::LowVramSafe => "Safe 8-12 GB VRAM cap + shared alias + 512M mips (Series S)",
             Self::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen (F10 FG, Reflex 2 & extra tweaks OFF)",
             Self::StockClean => "100% vanilla Larp defaults — zero M0 engine overrides",
@@ -2036,6 +2341,7 @@ impl PresetChoice {
             | Self::MaxRtSeriesX2k
             | Self::MaxRtSeriesX4k
             | Self::MaxVisualsRt
+            | Self::Ps5ProQuality
             | Self::Dlss5Neural => "Series X",
             _ => "Series X or Series S",
         }
@@ -2121,6 +2427,15 @@ pub fn apply_preset_to_larp(
     }
     if cfg.ultra_rt_visuals {
         log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&larp_dir, hw, false, false));
+    }
+    if cfg.ps5_pro_quality && hw.is_under_12gb_vram() {
+        log.push(
+            "Advisory: PS5 Pro Quality recommends 12 GB+ VRAM; lower textures or switch to Smart Balanced if VRAM spills."
+                .into(),
+        );
+    }
+    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low for clean RT shadows.".into());
     }
     log.push(format!(
         "READY! Click 'LAUNCH {}' below, or run your normal series-x.cmd / series-s.cmd launcher anytime.",
@@ -4170,6 +4485,15 @@ pub fn apply_preset_to_vodka(
     if cfg.ultra_rt_visuals {
         log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&vodka_dir, hw, false, true));
     }
+    if cfg.ps5_pro_quality && hw.is_under_12gb_vram() {
+        log.push(
+            "Advisory: PS5 Pro Quality recommends 12 GB+ VRAM; lower textures or switch to Smart Balanced if VRAM spills."
+                .into(),
+        );
+    }
+    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low for clean RT shadows.".into());
+    }
 
     log.push("READY! Click 'VODKA Launcher' or 'Direct Play' below to run VODKA with M0 Booster!".into());
     Ok(log)
@@ -4268,6 +4592,7 @@ pub fn vodka_direct_launch_env(
     }
     if let Some((sp_mods, non_mp_count)) = stage_singleplayer_mods_dir(vodka_dir) {
         envs.push(("LARP_MODS_DIR", sp_mods.to_string_lossy().into_owned()));
+        envs.push(("LARP_MODS_DIR_ONLY", "1".into()));
         if non_mp_count == 0 {
             envs.push(("LARP_NO_MODS", "1".into()));
         }
@@ -4276,6 +4601,12 @@ pub fn vodka_direct_launch_env(
             "LARP_MODS_DIR",
             vodka_dir.join("mods").to_string_lossy().into_owned(),
         ));
+    }
+    if let Some(rain_fix) = json_extract_bool_field(cfg_txt, "rainFix") {
+        envs.push(("LARP_RAIN_FIX", if rain_fix { "1" } else { "0" }.into()));
+    }
+    if json_extract_bool_field(cfg_txt, "noLetterbox") == Some(true) {
+        envs.push(("LARP_NO_LETTERBOX", "1".into()));
     }
     if vodka_dir.join("bindings.ini").is_file() {
         envs.push((
@@ -4366,6 +4697,12 @@ pub fn vodka_direct_launch_env(
                 envs.push(("LARP_RT", "hardware".into()));
             }
             envs.push(("LARP_MIP_BIAS", "-0.5".into()));
+        } else if m0_cfg.ps5_pro_quality {
+            if let Some((_, rt_slot)) = envs.iter_mut().find(|(k, _)| *k == "LARP_RT") {
+                *rt_slot = "hardware".into();
+            } else {
+                envs.push(("LARP_RT", "hardware".into()));
+            }
         }
     }
     let dlss5_fg_active = hw.is_nvidia && m0_cfg.dlss5_enabled && m0_cfg.dlss5_fg_mult >= 2;
@@ -5714,6 +6051,15 @@ pub fn apply_preset_to_bogdy(
             );
         }
     }
+    if cfg.ps5_pro_quality && hw.is_under_12gb_vram() {
+        log.push(
+            "Advisory: PS5 Pro Quality recommends 12 GB+ VRAM; lower textures or switch to Smart Balanced if VRAM spills."
+                .into(),
+        );
+    }
+    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low + FSR FG proxy enabled.".into());
+    }
     if bogdy_dir.join("scripts").join("ENV_AMD.ps1").is_file() {
         if let Ok(msg) = patch_bogdy_env_amd_nvidia(&bogdy_dir, hw, cfg.bogdy_streamline_shield) {
             log.push(msg);
@@ -6255,6 +6601,11 @@ pub fn bogdy_nvidia_direct_launch_env(
     upsert("NO_COLOR", "1".into());
     upsert("BOGDY_PROMPTS", "auto".into());
     upsert("BOGDY_PRELOAD_THREADS", "max".into());
+    upsert("BOGDY_LIST_FENCE_EARLY_STALE", "2048".into());
+    upsert("BOGDY_LIST_FENCE_RELEASE_BATCH", "4096".into());
+    if m0_cfg.ps5_pro_quality {
+        upsert("BOGDY_PRESET_PS5", "1".into());
+    }
 
     // Match launcher config.json's `ray_tracing` flag so the built shader cache matches 100%
     let lcfg_txt = find_bogdy_launcher_config()
@@ -9084,6 +9435,31 @@ mod tests {
         assert!(env_076.iter().any(|(k, v)| *k == "LARP_DSTORAGE_PRIORITY" && v == "match"));
         assert!(direct_env.iter().any(|(k, v)| *k == "LARP_FRAME_WARP_AHEAD" && v == "0.7"));
 
+        // Verify VODKA v0.9.0+ changelog also triggers scheduler tuning + rainFix/noLetterbox env sync.
+        std::fs::write(vodka.join("CHANGELOG.md"), "## 0.9.0 - Smooth frame pacing\n").unwrap();
+        let env_090 = vodka_direct_launch_env(
+            &vodka,
+            &vodka,
+            "{\"launch\":{\"rainFix\":true,\"noLetterbox\":true}}",
+            &hw_5600x,
+        );
+        assert!(env_090.iter().any(|(k, v)| *k == "LARP_INFLATE_CACHE_MB" && v == "512"));
+        assert!(env_090.iter().any(|(k, v)| *k == "LARP_DSTORAGE_PRIORITY" && v == "match"));
+        assert!(env_090.iter().any(|(k, v)| *k == "LARP_RAIN_FIX" && v == "1"));
+        assert!(env_090.iter().any(|(k, v)| *k == "LARP_NO_LETTERBOX" && v == "1"));
+
+        let env_090_off = vodka_direct_launch_env(
+            &vodka,
+            &vodka,
+            "{\"launch\":{\"rainFix\":false}}",
+            &hw_5600x,
+        );
+        assert!(env_090_off.iter().any(|(k, v)| *k == "LARP_RAIN_FIX" && v == "0"));
+        assert!(!env_090_off.iter().any(|(k, _)| *k == "LARP_NO_LETTERBOX"));
+
+        let env_090_default = vodka_direct_launch_env(&vodka, &vodka, "{}", &hw_5600x);
+        assert!(!env_090_default.iter().any(|(k, _)| *k == "LARP_RAIN_FIX"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -9202,7 +9578,7 @@ mod tests {
             vram_mb: 16_384,
         });
         let grid_1080 = PresetChoice::visible_grid_for_hw(&hw_1080);
-        assert_eq!(grid_1080.len(), 10);
+        assert_eq!(grid_1080.len(), 11);
         assert!(!grid_1080.contains(&PresetChoice::MaxRtSeriesX4k));
         assert!(!grid_1080.contains(&PresetChoice::MaxRtSeriesS4k));
         assert_eq!(
@@ -9218,7 +9594,7 @@ mod tests {
         hw_4k.display_w = 3840;
         hw_4k.display_h = 2160;
         let grid_4k = PresetChoice::visible_grid_for_hw(&hw_4k);
-        assert_eq!(grid_4k.len(), 12);
+        assert_eq!(grid_4k.len(), 13);
         assert!(grid_4k.contains(&PresetChoice::MaxRtSeriesX4k));
         assert!(grid_4k.contains(&PresetChoice::MaxRtSeriesS4k));
         assert_eq!(
@@ -9480,10 +9856,29 @@ mod tests {
                 .any(|(k, v)| *k == "LARP_MODS_DIR" && v.ends_with("M0ModMenu\\mods-sp")),
             "{v_env:?}"
         );
+        assert!(
+            v_env.iter().any(|(k, v)| *k == "LARP_MODS_DIR_ONLY" && v == "1"),
+            "{v_env:?}"
+        );
         assert!(v_env.iter().any(|(k, v)| *k == "LARP_NO_MODS" && v == "1"), "{v_env:?}");
         assert!(vodka.join("mods").join("eagle-eye.dll").is_file());
         assert!(!vodka.join("M0ModMenu").join("mods-sp").join("eagle-eye.dll").exists());
         assert!(!vodka.join("M0ModMenu").join("mods-sp").join("Kerosene").exists());
+
+        // 1b. VODKA with LeonidaMP + non-MP mod -> LARP_MODS_DIR_ONLY=1 still set without LARP_NO_MODS
+        std::fs::write(vodka.join("mods").join("SpTrainer.asi"), b"asi").unwrap();
+        let v_env_mixed = vodka_direct_launch_env(&vodka, &vodka, "{}", &hw);
+        assert!(
+            v_env_mixed
+                .iter()
+                .any(|(k, v)| *k == "LARP_MODS_DIR" && v.ends_with("M0ModMenu\\mods-sp")),
+            "{v_env_mixed:?}"
+        );
+        assert!(
+            v_env_mixed.iter().any(|(k, v)| *k == "LARP_MODS_DIR_ONLY" && v == "1"),
+            "{v_env_mixed:?}"
+        );
+        assert!(!v_env_mixed.iter().any(|(k, _)| *k == "LARP_NO_MODS"), "{v_env_mixed:?}");
 
         // 2. Bogdy with LeonidaMP + SP trainer (BogdyMenu.asi, ViceHook.dll) -> mirrors SP mods only
         let bogdy = base.join("bogdy");
@@ -9680,6 +10075,107 @@ mod tests {
         assert!(env_40.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
         assert!(!env_40.iter().any(|(k, _)| *k == "LARP_DLSS_INT8_FG"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ps5_pro_cli_grid_and_safe_launch_env_strip() {
+        for alias in ["ps5", "ps5-pro", "ps5_pro", "ps5-pro-quality"] {
+            assert_eq!(PresetChoice::from_cli(alias), Some(PresetChoice::Ps5ProQuality));
+        }
+        assert_eq!(
+            PresetChoice::from_active_profile(ActiveProfile::Template(SmartPreset::Ps5ProQuality)),
+            PresetChoice::Ps5ProQuality
+        );
+        assert_eq!(
+            PresetChoice::Ps5ProQuality.to_smart_preset(),
+            Some(SmartPreset::Ps5ProQuality)
+        );
+        assert_eq!(PresetChoice::Ps5ProQuality.preferred_launcher_hint(), "Series X");
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 120,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(m0_mod_menu::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let grid = PresetChoice::visible_grid_for_hw(&hw);
+        assert_eq!(grid[0], PresetChoice::SmartBalanced);
+        assert_eq!(grid[1], PresetChoice::MaxVisualsRt);
+        assert_eq!(grid[2], PresetChoice::Ps5ProQuality);
+        assert_eq!(grid.len(), 13);
+
+        // Safe Launch env strip for Bogdy (preserves BOGDY_RT to keep pre-built RT shader cache valid)
+        let mut bogdy_envs = vec![
+            ("BOGDY_PRESET_PS5", "1".to_owned()),
+            ("BOGDY_XESS_FG", "1".to_owned()),
+            ("BOGDY_RR_PREWARM_SR", "1".to_owned()),
+            ("BOGDY_FRAME_GENERATION", "2x".to_owned()),
+            ("BOGDY_RT", "hardware".to_owned()),
+            ("BOGDY_UPSCALER_SCALE", "0.67".to_owned()),
+        ];
+        apply_safe_launch_env(&mut bogdy_envs, true);
+        assert!(!bogdy_envs.iter().any(|(k, _)| *k == "BOGDY_PRESET_PS5"));
+        assert!(!bogdy_envs.iter().any(|(k, _)| *k == "BOGDY_RR_PREWARM_SR"));
+        assert!(bogdy_envs.iter().any(|(k, v)| *k == "BOGDY_FRAME_GENERATION" && v == "off"));
+        assert!(bogdy_envs.iter().any(|(k, v)| *k == "BOGDY_XESS_FG" && v == "0"));
+        assert_eq!(bogdy_envs.iter().filter(|(k, _)| *k == "BOGDY_XESS_FG").count(), 1);
+        assert!(bogdy_envs.iter().any(|(k, v)| *k == "BOGDY_RT" && v == "hardware"));
+        assert!(bogdy_envs.iter().any(|(k, v)| *k == "BOGDY_RR" && v == "off"));
+        assert!(bogdy_envs.iter().any(|(k, v)| *k == "BOGDY_UPSCALER_SCALE" && v == "0.5"));
+        assert!(bogdy_envs.iter().any(|(k, v)| {
+            *k == "VICTORY_F10_START"
+                && v.contains("!ray_tracing=off")
+                && v.contains("!frame_generation=off")
+        }));
+
+        // Safe Launch env strip for VODKA
+        let mut vodka_envs = vec![
+            ("LARP_RT", "hardware".to_owned()),
+            ("LARP_XESS_FG", "3".to_owned()),
+            ("LARP_MFG_UNLOCKER", "1".to_owned()),
+        ];
+        apply_safe_launch_env(&mut vodka_envs, false);
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_FRAME_GENERATION" && v == "off"));
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_XESS_FG" && v == "0"));
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_RT" && v == "off"));
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_RR" && v == "off"));
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_UPSCALER_SCALE" && v == "0.5"));
+        assert!(vodka_envs.iter().any(|(k, v)| *k == "LARP_MFG_UNLOCKER" && v == "0"));
+        assert_eq!(vodka_envs.iter().filter(|(k, _)| *k == "LARP_XESS_FG").count(), 1);
+
+        // VODKA Direct Play PS5 Pro forces LARP_RT=hardware without LARP_MIP_BIAS=-0.5
+        let tmp_vodka = std::env::temp_dir().join(format!("m0_vodka_ps5_env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_vodka);
+        std::fs::create_dir_all(tmp_vodka.join("M0ModMenu")).unwrap();
+        let mut cfg_ps5 = BoostConfig::for_hardware(&hw);
+        cfg_ps5.apply_preset(SmartPreset::Ps5ProQuality, &hw);
+        cfg_ps5.save(&tmp_vodka.join("M0ModMenu")).unwrap();
+        let ps5_envs = vodka_direct_launch_env(
+            &tmp_vodka,
+            &tmp_vodka,
+            "{\"launch\":{\"rt\":\"off\"}}",
+            &hw,
+        );
+        assert!(ps5_envs.iter().any(|(k, v)| *k == "LARP_RT" && v == "hardware"), "{ps5_envs:?}");
+        assert!(!ps5_envs.iter().any(|(k, _)| *k == "LARP_MIP_BIAS"), "{ps5_envs:?}");
+        let _ = std::fs::remove_dir_all(&tmp_vodka);
+
+        // Recent crash log detection
+        let tmp = std::env::temp_dir().join(format!("m0_crash_detect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("logs")).unwrap();
+        std::fs::write(tmp.join("logs").join("crashes.log"), b"crash entry\n").unwrap();
+        let note = detect_recent_crash_log(&tmp, false, false);
+        assert!(note.is_some());
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

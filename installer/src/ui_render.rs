@@ -647,6 +647,7 @@ impl LauncherRenderer {
             NavTab::Standalone => self.draw_standalone(state, &pal),
             NavTab::Keybinds => self.draw_keybinds(state, &pal),
             NavTab::Settings => self.draw_settings(state, &pal),
+            NavTab::Benchmark => self.draw_benchmark(state, &pal),
         }
 
         // 5. Collapsible Activity Log Terminal Drawer
@@ -900,8 +901,6 @@ impl LauncherRenderer {
         );
 
         let nav_top = 158;
-        let nav_h = 38;
-        let nav_gap = 6;
         let nav_x = 13;
         let nav_w = SIDEBAR_W - 26;
 
@@ -912,14 +911,19 @@ impl LauncherRenderer {
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
             ]
         } else {
-            vec![
+            let mut v = vec![
                 (NavTab::Dashboard, HitId::NavDashboard, tr(lang, "Dashboard")),
                 (NavTab::Presets, HitId::NavPresets, tr(lang, "Presets")),
                 (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Trainer Only")),
                 (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
-            ]
+            ];
+            if state.is_vodka() {
+                v.push((NavTab::Benchmark, HitId::NavBenchmark, tr(lang, "Live Bench")));
+            }
+            v
         };
+        let (nav_h, nav_gap) = if items.len() >= 6 { (35, 5) } else { (38, 6) };
 
         if pal.is_plush {
             // Plush fur-rimmed nav frame hugging the nav items (Reference Monster Plush)
@@ -1018,10 +1022,10 @@ impl LauncherRenderer {
             } else {
                 pal.text_muted
             };
-            self.draw_nav_icon(*tab, rc.x + 13, rc.y + 12, ic_col);
+            self.draw_nav_icon(*tab, rc.x + 13, rc.y + (nav_h - 14) / 2, ic_col);
             self.draw_text(
                 rc.x + 35,
-                rc.y + 10,
+                rc.y + (nav_h - 18) / 2,
                 rc.x + rc.w - 18,
                 if active { FontRole::UiBold } else { FontRole::UiMed },
                 14,
@@ -1040,7 +1044,21 @@ impl LauncherRenderer {
                 || (*tab == NavTab::Presets && state.preset_dirty)
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + 19) as f32, 3.5, pal.warning);
+                c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + nav_h / 2) as f32, 3.5, pal.warning);
+            } else if *tab == NavTab::Benchmark && state.bench.running {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_circle_aa(
+                    (rc.x + rc.w - 12) as f32,
+                    (rc.y + nav_h / 2) as f32,
+                    5.5,
+                    with_alpha(pal.accent_2, 70),
+                );
+                c.fill_circle_aa(
+                    (rc.x + rc.w - 12) as f32,
+                    (rc.y + nav_h / 2) as f32,
+                    3.5,
+                    pal.accent_2,
+                );
             } else if *tab == NavTab::Standalone
                 && (state.standalone_procs.iter().any(|p| p.is_known_port)
                     || state.auto_inject_standalone)
@@ -1456,6 +1474,9 @@ impl LauncherRenderer {
                 c.fill_circle_aa((x + 10) as f32, (y + 4) as f32, 2.6, col);
                 c.fill_rect(x, y + 10, 14, 2, with_alpha(col, 130));
                 c.fill_circle_aa((x + 4) as f32, (y + 11) as f32, 2.6, col);
+            }
+            NavTab::Benchmark => {
+                draw_icon_gauge(&mut c, x, y, col);
             }
         }
     }
@@ -3418,6 +3439,510 @@ impl LauncherRenderer {
         self.draw_text(cx + 2, cap_y, cx + cw - 2, FontRole::UiReg, 11, caption_txt, caption_col);
     }
 
+    fn draw_benchmark(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
+        use m0_mod_menu::live_bench::{BenchTarget, SweepDepth};
+        let lang = state.language;
+        let x0 = CONTENT_X + 18;
+        let w = CONTENT_W - 36; // 688
+
+        let paint_card = |renderer: &mut Self, rc: UiRect, gloss_alpha: u8| {
+            let mut c = CanvasBuf::new(&mut renderer.pixels, renderer.w, renderer.h);
+            if pal.is_plush {
+                fill_plush_pillow(
+                    &mut c,
+                    rc,
+                    theme::RADIUS_CARD,
+                    pal.card_alt,
+                    pal.card_bg,
+                    pal.border_strong,
+                    gloss_alpha,
+                    false,
+                );
+            } else if pal.is_cyber_violet {
+                fill_cyber_glass_card(
+                    &mut c,
+                    rc,
+                    theme::RADIUS_CARD,
+                    pal.card_alt,
+                    pal.card_bg,
+                    pal.border,
+                    with_alpha(pal.accent, 22),
+                );
+            } else {
+                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, pal.card_bg);
+                c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, pal.border);
+            }
+        };
+
+        // 1. Header
+        self.draw_text(
+            x0,
+            56,
+            x0 + w - 190,
+            FontRole::Title,
+            18,
+            tr(lang, "LIVE GRAPHICS BENCHMARK"),
+            pal.text_primary,
+        );
+        self.draw_text(
+            x0,
+            81,
+            x0 + w - 190,
+            FontRole::UiReg,
+            12,
+            tr(lang, "Auto-Optimizer (Restart-Free VODKA Settings)"),
+            pal.text_muted,
+        );
+
+        let pill_txt = if state.bench.running {
+            if state.bench.trial_total > 0 {
+                format!(
+                    "{} {}/{}",
+                    if state.bench.phase_label.is_empty() {
+                        "RUNNING"
+                    } else {
+                        &state.bench.phase_label
+                    },
+                    state.bench.trial_idx,
+                    state.bench.trial_total
+                )
+            } else {
+                "RUNNING".into()
+            }
+        } else if state.bench.last_report.is_some() {
+            "COMPLETE".into()
+        } else {
+            "IDLE".into()
+        };
+        let pill_col = if state.bench.running {
+            pal.accent_2
+        } else if state.bench.last_report.is_some() {
+            pal.success
+        } else {
+            pal.text_muted
+        };
+        let pill_w = (self.measure(FontRole::MonoBold, 11, &pill_txt) + 24).clamp(72, 220);
+        let pill_rc = UiRect::new(x0 + w - pill_w, 62, pill_w, 26);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(pill_rc.x, pill_rc.y, pill_rc.w, pill_rc.h, 13, with_alpha(pill_col, 28));
+            c.stroke_rounded_rect(pill_rc.x, pill_rc.y, pill_rc.w, pill_rc.h, 13, with_alpha(pill_col, 150));
+        }
+        self.draw_text_ellipsis(
+            pill_rc.x + 12,
+            pill_rc.y + 6,
+            pill_rc.w - 24,
+            FontRole::MonoBold,
+            11,
+            &pill_txt,
+            pill_col,
+        );
+
+        // 2. Controls Card
+        let ctrl_rc = UiRect::new(x0, 108, w, 100);
+        paint_card(self, ctrl_rc, 19);
+
+        self.draw_text(
+            ctrl_rc.x + 14,
+            ctrl_rc.y + 18,
+            ctrl_rc.x + 114,
+            FontRole::UiBold,
+            12,
+            tr(lang, "Target Goal"),
+            pal.text_secondary,
+        );
+        let goals = [
+            (BenchTarget::MaxFps, HitId::BenchTargetMaxFps, tr(lang, "Max FPS")),
+            (BenchTarget::MaxVisual, HitId::BenchTargetMaxVisual, tr(lang, "Max Visual")),
+            (BenchTarget::BestBalanced, HitId::BenchTargetBalanced, tr(lang, "Best Balanced")),
+        ];
+        let goal_x = ctrl_rc.x + 118;
+        let goal_w = (ctrl_rc.w - 132 - 16) / 3;
+        for (idx, (tgt, hit, lbl)) in goals.iter().enumerate() {
+            let prc = UiRect::new(goal_x + idx as i32 * (goal_w + 8), ctrl_rc.y + 13, goal_w, 28);
+            state.hit_rects.push((prc, *hit));
+            self.draw_selector_pill(
+                prc,
+                lbl,
+                state.bench.target == *tgt,
+                state.hover_id == *hit,
+                state.pressed_id == *hit,
+                pal,
+            );
+        }
+
+        // Row B: Sweep Depth + 1% Low Floor stepper + VRAM Headroom stepper
+        self.draw_text(
+            ctrl_rc.x + 14,
+            ctrl_rc.y + 62,
+            ctrl_rc.x + 114,
+            FontRole::UiBold,
+            12,
+            tr(lang, "Sweep Depth"),
+            pal.text_secondary,
+        );
+        let dq = UiRect::new(ctrl_rc.x + 118, ctrl_rc.y + 57, 82, 26);
+        let dt = UiRect::new(ctrl_rc.x + 206, ctrl_rc.y + 57, 90, 26);
+        state.hit_rects.push((dq, HitId::BenchDepthQuick));
+        state.hit_rects.push((dt, HitId::BenchDepthThorough));
+        self.draw_selector_pill(
+            dq,
+            tr(lang, "Quick"),
+            state.bench.depth == SweepDepth::Quick,
+            state.hover_id == HitId::BenchDepthQuick,
+            state.pressed_id == HitId::BenchDepthQuick,
+            pal,
+        );
+        self.draw_selector_pill(
+            dt,
+            tr(lang, "Thorough"),
+            state.bench.depth == SweepDepth::Thorough,
+            state.hover_id == HitId::BenchDepthThorough,
+            state.pressed_id == HitId::BenchDepthThorough,
+            pal,
+        );
+
+        let draw_stepper = |renderer: &mut Self,
+                            st: &mut LauncherState,
+                            sx: i32,
+                            sy: i32,
+                            label: &str,
+                            value: &str,
+                            hit_prev: HitId,
+                            hit_next: HitId| {
+            renderer.draw_text(sx, sy + 6, sx + 94, FontRole::UiMed, 11, label, pal.text_muted);
+            let prev_rc = UiRect::new(sx + 92, sy + 1, 24, 24);
+            let val_rc = UiRect::new(sx + 118, sy + 1, 56, 24);
+            let next_rc = UiRect::new(sx + 176, sy + 1, 24, 24);
+            st.hit_rects.push((prev_rc, hit_prev));
+            st.hit_rects.push((next_rc, hit_next));
+            renderer.draw_themed_button(
+                prev_rc,
+                "−",
+                pal.accent_2,
+                pal.well_bg,
+                pal.text_primary,
+                st.hover_id == hit_prev,
+                st.pressed_id == hit_prev,
+            );
+            {
+                let mut c = CanvasBuf::new(&mut renderer.pixels, renderer.w, renderer.h);
+                c.fill_rounded_rect(val_rc.x, val_rc.y, val_rc.w, val_rc.h, 6, pal.well_bg);
+                c.stroke_rounded_rect(val_rc.x, val_rc.y, val_rc.w, val_rc.h, 6, pal.border);
+            }
+            let vw = renderer.measure(FontRole::MonoBold, 11, value);
+            renderer.draw_text(
+                val_rc.x + ((val_rc.w - vw) / 2).max(2),
+                val_rc.y + 5,
+                val_rc.x + val_rc.w - 2,
+                FontRole::MonoBold,
+                11,
+                value,
+                pal.text_primary,
+            );
+            renderer.draw_themed_button(
+                next_rc,
+                "+",
+                pal.accent_2,
+                pal.well_bg,
+                pal.text_primary,
+                st.hover_id == hit_next,
+                st.pressed_id == hit_next,
+            );
+        };
+        let fps_val = format!("{:.0}", state.bench.target_fps_floor);
+        let vram_val = format!("{}M", state.bench.vram_headroom_mb);
+        draw_stepper(
+            self,
+            state,
+            ctrl_rc.x + 306,
+            ctrl_rc.y + 57,
+            tr(lang, "1% Low Floor"),
+            &fps_val,
+            HitId::BenchFpsFloorPrev,
+            HitId::BenchFpsFloorNext,
+        );
+        draw_stepper(
+            self,
+            state,
+            ctrl_rc.x + 514 - 40,
+            ctrl_rc.y + 57,
+            tr(lang, "VRAM Headroom"),
+            &vram_val,
+            HitId::BenchVramHeadroomPrev,
+            HitId::BenchVramHeadroomNext,
+        );
+
+        // 3. Progress & Live Telemetry Card
+        let tel_rc = UiRect::new(x0, 218, w, 128);
+        paint_card(self, tel_rc, 29);
+
+        self.draw_text(
+            tel_rc.x + 14,
+            tel_rc.y + 11,
+            tel_rc.x + 260,
+            FontRole::UiBold,
+            12,
+            tr(lang, "LIVE TELEMETRY"),
+            pal.accent_2,
+        );
+        let trial_lbl = if state.bench.trial_total > 0 {
+            format!("Trial {} / {}", state.bench.trial_idx, state.bench.trial_total)
+        } else {
+            format!("{:.0}%", state.bench.progress_t * 100.0)
+        };
+        self.draw_text_right(
+            tel_rc.x + tel_rc.w - 14,
+            tel_rc.y + 11,
+            tel_rc.x + 260,
+            FontRole::MonoBold,
+            11,
+            &trial_lbl,
+            pal.text_secondary,
+        );
+
+        let bar_rc = UiRect::new(tel_rc.x + 14, tel_rc.y + 33, tel_rc.w - 28, 10);
+        let fill_w = ((bar_rc.w as f32) * state.bench.progress_t.clamp(0.0, 1.0)).round() as i32;
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rounded_rect(bar_rc.x, bar_rc.y, bar_rc.w, bar_rc.h, 5, pal.well_bg);
+            c.stroke_rounded_rect(bar_rc.x, bar_rc.y, bar_rc.w, bar_rc.h, 5, pal.border);
+            if fill_w >= 4 {
+                c.fill_rounded_rect(bar_rc.x, bar_rc.y, fill_w, bar_rc.h, 5, pal.accent_2);
+            }
+        }
+
+        let active_line = if !state.bench.active_diff.is_empty() {
+            format!("{}  —  {}", state.bench.active_label, state.bench.active_diff)
+        } else if !state.bench.active_label.is_empty() {
+            state.bench.active_label.clone()
+        } else {
+            state.bench.status_note.clone()
+        };
+        self.draw_text_ellipsis(
+            tel_rc.x + 14,
+            tel_rc.y + 48,
+            tel_rc.w - 28,
+            FontRole::MonoReg,
+            11,
+            &active_line,
+            if state.bench.status_is_err { pal.danger } else { pal.text_secondary },
+        );
+
+        let live_m = if state.bench.running || state.bench.live_metrics.avg_fps > 0.0 {
+            &state.bench.live_metrics
+        } else if let Some(ref rep) = state.bench.last_report {
+            &rep.winner.metrics
+        } else {
+            &state.bench.live_metrics
+        };
+        let vram_str = if live_m.vram_budget_mb > 0 {
+            format!("{}/{}M", live_m.vram_used_mb, live_m.vram_budget_mb)
+        } else {
+            "—".into()
+        };
+        let readouts = [
+            (tr(lang, "Avg FPS"), if live_m.avg_fps > 0.0 { format!("{:.1}", live_m.avg_fps) } else { "—".into() }, pal.text_primary),
+            (tr(lang, "1% Low"), if live_m.one_pct_low_fps > 0.0 { format!("{:.1}", live_m.one_pct_low_fps) } else { "—".into() }, pal.accent_2),
+            (tr(lang, "p99 ms"), if live_m.p99_ms > 0.0 { format!("{:.1}", live_m.p99_ms) } else { "—".into() }, pal.warning),
+            (tr(lang, "VRAM"), vram_str, pal.success),
+        ];
+        let tile_gap = 10;
+        let tile_w = (tel_rc.w - 28 - tile_gap * 3) / 4;
+        for (i, (k, v, vc)) in readouts.iter().enumerate() {
+            let trc = UiRect::new(tel_rc.x + 14 + i as i32 * (tile_w + tile_gap), tel_rc.y + 68, tile_w, 48);
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(trc.x, trc.y, trc.w, trc.h, 8, pal.well_bg);
+                c.stroke_rounded_rect(trc.x, trc.y, trc.w, trc.h, 8, pal.border);
+            }
+            self.draw_text(trc.x + 10, trc.y + 7, trc.x + trc.w - 8, FontRole::UiMed, 10, k, pal.text_muted);
+            self.draw_text_ellipsis(trc.x + 10, trc.y + 22, trc.w - 18, FontRole::MonoBold, 14, v, *vc);
+        }
+
+        // 4. Baseline vs Winner Card
+        let cmp_rc = UiRect::new(x0, 356, w, 168);
+        paint_card(self, cmp_rc, 43);
+
+        self.draw_text(
+            cmp_rc.x + 14,
+            cmp_rc.y + 11,
+            cmp_rc.x + 300,
+            FontRole::UiBold,
+            12,
+            tr(lang, "BASELINE vs WINNER"),
+            pal.accent_2,
+        );
+
+        let bl_opt = state
+            .bench
+            .last_report
+            .as_ref()
+            .map(|r| &r.baseline)
+            .or(state.bench.baseline.as_ref());
+        let wn_opt = state
+            .bench
+            .last_report
+            .as_ref()
+            .map(|r| &r.winner)
+            .or(state.bench.best_so_far.as_ref());
+
+        let hdr_y = cmp_rc.y + 32;
+        let col_m = cmp_rc.x + 14;
+        let col_b = cmp_rc.x + 210;
+        let col_w = cmp_rc.x + 370;
+        let col_d = cmp_rc.x + 530;
+        self.draw_text(col_m, hdr_y, col_b - 8, FontRole::MonoBold, 10, "METRIC", pal.text_muted);
+        self.draw_text(col_b, hdr_y, col_w - 8, FontRole::MonoBold, 10, "BASELINE", pal.text_muted);
+        self.draw_text(col_w, hdr_y, col_d - 8, FontRole::MonoBold, 10, "WINNER", pal.text_muted);
+        self.draw_text(col_d, hdr_y, cmp_rc.x + cmp_rc.w - 14, FontRole::MonoBold, 10, "DELTA", pal.text_muted);
+        {
+            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+            c.fill_rect(cmp_rc.x + 14, hdr_y + 15, cmp_rc.w - 28, 1, with_alpha(pal.border, 150));
+        }
+
+        let fmt_delta = |diff: f32, unit: &str, higher_good: bool| -> (String, Rgba) {
+            if diff.abs() < 0.05 {
+                return ("±0.0".into(), pal.text_muted);
+            }
+            let good = if higher_good { diff > 0.0 } else { diff < 0.0 };
+            (
+                format!("{:+.1}{unit}", diff),
+                if good { pal.success } else { pal.warning },
+            )
+        };
+
+        let rows: Vec<(&str, String, String, String, Rgba)> = if let (Some(bl), Some(wn)) = (bl_opt, wn_opt) {
+            let (d_fps, c_fps) = fmt_delta(wn.metrics.avg_fps - bl.metrics.avg_fps, "", true);
+            let (d_low, c_low) = fmt_delta(wn.metrics.one_pct_low_fps - bl.metrics.one_pct_low_fps, "", true);
+            let (d_p99, c_p99) = fmt_delta(wn.metrics.p99_ms - bl.metrics.p99_ms, "ms", false);
+            let d_hit = wn.metrics.hitch_count_50ms as i32 - bl.metrics.hitch_count_50ms as i32;
+            let c_hit = if d_hit <= 0 { pal.success } else { pal.warning };
+            let d_vram = wn.metrics.vram_used_mb as i32 - bl.metrics.vram_used_mb as i32;
+            let c_vram = if d_vram <= 0 { pal.success } else { pal.warning };
+            let (d_vis, c_vis) = fmt_delta(wn.score.visual_score - bl.score.visual_score, "", true);
+            vec![
+                (tr(lang, "Avg FPS"), format!("{:.1} FPS", bl.metrics.avg_fps), format!("{:.1} FPS", wn.metrics.avg_fps), d_fps, c_fps),
+                (tr(lang, "1% Low"), format!("{:.1} FPS", bl.metrics.one_pct_low_fps), format!("{:.1} FPS", wn.metrics.one_pct_low_fps), d_low, c_low),
+                (tr(lang, "p99 ms"), format!("{:.1} ms", bl.metrics.p99_ms), format!("{:.1} ms", wn.metrics.p99_ms), d_p99, c_p99),
+                (tr(lang, "Hitches"), format!("{}", bl.metrics.hitch_count_50ms), format!("{}", wn.metrics.hitch_count_50ms), format!("{:+}", d_hit), c_hit),
+                (tr(lang, "VRAM"), format!("{} MB", bl.metrics.vram_used_mb), format!("{} MB", wn.metrics.vram_used_mb), format!("{:+} MB", d_vram), c_vram),
+                (tr(lang, "Visual"), format!("{:.1}", bl.score.visual_score), format!("{:.1}", wn.score.visual_score), d_vis, c_vis),
+            ]
+        } else {
+            vec![
+                (tr(lang, "Avg FPS"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+                (tr(lang, "1% Low"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+                (tr(lang, "p99 ms"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+                (tr(lang, "Hitches"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+                (tr(lang, "VRAM"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+                (tr(lang, "Visual"), "—".into(), "—".into(), "—".into(), pal.text_muted),
+            ]
+        };
+        for (i, (m, b, wn, d, dc)) in rows.iter().enumerate() {
+            let ry = hdr_y + 20 + i as i32 * 16;
+            self.draw_text(col_m, ry, col_b - 8, FontRole::UiMed, 11, m, pal.text_secondary);
+            self.draw_text(col_b, ry, col_w - 8, FontRole::MonoReg, 11, b, pal.text_muted);
+            self.draw_text(col_w, ry, col_d - 8, FontRole::MonoBold, 11, wn, pal.text_primary);
+            self.draw_text(col_d, ry, cmp_rc.x + cmp_rc.w - 14, FontRole::MonoBold, 11, d, *dc);
+        }
+
+        let summary_line = if let Some(ref rep) = state.bench.last_report {
+            let diffs: Vec<String> = rep
+                .winner
+                .settings
+                .iter()
+                .filter_map(|(k, v)| {
+                    let prev = rep.baseline.settings.get(k).map(String::as_str).unwrap_or("?");
+                    (prev != v.as_str()).then(|| format!("{k}: {prev}→{v}"))
+                })
+                .collect();
+            if diffs.is_empty() {
+                tr(lang, "No changes applied yet").to_owned()
+            } else {
+                diffs.join("  •  ")
+            }
+        } else {
+            tr(lang, "No changes applied yet").to_owned()
+        };
+        self.draw_text_ellipsis(
+            cmp_rc.x + 14,
+            cmp_rc.y + cmp_rc.h - 19,
+            cmp_rc.w - 28,
+            FontRole::MonoReg,
+            10,
+            &summary_line,
+            pal.text_muted,
+        );
+
+        // 5. Footer Action Bar (4 buttons cleanly inside [x0 .. x0+w])
+        let by = 536;
+        let bh = 38;
+        let start_rc = UiRect::new(x0, by, 208, bh);
+        let cancel_rc = UiRect::new(x0 + 218, by, 148, bh);
+        let apply_rc = UiRect::new(x0 + 376, by, 150, bh);
+        let export_rc = UiRect::new(x0 + 536, by, 152, bh);
+        state.hit_rects.push((start_rc, HitId::BtnBenchStart));
+        state.hit_rects.push((cancel_rc, HitId::BtnBenchCancel));
+        state.hit_rects.push((apply_rc, HitId::BtnBenchApplyWinner));
+        state.hit_rects.push((export_rc, HitId::BtnBenchExportReport));
+
+        self.draw_themed_button(
+            start_rc,
+            tr(lang, "START LIVE BENCHMARK"),
+            if state.bench.running { pal.text_muted } else { pal.accent_2 },
+            if state.bench.running { pal.well_bg } else { with_alpha(pal.accent, 65) },
+            if state.bench.running { pal.text_muted } else { pal.text_primary },
+            !state.bench.running && state.hover_id == HitId::BtnBenchStart,
+            !state.bench.running && state.pressed_id == HitId::BtnBenchStart,
+        );
+        self.draw_themed_button(
+            cancel_rc,
+            tr(lang, "CANCEL & REVERT"),
+            if state.bench.running { pal.danger } else { pal.text_muted },
+            if state.bench.running { with_alpha(pal.danger, 48) } else { pal.well_bg },
+            if state.bench.running { pal.text_primary } else { pal.text_muted },
+            state.bench.running && state.hover_id == HitId::BtnBenchCancel,
+            state.bench.running && state.pressed_id == HitId::BtnBenchCancel,
+        );
+        let can_apply = state.bench.last_report.is_some() && !state.bench.running;
+        self.draw_themed_button(
+            apply_rc,
+            tr(lang, "APPLY WINNER"),
+            if can_apply { pal.success } else { pal.text_muted },
+            if can_apply { with_alpha(pal.success, 44) } else { pal.well_bg },
+            if can_apply { pal.text_primary } else { pal.text_muted },
+            can_apply && state.hover_id == HitId::BtnBenchApplyWinner,
+            can_apply && state.pressed_id == HitId::BtnBenchApplyWinner,
+        );
+        let can_export = state.bench.last_report.is_some();
+        self.draw_themed_button(
+            export_rc,
+            tr(lang, "EXPORT REPORT"),
+            if can_export { pal.accent_2 } else { pal.text_muted },
+            pal.well_bg,
+            if can_export { pal.text_primary } else { pal.text_muted },
+            can_export && state.hover_id == HitId::BtnBenchExportReport,
+            can_export && state.pressed_id == HitId::BtnBenchExportReport,
+        );
+
+        // Bottom note
+        let foot_note = if let Some(ref p) = state.bench.last_export_path {
+            format!("Report saved: {p}")
+        } else {
+            state.bench.status_note.clone()
+        };
+        self.draw_text_ellipsis(
+            x0,
+            584,
+            w,
+            FontRole::MonoReg,
+            10,
+            &foot_note,
+            if state.bench.status_is_err { pal.danger } else { pal.text_muted },
+        );
+    }
+
     fn draw_presets(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         use crate::ops::PresetChoice;
         use m0_mod_menu::config::GpuArch;
@@ -3491,9 +4016,9 @@ impl LauncherRenderer {
 
         let grid_y = 108;
         let col_gap = 10;
-        let row_gap = 7;
+        let rows = (presets.len() + 1) / 2;
+        let (card_h, row_gap) = if rows >= 7 { (56, 6) } else { (64, 7) };
         let card_w = (cw - col_gap) / 2; // 337px
-        let card_h = 64;
 
         for (idx, preset) in presets.iter().copied().enumerate() {
             let col = (idx % 2) as i32;
@@ -3602,6 +4127,8 @@ impl LauncherRenderer {
                     | PresetChoice::MaxRtSeriesX2k
                     | PresetChoice::MaxRtSeriesX4k => ("Series X", pal.accent),
                     PresetChoice::MaxVisualsRt => (tr(lang, "ULTRA RT"), pal.accent_3),
+                    PresetChoice::Ps5ProQuality if state.hw.is_under_12gb_vram() => ("12GB+", pal.warning),
+                    PresetChoice::Ps5ProQuality => (tr(lang, "PS5 PRO"), pal.accent_2),
                     PresetChoice::StockClean => ("A/B", pal.text_muted),
                     PresetChoice::KeepCurrent => ("CUSTOM", pal.text_muted),
                     _ => ("AUTO", pal.accent_2),
@@ -3626,9 +4153,12 @@ impl LauncherRenderer {
             );
 
             // Title (Row 1)
+            let y_title = if card_h <= 56 { rc.y + 5 } else { rc.y + 7 };
+            let y_sum = if card_h <= 56 { rc.y + 22 } else { rc.y + 25 };
+            let y_spec = if card_h <= 56 { rc.y + 39 } else { rc.y + 44 };
             self.draw_text(
                 rc.x + 12,
-                rc.y + 7,
+                y_title,
                 brc.x - 6,
                 FontRole::UiBold,
                 12,
@@ -3638,7 +4168,7 @@ impl LauncherRenderer {
             // Summary (Row 2)
             self.draw_text(
                 rc.x + 12,
-                rc.y + 25,
+                y_sum,
                 rc.x + rc.w - 10,
                 FontRole::UiReg,
                 10,
@@ -3653,6 +4183,12 @@ impl LauncherRenderer {
                 PresetChoice::Dlss5Neural => "DLSS 5 Neural • F10 FG OFF • Reflex 1 • Extra Tweaks OFF",
                 PresetChoice::StockClean => "Vanilla engine defaults • Zero M0 overrides",
                 PresetChoice::KeepCurrent => "Preserves your current M0Config.ini & F10 settings",
+                PresetChoice::Ps5ProQuality if state.hw.is_under_12gb_vram() => {
+                    tr(lang, "12 GB+ VRAM recommended")
+                }
+                PresetChoice::Ps5ProQuality => {
+                    "PS5 Pro RT parity • Full Tex • High LOD/Vol • Crisp AA"
+                }
                 PresetChoice::MaxVisualsRt if state.hw.is_nvidia => {
                     "Ultra GI & RT • DLSS M • Ray Recon • Mip -0.5 • Cinema HDR"
                 }
@@ -3668,7 +4204,7 @@ impl LauncherRenderer {
             };
             self.draw_text(
                 rc.x + 12,
-                rc.y + 44,
+                y_spec,
                 rc.x + rc.w - 10,
                 FontRole::UiMed,
                 10,
@@ -4147,7 +4683,7 @@ impl LauncherRenderer {
         );
 
         let pref_y = 104;
-        let pref_h = if state.is_standalone_only() { 154 } else { 226 };
+        let pref_h = if state.is_standalone_only() { 154 } else { 232 };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             if pal.is_plush {
@@ -4166,11 +4702,14 @@ impl LauncherRenderer {
                 c.stroke_rounded_rect(cx, pref_y, cw, pref_h, theme::RADIUS_CARD, pal.border);
             }
             c.fill_rect(cx + 16, pref_y + 40, cw - 32, 1, with_alpha(pal.border, 120));
-            c.fill_rect(cx + 16, pref_y + 80, cw - 32, 1, with_alpha(pal.border, 120));
-            c.fill_rect(cx + 16, pref_y + 117, cw - 32, 1, with_alpha(pal.border, 120));
-            if !state.is_standalone_only() {
-                c.fill_rect(cx + 16, pref_y + 153, cw - 32, 1, with_alpha(pal.border, 120));
-                c.fill_rect(cx + 16, pref_y + 189, cw - 32, 1, with_alpha(pal.border, 120));
+            c.fill_rect(cx + 16, pref_y + 77, cw - 32, 1, with_alpha(pal.border, 120));
+            if state.is_standalone_only() {
+                c.fill_rect(cx + 16, pref_y + 117, cw - 32, 1, with_alpha(pal.border, 120));
+            } else {
+                c.fill_rect(cx + 16, pref_y + 107, cw - 32, 1, with_alpha(pal.border, 120));
+                c.fill_rect(cx + 16, pref_y + 137, cw - 32, 1, with_alpha(pal.border, 120));
+                c.fill_rect(cx + 16, pref_y + 167, cw - 32, 1, with_alpha(pal.border, 120));
+                c.fill_rect(cx + 16, pref_y + 197, cw - 32, 1, with_alpha(pal.border, 120));
             }
         }
 
@@ -4263,19 +4802,22 @@ impl LauncherRenderer {
             return;
         }
 
-        let row1_rc = UiRect::new(cx + 8, pref_y + 82, cw - 16, 34);
-        let row2_rc = UiRect::new(cx + 8, pref_y + 118, cw - 16, 34);
-        let row3_rc = UiRect::new(cx + 8, pref_y + 154, cw - 16, 34);
-        let row4_rc = UiRect::new(cx + 8, pref_y + 190, cw - 16, 34);
+        let row1_rc = UiRect::new(cx + 8, pref_y + 78, cw - 16, 28);
+        let row2_rc = UiRect::new(cx + 8, pref_y + 108, cw - 16, 28);
+        let row3_rc = UiRect::new(cx + 8, pref_y + 138, cw - 16, 28);
+        let row4_rc = UiRect::new(cx + 8, pref_y + 168, cw - 16, 28);
+        let row5_rc = UiRect::new(cx + 8, pref_y + 198, cw - 16, 28);
         state.hit_rects.push((row1_rc, HitId::ToggleModMenuOnly));
         state.hit_rects.push((row2_rc, HitId::ToggleAutoUpdate));
         state.hit_rects.push((row3_rc, HitId::ToggleAutoInstall));
-        state.hit_rects.push((row4_rc, HitId::TogglePurge));
+        state.hit_rects.push((row4_rc, HitId::ToggleCloseOnPlay));
+        state.hit_rects.push((row5_rc, HitId::TogglePurge));
 
         self.draw_toggle_row(row1_rc, HitId::ToggleModMenuOnly, tr(lang, "Only inject [F4] Mod Menu (Trainer Only)"), tr(lang, "Skips Boost, HUD, Governor, DLSS 5 & options.ini edits; keeps [Insert] free."), state.toggle_mod_only_t, pal.accent_2, state.hover_id, pal);
         self.draw_toggle_row(row2_rc, HitId::ToggleAutoUpdate, tr(lang, "Auto-check GitHub for updates on launch"), tr(lang, "Non-blocking WinHTTP check on startup in both Setup and in-game overlay."), state.toggle_upd_t, pal.success, state.hover_id, pal);
         self.draw_toggle_row(row3_rc, HitId::ToggleAutoInstall, tr(lang, "Auto-download & install M0 updates (SHA-256 verified)"), tr(lang, "Self-updates Setup EXE & live-swaps dxgi.dll + trainer DB automatically."), state.toggle_auto_inst_t, pal.accent_2, state.hover_id, pal);
-        self.draw_toggle_row(row4_rc, HitId::TogglePurge, tr(lang, "Delete saved M0ModMenu settings when uninstalling"), tr(lang, "Also removes M0Config.ini, saved slots, and Protagonist Swap settings."), state.toggle_purge_t, pal.warning, state.hover_id, pal);
+        self.draw_toggle_row(row4_rc, HitId::ToggleCloseOnPlay, tr(lang, "Close launcher automatically when game starts"), tr(lang, "Exits the launcher once the game runs (0 MB RAM / 0% CPU overhead)."), state.toggle_close_play_t, pal.accent_2, state.hover_id, pal);
+        self.draw_toggle_row(row5_rc, HitId::TogglePurge, tr(lang, "Delete saved M0ModMenu settings when uninstalling"), tr(lang, "Also removes M0Config.ini, saved slots, and Protagonist Swap settings."), state.toggle_purge_t, pal.warning, state.hover_id, pal);
 
         // NVIDIA VIctory Bogdy Suite Card OR AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
         let info_y = 342;
@@ -4497,7 +5039,9 @@ impl LauncherRenderer {
         // Danger Zone Card (y = 442..556 on standard; y = 478..592 on 2-row Bogdy suite)
         let dz_y = if state.is_bogdy() { 478 } else { 442 };
         let dz_h = 114;
+        let safe_rc = UiRect::new(cx + cw - 364, dz_y + 66, 170, 36);
         let uninst_rc = UiRect::new(cx + cw - 184, dz_y + 66, 168, 36);
+        state.hit_rects.push((safe_rc, HitId::BtnSafeLaunch));
         state.hit_rects.push((uninst_rc, HitId::BtnDangerUninstall));
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -4506,11 +5050,20 @@ impl LauncherRenderer {
             c.draw_warning_icon(cx + 24, dz_y + 22, pal.danger);
         }
         self.draw_text(cx + 42, dz_y + 13, cx + cw - 16, FontRole::MonoBold, 12, tr(lang, "DANGER ZONE"), pal.danger);
-        self.draw_text(cx + 16, dz_y + 39, cx + cw - 16, FontRole::UiReg, 12, tr(lang, "Removes M0 dxgi.dll / mods\\M0ModMenu.dll and cleanly restores any chained dxgi_chain.dll."), pal.text_secondary);
-        self.draw_text(
+        let dz_sub = state
+            .recent_crash_note
+            .as_deref()
+            .unwrap_or_else(|| tr(lang, "Removes M0 dxgi.dll / mods\\M0ModMenu.dll and cleanly restores any chained dxgi_chain.dll."));
+        let dz_sub_col = if state.recent_crash_note.is_some() {
+            pal.warning
+        } else {
+            pal.text_secondary
+        };
+        self.draw_text_ellipsis(cx + 16, dz_y + 39, cx + cw - 16, FontRole::UiReg, 12, dz_sub, dz_sub_col);
+        self.draw_text_ellipsis(
             cx + 16,
             dz_y + 76,
-            uninst_rc.x - 12,
+            safe_rc.x - 10,
             FontRole::UiReg,
             11,
             if state.purge_on_uninstall {
@@ -4520,6 +5073,7 @@ impl LauncherRenderer {
             },
             pal.text_muted,
         );
+        self.draw_themed_button(safe_rc, tr(lang, "Safe Launch (No FG/RT)"), pal.warning, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnSafeLaunch, state.pressed_id == HitId::BtnSafeLaunch);
         self.draw_themed_button(uninst_rc, tr(lang, "Uninstall M0"), pal.danger, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnDangerUninstall, state.pressed_id == HitId::BtnDangerUninstall);
     }
 
@@ -6207,7 +6761,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(nv_cards.len(), 10);
+        assert_eq!(nv_cards.len(), 11);
         assert!(nv_cards.iter().any(|(_, p)| *p == PresetChoice::Dlss5Neural));
         assert!(!nv_cards.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesX4k));
         assert!(!nv_cards.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesS4k));
@@ -6216,7 +6770,7 @@ mod tests {
             assert!(rc.y >= TOPBAR_H && rc.y + rc.h <= BASE_H);
         }
 
-        // 1b. NVIDIA RTX 4090 on 4K (2160p) -> shows all 12 cards including 4K RT cards
+        // 1b. NVIDIA RTX 4090 on 4K (2160p) -> shows all 13 cards including 4K RT cards
         let mut hw_4k = HardwareProfile {
             display_w: 3840,
             display_h: 2160,
@@ -6246,7 +6800,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(cards_4k.len(), 12);
+        assert_eq!(cards_4k.len(), 13);
         assert!(cards_4k.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesX4k));
         assert!(cards_4k.iter().any(|(_, p)| *p == PresetChoice::MaxRtSeriesS4k));
 
@@ -6307,5 +6861,176 @@ mod tests {
             .hit_rects
             .iter()
             .any(|(_, h)| *h == HitId::PresetCard(PresetChoice::Dlss5Neural)));
+    }
+
+    #[test]
+    fn benchmark_tab_renders_cleanly_across_all_themes_and_languages() {
+        use m0_mod_menu::config::Language;
+        use m0_mod_menu::live_bench::{BenchmarkReport, TrialMetrics, TrialRecord};
+        use std::collections::BTreeMap;
+
+        let mut renderer = LauncherRenderer::new();
+        let hw = HardwareProfile::default();
+        for theme in [
+            LauncherTheme::ObsidianBlue,
+            LauncherTheme::MonsterPlush,
+            LauncherTheme::ViceGlass,
+            LauncherTheme::CyberViolet,
+        ] {
+            for lang in [Language::English, Language::Turkish, Language::Chinese] {
+                let mut st = LauncherState::new_vodka(
+                    hw.clone(),
+                    Some(std::path::PathBuf::from(r"D:\Vodka")),
+                    HotkeySettings::default(),
+                    PresetChoice::SmartBalanced,
+                );
+                st.theme = theme;
+                st.language = lang;
+                st.active_tab = NavTab::Benchmark;
+                st.nav_pill_y = 5.0;
+
+                // Idle pass
+                renderer.render(&mut st, true);
+                assert!(st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnBenchStart));
+                assert!(st.hit_rects.iter().any(|(_, h)| *h == HitId::NavBenchmark));
+                for (rc, h) in &st.hit_rects {
+                    assert!(
+                        rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,
+                        "hit rect {h:?} out of bounds in {theme:?}/{lang:?}: {rc:?}"
+                    );
+                }
+
+                // Completed report pass
+                let m_bl = TrialMetrics {
+                    avg_fps: 52.0,
+                    one_pct_low_fps: 39.0,
+                    p99_ms: 25.4,
+                    vram_used_mb: 11200,
+                    vram_budget_mb: 15000,
+                    ..Default::default()
+                };
+                let m_wn = TrialMetrics {
+                    avg_fps: 67.5,
+                    one_pct_low_fps: 54.0,
+                    p99_ms: 18.5,
+                    vram_used_mb: 9800,
+                    vram_budget_mb: 15000,
+                    ..Default::default()
+                };
+                st.bench.last_report = Some(BenchmarkReport {
+                    timestamp_unix: 1700000000,
+                    target: m0_mod_menu::live_bench::BenchTarget::BestBalanced,
+                    depth: m0_mod_menu::live_bench::SweepDepth::Quick,
+                    target_fps_floor: 60.0,
+                    vram_headroom_mb: 768,
+                    baseline: TrialRecord {
+                        index: 0,
+                        stage: "Baseline".into(),
+                        label: "Current".into(),
+                        settings: BTreeMap::from([("volumetric_fog".into(), "ultra".into())]),
+                        metrics: m_bl,
+                        score: m0_mod_menu::live_bench::TrialScore {
+                            total: 50.0,
+                            visual_score: 62.0,
+                            stability_ok: true,
+                        },
+                    },
+                    winner: TrialRecord {
+                        index: 5,
+                        stage: "Refine".into(),
+                        label: "Winner".into(),
+                        settings: BTreeMap::from([("volumetric_fog".into(), "medium".into())]),
+                        metrics: m_wn,
+                        score: m0_mod_menu::live_bench::TrialScore {
+                            total: 82.0,
+                            visual_score: 60.0,
+                            stability_ok: true,
+                        },
+                    },
+                    trials: Vec::new(),
+                    applied: true,
+                });
+                st.bench.progress_t = 1.0;
+                renderer.render(&mut st, true);
+                for (rc, h) in &st.hit_rects {
+                    assert!(
+                        rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,
+                        "hit rect {h:?} out of bounds (report) in {theme:?}/{lang:?}: {rc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ps5_presets_and_settings_fit_all_themes_and_languages() {
+        let mut renderer = LauncherRenderer::new();
+        let mut hw_4k_nv = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 3840,
+            display_h: 2160,
+            display_hz: 120,
+            ..Default::default()
+        };
+        hw_4k_nv.update_gpu_full(DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2684,
+            vram_mb: 24_576,
+        });
+        let mut hw_rx9070 = HardwareProfile {
+            logical_cpus: 12,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 165,
+            ..Default::default()
+        };
+        hw_rx9070.update_gpu_full(DxgiGpuInfo {
+            name: "AMD Radeon RX 9070 XT".into(),
+            vendor_id: 0x1002,
+            device_id: 0x7550,
+            vram_mb: 16_384,
+        });
+
+        for theme in [
+            LauncherTheme::ObsidianBlue,
+            LauncherTheme::MonsterPlush,
+            LauncherTheme::ViceGlass,
+            LauncherTheme::CyberViolet,
+        ] {
+            for lang in [
+                m0_mod_menu::config::Language::English,
+                m0_mod_menu::config::Language::Turkish,
+                m0_mod_menu::config::Language::Chinese,
+            ] {
+                for (label, hw, tab, edition) in [
+                    ("presets_4k_nv", hw_4k_nv.clone(), NavTab::Presets, AppEdition::VodkaBooster),
+                    ("presets_rx9070", hw_rx9070.clone(), NavTab::Presets, AppEdition::VodkaBooster),
+                    ("settings_vodka", hw_4k_nv.clone(), NavTab::Settings, AppEdition::VodkaBooster),
+                    ("settings_bogdy", hw_4k_nv.clone(), NavTab::Settings, AppEdition::VictoryBogdyNvidia),
+                ] {
+                    let mut st = LauncherState::new_with_edition(
+                        edition,
+                        hw,
+                        None,
+                        HotkeySettings::default(),
+                        PresetChoice::SmartBalanced,
+                    );
+                    st.theme = theme;
+                    st.language = lang;
+                    st.active_tab = tab;
+                    st.recent_crash_note = Some("Recent crash detected (1m ago) in crashes.log — try Safe Launch (No FG/RT).".into());
+                    renderer.render(&mut st, true);
+                    for (rc, h) in &st.hit_rects {
+                        assert!(
+                            rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,
+                            "hit rect {h:?} out of bounds ({label}) in {theme:?}/{lang:?}: {rc:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

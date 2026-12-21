@@ -17,6 +17,7 @@ pub mod hdr_ctl;
 pub mod i18n;
 mod i18n_zh;
 pub mod injector;
+pub mod live_bench;
 pub mod menu;
 pub mod neural_engine;
 pub mod render;
@@ -180,21 +181,62 @@ pub fn xinput_to_gameinput_buttons(xi: u16) -> u32 {
     gi
 }
 
-/// Lock-free XInput button mask suppressed while the menu is open (or during the 200 ms
-/// post-close release latch) so controller D-Pad Up never opens the phone either.
+/// Lock-free XInput button mask suppressed while the menu is open, during the 300 ms
+/// post-close release latch, or while capturing a controller hotkey so D-Pad Up never
+/// opens the phone (and LB/RB/A/B never leak into gameplay).
 #[inline]
 pub fn xinput_suppress_mask() -> u16 {
+    if PAD_CAPTURE_SLOT_MIRROR.load(Ordering::Acquire) != 0 {
+        return 0xFFFF;
+    }
     if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
         // D-Pad (0x000F) + LB/RB (0x0300) + A/B (0x3000)
         0x330F
     } else {
         let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
         if until != 0 && mono_ms() < until {
-            0x300F
+            // Keep LB/RB suppressed during close latch so releasing LB+D-Up/D-Right
+            // never flashes the weapon wheel or phone.
+            0x330F
         } else {
             0
         }
     }
+}
+
+/// Maps an `SDL_GamepadButton` enum value (SDL3) to its corresponding XInput button bit.
+#[inline]
+pub fn sdl_gamepad_button_to_xinput_bit(sdl_button: i32) -> u16 {
+    match sdl_button {
+        0 => 0x1000,  // SDL_GAMEPAD_BUTTON_SOUTH (A / Cross)
+        1 => 0x2000,  // SDL_GAMEPAD_BUTTON_EAST (B / Circle)
+        2 => 0x4000,  // SDL_GAMEPAD_BUTTON_WEST (X / Square)
+        3 => 0x8000,  // SDL_GAMEPAD_BUTTON_NORTH (Y / Triangle)
+        4 => 0x0020,  // SDL_GAMEPAD_BUTTON_BACK (View / Share)
+        6 => 0x0010,  // SDL_GAMEPAD_BUTTON_START (Menu / Options)
+        7 => 0x0040,  // SDL_GAMEPAD_BUTTON_LEFT_STICK (L3)
+        8 => 0x0080,  // SDL_GAMEPAD_BUTTON_RIGHT_STICK (R3)
+        9 => 0x0100,  // SDL_GAMEPAD_BUTTON_LEFT_SHOULDER (LB / L1)
+        10 => 0x0200, // SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER (RB / R1)
+        11 => 0x0001, // SDL_GAMEPAD_BUTTON_DPAD_UP (Phone!)
+        12 => 0x0002, // SDL_GAMEPAD_BUTTON_DPAD_DOWN
+        13 => 0x0004, // SDL_GAMEPAD_BUTTON_DPAD_LEFT
+        14 => 0x0008, // SDL_GAMEPAD_BUTTON_DPAD_RIGHT
+        _ => 0,
+    }
+}
+
+/// Lock-free filter called by our `SDL3!SDL_GetGamepadButton` hook in `proxy/src/lib.rs`.
+#[inline]
+pub fn should_block_sdl_gamepad_button(sdl_button: i32) -> bool {
+    let mask = xinput_suppress_mask();
+    if mask == 0 {
+        return false;
+    }
+    if mask == 0xFFFF {
+        return sdl_button >= 0;
+    }
+    (mask & sdl_gamepad_button_to_xinput_bit(sdl_button)) != 0
 }
 
 /// Returns whether Win32 IAT input hooks are enabled (`true` by default; `input_hooks=0` in
@@ -1228,6 +1270,9 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         neural_engine::arm_deferred_start(&cfg);
         governor::start(cfg);
         injector::spawn_nv_heap_probe(is_nv);
+        if injector::is_vodka_process() {
+            live_bench::start_ipc_server();
+        }
     }
     updater::spawn_background_check_and_auto_update(auto_check_upd, auto_install_upd);
     ensure_input_thread();
@@ -1303,6 +1348,7 @@ pub fn record_present_overlay(
 
 pub fn shutdown() {
     STOP_INPUT.store(true, Ordering::Release);
+    live_bench::stop_ipc_server();
     ada_mfg::disarm_temporal_midpoint_fix();
     veh_preview::shutdown();
     m0_trainer_engine::shutdown();
@@ -2613,6 +2659,65 @@ mod lib_tests {
 
         MENU_OPEN_MIRROR.store(prev_open, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(prev_latch, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn xinput_and_sdl_suppress_mask_blocks_phone_and_nav_when_open_latched_or_capturing() {
+        let _guard = TEST_MIRROR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_open = MENU_OPEN_MIRROR.load(Ordering::Acquire);
+        let prev_latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+        let prev_cap = PAD_CAPTURE_SLOT_MIRROR.load(Ordering::Acquire);
+
+        // Open state: blocks D-Pad (Up=Phone/Down/Left/Right), LB/RB, A/B; allows X/Y/Start.
+        PAD_CAPTURE_SLOT_MIRROR.store(0, Ordering::Release);
+        MENU_OPEN_MIRROR.store(true, Ordering::Release);
+        CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert_eq!(xinput_suppress_mask(), 0x330F);
+        for btn in [0, 1, 9, 10, 11, 12, 13, 14] {
+            assert!(
+                should_block_sdl_gamepad_button(btn),
+                "expected SDL button {btn} blocked while menu open"
+            );
+        }
+        for btn in [2, 3, 6] {
+            assert!(
+                !should_block_sdl_gamepad_button(btn),
+                "expected SDL button {btn} allowed while menu open"
+            );
+        }
+
+        // Post-close release latch: keeps 0x330F suppressed including LB/RB.
+        MENU_OPEN_MIRROR.store(false, Ordering::Release);
+        CLOSE_LATCH_UNTIL_MS.store(mono_ms().saturating_add(500), Ordering::Relaxed);
+        assert_eq!(xinput_suppress_mask(), 0x330F);
+        assert!(should_block_sdl_gamepad_button(11)); // D-Pad Up (Phone)
+        assert!(should_block_sdl_gamepad_button(9)); // LB
+        assert!(should_block_sdl_gamepad_button(10)); // RB
+        assert!(!should_block_sdl_gamepad_button(2)); // X
+
+        // Pad capture mode: suppresses ALL controller buttons (0xFFFF).
+        PAD_CAPTURE_SLOT_MIRROR.store(1, Ordering::Release);
+        CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert_eq!(xinput_suppress_mask(), 0xFFFF);
+        assert!(should_block_sdl_gamepad_button(11));
+        assert!(should_block_sdl_gamepad_button(2));
+        assert!(should_block_sdl_gamepad_button(3));
+        assert!(should_block_sdl_gamepad_button(6));
+        assert!(should_block_sdl_gamepad_button(15)); // Misc/Touchpad/etc.
+        assert!(!should_block_sdl_gamepad_button(-1));
+
+        // Closed & unlatched & not capturing: nothing blocked.
+        PAD_CAPTURE_SLOT_MIRROR.store(0, Ordering::Release);
+        MENU_OPEN_MIRROR.store(false, Ordering::Release);
+        CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
+        assert_eq!(xinput_suppress_mask(), 0);
+        for btn in [0, 1, 2, 3, 6, 9, 10, 11, 12, 13, 14] {
+            assert!(!should_block_sdl_gamepad_button(btn));
+        }
+
+        MENU_OPEN_MIRROR.store(prev_open, Ordering::Release);
+        CLOSE_LATCH_UNTIL_MS.store(prev_latch, Ordering::Relaxed);
+        PAD_CAPTURE_SLOT_MIRROR.store(prev_cap, Ordering::Release);
     }
 
     #[test]

@@ -565,6 +565,176 @@ pub fn classify_sony_hid_product(vid: u32, pid: u32) -> Option<bool> {
     }
 }
 
+#[inline]
+fn find_ascii_ci_u16(hay: &[u16], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return None;
+    }
+    let last = hay.len() - needle.len();
+    for i in 0..=last {
+        let mut ok = true;
+        for j in 0..needle.len() {
+            let cu = hay[i + j];
+            if cu > 0x7F || !(cu as u8).eq_ignore_ascii_case(&needle[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// Zero-allocation classifier for Windows HID device paths (`\\?\HID#VID_054C&PID_0CE6...`).
+/// Returns `Some(true)` for DualSense / DualSense Edge, `Some(false)` for DualShock 4,
+/// and `None` for all other devices.
+pub fn classify_sony_hid_device_path_w(path_w: &[u16]) -> Option<bool> {
+    let prefix = b"\\\\?\\hid#";
+    if path_w.len() < 24 {
+        return None;
+    }
+    for (i, &b) in prefix.iter().enumerate() {
+        let cu = path_w[i];
+        if cu > 0x7F || !(cu as u8).eq_ignore_ascii_case(&b) {
+            return None;
+        }
+    }
+    let rest = &path_w[prefix.len()..];
+    let vid_pos = find_ascii_ci_u16(rest, b"vid_054c")?;
+    let after_vid = &rest[vid_pos + 8..];
+    if find_ascii_ci_u16(after_vid, b"pid_0ce6").is_some()
+        || find_ascii_ci_u16(after_vid, b"pid_0df2").is_some()
+    {
+        return Some(true);
+    }
+    if find_ascii_ci_u16(after_vid, b"pid_05c4").is_some()
+        || find_ascii_ci_u16(after_vid, b"pid_09cc").is_some()
+        || find_ascii_ci_u16(after_vid, b"pid_0ba0").is_some()
+    {
+        return Some(false);
+    }
+    None
+}
+
+#[inline]
+fn encode_sony_hat(dpad: u32) -> u8 {
+    match dpad & 0x0F {
+        PAD_DPAD_UP => 0,
+        x if x == (PAD_DPAD_UP | PAD_DPAD_RIGHT) => 1,
+        PAD_DPAD_RIGHT => 2,
+        x if x == (PAD_DPAD_RIGHT | PAD_DPAD_DOWN) => 3,
+        PAD_DPAD_DOWN => 4,
+        x if x == (PAD_DPAD_DOWN | PAD_DPAD_LEFT) => 5,
+        PAD_DPAD_LEFT => 6,
+        x if x == (PAD_DPAD_LEFT | PAD_DPAD_UP) => 7,
+        // CRITICAL: nibble 0x08 is neutral! Clearing to 0 would press D-Pad Up (Phone)!
+        _ => 0x08,
+    }
+}
+
+/// IEEE CRC32 for Sony DualShock 4 / DualSense Bluetooth input reports (`0xA1` prefix + `buf[..74]`).
+#[inline]
+fn sony_bt_input_crc32(report_without_crc: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    let update = |crc: &mut u32, byte: u8| {
+        *crc ^= u32::from(byte);
+        for _ in 0..8 {
+            if (*crc & 1) != 0 {
+                *crc = (*crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                *crc >>= 1;
+            }
+        }
+    };
+    update(&mut crc, 0xA1);
+    for &b in report_without_crc {
+        update(&mut crc, b);
+    }
+    !crc
+}
+
+/// Masks suppressed controller buttons in-place inside a raw Sony DualShock 4 or DualSense HID
+/// input report without touching sticks, triggers, motion/touch sensors, or output reports.
+///
+/// Updates the trailing 4-byte Bluetooth CRC32 on 78-byte `0x11` / `0x31` reports **only** if the
+/// incoming report already carried a valid CRC32.
+pub fn mask_sony_hid_report_in_place(buf: &mut [u8], is_dualsense: bool, suppress_mask: u16) -> bool {
+    if suppress_mask == 0 || buf.len() < 10 {
+        return false;
+    }
+    let (b0_idx, b1_idx, b2_idx, has_bt_crc) = if is_dualsense {
+        match buf[0] {
+            0x01 if buf.len() >= 64 => (8usize, 9usize, 10usize, false),
+            0x01 if buf.len() >= 10 => (5usize, 6usize, 7usize, false),
+            0x31 if buf.len() >= 12 => (9usize, 10usize, 11usize, buf.len() == 78),
+            _ => return false,
+        }
+    } else {
+        match buf[0] {
+            0x01 if buf.len() >= 10 => (5usize, 6usize, 7usize, false),
+            0x11 if buf.len() >= 12 => (7usize, 8usize, 9usize, buf.len() == 78),
+            _ => return false,
+        }
+    };
+
+    let crc_was_valid = if has_bt_crc {
+        let expected = sony_bt_input_crc32(&buf[..74]);
+        let actual = u32::from_le_bytes([buf[74], buf[75], buf[76], buf[77]]);
+        expected == actual
+    } else {
+        false
+    };
+
+    let rem_hat = decode_sony_hat(buf[b0_idx]) & !(u32::from(suppress_mask) & 0x000F);
+    let mut b0 = (buf[b0_idx] & 0xF0) | encode_sony_hat(rem_hat);
+    if (suppress_mask & 0x4000) != 0 {
+        b0 &= !0x10; // Square / X
+    }
+    if (suppress_mask & 0x1000) != 0 {
+        b0 &= !0x20; // Cross / A
+    }
+    if (suppress_mask & 0x2000) != 0 {
+        b0 &= !0x40; // Circle / B
+    }
+    if (suppress_mask & 0x8000) != 0 {
+        b0 &= !0x80; // Triangle / Y
+    }
+    buf[b0_idx] = b0;
+
+    let mut b1 = buf[b1_idx];
+    if (suppress_mask & 0x0100) != 0 {
+        b1 &= !0x01; // L1 / LB
+    }
+    if (suppress_mask & 0x0200) != 0 {
+        b1 &= !0x02; // R1 / RB
+    }
+    if (suppress_mask & 0x0020) != 0 {
+        b1 &= !0x10; // Share / Back
+    }
+    if (suppress_mask & 0x0010) != 0 {
+        b1 &= !0x20; // Options / Start
+    }
+    if (suppress_mask & 0x0040) != 0 {
+        b1 &= !0x40; // L3
+    }
+    if (suppress_mask & 0x0080) != 0 {
+        b1 &= !0x80; // R3
+    }
+    buf[b1_idx] = b1;
+
+    if suppress_mask == 0xFFFF {
+        buf[b2_idx] &= !0x07; // PS, Touchpad Click, Mute
+    }
+
+    if has_bt_crc && crc_was_valid {
+        let new_crc = sony_bt_input_crc32(&buf[..74]).to_le_bytes();
+        buf[74..78].copy_from_slice(&new_crc);
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Win32 Unified Non-Blocking Gamepad Poller (XInput + Sony HID + WinMM fallback)
 // ---------------------------------------------------------------------------
@@ -1308,5 +1478,122 @@ mod tests {
             PadCaptureEvent::Holding(PAD_LB | PAD_RB)
         );
         assert_eq!(cap.feed(0, t0), PadCaptureEvent::Committed(PAD_LB | PAD_RB));
+    }
+
+    #[test]
+    fn classify_sony_hid_device_path_matches_ds4_and_dualsense_only() {
+        let to_w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\HID#VID_054C&PID_0CE6&MI_03#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\hid#vid_054c&pid_0df2&mi_03#8&abcd&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\hid#vid_054c&pid_05c4#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(false)
+        );
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\HID#VID_054C&PID_09CC&MI_03#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(false)
+        );
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\HID#VID_054C&PID_0BA0&MI_03#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            Some(false)
+        );
+        // Non-Sony HID and normal file paths must return None.
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(
+                r"\\?\HID#VID_045E&PID_0B12#8&1234&0&0000#{4d1e55b2-f16f-11cf-88cb-001111000030}"
+            )),
+            None
+        );
+        assert_eq!(
+            classify_sony_hid_device_path_w(&to_w(r"D:\GTA VI v1.0.2.1\Vodka\settings.ini")),
+            None
+        );
+    }
+
+    #[test]
+    fn mask_sony_hid_report_neutralizes_dpad_up_without_zero_hat_bug_and_preserves_bt_crc() {
+        // 1. DualSense USB (0x01, 64B): D-Up (0) + Cross (0x20) + Triangle (0x80), L1 (0x01) + Start (0x20), L2=200
+        let mut ds_usb = [0u8; 64];
+        ds_usb[0] = 0x01;
+        ds_usb[1] = 200; // LX
+        ds_usb[5] = 200; // L2
+        ds_usb[8] = 0 | 0x20 | 0x80; // D-Up + Cross + Triangle
+        ds_usb[9] = 0x01 | 0x20; // L1 + Options
+        ds_usb[10] = 0x02; // Touchpad
+        assert!(mask_sony_hid_report_in_place(&mut ds_usb, true, 0x330F));
+        assert_eq!(ds_usb[8] & 0x0F, 0x08, "neutral hat MUST be 0x08, never 0 (D-Up)");
+        let parsed = parse_dualsense_report(&ds_usb).expect("dualsense usb after mask");
+        assert_eq!(parsed.buttons, PAD_Y | PAD_START | PAD_LT | PAD_TOUCHPAD);
+        assert_eq!(parsed.lt, 200);
+        assert!(parsed.lx > 0.5);
+
+        // 2. DualSense BT (0x31, 78B) with valid CRC32: D-Up + Right (1) + Square (0x10) + Circle (0x40), R1 (0x02)
+        let mut ds_bt = [0u8; 78];
+        ds_bt[0] = 0x31;
+        ds_bt[9] = 1 | 0x10 | 0x40;
+        ds_bt[10] = 0x02;
+        ds_bt[11] = 0x04; // Mute
+        let orig_crc = sony_bt_input_crc32(&ds_bt[..74]).to_le_bytes();
+        ds_bt[74..78].copy_from_slice(&orig_crc);
+        assert!(mask_sony_hid_report_in_place(&mut ds_bt, true, 0x330F));
+        assert_eq!(ds_bt[9] & 0x0F, 0x08);
+        assert_eq!(
+            u32::from_le_bytes([ds_bt[74], ds_bt[75], ds_bt[76], ds_bt[77]]),
+            sony_bt_input_crc32(&ds_bt[..74]),
+            "BT CRC32 must stay valid after masking"
+        );
+        let parsed_bt = parse_dualsense_report(&ds_bt).expect("dualsense bt after mask");
+        assert_eq!(parsed_bt.buttons, PAD_X | PAD_MUTE);
+
+        // 3. DS4 USB (0x01, 64B): capture mode (0xFFFF) clears everything including Touchpad.
+        let mut ds4_usb = [0u8; 64];
+        ds4_usb[0] = 0x01;
+        ds4_usb[5] = 0 | 0x10 | 0x20 | 0x40 | 0x80;
+        ds4_usb[6] = 0x01 | 0x02 | 0x10 | 0x20 | 0x40 | 0x80;
+        ds4_usb[7] = 0x03; // PS + Touchpad
+        assert!(mask_sony_hid_report_in_place(&mut ds4_usb, false, 0xFFFF));
+        assert_eq!(ds4_usb[5] & 0x0F, 0x08);
+        let parsed_ds4 = parse_ds4_report(&ds4_usb).expect("ds4 usb after full mask");
+        assert_eq!(parsed_ds4.buttons, 0);
+
+        // 4. DS4 BT (0x11, 78B) with valid CRC32: D-Up (0) + Cross (0x20) + Triangle (0x80), L1 (0x01)
+        let mut ds4_bt = [0u8; 78];
+        ds4_bt[0] = 0x11;
+        ds4_bt[7] = 0 | 0x20 | 0x80;
+        ds4_bt[8] = 0x01;
+        let orig_ds4_crc = sony_bt_input_crc32(&ds4_bt[..74]).to_le_bytes();
+        ds4_bt[74..78].copy_from_slice(&orig_ds4_crc);
+        assert!(mask_sony_hid_report_in_place(&mut ds4_bt, false, 0x330F));
+        assert_eq!(ds4_bt[7] & 0x0F, 0x08);
+        assert_eq!(
+            u32::from_le_bytes([ds4_bt[74], ds4_bt[75], ds4_bt[76], ds4_bt[77]]),
+            sony_bt_input_crc32(&ds4_bt[..74]),
+            "DS4 BT CRC32 must stay valid after masking"
+        );
+        let parsed_ds4_bt = parse_ds4_report(&ds4_bt).expect("ds4 bt after mask");
+        assert_eq!(parsed_ds4_bt.buttons, PAD_Y);
+
+        // 5. Diagonal D-Up+D-Right when only D-Up is masked should become D-Right (2).
+        let mut diag = [0u8; 64];
+        diag[0] = 0x01;
+        diag[8] = 1; // D-Up | D-Right
+        assert!(mask_sony_hid_report_in_place(&mut diag, true, 0x0001));
+        assert_eq!(diag[8] & 0x0F, 2);
     }
 }

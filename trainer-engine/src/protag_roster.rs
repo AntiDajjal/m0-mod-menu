@@ -1,5 +1,6 @@
 //! Story character roster for Built-In Protagonist Swap (adapted from Protagonist Swap Mod
-//! alpha 2.0, GPL-3.0-or-later; model keys from Menyoo DX12 3.1.0's MIT `names.json`: `cs_*`).
+//! alpha 2.0, GPL-3.0-or-later; model keys from Menyoo DX12 3.1.0's MIT `names.json`: `cs_*`,
+//! plus selected ambient female `a_f_*` pools indexed by MurmurHash3_x64_128 `h1`).
 //!
 //! Each entry is `(id, display_name, hash64, kind)` where `kind` is:
 //! - `b'f'` female character
@@ -34,6 +35,7 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("bar_aviator4", "Bar Aviator4", 0xcde8_de02_c10f_3125, b'?'),
     ("bar_dancer", "Bar Dancer", 0x7591_e369_2bc9_a4f6, b'?'),
     ("beau_carson", "Beau", 0x4cbc_efed_00b8_e852, b'm'),
+    ("af_beachpop_swim", "Beach Pop Swim (F)", 0xe81f_045c_ee87_19b0, b'f'),
     ("beefslap", "Beefslap", 0xa104_9361_f5e5_884c, b'?'),
     ("beelzebub", "Beelzebub", 0x9cba_6e69_c550_0518, b'?'),
     ("benicio_banda", "Benicio", 0x9a81_fc51_9733_4865, b'm'),
@@ -89,6 +91,7 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("dardan", "Dardan", 0xf865_25c8_b70a_3672, b'm'),
     ("darianna", "Darianna", 0xdb5b_5948_a15d_ecea, b'f'),
     ("dave", "Dave", 0xda51_d9d7_6a9c_8cb1, b'm'),
+    ("af_daywear_elegant", "Daywear Elegant (F)", 0x1402_5792_e77e_3cf0, b'f'),
     ("dealergoon_joe", "Dealergoon Joe", 0x16ef_8d8f_bb7f_364e, b'm'),
     ("dealergoon_milton", "Dealergoon Milton", 0x9f1e_a99d_7003_7edb, b'm'),
     ("debora", "Debora", 0xe0dc_02f7_0672_b1b0, b'f'),
@@ -153,6 +156,7 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("hank", "Hank", 0x9011_e026_190e_714d, b'm'),
     ("hector_bookie", "Hector Bookie", 0x7993_f6d0_7473_025a, b'm'),
     ("herbert_watson", "Herbert Watson", 0xc5d1_fa60_ff5a_277f, b'm'),
+    ("af_hipster_swim", "Hipster Tourist Swim (F)", 0x89e2_dcbe_8c0d_adb4, b'f'),
     ("hitman", "Hitman", 0x1360_ae27_7e10_5942, b'?'),
     ("homeowner", "Homeowner", 0x5ebd_679a_8f55_9a8b, b'?'),
     ("hotel_bartender", "Hotel Bartender", 0xee5d_d294_d292_8521, b'?'),
@@ -201,6 +205,8 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("liquid_wilson", "Liquid Wilson", 0xefcf_d42b_948e_15c3, b'?'),
     ("little_sal", "Little Sal", 0x78b2_0460_5ba1_3d15, b'm'),
     ("liz_jackson", "Liz Jackson", 0x4cb4_5e27_5795_d02a, b'f'),
+    ("af_local_nightlife_sexy", "Local Nightlife Sexy (F)", 0x8050_969b_eb47_098f, b'f'),
+    ("af_local_swim_high", "Local Swim High (F)", 0x21b7_0666_a251_1c22, b'f'),
     ("lorena_caminos", "Lorena", 0xfa19_0cf1_8324_a6f2, b'f'),
     ("lori", "Lori", 0x02df_496e_0482_eb58, b'f'),
     ("lucia_dad", "Lucia Dad", 0x62c9_fb89_039f_1429, b'm'),
@@ -233,6 +239,7 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("nancy_buchanan", "Nancy", 0x833a_37c2_8af1_c140, b'f'),
     ("nate_bozer", "Nate", 0x51bb_15fe_7648_13b4, b'm'),
     ("nicole", "Nicole", 0x2d01_873c_887f_0976, b'f'),
+    ("af_nightlife_sexy", "Nightlife Sexy (F)", 0x42f8_be65_6d5b_90ea, b'f'),
     ("noah", "Noah", 0xdc81_117a_4231_93d2, b'm'),
     ("nolan_crockett", "Nolan Crockett", 0x08e0_a12e_ad79_ff7f, b'm'),
     ("omar_dawoud", "Omar", 0x8137_9303_f4ec_add1, b'm'),
@@ -302,6 +309,8 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("theo", "Theo", 0x693d_0f61_2e97_a026, b'm'),
     ("thiago", "Thiago", 0xf912_fe88_a463_c443, b'm'),
     ("todd_bancroft", "Todd Bancroft", 0x44b2_f41f_ddb4_734b, b'm'),
+    ("af_tourist_sexy", "Tourist Sexy (F)", 0x8cfe_eb08_0b4b_d49e, b'f'),
+    ("af_tourist_swim_high", "Tourist Swim High (F)", 0xac4b_af73_c30f_4990, b'f'),
     ("tub_drummer", "Tub Drummer", 0x5d4c_c92c_ff53_0693, b'?'),
     ("tyler", "Tyler", 0xe105_5876_7ec5_39c2, b'm'),
     ("tyrone_havenall", "Tyrone Havenall", 0x5cfa_fd8a_f430_7f63, b'm'),
@@ -315,14 +324,65 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("wade_howard", "Wade", 0xfe7a_811a_27ea_69a5, b'm'),
     ("watchdealer", "Watchdealer", 0xe06f_4c6c_886b_aa9c, b'?'),
     ("wax", "Wax", 0x91c0_22b6_a00a_af95, b'?'),
+    ("af_wealthy_mansion", "Wealthy Mansion Casual (F)", 0x26c0_9d3d_be73_2a9c, b'f'),
     ("wesley_simmons", "Wesley Simmons", 0xa4c5_6bec_8826_3a0f, b'm'),
     ("wyman", "Wyman", 0x7659_6606_902d_a9b0, b'm'),
     ("y_valet_svr", "Y Valet Svr", 0x4578_6d24_edab_10d3, b'?'),
+    ("af_yacht_club", "Yacht Club (F)", 0xf445_6969_78a9_71d6, b'f'),
     ("yago_jimenez", "Yago", 0x62f4_988d_c9e3_215f, b'm'),
     ("yasmani_cabrera", "Yasmani Cabrera", 0x473b_27cb_8914_44ac, b'm'),
+    ("af_yoga_sport", "Yoga Sport (F)", 0x2018_23ea_d37c_aaba, b'f'),
     ("yolanda", "Yolanda", 0x1099_8cca_d8ec_aa4c, b'f'),
     ("yvonne", "Yvonne", 0xc4ea_666d_0ed2_4750, b'f'),
     ("zach", "Zach", 0x045a_c109_d956_7a91, b'm'),
     ("zaria_luckett", "Zaria", 0x8382_622e_1338_4057, b'f'),
     ("zeek", "Zeek", 0xe83f_8530_3d56_c1d2, b'm'),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::ALL;
+    use std::collections::HashSet;
+
+    #[test]
+    fn female_story_and_ambient_pools_present_with_unique_ids() {
+        let mut seen_ids = HashSet::new();
+        for &(id, _, _, _) in ALL {
+            assert!(seen_ids.insert(id), "duplicate roster id: {id}");
+        }
+
+        let expected_female_hashes: &[(&str, u64)] = &[
+            // Named story characters (cs_*)
+            ("cs_mandy", 0x9546_0bfd_b390_7738),
+            ("cs_valentina", 0x93c2_cf38_3849_8dd7),
+            ("cs_vicki", 0x6307_3d1e_e4a0_783a),
+            ("cs_andrea", 0xe964_8a99_e287_0f62),
+            ("cs_kat", 0xc109_b0fc_fa93_4ae2),
+            ("cs_lori_heder", 0x02df_496e_0482_eb58),
+            ("cs_vanessa", 0xa1cb_1f3b_6345_36da),
+            ("cs_evelyn_andrews", 0x0f44_9c92_0c32_c876),
+            ("cs_cecilia_richardson", 0x2fe6_4dea_52dc_13eb),
+            ("cs_pricilla_pace", 0x60c2_ed33_168c_a0ab),
+            // Ambient female ped pools (a_f_*)
+            ("a_f_x_aa_beachpop_swim_mixed_mid_00", 0xe81f_045c_ee87_19b0),
+            ("a_f_x_aa_daywearelegant_mixed_mixed_high_00", 0x1402_5792_e77e_3cf0),
+            ("a_f_y_aa_touristhipster_swim_mixed_mid_00", 0x89e2_dcbe_8c0d_adb4),
+            ("a_f_y_aa_localnightlife_sexy_mixed_mid_00", 0x8050_969b_eb47_098f),
+            ("a_f_x_aa_local_swim_mixed_high_00", 0x21b7_0666_a251_1c22),
+            ("a_f_y_aa_nightlife_sexy_mixed_mid_00", 0x42f8_be65_6d5b_90ea),
+            ("a_f_y_aa_tourist_sexy_mixed_mid_00", 0x8cfe_eb08_0b4b_d49e),
+            ("a_f_x_aa_tourist_swim_mixed_high_00", 0xac4b_af73_c30f_4990),
+            ("a_f_x_aa_wealthymansion_casual_mixed_mid_00", 0x26c0_9d3d_be73_2a9c),
+            ("a_f_x_aa_yachtwear_mixed_mixed_mid_00", 0xf445_6969_78a9_71d6),
+            ("a_f_x_aa_yoga_sport_mixed_mid_00", 0x2018_23ea_d37c_aaba),
+        ];
+
+        for &(model, hash) in expected_female_hashes {
+            let entry = ALL
+                .iter()
+                .find(|&&(_, _, h, _)| h == hash)
+                .unwrap_or_else(|| panic!("missing female ped {model} (0x{hash:016x})"));
+            assert_eq!(entry.3, b'f', "{model} should have kind b'f'");
+        }
+    }
+}

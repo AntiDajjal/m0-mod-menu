@@ -31,6 +31,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesX4k => "Maks RT Series X — 4K",
             PresetChoice::MaxRtSeriesS4k => "Maks RT Series S — 4K",
             PresetChoice::MaxVisualsRt => "Üst Düzey Görsel (Ultra RT 4K)",
+            PresetChoice::Ps5ProQuality => "PS5 Pro Kalite (12 GB+ RT)",
             PresetChoice::LowVramSafe => "Düşük VRAM Güvenli (8-12G)",
             PresetChoice::Dlss5Neural => "DLSS 5 Neural (F10 FG Yok)",
             PresetChoice::StockClean => "Stok Temiz (A/B Kıyasla)",
@@ -45,6 +46,7 @@ pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesX4k => "满光追 Series X — 4K",
             PresetChoice::MaxRtSeriesS4k => "满光追 Series S — 4K",
             PresetChoice::MaxVisualsRt => "顶级画质 (Ultra RT 4K)",
+            PresetChoice::Ps5ProQuality => "PS5 Pro 质量模式 (12 GB+ 光追)",
             PresetChoice::LowVramSafe => "低显存安全模式 (8-12GB)",
             PresetChoice::Dlss5Neural => "DLSS 5 神经网络 (无 F10 FG)",
             PresetChoice::StockClean => "纯净原版 (A/B 对比)",
@@ -66,6 +68,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X Maks RT + 4x FG (RTX 4090 / 5090 / 24-32G)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S Maks RT + 3x FG (Akıcı 4K RT)",
             PresetChoice::MaxVisualsRt => "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Otomatik Gündüz/Gece • 3x FG",
+            PresetChoice::Ps5ProQuality => "PS5 Pro RT eşdeğeri • Tam doku • Yüksek LOD/Hacimsel • 12 GB+ VRAM önerilir",
             PresetChoice::LowVramSafe => "8-12 GB kartlar için güvenli — Series S + 1080p + 2x FG",
             PresetChoice::Dlss5Neural => "NVIDIA DLSS 5 NeuralScreen — F10 FG, Reflex 2 ve ek ayarlar kapalı",
             PresetChoice::StockClean => "Tüm M0 iyileştirmelerini kapatır, saf Larp ile kıyaslar",
@@ -80,6 +83,7 @@ pub fn preset_summary(lang: Language, preset: PresetChoice) -> &'static str {
             PresetChoice::MaxRtSeriesX4k => "4K 2160p Series X 满光追 + 4x 帧生成 (RTX 4090 / 5090)",
             PresetChoice::MaxRtSeriesS4k => "4K 2160p Series S 满光追 + 3x 帧生成 (流畅 4K 光追)",
             PresetChoice::MaxVisualsRt => "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 日夜自动视觉 • 3x FG",
+            PresetChoice::Ps5ProQuality => "PS5 Pro 光追对标 • 满精度纹理 • 高 LOD/体积雾 • 推荐 12 GB+ 显存",
             PresetChoice::LowVramSafe => "8-12GB 显存安全档 — Series S + 1080p + 2x 帧生成",
             PresetChoice::Dlss5Neural => "NVIDIA 专属 DLSS 5 神经网络超清 — 自动关闭 F10 帧生成与冲突调优",
             PresetChoice::StockClean => "关闭全部 M0 加速开关，方便与原版 Larp 帧数对比",
@@ -112,6 +116,9 @@ pub fn preset_name_for_hw(
             (PresetChoice::MaxRtSeriesS4k, 1440) => "Maks RT Series S — 1440p",
             (PresetChoice::MaxVisualsRt, 1080) => "Üst Düzey Görsel (Ultra RT 1080p)",
             (PresetChoice::MaxVisualsRt, 1440) => "Üst Düzey Görsel (Ultra RT 1440p)",
+            (PresetChoice::Ps5ProQuality, 1080) => "PS5 Pro Kalite (1080p RT)",
+            (PresetChoice::Ps5ProQuality, 1440) => "PS5 Pro Kalite (1440p RT)",
+            (PresetChoice::Ps5ProQuality, _) => "PS5 Pro Kalite (4K RT)",
             _ => preset_name(lang, preset),
         },
         Language::Chinese => match (preset, res) {
@@ -130,6 +137,9 @@ pub fn preset_name_for_hw(
             (PresetChoice::MaxRtSeriesS4k, 1440) => "满光追 Series S — 2K",
             (PresetChoice::MaxVisualsRt, 1080) => "顶级画质 (Ultra RT 1080p)",
             (PresetChoice::MaxVisualsRt, 1440) => "顶级画质 (Ultra RT 1440p)",
+            (PresetChoice::Ps5ProQuality, 1080) => "PS5 Pro 质量模式 (1080p 光追)",
+            (PresetChoice::Ps5ProQuality, 1440) => "PS5 Pro 质量模式 (1440p 光追)",
+            (PresetChoice::Ps5ProQuality, _) => "PS5 Pro 质量模式 (4K 光追)",
             _ => preset_name(lang, preset),
         },
     }
@@ -166,6 +176,15 @@ pub fn preset_summary_for_hw(
             (PresetChoice::MaxVisualsRt, 1440) => {
                 "Ultra GI ve Yansıma • Ray Recon • Mip -0.5 • Otomatik Gündüz/Gece • 2x FG"
             }
+            (PresetChoice::Ps5ProQuality, 1080) => {
+                "PS5 Pro RT eşdeğeri • Tam doku • Net AA • 2x FG (12 GB+ önerilir)"
+            }
+            (PresetChoice::Ps5ProQuality, 1440) => {
+                "PS5 Pro RT eşdeğeri • Tam doku • Yüksek LOD/Hacimsel • 2x FG (12 GB+ önerilir)"
+            }
+            (PresetChoice::Ps5ProQuality, _) => {
+                "PS5 Pro RT eşdeğeri • Tam doku • Yüksek LOD/Hacimsel • 3x FG (12 GB+ önerilir)"
+            }
             _ => preset_summary(lang, preset),
         },
         Language::Chinese => match (preset, res) {
@@ -189,6 +208,15 @@ pub fn preset_summary_for_hw(
             }
             (PresetChoice::MaxVisualsRt, 1440) => {
                 "极致画质 — Ultra 全局光照/反射 • Mip -0.5 • 日夜自动视觉 • 2x FG"
+            }
+            (PresetChoice::Ps5ProQuality, 1080) => {
+                "PS5 Pro 光追对标 • 满精度纹理 • 清晰抗锯齿 • 2x FG (推荐 12 GB+)"
+            }
+            (PresetChoice::Ps5ProQuality, 1440) => {
+                "PS5 Pro 光追对标 • 满精度纹理 • 高 LOD/体积雾 • 2x FG (推荐 12 GB+)"
+            }
+            (PresetChoice::Ps5ProQuality, _) => {
+                "PS5 Pro 光追对标 • 满精度纹理 • 高 LOD/体积雾 • 3x FG (推荐 12 GB+)"
             }
             _ => preset_summary(lang, preset),
         },
@@ -388,6 +416,36 @@ fn tr_turkish(en: &'static str) -> &'static str {
         "Join Discord ↗" => "Discord'a Katıl ↗",
         "Issues & Requests" => "Hata & İstekler",
         "Activity Log" => "İşlem Kaydı",
+        "Live Bench" => "Canlı Test",
+        "LIVE GRAPHICS BENCHMARK" => "CANLI GRAFİK TESTİ",
+        "Auto-Optimizer (Restart-Free VODKA Settings)" => "Otomatik İyileştirici (Yeniden Başlatmasız VODKA)",
+        "Target Goal" => "Hedef Mod",
+        "Max Visual" => "Maks Görsel",
+        "Best Balanced" => "En İyi Denge",
+        "Sweep Depth" => "Tarama Derinliği",
+        "Quick" => "Hızlı",
+        "Thorough" => "Detaylı",
+        "1% Low Floor" => "1% Alt Sınır",
+        "VRAM Headroom" => "VRAM Payı",
+        "START LIVE BENCHMARK" => "CANLI TESTİ BAŞLAT",
+        "CANCEL & REVERT" => "İPTAL VE GERİ AL",
+        "APPLY WINNER" => "EN İYİYİ UYGULA",
+        "EXPORT REPORT" => "RAPORU DIŞA AKTAR",
+        "LIVE TELEMETRY" => "CANLI TELEMETRİ",
+        "BASELINE vs WINNER" => "BAŞLANGIÇ vs KAZANAN",
+        "Avg FPS" => "Ort FPS",
+        "1% Low" => "1% Alt",
+        "p99 ms" => "p99 ms",
+        "VRAM" => "VRAM",
+        "Hitches" => "Takılma",
+        "Visual" => "Görsel",
+        "Ready — launch VODKA or attach to running vodka.exe" => "Hazır — VODKA başlatın veya çalışan vodka.exe'ye bağlanın",
+        "No changes applied yet" => "Henüz değişiklik uygulanmadı",
+        "PS5 PRO" => "PS5 PRO",
+        "12 GB+ VRAM recommended" => "12 GB+ VRAM önerilir",
+        "Close launcher automatically when game starts" => "Oyun başladığında başlatıcıyı otomatik kapat",
+        "Exits the launcher once the game runs (0 MB RAM / 0% CPU overhead)." => "Oyun açıldıktan sonra başlatıcıdan çıkar (0 MB RAM / %0 CPU yükü).",
+        "Safe Launch (No FG/RT)" => "Güvenli Başlat (FG/RT Yok)",
 
         // Dashboard — Hero & Hardware Bento Row
         "Boost. Optimize. Perform." => "Hızlandır. Optimize Et. Performans.",
@@ -817,6 +875,36 @@ fn tr_chinese(en: &'static str) -> &'static str {
         "Join Discord ↗" => "加入 Discord ↗",
         "Issues & Requests" => "问题反馈与定制需求",
         "Activity Log" => "运行日志",
+        "Live Bench" => "实时基准",
+        "PS5 PRO" => "PS5 PRO",
+        "12 GB+ VRAM recommended" => "推荐 12 GB+ 显存",
+        "Close launcher automatically when game starts" => "游戏启动后自动关闭启动器",
+        "Exits the launcher once the game runs (0 MB RAM / 0% CPU overhead)." => "游戏运行后退出启动器 (0 MB 内存 / 0% CPU 占用)。",
+        "Safe Launch (No FG/RT)" => "安全启动 (关闭 FG/RT)",
+        "LIVE GRAPHICS BENCHMARK" => "实时画质基准测试",
+        "Auto-Optimizer (Restart-Free VODKA Settings)" => "自动调优 (VODKA 免重启实时设置)",
+        "Target Goal" => "优化目标",
+        "Max Visual" => "极致画质",
+        "Best Balanced" => "最佳均衡",
+        "Sweep Depth" => "扫描深度",
+        "Quick" => "快速",
+        "Thorough" => "深度",
+        "1% Low Floor" => "1% 低帧下限",
+        "VRAM Headroom" => "显存余量",
+        "START LIVE BENCHMARK" => "开始实时测试",
+        "CANCEL & REVERT" => "取消并回滚",
+        "APPLY WINNER" => "应用最佳配置",
+        "EXPORT REPORT" => "导出报告",
+        "LIVE TELEMETRY" => "实时遥测",
+        "BASELINE vs WINNER" => "基线 vs 最佳",
+        "Avg FPS" => "平均帧率",
+        "1% Low" => "1% 低帧",
+        "p99 ms" => "p99 毫秒",
+        "VRAM" => "显存占用",
+        "Hitches" => "卡顿次数",
+        "Visual" => "画质分",
+        "Ready — launch VODKA or attach to running vodka.exe" => "就绪 — 启动 VODKA 或附加到运行中的 vodka.exe",
+        "No changes applied yet" => "尚未应用任何更改",
 
         // Dashboard — Hero & Hardware Bento Row
         "Boost. Optimize. Perform." => "极速增效 · 智能调优 · 巅峰性能",
@@ -1246,6 +1334,34 @@ mod tests {
             "UPDATE REQ",
             "↑ Update FSR 4.1.2",
             "↑ Update AMDNR",
+            "Live Bench",
+            "LIVE GRAPHICS BENCHMARK",
+            "Auto-Optimizer (Restart-Free VODKA Settings)",
+            "Target Goal",
+            "Max FPS",
+            "Max Visual",
+            "Best Balanced",
+            "Sweep Depth",
+            "Quick",
+            "Thorough",
+            "1% Low Floor",
+            "VRAM Headroom",
+            "START LIVE BENCHMARK",
+            "CANCEL & REVERT",
+            "APPLY WINNER",
+            "EXPORT REPORT",
+            "LIVE TELEMETRY",
+            "BASELINE vs WINNER",
+            "Avg FPS",
+            "1% Low",
+            "Hitches",
+            "Visual",
+            "Ready — launch VODKA or attach to running vodka.exe",
+            "No changes applied yet",
+            "12 GB+ VRAM recommended",
+            "Close launcher automatically when game starts",
+            "Exits the launcher once the game runs (0 MB RAM / 0% CPU overhead).",
+            "Safe Launch (No FG/RT)",
         ] {
             assert_eq!(tr(Language::English, key), key);
             assert_ne!(

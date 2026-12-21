@@ -100,6 +100,7 @@ pub enum NavTab {
     Standalone = 2,
     Keybinds = 3,
     Settings = 4,
+    Benchmark = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +149,20 @@ pub enum HitId {
     NavStandalone,
     NavKeybinds,
     NavSettings,
+    NavBenchmark,
+    BenchTargetMaxFps,
+    BenchTargetMaxVisual,
+    BenchTargetBalanced,
+    BenchDepthQuick,
+    BenchDepthThorough,
+    BenchFpsFloorPrev,
+    BenchFpsFloorNext,
+    BenchVramHeadroomPrev,
+    BenchVramHeadroomNext,
+    BtnBenchStart,
+    BtnBenchCancel,
+    BtnBenchApplyWinner,
+    BtnBenchExportReport,
     PresetCard(ops::PresetChoice),
     BtnJoinDiscord,
     BtnSupportCreator,
@@ -194,7 +209,9 @@ pub enum HitId {
     ToggleModMenuOnly,
     ToggleAutoUpdate,
     ToggleAutoInstall,
+    ToggleCloseOnPlay,
     TogglePurge,
+    BtnSafeLaunch,
     BtnDangerUninstall,
     ModalBackdrop,
     ModalCancelUninstall,
@@ -278,6 +295,96 @@ impl DownloadTelemetry {
     }
 }
 
+pub const BENCH_FPS_FLOORS: &[f32] = &[30.0, 45.0, 60.0, 75.0, 90.0, 120.0];
+pub const BENCH_VRAM_HEADROOMS_MB: &[u32] = &[512, 768, 1024, 1536, 2048];
+
+#[derive(Clone, Debug)]
+pub struct BenchmarkUiState {
+    pub target: m0_mod_menu::live_bench::BenchTarget,
+    pub depth: m0_mod_menu::live_bench::SweepDepth,
+    pub target_fps_floor: f32,
+    pub vram_headroom_mb: u32,
+    pub running: bool,
+    pub phase_label: String,
+    pub trial_idx: u32,
+    pub trial_total: u32,
+    pub active_label: String,
+    pub active_diff: String,
+    pub live_metrics: m0_mod_menu::live_bench::TrialMetrics,
+    pub baseline: Option<m0_mod_menu::live_bench::TrialRecord>,
+    pub best_so_far: Option<m0_mod_menu::live_bench::TrialRecord>,
+    pub last_report: Option<m0_mod_menu::live_bench::BenchmarkReport>,
+    pub last_export_path: Option<String>,
+    pub status_note: String,
+    pub status_is_err: bool,
+    pub progress_t: f32,
+}
+
+impl Default for BenchmarkUiState {
+    fn default() -> Self {
+        Self {
+            target: m0_mod_menu::live_bench::BenchTarget::BestBalanced,
+            depth: m0_mod_menu::live_bench::SweepDepth::Quick,
+            target_fps_floor: 60.0,
+            vram_headroom_mb: 768,
+            running: false,
+            phase_label: String::new(),
+            trial_idx: 0,
+            trial_total: 0,
+            active_label: String::new(),
+            active_diff: String::new(),
+            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
+            baseline: None,
+            best_so_far: None,
+            last_report: None,
+            last_export_path: None,
+            status_note: "Ready — launch VODKA or attach to running vodka.exe".into(),
+            status_is_err: false,
+            progress_t: 0.0,
+        }
+    }
+}
+
+impl BenchmarkUiState {
+    pub fn progress_fraction(&self) -> f32 {
+        if self.trial_total == 0 {
+            if self.last_report.is_some() { 1.0 } else { 0.0 }
+        } else {
+            (self.trial_idx as f32 / self.trial_total as f32).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn to_bench_config(&self) -> m0_mod_menu::live_bench::BenchConfig {
+        m0_mod_menu::live_bench::BenchConfig {
+            target: self.target,
+            depth: self.depth,
+            target_fps_floor: self.target_fps_floor,
+            vram_headroom_mb: self.vram_headroom_mb,
+            warmup_ms: self.depth.warmup_ms(),
+            sample_ms: self.depth.sample_ms(),
+            ..Default::default()
+        }
+    }
+
+    pub fn step_fps_floor(&mut self, dir: i32) {
+        let idx = BENCH_FPS_FLOORS
+            .iter()
+            .position(|&v| (v - self.target_fps_floor).abs() < 0.5)
+            .unwrap_or(2);
+        let next = (idx as i32 + dir).clamp(0, BENCH_FPS_FLOORS.len() as i32 - 1) as usize;
+        self.target_fps_floor = BENCH_FPS_FLOORS[next];
+    }
+
+    pub fn step_vram_headroom(&mut self, dir: i32) {
+        let idx = BENCH_VRAM_HEADROOMS_MB
+            .iter()
+            .position(|&v| v == self.vram_headroom_mb)
+            .unwrap_or(1);
+        let next = (idx as i32 + dir).clamp(0, BENCH_VRAM_HEADROOMS_MB.len() as i32 - 1) as usize;
+        self.vram_headroom_mb = BENCH_VRAM_HEADROOMS_MB[next];
+    }
+}
+
 pub struct LauncherState {
     /// Active desktop binary edition (`LarpSetup`, `VodkaBooster`, or `TrainerOnly`).
     pub edition: AppEdition,
@@ -319,6 +426,8 @@ pub struct LauncherState {
     pub mod_menu_only: bool,
     pub language: Language,
     pub theme: LauncherTheme,
+    pub close_on_play: bool,
+    pub recent_crash_note: Option<String>,
     pub purge_on_uninstall: bool,
     pub keys_dirty: bool,
     pub selected_preset: ops::PresetChoice,
@@ -332,6 +441,7 @@ pub struct LauncherState {
     pub self_update_tag: String,
     pub post_update_from: Option<String>,
     pub download: DownloadTelemetry,
+    pub bench: BenchmarkUiState,
     pub log_drawer_open: bool,
     pub log_unread_error: bool,
     pub log_scroll: usize,
@@ -357,6 +467,7 @@ pub struct LauncherState {
     pub toggle_upd_t: f32,
     pub toggle_auto_inst_t: f32,
     pub toggle_mod_only_t: f32,
+    pub toggle_close_play_t: f32,
     pub toggle_purge_t: f32,
     pub toggle_auto_inj_t: f32,
     pub toggle_all_procs_t: f32,
@@ -605,6 +716,8 @@ impl LauncherState {
             mod_menu_only: initial_hk.mod_menu_only,
             language: initial_hk.language,
             theme: ops::load_saved_launcher_theme().unwrap_or(LauncherTheme::CyberViolet),
+            close_on_play: ops::load_saved_close_on_play(),
+            recent_crash_note: None,
             purge_on_uninstall: false,
             keys_dirty: false,
             selected_preset: initial_preset,
@@ -616,6 +729,7 @@ impl LauncherState {
             self_update_tag: String::new(),
             post_update_from: None,
             download: DownloadTelemetry::default(),
+            bench: BenchmarkUiState::default(),
             log_drawer_open: false,
             log_unread_error: false,
             log_scroll: 0,
@@ -636,6 +750,7 @@ impl LauncherState {
             toggle_upd_t: if initial_hk.auto_check_updates { 1.0 } else { 0.0 },
             toggle_auto_inst_t: if initial_hk.auto_install_updates { 1.0 } else { 0.0 },
             toggle_mod_only_t: if initial_hk.mod_menu_only { 1.0 } else { 0.0 },
+            toggle_close_play_t: if ops::load_saved_close_on_play() { 1.0 } else { 0.0 },
             toggle_purge_t: 0.0,
             toggle_auto_inj_t: 0.0,
             toggle_all_procs_t: 0.0,
@@ -644,6 +759,13 @@ impl LauncherState {
             last_tick: Instant::now(),
             hit_rects: Vec::with_capacity(32),
         };
+        st.recent_crash_note = st
+            .last_loaded_dir
+            .as_deref()
+            .and_then(|d| ops::detect_recent_crash_log(d, st.is_vodka(), st.is_bogdy()));
+        if let Some(ref note) = st.recent_crash_note {
+            st.push_log(LogSeverity::Warn, note.clone());
+        }
         st.push_log(
             LogSeverity::Info,
             format!(
@@ -721,7 +843,7 @@ impl LauncherState {
     pub fn nav_slot_target(&self) -> f32 {
         if self.is_standalone_only() {
             match self.active_tab {
-                NavTab::Standalone | NavTab::Dashboard | NavTab::Presets => 0.0,
+                NavTab::Standalone | NavTab::Dashboard | NavTab::Presets | NavTab::Benchmark => 0.0,
                 NavTab::Keybinds => 1.0,
                 NavTab::Settings => 2.0,
             }
@@ -864,6 +986,13 @@ impl LauncherState {
         }
         self.toggle_mod_only_t = next_mo;
 
+        let t_cp = if self.close_on_play { 1.0 } else { 0.0 };
+        let next_cp = damp(self.toggle_close_play_t, t_cp, 20.0, dt);
+        if (next_cp - self.toggle_close_play_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.toggle_close_play_t = next_cp;
+
         let t_purge = if self.purge_on_uninstall { 1.0 } else { 0.0 };
         let next_purge = damp(self.toggle_purge_t, t_purge, 20.0, dt);
         if (next_purge - self.toggle_purge_t).abs() > 1e-4 {
@@ -892,7 +1021,14 @@ impl LauncherState {
         }
         self.dl_progress_t = next_dl;
 
-        if self.capturing_slot != 0 || self.download.active {
+        let t_bench = self.bench.progress_fraction();
+        let next_bench = damp(self.bench.progress_t, t_bench, 12.0, dt);
+        if (next_bench - self.bench.progress_t).abs() > 1e-4 {
+            moved = true;
+        }
+        self.bench.progress_t = next_bench;
+
+        if self.capturing_slot != 0 || self.download.active || self.bench.running {
             moved = true;
         }
         if let Some(until) = self.copied_log_until
@@ -918,6 +1054,7 @@ impl LauncherState {
             || (self.toggle_auto_inst_t - if self.auto_install_updates { 1.0 } else { 0.0 }).abs()
                 > 0.002
             || (self.toggle_mod_only_t - if self.mod_menu_only { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.toggle_close_play_t - if self.close_on_play { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_purge_t - if self.purge_on_uninstall { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_auto_inj_t - if self.auto_inject_standalone { 1.0 } else { 0.0 }).abs()
                 > 0.002
@@ -925,6 +1062,8 @@ impl LauncherState {
             || self.capturing_slot != 0
             || self.active_tab == NavTab::Keybinds
             || self.download.active
+            || self.bench.running
+            || (self.bench.progress_t - self.bench.progress_fraction()).abs() > 0.002
             || self.copied_log_until.is_some()
             || self.status_banner.is_some()
     }
