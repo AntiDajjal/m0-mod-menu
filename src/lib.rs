@@ -17,7 +17,6 @@ pub mod hdr_ctl;
 pub mod i18n;
 mod i18n_zh;
 pub mod injector;
-pub mod live_bench;
 pub mod menu;
 pub mod neural_engine;
 pub mod render;
@@ -80,9 +79,11 @@ static PENDING_MOUSE_PAN_MAG: AtomicU32 = AtomicU32::new(0);
 static OPEN_VK_MIRROR: AtomicU32 = AtomicU32::new(0x2D);
 static TRAINER_VK_MIRROR: AtomicU32 = AtomicU32::new(0x73);
 static WAYPOINT_VK_MIRROR: AtomicU32 = AtomicU32::new(0x75);
+static DELIVER_VEH_VK_MIRROR: AtomicU32 = AtomicU32::new(0x00);
 static OPEN_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_OPEN_PAD);
 static TRAINER_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_TRAINER_PAD);
 static WAYPOINT_PAD_MIRROR: AtomicU32 = AtomicU32::new(gamepad::DEFAULT_WAYPOINT_PAD);
+static DELIVER_VEH_PAD_MIRROR: AtomicU32 = AtomicU32::new(0);
 static PAD_CAPTURE_SLOT_MIRROR: AtomicU8 = AtomicU8::new(0);
 static PAD_CAPTURE_HOLD_MIRROR: AtomicU32 = AtomicU32::new(0);
 static PAD_CONTROLLER_KIND_MIRROR: AtomicU8 = AtomicU8::new(0);
@@ -109,9 +110,11 @@ fn mono_ms() -> u64 {
 pub fn should_block_game_vk(vk: u32) -> bool {
     let mod_only = MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed);
     let wp = WAYPOINT_VK_MIRROR.load(Ordering::Relaxed);
+    let dv = DELIVER_VEH_VK_MIRROR.load(Ordering::Relaxed);
     if (!mod_only && vk == OPEN_VK_MIRROR.load(Ordering::Relaxed))
         || vk == TRAINER_VK_MIRROR.load(Ordering::Relaxed)
         || (wp != 0 && vk == wp)
+        || (dv != 0 && vk == dv)
     {
         return true;
     }
@@ -426,9 +429,11 @@ fn sync_mirrors(menu: &BoostMenuState) {
     OPEN_VK_MIRROR.store(menu.cfg.open_vk, Ordering::Relaxed);
     TRAINER_VK_MIRROR.store(menu.cfg.trainer_vk, Ordering::Relaxed);
     WAYPOINT_VK_MIRROR.store(menu.cfg.waypoint_vk, Ordering::Relaxed);
+    DELIVER_VEH_VK_MIRROR.store(menu.cfg.deliver_veh_vk, Ordering::Relaxed);
     OPEN_PAD_MIRROR.store(menu.cfg.open_pad, Ordering::Relaxed);
     TRAINER_PAD_MIRROR.store(menu.cfg.trainer_pad, Ordering::Relaxed);
     WAYPOINT_PAD_MIRROR.store(menu.cfg.waypoint_pad, Ordering::Relaxed);
+    DELIVER_VEH_PAD_MIRROR.store(menu.cfg.deliver_veh_pad, Ordering::Relaxed);
     FPS_CAP_MIRROR.store(if mod_only { 0 } else { menu.cfg.fps_cap }, Ordering::Relaxed);
     neural_engine::report_host_pacing_hints(
         menu.hw.display_hz,
@@ -903,6 +908,11 @@ pub fn waypoint_key_vk() -> u32 {
 }
 
 #[inline]
+pub fn deliver_veh_key_vk() -> u32 {
+    DELIVER_VEH_VK_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
 pub fn open_pad_mask() -> u32 {
     OPEN_PAD_MIRROR.load(Ordering::Relaxed)
 }
@@ -915,6 +925,11 @@ pub fn trainer_pad_mask() -> u32 {
 #[inline]
 pub fn waypoint_pad_mask() -> u32 {
     WAYPOINT_PAD_MIRROR.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn deliver_veh_pad_mask() -> u32 {
+    DELIVER_VEH_PAD_MIRROR.load(Ordering::Relaxed)
 }
 
 #[inline]
@@ -996,8 +1011,8 @@ pub fn on_canvas_mouse_click(cx: i32, cy: i32, is_right: bool) -> bool {
             rt.menu.switch_mode_tab(to_trainer);
             sync_mirrors(&rt.menu);
             (true, DeferredIo::None)
-        } else if !is_right && let Some(tab) = rt.menu.hit_test_dlss5_subtabs(cx, cy) {
-            rt.menu.set_dlss5_tab(tab);
+        } else if !is_right && let Some(tab) = rt.menu.hit_test_subtabs(cx, cy) {
+            rt.menu.set_active_subtab(tab);
             sync_mirrors(&rt.menu);
             (true, DeferredIo::None)
         } else if !is_right && rt.menu.hit_test_back_button(cx, cy) {
@@ -1270,9 +1285,6 @@ pub fn boot_overlay_runtime(gpu_info: Option<config::DxgiGpuInfo>) {
         neural_engine::arm_deferred_start(&cfg);
         governor::start(cfg);
         injector::spawn_nv_heap_probe(is_nv);
-        if injector::is_vodka_process() {
-            live_bench::start_ipc_server();
-        }
     }
     updater::spawn_background_check_and_auto_update(auto_check_upd, auto_install_upd);
     ensure_input_thread();
@@ -1348,7 +1360,6 @@ pub fn record_present_overlay(
 
 pub fn shutdown() {
     STOP_INPUT.store(true, Ordering::Release);
-    live_bench::stop_ipc_server();
     ada_mfg::disarm_temporal_midpoint_fix();
     veh_preview::shutdown();
     m0_trainer_engine::shutdown();
@@ -1681,9 +1692,11 @@ fn should_skip_nav_vk(
     waypoint_vk: u32,
     mod_menu_only: bool,
 ) -> bool {
+    let dv = deliver_veh_key_vk();
     (!mod_menu_only && vk == open_vk)
         || vk == trainer_vk
         || (waypoint_vk != 0 && vk == waypoint_vk)
+        || (dv != 0 && vk == dv)
 }
 
 /// Applies externally updated hotkeys / UI mode flags loaded from `M0Config.ini` without clobbering
@@ -1692,9 +1705,11 @@ fn sync_hotkeys_from_disk_cfg(menu: &mut BoostMenuState, disk: &config::BoostCon
     let keys_changed = menu.cfg.open_vk != disk.open_vk
         || menu.cfg.trainer_vk != disk.trainer_vk
         || menu.cfg.waypoint_vk != disk.waypoint_vk
+        || menu.cfg.deliver_veh_vk != disk.deliver_veh_vk
         || menu.cfg.open_pad != disk.open_pad
         || menu.cfg.trainer_pad != disk.trainer_pad
         || menu.cfg.waypoint_pad != disk.waypoint_pad
+        || menu.cfg.deliver_veh_pad != disk.deliver_veh_pad
         || menu.cfg.mod_menu_only != disk.mod_menu_only;
     let ui_changed = menu.cfg.language != disk.language
         || menu.cfg.theme != disk.theme
@@ -1708,9 +1723,11 @@ fn sync_hotkeys_from_disk_cfg(menu: &mut BoostMenuState, disk: &config::BoostCon
     menu.cfg.open_vk = disk.open_vk;
     menu.cfg.trainer_vk = disk.trainer_vk;
     menu.cfg.waypoint_vk = disk.waypoint_vk;
+    menu.cfg.deliver_veh_vk = disk.deliver_veh_vk;
     menu.cfg.open_pad = disk.open_pad;
     menu.cfg.trainer_pad = disk.trainer_pad;
     menu.cfg.waypoint_pad = disk.waypoint_pad;
+    menu.cfg.deliver_veh_pad = disk.deliver_veh_pad;
     menu.cfg.mod_menu_only = disk.mod_menu_only;
     menu.cfg.language = disk.language;
     menu.cfg.theme = disk.theme;
@@ -1779,6 +1796,10 @@ fn poll_live_m0_config_ini(
 }
 
 fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
+    apply_nav_vk_ex(menu, vk, true)
+}
+
+fn apply_nav_vk_ex(menu: &mut BoostMenuState, vk: u32, allow_tab_repeat: bool) -> DeferredIo {
     if vk == menu.cfg.open_vk {
         menu.toggle_open();
         return DeferredIo::None;
@@ -1792,6 +1813,11 @@ fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
         menu.push_toast(msg, ok);
         return DeferredIo::None;
     }
+    if menu.cfg.deliver_veh_vk != 0 && vk == menu.cfg.deliver_veh_vk {
+        let (msg, ok) = trainer_ui::trainer_quick_deliver_registered_veh();
+        menu.push_toast(msg, ok);
+        return DeferredIo::None;
+    }
     if !menu.open {
         return DeferredIo::None;
     }
@@ -1800,12 +1826,12 @@ fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
             menu.switch_mode_tab(!menu.submenu.is_trainer());
             DeferredIo::None
         }
-        0x51 | 0xDB if menu.has_dlss5_subtabs() => {
-            menu.cycle_dlss5_tab(-1);
+        0x51 | 0xDB if menu.has_subtabs() => {
+            menu.cycle_active_subtab(-1);
             DeferredIo::None
         }
-        0x45 | 0xDD if menu.has_dlss5_subtabs() => {
-            menu.cycle_dlss5_tab(1);
+        0x45 | 0xDD if menu.has_subtabs() => {
+            menu.cycle_active_subtab(1);
             DeferredIo::None
         }
         0x26 | 0x68 => {
@@ -1832,8 +1858,8 @@ fn apply_nav_vk(menu: &mut BoostMenuState, vk: u32) -> DeferredIo {
             menu.move_edge(true);
             DeferredIo::None
         }
-        0x25 | 0x64 => menu.activate(-1),
-        0x27 | 0x66 => menu.activate(1),
+        0x25 | 0x64 => menu.navigate_lr(-1, allow_tab_repeat),
+        0x27 | 0x66 => menu.navigate_lr(1, allow_tab_repeat),
         0x0D | 0x65 => menu.activate(0),
         0x08 | 0x1B | 0x60 => {
             menu.go_back();
@@ -1912,6 +1938,7 @@ fn input_poll_loop() {
     let mut prev_f4_down = false;
     let mut prev_f5_down = false;
     let mut prev_f6_down = false;
+    let mut prev_dv_down = false;
     let mut prev_nav_down = [false; 22];
     let mut hold_since: [Option<Instant>; 22] = [None; 22];
     let mut last_rep: [Instant; 22] = [Instant::now(); 22];
@@ -1922,6 +1949,7 @@ fn input_poll_loop() {
     let mut prev_pad_open_chord = false;
     let mut prev_pad_trainer_chord = false;
     let mut prev_pad_tp_chord = false;
+    let mut prev_pad_dv_chord = false;
     let mut prev_pad_buttons: u32 = 0;
     // Hold-to-scroll for the D-pad (Up, Down, Left, Right), like holding an arrow key.
     let mut pad_hold_since: [Option<Instant>; 4] = [None; 4];
@@ -1990,10 +2018,12 @@ fn input_poll_loop() {
             prev_f4_down = false;
             prev_f5_down = false;
             prev_f6_down = false;
+            prev_dv_down = false;
             prev_nav_down = [false; 22];
             prev_pad_open_chord = false;
             prev_pad_trainer_chord = false;
             prev_pad_tp_chord = false;
+            prev_pad_dv_chord = false;
             prev_pad_buttons = 0;
             pad_hold_since = [None; 4];
             if active_capture_slot != 0 {
@@ -2056,6 +2086,17 @@ fn input_poll_loop() {
             sync_mirrors(&rt.menu);
         }
         prev_f6_down = f6_down;
+
+        let deliver_veh_vk = deliver_veh_key_vk();
+        let dv_down = deliver_veh_vk != 0 && raw_key_down(deliver_veh_vk as i32);
+        if dv_down && !prev_dv_down && !ctrl_down && !alt_down && !shift_down {
+            let (msg, ok) = trainer_ui::trainer_quick_deliver_registered_veh();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.push_toast(msg, ok);
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        prev_dv_down = dv_down;
 
         let mod_only = MOD_MENU_ONLY_MIRROR.load(Ordering::Relaxed);
         let open_vk = open_key_vk();
@@ -2192,13 +2233,15 @@ fn input_poll_loop() {
                 match slot {
                     1 => rt.menu.cfg.open_pad = 0,
                     2 => rt.menu.cfg.trainer_pad = 0,
-                    _ => rt.menu.cfg.waypoint_pad = 0,
+                    3 => rt.menu.cfg.waypoint_pad = 0,
+                    _ => rt.menu.cfg.deliver_veh_pad = 0,
                 }
                 rt.menu.cfg.sanitize_guardrails();
                 let label = match slot {
                     1 => "Menu Controller",
                     2 => "Trainer Controller",
-                    _ => "Waypoint Controller",
+                    3 => "Waypoint Controller",
+                    _ => "Registered Ride Controller",
                 };
                 rt.menu.push_toast(format!("{label} set to [Off]"), true);
                 rt.menu.rebuild_items();
@@ -2237,6 +2280,7 @@ fn input_poll_loop() {
                             let mut open_p = rt.menu.cfg.open_pad;
                             let mut trainer_p = rt.menu.cfg.trainer_pad;
                             let mut wp_p = rt.menu.cfg.waypoint_pad;
+                            let mut dv_p = rt.menu.cfg.deliver_veh_pad;
                             match slot {
                                 1 => {
                                     let prev = open_p;
@@ -2244,6 +2288,8 @@ fn input_poll_loop() {
                                         trainer_p = prev;
                                     } else if wp_p == m {
                                         wp_p = prev;
+                                    } else if dv_p == m {
+                                        dv_p = prev;
                                     }
                                     open_p = m;
                                 }
@@ -2253,27 +2299,44 @@ fn input_poll_loop() {
                                         open_p = prev;
                                     } else if wp_p == m {
                                         wp_p = prev;
+                                    } else if dv_p == m {
+                                        dv_p = prev;
                                     }
                                     trainer_p = m;
                                 }
-                                _ => {
+                                3 => {
                                     let prev = wp_p;
                                     if open_p == m {
                                         open_p = prev;
                                     } else if trainer_p == m {
                                         trainer_p = prev;
+                                    } else if dv_p == m {
+                                        dv_p = prev;
                                     }
                                     wp_p = m;
+                                }
+                                _ => {
+                                    let prev = dv_p;
+                                    if open_p == m {
+                                        open_p = prev;
+                                    } else if trainer_p == m {
+                                        trainer_p = prev;
+                                    } else if wp_p == m {
+                                        wp_p = prev;
+                                    }
+                                    dv_p = m;
                                 }
                             }
                             rt.menu.cfg.open_pad = open_p;
                             rt.menu.cfg.trainer_pad = trainer_p;
                             rt.menu.cfg.waypoint_pad = wp_p;
+                            rt.menu.cfg.deliver_veh_pad = dv_p;
                             rt.menu.cfg.sanitize_guardrails();
                             let slot_lbl = match slot {
                                 1 => "Menu Controller",
                                 2 => "Trainer Controller",
-                                _ => "Waypoint Controller",
+                                3 => "Waypoint Controller",
+                                _ => "Registered Ride Controller",
                             };
                             let bind_lbl = gamepad::pad_bind_display_name(m, ps);
                             rt.menu
@@ -2324,10 +2387,12 @@ fn input_poll_loop() {
         let open_pad = open_pad_mask();
         let trainer_pad = trainer_pad_mask();
         let wp_pad = waypoint_pad_mask();
+        let dv_pad = deliver_veh_pad_mask();
 
         let open_chord = open_pad != 0 && (pad_btns & open_pad) == open_pad;
         let trainer_chord = trainer_pad != 0 && (pad_btns & trainer_pad) == trainer_pad;
         let tp_chord = wp_pad != 0 && (pad_btns & wp_pad) == wp_pad;
+        let dv_chord = dv_pad != 0 && (pad_btns & dv_pad) == dv_pad;
         let mut any_pad_hotkey = false;
 
         if open_chord && !prev_pad_open_chord {
@@ -2368,8 +2433,19 @@ fn input_poll_loop() {
         }
         prev_pad_tp_chord = tp_chord;
 
+        if dv_chord && !prev_pad_dv_chord && !is_menu_open() && !any_pad_hotkey {
+            any_pad_hotkey = true;
+            let (msg, ok) = trainer_ui::trainer_quick_deliver_registered_veh();
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            rt.menu.push_toast(msg, ok);
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
+        prev_pad_dv_chord = dv_chord;
+
         if pad.connected && is_menu_open() && !open_chord && !trainer_chord && !any_pad_hotkey {
-            let mut newly = pad_btns & !prev_pad_buttons;
+            let fresh = pad_btns & !prev_pad_buttons;
+            let mut newly = fresh;
             // Holding a D-pad direction repeats it: after 0.4 s, Up/Down every 70 ms and
             // Left/Right (which change values live) every 110 ms. Only one direction at a time.
             let now_pad = Instant::now();
@@ -2402,6 +2478,12 @@ fn input_poll_loop() {
                     } else if (newly & gamepad::PAD_RB) != 0 {
                         rt.menu.switch_mode_tab(true);
                         DeferredIo::None
+                    } else if (newly & gamepad::PAD_LT) != 0 && rt.menu.has_subtabs() {
+                        rt.menu.cycle_active_subtab(-1);
+                        DeferredIo::None
+                    } else if (newly & gamepad::PAD_RT) != 0 && rt.menu.has_subtabs() {
+                        rt.menu.cycle_active_subtab(1);
+                        DeferredIo::None
                     } else if (newly & gamepad::PAD_DPAD_UP) != 0 {
                         rt.menu.move_cursor(-1);
                         DeferredIo::None
@@ -2409,9 +2491,9 @@ fn input_poll_loop() {
                         rt.menu.move_cursor(1);
                         DeferredIo::None
                     } else if (newly & gamepad::PAD_DPAD_LEFT) != 0 {
-                        rt.menu.activate(-1)
+                        rt.menu.navigate_lr(-1, (fresh & gamepad::PAD_DPAD_LEFT) != 0)
                     } else if (newly & gamepad::PAD_DPAD_RIGHT) != 0 {
-                        rt.menu.activate(1)
+                        rt.menu.navigate_lr(1, (fresh & gamepad::PAD_DPAD_RIGHT) != 0)
                     } else if (newly & gamepad::PAD_A) != 0 {
                         rt.menu.activate(0)
                     } else if (newly & gamepad::PAD_B) != 0 {
@@ -2518,6 +2600,7 @@ fn input_poll_loop() {
                 continue;
             }
             let mut fire = false;
+            let mut is_repeat = false;
             if down && !prev_nav_down[i] {
                 fire = true;
                 hold_since[i] = Some(now);
@@ -2531,6 +2614,7 @@ fn input_poll_loop() {
                     && now.duration_since(last_rep[i]) >= Duration::from_millis(75)
                 {
                     fire = true;
+                    is_repeat = true;
                     last_rep[i] = now;
                 }
             } else {
@@ -2541,7 +2625,7 @@ fn input_poll_loop() {
             if fire {
                 let io = {
                     let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
-                    let io = apply_nav_vk(&mut rt.menu, vk);
+                    let io = apply_nav_vk_ex(&mut rt.menu, vk, !is_repeat);
                     sync_mirrors(&rt.menu);
                     io
                 };

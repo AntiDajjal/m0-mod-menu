@@ -3459,10 +3459,12 @@ pub struct BoostConfig {
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
+    pub deliver_veh_vk: u32,
     /// Unified Controller / DualShock / DualSense hotkey bitmasks (`0` = Off).
     pub open_pad: u32,
     pub trainer_pad: u32,
     pub waypoint_pad: u32,
+    pub deliver_veh_pad: u32,
     pub auto_check_updates: bool,
     pub auto_install_updates: bool,
     /// When `true`, M0 injects ONLY the `[F4]` GTA VI Trainer / Mod Menu and disables all
@@ -3688,9 +3690,11 @@ impl BoostConfig {
             open_vk: 0x2D,    // Insert (zero collision with Larp F7-F10!)
             trainer_vk: 0x73, // F4 (Built-In GTA VI Trainer)
             waypoint_vk: 0x75, // F6 (Instant Waypoint Teleport, 0 = Off)
+            deliver_veh_vk: 0x00, // Off (Deliver Active Registered Ride, configurable)
             open_pad: crate::gamepad::DEFAULT_OPEN_PAD,
             trainer_pad: crate::gamepad::DEFAULT_TRAINER_PAD,
             waypoint_pad: crate::gamepad::DEFAULT_WAYPOINT_PAD,
+            deliver_veh_pad: 0,
             auto_check_updates: true,
             auto_install_updates: true,
             mod_menu_only: false,
@@ -3904,9 +3908,11 @@ impl BoostConfig {
         let keep_vk = self.open_vk;
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
+        let keep_dv_vk = self.deliver_veh_vk;
         let keep_open_pad = self.open_pad;
         let keep_trainer_pad = self.trainer_pad;
         let keep_wp_pad = self.waypoint_pad;
+        let keep_dv_pad = self.deliver_veh_pad;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
         let keep_mod_only = self.mod_menu_only;
@@ -3952,9 +3958,11 @@ impl BoostConfig {
         self.open_vk = keep_vk;
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
+        self.deliver_veh_vk = keep_dv_vk;
         self.open_pad = keep_open_pad;
         self.trainer_pad = keep_trainer_pad;
         self.waypoint_pad = keep_wp_pad;
+        self.deliver_veh_pad = keep_dv_pad;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
         self.mod_menu_only = keep_mod_only;
@@ -4036,9 +4044,11 @@ impl BoostConfig {
         let keep_vk = self.open_vk;
         let keep_trainer_vk = self.trainer_vk;
         let keep_wp_vk = self.waypoint_vk;
+        let keep_dv_vk = self.deliver_veh_vk;
         let keep_open_pad = self.open_pad;
         let keep_trainer_pad = self.trainer_pad;
         let keep_wp_pad = self.waypoint_pad;
+        let keep_dv_pad = self.deliver_veh_pad;
         let keep_upd = self.auto_check_updates;
         let keep_auto_inst = self.auto_install_updates;
         let keep_mod_only = self.mod_menu_only;
@@ -4130,9 +4140,11 @@ impl BoostConfig {
         self.open_vk = keep_vk;
         self.trainer_vk = keep_trainer_vk;
         self.waypoint_vk = keep_wp_vk;
+        self.deliver_veh_vk = keep_dv_vk;
         self.open_pad = keep_open_pad;
         self.trainer_pad = keep_trainer_pad;
         self.waypoint_pad = keep_wp_pad;
+        self.deliver_veh_pad = keep_dv_pad;
         self.auto_check_updates = keep_upd;
         self.auto_install_updates = keep_auto_inst;
         self.mod_menu_only = keep_mod_only;
@@ -4705,6 +4717,22 @@ impl BoostConfig {
                 0
             };
         }
+        if !is_safe_hotkey_vk(self.deliver_veh_vk, true)
+            || (self.deliver_veh_vk != 0
+                && (self.deliver_veh_vk == self.open_vk
+                    || self.deliver_veh_vk == self.trainer_vk
+                    || self.deliver_veh_vk == self.waypoint_vk))
+        {
+            self.deliver_veh_vk = 0x00;
+        }
+        if !crate::gamepad::is_safe_pad_bind(self.deliver_veh_pad, true)
+            || (self.deliver_veh_pad != 0
+                && (self.deliver_veh_pad == self.open_pad
+                    || self.deliver_veh_pad == self.trainer_pad
+                    || self.deliver_veh_pad == self.waypoint_pad))
+        {
+            self.deliver_veh_pad = 0;
+        }
         self.render_thread_priority = self.render_thread_priority.clamp(-1, 2);
         self.dstorage_thread_priority = self.dstorage_thread_priority.clamp(-1, 1);
         self.pipeline_wait_ms = self.pipeline_wait_ms.min(32);
@@ -4845,9 +4873,11 @@ impl BoostConfig {
         cfg.open_vk = get_u32("open_vk", cfg.open_vk);
         cfg.trainer_vk = get_u32("trainer_vk", cfg.trainer_vk);
         cfg.waypoint_vk = get_u32("waypoint_vk", cfg.waypoint_vk);
+        cfg.deliver_veh_vk = get_u32("deliver_veh_vk", cfg.deliver_veh_vk);
         cfg.open_pad = get_u32("open_pad", cfg.open_pad);
         cfg.trainer_pad = get_u32("trainer_pad", cfg.trainer_pad);
         cfg.waypoint_pad = get_u32("waypoint_pad", cfg.waypoint_pad);
+        cfg.deliver_veh_pad = get_u32("deliver_veh_pad", cfg.deliver_veh_pad);
         cfg.auto_check_updates = get_bool("auto_check_updates", cfg.auto_check_updates);
         cfg.auto_install_updates = get_bool("auto_install_updates", cfg.auto_install_updates);
         cfg.mod_menu_only = get_bool("mod_menu_only", cfg.mod_menu_only);
@@ -5163,9 +5193,11 @@ impl BoostConfig {
              open_vk=0x{:02X}\r\n\
              trainer_vk=0x{:02X}\r\n\
              waypoint_vk=0x{:02X}\r\n\
+             deliver_veh_vk=0x{:02X}\r\n\
              open_pad=0x{:04X}\r\n\
              trainer_pad=0x{:04X}\r\n\
              waypoint_pad=0x{:04X}\r\n\
+             deliver_veh_pad=0x{:04X}\r\n\
              auto_check_updates={}\r\n\
              auto_install_updates={}\r\n\
              mod_menu_only={}\r\n\
@@ -5335,9 +5367,11 @@ impl BoostConfig {
             self.open_vk,
             self.trainer_vk,
             self.waypoint_vk,
+            self.deliver_veh_vk,
             self.open_pad,
             self.trainer_pad,
             self.waypoint_pad,
+            self.deliver_veh_pad,
             b_u8(self.auto_check_updates),
             b_u8(self.auto_install_updates),
             b_u8(self.mod_menu_only),
@@ -5709,6 +5743,11 @@ pub const WAYPOINT_VK_CHOICES: &[u32] = &[
     0x75, 0x70, 0x71, 0x72, 0x7A, 0x7B, 0x24, 0x23, 0x21, 0x22, 0x6F, 0x6B, 0x00,
 ];
 
+/// Safe hotkeys for Deliver Active Registered Ride (`0x00` = Off).
+pub const DELIVER_VEH_VK_CHOICES: &[u32] = &[
+    0x00, 0x7A, 0x7B, 0x70, 0x71, 0x72, 0x75, 0x24, 0x23, 0x21, 0x22, 0x6F, 0x6B,
+];
+
 static BASE_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn set_base_dir(dir: PathBuf) {
@@ -5810,6 +5849,30 @@ mod tests {
         assert_eq!(cfg.open_vk, 0x24);
         assert_eq!(cfg.trainer_vk, 0x7A);
         assert_eq!(cfg.waypoint_vk, 0x7B);
+
+        // Registered Ride hotkey defaults Off, persists across INI/presets, and rejects duplicates.
+        cfg.deliver_veh_vk = 0x70; // F1
+        cfg.deliver_veh_pad = crate::gamepad::PAD_RB | crate::gamepad::PAD_DPAD_DOWN;
+        cfg.sanitize_guardrails();
+        assert_eq!(cfg.deliver_veh_vk, 0x70);
+        let ini_dv = cfg.to_ini_text();
+        let dir_dv = std::env::temp_dir().join("m0_dv_hotkey_test");
+        let _ = std::fs::create_dir_all(&dir_dv);
+        let path_dv = dir_dv.join("M0Config.ini");
+        std::fs::write(&path_dv, ini_dv).unwrap();
+        let loaded_dv = BoostConfig::load_from_file(&path_dv, &hw);
+        assert_eq!(loaded_dv.deliver_veh_vk, 0x70);
+        assert_eq!(
+            loaded_dv.deliver_veh_pad,
+            crate::gamepad::PAD_RB | crate::gamepad::PAD_DPAD_DOWN
+        );
+        let mut dup = loaded_dv.clone();
+        dup.deliver_veh_vk = dup.waypoint_vk;
+        dup.deliver_veh_pad = dup.waypoint_pad;
+        dup.sanitize_guardrails();
+        assert_eq!(dup.deliver_veh_vk, 0);
+        assert_eq!(dup.deliver_veh_pad, 0);
+        let _ = std::fs::remove_dir_all(&dir_dv);
 
         cfg.mark_custom_tweak();
         assert_eq!(cfg.active_profile, ActiveProfile::Custom);

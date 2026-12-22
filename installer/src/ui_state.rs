@@ -72,6 +72,8 @@ pub enum AppEdition {
     VodkaBooster,
     /// `M0-VictoryBogdy-NVIDIA.exe` — Dedicated NVIDIA-oriented VIctory Bogdy Edition (`victory-amd.exe`, Streamline Crash Shield, Direct Play, `ENV_AMD.ps1` NVIDIA tuning, `nvprofile` heap fix).
     VictoryBogdyNvidia,
+    /// `M0-LarpMoreBetter-Launcher.exe` — Dedicated `larp-more-better v0.8.1` Edition (`larp-launcher.exe`, `lmb.toml`, Beer RR + Crisp RT, LMB-native `mods\M0ModMenu.dll`).
+    LarpMoreBetter,
     /// `M0-Trainer-Only.exe` — Universal GTA VI Trainer & Picture Settings Injector for Darner, Victory, Foxhunter, Vodka, Larp, Clancy & all PC ports.
     TrainerOnly,
 }
@@ -91,6 +93,11 @@ impl AppEdition {
     pub const fn is_bogdy(self) -> bool {
         matches!(self, Self::VictoryBogdyNvidia)
     }
+
+    #[inline]
+    pub const fn is_lmb(self) -> bool {
+        matches!(self, Self::LarpMoreBetter)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +107,6 @@ pub enum NavTab {
     Standalone = 2,
     Keybinds = 3,
     Settings = 4,
-    Benchmark = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,20 +155,6 @@ pub enum HitId {
     NavStandalone,
     NavKeybinds,
     NavSettings,
-    NavBenchmark,
-    BenchTargetMaxFps,
-    BenchTargetMaxVisual,
-    BenchTargetBalanced,
-    BenchDepthQuick,
-    BenchDepthThorough,
-    BenchFpsFloorPrev,
-    BenchFpsFloorNext,
-    BenchVramHeadroomPrev,
-    BenchVramHeadroomNext,
-    BtnBenchStart,
-    BtnBenchCancel,
-    BtnBenchApplyWinner,
-    BtnBenchExportReport,
     PresetCard(ops::PresetChoice),
     BtnJoinDiscord,
     BtnSupportCreator,
@@ -192,6 +184,10 @@ pub enum HitId {
     BtnBogdyToggleSkipIntro,
     BtnBogdyToggleDualSense,
     BtnBogdyBridgeDlssNr,
+    BtnLmbToggleRrRaw,
+    BtnLmbCycleFg,
+    BtnLmbNvProfile,
+    BtnLmbOpenCache,
     KeyCardMenu,
     KeyCardTrainer,
     KeyCardWaypoint,
@@ -295,96 +291,6 @@ impl DownloadTelemetry {
     }
 }
 
-pub const BENCH_FPS_FLOORS: &[f32] = &[30.0, 45.0, 60.0, 75.0, 90.0, 120.0];
-pub const BENCH_VRAM_HEADROOMS_MB: &[u32] = &[512, 768, 1024, 1536, 2048];
-
-#[derive(Clone, Debug)]
-pub struct BenchmarkUiState {
-    pub target: m0_mod_menu::live_bench::BenchTarget,
-    pub depth: m0_mod_menu::live_bench::SweepDepth,
-    pub target_fps_floor: f32,
-    pub vram_headroom_mb: u32,
-    pub running: bool,
-    pub phase_label: String,
-    pub trial_idx: u32,
-    pub trial_total: u32,
-    pub active_label: String,
-    pub active_diff: String,
-    pub live_metrics: m0_mod_menu::live_bench::TrialMetrics,
-    pub baseline: Option<m0_mod_menu::live_bench::TrialRecord>,
-    pub best_so_far: Option<m0_mod_menu::live_bench::TrialRecord>,
-    pub last_report: Option<m0_mod_menu::live_bench::BenchmarkReport>,
-    pub last_export_path: Option<String>,
-    pub status_note: String,
-    pub status_is_err: bool,
-    pub progress_t: f32,
-}
-
-impl Default for BenchmarkUiState {
-    fn default() -> Self {
-        Self {
-            target: m0_mod_menu::live_bench::BenchTarget::BestBalanced,
-            depth: m0_mod_menu::live_bench::SweepDepth::Quick,
-            target_fps_floor: 60.0,
-            vram_headroom_mb: 768,
-            running: false,
-            phase_label: String::new(),
-            trial_idx: 0,
-            trial_total: 0,
-            active_label: String::new(),
-            active_diff: String::new(),
-            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
-            baseline: None,
-            best_so_far: None,
-            last_report: None,
-            last_export_path: None,
-            status_note: "Ready — launch VODKA or attach to running vodka.exe".into(),
-            status_is_err: false,
-            progress_t: 0.0,
-        }
-    }
-}
-
-impl BenchmarkUiState {
-    pub fn progress_fraction(&self) -> f32 {
-        if self.trial_total == 0 {
-            if self.last_report.is_some() { 1.0 } else { 0.0 }
-        } else {
-            (self.trial_idx as f32 / self.trial_total as f32).clamp(0.0, 1.0)
-        }
-    }
-
-    pub fn to_bench_config(&self) -> m0_mod_menu::live_bench::BenchConfig {
-        m0_mod_menu::live_bench::BenchConfig {
-            target: self.target,
-            depth: self.depth,
-            target_fps_floor: self.target_fps_floor,
-            vram_headroom_mb: self.vram_headroom_mb,
-            warmup_ms: self.depth.warmup_ms(),
-            sample_ms: self.depth.sample_ms(),
-            ..Default::default()
-        }
-    }
-
-    pub fn step_fps_floor(&mut self, dir: i32) {
-        let idx = BENCH_FPS_FLOORS
-            .iter()
-            .position(|&v| (v - self.target_fps_floor).abs() < 0.5)
-            .unwrap_or(2);
-        let next = (idx as i32 + dir).clamp(0, BENCH_FPS_FLOORS.len() as i32 - 1) as usize;
-        self.target_fps_floor = BENCH_FPS_FLOORS[next];
-    }
-
-    pub fn step_vram_headroom(&mut self, dir: i32) {
-        let idx = BENCH_VRAM_HEADROOMS_MB
-            .iter()
-            .position(|&v| v == self.vram_headroom_mb)
-            .unwrap_or(1);
-        let next = (idx as i32 + dir).clamp(0, BENCH_VRAM_HEADROOMS_MB.len() as i32 - 1) as usize;
-        self.vram_headroom_mb = BENCH_VRAM_HEADROOMS_MB[next];
-    }
-}
-
 pub struct LauncherState {
     /// Active desktop binary edition (`LarpSetup`, `VodkaBooster`, or `TrainerOnly`).
     pub edition: AppEdition,
@@ -413,6 +319,12 @@ pub struct LauncherState {
     pub bogdy_skip_intro: bool,
     pub bogdy_dualsense_on: bool,
     pub bogdy_dlssnr_ready: bool,
+    pub lmb_profile: String,
+    pub lmb_rr_raw: bool,
+    pub lmb_rt_crisp: bool,
+    pub lmb_fg_mult: String,
+    pub lmb_cache_dir: String,
+    pub lmb_nvprofile_ok: Option<bool>,
     pub open_vk: u32,
     pub trainer_vk: u32,
     pub waypoint_vk: u32,
@@ -441,7 +353,6 @@ pub struct LauncherState {
     pub self_update_tag: String,
     pub post_update_from: Option<String>,
     pub download: DownloadTelemetry,
-    pub bench: BenchmarkUiState,
     pub log_drawer_open: bool,
     pub log_unread_error: bool,
     pub log_scroll: usize,
@@ -493,6 +404,11 @@ impl LauncherState {
     #[inline]
     pub const fn is_bogdy(&self) -> bool {
         self.edition.is_bogdy()
+    }
+
+    #[inline]
+    pub const fn is_lmb(&self) -> bool {
+        self.edition.is_lmb()
     }
 
     pub fn new(
@@ -560,6 +476,7 @@ impl LauncherState {
         let standalone_only = edition.is_standalone_only();
         let is_vodka = edition.is_vodka();
         let is_bogdy = edition.is_bogdy();
+        let is_lmb = edition.is_lmb();
         if standalone_only {
             initial_hk.mod_menu_only = true;
         }
@@ -574,7 +491,9 @@ impl LauncherState {
         let path_valid = !standalone_only && initial_dir.is_some();
         let already_installed = !standalone_only
             && initial_dir.as_deref().is_some_and(|d| {
-                if is_bogdy {
+                if is_lmb {
+                    ops::is_m0_installed_lmb(d)
+                } else if is_bogdy {
                     ops::is_m0_installed_bogdy(d)
                 } else if is_vodka {
                     ops::is_m0_installed_vodka(d)
@@ -582,7 +501,7 @@ impl LauncherState {
                     ops::is_m0_installed(d)
                 }
             });
-        let optiscaler_detected = if standalone_only {
+        let optiscaler_detected = if standalone_only || is_lmb {
             None
         } else {
             initial_dir.as_deref().and_then(|d| {
@@ -642,6 +561,14 @@ impl LauncherState {
             initial_dir.as_deref().is_some_and(ops::is_bogdy_dlssnr_present)
         } else {
             false
+        };
+        let lmb_status = if is_lmb {
+            initial_dir
+                .as_deref()
+                .map(|d| ops::read_lmb_status(d, !cfg!(test) && hw.is_nvidia))
+                .unwrap_or_default()
+        } else {
+            ops::LmbStatus::default()
         };
         let dlss5_ready = !standalone_only
             && initial_dir.as_deref().is_some_and(ops::is_dlss5_installed);
@@ -703,6 +630,12 @@ impl LauncherState {
             bogdy_skip_intro,
             bogdy_dualsense_on,
             bogdy_dlssnr_ready,
+            lmb_profile: lmb_status.profile,
+            lmb_rr_raw: lmb_status.rr_raw,
+            lmb_rt_crisp: lmb_status.rt_crisp,
+            lmb_fg_mult: lmb_status.fg_mult,
+            lmb_cache_dir: lmb_status.cache_dir,
+            lmb_nvprofile_ok: lmb_status.nvprofile_ok,
             open_vk: initial_hk.open_vk,
             trainer_vk: initial_hk.trainer_vk,
             waypoint_vk: initial_hk.waypoint_vk,
@@ -729,7 +662,6 @@ impl LauncherState {
             self_update_tag: String::new(),
             post_update_from: None,
             download: DownloadTelemetry::default(),
-            bench: BenchmarkUiState::default(),
             log_drawer_open: false,
             log_unread_error: false,
             log_scroll: 0,
@@ -843,7 +775,7 @@ impl LauncherState {
     pub fn nav_slot_target(&self) -> f32 {
         if self.is_standalone_only() {
             match self.active_tab {
-                NavTab::Standalone | NavTab::Dashboard | NavTab::Presets | NavTab::Benchmark => 0.0,
+                NavTab::Standalone | NavTab::Dashboard | NavTab::Presets => 0.0,
                 NavTab::Keybinds => 1.0,
                 NavTab::Settings => 2.0,
             }
@@ -1021,14 +953,7 @@ impl LauncherState {
         }
         self.dl_progress_t = next_dl;
 
-        let t_bench = self.bench.progress_fraction();
-        let next_bench = damp(self.bench.progress_t, t_bench, 12.0, dt);
-        if (next_bench - self.bench.progress_t).abs() > 1e-4 {
-            moved = true;
-        }
-        self.bench.progress_t = next_bench;
-
-        if self.capturing_slot != 0 || self.download.active || self.bench.running {
+        if self.capturing_slot != 0 || self.download.active {
             moved = true;
         }
         if let Some(until) = self.copied_log_until
@@ -1062,8 +987,6 @@ impl LauncherState {
             || self.capturing_slot != 0
             || self.active_tab == NavTab::Keybinds
             || self.download.active
-            || self.bench.running
-            || (self.bench.progress_t - self.bench.progress_fraction()).abs() > 0.002
             || self.copied_log_until.is_some()
             || self.status_banner.is_some()
     }

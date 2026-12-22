@@ -126,7 +126,7 @@ impl OverlayAnimator {
         self.cursor_slot.snap(slot);
         self.mode_tab
             .snap(if state.submenu.is_trainer() { 1.0 } else { 0.0 });
-        self.dlss5_subtab.snap(state.dlss5_tab as f32);
+        self.dlss5_subtab.snap(state.active_subtab() as f32);
         self.inspector_fade.snap(1.0);
         for (s, idx) in (start..end).enumerate().take(MAX_VISIBLE_ROWS) {
             match &state.items[idx].right {
@@ -136,7 +136,7 @@ impl OverlayAnimator {
             }
         }
         self.last_submenu = Some(state.submenu);
-        self.last_dlss5_tab = state.dlss5_tab;
+        self.last_dlss5_tab = state.active_subtab();
         self.last_cursor = state.cursor;
         self.last_window_start = start;
         self.last_open = state.open;
@@ -160,8 +160,9 @@ impl OverlayAnimator {
 
         let (start, end) = state.visible_window();
         let target_slot = state.cursor.saturating_sub(start) as f32;
-        let submenu_changed =
-            self.last_submenu != Some(state.submenu) || self.last_dlss5_tab != state.dlss5_tab;
+        let cur_tab = state.active_subtab();
+        let menu_switched = self.last_submenu != Some(state.submenu);
+        let submenu_changed = menu_switched || self.last_dlss5_tab != cur_tab;
 
         if submenu_changed || opened_now {
             // Snap row pill cleanly when switching pages/opening so it doesn't fly across unrelated items.
@@ -201,10 +202,15 @@ impl OverlayAnimator {
 
         self.mode_tab
             .set_target(if state.submenu.is_trainer() { 1.0 } else { 0.0 });
-        self.dlss5_subtab.set_target(state.dlss5_tab as f32);
+        if menu_switched || opened_now {
+            // Snap sub-tab indicator when entering a different menu (e.g. 4-tab -> 3-tab)
+            self.dlss5_subtab.snap(cur_tab as f32);
+        } else {
+            self.dlss5_subtab.set_target(cur_tab as f32);
+        }
 
         self.last_submenu = Some(state.submenu);
-        self.last_dlss5_tab = state.dlss5_tab;
+        self.last_dlss5_tab = cur_tab;
         self.last_cursor = state.cursor;
         self.last_window_start = start;
 
@@ -222,7 +228,7 @@ impl OverlayAnimator {
             self.cursor_slot.snap(target_slot);
             self.mode_tab
                 .snap(if state.submenu.is_trainer() { 1.0 } else { 0.0 });
-            self.dlss5_subtab.snap(state.dlss5_tab as f32);
+            self.dlss5_subtab.snap(cur_tab as f32);
             self.inspector_fade.snap(1.0);
             moved = true;
         }

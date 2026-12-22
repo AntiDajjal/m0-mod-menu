@@ -647,7 +647,6 @@ impl LauncherRenderer {
             NavTab::Standalone => self.draw_standalone(state, &pal),
             NavTab::Keybinds => self.draw_keybinds(state, &pal),
             NavTab::Settings => self.draw_settings(state, &pal),
-            NavTab::Benchmark => self.draw_benchmark(state, &pal),
         }
 
         // 5. Collapsible Activity Log Terminal Drawer
@@ -833,6 +832,7 @@ impl LauncherRenderer {
         let (line1, line2, ed_lbl) = match state.edition {
             AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER", tr(lang, "VODKA EDITION")),
             AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA", tr(lang, "BOGDY NVIDIA")),
+            AppEdition::LarpMoreBetter => ("M0 LMB", "LAUNCHER", tr(lang, "LMB v0.8.1")),
             AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY", tr(lang, "ALL PC PORTS")),
             AppEdition::LarpSetup => ("M0 MOD", "MENU", tr(lang, "LARP EDITION")),
         };
@@ -911,17 +911,13 @@ impl LauncherRenderer {
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
             ]
         } else {
-            let mut v = vec![
+            vec![
                 (NavTab::Dashboard, HitId::NavDashboard, tr(lang, "Dashboard")),
                 (NavTab::Presets, HitId::NavPresets, tr(lang, "Presets")),
                 (NavTab::Standalone, HitId::NavStandalone, tr(lang, "Trainer Only")),
                 (NavTab::Keybinds, HitId::NavKeybinds, tr(lang, "Keybinds")),
                 (NavTab::Settings, HitId::NavSettings, tr(lang, "Settings")),
-            ];
-            if state.is_vodka() {
-                v.push((NavTab::Benchmark, HitId::NavBenchmark, tr(lang, "Live Bench")));
-            }
-            v
+            ]
         };
         let (nav_h, nav_gap) = if items.len() >= 6 { (35, 5) } else { (38, 6) };
 
@@ -1045,20 +1041,6 @@ impl LauncherRenderer {
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
                 c.fill_circle_aa((rc.x + rc.w - 12) as f32, (rc.y + nav_h / 2) as f32, 3.5, pal.warning);
-            } else if *tab == NavTab::Benchmark && state.bench.running {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_circle_aa(
-                    (rc.x + rc.w - 12) as f32,
-                    (rc.y + nav_h / 2) as f32,
-                    5.5,
-                    with_alpha(pal.accent_2, 70),
-                );
-                c.fill_circle_aa(
-                    (rc.x + rc.w - 12) as f32,
-                    (rc.y + nav_h / 2) as f32,
-                    3.5,
-                    pal.accent_2,
-                );
             } else if *tab == NavTab::Standalone
                 && (state.standalone_procs.iter().any(|p| p.is_known_port)
                     || state.auto_inject_standalone)
@@ -1475,9 +1457,6 @@ impl LauncherRenderer {
                 c.fill_rect(x, y + 10, 14, 2, with_alpha(col, 130));
                 c.fill_circle_aa((x + 4) as f32, (y + 11) as f32, 2.6, col);
             }
-            NavTab::Benchmark => {
-                draw_icon_gauge(&mut c, x, y, col);
-            }
         }
     }
 
@@ -1493,6 +1472,7 @@ impl LauncherRenderer {
         let hero_title = match state.edition {
             AppEdition::VodkaBooster => "M0 VODKA BOOSTER",
             AppEdition::VictoryBogdyNvidia => "M0 BOGDY NVIDIA",
+            AppEdition::LarpMoreBetter => "M0 LMB LAUNCHER",
             AppEdition::TrainerOnly => "M0 TRAINER ONLY",
             AppEdition::LarpSetup => "M0 MOD MENU",
         };
@@ -1503,7 +1483,9 @@ impl LauncherRenderer {
                 cx + 420,
                 FontRole::MonoBold,
                 9,
-                if state.is_bogdy() {
+                if state.is_lmb() {
+                    "L M B   v 0 . 8 . 1   •   B E E R   R R   •   C R I S P   R T"
+                } else if state.is_bogdy() {
                     "N V I D I A   •   V O D K A   D L S S   F G   •   D I R E C T   P L A Y"
                 } else {
                     "B O O S T   •   O P T I M I Z E   •   P E R F O R M"
@@ -1513,6 +1495,7 @@ impl LauncherRenderer {
             let (h_top, h_bot) = match state.edition {
                 AppEdition::VodkaBooster => ("M0 VODKA", "BOOSTER"),
                 AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA"),
+                AppEdition::LarpMoreBetter => ("M0 LMB", "LAUNCHER"),
                 AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY"),
                 AppEdition::LarpSetup => ("M0 MOD", "MENU"),
             };
@@ -1634,7 +1617,7 @@ impl LauncherRenderer {
             (tr(lang, "Select Folder"), pal.warning)
         } else if state.optiscaler_detected.is_some() {
             (tr(lang, "OptiScaler Safe"), pal.accent_2)
-        } else if state.mod_menu_only {
+        } else if state.mod_menu_only && !state.is_lmb() {
             (tr(lang, "F4-Only Active"), pal.accent_2)
         } else if state.already_installed {
             (tr(lang, "Installed • Ready"), pal.success)
@@ -1967,7 +1950,9 @@ impl LauncherRenderer {
             cx + 340,
             FontRole::MonoBold,
             11,
-            if state.is_bogdy() {
+            if state.is_lmb() {
+                tr(lang, "LARP-MORE-BETTER FOLDER LOCATION")
+            } else if state.is_bogdy() {
                 tr(lang, "VICTORY BOGDY FOLDER LOCATION")
             } else if state.is_vodka() {
                 tr(lang, "VODKA FOLDER LOCATION")
@@ -1979,7 +1964,9 @@ impl LauncherRenderer {
 
         let (vp_txt, vp_col) = if state.path_valid {
             (
-                if state.is_bogdy() {
+                if state.is_lmb() {
+                    tr(lang, "Valid LMB v0.8.1 • Verified")
+                } else if state.is_bogdy() {
                     tr(lang, "Valid VIctory Bogdy • Verified")
                 } else if state.is_vodka() {
                     tr(lang, "Valid VODKA Folder • Verified")
@@ -1990,7 +1977,9 @@ impl LauncherRenderer {
             )
         } else {
             (
-                if state.is_bogdy() {
+                if state.is_lmb() {
+                    tr(lang, "Select LMB folder (larp-launcher.exe)")
+                } else if state.is_bogdy() {
                     tr(lang, "Select Bogdy folder (victory-amd.exe)")
                 } else if state.is_vodka() {
                     tr(lang, "Select VODKA folder containing vodka.exe")
@@ -2036,7 +2025,9 @@ impl LauncherRenderer {
 
         if draw_path_text {
             let shown = if state.larp_path_text.is_empty() {
-                if state.is_bogdy() {
+                if state.is_lmb() {
+                    "D:\\GTA VI v1.0.2.1\\LarpMoreBetter"
+                } else if state.is_bogdy() {
                     "D:\\VIctoryBogdy\\v2.5.0"
                 } else if state.is_vodka() {
                     "D:\\Games\\GTA VI\\vodka-win64"
@@ -2118,6 +2109,11 @@ impl LauncherRenderer {
                 lang,
                 "OptiScaler / AMDNR detected — Installs Full Booster + Trainer via mods\\M0ModMenu.dll ([Home] Boost, [Insert] free!).",
             )
+        } else if state.is_lmb() {
+            tr(
+                lang,
+                "LMB-native mods\\M0ModMenu.dll ([F4] Trainer) • Syncs lmb.toml (Beer RR + Crisp RT • preserves D: cache).",
+            )
         } else if state.is_bogdy() {
             if state.mod_menu_only {
                 tr(
@@ -2193,9 +2189,11 @@ impl LauncherRenderer {
         let right_w = cw - left_w - 12; // 226px
 
         // Left Card: Performance Preset (Deep Midnight Navy Plush Pillow in Monster Plush)
+        // On LMB, mod_menu_only=true keeps M0 in mods\M0ModMenu.dll, while lmb.toml presets remain fully active.
+        let f4_only_ui = state.mod_menu_only && !state.is_lmb();
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            let brd = if state.mod_menu_only {
+            let brd = if f4_only_ui {
                 with_alpha(pal.accent, 165)
             } else if state.preset_dirty {
                 with_alpha(pal.warning, 165)
@@ -2219,52 +2217,85 @@ impl LauncherRenderer {
             }
             draw_icon_gauge(&mut c, cx + 16, row3_y + 10, pal.text_secondary);
         }
-        let preset_hdr = if state.mod_menu_only {
+        let preset_hdr = if f4_only_ui {
             tr(lang, "MOD MENU [F4] ONLY")
         } else {
             tr(lang, "PERFORMANCE PRESET")
         };
 
-        // Top-right F4 Only pill inside Preset card header
+        // Top-right pill inside Preset card header (non-clickable lmb.toml badge on LMB; F4 Only toggle elsewhere)
         let f4_pill_rc = UiRect::new(cx + left_w - 94, row3_y + 7, 82, 20);
-        state.hit_rects.push((f4_pill_rc, HitId::ToggleModMenuOnly));
-        {
-            let hov = state.hover_id == HitId::ToggleModMenuOnly;
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(
-                f4_pill_rc.x,
-                f4_pill_rc.y,
-                f4_pill_rc.w,
-                f4_pill_rc.h,
-                10,
-                if state.mod_menu_only {
-                    with_alpha(pal.accent, 64)
-                } else if pal.is_plush {
-                    Rgba::new(12, 24, 48, 255)
-                } else {
-                    pal.well_bg
-                },
+        if state.is_lmb() {
+            {
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    f4_pill_rc.x,
+                    f4_pill_rc.y,
+                    f4_pill_rc.w,
+                    f4_pill_rc.h,
+                    10,
+                    with_alpha(pal.success, 28),
+                );
+                c.stroke_rounded_rect(
+                    f4_pill_rc.x,
+                    f4_pill_rc.y,
+                    f4_pill_rc.w,
+                    f4_pill_rc.h,
+                    10,
+                    with_alpha(pal.success, 140),
+                );
+            }
+            let badge_lbl = "lmb.toml";
+            let bw = self.measure(FontRole::MonoBold, 9, badge_lbl);
+            self.draw_text(
+                f4_pill_rc.x + ((f4_pill_rc.w - bw) / 2).max(4),
+                f4_pill_rc.y + 4,
+                f4_pill_rc.x + f4_pill_rc.w - 3,
+                FontRole::MonoBold,
+                9,
+                badge_lbl,
+                pal.success,
             );
-            c.stroke_rounded_rect(
-                f4_pill_rc.x,
-                f4_pill_rc.y,
-                f4_pill_rc.w,
-                f4_pill_rc.h,
-                10,
-                if state.mod_menu_only || hov { pal.accent_2 } else { pal.border },
+        } else {
+            state.hit_rects.push((f4_pill_rc, HitId::ToggleModMenuOnly));
+            {
+                let hov = state.hover_id == HitId::ToggleModMenuOnly;
+                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
+                c.fill_rounded_rect(
+                    f4_pill_rc.x,
+                    f4_pill_rc.y,
+                    f4_pill_rc.w,
+                    f4_pill_rc.h,
+                    10,
+                    if state.mod_menu_only {
+                        with_alpha(pal.accent, 64)
+                    } else if pal.is_plush {
+                        Rgba::new(12, 24, 48, 255)
+                    } else {
+                        pal.well_bg
+                    },
+                );
+                c.stroke_rounded_rect(
+                    f4_pill_rc.x,
+                    f4_pill_rc.y,
+                    f4_pill_rc.w,
+                    f4_pill_rc.h,
+                    10,
+                    if state.mod_menu_only || hov { pal.accent_2 } else { pal.border },
+                );
+            }
+            let f4_lbl = if state.mod_menu_only { tr(lang, "✓ F4 Only") } else { tr(lang, "F4 Only: OFF") };
+            let f4_w = self.measure(FontRole::MonoBold, 9, f4_lbl);
+            self.draw_text(
+                f4_pill_rc.x + ((f4_pill_rc.w - f4_w) / 2).max(4),
+                f4_pill_rc.y + 4,
+                f4_pill_rc.x + f4_pill_rc.w - 3,
+                FontRole::MonoBold,
+                9,
+                f4_lbl,
+                if state.mod_menu_only { pal.accent_2 } else { pal.text_secondary },
             );
         }
-        let f4_lbl = if state.mod_menu_only { tr(lang, "✓ F4 Only") } else { tr(lang, "F4 Only: OFF") };
-        let f4_w = self.measure(FontRole::MonoBold, 9, f4_lbl);
-        self.draw_text(
-            f4_pill_rc.x + ((f4_pill_rc.w - f4_w) / 2).max(4),
-            f4_pill_rc.y + 4,
-            f4_pill_rc.x + f4_pill_rc.w - 3,
-            FontRole::MonoBold,
-            9,
-            f4_lbl,
-            if state.mod_menu_only { pal.accent_2 } else { pal.text_secondary },
-        );
 
         let hdr_max_x = f4_pill_rc.x - 8;
         let hdr_px = if self.measure(FontRole::MonoBold, 11, preset_hdr) > (hdr_max_x - (cx + 34)) { 10 } else { 11 };
@@ -2275,10 +2306,10 @@ impl LauncherRenderer {
             FontRole::MonoBold,
             hdr_px,
             preset_hdr,
-            if state.mod_menu_only { pal.accent_2 } else { pal.text_primary },
+            if f4_only_ui { pal.accent_2 } else { pal.text_primary },
         );
 
-        if state.mod_menu_only {
+        if f4_only_ui {
             let banner_rc = UiRect::new(cx + 14, row3_y + 38, left_w - 28, 74);
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
@@ -2562,7 +2593,13 @@ impl LauncherRenderer {
         };
         state.hit_rects.push((lx_rc, HitId::BtnLaunchX));
         state.hit_rects.push((ls_rc, HitId::BtnLaunchS));
-        let (l_lbl, r_lbl, l_hint) = if state.is_bogdy() {
+        let (l_lbl, r_lbl, l_hint) = if state.is_lmb() {
+            (
+                tr(lang, "▶ Direct Play"),
+                tr(lang, "▶ LMB App"),
+                tr(lang, "Instant LMB boot • Syncs lmb.toml"),
+            )
+        } else if state.is_bogdy() {
             (
                 tr(lang, "▶ Direct Play"),
                 tr(lang, "▶ Bogdy App"),
@@ -2746,11 +2783,17 @@ impl LauncherRenderer {
             state.hit_rects.push((pri_rc, HitId::BtnInstallPrimary));
             let pri_hov = state.hover_id == HitId::BtnInstallPrimary;
             let pri_prs = state.pressed_id == HitId::BtnInstallPrimary;
-            let pri_label = if state.mod_menu_only {
+            let pri_label = if state.mod_menu_only && !state.is_lmb() {
                 if state.already_installed {
                     tr(lang, "UPDATE F4 MOD MENU ONLY")
                 } else {
                     tr(lang, "INSTALL F4 MOD MENU ONLY")
+                }
+            } else if state.is_lmb() {
+                if state.already_installed {
+                    tr(lang, "UPDATE M0 FOR LMB")
+                } else {
+                    tr(lang, "INSTALL M0 FOR LMB")
                 }
             } else if state.is_bogdy() {
                 if state.already_installed {
@@ -2865,6 +2908,13 @@ impl LauncherRenderer {
             let (shield_txt, badge_opt, bar_col, is_ready): (&str, Option<&str>, Rgba, bool) =
                 if let Some((ref msg, ok, _)) = state.status_banner {
                     (msg.as_str(), None, if ok { pal.success } else { pal.danger }, ok)
+                } else if state.is_lmb() {
+                    (
+                        tr(lang, "LMB-native mods\\M0ModMenu.dll + lmb.toml presets (never touches bin\\dxgi.dll or options.ini)."),
+                        Some(if state.lmb_rr_raw { tr(lang, "Beer RR ON") } else { tr(lang, "LMB Safe") }),
+                        if state.lmb_rr_raw { pal.success } else { pal.accent_2 },
+                        state.lmb_rr_raw,
+                    )
                 } else if state.mod_menu_only {
                     (
                         tr(lang, "F4-Only Mode: installs dxgi.dll + Trainer DB only (skips Boost, HUD, Governor, DLSS 5 & options.ini)."),
@@ -3439,510 +3489,6 @@ impl LauncherRenderer {
         self.draw_text(cx + 2, cap_y, cx + cw - 2, FontRole::UiReg, 11, caption_txt, caption_col);
     }
 
-    fn draw_benchmark(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
-        use m0_mod_menu::live_bench::{BenchTarget, SweepDepth};
-        let lang = state.language;
-        let x0 = CONTENT_X + 18;
-        let w = CONTENT_W - 36; // 688
-
-        let paint_card = |renderer: &mut Self, rc: UiRect, gloss_alpha: u8| {
-            let mut c = CanvasBuf::new(&mut renderer.pixels, renderer.w, renderer.h);
-            if pal.is_plush {
-                fill_plush_pillow(
-                    &mut c,
-                    rc,
-                    theme::RADIUS_CARD,
-                    pal.card_alt,
-                    pal.card_bg,
-                    pal.border_strong,
-                    gloss_alpha,
-                    false,
-                );
-            } else if pal.is_cyber_violet {
-                fill_cyber_glass_card(
-                    &mut c,
-                    rc,
-                    theme::RADIUS_CARD,
-                    pal.card_alt,
-                    pal.card_bg,
-                    pal.border,
-                    with_alpha(pal.accent, 22),
-                );
-            } else {
-                c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, pal.card_bg);
-                c.stroke_rounded_rect(rc.x, rc.y, rc.w, rc.h, theme::RADIUS_CARD, pal.border);
-            }
-        };
-
-        // 1. Header
-        self.draw_text(
-            x0,
-            56,
-            x0 + w - 190,
-            FontRole::Title,
-            18,
-            tr(lang, "LIVE GRAPHICS BENCHMARK"),
-            pal.text_primary,
-        );
-        self.draw_text(
-            x0,
-            81,
-            x0 + w - 190,
-            FontRole::UiReg,
-            12,
-            tr(lang, "Auto-Optimizer (Restart-Free VODKA Settings)"),
-            pal.text_muted,
-        );
-
-        let pill_txt = if state.bench.running {
-            if state.bench.trial_total > 0 {
-                format!(
-                    "{} {}/{}",
-                    if state.bench.phase_label.is_empty() {
-                        "RUNNING"
-                    } else {
-                        &state.bench.phase_label
-                    },
-                    state.bench.trial_idx,
-                    state.bench.trial_total
-                )
-            } else {
-                "RUNNING".into()
-            }
-        } else if state.bench.last_report.is_some() {
-            "COMPLETE".into()
-        } else {
-            "IDLE".into()
-        };
-        let pill_col = if state.bench.running {
-            pal.accent_2
-        } else if state.bench.last_report.is_some() {
-            pal.success
-        } else {
-            pal.text_muted
-        };
-        let pill_w = (self.measure(FontRole::MonoBold, 11, &pill_txt) + 24).clamp(72, 220);
-        let pill_rc = UiRect::new(x0 + w - pill_w, 62, pill_w, 26);
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(pill_rc.x, pill_rc.y, pill_rc.w, pill_rc.h, 13, with_alpha(pill_col, 28));
-            c.stroke_rounded_rect(pill_rc.x, pill_rc.y, pill_rc.w, pill_rc.h, 13, with_alpha(pill_col, 150));
-        }
-        self.draw_text_ellipsis(
-            pill_rc.x + 12,
-            pill_rc.y + 6,
-            pill_rc.w - 24,
-            FontRole::MonoBold,
-            11,
-            &pill_txt,
-            pill_col,
-        );
-
-        // 2. Controls Card
-        let ctrl_rc = UiRect::new(x0, 108, w, 100);
-        paint_card(self, ctrl_rc, 19);
-
-        self.draw_text(
-            ctrl_rc.x + 14,
-            ctrl_rc.y + 18,
-            ctrl_rc.x + 114,
-            FontRole::UiBold,
-            12,
-            tr(lang, "Target Goal"),
-            pal.text_secondary,
-        );
-        let goals = [
-            (BenchTarget::MaxFps, HitId::BenchTargetMaxFps, tr(lang, "Max FPS")),
-            (BenchTarget::MaxVisual, HitId::BenchTargetMaxVisual, tr(lang, "Max Visual")),
-            (BenchTarget::BestBalanced, HitId::BenchTargetBalanced, tr(lang, "Best Balanced")),
-        ];
-        let goal_x = ctrl_rc.x + 118;
-        let goal_w = (ctrl_rc.w - 132 - 16) / 3;
-        for (idx, (tgt, hit, lbl)) in goals.iter().enumerate() {
-            let prc = UiRect::new(goal_x + idx as i32 * (goal_w + 8), ctrl_rc.y + 13, goal_w, 28);
-            state.hit_rects.push((prc, *hit));
-            self.draw_selector_pill(
-                prc,
-                lbl,
-                state.bench.target == *tgt,
-                state.hover_id == *hit,
-                state.pressed_id == *hit,
-                pal,
-            );
-        }
-
-        // Row B: Sweep Depth + 1% Low Floor stepper + VRAM Headroom stepper
-        self.draw_text(
-            ctrl_rc.x + 14,
-            ctrl_rc.y + 62,
-            ctrl_rc.x + 114,
-            FontRole::UiBold,
-            12,
-            tr(lang, "Sweep Depth"),
-            pal.text_secondary,
-        );
-        let dq = UiRect::new(ctrl_rc.x + 118, ctrl_rc.y + 57, 82, 26);
-        let dt = UiRect::new(ctrl_rc.x + 206, ctrl_rc.y + 57, 90, 26);
-        state.hit_rects.push((dq, HitId::BenchDepthQuick));
-        state.hit_rects.push((dt, HitId::BenchDepthThorough));
-        self.draw_selector_pill(
-            dq,
-            tr(lang, "Quick"),
-            state.bench.depth == SweepDepth::Quick,
-            state.hover_id == HitId::BenchDepthQuick,
-            state.pressed_id == HitId::BenchDepthQuick,
-            pal,
-        );
-        self.draw_selector_pill(
-            dt,
-            tr(lang, "Thorough"),
-            state.bench.depth == SweepDepth::Thorough,
-            state.hover_id == HitId::BenchDepthThorough,
-            state.pressed_id == HitId::BenchDepthThorough,
-            pal,
-        );
-
-        let draw_stepper = |renderer: &mut Self,
-                            st: &mut LauncherState,
-                            sx: i32,
-                            sy: i32,
-                            label: &str,
-                            value: &str,
-                            hit_prev: HitId,
-                            hit_next: HitId| {
-            renderer.draw_text(sx, sy + 6, sx + 94, FontRole::UiMed, 11, label, pal.text_muted);
-            let prev_rc = UiRect::new(sx + 92, sy + 1, 24, 24);
-            let val_rc = UiRect::new(sx + 118, sy + 1, 56, 24);
-            let next_rc = UiRect::new(sx + 176, sy + 1, 24, 24);
-            st.hit_rects.push((prev_rc, hit_prev));
-            st.hit_rects.push((next_rc, hit_next));
-            renderer.draw_themed_button(
-                prev_rc,
-                "−",
-                pal.accent_2,
-                pal.well_bg,
-                pal.text_primary,
-                st.hover_id == hit_prev,
-                st.pressed_id == hit_prev,
-            );
-            {
-                let mut c = CanvasBuf::new(&mut renderer.pixels, renderer.w, renderer.h);
-                c.fill_rounded_rect(val_rc.x, val_rc.y, val_rc.w, val_rc.h, 6, pal.well_bg);
-                c.stroke_rounded_rect(val_rc.x, val_rc.y, val_rc.w, val_rc.h, 6, pal.border);
-            }
-            let vw = renderer.measure(FontRole::MonoBold, 11, value);
-            renderer.draw_text(
-                val_rc.x + ((val_rc.w - vw) / 2).max(2),
-                val_rc.y + 5,
-                val_rc.x + val_rc.w - 2,
-                FontRole::MonoBold,
-                11,
-                value,
-                pal.text_primary,
-            );
-            renderer.draw_themed_button(
-                next_rc,
-                "+",
-                pal.accent_2,
-                pal.well_bg,
-                pal.text_primary,
-                st.hover_id == hit_next,
-                st.pressed_id == hit_next,
-            );
-        };
-        let fps_val = format!("{:.0}", state.bench.target_fps_floor);
-        let vram_val = format!("{}M", state.bench.vram_headroom_mb);
-        draw_stepper(
-            self,
-            state,
-            ctrl_rc.x + 306,
-            ctrl_rc.y + 57,
-            tr(lang, "1% Low Floor"),
-            &fps_val,
-            HitId::BenchFpsFloorPrev,
-            HitId::BenchFpsFloorNext,
-        );
-        draw_stepper(
-            self,
-            state,
-            ctrl_rc.x + 514 - 40,
-            ctrl_rc.y + 57,
-            tr(lang, "VRAM Headroom"),
-            &vram_val,
-            HitId::BenchVramHeadroomPrev,
-            HitId::BenchVramHeadroomNext,
-        );
-
-        // 3. Progress & Live Telemetry Card
-        let tel_rc = UiRect::new(x0, 218, w, 128);
-        paint_card(self, tel_rc, 29);
-
-        self.draw_text(
-            tel_rc.x + 14,
-            tel_rc.y + 11,
-            tel_rc.x + 260,
-            FontRole::UiBold,
-            12,
-            tr(lang, "LIVE TELEMETRY"),
-            pal.accent_2,
-        );
-        let trial_lbl = if state.bench.trial_total > 0 {
-            format!("Trial {} / {}", state.bench.trial_idx, state.bench.trial_total)
-        } else {
-            format!("{:.0}%", state.bench.progress_t * 100.0)
-        };
-        self.draw_text_right(
-            tel_rc.x + tel_rc.w - 14,
-            tel_rc.y + 11,
-            tel_rc.x + 260,
-            FontRole::MonoBold,
-            11,
-            &trial_lbl,
-            pal.text_secondary,
-        );
-
-        let bar_rc = UiRect::new(tel_rc.x + 14, tel_rc.y + 33, tel_rc.w - 28, 10);
-        let fill_w = ((bar_rc.w as f32) * state.bench.progress_t.clamp(0.0, 1.0)).round() as i32;
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rounded_rect(bar_rc.x, bar_rc.y, bar_rc.w, bar_rc.h, 5, pal.well_bg);
-            c.stroke_rounded_rect(bar_rc.x, bar_rc.y, bar_rc.w, bar_rc.h, 5, pal.border);
-            if fill_w >= 4 {
-                c.fill_rounded_rect(bar_rc.x, bar_rc.y, fill_w, bar_rc.h, 5, pal.accent_2);
-            }
-        }
-
-        let active_line = if !state.bench.active_diff.is_empty() {
-            format!("{}  —  {}", state.bench.active_label, state.bench.active_diff)
-        } else if !state.bench.active_label.is_empty() {
-            state.bench.active_label.clone()
-        } else {
-            state.bench.status_note.clone()
-        };
-        self.draw_text_ellipsis(
-            tel_rc.x + 14,
-            tel_rc.y + 48,
-            tel_rc.w - 28,
-            FontRole::MonoReg,
-            11,
-            &active_line,
-            if state.bench.status_is_err { pal.danger } else { pal.text_secondary },
-        );
-
-        let live_m = if state.bench.running || state.bench.live_metrics.avg_fps > 0.0 {
-            &state.bench.live_metrics
-        } else if let Some(ref rep) = state.bench.last_report {
-            &rep.winner.metrics
-        } else {
-            &state.bench.live_metrics
-        };
-        let vram_str = if live_m.vram_budget_mb > 0 {
-            format!("{}/{}M", live_m.vram_used_mb, live_m.vram_budget_mb)
-        } else {
-            "—".into()
-        };
-        let readouts = [
-            (tr(lang, "Avg FPS"), if live_m.avg_fps > 0.0 { format!("{:.1}", live_m.avg_fps) } else { "—".into() }, pal.text_primary),
-            (tr(lang, "1% Low"), if live_m.one_pct_low_fps > 0.0 { format!("{:.1}", live_m.one_pct_low_fps) } else { "—".into() }, pal.accent_2),
-            (tr(lang, "p99 ms"), if live_m.p99_ms > 0.0 { format!("{:.1}", live_m.p99_ms) } else { "—".into() }, pal.warning),
-            (tr(lang, "VRAM"), vram_str, pal.success),
-        ];
-        let tile_gap = 10;
-        let tile_w = (tel_rc.w - 28 - tile_gap * 3) / 4;
-        for (i, (k, v, vc)) in readouts.iter().enumerate() {
-            let trc = UiRect::new(tel_rc.x + 14 + i as i32 * (tile_w + tile_gap), tel_rc.y + 68, tile_w, 48);
-            {
-                let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-                c.fill_rounded_rect(trc.x, trc.y, trc.w, trc.h, 8, pal.well_bg);
-                c.stroke_rounded_rect(trc.x, trc.y, trc.w, trc.h, 8, pal.border);
-            }
-            self.draw_text(trc.x + 10, trc.y + 7, trc.x + trc.w - 8, FontRole::UiMed, 10, k, pal.text_muted);
-            self.draw_text_ellipsis(trc.x + 10, trc.y + 22, trc.w - 18, FontRole::MonoBold, 14, v, *vc);
-        }
-
-        // 4. Baseline vs Winner Card
-        let cmp_rc = UiRect::new(x0, 356, w, 168);
-        paint_card(self, cmp_rc, 43);
-
-        self.draw_text(
-            cmp_rc.x + 14,
-            cmp_rc.y + 11,
-            cmp_rc.x + 300,
-            FontRole::UiBold,
-            12,
-            tr(lang, "BASELINE vs WINNER"),
-            pal.accent_2,
-        );
-
-        let bl_opt = state
-            .bench
-            .last_report
-            .as_ref()
-            .map(|r| &r.baseline)
-            .or(state.bench.baseline.as_ref());
-        let wn_opt = state
-            .bench
-            .last_report
-            .as_ref()
-            .map(|r| &r.winner)
-            .or(state.bench.best_so_far.as_ref());
-
-        let hdr_y = cmp_rc.y + 32;
-        let col_m = cmp_rc.x + 14;
-        let col_b = cmp_rc.x + 210;
-        let col_w = cmp_rc.x + 370;
-        let col_d = cmp_rc.x + 530;
-        self.draw_text(col_m, hdr_y, col_b - 8, FontRole::MonoBold, 10, "METRIC", pal.text_muted);
-        self.draw_text(col_b, hdr_y, col_w - 8, FontRole::MonoBold, 10, "BASELINE", pal.text_muted);
-        self.draw_text(col_w, hdr_y, col_d - 8, FontRole::MonoBold, 10, "WINNER", pal.text_muted);
-        self.draw_text(col_d, hdr_y, cmp_rc.x + cmp_rc.w - 14, FontRole::MonoBold, 10, "DELTA", pal.text_muted);
-        {
-            let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
-            c.fill_rect(cmp_rc.x + 14, hdr_y + 15, cmp_rc.w - 28, 1, with_alpha(pal.border, 150));
-        }
-
-        let fmt_delta = |diff: f32, unit: &str, higher_good: bool| -> (String, Rgba) {
-            if diff.abs() < 0.05 {
-                return ("±0.0".into(), pal.text_muted);
-            }
-            let good = if higher_good { diff > 0.0 } else { diff < 0.0 };
-            (
-                format!("{:+.1}{unit}", diff),
-                if good { pal.success } else { pal.warning },
-            )
-        };
-
-        let rows: Vec<(&str, String, String, String, Rgba)> = if let (Some(bl), Some(wn)) = (bl_opt, wn_opt) {
-            let (d_fps, c_fps) = fmt_delta(wn.metrics.avg_fps - bl.metrics.avg_fps, "", true);
-            let (d_low, c_low) = fmt_delta(wn.metrics.one_pct_low_fps - bl.metrics.one_pct_low_fps, "", true);
-            let (d_p99, c_p99) = fmt_delta(wn.metrics.p99_ms - bl.metrics.p99_ms, "ms", false);
-            let d_hit = wn.metrics.hitch_count_50ms as i32 - bl.metrics.hitch_count_50ms as i32;
-            let c_hit = if d_hit <= 0 { pal.success } else { pal.warning };
-            let d_vram = wn.metrics.vram_used_mb as i32 - bl.metrics.vram_used_mb as i32;
-            let c_vram = if d_vram <= 0 { pal.success } else { pal.warning };
-            let (d_vis, c_vis) = fmt_delta(wn.score.visual_score - bl.score.visual_score, "", true);
-            vec![
-                (tr(lang, "Avg FPS"), format!("{:.1} FPS", bl.metrics.avg_fps), format!("{:.1} FPS", wn.metrics.avg_fps), d_fps, c_fps),
-                (tr(lang, "1% Low"), format!("{:.1} FPS", bl.metrics.one_pct_low_fps), format!("{:.1} FPS", wn.metrics.one_pct_low_fps), d_low, c_low),
-                (tr(lang, "p99 ms"), format!("{:.1} ms", bl.metrics.p99_ms), format!("{:.1} ms", wn.metrics.p99_ms), d_p99, c_p99),
-                (tr(lang, "Hitches"), format!("{}", bl.metrics.hitch_count_50ms), format!("{}", wn.metrics.hitch_count_50ms), format!("{:+}", d_hit), c_hit),
-                (tr(lang, "VRAM"), format!("{} MB", bl.metrics.vram_used_mb), format!("{} MB", wn.metrics.vram_used_mb), format!("{:+} MB", d_vram), c_vram),
-                (tr(lang, "Visual"), format!("{:.1}", bl.score.visual_score), format!("{:.1}", wn.score.visual_score), d_vis, c_vis),
-            ]
-        } else {
-            vec![
-                (tr(lang, "Avg FPS"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-                (tr(lang, "1% Low"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-                (tr(lang, "p99 ms"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-                (tr(lang, "Hitches"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-                (tr(lang, "VRAM"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-                (tr(lang, "Visual"), "—".into(), "—".into(), "—".into(), pal.text_muted),
-            ]
-        };
-        for (i, (m, b, wn, d, dc)) in rows.iter().enumerate() {
-            let ry = hdr_y + 20 + i as i32 * 16;
-            self.draw_text(col_m, ry, col_b - 8, FontRole::UiMed, 11, m, pal.text_secondary);
-            self.draw_text(col_b, ry, col_w - 8, FontRole::MonoReg, 11, b, pal.text_muted);
-            self.draw_text(col_w, ry, col_d - 8, FontRole::MonoBold, 11, wn, pal.text_primary);
-            self.draw_text(col_d, ry, cmp_rc.x + cmp_rc.w - 14, FontRole::MonoBold, 11, d, *dc);
-        }
-
-        let summary_line = if let Some(ref rep) = state.bench.last_report {
-            let diffs: Vec<String> = rep
-                .winner
-                .settings
-                .iter()
-                .filter_map(|(k, v)| {
-                    let prev = rep.baseline.settings.get(k).map(String::as_str).unwrap_or("?");
-                    (prev != v.as_str()).then(|| format!("{k}: {prev}→{v}"))
-                })
-                .collect();
-            if diffs.is_empty() {
-                tr(lang, "No changes applied yet").to_owned()
-            } else {
-                diffs.join("  •  ")
-            }
-        } else {
-            tr(lang, "No changes applied yet").to_owned()
-        };
-        self.draw_text_ellipsis(
-            cmp_rc.x + 14,
-            cmp_rc.y + cmp_rc.h - 19,
-            cmp_rc.w - 28,
-            FontRole::MonoReg,
-            10,
-            &summary_line,
-            pal.text_muted,
-        );
-
-        // 5. Footer Action Bar (4 buttons cleanly inside [x0 .. x0+w])
-        let by = 536;
-        let bh = 38;
-        let start_rc = UiRect::new(x0, by, 208, bh);
-        let cancel_rc = UiRect::new(x0 + 218, by, 148, bh);
-        let apply_rc = UiRect::new(x0 + 376, by, 150, bh);
-        let export_rc = UiRect::new(x0 + 536, by, 152, bh);
-        state.hit_rects.push((start_rc, HitId::BtnBenchStart));
-        state.hit_rects.push((cancel_rc, HitId::BtnBenchCancel));
-        state.hit_rects.push((apply_rc, HitId::BtnBenchApplyWinner));
-        state.hit_rects.push((export_rc, HitId::BtnBenchExportReport));
-
-        self.draw_themed_button(
-            start_rc,
-            tr(lang, "START LIVE BENCHMARK"),
-            if state.bench.running { pal.text_muted } else { pal.accent_2 },
-            if state.bench.running { pal.well_bg } else { with_alpha(pal.accent, 65) },
-            if state.bench.running { pal.text_muted } else { pal.text_primary },
-            !state.bench.running && state.hover_id == HitId::BtnBenchStart,
-            !state.bench.running && state.pressed_id == HitId::BtnBenchStart,
-        );
-        self.draw_themed_button(
-            cancel_rc,
-            tr(lang, "CANCEL & REVERT"),
-            if state.bench.running { pal.danger } else { pal.text_muted },
-            if state.bench.running { with_alpha(pal.danger, 48) } else { pal.well_bg },
-            if state.bench.running { pal.text_primary } else { pal.text_muted },
-            state.bench.running && state.hover_id == HitId::BtnBenchCancel,
-            state.bench.running && state.pressed_id == HitId::BtnBenchCancel,
-        );
-        let can_apply = state.bench.last_report.is_some() && !state.bench.running;
-        self.draw_themed_button(
-            apply_rc,
-            tr(lang, "APPLY WINNER"),
-            if can_apply { pal.success } else { pal.text_muted },
-            if can_apply { with_alpha(pal.success, 44) } else { pal.well_bg },
-            if can_apply { pal.text_primary } else { pal.text_muted },
-            can_apply && state.hover_id == HitId::BtnBenchApplyWinner,
-            can_apply && state.pressed_id == HitId::BtnBenchApplyWinner,
-        );
-        let can_export = state.bench.last_report.is_some();
-        self.draw_themed_button(
-            export_rc,
-            tr(lang, "EXPORT REPORT"),
-            if can_export { pal.accent_2 } else { pal.text_muted },
-            pal.well_bg,
-            if can_export { pal.text_primary } else { pal.text_muted },
-            can_export && state.hover_id == HitId::BtnBenchExportReport,
-            can_export && state.pressed_id == HitId::BtnBenchExportReport,
-        );
-
-        // Bottom note
-        let foot_note = if let Some(ref p) = state.bench.last_export_path {
-            format!("Report saved: {p}")
-        } else {
-            state.bench.status_note.clone()
-        };
-        self.draw_text_ellipsis(
-            x0,
-            584,
-            w,
-            FontRole::MonoReg,
-            10,
-            &foot_note,
-            if state.bench.status_is_err { pal.danger } else { pal.text_muted },
-        );
-    }
-
     fn draw_presets(&mut self, state: &mut LauncherState, pal: &ThemePalette) {
         use crate::ops::PresetChoice;
         use m0_mod_menu::config::GpuArch;
@@ -4235,7 +3781,7 @@ impl LauncherRenderer {
                 foot_rc.w,
                 foot_rc.h,
                 theme::RADIUS_CONTROL,
-                if state.mod_menu_only {
+                if state.mod_menu_only && !state.is_lmb() {
                     with_alpha(pal.warning, 160)
                 } else {
                     pal.border
@@ -4256,7 +3802,7 @@ impl LauncherRenderer {
             &active_hdr,
             pal.accent_2,
         );
-        let foot_hint = if state.mod_menu_only {
+        let foot_hint = if state.mod_menu_only && !state.is_lmb() {
             tr(
                 lang,
                 "F4 Trainer-Only mode is active — disable it on Dashboard to apply Boost presets",
@@ -4274,7 +3820,7 @@ impl LauncherRenderer {
             FontRole::UiReg,
             11,
             foot_hint,
-            if state.mod_menu_only {
+            if state.mod_menu_only && !state.is_lmb() {
                 pal.warning
             } else {
                 pal.text_secondary
@@ -4819,9 +4365,15 @@ impl LauncherRenderer {
         self.draw_toggle_row(row4_rc, HitId::ToggleCloseOnPlay, tr(lang, "Close launcher automatically when game starts"), tr(lang, "Exits the launcher once the game runs (0 MB RAM / 0% CPU overhead)."), state.toggle_close_play_t, pal.accent_2, state.hover_id, pal);
         self.draw_toggle_row(row5_rc, HitId::TogglePurge, tr(lang, "Delete saved M0ModMenu settings when uninstalling"), tr(lang, "Also removes M0Config.ini, saved slots, and Protagonist Swap settings."), state.toggle_purge_t, pal.warning, state.hover_id, pal);
 
-        // NVIDIA VIctory Bogdy Suite Card OR AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
+        // LMB / Bogdy Suite Card OR AMD FSR 4.1.2 & AMD DLSS 5 Add-Ons Card
         let info_y = 342;
-        let info_h = if state.is_bogdy() { 126 } else { 88 };
+        let info_h = if state.is_bogdy() {
+            126
+        } else if state.is_lmb() {
+            96
+        } else {
+            88
+        };
         {
             let mut c = CanvasBuf::new(&mut self.pixels, self.w, self.h);
             if pal.is_plush {
@@ -4954,6 +4506,90 @@ impl LauncherRenderer {
             self.draw_themed_button(r2_b2_rc, intro_lbl, intro_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleSkipIntro, state.pressed_id == HitId::BtnBogdyToggleSkipIntro);
             self.draw_themed_button(r2_b3_rc, ds_lbl, ds_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyToggleDualSense, state.pressed_id == HitId::BtnBogdyToggleDualSense);
             self.draw_themed_button(r2_b4_rc, nr_lbl, nr_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnBogdyBridgeDlssNr, state.pressed_id == HitId::BtnBogdyBridgeDlssNr);
+        } else if state.is_lmb() {
+            self.draw_text(
+                cx + 16,
+                info_y + 10,
+                cx + 380,
+                FontRole::MonoBold,
+                11,
+                tr(lang, "LARP-MORE-BETTER v0.8.1 SUITE"),
+                pal.text_muted,
+            );
+            let rr_short = if state.lmb_rr_raw { "Beer RR ON" } else { "Beer RR OFF" };
+            let rt_short = if state.lmb_rt_crisp { "Crisp RT" } else { "Std RT" };
+            let heap_short = match state.lmb_nvprofile_ok {
+                Some(true) => "Heap OK",
+                Some(false) => "Heap Fix!",
+                None => "Heap ?",
+            };
+            let badge_txt = format!("{rr_short} • {rt_short} • FG {} • {heap_short}", state.lmb_fg_mult);
+            let badge_col = if state.lmb_nvprofile_ok == Some(false) {
+                pal.warning
+            } else if state.lmb_rr_raw {
+                pal.success
+            } else {
+                pal.accent_2
+            };
+            self.draw_text_right(
+                cx + cw - 16,
+                info_y + 10,
+                cx + 250,
+                FontRole::MonoBold,
+                10,
+                &badge_txt,
+                badge_col,
+            );
+            let cache_display = if state.lmb_cache_dir.is_empty() {
+                "Shader Cache: (Auto-detected from lmb.toml)".to_owned()
+            } else {
+                format!("Shader Cache: {}", state.lmb_cache_dir)
+            };
+            self.draw_text_ellipsis(
+                cx + 16,
+                info_y + 28,
+                cx + cw - 16,
+                FontRole::MonoReg,
+                11,
+                &cache_display,
+                pal.text_muted,
+            );
+            let btn_y = info_y + 50;
+            let btn_h = 30;
+            let gap = 10;
+            let b1_w = 166;
+            let b2_w = 166;
+            let b3_w = 166;
+            let b4_w = (cw - 32 - b1_w - b2_w - b3_w - gap * 3).max(110);
+            let b1_rc = UiRect::new(cx + 16, btn_y, b1_w, btn_h);
+            let b2_rc = UiRect::new(b1_rc.x + b1_w + gap, btn_y, b2_w, btn_h);
+            let b3_rc = UiRect::new(b2_rc.x + b2_w + gap, btn_y, b3_w, btn_h);
+            let b4_rc = UiRect::new(b3_rc.x + b3_w + gap, btn_y, b4_w, btn_h);
+            state.hit_rects.push((b1_rc, HitId::BtnLmbToggleRrRaw));
+            state.hit_rects.push((b2_rc, HitId::BtnLmbCycleFg));
+            state.hit_rects.push((b3_rc, HitId::BtnLmbNvProfile));
+            state.hit_rects.push((b4_rc, HitId::BtnLmbOpenCache));
+
+            let (rr_lbl, rr_col) = if state.lmb_rr_raw {
+                ("✓ Beer RR: ON", pal.success)
+            } else {
+                ("Beer RR: OFF", pal.text_secondary)
+            };
+            let fg_lbl = format!("FG: {}", state.lmb_fg_mult);
+            let fg_col = if state.lmb_fg_mult.eq_ignore_ascii_case("off") {
+                pal.accent_2
+            } else {
+                pal.success
+            };
+            let (hp_lbl, hp_col) = match state.lmb_nvprofile_ok {
+                Some(true) => ("✓ NV Heap OK", pal.success),
+                Some(false) => ("Fix NV Heap ↗", pal.warning),
+                None => ("NV Heap Fix ↗", pal.accent_2),
+            };
+            self.draw_themed_button(b1_rc, rr_lbl, rr_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnLmbToggleRrRaw, state.pressed_id == HitId::BtnLmbToggleRrRaw);
+            self.draw_themed_button(b2_rc, &fg_lbl, fg_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnLmbCycleFg, state.pressed_id == HitId::BtnLmbCycleFg);
+            self.draw_themed_button(b3_rc, hp_lbl, hp_col, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnLmbNvProfile, state.pressed_id == HitId::BtnLmbNvProfile);
+            self.draw_themed_button(b4_rc, "Open Cache ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnLmbOpenCache, state.pressed_id == HitId::BtnLmbOpenCache);
         } else {
         self.draw_text(cx + 16, info_y + 10, cx + 380, FontRole::MonoBold, 11, tr(lang, "AMD FSR 4.1.2 & AMD DLSS 5 ADD-ONS"), pal.text_muted);
         let amd_badge_txt = if state.fsr_update_required || state.amdnr_update_required {
@@ -5036,8 +4672,14 @@ impl LauncherRenderer {
         self.draw_themed_button(nh_rc, "NeuralHub ↗", pal.accent_3, pal.well_bg, pal.text_primary, state.hover_id == HitId::BtnOpenNeuralHub, state.pressed_id == HitId::BtnOpenNeuralHub);
         }
 
-        // Danger Zone Card (y = 442..556 on standard; y = 478..592 on 2-row Bogdy suite)
-        let dz_y = if state.is_bogdy() { 478 } else { 442 };
+        // Danger Zone Card (y = 442..556 on standard; y = 450..564 on LMB; y = 478..592 on 2-row Bogdy suite)
+        let dz_y = if state.is_bogdy() {
+            478
+        } else if state.is_lmb() {
+            450
+        } else {
+            442
+        };
         let dz_h = 114;
         let safe_rc = UiRect::new(cx + cw - 364, dz_y + 66, 170, 36);
         let uninst_rc = UiRect::new(cx + cw - 184, dz_y + 66, 168, 36);
@@ -6864,105 +6506,6 @@ mod tests {
     }
 
     #[test]
-    fn benchmark_tab_renders_cleanly_across_all_themes_and_languages() {
-        use m0_mod_menu::config::Language;
-        use m0_mod_menu::live_bench::{BenchmarkReport, TrialMetrics, TrialRecord};
-        use std::collections::BTreeMap;
-
-        let mut renderer = LauncherRenderer::new();
-        let hw = HardwareProfile::default();
-        for theme in [
-            LauncherTheme::ObsidianBlue,
-            LauncherTheme::MonsterPlush,
-            LauncherTheme::ViceGlass,
-            LauncherTheme::CyberViolet,
-        ] {
-            for lang in [Language::English, Language::Turkish, Language::Chinese] {
-                let mut st = LauncherState::new_vodka(
-                    hw.clone(),
-                    Some(std::path::PathBuf::from(r"D:\Vodka")),
-                    HotkeySettings::default(),
-                    PresetChoice::SmartBalanced,
-                );
-                st.theme = theme;
-                st.language = lang;
-                st.active_tab = NavTab::Benchmark;
-                st.nav_pill_y = 5.0;
-
-                // Idle pass
-                renderer.render(&mut st, true);
-                assert!(st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnBenchStart));
-                assert!(st.hit_rects.iter().any(|(_, h)| *h == HitId::NavBenchmark));
-                for (rc, h) in &st.hit_rects {
-                    assert!(
-                        rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,
-                        "hit rect {h:?} out of bounds in {theme:?}/{lang:?}: {rc:?}"
-                    );
-                }
-
-                // Completed report pass
-                let m_bl = TrialMetrics {
-                    avg_fps: 52.0,
-                    one_pct_low_fps: 39.0,
-                    p99_ms: 25.4,
-                    vram_used_mb: 11200,
-                    vram_budget_mb: 15000,
-                    ..Default::default()
-                };
-                let m_wn = TrialMetrics {
-                    avg_fps: 67.5,
-                    one_pct_low_fps: 54.0,
-                    p99_ms: 18.5,
-                    vram_used_mb: 9800,
-                    vram_budget_mb: 15000,
-                    ..Default::default()
-                };
-                st.bench.last_report = Some(BenchmarkReport {
-                    timestamp_unix: 1700000000,
-                    target: m0_mod_menu::live_bench::BenchTarget::BestBalanced,
-                    depth: m0_mod_menu::live_bench::SweepDepth::Quick,
-                    target_fps_floor: 60.0,
-                    vram_headroom_mb: 768,
-                    baseline: TrialRecord {
-                        index: 0,
-                        stage: "Baseline".into(),
-                        label: "Current".into(),
-                        settings: BTreeMap::from([("volumetric_fog".into(), "ultra".into())]),
-                        metrics: m_bl,
-                        score: m0_mod_menu::live_bench::TrialScore {
-                            total: 50.0,
-                            visual_score: 62.0,
-                            stability_ok: true,
-                        },
-                    },
-                    winner: TrialRecord {
-                        index: 5,
-                        stage: "Refine".into(),
-                        label: "Winner".into(),
-                        settings: BTreeMap::from([("volumetric_fog".into(), "medium".into())]),
-                        metrics: m_wn,
-                        score: m0_mod_menu::live_bench::TrialScore {
-                            total: 82.0,
-                            visual_score: 60.0,
-                            stability_ok: true,
-                        },
-                    },
-                    trials: Vec::new(),
-                    applied: true,
-                });
-                st.bench.progress_t = 1.0;
-                renderer.render(&mut st, true);
-                for (rc, h) in &st.hit_rects {
-                    assert!(
-                        rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,
-                        "hit rect {h:?} out of bounds (report) in {theme:?}/{lang:?}: {rc:?}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
     fn ps5_presets_and_settings_fit_all_themes_and_languages() {
         let mut renderer = LauncherRenderer::new();
         let mut hw_4k_nv = HardwareProfile {
@@ -7010,6 +6553,8 @@ mod tests {
                     ("presets_rx9070", hw_rx9070.clone(), NavTab::Presets, AppEdition::VodkaBooster),
                     ("settings_vodka", hw_4k_nv.clone(), NavTab::Settings, AppEdition::VodkaBooster),
                     ("settings_bogdy", hw_4k_nv.clone(), NavTab::Settings, AppEdition::VictoryBogdyNvidia),
+                    ("dashboard_lmb", hw_4k_nv.clone(), NavTab::Dashboard, AppEdition::LarpMoreBetter),
+                    ("settings_lmb", hw_4k_nv.clone(), NavTab::Settings, AppEdition::LarpMoreBetter),
                 ] {
                     let mut st = LauncherState::new_with_edition(
                         edition,
@@ -7021,8 +6566,22 @@ mod tests {
                     st.theme = theme;
                     st.language = lang;
                     st.active_tab = tab;
+                    if label == "dashboard_lmb" {
+                        st.mod_menu_only = true;
+                        st.already_installed = true;
+                    }
                     st.recent_crash_note = Some("Recent crash detected (1m ago) in crashes.log — try Safe Launch (No FG/RT).".into());
                     renderer.render(&mut st, true);
+                    if label == "dashboard_lmb" {
+                        assert!(
+                            st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnPresetApply),
+                            "LMB Dashboard must expose Preset Selector even when mod_menu_only=true ({theme:?}/{lang:?})"
+                        );
+                        assert!(
+                            !st.hit_rects.iter().any(|(_, h)| *h == HitId::ToggleModMenuOnly),
+                            "LMB Dashboard must not expose ToggleModMenuOnly pill ({theme:?}/{lang:?})"
+                        );
+                    }
                     for (rc, h) in &st.hit_rects {
                         assert!(
                             rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= BASE_W && rc.y + rc.h <= BASE_H,

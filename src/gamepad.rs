@@ -85,6 +85,19 @@ pub const WAYPOINT_PAD_CHOICES: &[u32] = &[
     0,
 ];
 
+pub const DELIVER_VEH_PAD_CHOICES: &[u32] = &[
+    0,
+    PAD_RB | PAD_DPAD_DOWN,
+    PAD_RB | PAD_DPAD_LEFT,
+    PAD_RB | PAD_DPAD_RIGHT,
+    PAD_RB | PAD_DPAD_UP,
+    PAD_LB | PAD_DPAD_DOWN,
+    PAD_L3 | PAD_DPAD_RIGHT,
+    PAD_L3 | PAD_DPAD_DOWN,
+    PAD_TOUCHPAD,
+    PAD_MUTE,
+];
+
 const TRIGGER_DIGITAL_THRESHOLD: u8 = 140;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

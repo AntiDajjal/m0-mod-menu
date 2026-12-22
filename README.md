@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v2.1.1</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>VIctory-Bogdy-nvidia-Launcher.exe</code> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v2.2.0</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>VIctory-Bogdy-nvidia-Launcher.exe</code> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
 </p>
 
 > [!TIP]
@@ -120,7 +120,7 @@ Works with **Darner, Victory, Foxhunter, Vodka, Larp, Clancy, and every other GT
    - **Silent CLI:** `M0-Trainer-Only.exe --inject [exe_or_pid] [--dll "<custom.dll>"] [--trainer-key F4] [--waypoint-key F6] [--lang en|tr|zh-cn]` or `--export-standalone "C:\Path\To\Port\mods"`.
 
 ### Option 5 — Manual Drop-In ZIP
-Download **`M0-Mod-Menu-v2.1.1-Manual-Windows-x64.zip`** and copy:
+Download **`M0-Mod-Menu-v2.2.0-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
 - VODKA (`skuza-oss/vodka`): `dxgi.dll` → `<Vodka>\dxgi.dll` (beside `vodka.exe`), and `rvas.json` & `names.json` → `<Vodka>\M0ModMenu\trainer\` — or simply run **`M0-Vodka-Booster.exe`**!
 - **All Other PC Ports / OptiScaler / AMDNR Users (Zero Conflict):** Do **not** overwrite `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → your port's **`mods\M0ModMenu.dll`** alongside `trainer\rvas.json` & `names.json` — or simply run **`M0-Trainer-Only.exe`** (or **`M0-Mod-Menu-Larp.exe`** / **`M0-Vodka-Booster.exe`**)!
@@ -151,7 +151,7 @@ Download **`M0-Mod-Menu-v2.1.1-Manual-Windows-x64.zip`** and copy:
 
 ### Antivirus / VirusTotal Transparency
 - **`M0-Mod-Menu-Larp.exe`** is 100% open-source Rust (see [installer/src](installer/src)) and embeds `dxgi.dll`, `rvas.json`, and `names.json` **uncompressed** so antivirus engines can inspect the payload directly.
-- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v2.1.1-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
+- Because open-source community releases are **unsigned** (no paid Authenticode EV certificate), a handful of aggressive static-ML scanners on VirusTotal can still occasionally show generic heuristics on new hashes. Every commit is built and tested publicly via [GitHub Actions](.github/workflows/ci.yml); if you prefer not to run an `.exe`, use **`M0-Mod-Menu-v2.2.0-Manual-Windows-x64.zip`** or compile from source yourself with `Build-M0.cmd`.
 
 ---
 
@@ -169,7 +169,7 @@ All three main hotkeys can be customized in **`M0-Mod-Menu-Larp.exe`** (click-to
 | **`Alt + Insert`** | Cycle Smart Performance Presets |
 | **`Shift + Insert`** | Toggle optional DLSS 5 Neural Engine *(if installed in `Larp\M0ModMenu\neural\`)* |
 | **Mouse** | Full hover, Left-Click select/adjust, Right-Click back, Scroll Wheel *(zero camera spin!)* |
-| **Keyboard** | Arrow keys / Numpad `8/2/4/6/5/0`, `Enter`, `Backspace` / `Esc`, `PgUp` / `PgDn` |
+| **Keyboard** | Arrow keys / Numpad `8/2/4/6/5/0`, `Enter`, `Backspace` / `Esc`, `PgUp` / `PgDn`, `Q` / `E` & Left/Right inner-tab switching |
 | **Gamepad (Xbox + DualShock 4 / DualSense)** | Fully customizable in Launcher Keybinds & in-game (**HUD, Hotkeys & Themes**): default **`LB/L1 + D-Right`** menu • **`LB/L1 + D-Up`** trainer • **`LB/L1 + D-Left`** waypoint • `LB/L1`/`RB/R1` tabs • D-Pad navigate • `A/Cross` select • `B/Circle` back (native Sony USB/Bluetooth HID + XInput) |
 
 > **Zero Hotkey Collisions:** Reserves `F5` (Protagonist Swap), `F7`–`F10` (Larp native controls & settings) cleanly.

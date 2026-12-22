@@ -428,7 +428,12 @@
     "sky_tint3_rgb_off": "0x06dc",
     "sky_night1_rgb_off": "0x0708",
     "sky_night2_rgb_off": "0x0718",
-    "sky_moon_rgb_off": "0x074c"
+    "sky_moon_rgb_off": "0x074c",
+    "world_limits_max_z": "0x0a9d6098",
+    "world_limits_cached_max_z": "0x09e24f48",
+    "world_limits_max_vec_z": "0x0615b258",
+    "world_limits_z_max_f32": "0x0615dd3c",
+    "world_oob_z_max_f32": "0x06168438"
   },
   "hooks": {
     "main_tick_callsite": "0x0b0c9bd",
@@ -458,6 +463,8 @@
     "rainbo_ped_pass_callsite": "0x0310ef0f",
     "rainbo_ped_scen_callsite": "0x02f35c16",
     "rainbo_ped_orig_target": "0x009ac2e0",
+    "flight_height_over_limit_fn": "0x0018f650",
+    "flight_height_limit_fn": "0x00b84c90",
     "map_target_mode": "0x0ab56f20",
     "map_target_pos": "0x0ab56f30",
     "map_focus_pos": "0x0ab56f50",

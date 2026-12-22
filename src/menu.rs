@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    BoostConfig, HardwareProfile, OPEN_VK_CHOICES, SmartPreset, TRAINER_VK_CHOICES,
-    WAYPOINT_VK_CHOICES, resolve_stuff_dir, vk_display_name,
+    BoostConfig, DELIVER_VEH_VK_CHOICES, HardwareProfile, OPEN_VK_CHOICES, SmartPreset,
+    TRAINER_VK_CHOICES, WAYPOINT_VK_CHOICES, resolve_stuff_dir, vk_display_name,
 };
 use crate::governor;
 use crate::injector;
@@ -49,6 +49,20 @@ pub const SLIDER_VAL_RESERVE: i32 = 102;
 pub const DLSS5_SUBTABS: [&str; 4] = ["Neural Engine", "Boost & FG", "Display & HDR", "Presets"];
 /// AMD-tailored sub-tab labels for `SubmenuId::Dlss5Engine` on Radeon GPUs.
 pub const AMD_HUB_SUBTABS: [&str; 4] = ["AMD Hub", "FSR & FG", "HDR & Shield", "Profiles"];
+
+// Segregated sub-tab bars for major Built-In GTA VI Trainer pages (Q/E, [/], LT/RT, mouse click).
+pub const TRAINER_HOME_SUBTABS: [&str; 4] = ["All", "Player", "Ride & Gun", "World"];
+pub const TRAINER_PLAYER_SUBTABS: [&str; 4] =
+    ["Vitals & Law", "Superpowers", "Survival", "Camera & Scale"];
+pub const TRAINER_VEHICLES_SUBTABS: [&str; 3] = ["Catalog", "Spawn Setup", "Garage & Clean"];
+pub const TRAINER_CUSTOMS_SUBTABS: [&str; 4] =
+    ["Garage & Tune", "Power & Air", "Paint & Neon", "Doors & Locks"];
+pub const TRAINER_WEAPONS_SUBTABS: [&str; 3] = ["Armory & Ammo", "Combat Mods", "Special & Fun"];
+pub const TRAINER_TELEPORT_SUBTABS: [&str; 3] = ["Quick & FreeCam", "World Atlas", "Bookmarks"];
+pub const TRAINER_WORLD_SUBTABS: [&str; 4] = ["Map & Time", "Weather & Sky", "Physics", "Population"];
+pub const TRAINER_PEDS_SUBTABS: [&str; 3] = ["Bodyguards", "Ped Spawner", "World Chaos"];
+pub const TRAINER_WARDROBE_SUBTABS: [&str; 4] =
+    ["Studios", "Fitting & Rules", "Quick Actions", "Fursuit Mod"];
 
 #[derive(Clone, Debug)]
 pub enum DeferredIo {
@@ -540,9 +554,11 @@ pub enum ItemAction {
     CycleOpenHotkey,
     CycleTrainerHotkey,
     CycleWaypointHotkey,
+    CycleDeliverVehHotkey,
     BindOpenPad,
     BindTrainerPad,
     BindWaypointPad,
+    BindDeliverVehPad,
     ToggleAutoCheckUpdates,
     ToggleAutoInstallUpdates,
     ToggleQuickHotkeys,
@@ -587,6 +603,7 @@ impl ItemAction {
                     | crate::trainer_ui::TrainerAction::WarpRegisteredVeh(_)
                     | crate::trainer_ui::TrainerAction::SetActiveRegisteredVeh(_)
                     | crate::trainer_ui::TrainerAction::UnregisterVeh(_)
+                    | crate::trainer_ui::TrainerAction::SetFunGunMode(_)
             )
         )
     }
@@ -1067,9 +1084,118 @@ impl BoostMenuState {
             && cy <= PRESET_CHIP_Y + PRESET_CHIP_H + 2
     }
 
+    /// Returns the horizontal sub-tab labels for the current submenu, if segregated.
+    pub fn active_subtab_labels(&self) -> Option<&'static [&'static str]> {
+        match self.submenu {
+            SubmenuId::Dlss5Engine => Some(if self.hw.is_amd {
+                &AMD_HUB_SUBTABS
+            } else {
+                &DLSS5_SUBTABS
+            }),
+            SubmenuId::TrainerHome => Some(&TRAINER_HOME_SUBTABS),
+            SubmenuId::TrainerPlayer => Some(&TRAINER_PLAYER_SUBTABS),
+            SubmenuId::TrainerVehicles => Some(&TRAINER_VEHICLES_SUBTABS),
+            SubmenuId::TrainerVehicleCustoms => Some(&TRAINER_CUSTOMS_SUBTABS),
+            SubmenuId::TrainerWeapons => Some(&TRAINER_WEAPONS_SUBTABS),
+            SubmenuId::TrainerTeleport => Some(&TRAINER_TELEPORT_SUBTABS),
+            SubmenuId::TrainerWorld => Some(&TRAINER_WORLD_SUBTABS),
+            SubmenuId::TrainerPeds => Some(&TRAINER_PEDS_SUBTABS),
+            SubmenuId::TrainerWardrobeHub => Some(&TRAINER_WARDROBE_SUBTABS),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn has_subtabs(&self) -> bool {
+        self.active_subtab_labels().is_some()
+    }
+
     #[inline]
     pub fn has_dlss5_subtabs(&self) -> bool {
         self.submenu == SubmenuId::Dlss5Engine
+    }
+
+    pub fn active_subtab(&self) -> u8 {
+        match self.submenu {
+            SubmenuId::Dlss5Engine => self.dlss5_tab,
+            SubmenuId::TrainerHome => self.trainer.home_tab,
+            SubmenuId::TrainerPlayer => self.trainer.player_tab,
+            SubmenuId::TrainerVehicles => self.trainer.vehicles_tab,
+            SubmenuId::TrainerVehicleCustoms => self.trainer.customs_tab,
+            SubmenuId::TrainerWeapons => self.trainer.weapons_tab,
+            SubmenuId::TrainerTeleport => self.trainer.teleport_tab,
+            SubmenuId::TrainerWorld => self.trainer.world_tab,
+            SubmenuId::TrainerPeds => self.trainer.peds_tab,
+            SubmenuId::TrainerWardrobeHub => self.trainer.wardrobe_tab,
+            _ => 0,
+        }
+    }
+
+    pub fn set_active_subtab(&mut self, tab: u8) {
+        let Some(labels) = self.active_subtab_labels() else {
+            return;
+        };
+        let clamped = tab.min(labels.len().saturating_sub(1) as u8);
+        let slot: &mut u8 = match self.submenu {
+            SubmenuId::Dlss5Engine => &mut self.dlss5_tab,
+            SubmenuId::TrainerHome => &mut self.trainer.home_tab,
+            SubmenuId::TrainerPlayer => &mut self.trainer.player_tab,
+            SubmenuId::TrainerVehicles => &mut self.trainer.vehicles_tab,
+            SubmenuId::TrainerVehicleCustoms => &mut self.trainer.customs_tab,
+            SubmenuId::TrainerWeapons => &mut self.trainer.weapons_tab,
+            SubmenuId::TrainerTeleport => &mut self.trainer.teleport_tab,
+            SubmenuId::TrainerWorld => &mut self.trainer.world_tab,
+            SubmenuId::TrainerPeds => &mut self.trainer.peds_tab,
+            SubmenuId::TrainerWardrobeHub => &mut self.trainer.wardrobe_tab,
+            _ => return,
+        };
+        if *slot != clamped {
+            *slot = clamped;
+            self.cursor = 0;
+            self.dragging_slider_idx = None;
+            self.rebuild_items();
+            self.snap_cursor_to_selectable(1);
+            self.sync_vehicle_preview();
+            self.dirty_ui = true;
+        }
+    }
+
+    /// True when the currently highlighted row consumes Left/Right to step a value,
+    /// slider, or segmented selector (so Left/Right adjusts the row instead of cycling inner tabs).
+    pub fn selected_consumes_left_right(&self) -> bool {
+        let Some(item) = self.items.get(self.cursor) else {
+            return false;
+        };
+        if item.action.is_non_stepper_button() {
+            return false;
+        }
+        matches!(
+            item.right,
+            ItemRight::Value(_) | ItemRight::Slider { .. } | ItemRight::Segmented { .. }
+        )
+    }
+
+    /// Handles Left (`-1`) or Right (`+1`) navigation from keyboard or controller:
+    /// - Adjusts the selected row when it is a slider, segmented selector, or stepper value.
+    /// - Otherwise, when the current page has inner sub-tabs, switches inner tabs (fresh press only).
+    /// - Otherwise delegates to `activate(delta)` to preserve existing behavior.
+    pub fn navigate_lr(&mut self, delta: i32, allow_tab_repeat: bool) -> DeferredIo {
+        if self.has_subtabs() && !self.selected_consumes_left_right() {
+            if allow_tab_repeat {
+                self.cycle_active_subtab(delta);
+            }
+            return DeferredIo::None;
+        }
+        self.activate(delta)
+    }
+
+    pub fn cycle_active_subtab(&mut self, delta: i32) {
+        let Some(labels) = self.active_subtab_labels() else {
+            return;
+        };
+        let cur = self.active_subtab() as i32;
+        let next = (cur + delta).rem_euclid(labels.len() as i32) as u8;
+        self.set_active_subtab(next);
     }
 
     #[inline]
@@ -1077,7 +1203,7 @@ impl BoostMenuState {
         MENU_Y
             + MENU_BANNER_H
             + MENU_SUB_H
-            + if self.has_dlss5_subtabs() {
+            + if self.has_subtabs() {
                 DLSS5_SUBTAB_H
             } else {
                 0
@@ -1086,26 +1212,24 @@ impl BoostMenuState {
     }
 
     pub fn set_dlss5_tab(&mut self, tab: u8) {
-        let clamped = tab.min(3);
-        if self.submenu == SubmenuId::Dlss5Engine && self.dlss5_tab != clamped {
-            self.dlss5_tab = clamped;
-            self.cursor = 0;
-            self.dragging_slider_idx = None;
-            self.rebuild_items();
-            self.dirty_ui = true;
+        if self.submenu == SubmenuId::Dlss5Engine {
+            self.set_active_subtab(tab);
         }
     }
 
     pub fn cycle_dlss5_tab(&mut self, delta: i32) {
-        if self.submenu != SubmenuId::Dlss5Engine {
-            return;
+        if self.submenu == SubmenuId::Dlss5Engine {
+            self.cycle_active_subtab(delta);
         }
-        let next = (self.dlss5_tab as i32 + delta).rem_euclid(DLSS5_SUBTABS.len() as i32) as u8;
-        self.set_dlss5_tab(next);
     }
 
-    pub fn hit_test_dlss5_subtabs(&self, cx: i32, cy: i32) -> Option<u8> {
-        if !self.open || !self.cfg.mouse_nav || !self.has_dlss5_subtabs() {
+    pub fn hit_test_subtabs(&self, cx: i32, cy: i32) -> Option<u8> {
+        if !self.open || !self.cfg.mouse_nav {
+            return None;
+        }
+        let labels = self.active_subtab_labels()?;
+        let n = labels.len() as i32;
+        if n <= 0 {
             return None;
         }
         let bar_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H;
@@ -1117,9 +1241,17 @@ impl BoostMenuState {
         if cx < inner_x || cx >= inner_x + inner_w {
             return None;
         }
-        let tab_w = inner_w / DLSS5_SUBTABS.len() as i32;
-        let idx = ((cx - inner_x) / tab_w.max(1)).clamp(0, 3) as u8;
+        let tab_w = (inner_w / n).max(1);
+        let idx = ((cx - inner_x) / tab_w).clamp(0, n - 1) as u8;
         Some(idx)
+    }
+
+    pub fn hit_test_dlss5_subtabs(&self, cx: i32, cy: i32) -> Option<u8> {
+        if self.submenu == SubmenuId::Dlss5Engine {
+            self.hit_test_subtabs(cx, cy)
+        } else {
+            None
+        }
     }
 
     pub fn selected_item(&self) -> Option<&MenuItem> {
@@ -3868,7 +4000,11 @@ impl BoostMenuState {
                 let choices: Vec<u32> = OPEN_VK_CHOICES
                     .iter()
                     .copied()
-                    .filter(|&k| k != self.cfg.trainer_vk && k != self.cfg.waypoint_vk)
+                    .filter(|&k| {
+                        k != self.cfg.trainer_vk
+                            && k != self.cfg.waypoint_vk
+                            && k != self.cfg.deliver_veh_vk
+                    })
                     .collect();
                 if !choices.is_empty() {
                     let pos = choices
@@ -3885,7 +4021,11 @@ impl BoostMenuState {
                 let choices: Vec<u32> = TRAINER_VK_CHOICES
                     .iter()
                     .copied()
-                    .filter(|&k| k != self.cfg.open_vk && k != self.cfg.waypoint_vk)
+                    .filter(|&k| {
+                        k != self.cfg.open_vk
+                            && k != self.cfg.waypoint_vk
+                            && k != self.cfg.deliver_veh_vk
+                    })
                     .collect();
                 if !choices.is_empty() {
                     let pos = choices
@@ -3902,7 +4042,12 @@ impl BoostMenuState {
                 let choices: Vec<u32> = WAYPOINT_VK_CHOICES
                     .iter()
                     .copied()
-                    .filter(|&k| k == 0 || (k != self.cfg.open_vk && k != self.cfg.trainer_vk))
+                    .filter(|&k| {
+                        k == 0
+                            || (k != self.cfg.open_vk
+                                && k != self.cfg.trainer_vk
+                                && k != self.cfg.deliver_veh_vk)
+                    })
                     .collect();
                 if !choices.is_empty() {
                     let pos = choices
@@ -3910,6 +4055,28 @@ impl BoostMenuState {
                         .position(|&v| v == self.cfg.waypoint_vk)
                         .unwrap_or(0) as i32;
                     self.cfg.waypoint_vk =
+                        choices[(pos + d).rem_euclid(choices.len() as i32) as usize];
+                }
+                save_auto = true;
+            }
+            ItemAction::CycleDeliverVehHotkey => {
+                let d = if delta == 0 { 1 } else { delta };
+                let choices: Vec<u32> = DELIVER_VEH_VK_CHOICES
+                    .iter()
+                    .copied()
+                    .filter(|&k| {
+                        k == 0
+                            || (k != self.cfg.open_vk
+                                && k != self.cfg.trainer_vk
+                                && k != self.cfg.waypoint_vk)
+                    })
+                    .collect();
+                if !choices.is_empty() {
+                    let pos = choices
+                        .iter()
+                        .position(|&v| v == self.cfg.deliver_veh_vk)
+                        .unwrap_or(0) as i32;
+                    self.cfg.deliver_veh_vk =
                         choices[(pos + d).rem_euclid(choices.len() as i32) as usize];
                 }
                 save_auto = true;
@@ -3922,10 +4089,15 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
+                    let choices: Vec<u32> = crate::gamepad::OPEN_PAD_CHOICES
+                        .iter()
+                        .copied()
+                        .filter(|&m| m == 0 || m != self.cfg.deliver_veh_pad)
+                        .collect();
                     self.cfg.open_pad = crate::gamepad::cycle_pad_choice(
                         self.cfg.open_pad,
                         delta,
-                        crate::gamepad::OPEN_PAD_CHOICES,
+                        &choices,
                         self.cfg.trainer_pad,
                         self.cfg.waypoint_pad,
                     );
@@ -3940,10 +4112,15 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
+                    let choices: Vec<u32> = crate::gamepad::TRAINER_PAD_CHOICES
+                        .iter()
+                        .copied()
+                        .filter(|&m| m == 0 || m != self.cfg.deliver_veh_pad)
+                        .collect();
                     self.cfg.trainer_pad = crate::gamepad::cycle_pad_choice(
                         self.cfg.trainer_pad,
                         delta,
-                        crate::gamepad::TRAINER_PAD_CHOICES,
+                        &choices,
                         self.cfg.open_pad,
                         self.cfg.waypoint_pad,
                     );
@@ -3958,10 +4135,38 @@ impl BoostMenuState {
                         true,
                     );
                 } else {
+                    let choices: Vec<u32> = crate::gamepad::WAYPOINT_PAD_CHOICES
+                        .iter()
+                        .copied()
+                        .filter(|&m| m == 0 || m != self.cfg.deliver_veh_pad)
+                        .collect();
                     self.cfg.waypoint_pad = crate::gamepad::cycle_pad_choice(
                         self.cfg.waypoint_pad,
                         delta,
-                        crate::gamepad::WAYPOINT_PAD_CHOICES,
+                        &choices,
+                        self.cfg.open_pad,
+                        self.cfg.trainer_pad,
+                    );
+                    save_auto = true;
+                }
+            }
+            ItemAction::BindDeliverVehPad => {
+                if delta == 0 {
+                    crate::set_pad_capture_slot(4);
+                    self.push_toast(
+                        "Press & release Controller / DualShock buttons for Registered Ride (Esc = cancel, Backspace = Off)...",
+                        true,
+                    );
+                } else {
+                    let choices: Vec<u32> = crate::gamepad::DELIVER_VEH_PAD_CHOICES
+                        .iter()
+                        .copied()
+                        .filter(|&m| m == 0 || m != self.cfg.waypoint_pad)
+                        .collect();
+                    self.cfg.deliver_veh_pad = crate::gamepad::cycle_pad_choice(
+                        self.cfg.deliver_veh_pad,
+                        delta,
+                        &choices,
                         self.cfg.open_pad,
                         self.cfg.trainer_pad,
                     );
@@ -6719,6 +6924,14 @@ impl BoostMenuState {
                     "Works anytime in-world even with the menu closed.",
                 ),
                 MenuItem::value(
+                    "Registered Ride Hotkey",
+                    vk_display_name(c.deliver_veh_vk),
+                    ItemAction::CycleDeliverVehHotkey,
+                    ApplyMode::LiveInstant,
+                    "Default: Off (pick F11, F12, etc. to summon your active ride)",
+                    "Summons your active registered vehicle ahead of you anytime in-world.",
+                ),
+                MenuItem::value(
                     "Menu Controller",
                     fmt_pad_slot(1, c.open_pad),
                     ItemAction::BindOpenPad,
@@ -6746,6 +6959,16 @@ impl BoostMenuState {
                     "Enter/Cross to assign Waypoint TP combo; Left/Right presets",
                     format!(
                         "Detected: {pad_badge}. Instant map waypoint teleport (default L1/LB + D-Left is GTA radio-safe; Backspace = Off)."
+                    ),
+                ),
+                MenuItem::value(
+                    "Registered Ride Controller",
+                    fmt_pad_slot(4, c.deliver_veh_pad),
+                    ItemAction::BindDeliverVehPad,
+                    ApplyMode::LiveInstant,
+                    "Enter/Cross to assign Xbox or DualShock combo for Registered Ride",
+                    format!(
+                        "Detected: {pad_badge}. Summons your active registered vehicle anytime in-world (Backspace = Off)."
                     ),
                 ),
                 MenuItem::toggle(
@@ -8387,8 +8610,9 @@ mod tests {
         let mut menu = BoostMenuState::new(cfg, hw);
         menu.open = true;
 
-        // 1. Verify Wardrobe Hub exposes Burka / Hijab Mode controls.
+        // 1. Verify Wardrobe Hub exposes Burka / Hijab Mode controls on Fursuit Mod tab.
         menu.submenu = SubmenuId::TrainerWardrobeHub;
+        menu.set_active_subtab(3);
         menu.rebuild_items();
         let toggle_pos = menu
             .items
@@ -8643,6 +8867,7 @@ mod tests {
         // 1. World Atlas pagination (names.json has 200+ locations)
         let _ = m0_trainer_engine::names::reload(&std::path::PathBuf::from("assets/trainer"));
         menu.submenu = SubmenuId::TrainerTeleport;
+        menu.set_active_subtab(1);
         menu.rebuild_items();
         let atlas_count = m0_trainer_engine::locations().len();
         if atlas_count > SPAWNER_PAGE_SIZE {
@@ -8660,6 +8885,7 @@ mod tests {
 
         // 2. Ped Filter reset clears ped_page back to 0 cleanly
         menu.submenu = SubmenuId::TrainerPeds;
+        menu.set_active_subtab(1);
         menu.trainer.ped_page = 7;
         menu.rebuild_items();
         let filt_idx = menu
@@ -8843,8 +9069,9 @@ mod tests {
         assert!(crate::trainer_ui::CASH_ACCOUNTS[1].contains("BuckMe"));
         assert!(crate::trainer_ui::CASH_ACCOUNTS[3].contains("Both"));
 
-        // 5. Vehicle Spawner exposes selective Spawn With Alarm Disabled toggle (ON by default)
+        // 5. Vehicle Spawner exposes selective Spawn With Alarm Disabled toggle (ON by default) on Spawn Setup tab
         menu.submenu = SubmenuId::TrainerVehicles;
+        menu.set_active_subtab(1);
         menu.rebuild_items();
         let alarm_idx = menu
             .items
@@ -9459,6 +9686,7 @@ mod tests {
         assert!((hook::veh_slam_z() - 0.0).abs() < 1e-6);
 
         menu.submenu = SubmenuId::TrainerVehicleCustoms;
+        menu.set_active_subtab(1);
         menu.rebuild_items();
         let fly_item = menu
             .items
@@ -9566,6 +9794,7 @@ mod tests {
         assert!(renderer.pixels.iter().any(|&p| p != 0));
 
         menu.submenu = SubmenuId::TrainerVehicleCustoms;
+        menu.set_active_subtab(2);
         menu.rebuild_items();
         if let Some(p_idx) = menu.items.iter().position(|it| {
             matches!(
@@ -9613,5 +9842,144 @@ mod tests {
             "Night Clarity must lift shadows/brightness & remove vignette vs Day Cinema: day={p_day:?} night={p_night:?}"
         );
         m0_trainer_engine::hook::store_cached_world_clock_hm(-1, -1);
+    }
+
+    #[test]
+    fn trainer_segregated_subtabs_and_navigation_work() {
+        let hw = HardwareProfile::default();
+        let cfg = BoostConfig::for_hardware(&hw);
+        let mut menu = BoostMenuState::new(cfg, hw);
+        menu.open = true;
+
+        let expected: &[(SubmenuId, usize)] = &[
+            (SubmenuId::TrainerHome, 4),
+            (SubmenuId::TrainerPlayer, 4),
+            (SubmenuId::TrainerVehicles, 3),
+            (SubmenuId::TrainerVehicleCustoms, 4),
+            (SubmenuId::TrainerWeapons, 3),
+            (SubmenuId::TrainerTeleport, 3),
+            (SubmenuId::TrainerWorld, 4),
+            (SubmenuId::TrainerPeds, 3),
+            (SubmenuId::TrainerWardrobeHub, 4),
+        ];
+
+        let mut renderer = crate::render::BoostRenderer::new();
+        for &(sub, tab_count) in expected {
+            menu.stack.clear();
+            if sub != SubmenuId::TrainerHome {
+                menu.stack.push((SubmenuId::TrainerHome, 0));
+            }
+            menu.submenu = sub;
+            menu.set_active_subtab(0);
+            menu.rebuild_items();
+            assert!(menu.has_subtabs(), "{sub:?} must expose sub-tab bar");
+            let labels = menu.active_subtab_labels().expect("subtab labels");
+            assert_eq!(labels.len(), tab_count, "{sub:?} tab count mismatch");
+
+            let bar_y = MENU_Y + MENU_BANNER_H + MENU_SUB_H + 10;
+            let inner_x = MENU_X + 12;
+            let tab_w = (MENU_W - 24) / tab_count as i32;
+            for t in 0..tab_count {
+                let cx = inner_x + t as i32 * tab_w + tab_w / 2;
+                assert_eq!(
+                    menu.hit_test_subtabs(cx, bar_y),
+                    Some(t as u8),
+                    "{sub:?} hit_test_subtabs failed for tab {t}"
+                );
+            }
+
+            for t in 0..tab_count {
+                assert_eq!(menu.active_subtab(), t as u8);
+                assert!(!menu.items.is_empty(), "{sub:?} tab {t} must not be empty");
+                assert!(
+                    !menu.items[menu.cursor].is_divider,
+                    "{sub:?} tab {t} cursor landed on a divider"
+                );
+                let dirty = renderer.render(&menu);
+                assert!(!dirty.is_empty(), "{sub:?} tab {t} failed to render");
+                menu.cycle_active_subtab(1);
+            }
+            assert_eq!(menu.active_subtab(), 0);
+            menu.cycle_active_subtab(-1);
+            assert_eq!(menu.active_subtab(), (tab_count - 1) as u8);
+            menu.set_active_subtab(0);
+        }
+
+        menu.submenu = SubmenuId::TrainerWeapons;
+        menu.set_active_subtab(2);
+        assert!(menu.items.iter().any(|it| matches!(
+            it.action,
+            ItemAction::Trainer(crate::trainer_ui::TrainerAction::SetFunGunMode(1))
+        )));
+        let _ = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::SetFunGunMode(1),
+            0,
+            &mut menu.trainer,
+        );
+        assert_eq!(menu.trainer.fun_gun_idx, 1);
+        let _ = crate::trainer_ui::execute_trainer_action(
+            crate::trainer_ui::TrainerAction::SetFunGunMode(0),
+            0,
+            &mut menu.trainer,
+        );
+        assert_eq!(menu.trainer.fun_gun_idx, 0);
+
+        // Left/Right switches inner tabs on non-stepper rows (submenu/toggle/action), fresh press only,
+        // while still stepping segmented/value/slider controls on adjustable rows.
+        menu.submenu = SubmenuId::TrainerHome;
+        menu.set_active_subtab(0);
+        menu.rebuild_items();
+        menu.cursor = 0;
+        menu.snap_cursor_to_selectable(1);
+        assert!(!menu.selected_consumes_left_right());
+        let _ = menu.navigate_lr(1, false);
+        assert_eq!(menu.active_subtab(), 0, "held repeat must not strobe inner tabs");
+        let _ = menu.navigate_lr(1, true);
+        assert_eq!(menu.active_subtab(), 1);
+        let _ = menu.navigate_lr(-1, true);
+        assert_eq!(menu.active_subtab(), 0);
+        let _ = menu.navigate_lr(-1, true);
+        assert_eq!(menu.active_subtab(), 3);
+
+        menu.submenu = SubmenuId::TrainerVehicleCustoms;
+        menu.set_active_subtab(1);
+        menu.rebuild_items();
+        let pwr_idx = menu
+            .items
+            .iter()
+            .position(|it| {
+                it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::CycleVehPowerMult)
+            })
+            .expect("Power Multiplier row missing");
+        menu.cursor = pwr_idx;
+        assert!(menu.selected_consumes_left_right());
+        let prev_pwr = menu.trainer.veh_power_idx;
+        let _ = menu.navigate_lr(1, true);
+        assert_eq!(menu.active_subtab(), 1, "Left/Right on stepper must not switch tabs");
+        assert_ne!(menu.trainer.veh_power_idx, prev_pwr, "Left/Right on stepper must adjust value");
+
+        // Headlights & High Beams toggles exposed in Vehicle Customs > Controls tab (tab 3).
+        menu.set_active_subtab(3);
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleVehHeadlights)
+        }));
+        assert!(menu.items.iter().any(|it| {
+            it.action == ItemAction::Trainer(crate::trainer_ui::TrainerAction::ToggleVehHighBeams)
+        }));
+
+        // Registered Ride keyboard + controller hotkey rows exposed in HudThemes.
+        menu.submenu = SubmenuId::HudThemes;
+        menu.rebuild_items();
+        assert!(
+            menu.items
+                .iter()
+                .any(|it| it.action == ItemAction::CycleDeliverVehHotkey)
+        );
+        assert!(
+            menu.items
+                .iter()
+                .any(|it| it.action == ItemAction::BindDeliverVehPad)
+        );
+        m0_trainer_engine::reset_all_to_vanilla();
     }
 }

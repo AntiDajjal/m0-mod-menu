@@ -653,262 +653,9 @@ fn cleanup_previous_setup_backups_async() {
         });
 }
 
-struct CliBenchArgs {
-    vodka_dir: Option<PathBuf>,
-    cfg: m0_mod_menu::live_bench::BenchConfig,
-    report_path: Option<PathBuf>,
-}
-
-fn parse_cli_benchmark_args(args: &[String]) -> Result<Option<CliBenchArgs>, String> {
-    if !args.iter().any(|a| a.eq_ignore_ascii_case("--benchmark")) {
-        return Ok(None);
-    }
-    let mut vodka_dir: Option<PathBuf> = None;
-    let mut cfg = m0_mod_menu::live_bench::BenchConfig::default();
-    cfg.auto_launch = false;
-    let mut report_path: Option<PathBuf> = None;
-    let mut i = 1usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a.eq_ignore_ascii_case("--benchmark") {
-            if let Some(next) = args.get(i + 1)
-                && !next.starts_with("--")
-            {
-                vodka_dir = Some(PathBuf::from(next));
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--optimize") {
-            let Some(v) = args.get(i + 1) else {
-                return Err("Missing value after --optimize (max-fps | max-visual | balanced)".into());
-            };
-            cfg.target = m0_mod_menu::live_bench::BenchTarget::from_cli(v).ok_or_else(|| {
-                format!("Invalid --optimize target '{v}' (valid: max-fps, max-visual, balanced)")
-            })?;
-            i += 2;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--depth") {
-            let Some(v) = args.get(i + 1) else {
-                return Err("Missing value after --depth (quick | thorough)".into());
-            };
-            cfg.depth = m0_mod_menu::live_bench::SweepDepth::from_cli(v).ok_or_else(|| {
-                format!("Invalid --depth value '{v}' (valid: quick, thorough)")
-            })?;
-            cfg.warmup_ms = cfg.depth.warmup_ms();
-            cfg.sample_ms = cfg.depth.sample_ms();
-            i += 2;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--target-fps") {
-            let Some(v) = args.get(i + 1) else {
-                return Err("Missing value after --target-fps".into());
-            };
-            let fps: f32 = v
-                .parse()
-                .map_err(|_| format!("Invalid --target-fps '{v}'"))?;
-            cfg.target_fps_floor = fps.clamp(15.0, 240.0);
-            i += 2;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--vram-headroom-mb") {
-            let Some(v) = args.get(i + 1) else {
-                return Err("Missing value after --vram-headroom-mb".into());
-            };
-            let mb: u32 = v
-                .parse()
-                .map_err(|_| format!("Invalid --vram-headroom-mb '{v}'"))?;
-            cfg.vram_headroom_mb = mb.clamp(256, 8192);
-            i += 2;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--launch") {
-            cfg.auto_launch = true;
-            i += 1;
-            continue;
-        }
-        if a.eq_ignore_ascii_case("--report") {
-            let Some(v) = args.get(i + 1) else {
-                return Err("Missing path after --report".into());
-            };
-            report_path = Some(PathBuf::from(v));
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    Ok(Some(CliBenchArgs {
-        vodka_dir,
-        cfg,
-        report_path,
-    }))
-}
-
-fn export_bench_report_files(
-    report: &m0_mod_menu::live_bench::BenchmarkReport,
-    base_dir_or_file: &Path,
-) -> Result<(PathBuf, PathBuf), String> {
-    let (json_path, txt_path) = if base_dir_or_file
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-    {
-        if let Some(parent) = base_dir_or_file.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent).map_err(|e| format!("create report dir: {e}"))?;
-        }
-        (
-            base_dir_or_file.to_path_buf(),
-            base_dir_or_file.with_extension("txt"),
-        )
-    } else {
-        std::fs::create_dir_all(base_dir_or_file)
-            .map_err(|e| format!("create report dir: {e}"))?;
-        let stem = format!("live_bench_{}", report.timestamp_unix);
-        (
-            base_dir_or_file.join(format!("{stem}.json")),
-            base_dir_or_file.join(format!("{stem}.txt")),
-        )
-    };
-    std::fs::write(&json_path, report.to_json()).map_err(|e| format!("write JSON report: {e}"))?;
-    std::fs::write(&txt_path, report.to_human_summary())
-        .map_err(|e| format!("write text report: {e}"))?;
-    Ok((json_path, txt_path))
-}
-
 pub fn run_app(edition: ui_state::AppEdition) {
     let args: Vec<String> = std::env::args().collect();
     cleanup_previous_setup_backups_async();
-
-    // Headless CLI Live Graphics Benchmark & Auto-Optimizer for VODKA
-    match parse_cli_benchmark_args(&args) {
-        Ok(Some(bargs)) => {
-            #[cfg(windows)]
-            {
-                use std::sync::atomic::AtomicBool;
-                use m0_mod_menu::live_bench::{BenchPipeClient, PIPE_NAME};
-
-                let raw_dir = match bargs.vodka_dir.or_else(ops::auto_detect_vodka_dir) {
-                    Some(d) => d,
-                    None => {
-                        eprintln!("[M0 ERROR] Could not find VODKA folder. Pass --benchmark \"<vodka_dir>\".");
-                        std::process::exit(1);
-                    }
-                };
-                let Some(vodka_dir) = ops::normalize_vodka_dir(&raw_dir) else {
-                    eprintln!("[M0 ERROR] Invalid VODKA folder (missing vodka.exe): {}", raw_dir.display());
-                    std::process::exit(1);
-                };
-                let data_dir = ops::resolve_vodka_data_dir(&vodka_dir);
-                let settings_ini = data_dir.join("7952987A").join("settings.ini");
-                let launcher_cfg = ops::find_vodka_launcher_config(&vodka_dir);
-                let cancel = AtomicBool::new(false);
-
-                println!(
-                    "[M0] Live Benchmark: {} | Target={} | Depth={} | 1%Floor={:.0} FPS | VRAM>={} MB",
-                    vodka_dir.display(),
-                    bargs.cfg.target.display_name(),
-                    bargs.cfg.depth.display_name(),
-                    bargs.cfg.target_fps_floor,
-                    bargs.cfg.vram_headroom_mb
-                );
-                let mut client = match BenchPipeClient::connect(PIPE_NAME) {
-                    Ok(c) => c,
-                    Err(first_err) => {
-                        if !ops::is_vodka_running() && bargs.cfg.auto_launch {
-                            println!("[M0] Launching VODKA via ops::launch_vodka_game...");
-                            if let Err(e) = ops::launch_vodka_game(&vodka_dir, None) {
-                                eprintln!("[M0 ERROR] Launch failed: {e}");
-                                std::process::exit(1);
-                            }
-                            let start = std::time::Instant::now();
-                            loop {
-                                if let Ok(c) = BenchPipeClient::connect(PIPE_NAME) {
-                                    break c;
-                                }
-                                if start.elapsed() > std::time::Duration::from_secs(90) {
-                                    eprintln!("[M0 ERROR] Timed out waiting for VODKA benchmark pipe.");
-                                    std::process::exit(1);
-                                }
-                                std::thread::sleep(std::time::Duration::from_millis(500));
-                            }
-                        } else {
-                            eprintln!("[M0 ERROR] {first_err}");
-                            std::process::exit(1);
-                        }
-                    }
-                };
-                let wait_start = std::time::Instant::now();
-                loop {
-                    match client.ping() {
-                        Ok((ready, _in_world, frames)) if ready && frames > 30 => break,
-                        Ok(_) if wait_start.elapsed() < std::time::Duration::from_secs(90) => {
-                            std::thread::sleep(std::time::Duration::from_millis(500));
-                        }
-                        Ok((ready, _, frames)) => {
-                            eprintln!("[M0 ERROR] Game not ready (bridge_ready={ready}, frames={frames}). Load into world first.");
-                            std::process::exit(1);
-                        }
-                        Err(e) => {
-                            eprintln!("[M0 ERROR] Pipe ping failed: {e}");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                match m0_mod_menu::live_bench::run_live_benchmark_session(
-                    &vodka_dir,
-                    &settings_ini,
-                    launcher_cfg.as_deref(),
-                    &bargs.cfg,
-                    &cancel,
-                    &mut client,
-                    |upd| {
-                        println!(
-                            "[M0] [{}/{}] {} — {} (Avg {:.1} | 1% {:.1} | p99 {:.1} ms | VRAM {}/{})",
-                            upd.trial_idx,
-                            upd.trial_total,
-                            upd.phase_label,
-                            upd.active_label,
-                            upd.live_metrics.avg_fps,
-                            upd.live_metrics.one_pct_low_fps,
-                            upd.live_metrics.p99_ms,
-                            upd.live_metrics.vram_used_mb,
-                            upd.live_metrics.vram_budget_mb
-                        );
-                    },
-                ) {
-                    Ok(report) => {
-                        println!("{}", report.to_human_summary());
-                        if let Some(ref rp) = bargs.report_path {
-                            match export_bench_report_files(&report, rp) {
-                                Ok((j, t)) => println!("[M0] Report saved: {} & {}", j.display(), t.display()),
-                                Err(e) => eprintln!("[M0 WARN] Could not export report: {e}"),
-                            }
-                        }
-                        std::process::exit(0);
-                    }
-                    Err(e) => {
-                        eprintln!("[M0 ERROR] Benchmark failed (rolled back): {e}");
-                        std::process::exit(1);
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                let _ = bargs;
-                eprintln!("[M0 ERROR] Live Benchmark requires Windows.");
-                std::process::exit(1);
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            eprintln!("[M0 ERROR] {e}");
-            std::process::exit(1);
-        }
-    }
 
     // Developer visual QA snapshot mode (renders all Vice Glass desktop views to PNGs)
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--snapshot-gui") {
@@ -1046,7 +793,14 @@ pub fn run_app(edition: ui_state::AppEdition) {
                 std::process::exit(1);
             }
         };
-        let install_res = if edition.is_bogdy() {
+        let install_res = if edition.is_lmb() {
+            ops::install_m0_lmb(
+                &p,
+                &hw,
+                hk,
+                cli_preset.unwrap_or(ops::PresetChoice::KeepCurrent),
+            )
+        } else if edition.is_bogdy() {
             ops::install_m0_bogdy(&p, &hw, hk)
         } else if edition.is_vodka() {
             ops::install_m0_vodka(&p, &hw, hk)
@@ -1058,7 +812,8 @@ pub fn run_app(edition: ui_state::AppEdition) {
                 for l in lines {
                     println!("[M0] {l}");
                 }
-                if !hk.mod_menu_only
+                if !edition.is_lmb()
+                    && !hk.mod_menu_only
                     && let Some(preset) = cli_preset
                     && preset != ops::PresetChoice::KeepCurrent
                 {
@@ -1100,7 +855,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
         };
         let mut hw = HardwareProfile::detect_basic();
         hw.probe_dxgi_now();
-        let norm_dir = if edition.is_bogdy() {
+        let norm_dir = if edition.is_lmb() {
+            ops::normalize_lmb_dir(&p)
+        } else if edition.is_bogdy() {
             ops::normalize_bogdy_dir(&p)
         } else if edition.is_vodka() {
             ops::normalize_vodka_dir(&p)
@@ -1127,7 +884,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
         if args.iter().any(|a| a.eq_ignore_ascii_case("--no-auto-install")) {
             hk.auto_install_updates = false;
         }
-        let preset_res = if edition.is_bogdy() {
+        let preset_res = if edition.is_lmb() {
+            ops::apply_preset_to_lmb(&p, &hw, hk, preset)
+        } else if edition.is_bogdy() {
             ops::apply_preset_to_bogdy(&p, &hw, hk, preset)
         } else if edition.is_vodka() {
             ops::apply_preset_to_vodka(&p, &hw, hk, preset)
@@ -1150,7 +909,9 @@ pub fn run_app(edition: ui_state::AppEdition) {
     if args.len() >= 3 && args[1].eq_ignore_ascii_case("--uninstall") {
         let p = PathBuf::from(&args[2]);
         let purge = args.iter().any(|a| a.eq_ignore_ascii_case("--purge"));
-        let uninstall_res = if edition.is_bogdy() {
+        let uninstall_res = if edition.is_lmb() {
+            ops::uninstall_m0_lmb(&p, purge)
+        } else if edition.is_bogdy() {
             ops::uninstall_m0_bogdy(&p, purge)
         } else if edition.is_vodka() {
             ops::uninstall_m0_vodka(&p, purge)
@@ -1357,6 +1118,7 @@ pub fn run_app(edition: ui_state::AppEdition) {
                     ui_state::AppEdition::TrainerOnly => standalone_exe_url,
                     ui_state::AppEdition::VodkaBooster => vodka_exe_url,
                     ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
+                    ui_state::AppEdition::LarpMoreBetter => None,
                     ui_state::AppEdition::LarpSetup => setup_exe_url,
                 };
                 let Some(exe_url) = target_url else {
@@ -1507,8 +1269,6 @@ mod win_gui {
     const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
     const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
     const WM_APP_BOGDY_NVPROFILE_DONE: u32 = WM_APP + 5;
-    const WM_APP_BENCH_PROGRESS: u32 = WM_APP + 6;
-    const WM_APP_BENCH_DONE: u32 = WM_APP + 7;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const SCAN_TIMER_ID: usize = 2;
@@ -1528,166 +1288,6 @@ mod win_gui {
         OnceLock::new();
     static BOGDY_NVPROFILE_RESULT: OnceLock<Mutex<Option<ops::BogdyNvProfileOutcome>>> =
         OnceLock::new();
-    static BENCH_PROGRESS: OnceLock<Mutex<Option<m0_mod_menu::live_bench::BenchProgressUpdate>>> =
-        OnceLock::new();
-    static BENCH_DONE: OnceLock<
-        Mutex<Option<Result<m0_mod_menu::live_bench::BenchmarkReport, String>>>,
-    > = OnceLock::new();
-    static BENCH_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-    fn bench_progress_lock()
-        -> &'static Mutex<Option<m0_mod_menu::live_bench::BenchProgressUpdate>>
-    {
-        BENCH_PROGRESS.get_or_init(|| Mutex::new(None))
-    }
-
-    fn bench_done_lock()
-        -> &'static Mutex<Option<Result<m0_mod_menu::live_bench::BenchmarkReport, String>>>
-    {
-        BENCH_DONE.get_or_init(|| Mutex::new(None))
-    }
-
-    fn spawn_live_benchmark_worker(
-        hwnd: HWND,
-        vodka_dir: PathBuf,
-        cfg: m0_mod_menu::live_bench::BenchConfig,
-    ) {
-        let hwnd_raw = hwnd.0 as usize;
-        BENCH_CANCEL.store(false, std::sync::atomic::Ordering::Release);
-        std::thread::spawn(move || {
-            use m0_mod_menu::live_bench::{BenchPipeClient, PIPE_NAME};
-            use std::sync::atomic::Ordering;
-
-            let post_progress = |upd: m0_mod_menu::live_bench::BenchProgressUpdate| {
-                if let Ok(mut g) = bench_progress_lock().lock() {
-                    *g = Some(upd);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut c_void)),
-                        WM_APP_BENCH_PROGRESS,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            };
-            let post_done = |res: Result<m0_mod_menu::live_bench::BenchmarkReport, String>| {
-                if let Ok(mut g) = bench_done_lock().lock() {
-                    *g = Some(res);
-                }
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd_raw as *mut c_void)),
-                        WM_APP_BENCH_DONE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-            };
-
-            let data_dir = ops::resolve_vodka_data_dir(&vodka_dir);
-            let settings_ini = data_dir.join("7952987A").join("settings.ini");
-            let launcher_cfg = ops::find_vodka_launcher_config(&vodka_dir);
-
-            let mut client = match BenchPipeClient::connect(PIPE_NAME) {
-                Ok(c) => c,
-                Err(_) => {
-                    if !ops::is_vodka_running() {
-                        post_progress(m0_mod_menu::live_bench::BenchProgressUpdate {
-                            phase_label: "Launching VODKA".into(),
-                            trial_idx: 0,
-                            trial_total: 0,
-                            active_label: "Starting vodka.exe...".into(),
-                            active_diff: "Waiting for M0 DX12 pipe".into(),
-                            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
-                            baseline: None,
-                            best_so_far: None,
-                            finished_report: None,
-                            error: None,
-                            aborted: false,
-                        });
-                        if let Err(e) = ops::launch_vodka_game(&vodka_dir, None) {
-                            post_done(Err(format!("Could not launch VODKA: {e}")));
-                            return;
-                        }
-                    }
-                    let start = Instant::now();
-                    loop {
-                        if BENCH_CANCEL.load(Ordering::Acquire) {
-                            post_done(Err("Cancelled while waiting for VODKA".into()));
-                            return;
-                        }
-                        if let Ok(c) = BenchPipeClient::connect(PIPE_NAME) {
-                            break c;
-                        }
-                        if start.elapsed() > Duration::from_secs(90) {
-                            post_done(Err(
-                                "Timed out waiting for VODKA live benchmark pipe (is M0 dxgi.dll installed?)."
-                                    .into(),
-                            ));
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                }
-            };
-
-            let wait_start = Instant::now();
-            loop {
-                if BENCH_CANCEL.load(Ordering::Acquire) {
-                    let _ = client.abort_and_rollback();
-                    post_done(Err("Cancelled by user".into()));
-                    return;
-                }
-                match client.ping() {
-                    Ok((ready, _in_world, frames)) if ready && frames > 30 => break,
-                    Ok((ready, _, frames)) => {
-                        post_progress(m0_mod_menu::live_bench::BenchProgressUpdate {
-                            phase_label: "Waiting for world".into(),
-                            trial_idx: 0,
-                            trial_total: 0,
-                            active_label: if ready {
-                                format!("Warming up frames ({frames}/30)...")
-                            } else {
-                                "Waiting for SettingsManager hook...".into()
-                            },
-                            active_diff: String::new(),
-                            live_metrics: m0_mod_menu::live_bench::TrialMetrics::default(),
-                            baseline: None,
-                            best_so_far: None,
-                            finished_report: None,
-                            error: None,
-                            aborted: false,
-                        });
-                        if wait_start.elapsed() > Duration::from_secs(90) {
-                            post_done(Err(
-                                "Timed out waiting for VODKA to enter world with SettingsManager hook ready."
-                                    .into(),
-                            ));
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    Err(e) => {
-                        post_done(Err(format!("VODKA pipe ping failed: {e}")));
-                        return;
-                    }
-                }
-            }
-
-            let res = m0_mod_menu::live_bench::run_live_benchmark_session(
-                &vodka_dir,
-                &settings_ini,
-                launcher_cfg.as_deref(),
-                &cfg,
-                &BENCH_CANCEL,
-                &mut client,
-                post_progress,
-            );
-            post_done(res);
-        });
-    }
-
     fn dlss5_progress_lock() -> &'static Mutex<Dlss5ProgressMsg> {
         DLSS5_PROGRESS.get_or_init(|| Mutex::new(Dlss5ProgressMsg::default()))
     }
@@ -2050,7 +1650,9 @@ mod win_gui {
                 ),
             );
             let p = PathBuf::from(st.larp_path_text.trim());
-            let norm = if st.is_bogdy() {
+            let norm = if st.is_lmb() {
+                ops::normalize_lmb_dir(&p)
+            } else if st.is_bogdy() {
                 ops::normalize_bogdy_dir(&p)
             } else if st.is_vodka() {
                 ops::normalize_vodka_dir(&p)
@@ -2194,7 +1796,10 @@ mod win_gui {
             st.larp_path_text = raw.clone();
             let is_vodka = st.is_vodka();
             let is_bogdy = st.is_bogdy();
-            let norm = if is_bogdy {
+            let is_lmb = st.is_lmb();
+            let norm = if is_lmb {
+                ops::normalize_lmb_dir(&PathBuf::from(raw.trim()))
+            } else if is_bogdy {
                 ops::normalize_bogdy_dir(&PathBuf::from(raw.trim()))
             } else if is_vodka {
                 ops::normalize_vodka_dir(&PathBuf::from(raw.trim()))
@@ -2203,7 +1808,9 @@ mod win_gui {
             };
             st.path_valid = norm.is_some();
             st.already_installed = norm.as_deref().is_some_and(|d| {
-                if is_bogdy {
+                if is_lmb {
+                    ops::is_m0_installed_lmb(d)
+                } else if is_bogdy {
                     ops::is_m0_installed_bogdy(d)
                 } else if is_vodka {
                     ops::is_m0_installed_vodka(d)
@@ -2211,15 +1818,32 @@ mod win_gui {
                     ops::is_m0_installed(d)
                 }
             });
-            st.optiscaler_detected = norm.as_deref().and_then(|d| {
-                if is_bogdy {
-                    ops::detect_optiscaler_in_bogdy(d)
-                } else if is_vodka {
-                    ops::detect_optiscaler_in_vodka(d)
+            st.optiscaler_detected = if is_lmb {
+                None
+            } else {
+                norm.as_deref().and_then(|d| {
+                    if is_bogdy {
+                        ops::detect_optiscaler_in_bogdy(d)
+                    } else if is_vodka {
+                        ops::detect_optiscaler_in_vodka(d)
+                    } else {
+                        ops::detect_optiscaler_in_larp(d)
+                    }
+                })
+            };
+            if is_lmb {
+                if let Some(d) = norm.as_deref() {
+                    let ls = ops::read_lmb_status(d, st.hw.is_nvidia);
+                    st.lmb_profile = ls.profile;
+                    st.lmb_rr_raw = ls.rr_raw;
+                    st.lmb_rt_crisp = ls.rt_crisp;
+                    st.lmb_fg_mult = ls.fg_mult;
+                    st.lmb_cache_dir = ls.cache_dir;
+                    st.lmb_nvprofile_ok = ls.nvprofile_ok;
                 } else {
-                    ops::detect_optiscaler_in_larp(d)
+                    st.lmb_nvprofile_ok = None;
                 }
-            });
+            }
             if is_bogdy {
                 st.bogdy_streamline_shield = norm
                     .as_deref()
@@ -2283,7 +1907,11 @@ mod win_gui {
                 st.toggle_auto_inst_t = if hk.auto_install_updates { 1.0 } else { 0.0 };
                 st.toggle_mod_only_t = if hk.mod_menu_only { 1.0 } else { 0.0 };
                 st.keys_dirty = false;
-                let preset = ops::load_preset_from_larp(dir, &st.hw);
+                let preset = if is_lmb {
+                    ops::load_preset_from_lmb(dir, &st.hw)
+                } else {
+                    ops::load_preset_from_larp(dir, &st.hw)
+                };
                 st.selected_preset = preset;
                 st.preset_dirty = false;
             }
@@ -2647,6 +2275,7 @@ mod win_gui {
                             ui_state::AppEdition::TrainerOnly => standalone_exe_url,
                             ui_state::AppEdition::VodkaBooster => vodka_exe_url,
                             ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
+                            ui_state::AppEdition::LarpMoreBetter => None,
                             ui_state::AppEdition::LarpSetup => setup_exe_url,
                         };
                         if shift_down || target_exe_url.is_none() {
@@ -2678,14 +2307,12 @@ mod win_gui {
             | HitId::NavPresets
             | HitId::NavStandalone
             | HitId::NavKeybinds
-            | HitId::NavSettings
-            | HitId::NavBenchmark => {
+            | HitId::NavSettings => {
                 let next_tab = match hit {
                     HitId::NavDashboard => NavTab::Dashboard,
                     HitId::NavPresets => NavTab::Presets,
                     HitId::NavStandalone => NavTab::Standalone,
                     HitId::NavKeybinds => NavTab::Keybinds,
-                    HitId::NavBenchmark => NavTab::Benchmark,
                     _ => NavTab::Settings,
                 };
                 with_app(|ctx| {
@@ -2702,7 +2329,22 @@ mod win_gui {
                         } else {
                             None
                         };
-                        if st.is_bogdy() {
+                        if st.is_lmb() {
+                            if let Some(d) = ops::normalize_lmb_dir(&p) {
+                                let ls = ops::read_lmb_status(
+                                    &d,
+                                    st.hw.is_nvidia && st.lmb_nvprofile_ok != Some(true),
+                                );
+                                st.lmb_profile = ls.profile;
+                                st.lmb_rr_raw = ls.rr_raw;
+                                st.lmb_rt_crisp = ls.rt_crisp;
+                                st.lmb_fg_mult = ls.fg_mult;
+                                st.lmb_cache_dir = ls.cache_dir;
+                                if st.hw.is_nvidia && ls.nvprofile_ok.is_some() {
+                                    st.lmb_nvprofile_ok = ls.nvprofile_ok;
+                                }
+                            }
+                        } else if st.is_bogdy() {
                             let norm = ops::normalize_bogdy_dir(&p);
                             if st.hw.is_nvidia && st.bogdy_nvprofile_ok != Some(true) {
                                 st.bogdy_nvprofile_ok = norm
@@ -2780,14 +2422,16 @@ mod win_gui {
                 }
             }
             HitId::BtnBrowse => {
-                let (is_vodka, is_bogdy) = with_app(|ctx| {
+                let (is_vodka, is_bogdy, is_lmb) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    (st.is_vodka(), st.is_bogdy())
+                    (st.is_vodka(), st.is_bogdy(), st.is_lmb())
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, false));
                 // IMPORTANT: Drop all borrows BEFORE opening modal Windows folder dialog!
-                let prompt = if is_bogdy {
+                let prompt = if is_lmb {
+                    "Select your LarpMoreBetter folder (containing larp-launcher.exe & lmb.toml)"
+                } else if is_bogdy {
                     "Select your VIctory Bogdy folder (containing victory-amd.exe or v2.5.0)"
                 } else if is_vodka {
                     "Select your VODKA folder (containing vodka.exe)"
@@ -2795,7 +2439,9 @@ mod win_gui {
                     "Select your Larp folder (containing bin\\larp.exe)"
                 };
                 if let Some(chosen) = pick_folder_dialog(hwnd, prompt) {
-                    let resolved = if is_bogdy {
+                    let resolved = if is_lmb {
+                        ops::normalize_lmb_dir(&chosen).unwrap_or(chosen)
+                    } else if is_bogdy {
                         ops::normalize_bogdy_dir(&chosen).unwrap_or(chosen)
                     } else if is_vodka {
                         ops::normalize_vodka_dir(&chosen).unwrap_or(chosen)
@@ -2915,10 +2561,23 @@ mod win_gui {
             }
             HitId::BtnPresetApply => {
                 let res = with_app(|ctx| {
-                    let st = ctx.ui.borrow();
+                    let mut st = ctx.ui.borrow_mut();
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let hk = st.current_hotkeys();
-                    if st.is_bogdy() {
+                    if st.is_lmb() {
+                        let r = ops::apply_preset_to_lmb(&p, &st.hw, hk, st.selected_preset);
+                        if r.is_ok()
+                            && let Some(d) = ops::normalize_lmb_dir(&p)
+                        {
+                            let ls = ops::read_lmb_status(&d, false);
+                            st.lmb_profile = ls.profile;
+                            st.lmb_rr_raw = ls.rr_raw;
+                            st.lmb_rt_crisp = ls.rt_crisp;
+                            st.lmb_fg_mult = ls.fg_mult;
+                            st.lmb_cache_dir = ls.cache_dir;
+                        }
+                        r
+                    } else if st.is_bogdy() {
                         ops::apply_preset_to_bogdy(&p, &st.hw, hk, st.selected_preset)
                     } else if st.is_vodka() {
                         ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
@@ -2982,13 +2641,15 @@ mod win_gui {
                     }
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let mut pre_lines = Vec::new();
-                    if !st.mod_menu_only
+                    if (!st.mod_menu_only || st.is_lmb())
                         && st.preset_dirty
                         && st.selected_preset != ops::PresetChoice::KeepCurrent
                         && st.already_installed
                     {
                         let hk = st.current_hotkeys();
-                        let preset_res = if st.is_bogdy() {
+                        let preset_res = if st.is_lmb() {
+                            ops::apply_preset_to_lmb(&p, &st.hw, hk, st.selected_preset)
+                        } else if st.is_bogdy() {
                             ops::apply_preset_to_bogdy(&p, &st.hw, hk, st.selected_preset)
                         } else if st.is_vodka() {
                             ops::apply_preset_to_vodka(&p, &st.hw, hk, st.selected_preset)
@@ -3004,7 +2665,9 @@ mod win_gui {
                         }
                     } else if st.keys_dirty && !st.is_standalone_only() && st.path_valid {
                         let hk = st.current_hotkeys();
-                        let save_res = if st.is_bogdy() {
+                        let save_res = if st.is_lmb() {
+                            ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
+                        } else if st.is_bogdy() {
                             ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
                         } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
@@ -3024,8 +2687,13 @@ mod win_gui {
                         }
                     }
                     let launched_direct =
-                        (st.is_vodka() && series_s) || (st.is_bogdy() && !series_s);
-                    let msg = if st.is_bogdy() {
+                        (st.is_vodka() && series_s)
+                            || (st.is_bogdy() && !series_s)
+                            || (st.is_lmb() && !series_s);
+                    let msg = if st.is_lmb() {
+                        // Left button (BtnLaunchX) = Direct Play; Right button (BtnLaunchS) = Official larp-launcher.exe!
+                        ops::launch_lmb_game(&p, !series_s)?
+                    } else if st.is_bogdy() {
                         // Left button (BtnLaunchX) = Direct Play (NV, zero shader re-scan);
                         // Right button (BtnLaunchS) = Official VIctory-Bogdy-Launcher.exe!
                         let use_s = matches!(
@@ -3070,7 +2738,7 @@ mod win_gui {
                             for l in lines {
                                 st.push_log(LogSeverity::Success, l);
                             }
-                            st.close_on_play && !st.bench.running
+                            st.close_on_play
                         })
                         .unwrap_or(false);
                         if should_close {
@@ -3106,14 +2774,28 @@ mod win_gui {
                     let hk = st.current_hotkeys();
                     let is_vodka = st.is_vodka();
                     let is_bogdy = st.is_bogdy();
-                    let mut lines = if is_bogdy {
+                    let is_lmb = st.is_lmb();
+                    let mut lines = if is_lmb {
+                        let chosen = if st.preset_dirty {
+                            st.selected_preset
+                        } else {
+                            ops::PresetChoice::KeepCurrent
+                        };
+                        let l = ops::install_m0_lmb(&path, &st.hw, hk, chosen)?;
+                        if chosen != ops::PresetChoice::KeepCurrent {
+                            st.preset_dirty = false;
+                        }
+                        l
+                    } else if is_bogdy {
                         ops::install_m0_bogdy(&path, &st.hw, hk)?
                     } else if is_vodka {
                         ops::install_m0_vodka(&path, &st.hw, hk)?
                     } else {
                         ops::install_m0(&path, &st.hw, hk)?
                     };
-                    let norm_dir = if is_bogdy {
+                    let norm_dir = if is_lmb {
+                        ops::normalize_lmb_dir(&path)
+                    } else if is_bogdy {
                         ops::normalize_bogdy_dir(&path)
                     } else if is_vodka {
                         ops::normalize_vodka_dir(&path)
@@ -3127,7 +2809,14 @@ mod win_gui {
                     st.waypoint_vk = saved_hk.waypoint_vk;
                     st.mod_menu_only = saved_hk.mod_menu_only;
                     st.keys_dirty = false;
-                    if !st.mod_menu_only
+                    if is_lmb {
+                        let ls = ops::read_lmb_status(&norm_dir, false);
+                        st.lmb_profile = ls.profile;
+                        st.lmb_rr_raw = ls.rr_raw;
+                        st.lmb_rt_crisp = ls.rt_crisp;
+                        st.lmb_fg_mult = ls.fg_mult;
+                        st.lmb_cache_dir = ls.cache_dir;
+                    } else if !st.mod_menu_only
                         && st.preset_dirty
                         && st.selected_preset != ops::PresetChoice::KeepCurrent
                     {
@@ -3731,6 +3420,118 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
+            HitId::BtnLmbToggleRrRaw => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let r = ops::toggle_lmb_rr_raw(&p);
+                    if let Ok((next_rr, _)) = &r {
+                        st.lmb_rr_raw = *next_rr;
+                        if *next_rr {
+                            st.lmb_rt_crisp = true;
+                        }
+                    }
+                    r
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok((next_rr, msg))) => {
+                            st.push_log(LogSeverity::Success, msg);
+                            st.status_banner = Some((
+                                if next_rr {
+                                    "✓ Beer RR (Raw Reflections) + Crisp RT ON".into()
+                                } else {
+                                    "Beer RR (Raw Reflections) OFF".into()
+                                },
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Warn, err.clone());
+                            st.status_banner =
+                                Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnLmbCycleFg => {
+                let res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let r = ops::cycle_lmb_fg_mult(&p);
+                    if let Ok((ref mult, _)) = r {
+                        st.lmb_fg_mult = mult.clone();
+                    }
+                    r
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok((mult, msg))) => {
+                            st.push_log(LogSeverity::Success, msg);
+                            st.status_banner = Some((
+                                format!("✓ LMB Frame Gen: {mult}"),
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Warn, err.clone());
+                            st.status_banner =
+                                Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnLmbNvProfile => {
+                let res = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    ops::run_lmb_nv_profile_fix(&p, &st.hw)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok(msg)) => {
+                            st.push_log(LogSeverity::Info, msg.clone());
+                            st.status_banner = Some((
+                                "Accept UAC to apply LMB NVIDIA Shader Heap fix...".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Some(Err(err)) => {
+                            st.push_log(LogSeverity::Warn, err.clone());
+                            st.status_banner =
+                                Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(6)));
+                        }
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnLmbOpenCache => {
+                let res = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    let p = PathBuf::from(st.larp_path_text.trim());
+                    ops::open_lmb_cache_dir(&p)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Some(Ok(msg)) => st.push_log(LogSeverity::Info, msg),
+                        Some(Err(err)) => st.push_log(LogSeverity::Warn, err),
+                        None => {}
+                    }
+                });
+                request_repaint(hwnd);
+            }
             HitId::KeyCardMenu | HitId::KeyCardTrainer | HitId::KeyCardWaypoint => {
                 let target_slot: u8 = match hit {
                     HitId::KeyCardMenu => 1,
@@ -3784,6 +3585,9 @@ mod win_gui {
                     let hk = st.current_hotkeys();
                     if st.is_standalone_only() {
                         ops::save_standalone_settings(&st.hw, hk)
+                    } else if st.is_lmb() {
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
                     } else if st.is_bogdy() {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
@@ -3880,7 +3684,9 @@ mod win_gui {
                         }
                     } else if st.path_valid {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_bogdy() {
+                        let save_res = if st.is_lmb() {
+                            ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
+                        } else if st.is_bogdy() {
                             ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
                         } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
@@ -3961,6 +3767,15 @@ mod win_gui {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
+                    if st.is_lmb() {
+                        st.mod_menu_only = true;
+                        st.toggle_mod_only_t = 1.0;
+                        st.push_log(
+                            LogSeverity::Info,
+                            "LMB always installs mods\\M0ModMenu.dll (leaves bin\\dxgi.dll intact) while syncing full lmb.toml presets.",
+                        );
+                        return;
+                    }
                     st.mod_menu_only = !st.mod_menu_only;
                     let enabled = st.mod_menu_only;
                     if enabled {
@@ -4033,7 +3848,9 @@ mod win_gui {
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_bogdy() {
+                        let save_res = if st.is_lmb() {
+                            ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
+                        } else if st.is_bogdy() {
                             ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
                         } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
@@ -4076,7 +3893,9 @@ mod win_gui {
                         }
                     } else if st.path_valid && st.already_installed {
                         let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_bogdy() {
+                        let save_res = if st.is_lmb() {
+                            ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
+                        } else if st.is_bogdy() {
                             ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
                         } else if st.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
@@ -4147,196 +3966,6 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
-            HitId::BenchTargetMaxFps
-            | HitId::BenchTargetMaxVisual
-            | HitId::BenchTargetBalanced => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if !st.bench.running {
-                        st.bench.target = match hit {
-                            HitId::BenchTargetMaxFps => m0_mod_menu::live_bench::BenchTarget::MaxFps,
-                            HitId::BenchTargetMaxVisual => {
-                                m0_mod_menu::live_bench::BenchTarget::MaxVisual
-                            }
-                            _ => m0_mod_menu::live_bench::BenchTarget::BestBalanced,
-                        };
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BenchDepthQuick | HitId::BenchDepthThorough => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if !st.bench.running {
-                        st.bench.depth = if hit == HitId::BenchDepthThorough {
-                            m0_mod_menu::live_bench::SweepDepth::Thorough
-                        } else {
-                            m0_mod_menu::live_bench::SweepDepth::Quick
-                        };
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BenchFpsFloorPrev | HitId::BenchFpsFloorNext => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if !st.bench.running {
-                        st.bench
-                            .step_fps_floor(if hit == HitId::BenchFpsFloorNext { 1 } else { -1 });
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BenchVramHeadroomPrev | HitId::BenchVramHeadroomNext => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if !st.bench.running {
-                        st.bench.step_vram_headroom(if hit == HitId::BenchVramHeadroomNext {
-                            1
-                        } else {
-                            -1
-                        });
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BtnBenchStart => {
-                let launch_args: Option<(PathBuf, m0_mod_menu::live_bench::BenchConfig)> =
-                    with_app(|ctx| {
-                        let mut st = ctx.ui.borrow_mut();
-                        if st.bench.running {
-                            return None;
-                        }
-                        let raw = PathBuf::from(st.larp_path_text.trim());
-                        let Some(vodka_dir) = ops::normalize_vodka_dir(&raw) else {
-                            let msg = "Select a valid VODKA folder (containing vodka.exe) first.".to_owned();
-                            st.bench.status_note = msg.clone();
-                            st.bench.status_is_err = true;
-                            st.push_log(LogSeverity::Warn, msg);
-                            return None;
-                        };
-                        if !ops::is_m0_installed_vodka(&vodka_dir) {
-                            st.push_log(
-                                LogSeverity::Warn,
-                                "M0 dxgi.dll not yet installed in VODKA — install first if pipe connection times out.",
-                            );
-                        }
-                        let cfg = st.bench.to_bench_config();
-                        st.bench.running = true;
-                        st.bench.status_is_err = false;
-                        st.bench.phase_label = "Starting".into();
-                        st.bench.trial_idx = 0;
-                        st.bench.trial_total = 0;
-                        st.bench.active_label = "Connecting to VODKA...".into();
-                        st.bench.active_diff.clear();
-                        st.bench.last_export_path = None;
-                        st.bench.progress_t = 0.0;
-                        st.push_log(
-                            LogSeverity::Info,
-                            format!(
-                                "Starting Live Benchmark ({}, {}, 1% floor {:.0} FPS, VRAM headroom {} MB)...",
-                                cfg.target.display_name(),
-                                cfg.depth.display_name(),
-                                cfg.target_fps_floor,
-                                cfg.vram_headroom_mb
-                            ),
-                        );
-                        Some((vodka_dir, cfg))
-                    })
-                    .flatten();
-                if let Some((vodka_dir, cfg)) = launch_args {
-                    spawn_live_benchmark_worker(hwnd, vodka_dir, cfg);
-                    sync_animation_timer(hwnd);
-                }
-                request_repaint(hwnd);
-            }
-            HitId::BtnBenchCancel => {
-                BENCH_CANCEL.store(true, std::sync::atomic::Ordering::Release);
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if st.bench.running {
-                        st.bench.status_note = "Cancelling & rolling back baseline...".into();
-                        st.bench.status_is_err = false;
-                        st.push_log(LogSeverity::Warn, "Live Benchmark cancel requested — rolling back...");
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BtnBenchApplyWinner => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    if st.bench.running {
-                        return;
-                    }
-                    let Some(ref rep) = st.bench.last_report else {
-                        return;
-                    };
-                    let raw = PathBuf::from(st.larp_path_text.trim());
-                    let Some(vodka_dir) = ops::normalize_vodka_dir(&raw) else {
-                        st.bench.status_note = "Select a valid VODKA folder first.".into();
-                        st.bench.status_is_err = true;
-                        return;
-                    };
-                    let ini = ops::resolve_vodka_data_dir(&vodka_dir)
-                        .join("7952987A")
-                        .join("settings.ini");
-                    let win = rep.winner.settings.clone();
-                    match m0_mod_menu::live_bench::apply_and_persist_vodka_winner(&ini, &win) {
-                        Ok(()) => {
-                            if let Ok(mut cli) = m0_mod_menu::live_bench::BenchPipeClient::connect(
-                                m0_mod_menu::live_bench::PIPE_NAME,
-                            ) {
-                                let _ = cli.apply_final(&win);
-                            }
-                            let msg = "✓ Winning live settings applied & persisted to settings.ini".to_owned();
-                            st.bench.status_note = msg.clone();
-                            st.bench.status_is_err = false;
-                            st.push_log(LogSeverity::Success, msg);
-                        }
-                        Err(e) => {
-                            let msg = format!("Apply failed: {e}");
-                            st.bench.status_note = msg.clone();
-                            st.bench.status_is_err = true;
-                            st.push_log(LogSeverity::Error, msg);
-                        }
-                    }
-                });
-                request_repaint(hwnd);
-            }
-            HitId::BtnBenchExportReport => {
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    let Some(ref rep) = st.bench.last_report else {
-                        return;
-                    };
-                    let raw = PathBuf::from(st.larp_path_text.trim());
-                    let base = ops::normalize_vodka_dir(&raw)
-                        .unwrap_or_else(|| PathBuf::from("."))
-                        .join("M0ModMenu")
-                        .join("reports");
-                    match export_bench_report_files(rep, &base) {
-                        Ok((jp, tp)) => {
-                            st.bench.last_export_path = Some(jp.display().to_string());
-                            st.bench.status_is_err = false;
-                            st.push_log(
-                                LogSeverity::Success,
-                                format!(
-                                    "Exported benchmark report: {} and {}",
-                                    jp.display(),
-                                    tp.display()
-                                ),
-                            );
-                        }
-                        Err(e) => {
-                            let msg = format!("Export failed: {e}");
-                            st.bench.status_note = msg.clone();
-                            st.bench.status_is_err = true;
-                            st.push_log(LogSeverity::Error, msg);
-                        }
-                    }
-                });
-                request_repaint(hwnd);
-            }
             HitId::ToggleCloseOnPlay => {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
@@ -4376,7 +4005,7 @@ mod win_gui {
                                 Instant::now() + Duration::from_secs(6),
                             ));
                             st.push_log(LogSeverity::Success, msg);
-                            st.close_on_play && !st.bench.running
+                            st.close_on_play
                         })
                         .unwrap_or(false);
                         if should_close {
@@ -4404,16 +4033,18 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnDangerUninstall => {
-                let (valid, is_vodka, is_bogdy) = with_app(|ctx| {
+                let (valid, is_vodka, is_bogdy, is_lmb) = with_app(|ctx| {
                     let st = ctx.ui.borrow();
-                    (st.path_valid, st.is_vodka(), st.is_bogdy())
+                    (st.path_valid, st.is_vodka(), st.is_bogdy(), st.is_lmb())
                 })
-                .unwrap_or((false, false, false));
+                .unwrap_or((false, false, false, false));
                 if !valid {
                     with_app(|ctx| {
                         ctx.ui.borrow_mut().push_log(
                             LogSeverity::Error,
-                            if is_bogdy {
+                            if is_lmb {
+                                "Select a valid LarpMoreBetter folder on the Dashboard before uninstalling."
+                            } else if is_bogdy {
                                 "Select a valid VIctory Bogdy folder on the Dashboard before uninstalling."
                             } else if is_vodka {
                                 "Select a valid VODKA folder on the Dashboard before uninstalling."
@@ -4442,7 +4073,9 @@ mod win_gui {
                     st.confirm_uninstall_open = false;
                     let p = PathBuf::from(st.larp_path_text.trim());
                     let purge = st.purge_on_uninstall;
-                    if st.is_bogdy() {
+                    if st.is_lmb() {
+                        ops::uninstall_m0_lmb(&p, purge)
+                    } else if st.is_bogdy() {
                         ops::uninstall_m0_bogdy(&p, purge)
                     } else if st.is_vodka() {
                         ops::uninstall_m0_vodka(&p, purge)
@@ -5037,6 +4670,7 @@ mod win_gui {
                             ui_state::AppEdition::TrainerOnly => standalone_exe_url.as_ref(),
                             ui_state::AppEdition::VodkaBooster => vodka_exe_url.as_ref(),
                             ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url.as_ref(),
+                            ui_state::AppEdition::LarpMoreBetter => None,
                             ui_state::AppEdition::LarpSetup => setup_exe_url.as_ref(),
                         };
                         if st.auto_install_updates
@@ -5230,66 +4864,6 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
-            WM_APP_BENCH_PROGRESS => {
-                if let Some(upd) = bench_progress_lock().lock().ok().and_then(|mut g| g.take()) {
-                    with_app(|ctx| {
-                        let mut st = ctx.ui.borrow_mut();
-                        st.bench.phase_label = upd.phase_label;
-                        st.bench.trial_idx = upd.trial_idx;
-                        st.bench.trial_total = upd.trial_total;
-                        st.bench.active_label = upd.active_label;
-                        st.bench.active_diff = upd.active_diff;
-                        if upd.live_metrics.avg_fps > 0.0 || upd.live_metrics.vram_budget_mb > 0 {
-                            st.bench.live_metrics = upd.live_metrics;
-                        }
-                        if upd.baseline.is_some() {
-                            st.bench.baseline = upd.baseline;
-                        }
-                        if upd.best_so_far.is_some() {
-                            st.bench.best_so_far = upd.best_so_far;
-                        }
-                    });
-                    request_repaint(hwnd);
-                }
-                LRESULT(0)
-            }
-            WM_APP_BENCH_DONE => {
-                if let Some(res) = bench_done_lock().lock().ok().and_then(|mut g| g.take()) {
-                    with_app(|ctx| {
-                        let mut st = ctx.ui.borrow_mut();
-                        st.bench.running = false;
-                        st.bench.phase_label.clear();
-                        match res {
-                            Ok(report) => {
-                                let d_fps =
-                                    report.winner.metrics.avg_fps - report.baseline.metrics.avg_fps;
-                                let msg = format!(
-                                    "✓ Benchmark complete — Winner '{}' ({:+.1} FPS, 1% Low {:.1} FPS)",
-                                    report.winner.label, d_fps, report.winner.metrics.one_pct_low_fps
-                                );
-                                st.bench.status_note = msg.clone();
-                                st.bench.status_is_err = false;
-                                st.bench.live_metrics = report.winner.metrics.clone();
-                                st.bench.baseline = Some(report.baseline.clone());
-                                st.bench.best_so_far = Some(report.winner.clone());
-                                st.bench.last_report = Some(report);
-                                st.bench.progress_t = 1.0;
-                                st.push_log(LogSeverity::Success, msg);
-                            }
-                            Err(err) => {
-                                let msg = format!("Benchmark aborted (baseline restored): {err}");
-                                st.bench.status_note = msg.clone();
-                                st.bench.status_is_err = true;
-                                st.bench.active_diff.clear();
-                                st.push_log(LogSeverity::Warn, msg);
-                            }
-                        }
-                    });
-                    sync_animation_timer(hwnd);
-                    request_repaint(hwnd);
-                }
-                LRESULT(0)
-            }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 with_app(|ctx| unsafe {
@@ -5354,12 +4928,14 @@ mod win_gui {
                         request_repaint(hwnd);
                         return LRESULT(0);
                     }
-                    let (is_vodka, is_bogdy) = with_app(|ctx| {
+                    let (is_vodka, is_bogdy, is_lmb) = with_app(|ctx| {
                         let st = ctx.ui.borrow();
-                        (st.is_vodka(), st.is_bogdy())
+                        (st.is_vodka(), st.is_bogdy(), st.is_lmb())
                     })
-                    .unwrap_or((false, false));
-                    let display = if is_bogdy {
+                    .unwrap_or((false, false, false));
+                    let display = if is_lmb {
+                        ops::normalize_lmb_dir(&dropped_path)
+                    } else if is_bogdy {
                         ops::normalize_bogdy_dir(&dropped_path)
                     } else if is_vodka {
                         ops::normalize_vodka_dir(&dropped_path)
@@ -5395,7 +4971,6 @@ mod win_gui {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                BENCH_CANCEL.store(true, std::sync::atomic::Ordering::Release);
                 with_app(|ctx| unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
                     let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
@@ -5457,9 +5032,12 @@ mod win_gui {
         } else {
             let is_vodka = edition.is_vodka();
             let is_bogdy = edition.is_bogdy();
+            let is_lmb = edition.is_lmb();
             let dir = initial_arg
                 .and_then(|p| {
-                    if is_bogdy {
+                    if is_lmb {
+                        ops::normalize_lmb_dir(&p)
+                    } else if is_bogdy {
                         ops::normalize_bogdy_dir(&p)
                     } else if is_vodka {
                         ops::normalize_vodka_dir(&p)
@@ -5468,7 +5046,9 @@ mod win_gui {
                     }
                 })
                 .or_else(|| {
-                    if is_bogdy {
+                    if is_lmb {
+                        ops::auto_detect_lmb_dir()
+                    } else if is_bogdy {
                         ops::auto_detect_bogdy_dir()
                     } else if is_vodka {
                         ops::auto_detect_vodka_dir()
@@ -5490,7 +5070,13 @@ mod win_gui {
             }
             let preset = dir
                 .as_deref()
-                .map(|d| ops::load_preset_from_larp(d, &hw))
+                .map(|d| {
+                    if is_lmb {
+                        ops::load_preset_from_lmb(d, &hw)
+                    } else {
+                        ops::load_preset_from_larp(d, &hw)
+                    }
+                })
                 .unwrap_or(ops::PresetChoice::SmartBalanced);
             (dir, hk, preset)
         };
@@ -5517,6 +5103,7 @@ mod win_gui {
                 ui_state::AppEdition::TrainerOnly => w!("M0ModMenuViceGlassStandaloneWnd"),
                 ui_state::AppEdition::VodkaBooster => w!("M0ModMenuViceGlassVodkaWnd"),
                 ui_state::AppEdition::VictoryBogdyNvidia => w!("M0ModMenuViceGlassBogdyNvidiaWnd"),
+                ui_state::AppEdition::LarpMoreBetter => w!("M0ModMenuViceGlassLmbWnd"),
                 ui_state::AppEdition::LarpSetup => w!("M0ModMenuViceGlassSetupWnd"),
             };
             let app_icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default();
@@ -5545,6 +5132,9 @@ mod win_gui {
                 ),
                 ui_state::AppEdition::VictoryBogdyNvidia => format!(
                     "M0 VIctory Bogdy NVIDIA v{APP_VERSION} — NVIDIA Booster, Streamline Shield & Direct Play"
+                ),
+                ui_state::AppEdition::LarpMoreBetter => format!(
+                    "M0 LMB Launcher v{APP_VERSION} — larp-more-better v0.8.1"
                 ),
                 ui_state::AppEdition::LarpSetup => format!(
                     "M0 Mod Menu v{APP_VERSION} — Full Setup (Booster + Trainer)"
@@ -5704,14 +5294,18 @@ mod win_gui {
                     st.update_state = UpdateState::UpToDate {
                         latest_tag: format!("v{APP_VERSION}"),
                     };
-                    let host_running = if st.is_bogdy() {
+                    let host_running = if st.is_lmb() {
+                        ops::is_lmb_running()
+                    } else if st.is_bogdy() {
                         ops::is_bogdy_running()
                     } else if st.is_vodka() {
                         ops::is_vodka_running()
                     } else {
                         ops::is_larp_running()
                     };
-                    let host_name = if st.is_bogdy() {
+                    let host_name = if st.is_lmb() {
+                        "LarpMoreBetter"
+                    } else if st.is_bogdy() {
                         "VIctory Bogdy"
                     } else if st.is_vodka() {
                         "VODKA"
@@ -5721,7 +5315,9 @@ mod win_gui {
                     if st.path_valid && st.already_installed && !host_running {
                         let p = PathBuf::from(st.larp_path_text.trim());
                         let hk = st.current_hotkeys();
-                        let res = if st.is_bogdy() {
+                        let res = if st.is_lmb() {
+                            ops::install_m0_lmb(&p, &st.hw, hk, ops::PresetChoice::KeepCurrent)
+                        } else if st.is_bogdy() {
                             ops::install_m0_bogdy(&p, &st.hw, hk)
                         } else if st.is_vodka() {
                             ops::install_m0_vodka(&p, &st.hw, hk)
@@ -5837,40 +5433,3 @@ mod win_gui {
     }
 }
 
-#[cfg(test)]
-mod bench_cli_tests {
-    use super::*;
-
-    #[test]
-    fn parse_cli_benchmark_flags_handles_all_options() {
-        let args = vec![
-            "M0-Vodka-Booster.exe".into(),
-            "--benchmark".into(),
-            r"D:\GTA VI\Vodka".into(),
-            "--optimize".into(),
-            "max-visual".into(),
-            "--depth".into(),
-            "thorough".into(),
-            "--target-fps".into(),
-            "55".into(),
-            "--vram-headroom-mb".into(),
-            "1536".into(),
-            "--launch".into(),
-            "--report".into(),
-            r"D:\reports\out.json".into(),
-        ];
-        let parsed = parse_cli_benchmark_args(&args)
-            .expect("valid flags")
-            .expect("benchmark active");
-        assert_eq!(parsed.vodka_dir.unwrap(), PathBuf::from(r"D:\GTA VI\Vodka"));
-        assert_eq!(parsed.cfg.target, m0_mod_menu::live_bench::BenchTarget::MaxVisual);
-        assert_eq!(parsed.cfg.depth, m0_mod_menu::live_bench::SweepDepth::Thorough);
-        assert!((parsed.cfg.target_fps_floor - 55.0).abs() < 0.01);
-        assert_eq!(parsed.cfg.vram_headroom_mb, 1536);
-        assert!(parsed.cfg.auto_launch);
-        assert_eq!(parsed.report_path.unwrap(), PathBuf::from(r"D:\reports\out.json"));
-
-        assert!(parse_cli_benchmark_args(&["exe".into(), "--install".into()]).unwrap().is_none());
-        assert!(parse_cli_benchmark_args(&["exe".into(), "--benchmark".into(), "--optimize".into(), "invalid".into()]).is_err());
-    }
-}

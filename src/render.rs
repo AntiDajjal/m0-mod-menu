@@ -17,7 +17,7 @@ use crate::governor;
 use crate::i18n;
 use crate::injector;
 use crate::menu::{
-    AMD_HUB_SUBTABS, ApplyMode, BoostMenuState, DLSS5_SUBTAB_H, DLSS5_SUBTABS, INFO_W, INFO_X,
+    ApplyMode, BoostMenuState, DLSS5_SUBTAB_H, INFO_W, INFO_X,
     ItemRight, MAX_VISIBLE_ROWS, MENU_BANNER_H, MENU_ROW_H, MENU_SUB_H, MENU_W, MENU_X, MENU_Y,
     PRESET_CHIP_H, PRESET_CHIP_W, PRESET_CHIP_X, PRESET_CHIP_Y, SLIDER_TRACK_W, SLIDER_VAL_RESERVE,
     SubmenuId, TAB_BOOST_W, TAB_SWITCH_H, TAB_SWITCH_W, TAB_SWITCH_X, TAB_SWITCH_Y, TAB_TRAINER_W,
@@ -563,7 +563,7 @@ impl BoostRenderer {
 
         let (start, end) = state.visible_window();
         let has_scroll = state.items.len() > MAX_VISIBLE_ROWS;
-        let subtabs_h = if state.has_dlss5_subtabs() {
+        let subtabs_h = if state.has_subtabs() {
             DLSS5_SUBTAB_H
         } else {
             0
@@ -977,8 +977,24 @@ impl BoostRenderer {
                 scale_alpha(vg.accent, alpha_mul),
                 false,
             );
+            let crumb_owned: String;
             let crumb_str = if state.submenu == SubmenuId::Dlss5Engine && state.hw.is_amd {
                 "AMD DLSS 5 & FSR 4.1 HUB"
+            } else if state.submenu.is_trainer() && !state.stack.is_empty() {
+                let parent_sub = state.stack.last().unwrap().0;
+                let parent_lbl = i18n::submenu_title(parent_sub, lang);
+                let cur_lbl = i18n::submenu_title(state.submenu, lang);
+                if let Some(tabs) = state.active_subtab_labels() {
+                    let t_idx = (state.active_subtab() as usize).min(tabs.len().saturating_sub(1));
+                    let t_lbl = i18n::tr(lang, tabs[t_idx]);
+                    crumb_owned = format!(
+                        "{parent_lbl}  ›  {cur_lbl}  •  {}",
+                        t_lbl.as_ref().to_ascii_uppercase()
+                    );
+                } else {
+                    crumb_owned = format!("{parent_lbl}  ›  {cur_lbl}");
+                }
+                &crumb_owned
             } else {
                 i18n::submenu_breadcrumb(state.submenu, lang)
             };
@@ -993,13 +1009,29 @@ impl BoostRenderer {
                 false,
             );
         } else {
+            let root_crumb_owned: String;
+            let root_crumb = if state.submenu == SubmenuId::TrainerHome && state.active_subtab() > 0 {
+                if let Some(tabs) = state.active_subtab_labels() {
+                    let t_idx = (state.active_subtab() as usize).min(tabs.len().saturating_sub(1));
+                    let t_lbl = i18n::tr(lang, tabs[t_idx]);
+                    root_crumb_owned = format!(
+                        "M0 TRAINER  ›  {}  •  [Q/E] TABS",
+                        t_lbl.as_ref().to_ascii_uppercase()
+                    );
+                    &root_crumb_owned
+                } else {
+                    i18n::submenu_breadcrumb(state.submenu, lang)
+                }
+            } else {
+                i18n::submenu_breadcrumb(state.submenu, lang)
+            };
             self.draw_text_clipped(
                 x + 16,
                 sub_y + 8,
                 crumb_max_x,
                 FontKind::MonoBold,
                 11,
-                i18n::submenu_breadcrumb(state.submenu, lang),
+                root_crumb,
                 scale_alpha(theme::TEXT_MUTED, alpha_mul),
                 false,
             );
@@ -1014,14 +1046,17 @@ impl BoostRenderer {
             scale_alpha(theme::TEXT_MUTED, alpha_mul),
         );
 
-        // 4. Categorized Sub-Tab Bar for DLSS 5 Engine (4 sleek pills, animated sliding active indicator)
-        if state.has_dlss5_subtabs() {
+        // 4. Categorized Sub-Tab Bar (3 or 4 sleek pills, animated sliding active indicator)
+        if let Some(subtab_labels) = state.active_subtab_labels() {
+            let n_tabs = subtab_labels.len().max(1);
             let inner_x = x + 12;
             let inner_w = w - 24;
-            let tab_w = inner_w / DLSS5_SUBTABS.len() as i32;
+            let tab_w = inner_w / n_tabs as i32;
             let bar_y = subtab_y + 3;
             let bar_h = DLSS5_SUBTAB_H - 7;
-            let slide_idx = self.anim.dlss5_subtab.cur.clamp(0.0, 3.0);
+            let max_idx = n_tabs.saturating_sub(1) as f32;
+            let slide_idx = self.anim.dlss5_subtab.cur.clamp(0.0, max_idx);
+            let active_tab = state.active_subtab();
             {
                 let mut c = CanvasBuf::new(&mut self.pixels, CANVAS_W, CANVAS_H);
                 c.fill_rounded_rect(
@@ -1060,16 +1095,11 @@ impl BoostRenderer {
                     scale_alpha(vg.grad_right, alpha_mul),
                 );
             }
-            let subtab_labels = if state.hw.is_amd {
-                &AMD_HUB_SUBTABS
-            } else {
-                &DLSS5_SUBTABS
-            };
             for (ti, &label) in subtab_labels.iter().enumerate() {
                 let tx0 = inner_x + (ti as i32) * tab_w;
                 let tlbl = i18n::tr(lang, label);
                 let lw = self.measure_width(FontKind::UiBold, 12, tlbl.as_ref());
-                let is_act = ti as u8 == state.dlss5_tab;
+                let is_act = ti as u8 == active_tab;
                 self.draw_text_clipped(
                     tx0 + ((tab_w - lw) / 2).max(4),
                     bar_y + 5,
@@ -1487,19 +1517,38 @@ impl BoostRenderer {
         let open_k = crate::config::vk_display_name(state.cfg.open_vk);
         let tr_k = crate::config::vk_display_name(state.cfg.trainer_vk);
         let wp_k = crate::config::vk_display_name(state.cfg.waypoint_vk);
+        let has_tabs = state.has_subtabs();
         let hints: [(&str, &str); 4] = if state.cfg.mod_menu_only {
             match lang {
+                Language::Turkish if has_tabs => [
+                    (tr_k, "Trainer"),
+                    ("←→ Q/E", "Sekme"),
+                    ("↑↓", "Gez"),
+                    ("RMB", "Geri"),
+                ],
                 Language::Turkish => [
                     (tr_k, "Trainer"),
                     (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "Seç" } else { "WP" }),
                     ("↑↓", "Gez"),
                     ("RMB", "Geri"),
                 ],
+                Language::Chinese if has_tabs => [
+                    (tr_k, "修改器"),
+                    ("←→ Q/E", "标签"),
+                    ("↑↓", "导航"),
+                    ("右键", "返回"),
+                ],
                 Language::Chinese => [
                     (tr_k, "修改器"),
                     (if wp_k == "Off" { "Enter" } else { wp_k }, if wp_k == "Off" { "选择" } else { "传送" }),
                     ("↑↓", "导航"),
                     ("右键", "返回"),
+                ],
+                Language::English if has_tabs => [
+                    (tr_k, "Trainer"),
+                    ("←→ Q/E", "Tabs"),
+                    ("↑↓", "Nav"),
+                    ("RMB", "Back"),
                 ],
                 Language::English => [
                     (tr_k, "Trainer"),
@@ -1510,15 +1559,21 @@ impl BoostRenderer {
             }
         } else {
             match lang {
+                Language::Turkish if has_tabs => [
+                    (open_k, "Boost"),
+                    ("←→ Q/E", "Sekme"),
+                    ("Tab", "Geçiş"),
+                    ("RMB", "Geri"),
+                ],
                 Language::Turkish => [
                     (open_k, "Boost"),
                     (tr_k, "Trainer"),
                     ("Tab", "Geçiş"),
                     ("RMB", "Geri"),
                 ],
-                Language::Chinese if state.has_dlss5_subtabs() => [
+                Language::Chinese if has_tabs => [
                     (open_k, "加速"),
-                    ("Q / E", "标签"),
+                    ("←→ Q/E", "标签"),
                     ("Tab", "切换"),
                     ("右键", "返回"),
                 ],
@@ -1528,9 +1583,9 @@ impl BoostRenderer {
                     ("Tab", "切换"),
                     ("右键", "返回"),
                 ],
-                Language::English if state.has_dlss5_subtabs() => [
+                Language::English if has_tabs => [
                     (open_k, "Boost"),
-                    ("Q / E", "Tabs"),
+                    ("←→ Q/E", "Tabs"),
                     ("Tab", "Switch"),
                     ("RMB", "Back"),
                 ],

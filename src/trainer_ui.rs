@@ -306,6 +306,8 @@ pub struct TrainerUiState {
     pub spawn_paint_secondary_idx: usize,
     /// Open "Customize This Car" right after spawning from the Vehicle Spawner.
     pub veh_open_customize: bool,
+    pub veh_headlights_on: bool,
+    pub veh_highbeams_on: bool,
     pub veh_power_idx: usize,
     pub paint_primary_idx: usize,
     pub paint_secondary_idx: usize,
@@ -397,6 +399,16 @@ pub struct TrainerUiState {
     pub body_morph_values: std::collections::HashMap<u32, f32>,
     pub pending_delete_preset: Option<(u8, std::time::Instant)>,
     pub pending_delete_look: Option<(String, std::time::Instant)>,
+    // Segregated horizontal sub-tab indices (Q/E, [/], LT/RT, or mouse click)
+    pub home_tab: u8,
+    pub player_tab: u8,
+    pub vehicles_tab: u8,
+    pub customs_tab: u8,
+    pub weapons_tab: u8,
+    pub teleport_tab: u8,
+    pub world_tab: u8,
+    pub peds_tab: u8,
+    pub wardrobe_tab: u8,
 }
 
 impl Default for TrainerUiState {
@@ -419,6 +431,8 @@ impl Default for TrainerUiState {
             spawn_paint_primary_idx: 0,   // Factory
             spawn_paint_secondary_idx: 0, // Factory
             veh_open_customize: true,
+            veh_headlights_on: false,
+            veh_highbeams_on: false,
             veh_power_idx: 0, // 1.0x
             paint_primary_idx: 0,
             paint_secondary_idx: 2,
@@ -508,6 +522,15 @@ impl Default for TrainerUiState {
             body_morph_values: std::collections::HashMap::new(),
             pending_delete_preset: None,
             pending_delete_look: None,
+            home_tab: 0,
+            player_tab: 0,
+            vehicles_tab: 0,
+            customs_tab: 0,
+            weapons_tab: 0,
+            teleport_tab: 0,
+            world_tab: 0,
+            peds_tab: 0,
+            wardrobe_tab: 0,
         }
     }
 }
@@ -591,6 +614,7 @@ pub enum TrainerAction {
     ToggleVehHornBoost,
     CycleVehPowerMult,
     ToggleVehFly,
+    ToggleNoFlightHeightLimit,
     ToggleVehDriveWater,
     ToggleVehCarJump,
     ToggleVehSuperBrake,
@@ -603,6 +627,8 @@ pub enum TrainerAction {
     CycleSecondaryPaint,
     CycleNeonColor,
     ToggleVehEngine,
+    ToggleVehHeadlights,
+    ToggleVehHighBeams,
     OpenAllDoors,
     CloseAllDoors,
     RandomizePlate,
@@ -627,6 +653,7 @@ pub enum TrainerAction {
     ToggleExplosiveMelee,
     ToggleNoWepDegrade,
     CycleFunGun,
+    SetFunGunMode(usize),
     CycleWeaponCat,
     CycleWepPage,
     GiveWeapon(u32, u32, u32),
@@ -1239,6 +1266,7 @@ fn player_active_count() -> usize {
 
 fn vehicle_active_count() -> usize {
     let m1 = hook::active_loop_mask();
+    let m2 = hook::active_loop_mask_ex();
     count_bits(
         m1,
         &[
@@ -1257,7 +1285,7 @@ fn vehicle_active_count() -> usize {
             hook::LOOP_VEH_RAINBOW,
             hook::LOOP_VEH_RAINBOW_NEON,
         ],
-    )
+    ) + count_bits(m2, &[hook::LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT])
 }
 
 fn weapon_active_count() -> usize {
@@ -1301,6 +1329,36 @@ pub fn trainer_quick_waypoint() -> (String, bool) {
         ("Teleported to Map Waypoint [F6]".to_owned(), true)
     } else {
         ("Failed to queue Waypoint Teleport".to_owned(), false)
+    }
+}
+
+/// Global hotkey action: delivers the user's active registered personal vehicle ahead of them.
+pub fn trainer_quick_deliver_registered_veh() -> (String, bool) {
+    let st = eng::status();
+    if !st.attached {
+        return (
+            "Trainer standby — load into GTA VI world first".to_owned(),
+            false,
+        );
+    }
+    let reg = eng::registered_vehicles_snapshot();
+    if reg.active_id == 0 {
+        return (
+            "No active registered ride yet — register one in Vehicle Customs first!".to_owned(),
+            false,
+        );
+    }
+    if eng::enqueue(MainThreadCmd::DeliverRegisteredVehicle {
+        id: 0,
+        warp_inside: false,
+    }) {
+        crate::neural_engine::trigger_scene_reset();
+        (
+            format!("Delivering active registered ride: [{}] {}...", reg.active_tag, reg.active_label),
+            true,
+        )
+    } else {
+        ("Failed to queue registered ride delivery".to_owned(), false)
     }
 }
 
@@ -2985,6 +3043,9 @@ pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::Trai
     eng::enqueue(MainThreadCmd::SetDisableVehCamAutoCenter(has_ex(
         hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER,
     )));
+    eng::enqueue(MainThreadCmd::SetNoFlightHeightLimit(has_ex(
+        hook::LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT,
+    )));
     eng::enqueue(MainThreadCmd::SetUnlockCashCaps(has_ex(
         hook::LOOP_EX_UNLOCK_CASH_CAPS,
     )));
@@ -3334,8 +3395,7 @@ pub fn build_trainer_items(
             let preset_sums = eng::trainer_preset_summaries();
             let saved_preset_cnt = preset_sums.iter().filter(|s| s.is_some()).count();
 
-            let mut rows = Vec::new();
-            rows.push(if p_on > 0 {
+            let item_player = if p_on > 0 {
                 MenuItem::submenu_badge(
                     "Player & Powers",
                     SubmenuId::TrainerPlayer,
@@ -3353,7 +3413,7 @@ pub fn build_trainer_items(
                     "God Mode, Wanted, Super Run/Jump, No-Clip, Telekinesis",
                     "Invincibility, movement powers, survival flags, and camera comfort.",
                 )
-            });
+            };
 
             let w6 = hook::wave6_status();
             let profile_locked = eng::is_loop_ex(hook::LOOP_EX_LOCK_TEMPERAMENT)
@@ -3365,7 +3425,7 @@ pub fn build_trainer_items(
             } else {
                 "LIVE".to_owned()
             };
-            rows.push(MenuItem::submenu_badge(
+            let item_profile = MenuItem::submenu_badge(
                 "Criminal Profile & Relationship",
                 SubmenuId::TrainerProfile,
                 profile_badge,
@@ -3373,9 +3433,9 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "Reset or lock to Professional, pick a tier (Psycho -> Professional) + Jason & Lucia bond",
                 "Live save-persisted Criminal Profile (Temperament) & Relationship tier editor + locks.",
-            ));
+            );
 
-            rows.push(if let Some(badge) = eng::protag_swap::summary_badge() {
+            let item_protag = if let Some(badge) = eng::protag_swap::summary_badge() {
                 MenuItem::submenu_badge(
                     "Protagonist Swap",
                     SubmenuId::TrainerProtagSwap,
@@ -3395,11 +3455,11 @@ pub fn build_trainer_items(
                     "Play as 312+ story characters, Vicki Base Skin, Lucia/Jason swap & more",
                     "Alpha 2.0 swap engine w/ 312+ story cast, Base Skin composer & glitch shield.",
                 )
-            });
+            };
 
             let w3 = hook::wave3_status();
             let animal_count = collect_animal_catalog().len();
-            rows.push(MenuItem::submenu_badge(
+            let item_animals = MenuItem::submenu_badge(
                 "Play As Animals",
                 SubmenuId::TrainerAnimals,
                 if w3.is_animal_player {
@@ -3413,7 +3473,7 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "Transform into Bengal Tiger, Panthers, Alligators, Sharks, Dogs & Eagles",
                 "Smooth camera controls, Sprint [Shift/A], Jump [Space/X], Bite [F/LMB] & live wildlife photos.",
-            ));
+            );
 
             let (pr_badge, pr_ok) = if auto_slot > 0 {
                 (format!("AUTO #{auto_slot}"), true)
@@ -3422,7 +3482,7 @@ pub fn build_trainer_items(
             } else {
                 ("5 SLOTS".into(), false)
             };
-            rows.push(MenuItem::submenu_badge(
+            let item_presets = MenuItem::submenu_badge(
                 "Trainer Presets & Auto-Load",
                 SubmenuId::TrainerPresets,
                 pr_badge,
@@ -3430,10 +3490,10 @@ pub fn build_trainer_items(
                 ApplyMode::Action,
                 "Save all active trainer toggles into 5 slots & Auto-Load on game launch!",
                 "Never manually re-toggle God Mode, Never Wanted, Inf Ammo, Veh God, etc. every launch.",
-            ));
+            );
 
             let (goofy_badge, goofy_ok) = goofy_active_badge();
-            rows.push(MenuItem::submenu_badge(
+            let item_goofy = MenuItem::submenu_badge(
                 "Goofy & Shady Mods",
                 SubmenuId::TrainerGoofyHub,
                 goofy_badge,
@@ -3441,10 +3501,10 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "M0 Chaos Roulette, Florida Man, Cursed Rides, Trips, Flashmobs & Whale Drops",
                 "6-pillar M0 Chaos sandbox w/ EffectChannel arbitrator & Ctrl+F4/F5/F6 chords.",
-            ));
+            );
 
             let (w_badge, w_ok) = wardrobe_summary_badge();
-            rows.push(MenuItem::submenu_badge(
+            let item_wardrobe = MenuItem::submenu_badge(
                 "Wardrobe & Body Studio",
                 SubmenuId::TrainerWardrobeHub,
                 w_badge,
@@ -3452,9 +3512,10 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "9,987 Clothes, Hair/Beards, 353 Outfits, 1,458 Tattoos, 27 Body Morphs & Saves",
                 "Full clothing manager + live body sculptor with saved JSON outfits & NPC styling.",
-            ));
+            );
+
             let groom_cnt = eng::names::wardrobe_items_filtered("all", true).len();
-            rows.push(MenuItem::submenu_badge(
+            let item_grooming = MenuItem::submenu_badge(
                 "Hair & Barber Salon (Live Preview)",
                 SubmenuId::TrainerGroomingStudio,
                 if groom_cnt > 0 {
@@ -3466,9 +3527,9 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "All 593 Hairstyles, 322 Dyes, Beards & Mustaches with live 3D hover preview",
                 "Works on normal & swapped characters plus Nearest NPC — zero auto-haircut fight!",
-            ));
+            );
 
-            rows.push(if cash_cap {
+            let item_money = if cash_cap {
                 MenuItem::submenu_badge(
                     "Money & Cash",
                     SubmenuId::TrainerMoney,
@@ -3486,9 +3547,9 @@ pub fn build_trainer_items(
                     "Pocket, BuckMe/ATM, Safe Stash + BuckMe-safe $100M cap",
                     "Add, subtract, or zero Story Mode cash safely without breaking BuckMe or saves.",
                 )
-            });
+            };
 
-            rows.push(MenuItem::submenu_badge(
+            let item_vehicles = MenuItem::submenu_badge(
                 "Vehicle Spawner",
                 SubmenuId::TrainerVehicles,
                 if st.vehicle_count > 0 {
@@ -3500,9 +3561,9 @@ pub fn build_trainer_items(
                 ApplyMode::Action,
                 "Spawn any GTA VI vehicle by class directly in front of you",
                 "Auto-scans live game vehicle pool with class filters and auto-warp.",
-            ));
+            );
 
-            rows.push(if v_on > 0 {
+            let item_customs = if v_on > 0 {
                 MenuItem::submenu_badge(
                     "Vehicle Customs",
                     SubmenuId::TrainerVehicleCustoms,
@@ -3520,9 +3581,9 @@ pub fn build_trainer_items(
                     "Repair, Max Upgrade, God Mode, Nitro, Fly, Paint & Neon",
                     "Tune, paint, repair, and supercharge your current ride live.",
                 )
-            });
+            };
 
-            rows.push(if w_on > 0 {
+            let item_weapons = if w_on > 0 {
                 MenuItem::submenu_badge(
                     "Weapons & Fun Guns",
                     SubmenuId::TrainerWeapons,
@@ -3546,9 +3607,9 @@ pub fn build_trainer_items(
                     "Weapon Selector, Give All, Infinite Ammo, Explosive Rounds & 21 Fun Guns",
                     "Browse & equip any GTA VI weapon with live 2D armory previews + combat mods.",
                 )
-            });
+            };
 
-            rows.push(MenuItem::submenu_badge(
+            let item_teleport = MenuItem::submenu_badge(
                 "Teleport & FreeCam",
                 SubmenuId::TrainerTeleport,
                 format!("{}", st.location_count),
@@ -3556,17 +3617,17 @@ pub fn build_trainer_items(
                 ApplyMode::Action,
                 "Waypoint TP [F6], FreeCam, Reveal Map & World Atlas",
                 "Instant map waypoint warp, custom bookmarks, and verified landmarks.",
-            ));
+            );
 
-            rows.push(MenuItem::submenu(
+            let item_world = MenuItem::submenu(
                 "World, Time & Weather",
                 SubmenuId::TrainerWorld,
                 ApplyMode::LiveInstant,
                 "Clock, Weather, Sky Tint, Wind, Gravity, Flood & Chaos",
                 "Control atmosphere, time-scale, sea level, traffic, and world state.",
-            ));
+            );
 
-            rows.push(MenuItem::submenu_badge(
+            let item_picture = MenuItem::submenu_badge(
                 "Picture & Visual Settings",
                 SubmenuId::TrainerPicture,
                 "LIVE",
@@ -3574,17 +3635,17 @@ pub fn build_trainer_items(
                 ApplyMode::LiveInstant,
                 "No Blur, Sharpening, De-Haze, Brightness, Contrast, Vibrance & Anti-Vignette",
                 "Real-time DX12 visual studio (SDR/HDR10) with live Before/After split — works on Darner, Victory, Foxhunter, Vodka & Larp!",
-            ));
+            );
 
-            rows.push(MenuItem::submenu(
+            let item_peds = MenuItem::submenu(
                 "Bodyguards & NPCs",
                 SubmenuId::TrainerPeds,
                 ApplyMode::Action,
                 "Armed Bodyguards, Ped Spawner, Shockwave & Zombies",
                 "Spawn loyal armed guards, crowd chaos, or any live ped model.",
-            ));
+            );
 
-            rows.push(MenuItem::submenu_badge(
+            let item_status = MenuItem::submenu_badge(
                 "Engine & Hook Status",
                 SubmenuId::TrainerStatus,
                 if st.attached { "LIVE" } else { "WAIT" },
@@ -3592,25 +3653,24 @@ pub fn build_trainer_items(
                 ApplyMode::Info,
                 "RVA schema, main-thread tick health & hot-reload",
                 format!("{} — Protagonist Swap built-in.", st.status_note),
-            ));
+            );
 
-            rows.push(MenuItem::divider("QUICK ACTIONS"));
-            rows.push(MenuItem::action_btn(
+            let item_heal = MenuItem::action_btn(
                 "Heal Player & Repair Vehicle",
                 act(TrainerAction::HealAndRepairAll),
                 ApplyMode::Action,
                 "Full health, stamina cores, armor & spotless vehicle",
                 "Instantly restores player and washes/repairs your current vehicle.",
-            ));
-            rows.push(MenuItem::action_btn(
+            );
+            let item_clear_wanted = MenuItem::action_btn(
                 "Clear Wanted Level",
                 act(TrainerAction::ClearWantedNow),
                 ApplyMode::Action,
                 "Drops active police stars and wipes pursuit heat",
                 "Zero impact on world interaction prompts when stars are already 0.",
-            ));
+            );
             let active_total = total_active_mods_count(tr);
-            rows.push(MenuItem::value(
+            let item_reset = MenuItem::value(
                 "Reset All Mods",
                 if active_total > 0 {
                     format!("{active_total} ACTIVE")
@@ -3621,8 +3681,103 @@ pub fn build_trainer_items(
                 ApplyMode::Action,
                 "Resets EVERY mod: swaps, Arthur/fursuits, body morphs, loops, chaos, world & dances",
                 "1-click full restore to stock GTA VI: disables all loops, reverts Protagonist/Custom/Animal swaps, restores vanilla outfit & zeroes all 27 body morphs + height.",
-            ));
-            rows
+            );
+
+            match tr.home_tab {
+                1 => vec![
+                    item_player,
+                    item_wardrobe,
+                    item_grooming,
+                    item_protag,
+                    item_animals,
+                    item_profile,
+                    item_money,
+                    MenuItem::divider("QUICK ACTIONS"),
+                    item_heal,
+                    item_clear_wanted,
+                ],
+                2 => {
+                    let reg = eng::registered_vehicles_snapshot();
+                    let armory = collect_weapon_armory_entries();
+                    vec![
+                        item_vehicles,
+                        item_customs,
+                        MenuItem::submenu(
+                            "Customize This Car",
+                            SubmenuId::TrainerVehicleCustomize,
+                            ApplyMode::LiveInstant,
+                            "Every paint, trim, wheel & body part on your current vehicle",
+                            "Direct shortcut to the live garage studio for the car you are driving.",
+                        ),
+                        MenuItem::submenu_badge(
+                            "My Registered Vehicles",
+                            SubmenuId::TrainerRegisteredVehicles,
+                            if reg.entries.is_empty() {
+                                "EMPTY".into()
+                            } else {
+                                format!("{} SAVED", reg.entries.len())
+                            },
+                            !reg.entries.is_empty(),
+                            ApplyMode::LiveInstant,
+                            "Register any car, bike, boat, heli or plane as yours and summon anytime",
+                            "Direct shortcut to your saved personal garage across launches.",
+                        ),
+                        item_weapons,
+                        MenuItem::submenu_badge(
+                            "Weapon Selector (Armory)",
+                            SubmenuId::TrainerWeaponArmory,
+                            if !armory.is_empty() {
+                                format!("{}", armory.len())
+                            } else {
+                                "EQUIP".into()
+                            },
+                            !armory.is_empty(),
+                            ApplyMode::Action,
+                            "Browse by category & instantly equip any weapon with live 2D preview",
+                            "Direct shortcut to the full GTA VI weapon armory.",
+                        ),
+                        MenuItem::divider("QUICK ACTIONS"),
+                        item_heal,
+                    ]
+                }
+                3 => vec![
+                    item_teleport,
+                    item_world,
+                    item_peds,
+                    item_goofy,
+                    item_picture,
+                    item_presets,
+                    item_status,
+                    MenuItem::divider("QUICK ACTIONS"),
+                    item_reset,
+                ],
+                _ => vec![
+                    item_player,
+                    item_wardrobe,
+                    item_grooming,
+                    item_protag,
+                    item_animals,
+                    item_profile,
+                    item_money,
+                    MenuItem::divider("VEHICLES & ARSENAL"),
+                    item_vehicles,
+                    item_customs,
+                    item_weapons,
+                    MenuItem::divider("WORLD, MAP & VISUALS"),
+                    item_teleport,
+                    item_world,
+                    item_peds,
+                    item_picture,
+                    MenuItem::divider("CHAOS, PRESETS & SYSTEM"),
+                    item_goofy,
+                    item_presets,
+                    item_status,
+                    MenuItem::divider("QUICK ACTIONS"),
+                    item_heal,
+                    item_clear_wanted,
+                    item_reset,
+                ],
+            }
         }
 
         SubmenuId::TrainerPresets => {
@@ -3736,183 +3891,223 @@ pub fn build_trainer_items(
         }
 
         SubmenuId::TrainerPlayer => {
-            let scale = PLAYER_SCALES[tr.player_scale_idx.min(PLAYER_SCALES.len() - 1)];
-            vec![
-                MenuItem::toggle(
-                    "God Mode (Invincible)",
-                    eng::is_loop(hook::LOOP_PLAYER_GOD),
-                    act(TrainerAction::ToggleGodMode),
-                    ApplyMode::LiveInstant,
-                    "Full damage immunity + auto health floor",
-                    "Keeps you alive through explosions, falls, and police shootouts.",
-                ),
-                MenuItem::action_btn(
-                    "Replenish Health & Cores",
-                    act(TrainerAction::ReplenishHealthCores),
-                    ApplyMode::Action,
-                    "Instant full HP, armor, stamina & clean blood/dirt",
-                    "Tops off all player cores and removes visible battle grime.",
-                ),
-                MenuItem::toggle(
-                    "Never Wanted",
-                    eng::is_loop(hook::LOOP_NEVER_WANTED),
-                    act(TrainerAction::ToggleNeverWanted),
-                    ApplyMode::LiveInstant,
-                    "Prevents police stars from ever triggering",
-                    "Silently suppresses wanted heat without breaking shop prompts.",
-                ),
-                MenuItem::value(
-                    "Wanted Level",
-                    format!("{} ★", tr.wanted_level),
-                    act(TrainerAction::CycleWantedLevel),
-                    ApplyMode::LiveInstant,
-                    "Set live police response from 0 to 6 stars",
-                    "Step Left/Right or click to immediately set wanted stars.",
-                ),
-                MenuItem::action_btn(
-                    "Wipe All Crime & Heat",
-                    act(TrainerAction::WipeCrimeHeat),
-                    ApplyMode::Action,
-                    "Clears active stars, witnesses & regional heat",
-                    "Resets law enforcement tracking immediately.",
-                ),
-                MenuItem::divider("MOVEMENT & POWERS"),
-                MenuItem::toggle(
-                    "Super Run",
-                    eng::is_loop(hook::LOOP_SUPER_RUN),
-                    act(TrainerAction::ToggleSuperRun),
-                    ApplyMode::LiveInstant,
-                    "High-speed sprint multiplier on foot",
-                    "Sprint across Leonida effortlessly while holding Shift / A.",
-                ),
-                MenuItem::toggle(
-                    "Super Jump",
-                    eng::is_loop(hook::LOOP_SUPER_JUMP),
-                    act(TrainerAction::ToggleSuperJump),
-                    ApplyMode::LiveInstant,
-                    "Launch onto rooftops in a single leap",
-                    "Tap Jump stationary for rooftops; Move/Sprint + Jump launches Long Jumps.",
-                ),
-                MenuItem::toggle(
-                    "Super Swim",
-                    eng::is_loop(hook::LOOP_SUPER_SWIM),
-                    act(TrainerAction::ToggleSuperSwim),
-                    ApplyMode::LiveInstant,
-                    "Fast turbo swimming through bays & canals",
-                    "Boosts underwater and surface swim velocity.",
-                ),
-                MenuItem::toggle(
-                    "Super Punch",
-                    eng::is_loop_ex(hook::LOOP_EX_SUPER_PUNCH),
-                    act(TrainerAction::ToggleSuperPunch),
-                    ApplyMode::LiveInstant,
-                    "Sends enemies & cars flying on melee impact",
-                    "High-impulse knockback applied cleanly to struck targets.",
-                ),
-                MenuItem::toggle(
-                    "Telekinesis (Aim + Wheel)",
-                    eng::is_loop_ex(hook::LOOP_EX_TELEKINESIS),
-                    act(TrainerAction::ToggleTelekinesis),
-                    ApplyMode::LiveInstant,
-                    "Grab aimed objects/cars and push/pull with Mouse Wheel",
-                    "Mouse wheel adjusts hold distance smoothly while menu is closed.",
-                ),
-                MenuItem::action_btn(
-                    "Hulk Ground Slam",
-                    act(TrainerAction::HulkGroundSlam),
-                    ApplyMode::Action,
-                    "Shockwave slam launching nearby vehicles & NPCs",
-                    "Triggers an immediate radial kinetic blast around the player.",
-                ),
-                MenuItem::divider("SURVIVAL & COMFORT"),
-                MenuItem::toggle(
-                    "Infinite Stamina",
-                    eng::is_loop(hook::LOOP_INF_STAMINA),
-                    act(TrainerAction::ToggleInfStamina),
-                    ApplyMode::LiveInstant,
-                    "Sprint and swim forever without fatigue",
-                    "Continuously refills stamina bar on the main game tick.",
-                ),
-                MenuItem::toggle(
-                    "Never Drown",
-                    eng::is_loop(hook::LOOP_NEVER_DROWN),
-                    act(TrainerAction::ToggleNeverDrown),
-                    ApplyMode::LiveInstant,
-                    "Unlimited underwater oxygen capacity",
-                    "Explore sunken wrecks and deep bays without losing breath.",
-                ),
-                MenuItem::toggle(
-                    "No Ragdoll",
-                    eng::is_loop(hook::LOOP_NO_RAGDOLL),
-                    act(TrainerAction::ToggleNoRagdoll),
-                    ApplyMode::LiveInstant,
-                    "Stay standing through crashes & knockdowns",
-                    "Prevents stumbling or flying off ledges during chaos.",
-                ),
-                MenuItem::toggle(
-                    "Unflinchable (No Hit React)",
-                    eng::is_loop_ex(hook::LOOP_EX_NO_HIT_REACTIONS),
-                    act(TrainerAction::ToggleUnflinchable),
-                    ApplyMode::LiveInstant,
-                    "Zero stagger from bullets, melee, or blasts",
-                    "Sets verified ped config flags so animations never interrupt.",
-                ),
-                MenuItem::toggle(
-                    "Seatbelt & Bike Grip",
-                    eng::is_loop(hook::LOOP_SEATBELT),
-                    act(TrainerAction::ToggleSeatbelt),
-                    ApplyMode::LiveInstant,
-                    "Never eject through windshields or off bikes",
-                    "Keeps you locked safely inside vehicles during high-speed impacts.",
-                ),
-                MenuItem::toggle(
-                    "Invisible Player",
-                    eng::is_loop(hook::LOOP_INVISIBLE),
-                    act(TrainerAction::ToggleInvisible),
-                    ApplyMode::LiveInstant,
-                    "Makes your character model invisible",
-                    "Useful for clean world screenshots and stealth mischief.",
-                ),
-                MenuItem::toggle(
-                    "Ignored by Police & NPCs",
-                    eng::is_loop(hook::LOOP_IGNORED_BY_ALL),
-                    act(TrainerAction::ToggleIgnoredByAll),
-                    ApplyMode::LiveInstant,
-                    "Hostiles and cops completely ignore your presence",
-                    "Walk through restricted bases and gang turf undisturbed.",
-                ),
-                MenuItem::value(
-                    "Player Scale",
-                    format!("{:.2}x", scale),
-                    act(TrainerAction::CyclePlayerScale),
-                    ApplyMode::LiveInstant,
-                    "Resize character height live (0.50x to 2.00x)",
-                    "Set back to 1.00x anytime to restore normal proportions.",
-                ),
-                MenuItem::toggle(
-                    "Disable Veh Cam Auto-Center",
-                    eng::is_loop_ex(hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER),
-                    act(TrainerAction::ToggleNoVehAutoCenter),
-                    ApplyMode::LiveInstant,
-                    "Stops driving camera from snapping behind your car",
-                    "Native engine toggle — leaves on-foot camera untouched.",
-                ),
-                MenuItem::toggle(
-                    "Disable Cinematic Slow-Mo",
-                    eng::is_loop_ex(hook::LOOP_EX_NO_CINEMATIC_SLOWMO),
-                    act(TrainerAction::ToggleNoCinematicSlowMo),
-                    ApplyMode::LiveInstant,
-                    "Keeps full real-time speed during kills & stunts",
-                    "Prevents sudden slowdown cameras during action sequences.",
-                ),
-                MenuItem::action_btn(
-                    "Max All Player Stats",
-                    act(TrainerAction::MaxAllPlayerStats),
-                    ApplyMode::Action,
-                    "Maxes Driving, Shooting, Stamina, Strength & Flying",
-                    "Instantly unlocks peak proficiency across character skills.",
-                ),
-            ]
+            let scale_idx = tr.player_scale_idx.min(PLAYER_SCALES.len() - 1);
+            let scale = PLAYER_SCALES[scale_idx];
+            let wanted_idx = (tr.wanted_level.clamp(0, 6)) as usize;
+            match tr.player_tab {
+                1 => vec![
+                    MenuItem::toggle(
+                        "Super Run",
+                        eng::is_loop(hook::LOOP_SUPER_RUN),
+                        act(TrainerAction::ToggleSuperRun),
+                        ApplyMode::LiveInstant,
+                        "High-speed sprint multiplier on foot",
+                        "Sprint across Leonida effortlessly while holding Shift / A.",
+                    ),
+                    MenuItem::toggle(
+                        "Super Jump",
+                        eng::is_loop(hook::LOOP_SUPER_JUMP),
+                        act(TrainerAction::ToggleSuperJump),
+                        ApplyMode::LiveInstant,
+                        "Launch onto rooftops in a single leap",
+                        "Tap Jump stationary for rooftops; Move/Sprint + Jump launches Long Jumps.",
+                    ),
+                    MenuItem::toggle(
+                        "Super Swim",
+                        eng::is_loop(hook::LOOP_SUPER_SWIM),
+                        act(TrainerAction::ToggleSuperSwim),
+                        ApplyMode::LiveInstant,
+                        "Fast turbo swimming through bays & canals",
+                        "Boosts underwater and surface swim velocity.",
+                    ),
+                    MenuItem::toggle(
+                        "Super Punch",
+                        eng::is_loop_ex(hook::LOOP_EX_SUPER_PUNCH),
+                        act(TrainerAction::ToggleSuperPunch),
+                        ApplyMode::LiveInstant,
+                        "Sends enemies & cars flying on melee impact",
+                        "High-impulse knockback applied cleanly to struck targets.",
+                    ),
+                    MenuItem::toggle(
+                        "Telekinesis (Aim + Wheel)",
+                        eng::is_loop_ex(hook::LOOP_EX_TELEKINESIS),
+                        act(TrainerAction::ToggleTelekinesis),
+                        ApplyMode::LiveInstant,
+                        "Grab aimed objects/cars and push/pull with Mouse Wheel",
+                        "Mouse wheel adjusts hold distance smoothly while menu is closed.",
+                    ),
+                    MenuItem::action_btn(
+                        "Hulk Ground Slam",
+                        act(TrainerAction::HulkGroundSlam),
+                        ApplyMode::Action,
+                        "Shockwave slam launching nearby vehicles & NPCs",
+                        "Triggers an immediate radial kinetic blast around the player.",
+                    ),
+                    MenuItem::divider("STEALTH"),
+                    MenuItem::toggle(
+                        "Invisible Player",
+                        eng::is_loop(hook::LOOP_INVISIBLE),
+                        act(TrainerAction::ToggleInvisible),
+                        ApplyMode::LiveInstant,
+                        "Makes your character model invisible",
+                        "Useful for clean world screenshots and stealth mischief.",
+                    ),
+                    MenuItem::toggle(
+                        "Ignored by Police & NPCs",
+                        eng::is_loop(hook::LOOP_IGNORED_BY_ALL),
+                        act(TrainerAction::ToggleIgnoredByAll),
+                        ApplyMode::LiveInstant,
+                        "Hostiles and cops completely ignore your presence",
+                        "Walk through restricted bases and gang turf undisturbed.",
+                    ),
+                ],
+                2 => vec![
+                    MenuItem::toggle(
+                        "Infinite Stamina",
+                        eng::is_loop(hook::LOOP_INF_STAMINA),
+                        act(TrainerAction::ToggleInfStamina),
+                        ApplyMode::LiveInstant,
+                        "Sprint and swim forever without fatigue",
+                        "Continuously refills stamina bar on the main game tick.",
+                    ),
+                    MenuItem::toggle(
+                        "Never Drown",
+                        eng::is_loop(hook::LOOP_NEVER_DROWN),
+                        act(TrainerAction::ToggleNeverDrown),
+                        ApplyMode::LiveInstant,
+                        "Unlimited underwater oxygen capacity",
+                        "Explore sunken wrecks and deep bays without losing breath.",
+                    ),
+                    MenuItem::toggle(
+                        "No Ragdoll",
+                        eng::is_loop(hook::LOOP_NO_RAGDOLL),
+                        act(TrainerAction::ToggleNoRagdoll),
+                        ApplyMode::LiveInstant,
+                        "Stay standing through crashes & knockdowns",
+                        "Prevents stumbling or flying off ledges during chaos.",
+                    ),
+                    MenuItem::toggle(
+                        "Unflinchable (No Hit React)",
+                        eng::is_loop_ex(hook::LOOP_EX_NO_HIT_REACTIONS),
+                        act(TrainerAction::ToggleUnflinchable),
+                        ApplyMode::LiveInstant,
+                        "Zero stagger from bullets, melee, or blasts",
+                        "Sets verified ped config flags so animations never interrupt.",
+                    ),
+                    MenuItem::toggle(
+                        "Seatbelt & Bike Grip",
+                        eng::is_loop(hook::LOOP_SEATBELT),
+                        act(TrainerAction::ToggleSeatbelt),
+                        ApplyMode::LiveInstant,
+                        "Never eject through windshields or off bikes",
+                        "Keeps you locked safely inside vehicles during high-speed impacts.",
+                    ),
+                ],
+                3 => vec![
+                    MenuItem::segmented(
+                        "Player Scale",
+                        format!("{:.2}x", scale),
+                        scale_idx,
+                        PLAYER_SCALES.len(),
+                        act(TrainerAction::CyclePlayerScale),
+                        ApplyMode::LiveInstant,
+                        "Resize character height live (0.50x to 2.00x)",
+                        "Set back to 1.00x anytime to restore normal proportions.",
+                    ),
+                    MenuItem::toggle(
+                        "Disable Veh Cam Auto-Center",
+                        eng::is_loop_ex(hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER),
+                        act(TrainerAction::ToggleNoVehAutoCenter),
+                        ApplyMode::LiveInstant,
+                        "Stops driving camera from snapping behind your car",
+                        "Native engine toggle — leaves on-foot camera untouched.",
+                    ),
+                    MenuItem::toggle(
+                        "Disable Cinematic Slow-Mo",
+                        eng::is_loop_ex(hook::LOOP_EX_NO_CINEMATIC_SLOWMO),
+                        act(TrainerAction::ToggleNoCinematicSlowMo),
+                        ApplyMode::LiveInstant,
+                        "Keeps full real-time speed during kills & stunts",
+                        "Prevents sudden slowdown cameras during action sequences.",
+                    ),
+                    MenuItem::divider("APPEARANCE"),
+                    MenuItem::submenu_badge(
+                        "Body Modification & Sculptor",
+                        SubmenuId::TrainerBodyStudio,
+                        format!("{} AXES", eng::names::wave6_stats().0),
+                        eng::names::wave6_stats().0 > 0,
+                        ApplyMode::LiveInstant,
+                        "16 Official Body Shapes, Fat/Muscle/Height/Scale sliders & 27 Granular Morphs",
+                        "Direct shortcut to the body sculptor studio.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "Hair & Barber Salon (Live Preview)",
+                        SubmenuId::TrainerGroomingStudio,
+                        "SALON",
+                        true,
+                        ApplyMode::LiveInstant,
+                        "All 593 Hairstyles, 322 Dyes, Beards & Mustaches with live 3D hover preview",
+                        "Direct shortcut to the salon studio.",
+                    ),
+                ],
+                _ => vec![
+                    MenuItem::toggle(
+                        "God Mode (Invincible)",
+                        eng::is_loop(hook::LOOP_PLAYER_GOD),
+                        act(TrainerAction::ToggleGodMode),
+                        ApplyMode::LiveInstant,
+                        "Full damage immunity + auto health floor",
+                        "Keeps you alive through explosions, falls, and police shootouts.",
+                    ),
+                    MenuItem::action_btn(
+                        "Replenish Health & Cores",
+                        act(TrainerAction::ReplenishHealthCores),
+                        ApplyMode::Action,
+                        "Instant full HP, armor, stamina & clean blood/dirt",
+                        "Tops off all player cores and removes visible battle grime.",
+                    ),
+                    MenuItem::toggle(
+                        "Never Wanted",
+                        eng::is_loop(hook::LOOP_NEVER_WANTED),
+                        act(TrainerAction::ToggleNeverWanted),
+                        ApplyMode::LiveInstant,
+                        "Prevents police stars from ever triggering",
+                        "Silently suppresses wanted heat without breaking shop prompts.",
+                    ),
+                    MenuItem::segmented(
+                        "Wanted Level",
+                        format!("{} ★", tr.wanted_level),
+                        wanted_idx,
+                        7,
+                        act(TrainerAction::CycleWantedLevel),
+                        ApplyMode::LiveInstant,
+                        "Set live police response from 0 to 6 stars",
+                        "Step Left/Right or click to immediately set wanted stars.",
+                    ),
+                    MenuItem::action_btn(
+                        "Wipe All Crime & Heat",
+                        act(TrainerAction::WipeCrimeHeat),
+                        ApplyMode::Action,
+                        "Clears active stars, witnesses & regional heat",
+                        "Resets law enforcement tracking immediately.",
+                    ),
+                    MenuItem::action_btn(
+                        "Max All Player Stats",
+                        act(TrainerAction::MaxAllPlayerStats),
+                        ApplyMode::Action,
+                        "Maxes Driving, Shooting, Stamina, Strength & Flying",
+                        "Instantly unlocks peak proficiency across character skills.",
+                    ),
+                    MenuItem::divider("RELATED"),
+                    MenuItem::submenu(
+                        "Criminal Profile & Relationship",
+                        SubmenuId::TrainerProfile,
+                        ApplyMode::LiveInstant,
+                        "Reset or lock Temperament tier + Jason & Lucia bond",
+                        "Direct shortcut to Story Mode profile & relationship controls.",
+                    ),
+                ],
+            }
         }
 
         SubmenuId::TrainerProfile => {
@@ -3964,9 +4159,11 @@ pub fn build_trainer_items(
                     "Re-pins both profiles every couple of seconds. Turn OFF to let the game track you again.",
                 ),
                 MenuItem::divider("PICK ANY TIER (LOCK MUST BE OFF)"),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Target Protagonist",
                     tgt_name,
+                    (tr.profile_target as usize).min(PROFILE_TARGETS.len() - 1),
+                    PROFILE_TARGETS.len(),
                     act(TrainerAction::CycleProfileTarget),
                     ApplyMode::LiveInstant,
                     "Apply Criminal Profile to Active lead, Jason (P0), Lucia (P1), or Both",
@@ -3990,9 +4187,11 @@ pub fn build_trainer_items(
                     "Drag slider or press Left/Right for exact native temperament score.",
                 ),
                 MenuItem::divider("JASON & LUCIA RELATIONSHIP"),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Relationship Tier",
                     rel_name,
+                    tr.rel_mode_idx.min(RELATIONSHIP_MODES.len() - 1),
+                    RELATIONSHIP_MODES.len(),
                     act(TrainerAction::CycleRelationshipTier),
                     ApplyMode::LiveInstant,
                     "Frosty | Tier 1/4 | Tier 2/4 | Tier 3/4 | Tier 4/4 (Max Bond)",
@@ -4049,9 +4248,11 @@ pub fn build_trainer_items(
                     "Reversible BuckMe-safe cap unlock up to $100M/account ($300M total)",
                     "Zero BuckMe negative goal overflow! Turn OFF anytime to restore exact vanilla limits.",
                 ),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Target Account",
                     acct_name,
+                    (tr.cash_account as usize).min(CASH_ACCOUNTS.len() - 1),
+                    CASH_ACCOUNTS.len(),
                     act(TrainerAction::CycleCashAccount),
                     ApplyMode::LiveInstant,
                     "Pocket Cash (Bills) | BuckMe / Wallet (ATM) | Safe / Stash | Both (Cash + BuckMe)",
@@ -4126,6 +4327,118 @@ pub fn build_trainer_items(
         }
 
         SubmenuId::TrainerVehicles => {
+            if tr.vehicles_tab == 1 {
+                return vec![
+                    MenuItem::toggle(
+                        "Warp Into Spawned",
+                        tr.veh_warp_in,
+                        act(TrainerAction::ToggleVehWarpIn),
+                        ApplyMode::LiveInstant,
+                        "Seats you directly in the driver seat on spawn",
+                        "Turn OFF to spawn the vehicle parked right in front of you.",
+                    ),
+                    MenuItem::toggle(
+                        "Keep Previous Vehicle",
+                        tr.veh_keep_prev,
+                        act(TrainerAction::ToggleVehKeepPrev),
+                        ApplyMode::LiveInstant,
+                        "Keeps your old spawned car in the world",
+                        "Turn OFF to automatically replace the previous spawned car.",
+                    ),
+                    MenuItem::toggle(
+                        "Spawn With Alarm Disabled",
+                        tr.veh_disable_alarm,
+                        act(TrainerAction::ToggleVehDisableAlarm),
+                        ApplyMode::LiveInstant,
+                        "Strips factory Alarm, Immobilizer & Tracker on spawned cars",
+                        "Prevents supercars & luxury cars from triggering their car alarm on spawn or entry.",
+                    ),
+                    MenuItem::toggle(
+                        "3D World Ghost Preview",
+                        tr.veh_ghost_preview,
+                        act(TrainerAction::ToggleVehGhostPreview),
+                        ApplyMode::LiveInstant,
+                        "Floats a live spinning 3D vehicle ahead of camera",
+                        "Optional companion to the live 2D showroom photo on the right card.",
+                    ),
+                    MenuItem::divider("SPAWN PAINT & TUNING"),
+                    MenuItem::value(
+                        "Spawn Color: Main",
+                        spawn_paint_label(tr.spawn_paint_primary_idx, false),
+                        act(TrainerAction::CycleSpawnPaintPrimary),
+                        ApplyMode::LiveInstant,
+                        "Body color for the next car you spawn (Left/Right to pick)",
+                        "Factory = the game's own color. Uses the closest paint that car offers.",
+                    ),
+                    MenuItem::value(
+                        "Spawn Color: Second",
+                        spawn_paint_label(tr.spawn_paint_secondary_idx, true),
+                        act(TrainerAction::CycleSpawnPaintSecondary),
+                        ApplyMode::LiveInstant,
+                        "Trim / two-tone color for the next car you spawn",
+                        "Cars without a second paint slot ignore this.",
+                    ),
+                    MenuItem::toggle(
+                        "Customize After Spawn",
+                        tr.veh_open_customize,
+                        act(TrainerAction::ToggleVehOpenCustomize),
+                        ApplyMode::LiveInstant,
+                        "Opens Customize This Car right after you spawn",
+                        "Pick from the car's real paints and parts (spoilers, racks, bumpers...).",
+                    ),
+                ];
+            }
+            if tr.vehicles_tab == 2 {
+                let reg = eng::registered_vehicles_snapshot();
+                return vec![
+                    MenuItem::submenu_badge(
+                        "My Registered Vehicles",
+                        SubmenuId::TrainerRegisteredVehicles,
+                        if reg.entries.is_empty() {
+                            "EMPTY".into()
+                        } else {
+                            format!("{} SAVED", reg.entries.len())
+                        },
+                        !reg.entries.is_empty(),
+                        ApplyMode::LiveInstant,
+                        "Register any car, bike, boat, heli or plane as yours and summon anytime",
+                        "Keeps registered vehicles unlocked, alarm-free & protected across sessions.",
+                    ),
+                    MenuItem::submenu(
+                        "Vehicle Customs",
+                        SubmenuId::TrainerVehicleCustoms,
+                        ApplyMode::LiveInstant,
+                        "Repair, Max Upgrade, God Mode, Nitro, Fly, Paint & Neon",
+                        "Tune, paint, repair, and supercharge your current ride live.",
+                    ),
+                    MenuItem::divider("SPAWNED CLEANUP"),
+                    MenuItem::action_btn(
+                        "Delete Last Spawned Car",
+                        act(TrainerAction::DeleteLastSpawnedVeh),
+                        ApplyMode::Action,
+                        "Removes the newest car you spawned here",
+                        "Steps you out first if you're inside it.",
+                    ),
+                    MenuItem::action_btn(
+                        "Delete All My Spawned Cars",
+                        act(TrainerAction::DeleteAllSpawnedVehs),
+                        ApplyMode::Action,
+                        "Removes every car you spawned here that's still around",
+                        format!(
+                            "Tracking {} spawned car(s). Never touches cars you didn't spawn.",
+                            hook::my_spawned_vehicle_count()
+                        ),
+                    ),
+                    MenuItem::action_btn(
+                        "Refresh Live Catalog",
+                        act(TrainerAction::RefreshCatalogs),
+                        ApplyMode::Action,
+                        "Re-scans vehicle, weapon, and ped pools from game RAM",
+                        "Populates every streamable GTA VI vehicle automatically.",
+                    ),
+                ];
+            }
+
             let all_vehs = eng::vehicles();
             let class_name = spawner_class_name(&all_vehs, tr.veh_class_idx);
             let class_name = class_name.as_str();
@@ -4135,110 +4448,19 @@ pub fn build_trainer_items(
                 .collect();
             let photo_cnt = crate::veh_preview::mapped_vehicle_count();
 
-            let mut rows = vec![
-                MenuItem::toggle(
-                    "Warp Into Spawned",
-                    tr.veh_warp_in,
-                    act(TrainerAction::ToggleVehWarpIn),
-                    ApplyMode::LiveInstant,
-                    "Seats you directly in the driver seat on spawn",
-                    "Turn OFF to spawn the vehicle parked right in front of you.",
+            let mut rows = vec![MenuItem::value(
+                "Vehicle Class",
+                class_name,
+                act(TrainerAction::CycleVehClass),
+                ApplyMode::LiveInstant,
+                "Filter live GTA VI vehicle pool by class",
+                format!(
+                    "Showing {} of {} live vehicles ({} showroom photos ready).",
+                    filtered.len(),
+                    all_vehs.len(),
+                    photo_cnt
                 ),
-                MenuItem::toggle(
-                    "Keep Previous Vehicle",
-                    tr.veh_keep_prev,
-                    act(TrainerAction::ToggleVehKeepPrev),
-                    ApplyMode::LiveInstant,
-                    "Keeps your old spawned car in the world",
-                    "Turn OFF to automatically replace the previous spawned car.",
-                ),
-                MenuItem::toggle(
-                    "Spawn With Alarm Disabled",
-                    tr.veh_disable_alarm,
-                    act(TrainerAction::ToggleVehDisableAlarm),
-                    ApplyMode::LiveInstant,
-                    "Strips factory Alarm, Immobilizer & Tracker on spawned cars",
-                    "Prevents supercars & luxury cars from triggering their car alarm on spawn or entry.",
-                ),
-                MenuItem::toggle(
-                    "3D World Ghost Preview",
-                    tr.veh_ghost_preview,
-                    act(TrainerAction::ToggleVehGhostPreview),
-                    ApplyMode::LiveInstant,
-                    "Floats a live spinning 3D vehicle ahead of camera",
-                    "Optional companion to the live 2D showroom photo on the right card.",
-                ),
-                MenuItem::value(
-                    "Spawn Color: Main",
-                    spawn_paint_label(tr.spawn_paint_primary_idx, false),
-                    act(TrainerAction::CycleSpawnPaintPrimary),
-                    ApplyMode::LiveInstant,
-                    "Body color for the next car you spawn (Left/Right to pick)",
-                    "Factory = the game's own color. Uses the closest paint that car offers.",
-                ),
-                MenuItem::value(
-                    "Spawn Color: Second",
-                    spawn_paint_label(tr.spawn_paint_secondary_idx, true),
-                    act(TrainerAction::CycleSpawnPaintSecondary),
-                    ApplyMode::LiveInstant,
-                    "Trim / two-tone color for the next car you spawn",
-                    "Cars without a second paint slot ignore this.",
-                ),
-                MenuItem::toggle(
-                    "Customize After Spawn",
-                    tr.veh_open_customize,
-                    act(TrainerAction::ToggleVehOpenCustomize),
-                    ApplyMode::LiveInstant,
-                    "Opens Customize This Car right after you spawn",
-                    "Pick from the car's real paints and parts (spoilers, racks, bumpers...).",
-                ),
-                MenuItem::action_btn(
-                    "Delete Last Spawned Car",
-                    act(TrainerAction::DeleteLastSpawnedVeh),
-                    ApplyMode::Action,
-                    "Removes the newest car you spawned here",
-                    "Steps you out first if you're inside it.",
-                ),
-                MenuItem::action_btn(
-                    "Delete All My Spawned Cars",
-                    act(TrainerAction::DeleteAllSpawnedVehs),
-                    ApplyMode::Action,
-                    "Removes every car you spawned here that's still around",
-                    format!(
-                        "Tracking {} spawned car(s). Never touches cars you didn't spawn.",
-                        hook::my_spawned_vehicle_count()
-                    ),
-                ),
-                MenuItem::submenu_badge(
-                    "My Registered Vehicles",
-                    SubmenuId::TrainerRegisteredVehicles,
-                    {
-                        let reg = eng::registered_vehicles_snapshot();
-                        if reg.entries.is_empty() {
-                            "EMPTY".into()
-                        } else {
-                            format!("{} SAVED", reg.entries.len())
-                        }
-                    },
-                    !eng::registered_vehicles_snapshot().entries.is_empty(),
-                    ApplyMode::LiveInstant,
-                    "Register any car, bike, boat, heli or plane as yours and summon anytime",
-                    "Keeps registered vehicles unlocked, alarm-free & protected across sessions.",
-                ),
-                MenuItem::value(
-                    "Vehicle Class",
-                    class_name,
-                    act(TrainerAction::CycleVehClass),
-                    ApplyMode::LiveInstant,
-                    "Filter live GTA VI vehicle pool by class",
-                    format!(
-                        "Showing {} of {} live vehicles ({} showroom photos ready).",
-                        filtered.len(),
-                        all_vehs.len(),
-                        photo_cnt
-                    ),
-                ),
-            ];
+            )];
 
             if !filtered.is_empty() {
                 let total = filtered.len();
@@ -4547,6 +4769,13 @@ pub fn build_trainer_items(
                     "Auto-spawns your active personal ride at your last parked spot after every restart",
                     "Saved globally in %LOCALAPPDATA%\\M0ModMenu\\garage\\ — survives restarts, updates & port switches, and auto-syncs paint/mods.",
                 ),
+                MenuItem::submenu(
+                    "Summon Hotkey & Controller",
+                    SubmenuId::HudThemes,
+                    ApplyMode::LiveInstant,
+                    "Bind a keyboard key or controller chord for your active registered ride",
+                    "Configure Registered Ride Hotkey, Waypoint TP, Trainer key, Theme & Language.",
+                ),
             ];
             if reg.active_id != 0 {
                 rows.push(MenuItem::action_btn(
@@ -4601,437 +4830,525 @@ pub fn build_trainer_items(
         }
 
         SubmenuId::TrainerVehicleCustoms => {
-            let pwr = VEH_POWER_MULTS[tr.veh_power_idx.min(VEH_POWER_MULTS.len() - 1)];
+            let pwr_idx = tr.veh_power_idx.min(VEH_POWER_MULTS.len() - 1);
+            let pwr = VEH_POWER_MULTS[pwr_idx];
             let p1 = eng::VEHICLE_PAINT_PRESETS
                 [tr.paint_primary_idx.min(eng::VEHICLE_PAINT_PRESETS.len() - 1)]
-            .0;
+                .0;
             let p2 = eng::VEHICLE_PAINT_PRESETS
                 [tr.paint_secondary_idx.min(eng::VEHICLE_PAINT_PRESETS.len() - 1)]
-            .0;
+                .0;
             let neon = eng::VEHICLE_PAINT_PRESETS
                 [tr.neon_color_idx.min(eng::VEHICLE_PAINT_PRESETS.len() - 1)]
-            .0;
+                .0;
             let reg = eng::registered_vehicles_snapshot();
             let reg_btn_badge = if reg.current_is_registered {
-                format!("REGISTERED [{}]", reg.current_type_tag)
+                format!("SAVED [{}]", reg.current_type_tag)
             } else {
-                "MARK AS MINE".into()
+                "SAVE".into()
             };
             let active_ride_badge = if reg.active_id != 0 {
-                format!("[{}] {}", reg.active_tag, reg.active_label)
+                format!("SUMMON [{}]", reg.active_tag)
             } else {
                 "NONE".into()
             };
-            let customize_row = if reg.current_is_registered {
-                MenuItem::submenu_badge(
-                    "Customize This Car",
-                    SubmenuId::TrainerVehicleCustomize,
-                    format!("REGISTERED [{}]", reg.current_type_tag),
-                    true,
-                    ApplyMode::LiveInstant,
-                    "Real paints & parts for the car you're in or just spawned",
-                    "Personal registered ride — paint, parts & parked position auto-save across restarts.",
-                )
-            } else {
-                MenuItem::submenu(
-                    "Customize This Car",
-                    SubmenuId::TrainerVehicleCustomize,
-                    ApplyMode::LiveInstant,
-                    "Real paints & parts for the car you're in or just spawned",
-                    "Only lists what that car actually has.",
-                )
+            let customize_item = || {
+                if reg.current_is_registered {
+                    MenuItem::submenu_badge(
+                        "Customize This Car",
+                        SubmenuId::TrainerVehicleCustomize,
+                        format!("REGISTERED [{}]", reg.current_type_tag),
+                        true,
+                        ApplyMode::LiveInstant,
+                        "Every paint, trim, wheel & body part this car actually has",
+                        "Current ride is registered as yours! Live auto-synced — never disappears.",
+                    )
+                } else {
+                    MenuItem::submenu(
+                        "Customize This Car",
+                        SubmenuId::TrainerVehicleCustomize,
+                        ApplyMode::LiveInstant,
+                        "Every paint, trim, wheel & body part this car actually has",
+                        "Reads the car you're driving right now (spoilers, racks, bumpers, tint, wheels...).",
+                    )
+                }
             };
-            vec![
-                MenuItem::value(
-                    "Register Current Vehicle as Mine",
-                    reg_btn_badge,
-                    act(TrainerAction::RegisterCurrentVeh),
-                    ApplyMode::Action,
-                    "Marks ANY vehicle you are in or beside (car, bike, boat, heli, plane) as YOUR personal ride",
-                    "Strips factory alarm, immobilizer & GPS tracker, saves paint/parts/plate to disk & protects it from cleanup.",
-                ),
-                MenuItem::value(
-                    "Deliver My Registered Ride",
-                    active_ride_badge,
-                    act(TrainerAction::DeliverRegisteredVeh(0)),
-                    ApplyMode::Action,
-                    "Brings your active registered car, boat, heli or plane right in front of you",
-                    "Teleports your live ride directly to you, or spawns & restores your exact saved build if despawned.",
-                ),
-                MenuItem::action_btn(
-                    "Warp Into My Registered Ride",
-                    act(TrainerAction::WarpRegisteredVeh(0)),
-                    ApplyMode::Action,
-                    "Teleports directly into your registered vehicle's driver seat",
-                    "Respawns & restores your personal ride automatically if it is no longer in the world.",
-                ),
-                MenuItem::submenu_badge(
-                    "My Registered Vehicles",
-                    SubmenuId::TrainerRegisteredVehicles,
-                    if reg.entries.is_empty() {
-                        "EMPTY".into()
-                    } else {
-                        format!("{} SAVED", reg.entries.len())
-                    },
-                    !reg.entries.is_empty(),
-                    ApplyMode::LiveInstant,
-                    "Switch, summon, warp into or unregister saved personal vehicles",
-                    "Supports cars, bikes, quads, boats, helicopters, planes, blimps & trains.",
-                ),
-                MenuItem::divider("VEHICLE ACTIONS"),
-                MenuItem::action_btn(
-                    "Fully Repair & Wash My Car",
-                    act(TrainerAction::RepairAndWashVeh),
-                    ApplyMode::Action,
-                    "Fixes engine, body, glass & dirt on the car you're in",
-                    "Restores your current vehicle to showroom condition.",
-                ),
-                customize_row,
-                MenuItem::action_btn(
-                    "Max Performance Upgrade",
-                    act(TrainerAction::MaxUpgradeVeh),
-                    ApplyMode::Action,
-                    "Best engine, brakes, transmission & turbo, repair + random neon",
-                    "Doesn't change body parts or ride height. Customize This Car > Reset to Original undoes the parts.",
-                ),
-                MenuItem::action_btn(
-                    "Flip Upright",
-                    act(TrainerAction::FlipVehUpright),
-                    ApplyMode::Action,
-                    "Sets rolled or stuck vehicles cleanly back on wheels",
-                    "Zero damage recovery from bad landings.",
-                ),
-                MenuItem::action_btn(
-                    "Warp Into Nearest Vehicle",
-                    act(TrainerAction::WarpNearestVeh),
-                    ApplyMode::Action,
-                    "Instant driver-seat hijack of closest nearby car",
-                    "Searches nearby traffic or parked cars automatically.",
-                ),
-                MenuItem::action_btn(
-                    "Warp Into Last Spawned",
-                    act(TrainerAction::WarpLastSpawnedVeh),
-                    ApplyMode::Action,
-                    "Teleports directly back into your last spawned ride",
-                    "Great after walking away or dying during chaos.",
-                ),
-                MenuItem::action_btn(
-                    "Delete Current Vehicle",
-                    act(TrainerAction::DeleteCurrentVeh),
-                    ApplyMode::Action,
-                    "Cleanly removes the vehicle you are inside",
-                    "Clears unwanted cars from tight spots.",
-                ),
-                MenuItem::divider("LIVE VEHICLE MODS"),
-                MenuItem::toggle(
-                    "Vehicle God Mode",
-                    eng::is_loop(hook::LOOP_VEH_GOD),
-                    act(TrainerAction::ToggleVehGod),
-                    ApplyMode::LiveInstant,
-                    "Indestructible hull, engine, tires & windows",
-                    "Survive RPG blasts, head-on collisions, and police rams.",
-                ),
-                MenuItem::toggle(
-                    "Auto-Repair",
-                    eng::is_loop(hook::LOOP_VEH_AUTO_REPAIR),
-                    act(TrainerAction::ToggleVehAutoRepair),
-                    ApplyMode::LiveInstant,
-                    "Continuously repairs scratches & dents on the fly",
-                    "Keeps bodywork crisp while driving aggressively.",
-                ),
-                MenuItem::toggle(
-                    "Auto-Clean",
-                    eng::is_loop(hook::LOOP_AUTO_CLEAN),
-                    act(TrainerAction::ToggleVehAutoClean),
-                    ApplyMode::LiveInstant,
-                    "Zero mud, dust, or road grime buildup",
-                    "Keeps paint glossy in swamps and dirt roads.",
-                ),
-                MenuItem::toggle(
-                    "Horn Boost (Nitro)",
-                    eng::is_loop(hook::LOOP_VEH_HORN_BOOST),
-                    act(TrainerAction::ToggleVehHornBoost),
-                    ApplyMode::LiveInstant,
-                    "Press Horn (E / L3) for instant rocket acceleration",
-                    "Works on cars, bikes, trucks, and boats.",
-                ),
-                MenuItem::value(
-                    "Power Multiplier",
-                    format!("{:.1}x", pwr),
-                    act(TrainerAction::CycleVehPowerMult),
-                    ApplyMode::LiveInstant,
-                    "Boosts engine torque & top speed (1.0x to 10.0x)",
-                    "Applies smoothly on every tick while > 1.0x.",
-                ),
-                MenuItem::toggle(
-                    "Flying Car",
-                    eng::is_loop(hook::LOOP_VEH_FLY),
-                    act(TrainerAction::ToggleVehFly),
-                    ApplyMode::LiveInstant,
-                    "W/S (RT/LT) fly forward/back, Space/Ctrl (RB/LB) up/down, Shift (A) turbo",
-                    "Hovers cleanly in mid-air without gravity drop.",
-                ),
-                MenuItem::toggle(
-                    "Drive on Water",
-                    eng::is_loop(hook::LOOP_VEH_DRIVE_ON_WATER),
-                    act(TrainerAction::ToggleVehDriveWater),
-                    ApplyMode::LiveInstant,
-                    "Skim across oceans & rivers with zero sinking",
-                    "Turns any car or bike into a high-speed hydroplane.",
-                ),
-                MenuItem::toggle(
-                    "Car Jump",
-                    eng::is_loop(hook::LOOP_VEH_CAR_JUMP),
-                    act(TrainerAction::ToggleVehCarJump),
-                    ApplyMode::LiveInstant,
-                    "Tap Space / RB to bunny-hop over traffic",
-                    "Preserves driving speed while jumping barriers & police roadblocks.",
-                ),
-                MenuItem::toggle(
-                    "Super Brake",
-                    eng::is_loop(hook::LOOP_VEH_SUPER_BRAKE),
-                    act(TrainerAction::ToggleVehSuperBrake),
-                    ApplyMode::LiveInstant,
-                    "Press X / LT+A (or S / LT at speed) to stop instantly",
-                    "Instant deceleration from 200+ MPH when grounded.",
-                ),
-                MenuItem::toggle(
-                    "Sticky Tires (Super Grip)",
-                    eng::is_loop(hook::LOOP_VEH_STICKY_TIRES),
-                    act(TrainerAction::ToggleVehStickyTires),
-                    ApplyMode::LiveInstant,
-                    "Maximum cornering traction on wet or off-road surfaces",
-                    "Eliminates spinouts during sharp high-speed turns.",
-                ),
-                MenuItem::toggle(
-                    "Ramp Plow",
-                    eng::is_loop(hook::LOOP_VEH_RAMP_PLOW),
-                    act(TrainerAction::ToggleVehRampPlow),
-                    ApplyMode::LiveInstant,
-                    "Launches oncoming cars cleanly over your roof",
-                    "Blast through downtown gridlock without slowing down.",
-                ),
-                MenuItem::toggle(
-                    "Infinite Fuel",
-                    eng::is_loop(hook::LOOP_VEH_INF_FUEL),
-                    act(TrainerAction::ToggleVehInfFuel),
-                    ApplyMode::LiveInstant,
-                    "Gas tank stays permanently at 100%",
-                    "Never stall out on long highway chases.",
-                ),
-                MenuItem::toggle(
-                    "Rainbow Paint",
-                    eng::is_loop(hook::LOOP_VEH_RAINBOW),
-                    act(TrainerAction::ToggleVehRainbowPaint),
-                    ApplyMode::LiveInstant,
-                    "Smooth animated RGB paint cycle",
-                    "Continuously shifts your vehicle's live body color.",
-                ),
-                MenuItem::toggle(
-                    "Rainbow Neon",
-                    eng::is_loop(hook::LOOP_VEH_RAINBOW_NEON),
-                    act(TrainerAction::ToggleVehRainbowNeon),
-                    ApplyMode::LiveInstant,
-                    "Animated RGB neon underglow cycle",
-                    "Best seen cruising Ocean Beach at night.",
-                ),
-                MenuItem::divider("PAINT, DOORS & SECURITY"),
-                MenuItem::value(
-                    "Primary Paint",
-                    p1,
-                    act(TrainerAction::CyclePrimaryPaint),
-                    ApplyMode::LiveInstant,
-                    "Apply custom primary RGB finish live",
-                    "Click or press Left/Right to repaint instantly.",
-                ),
-                MenuItem::value(
-                    "Secondary Paint",
-                    p2,
-                    act(TrainerAction::CycleSecondaryPaint),
-                    ApplyMode::LiveInstant,
-                    "Apply custom secondary trim RGB live",
-                    "Matches accent stripes, roofs, and calipers.",
-                ),
-                MenuItem::value(
-                    "Neon Underglow",
-                    neon,
-                    act(TrainerAction::CycleNeonColor),
-                    ApplyMode::LiveInstant,
-                    "Enables neon kit and applies chosen RGB glow",
-                    "Instant underbody lighting for night drives.",
-                ),
-                MenuItem::action_btn(
-                    "Toggle Engine On / Off",
-                    act(TrainerAction::ToggleVehEngine),
-                    ApplyMode::Action,
-                    "Starts or kills engine immediately",
-                    "Useful for stealth parking or quick restarts.",
-                ),
-                MenuItem::action_btn(
-                    "Open All Doors",
-                    act(TrainerAction::OpenAllDoors),
-                    ApplyMode::Action,
-                    "Pops doors, hood & trunk for inspection/photos",
-                    "Works on all cars, SUVs, and trucks.",
-                ),
-                MenuItem::action_btn(
-                    "Close All Doors",
-                    act(TrainerAction::CloseAllDoors),
-                    ApplyMode::Action,
-                    "Shuts every door, hood & trunk cleanly",
-                    "Instant tidy-up before driving off.",
-                ),
-                MenuItem::action_btn(
-                    "Randomize License Plate",
-                    act(TrainerAction::RandomizePlate),
-                    ApplyMode::Action,
-                    "Generates a fresh randomized Leonida plate",
-                    "Updates physical rear plate text live.",
-                ),
-                MenuItem::action_btn(
-                    "Disarm Alarm, Immobilizer & Tracker",
-                    act(TrainerAction::BypassImmobilizerTracker),
-                    ApplyMode::Action,
-                    "Silences car alarm and disables keyless lock & GPS tracker",
-                    "Stops blaring supercar alarms and unlocks high-security vehicles cleanly.",
-                ),
-                MenuItem::divider("RADIO"),
+            let vault_radio_item = || {
                 MenuItem::value(
                     "Unlock The Vault Radio (Experimental)",
                     match (hook::vault_radio_on_wheel(), hook::vault_radio_result()) {
-                        (Some(true), _) => "ON WHEEL",
-                        (_, 2) => "WAIT FOR SPOTIFY",
-                        (_, 3) => "NOT SUPPORTED",
-                        (_, 4) => "NOT FOUND",
-                        _ => "LOCKED",
+                        (Some(true), _) => "UNLOCKED".to_owned(),
+                        (_, 1) => "WAIT FOR RADIO".to_owned(),
+                        (_, 2) => "NO AUDIO YET".to_owned(),
+                        (_, 3) => "BUSY, RETRY".to_owned(),
+                        (_, 4) => "NOT ON 1.0.2.1".to_owned(),
+                        (_, 5) => "IN-GAME ONLY".to_owned(),
+                        (_, 6) => "FAILED".to_owned(),
+                        _ => "LOCKED".to_owned(),
                     },
                     act(TrainerAction::UnlockVaultRadio),
                     ApplyMode::Action,
-                    "Adds the hidden house & techno station to the radio wheel",
-                    "This game session only. If Spotify Radio is installed, wait until its station is on.",
-                ),
-            ]
+                    "Puts The Vault (hidden 36-song station) on your radio wheel",
+                    "Experimental: edits the game's radio station list in memory so The Vault appears in the car radio wheel. Needs no restart, lasts until you close the game. May not show in every build or save.",
+                )
+            };
+
+            match tr.customs_tab {
+                1 => vec![
+                    MenuItem::divider("PROTECTION & BOOST"),
+                    MenuItem::toggle(
+                        "Vehicle God Mode",
+                        eng::is_loop(hook::LOOP_VEH_GOD),
+                        act(TrainerAction::ToggleVehGod),
+                        ApplyMode::LiveInstant,
+                        "Protects current vehicle from blasts & crashes",
+                        "Makes your ride bulletproof, crush-proof, and fireproof.",
+                    ),
+                    MenuItem::toggle(
+                        "Auto-Repair",
+                        eng::is_loop(hook::LOOP_VEH_AUTO_REPAIR),
+                        act(TrainerAction::ToggleVehAutoRepair),
+                        ApplyMode::LiveInstant,
+                        "Continuously heals dents and engine damage",
+                        "Always keeps body panels pristine after collisions.",
+                    ),
+                    MenuItem::toggle(
+                        "Auto-Clean",
+                        eng::is_loop(hook::LOOP_AUTO_CLEAN),
+                        act(TrainerAction::ToggleVehAutoClean),
+                        ApplyMode::LiveInstant,
+                        "Keeps mud, dust, and grime permanently off",
+                        "Fresh-from-the-wash shine everywhere you drive.",
+                    ),
+                    MenuItem::toggle(
+                        "Infinite Fuel",
+                        eng::is_loop(hook::LOOP_VEH_INF_FUEL),
+                        act(TrainerAction::ToggleVehInfFuel),
+                        ApplyMode::LiveInstant,
+                        "Gas tank stays permanently full",
+                        "Cross Leonida without stopping at fuel stations.",
+                    ),
+                    MenuItem::toggle(
+                        "Horn Boost (Nitro)",
+                        eng::is_loop(hook::LOOP_VEH_HORN_BOOST),
+                        act(TrainerAction::ToggleVehHornBoost),
+                        ApplyMode::LiveInstant,
+                        "Hold Horn [E / H / L3] for jet acceleration",
+                        "Launches your ride forward smoothly while holding horn.",
+                    ),
+                    MenuItem::segmented(
+                        "Power Multiplier",
+                        format!("{:.1}x", pwr),
+                        pwr_idx,
+                        VEH_POWER_MULTS.len(),
+                        act(TrainerAction::CycleVehPowerMult),
+                        ApplyMode::LiveInstant,
+                        "Scale engine torque from 1.0x up to 10.0x",
+                        "Applies real-time acceleration boost to your active vehicle.",
+                    ),
+                    MenuItem::divider("FLIGHT & HANDLING"),
+                    MenuItem::toggle(
+                        "Flying Car",
+                        eng::is_loop(hook::LOOP_VEH_FLY),
+                        act(TrainerAction::ToggleVehFly),
+                        ApplyMode::LiveInstant,
+                        "Fly any car: W/S Thrust, A/D Turn, Space/Ctrl Alt, Shift Boost",
+                        "Smooth native hover flight (RB=Up, LB=Down, RT/LT=Fwd/Back on gamepad).",
+                    ),
+                    MenuItem::toggle(
+                        "No Flight Height Limit",
+                        eng::is_loop_ex(hook::LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT),
+                        act(TrainerAction::ToggleNoFlightHeightLimit),
+                        ApplyMode::LiveInstant,
+                        "Raises ceiling to 15,000 m for planes, helis & Flying Car",
+                        "Patched live: removes aircraft ceiling stall, engine cutoff, and RAGE world-Z clamp (2,700 m -> 15,000 m).",
+                    ),
+                    MenuItem::toggle(
+                        "Drive on Water",
+                        eng::is_loop(hook::LOOP_VEH_DRIVE_ON_WATER),
+                        act(TrainerAction::ToggleVehDriveWater),
+                        ApplyMode::LiveInstant,
+                        "Turns any car into an amphibious skimmer",
+                        "Glide cleanly across Vice Beach waves and bays.",
+                    ),
+                    MenuItem::toggle(
+                        "Car Jump",
+                        eng::is_loop(hook::LOOP_VEH_CAR_JUMP),
+                        act(TrainerAction::ToggleVehCarJump),
+                        ApplyMode::LiveInstant,
+                        "Press Space / RB to bunny-hop over traffic",
+                        "Launches vehicle upward with smooth momentum preservation.",
+                    ),
+                    MenuItem::toggle(
+                        "Super Brake",
+                        eng::is_loop(hook::LOOP_VEH_SUPER_BRAKE),
+                        act(TrainerAction::ToggleVehSuperBrake),
+                        ApplyMode::LiveInstant,
+                        "Hold S+Space (or LT+A) for instant anchor stops",
+                        "Stops dead from top speed without spinning out.",
+                    ),
+                    MenuItem::toggle(
+                        "Sticky Tires (Super Grip)",
+                        eng::is_loop(hook::LOOP_VEH_STICKY_TIRES),
+                        act(TrainerAction::ToggleVehStickyTires),
+                        ApplyMode::LiveInstant,
+                        "Locks chassis to tarmac during extreme cornering",
+                        "Massive downforce for high-speed street racing.",
+                    ),
+                    MenuItem::toggle(
+                        "Ramp Plow",
+                        eng::is_loop(hook::LOOP_VEH_RAMP_PLOW),
+                        act(TrainerAction::ToggleVehRampPlow),
+                        ApplyMode::LiveInstant,
+                        "Flips blocking cars aside at high speed",
+                        "Clears highway traffic cleanly without slowing down.",
+                    ),
+                ],
+                2 => vec![
+                    customize_item(),
+                    MenuItem::divider("QUICK PAINT & NEON"),
+                    MenuItem::value(
+                        "Primary Paint",
+                        p1,
+                        act(TrainerAction::CyclePrimaryPaint),
+                        ApplyMode::LiveInstant,
+                        "Instant body color swap (12 preset shades)",
+                        "Cycle Left/Right or click to apply immediately.",
+                    ),
+                    MenuItem::value(
+                        "Secondary Paint",
+                        p2,
+                        act(TrainerAction::CycleSecondaryPaint),
+                        ApplyMode::LiveInstant,
+                        "Instant trim & two-tone color swap",
+                        "Applies secondary finish to your current vehicle.",
+                    ),
+                    MenuItem::value(
+                        "Neon Underglow",
+                        neon,
+                        act(TrainerAction::CycleNeonColor),
+                        ApplyMode::LiveInstant,
+                        "Vice-style glowing underbody neon kit",
+                        "Applies RGB underglow lights underneath your chassis.",
+                    ),
+                    MenuItem::toggle(
+                        "Rainbow Paint",
+                        eng::is_loop(hook::LOOP_VEH_RAINBOW),
+                        act(TrainerAction::ToggleVehRainbowPaint),
+                        ApplyMode::LiveInstant,
+                        "Smoothly cycles chassis RGB paint continuously",
+                        "True Vice City party mode for your vehicle.",
+                    ),
+                    MenuItem::toggle(
+                        "Rainbow Neon",
+                        eng::is_loop(hook::LOOP_VEH_RAINBOW_NEON),
+                        act(TrainerAction::ToggleVehRainbowNeon),
+                        ApplyMode::LiveInstant,
+                        "Smoothly cycles glowing neon underbody colors",
+                        "Syncs vivid neon wave across all 4 underbody bars.",
+                    ),
+                    MenuItem::action_btn(
+                        "Randomize License Plate",
+                        act(TrainerAction::RandomizePlate),
+                        ApplyMode::Action,
+                        "Generates a fresh custom Leonida license plate",
+                        "Fun randomized tags applied immediately.",
+                    ),
+                ],
+                3 => vec![
+                    MenuItem::action_btn(
+                        "Toggle Engine On / Off",
+                        act(TrainerAction::ToggleVehEngine),
+                        ApplyMode::Action,
+                        "Kill or ignite current engine instantly",
+                        "Great for stealth parking or car meets.",
+                    ),
+                    MenuItem::toggle(
+                        "Headlights",
+                        tr.veh_headlights_on,
+                        act(TrainerAction::ToggleVehHeadlights),
+                        ApplyMode::LiveInstant,
+                        "Forces current vehicle headlights ON or OFF natively",
+                        "Calls native vehicle headlight setter + lighting state buffer directly.",
+                    ),
+                    MenuItem::toggle(
+                        "High Beams",
+                        tr.veh_highbeams_on,
+                        act(TrainerAction::ToggleVehHighBeams),
+                        ApplyMode::LiveInstant,
+                        "Forces current vehicle high beams ON or OFF natively",
+                        "Useful when testing or overriding dim/stuck vehicle lamps at night.",
+                    ),
+                    MenuItem::action_btn(
+                        "Open All Doors",
+                        act(TrainerAction::OpenAllDoors),
+                        ApplyMode::Action,
+                        "Pops hood, trunk, and every door open",
+                        "Show off your interior and engine bay.",
+                    ),
+                    MenuItem::action_btn(
+                        "Close All Doors",
+                        act(TrainerAction::CloseAllDoors),
+                        ApplyMode::Action,
+                        "Cleanly latches every door, hood, and trunk",
+                        "Instant button-up before takeoff.",
+                    ),
+                    MenuItem::action_btn(
+                        "Disarm Alarm, Immobilizer & Tracker",
+                        act(TrainerAction::BypassImmobilizerTracker),
+                        ApplyMode::Action,
+                        "Silences active alarm siren, kills tracker/LoJack & unlocks ignition",
+                        "Works on any stolen or spawned vehicle right now — never triggers alarm again.",
+                    ),
+                    MenuItem::divider("RADIO"),
+                    vault_radio_item(),
+                ],
+                _ => vec![
+                    customize_item(),
+                    MenuItem::value(
+                        "Register Current Vehicle as Mine",
+                        reg_btn_badge,
+                        act(TrainerAction::RegisterCurrentVeh),
+                        ApplyMode::Action,
+                        "Marks any car, bike, boat, heli or plane as yours permanently!",
+                        "Disables alarm/tracker, unlocks doors, persists across launches & auto-protects it from despawning.",
+                    ),
+                    MenuItem::value(
+                        "Deliver My Registered Ride",
+                        active_ride_badge,
+                        act(TrainerAction::DeliverRegisteredVeh(0)),
+                        ApplyMode::Action,
+                        "Summons your active registered vehicle right in front of you (or warps it back)",
+                        "Works for cars, motorcycles, boats, helicopters & planes from any spot on the map.",
+                    ),
+                    MenuItem::action_btn(
+                        "Warp Into My Registered Ride",
+                        act(TrainerAction::WarpRegisteredVeh(0)),
+                        ApplyMode::Action,
+                        "Instantly seats you inside your active registered vehicle",
+                        "Teleports you into it if parked nearby, or summons a fresh copy.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "My Registered Vehicles",
+                        SubmenuId::TrainerRegisteredVehicles,
+                        if reg.entries.is_empty() {
+                            "EMPTY".into()
+                        } else {
+                            format!("{} SAVED", reg.entries.len())
+                        },
+                        !reg.entries.is_empty(),
+                        ApplyMode::LiveInstant,
+                        "Manage all saved personal cars, bikes, boats & aircraft across launches",
+                        "Deliver, warp into, set active, or unregister any saved vehicle.",
+                    ),
+                    MenuItem::divider("VEHICLE ACTIONS"),
+                    MenuItem::action_btn(
+                        "Fully Repair & Wash My Car",
+                        act(TrainerAction::RepairAndWashVeh),
+                        ApplyMode::Action,
+                        "Fixes dents, restores engine, refills tires & washes dirt",
+                        "Works inside any car or on your last driven vehicle.",
+                    ),
+                    MenuItem::action_btn(
+                        "Max Performance Upgrade",
+                        act(TrainerAction::MaxUpgradeVeh),
+                        ApplyMode::Action,
+                        "Maxes engine, turbo, brakes, suspension & armor",
+                        "Instant top-spec street build on your current ride.",
+                    ),
+                    MenuItem::action_btn(
+                        "Flip Upright",
+                        act(TrainerAction::FlipVehUpright),
+                        ApplyMode::Action,
+                        "Levels an upside-down vehicle safely onto its wheels",
+                        "Zero damage and instant recovery.",
+                    ),
+                    MenuItem::action_btn(
+                        "Warp Into Nearest Vehicle",
+                        act(TrainerAction::WarpNearestVeh),
+                        ApplyMode::Action,
+                        "Seats you in the closest vehicle immediately",
+                        "Fast rescue when stuck on foot.",
+                    ),
+                    MenuItem::action_btn(
+                        "Warp Into Last Spawned",
+                        act(TrainerAction::WarpLastSpawnedVeh),
+                        ApplyMode::Action,
+                        "Jumps straight back into your previous ride",
+                        "Always keeps track of your spawned vehicles.",
+                    ),
+                    MenuItem::action_btn(
+                        "Delete Current Vehicle",
+                        act(TrainerAction::DeleteCurrentVeh),
+                        ApplyMode::Action,
+                        "Removes the vehicle you're currently in",
+                        "Clean despawn without leaving wrecks.",
+                    ),
+                    MenuItem::divider("RADIO"),
+                    vault_radio_item(),
+                ],
+            }
         }
 
         SubmenuId::TrainerWeapons => {
-            let dmg = WEP_DMG_MULTS[tr.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1)];
+            let dmg_idx = tr.wep_dmg_idx.min(WEP_DMG_MULTS.len() - 1);
+            let dmg = WEP_DMG_MULTS[dmg_idx];
             let fg_name = eng::FUN_GUN_MODES[tr.fun_gun_idx.min(eng::FUN_GUN_MODES.len() - 1)];
             let armory = collect_weapon_armory_entries();
             let wpn_photo_cnt = crate::veh_preview::mapped_weapon_count();
 
-            vec![
-                MenuItem::submenu_badge(
-                    "Weapon Selector (Armory)",
-                    SubmenuId::TrainerWeaponArmory,
-                    if !armory.is_empty() {
-                        format!("{}", armory.len())
-                    } else {
-                        "EQUIP".into()
-                    },
-                    !armory.is_empty(),
-                    ApplyMode::Action,
-                    "Browse by category & instantly equip any weapon with live 2D preview",
-                    format!(
-                        "{} weapons cataloged ({} live 2D armory renders from ttdb_ui.ttpf).",
-                        armory.len(),
-                        wpn_photo_cnt
+            match tr.weapons_tab {
+                1 => vec![
+                    MenuItem::toggle(
+                        "One-Hit Kill",
+                        eng::is_loop(hook::LOOP_ONE_HIT_KILL),
+                        act(TrainerAction::ToggleOneHitKill),
+                        ApplyMode::LiveInstant,
+                        "Instant takedown on any target hit",
+                        "Applies lethal multiplier to bullets and melee.",
                     ),
-                ),
-                MenuItem::action_btn(
-                    "Give All Weapons",
-                    act(TrainerAction::GiveAllWeapons),
-                    ApplyMode::Action,
-                    "Grants complete firearm & melee arsenal across every class with full ammo",
-                    "Queues verified multi-class weapon loadout + tops off all ammo pools.",
-                ),
-                MenuItem::action_btn(
-                    "Refill All Ammo",
-                    act(TrainerAction::RefillAllAmmo),
-                    ApplyMode::Action,
-                    "Tops off every owned weapon & active magazine",
-                    "Instant reload across all ammo pools.",
-                ),
-                MenuItem::action_btn(
-                    "Remove All Weapons",
-                    act(TrainerAction::RemoveAllWeapons),
-                    ApplyMode::Action,
-                    "Clears your current weapon inventory",
-                    "Useful for clean roleplay resets.",
-                ),
-                MenuItem::divider("COMBAT MODS"),
-                MenuItem::toggle(
-                    "Infinite Ammo",
-                    eng::is_loop(hook::LOOP_INF_AMMO),
-                    act(TrainerAction::ToggleInfAmmo),
-                    ApplyMode::LiveInstant,
-                    "Reserve ammo never runs out",
-                    "Fire continuously without visiting gun shops.",
-                ),
-                MenuItem::toggle(
-                    "No Reload (Bottomless Clip)",
-                    eng::is_loop(hook::LOOP_NO_RELOAD),
-                    act(TrainerAction::ToggleNoReload),
-                    ApplyMode::LiveInstant,
-                    "Never stop firing to swap magazines",
-                    "Keeps active clip topped up automatically.",
-                ),
-                MenuItem::toggle(
-                    "One-Hit Kill",
-                    eng::is_loop(hook::LOOP_ONE_HIT_KILL),
-                    act(TrainerAction::ToggleOneHitKill),
-                    ApplyMode::LiveInstant,
-                    "Instant takedown on any target hit",
-                    "Applies lethal multiplier to bullets and melee.",
-                ),
-                MenuItem::value(
-                    "Damage Multiplier",
-                    format!("{:.0}x", dmg),
-                    act(TrainerAction::CycleDamageMult),
-                    ApplyMode::LiveInstant,
-                    "Scale bullet damage from 1x up to 10x",
-                    "Fine-tuned alternative to One-Hit Kill.",
-                ),
-                MenuItem::toggle(
-                    "Explosive Ammo",
-                    eng::is_loop(hook::LOOP_EXPLOSIVE_AMMO),
-                    act(TrainerAction::ToggleExplosiveAmmo),
-                    ApplyMode::LiveInstant,
-                    "Every shot detonates on impact",
-                    "Turns pistols and SMGs into rapid-fire launchers.",
-                ),
-                MenuItem::toggle(
-                    "Fire Ammo",
-                    eng::is_loop(hook::LOOP_FIRE_AMMO),
-                    act(TrainerAction::ToggleFireAmmo),
-                    ApplyMode::LiveInstant,
-                    "Incendiary rounds ignite targets & vehicles",
-                    "Sparks flames wherever your bullets land.",
-                ),
-                MenuItem::toggle(
-                    "Explosive Melee",
-                    eng::is_loop(hook::LOOP_EXPLOSIVE_MELEE),
-                    act(TrainerAction::ToggleExplosiveMelee),
-                    ApplyMode::LiveInstant,
-                    "Punches trigger explosive blasts on contact",
-                    "Best paired with God Mode!",
-                ),
-                MenuItem::toggle(
-                    "Never Degrade Weapons",
-                    eng::is_loop(hook::LOOP_NO_WEP_DEGRADATION),
-                    act(TrainerAction::ToggleNoWepDegrade),
-                    ApplyMode::LiveInstant,
-                    "Zero dirt, soot, rust, or jam wear",
-                    "Keeps every firearm in pristine factory condition.",
-                ),
-                MenuItem::value(
-                    "Fun Gun Mode",
-                    fg_name,
-                    act(TrainerAction::CycleFunGun),
-                    ApplyMode::LiveInstant,
-                    "21 crosshair bullet effects (Teleport, Magnet, Airstrike...)",
-                    "Select any mode other than Off and shoot at any surface or target!",
-                ),
-            ]
+                    MenuItem::segmented(
+                        "Damage Multiplier",
+                        format!("{:.0}x", dmg),
+                        dmg_idx,
+                        WEP_DMG_MULTS.len(),
+                        act(TrainerAction::CycleDamageMult),
+                        ApplyMode::LiveInstant,
+                        "Scale bullet damage from 1x up to 10x",
+                        "Fine-tuned alternative to One-Hit Kill.",
+                    ),
+                    MenuItem::toggle(
+                        "Explosive Ammo",
+                        eng::is_loop(hook::LOOP_EXPLOSIVE_AMMO),
+                        act(TrainerAction::ToggleExplosiveAmmo),
+                        ApplyMode::LiveInstant,
+                        "Every shot detonates on impact",
+                        "Turns pistols and SMGs into rapid-fire launchers.",
+                    ),
+                    MenuItem::toggle(
+                        "Fire Ammo",
+                        eng::is_loop(hook::LOOP_FIRE_AMMO),
+                        act(TrainerAction::ToggleFireAmmo),
+                        ApplyMode::LiveInstant,
+                        "Incendiary rounds ignite targets & vehicles",
+                        "Sparks flames wherever your bullets land.",
+                    ),
+                    MenuItem::toggle(
+                        "Explosive Melee",
+                        eng::is_loop(hook::LOOP_EXPLOSIVE_MELEE),
+                        act(TrainerAction::ToggleExplosiveMelee),
+                        ApplyMode::LiveInstant,
+                        "Punches trigger explosive blasts on contact",
+                        "Best paired with God Mode!",
+                    ),
+                ],
+                2 => {
+                    let mut rows = vec![
+                        MenuItem::value(
+                            "Fun Gun Mode",
+                            fg_name,
+                            act(TrainerAction::CycleFunGun),
+                            ApplyMode::LiveInstant,
+                            "21 crosshair bullet effects (Teleport, Magnet, Airstrike...)",
+                            "Select any mode other than Off and shoot at any surface or target!",
+                        ),
+                        MenuItem::divider("QUICK FUN GUN PICKS"),
+                    ];
+                    for (idx, desc) in [
+                        (0usize, "Turns Fun Gun effects OFF (normal bullets)"),
+                        (1usize, "Warps you straight to where your bullet lands"),
+                        (2usize, "High-explosive blast at your crosshair impact"),
+                        (5usize, "Pulls aimed cars and props toward you"),
+                        (6usize, "Calls down an airstrike barrage on the target"),
+                        (19usize, "Strikes aimed spot with a lightning bolt"),
+                    ] {
+                        let name = eng::FUN_GUN_MODES[idx];
+                        let is_active = tr.fun_gun_idx == idx;
+                        rows.push(MenuItem::value(
+                            name,
+                            if is_active { "ACTIVE" } else { "SET" },
+                            act(TrainerAction::SetFunGunMode(idx)),
+                            ApplyMode::LiveInstant,
+                            desc,
+                            "1-click quick preset — cycle Fun Gun Mode above for all 21 effects.",
+                        ));
+                    }
+                    rows.push(MenuItem::divider("MORE CHAOS"));
+                    rows.push(MenuItem::submenu(
+                        "Flashmobs & Joke Arsenal",
+                        SubmenuId::TrainerFlashmobArsenal,
+                        ApplyMode::Action,
+                        "Dance flashmobs, joke powers & street spectacle",
+                        "Direct shortcut to Goofy & Shady's Flashmobs & Fun arsenal.",
+                    ));
+                    rows
+                }
+                _ => vec![
+                    MenuItem::submenu_badge(
+                        "Weapon Selector (Armory)",
+                        SubmenuId::TrainerWeaponArmory,
+                        if !armory.is_empty() {
+                            format!("{}", armory.len())
+                        } else {
+                            "EQUIP".into()
+                        },
+                        !armory.is_empty(),
+                        ApplyMode::Action,
+                        "Browse by category & instantly equip any weapon with live 2D preview",
+                        format!(
+                            "{} weapons cataloged ({} live 2D armory renders from ttdb_ui.ttpf).",
+                            armory.len(),
+                            wpn_photo_cnt
+                        ),
+                    ),
+                    MenuItem::action_btn(
+                        "Give All Weapons",
+                        act(TrainerAction::GiveAllWeapons),
+                        ApplyMode::Action,
+                        "Grants complete firearm & melee arsenal across every class with full ammo",
+                        "Queues verified multi-class weapon loadout + tops off all ammo pools.",
+                    ),
+                    MenuItem::action_btn(
+                        "Refill All Ammo",
+                        act(TrainerAction::RefillAllAmmo),
+                        ApplyMode::Action,
+                        "Tops off every owned weapon & active magazine",
+                        "Instant reload across all ammo pools.",
+                    ),
+                    MenuItem::action_btn(
+                        "Remove All Weapons",
+                        act(TrainerAction::RemoveAllWeapons),
+                        ApplyMode::Action,
+                        "Clears your current weapon inventory",
+                        "Useful for clean roleplay resets.",
+                    ),
+                    MenuItem::divider("AMMO & CONDITION"),
+                    MenuItem::toggle(
+                        "Infinite Ammo",
+                        eng::is_loop(hook::LOOP_INF_AMMO),
+                        act(TrainerAction::ToggleInfAmmo),
+                        ApplyMode::LiveInstant,
+                        "Reserve ammo never runs out",
+                        "Fire continuously without visiting gun shops.",
+                    ),
+                    MenuItem::toggle(
+                        "No Reload (Bottomless Clip)",
+                        eng::is_loop(hook::LOOP_NO_RELOAD),
+                        act(TrainerAction::ToggleNoReload),
+                        ApplyMode::LiveInstant,
+                        "Never stop firing to swap magazines",
+                        "Keeps active clip topped up automatically.",
+                    ),
+                    MenuItem::toggle(
+                        "Never Degrade Weapons",
+                        eng::is_loop(hook::LOOP_NO_WEP_DEGRADATION),
+                        act(TrainerAction::ToggleNoWepDegrade),
+                        ApplyMode::LiveInstant,
+                        "Zero dirt, soot, rust, or jam wear",
+                        "Keeps every firearm in pristine factory condition.",
+                    ),
+                ],
+            }
         }
 
         SubmenuId::TrainerWeaponArmory => {
@@ -5118,15 +5435,98 @@ pub fn build_trainer_items(
         }
 
         SubmenuId::TrainerTeleport => {
-            let locs = eng::locations();
-            let cats = atlas_categories(&locs);
-            let active_cat = cats
-                .get(tr.atlas_cat_idx.min(cats.len().saturating_sub(1)))
-                .map(String::as_str)
-                .unwrap_or("All Regions");
-            let bookmarks = eng::bookmarks();
+            if tr.teleport_tab == 1 {
+                let locs = eng::locations();
+                let cats = atlas_categories(&locs);
+                let active_cat = cats
+                    .get(tr.atlas_cat_idx.min(cats.len().saturating_sub(1)))
+                    .map(String::as_str)
+                    .unwrap_or("All Regions");
+                let filtered_locs: Vec<(usize, &eng::LocationEntry)> = locs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| {
+                        active_cat == "All Regions" || l.category.eq_ignore_ascii_case(active_cat)
+                    })
+                    .collect();
+                let mut rows = vec![MenuItem::value(
+                    "Region Filter",
+                    active_cat,
+                    act(TrainerAction::CycleAtlasRegion),
+                    ApplyMode::LiveInstant,
+                    "Filter verified GTA VI landmarks by region",
+                    format!("{} total verified spots loaded from names.json.", locs.len()),
+                )];
+                let total_locs = filtered_locs.len();
+                let total_pages = total_locs.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                let page = tr.atlas_page.min(total_pages - 1);
+                let start = page * SPAWNER_PAGE_SIZE;
+                let end = (start + SPAWNER_PAGE_SIZE).min(total_locs);
+                rows.push(MenuItem::divider(&format!("WORLD ATLAS ({total_locs})")));
+                if total_pages > 1 {
+                    rows.push(MenuItem::value(
+                        "Atlas Page",
+                        format!("Page {} / {} ({total_locs})", page + 1, total_pages),
+                        act(TrainerAction::CycleAtlasPage),
+                        ApplyMode::LiveInstant,
+                        "Use Left / Right arrows or click to browse all World Atlas spots",
+                        format!("Showing #{}–#{} of {total_locs} landmarks.", start + 1, end),
+                    ));
+                }
+                for &(orig_idx, loc) in &filtered_locs[start..end] {
+                    rows.push(MenuItem::action_btn(
+                        &loc.name,
+                        act(TrainerAction::TeleportLocation(orig_idx)),
+                        ApplyMode::Action,
+                        "Verified GTA VI World Atlas landmark",
+                        if loc.desc.is_empty() {
+                            format!(
+                                "{}  •  XYZ {:.0}, {:.0}, {:.0}",
+                                loc.category, loc.x, loc.y, loc.z
+                            )
+                        } else {
+                            format!("{} — {}", loc.category, loc.desc)
+                        },
+                    ));
+                }
+                return rows;
+            }
+            if tr.teleport_tab == 2 {
+                let bookmarks = eng::bookmarks();
+                let mut rows = vec![MenuItem::action_btn(
+                    "Save Current Spot",
+                    act(TrainerAction::SaveCurrentSpot),
+                    ApplyMode::Action,
+                    "Bookmarks your current XYZ to Favourites.ini",
+                    "Saved spots appear immediately below for 1-click return.",
+                )];
+                rows.push(MenuItem::divider(&format!("SAVED BOOKMARKS ({})", bookmarks.len())));
+                if bookmarks.is_empty() {
+                    rows.push(MenuItem::status(
+                        "No Saved Bookmarks",
+                        "EMPTY",
+                        false,
+                        "Click Save Current Spot above to add your first coordinate",
+                        "Bookmarks persist in Favourites.ini across launches.",
+                    ));
+                } else {
+                    for (idx, b) in bookmarks.iter().enumerate().take(40) {
+                        rows.push(MenuItem::action_btn(
+                            &b.name,
+                            act(TrainerAction::TeleportBookmark(idx)),
+                            ApplyMode::Action,
+                            "1-click warp to your saved coordinate",
+                            format!(
+                                "XYZ: {:.1}, {:.1}, {:.1}",
+                                b.coords[0], b.coords[1], b.coords[2]
+                            ),
+                        ));
+                    }
+                }
+                return rows;
+            }
 
-            let mut rows = vec![
+            vec![
                 MenuItem::action_btn(
                     "Teleport to Waypoint [F6]",
                     act(TrainerAction::TeleportWaypoint),
@@ -5162,78 +5562,18 @@ pub fn build_trainer_items(
                     act(TrainerAction::SaveCurrentSpot),
                     ApplyMode::Action,
                     "Bookmarks your current XYZ to Favourites.ini",
-                    "Saved spots appear immediately below for 1-click return.",
+                    "Saved spots appear under the Bookmarks tab [E] for 1-click return.",
                 ),
-            ];
-
-            if !bookmarks.is_empty() {
-                rows.push(MenuItem::divider(&format!("SAVED BOOKMARKS ({})", bookmarks.len())));
-                for (idx, b) in bookmarks.iter().enumerate().take(40) {
-                    rows.push(MenuItem::action_btn(
-                        &b.name,
-                        act(TrainerAction::TeleportBookmark(idx)),
-                        ApplyMode::Action,
-                        "1-click warp to your saved coordinate",
-                        format!(
-                            "XYZ: {:.1}, {:.1}, {:.1}",
-                            b.coords[0], b.coords[1], b.coords[2]
-                        ),
-                    ));
-                }
-            }
-
-            let filtered_locs: Vec<(usize, &eng::LocationEntry)> = locs
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| {
-                    active_cat == "All Regions" || l.category.eq_ignore_ascii_case(active_cat)
-                })
-                .collect();
-
-            rows.push(MenuItem::divider(&format!(
-                "WORLD ATLAS ({})",
-                filtered_locs.len()
-            )));
-            rows.push(MenuItem::value(
-                "Region Filter",
-                active_cat,
-                act(TrainerAction::CycleAtlasRegion),
-                ApplyMode::LiveInstant,
-                "Filter verified GTA VI landmarks by region",
-                format!("{} total verified spots loaded from names.json.", locs.len()),
-            ));
-            let total_locs = filtered_locs.len();
-            let total_pages = total_locs.div_ceil(SPAWNER_PAGE_SIZE).max(1);
-            let page = tr.atlas_page.min(total_pages - 1);
-            let start = page * SPAWNER_PAGE_SIZE;
-            let end = (start + SPAWNER_PAGE_SIZE).min(total_locs);
-            if total_pages > 1 {
-                rows.push(MenuItem::value(
-                    "Atlas Page",
-                    format!("Page {} / {} ({total_locs})", page + 1, total_pages),
-                    act(TrainerAction::CycleAtlasPage),
+                MenuItem::divider("MAP VISIBILITY"),
+                MenuItem::toggle(
+                    "Reveal Full Map (No Fog)",
+                    tr.reveal_map,
+                    act(TrainerAction::ToggleRevealFullMap),
                     ApplyMode::LiveInstant,
-                    "Use Left / Right arrows or click to browse all World Atlas spots",
-                    format!("Showing #{}–#{} of {total_locs} landmarks.", start + 1, end),
-                ));
-            }
-            for &(orig_idx, loc) in &filtered_locs[start..end] {
-                rows.push(MenuItem::action_btn(
-                    &loc.name,
-                    act(TrainerAction::TeleportLocation(orig_idx)),
-                    ApplyMode::Action,
-                    "Verified GTA VI World Atlas landmark",
-                    if loc.desc.is_empty() {
-                        format!(
-                            "{}  •  XYZ {:.0}, {:.0}, {:.0}",
-                            loc.category, loc.x, loc.y, loc.z
-                        )
-                    } else {
-                        format!("{} — {}", loc.category, loc.desc)
-                    },
-                ));
-            }
-            rows
+                    "Removes all GPS Fog of War & reveals the entire Leonida map immediately",
+                    "Turn OFF or reset inside World, Time & Weather -> Map & Time.",
+                ),
+            ]
         }
 
         SubmenuId::TrainerWorld => {
@@ -5246,211 +5586,348 @@ pub fn build_trainer_items(
                 format!("Preset #{}", tr.weather_idx)
             };
             let sky_name = eng::SKY_COLOR_PRESETS[tr.sky_idx.min(eng::SKY_COLOR_PRESETS.len() - 1)].0;
-            let wind_name = WIND_VALS[tr.wind_idx.min(WIND_VALS.len() - 1)].0;
-            let ts_name = TIMESCALE_VALS[tr.timescale_idx.min(TIMESCALE_VALS.len() - 1)].0;
-            let grav_name = GRAVITY_VALS[tr.gravity_idx.min(GRAVITY_VALS.len() - 1)].0;
-            let sea_name = SEA_FLOOD_VALS[tr.sea_idx.min(SEA_FLOOD_VALS.len() - 1)].0;
+            let wind_idx = tr.wind_idx.min(WIND_VALS.len() - 1);
+            let wind_name = WIND_VALS[wind_idx].0;
+            let ts_idx = tr.timescale_idx.min(TIMESCALE_VALS.len() - 1);
+            let ts_name = TIMESCALE_VALS[ts_idx].0;
+            let grav_idx = tr.gravity_idx.min(GRAVITY_VALS.len() - 1);
+            let grav_name = GRAVITY_VALS[grav_idx].0;
+            let sea_idx = tr.sea_idx.min(SEA_FLOOD_VALS.len() - 1);
+            let sea_name = SEA_FLOOD_VALS[sea_idx].0;
 
-            vec![
-                MenuItem::divider("MAP & FOG OF WAR"),
-                MenuItem::toggle(
-                    "Reveal Full Map (No Fog)",
-                    tr.reveal_map,
-                    act(TrainerAction::ToggleRevealFullMap),
-                    ApplyMode::LiveInstant,
-                    "Removes all GPS Fog of War & reveals the entire Leonida map immediately",
-                    "Turn OFF or click Reset Fog below to restore.",
-                ),
-                MenuItem::action_btn(
-                    "Reset Map Fog of War",
-                    act(TrainerAction::ResetMapFogOfWarNow),
-                    ApplyMode::Action,
-                    "Restores default fog-of-war discovery state on the pause map",
-                    "Turns Reveal Full Map OFF and invokes native fog reset.",
-                ),
-                MenuItem::divider("CLOCK & TIME OF DAY"),
-                MenuItem::value(
-                    "Clock Hour",
-                    format!("{:02}:00", tr.clock_hour),
-                    act(TrainerAction::CycleClockHour),
-                    ApplyMode::LiveInstant,
-                    "Scrub time of day live (00:00 to 23:00)",
-                    "Instant sunlight & shadow lighting preview.",
-                ),
-                MenuItem::toggle(
-                    "Freeze Clock",
-                    tr.freeze_clock,
-                    act(TrainerAction::ToggleFreezeClock),
-                    ApplyMode::LiveInstant,
-                    "Locks current time of day permanently",
-                    "Great for permanent golden hour or neon midnight.",
-                ),
-                MenuItem::action_btn(
-                    "Set Sunrise (06:30)",
-                    act(TrainerAction::SetQuickTime(6, 30)),
-                    ApplyMode::Action,
-                    "Warm morning Vice Beach lighting",
-                    "Sets world clock to 06:30 immediately.",
-                ),
-                MenuItem::action_btn(
-                    "Set High Noon (12:00)",
-                    act(TrainerAction::SetQuickTime(12, 0)),
-                    ApplyMode::Action,
-                    "Bright midday sun for clear visibility",
-                    "Sets world clock to 12:00 immediately.",
-                ),
-                MenuItem::action_btn(
-                    "Set Golden Hour (18:30)",
-                    act(TrainerAction::SetQuickTime(18, 30)),
-                    ApplyMode::Action,
-                    "Deep sunset reflections for RT & DLSS 5",
-                    "Sets world clock to 18:30 immediately.",
-                ),
-                MenuItem::action_btn(
-                    "Set Midnight (00:00)",
-                    act(TrainerAction::SetQuickTime(0, 0)),
-                    ApplyMode::Action,
-                    "Neon night glow across Ocean Beach",
-                    "Sets world clock to 00:00 immediately.",
-                ),
-                MenuItem::divider("WEATHER & ATMOSPHERE"),
-                MenuItem::action_btn(
-                    "Cycle Next Weather",
-                    act(TrainerAction::CycleWeatherOnce),
-                    ApplyMode::Action,
-                    "Steps cleanly to the next weather state",
-                    "Smooth transition through sun, clouds, rain, and storms.",
-                ),
-                MenuItem::value(
-                    "Force Weather",
-                    w_label,
-                    act(TrainerAction::CycleWeatherOverride),
-                    ApplyMode::LiveInstant,
-                    "Pick any live GTA VI weather type directly",
-                    "Applies immediately with optional Weather Lock below.",
-                ),
-                MenuItem::toggle(
-                    "Lock Weather",
-                    tr.weather_lock,
-                    act(TrainerAction::ToggleWeatherLock),
-                    ApplyMode::LiveInstant,
-                    "Prevents dynamic weather drift",
-                    "Keeps your chosen weather active indefinitely.",
-                ),
-                MenuItem::value(
-                    "Sky Atmosphere Tint",
-                    sky_name,
-                    act(TrainerAction::CycleSkyPreset),
-                    ApplyMode::LiveInstant,
-                    "Reversible live CTimeCycle sky tint (9 moods)",
-                    "Select Vanilla anytime to restore stock sky lighting.",
-                ),
-                MenuItem::value(
-                    "Wind Speed",
-                    wind_name,
-                    act(TrainerAction::CycleWindSpeed),
-                    ApplyMode::LiveInstant,
-                    "Live wind physics from Calm to Hurricane (40 m/s)",
-                    "Sways palm trees, rain sheets, and airborne debris.",
-                ),
-                MenuItem::divider("PHYSICS & POPULATION"),
-                MenuItem::value(
-                    "Game Speed (TimeScale)",
-                    ts_name,
-                    act(TrainerAction::CycleTimeScale),
-                    ApplyMode::LiveInstant,
-                    "Slow-mo action (0.25x) up to 2.00x turbo",
-                    "Controls global simulation clock speed.",
-                ),
-                MenuItem::value(
-                    "World Gravity",
-                    grav_name,
-                    act(TrainerAction::CycleGravity),
-                    ApplyMode::LiveInstant,
-                    "Normal, Moon, Low, Zero-G, or Heavy gravity",
-                    "Affects vehicles, ragdolls, jumps, and explosions.",
-                ),
-                MenuItem::value(
-                    "Sea Level Flood",
-                    sea_name,
-                    act(TrainerAction::CycleSeaFlood),
-                    ApplyMode::LiveInstant,
-                    "Raise Leonida water height up to +80m",
-                    "Select Normal to drain the map back to vanilla sea level.",
-                ),
-                MenuItem::toggle(
-                    "Disable Traffic",
-                    eng::is_loop_ex(hook::LOOP_EX_DISABLE_TRAFFIC),
-                    act(TrainerAction::ToggleDisableTraffic),
-                    ApplyMode::LiveInstant,
-                    "Empties roads for clean high-speed runs & FPS tests",
-                    "Stops ambient traffic spawns around the player.",
-                ),
-                MenuItem::toggle(
-                    "Disable NPCs",
-                    eng::is_loop_ex(hook::LOOP_EX_DISABLE_NPCS),
-                    act(TrainerAction::ToggleDisableNpcs),
-                    ApplyMode::LiveInstant,
-                    "Clears pedestrian crowds for quiet exploration",
-                    "Stops ambient street pedestrians from spawning.",
-                ),
-                MenuItem::toggle(
-                    "Freeze World",
-                    eng::is_loop_ex(hook::LOOP_EX_FREEZE_WORLD),
-                    act(TrainerAction::ToggleFreezeWorld),
-                    ApplyMode::LiveInstant,
-                    "Freezes nearby vehicles & NPCs in place",
-                    "Ideal for cinematic action shots.",
-                ),
-                MenuItem::toggle(
-                    "Ped Riot Mode",
-                    eng::is_loop(hook::LOOP_PED_RIOT),
-                    act(TrainerAction::TogglePedRiot),
-                    ApplyMode::LiveInstant,
-                    "Turns nearby street crowds into chaotic brawls",
-                    "Classic GTA mayhem toggle.",
-                ),
-                MenuItem::toggle(
-                    "Zombie Apocalypse",
-                    eng::is_loop_ex(hook::LOOP_EX_ZOMBIE_MODE),
-                    act(TrainerAction::ToggleZombieMode),
-                    ApplyMode::LiveInstant,
-                    "Hostile zombie waves hunt you down across town",
-                    "Turn OFF anytime to end the outbreak.",
-                ),
-                MenuItem::toggle(
-                    "Rainbomizer Traffic",
-                    tr.rainbo_traffic,
-                    act(TrainerAction::ToggleRainboTraffic),
-                    ApplyMode::LiveInstant,
-                    "Randomizes street vehicle models & wild RGB paints",
-                    "Spawns unexpected cars, boats, and rare rides on every block.",
-                ),
-                MenuItem::action_btn(
-                    "Clear Nearby Area",
-                    act(TrainerAction::ClearAreaAll),
-                    ApplyMode::Action,
-                    "Removes nearby vehicles & peds within 120m",
-                    "Instant clean street around your character.",
-                ),
-            ]
+            match tr.world_tab {
+                1 => vec![
+                    MenuItem::action_btn(
+                        "Cycle Next Weather",
+                        act(TrainerAction::CycleWeatherOnce),
+                        ApplyMode::Action,
+                        "Steps cleanly to the next weather state",
+                        "Smooth transition through sun, clouds, rain, and storms.",
+                    ),
+                    MenuItem::value(
+                        "Force Weather",
+                        w_label,
+                        act(TrainerAction::CycleWeatherOverride),
+                        ApplyMode::LiveInstant,
+                        "Pick any live GTA VI weather type directly",
+                        "Applies immediately with optional Weather Lock below.",
+                    ),
+                    MenuItem::toggle(
+                        "Lock Weather",
+                        tr.weather_lock,
+                        act(TrainerAction::ToggleWeatherLock),
+                        ApplyMode::LiveInstant,
+                        "Prevents dynamic weather drift",
+                        "Keeps your chosen weather active indefinitely.",
+                    ),
+                    MenuItem::value(
+                        "Sky Atmosphere Tint",
+                        sky_name,
+                        act(TrainerAction::CycleSkyPreset),
+                        ApplyMode::LiveInstant,
+                        "Reversible live CTimeCycle sky tint (9 moods)",
+                        "Select Vanilla anytime to restore stock sky lighting.",
+                    ),
+                    MenuItem::segmented(
+                        "Wind Speed",
+                        wind_name,
+                        wind_idx,
+                        WIND_VALS.len(),
+                        act(TrainerAction::CycleWindSpeed),
+                        ApplyMode::LiveInstant,
+                        "Live wind physics from Calm to Hurricane (40 m/s)",
+                        "Sways palm trees, rain sheets, and airborne debris.",
+                    ),
+                ],
+                2 => vec![
+                    MenuItem::segmented(
+                        "Game Speed (TimeScale)",
+                        ts_name,
+                        ts_idx,
+                        TIMESCALE_VALS.len(),
+                        act(TrainerAction::CycleTimeScale),
+                        ApplyMode::LiveInstant,
+                        "Slow-mo action (0.25x) up to 2.00x turbo",
+                        "Controls global simulation clock speed.",
+                    ),
+                    MenuItem::segmented(
+                        "World Gravity",
+                        grav_name,
+                        grav_idx,
+                        GRAVITY_VALS.len(),
+                        act(TrainerAction::CycleGravity),
+                        ApplyMode::LiveInstant,
+                        "Normal, Moon, Low, Zero-G, or Heavy gravity",
+                        "Affects vehicles, ragdolls, jumps, and explosions.",
+                    ),
+                    MenuItem::segmented(
+                        "Sea Level Flood",
+                        sea_name,
+                        sea_idx,
+                        SEA_FLOOD_VALS.len(),
+                        act(TrainerAction::CycleSeaFlood),
+                        ApplyMode::LiveInstant,
+                        "Raise Leonida water height up to +80m",
+                        "Select Normal to drain the map back to vanilla sea level.",
+                    ),
+                    MenuItem::toggle(
+                        "Freeze World",
+                        eng::is_loop_ex(hook::LOOP_EX_FREEZE_WORLD),
+                        act(TrainerAction::ToggleFreezeWorld),
+                        ApplyMode::LiveInstant,
+                        "Freezes nearby vehicles & NPCs in place",
+                        "Ideal for cinematic action shots.",
+                    ),
+                ],
+                3 => vec![
+                    MenuItem::toggle(
+                        "Disable Traffic",
+                        eng::is_loop_ex(hook::LOOP_EX_DISABLE_TRAFFIC),
+                        act(TrainerAction::ToggleDisableTraffic),
+                        ApplyMode::LiveInstant,
+                        "Empties roads for clean high-speed runs & FPS tests",
+                        "Stops ambient traffic spawns around the player.",
+                    ),
+                    MenuItem::toggle(
+                        "Disable NPCs",
+                        eng::is_loop_ex(hook::LOOP_EX_DISABLE_NPCS),
+                        act(TrainerAction::ToggleDisableNpcs),
+                        ApplyMode::LiveInstant,
+                        "Clears pedestrian crowds for quiet exploration",
+                        "Stops ambient street pedestrians from spawning.",
+                    ),
+                    MenuItem::toggle(
+                        "Ped Riot Mode",
+                        eng::is_loop(hook::LOOP_PED_RIOT),
+                        act(TrainerAction::TogglePedRiot),
+                        ApplyMode::LiveInstant,
+                        "Turns nearby street crowds into chaotic brawls",
+                        "Classic GTA mayhem toggle.",
+                    ),
+                    MenuItem::toggle(
+                        "Zombie Apocalypse",
+                        eng::is_loop_ex(hook::LOOP_EX_ZOMBIE_MODE),
+                        act(TrainerAction::ToggleZombieMode),
+                        ApplyMode::LiveInstant,
+                        "Hostile zombie waves hunt you down across town",
+                        "Turn OFF anytime to end the outbreak.",
+                    ),
+                    MenuItem::toggle(
+                        "Rainbomizer Traffic",
+                        tr.rainbo_traffic,
+                        act(TrainerAction::ToggleRainboTraffic),
+                        ApplyMode::LiveInstant,
+                        "Randomizes street vehicle models & wild RGB paints",
+                        "Spawns unexpected cars, boats, and rare rides on every block.",
+                    ),
+                    MenuItem::action_btn(
+                        "Clear Nearby Area",
+                        act(TrainerAction::ClearAreaAll),
+                        ApplyMode::Action,
+                        "Removes nearby vehicles & peds within 120m",
+                        "Instant clean street around your character.",
+                    ),
+                ],
+                _ => vec![
+                    MenuItem::divider("MAP & FOG OF WAR"),
+                    MenuItem::toggle(
+                        "Reveal Full Map (No Fog)",
+                        tr.reveal_map,
+                        act(TrainerAction::ToggleRevealFullMap),
+                        ApplyMode::LiveInstant,
+                        "Removes all GPS Fog of War & reveals the entire Leonida map immediately",
+                        "Turn OFF or click Reset Fog below to restore.",
+                    ),
+                    MenuItem::action_btn(
+                        "Reset Map Fog of War",
+                        act(TrainerAction::ResetMapFogOfWarNow),
+                        ApplyMode::Action,
+                        "Restores default fog-of-war discovery state on the pause map",
+                        "Turns Reveal Full Map OFF and invokes native fog reset.",
+                    ),
+                    MenuItem::divider("CLOCK & TIME OF DAY"),
+                    MenuItem::value(
+                        "Clock Hour",
+                        format!("{:02}:00", tr.clock_hour),
+                        act(TrainerAction::CycleClockHour),
+                        ApplyMode::LiveInstant,
+                        "Scrub time of day live (00:00 to 23:00)",
+                        "Instant sunlight & shadow lighting preview.",
+                    ),
+                    MenuItem::toggle(
+                        "Freeze Clock",
+                        tr.freeze_clock,
+                        act(TrainerAction::ToggleFreezeClock),
+                        ApplyMode::LiveInstant,
+                        "Locks current time of day permanently",
+                        "Great for permanent golden hour or neon midnight.",
+                    ),
+                    MenuItem::action_btn(
+                        "Set Sunrise (06:30)",
+                        act(TrainerAction::SetQuickTime(6, 30)),
+                        ApplyMode::Action,
+                        "Warm morning Vice Beach lighting",
+                        "Sets world clock to 06:30 immediately.",
+                    ),
+                    MenuItem::action_btn(
+                        "Set High Noon (12:00)",
+                        act(TrainerAction::SetQuickTime(12, 0)),
+                        ApplyMode::Action,
+                        "Bright midday sun for clear visibility",
+                        "Sets world clock to 12:00 immediately.",
+                    ),
+                    MenuItem::action_btn(
+                        "Set Golden Hour (18:30)",
+                        act(TrainerAction::SetQuickTime(18, 30)),
+                        ApplyMode::Action,
+                        "Deep sunset reflections for RT & DLSS 5",
+                        "Sets world clock to 18:30 immediately.",
+                    ),
+                    MenuItem::action_btn(
+                        "Set Midnight (00:00)",
+                        act(TrainerAction::SetQuickTime(0, 0)),
+                        ApplyMode::Action,
+                        "Neon night glow across Ocean Beach",
+                        "Sets world clock to 00:00 immediately.",
+                    ),
+                ],
+            }
         }
 
         SubmenuId::TrainerPeds => {
-            let role_name = PED_ROLES[tr.ped_role_idx.min(PED_ROLES.len() - 1)];
-            let filt_name = PED_FILTERS[tr.ped_filter_idx.min(PED_FILTERS.len() - 1)];
-            let all_peds = eng::peds();
-            let filtered: Vec<_> = all_peds
-                .iter()
-                .filter(|p| match tr.ped_filter_idx {
-                    1 => p.category == PedCatalogCategory::Npc,
-                    2 => p.category == PedCatalogCategory::Animal,
-                    3 => p.category == PedCatalogCategory::Player,
-                    _ => true,
-                })
-                .collect();
+            if tr.peds_tab == 1 {
+                let role_idx = tr.ped_role_idx.min(PED_ROLES.len() - 1);
+                let role_name = PED_ROLES[role_idx];
+                let filt_idx = tr.ped_filter_idx.min(PED_FILTERS.len() - 1);
+                let filt_name = PED_FILTERS[filt_idx];
+                let all_peds = eng::peds();
+                let filtered: Vec<_> = all_peds
+                    .iter()
+                    .filter(|p| match tr.ped_filter_idx {
+                        1 => p.category == PedCatalogCategory::Npc,
+                        2 => p.category == PedCatalogCategory::Animal,
+                        3 => p.category == PedCatalogCategory::Player,
+                        _ => true,
+                    })
+                    .collect();
+                let mut rows = vec![
+                    MenuItem::segmented(
+                        "Spawn Role",
+                        role_name,
+                        role_idx,
+                        PED_ROLES.len(),
+                        act(TrainerAction::CyclePedRole),
+                        ApplyMode::LiveInstant,
+                        "Choose Bodyguard, Neutral, or Hostile Attacker",
+                        "Applied when spawning any ped from the catalog below.",
+                    ),
+                    MenuItem::segmented(
+                        "Ped Filter",
+                        filt_name,
+                        filt_idx,
+                        PED_FILTERS.len(),
+                        act(TrainerAction::CyclePedFilter),
+                        ApplyMode::LiveInstant,
+                        "Filter live GTA VI ped pool by category",
+                        format!("Showing {} of {} live ped models.", filtered.len(), all_peds.len()),
+                    ),
+                    MenuItem::divider(&format!("PED SPAWNER ({})", filtered.len())),
+                ];
+                if filtered.is_empty() {
+                    rows.push(MenuItem::status(
+                        "Ped Pool Standby",
+                        if st.attached { "SCANNING" } else { "IN-WORLD" },
+                        st.attached,
+                        "Auto-scans live ped models once loaded into world",
+                        "Use Clone Self as Bodyguard on the Bodyguards tab or Refresh Catalog in-world.",
+                    ));
+                } else {
+                    let total = filtered.len();
+                    let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
+                    let page = tr.ped_page.min(total_pages - 1);
+                    let start = page * SPAWNER_PAGE_SIZE;
+                    let end = (start + SPAWNER_PAGE_SIZE).min(total);
+                    rows.push(MenuItem::value(
+                        "Ped Page",
+                        format!("Page {} / {} ({total})", page + 1, total_pages),
+                        act(TrainerAction::CyclePedPage),
+                        ApplyMode::LiveInstant,
+                        "Use Left / Right arrows (or Enter / Click) to browse every spawnable ped",
+                        format!(
+                            "Showing #{}–#{} of {total} matching live ped models ({} total loaded).",
+                            start + 1,
+                            end,
+                            all_peds.len()
+                        ),
+                    ));
+                    for p in &filtered[start..end] {
+                        let label = if !p.display_name.is_empty() {
+                            p.display_name.clone()
+                        } else if !p.name.is_empty() {
+                            p.name.clone()
+                        } else {
+                            p.model_name.clone()
+                        };
+                        rows.push(MenuItem::action_btn(
+                            &label,
+                            act(TrainerAction::SpawnPed(p.hash64)),
+                            ApplyMode::Action,
+                            "Spawns ped ahead of you with chosen role",
+                            format!("{}  •  Model: {}", p.category.label(), p.model_name),
+                        ));
+                    }
+                }
+                return rows;
+            }
+            if tr.peds_tab == 2 {
+                return vec![
+                    MenuItem::action_btn(
+                        "Force Push Shockwave",
+                        act(TrainerAction::ForcePushShockwave),
+                        ApplyMode::Action,
+                        "Blasts everything within 35m outward",
+                        "Massive kinetic wave around the player.",
+                    ),
+                    MenuItem::action_btn(
+                        "Explode Nearby Vehicles",
+                        act(TrainerAction::ExplodeNearbyVehs),
+                        ApplyMode::Action,
+                        "Detonates all nearby cars (except yours!)",
+                        "Instant Hollywood chain reaction within 60m.",
+                    ),
+                    MenuItem::action_btn(
+                        "Launch Nearby Peds",
+                        act(TrainerAction::LaunchNearbyPeds),
+                        ApplyMode::Action,
+                        "Sends nearby NPCs skyward within 45m",
+                        "Instant crowd launch.",
+                    ),
+                    MenuItem::toggle(
+                        "Meteor Shower",
+                        eng::is_loop(hook::LOOP_METEOR_SHOWER),
+                        act(TrainerAction::ToggleMeteorShower),
+                        ApplyMode::LiveInstant,
+                        "Rains explosive meteors around your position",
+                        "Enable God Mode before unleashing the sky!",
+                    ),
+                    MenuItem::action_btn(
+                        "Spawn Zombie Horde (10)",
+                        act(TrainerAction::SpawnZombieHorde),
+                        ApplyMode::Action,
+                        "Drops 10 hostile zombies right around your location",
+                        "Use Clear Zombie Horde below to despawn them.",
+                    ),
+                    MenuItem::action_btn(
+                        "Clear Zombie Horde",
+                        act(TrainerAction::ClearZombieHorde),
+                        ApplyMode::Action,
+                        "Removes spawned zombie waves immediately",
+                        "Restores peace on the street.",
+                    ),
+                ];
+            }
 
-            let mut rows = vec![
+            vec![
                 MenuItem::action_btn(
                     "Clone Self as Bodyguard",
                     act(TrainerAction::CloneAsBodyguard),
@@ -5479,114 +5956,7 @@ pub fn build_trainer_items(
                     "Dismisses all spawned guards cleanly",
                     "Frees ped pool slots immediately.",
                 ),
-                MenuItem::divider("WORLD CHAOS"),
-                MenuItem::action_btn(
-                    "Force Push Shockwave",
-                    act(TrainerAction::ForcePushShockwave),
-                    ApplyMode::Action,
-                    "Blasts everything within 35m outward",
-                    "Massive kinetic wave around the player.",
-                ),
-                MenuItem::action_btn(
-                    "Explode Nearby Vehicles",
-                    act(TrainerAction::ExplodeNearbyVehs),
-                    ApplyMode::Action,
-                    "Detonates all nearby cars (except yours!)",
-                    "Instant Hollywood chain reaction within 60m.",
-                ),
-                MenuItem::action_btn(
-                    "Launch Nearby Peds",
-                    act(TrainerAction::LaunchNearbyPeds),
-                    ApplyMode::Action,
-                    "Sends nearby NPCs skyward within 45m",
-                    "Instant crowd launch.",
-                ),
-                MenuItem::toggle(
-                    "Meteor Shower",
-                    eng::is_loop(hook::LOOP_METEOR_SHOWER),
-                    act(TrainerAction::ToggleMeteorShower),
-                    ApplyMode::LiveInstant,
-                    "Rains explosive meteors around your position",
-                    "Enable God Mode before unleashing the sky!",
-                ),
-                MenuItem::action_btn(
-                    "Spawn Zombie Horde (10)",
-                    act(TrainerAction::SpawnZombieHorde),
-                    ApplyMode::Action,
-                    "Drops 10 hostile zombies right around your location",
-                    "Use Clear Zombie Horde below to despawn them.",
-                ),
-                MenuItem::action_btn(
-                    "Clear Zombie Horde",
-                    act(TrainerAction::ClearZombieHorde),
-                    ApplyMode::Action,
-                    "Removes spawned zombie waves immediately",
-                    "Restores peace on the street.",
-                ),
-                MenuItem::divider(&format!("PED SPAWNER ({})", filtered.len())),
-                MenuItem::value(
-                    "Spawn Role",
-                    role_name,
-                    act(TrainerAction::CyclePedRole),
-                    ApplyMode::LiveInstant,
-                    "Choose Bodyguard, Neutral, or Hostile Attacker",
-                    "Applied when spawning any ped from the catalog below.",
-                ),
-                MenuItem::value(
-                    "Ped Filter",
-                    filt_name,
-                    act(TrainerAction::CyclePedFilter),
-                    ApplyMode::LiveInstant,
-                    "Filter live GTA VI ped pool by category",
-                    format!("Showing {} of {} live ped models.", filtered.len(), all_peds.len()),
-                ),
-            ];
-
-            if filtered.is_empty() {
-                rows.push(MenuItem::status(
-                    "Ped Pool Standby",
-                    if st.attached { "SCANNING" } else { "IN-WORLD" },
-                    st.attached,
-                    "Auto-scans live ped models once loaded into world",
-                    "Use Clone Self as Bodyguard above or Refresh Catalog in-world.",
-                ));
-            } else {
-                let total = filtered.len();
-                let total_pages = total.div_ceil(SPAWNER_PAGE_SIZE).max(1);
-                let page = tr.ped_page.min(total_pages - 1);
-                let start = page * SPAWNER_PAGE_SIZE;
-                let end = (start + SPAWNER_PAGE_SIZE).min(total);
-                rows.push(MenuItem::value(
-                    "Ped Page",
-                    format!("Page {} / {} ({total})", page + 1, total_pages),
-                    act(TrainerAction::CyclePedPage),
-                    ApplyMode::LiveInstant,
-                    "Use Left / Right arrows (or Enter / Click) to browse every spawnable ped",
-                    format!(
-                        "Showing #{}–#{} of {total} matching live ped models ({} total loaded).",
-                        start + 1,
-                        end,
-                        all_peds.len()
-                    ),
-                ));
-                for p in &filtered[start..end] {
-                    let label = if !p.display_name.is_empty() {
-                        p.display_name.clone()
-                    } else if !p.name.is_empty() {
-                        p.name.clone()
-                    } else {
-                        p.model_name.clone()
-                    };
-                    rows.push(MenuItem::action_btn(
-                        &label,
-                        act(TrainerAction::SpawnPed(p.hash64)),
-                        ApplyMode::Action,
-                        "Spawns ped ahead of you with chosen role",
-                        format!("{}  •  Model: {}", p.category.label(), p.model_name),
-                    ));
-                }
-            }
-            rows
+            ]
         }
 
         SubmenuId::TrainerProtagSwap => {
@@ -6004,9 +6374,11 @@ pub fn build_trainer_items(
                     },
                     "Clears animal morph and returns cleanly to Jason or Lucia.",
                 ),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Click Action Mode",
                     mode_name,
+                    mode_idx,
+                    ANIMAL_ACTION_MODES.len(),
                     act(TrainerAction::CycleAnimalActionMode),
                     ApplyMode::LiveInstant,
                     "Choose whether selecting an animal transforms YOU or spawns a loyal pet",
@@ -6052,9 +6424,11 @@ pub fn build_trainer_items(
                     "Works on both animals and human peds live.",
                 ),
                 MenuItem::divider(&format!("ANIMAL CATALOG ({})", filtered.len())),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Species Category",
                     filt_name,
+                    filt_idx,
+                    ANIMAL_FILTERS.len(),
                     act(TrainerAction::CycleAnimalFilter),
                     ApplyMode::LiveInstant,
                     "Filter GTA VI animals by species group (Predators, Dogs, Birds, Sharks...)",
@@ -6334,9 +6708,11 @@ pub fn build_trainer_items(
                         snap.headline.clone()
                     },
                 ),
-                MenuItem::value(
+                MenuItem::segmented(
                     "Chaos Roulette Profile",
                     prof_lbl,
+                    tr.chaos_profile_idx.min(CHAOS_PROFILES.len() - 1),
+                    CHAOS_PROFILES.len(),
                     act(TrainerAction::CycleChaosProfile),
                     ApplyMode::LiveInstant,
                     "Off | 15s Insane (4 Slots) | 25s Classic (2) | 30s Classic (3) | 40s Chill (1)",
@@ -6590,253 +6966,261 @@ pub fn build_trainer_items(
             let footwear_cnt = count_dept_items(tr, 3);
             let fit_tag = if tr.wardrobe_smart_fit { "FIT ON" } else { "MANUAL" };
             let prev_tag = if tr.wardrobe_live_preview { "HOVER PREVIEW" } else { "ENTER TO EQUIP" };
+            let status_row = MenuItem::status(
+                "Active Rig & Fitting Room",
+                format!(
+                    "{} • {} • {} • {} saved",
+                    active_metaped_gender_label(tr),
+                    fit_tag,
+                    prev_tag,
+                    saved_cnt
+                ),
+                total_wardrobe > 0,
+                "Segregated clothing departments, auto-fit anti-clip engine & live 3D hover try-on",
+                format!(
+                    "Active body morph overrides: {} • Auto-detects Lucia/Jason rig cleanly.",
+                    w6.active_body_morph_overrides
+                ),
+            );
 
-            vec![
-                MenuItem::status(
-                    "Active Rig & Fitting Room",
-                    format!(
-                        "{} • {} • {} • {} saved",
-                        active_metaped_gender_label(tr),
-                        fit_tag,
-                        prev_tag,
-                        saved_cnt
+            match tr.wardrobe_tab {
+                1 => vec![
+                    status_row,
+                    MenuItem::value(
+                        "Styling Target",
+                        target_lbl,
+                        act(TrainerAction::ToggleWardrobeTargetNpc),
+                        ApplyMode::LiveInstant,
+                        "Switch between styling yourself (Player) or dressing/sculpting the Nearest NPC",
+                        "Works for clothes, hair, tattoos, variations & 27-axis body sculpting!",
                     ),
-                    total_wardrobe > 0,
-                    "Segregated clothing departments, auto-fit anti-clip engine & live 3D hover try-on",
-                    format!(
-                        "Active body morph overrides: {} • Auto-detects Lucia/Jason rig cleanly.",
-                        w6.active_body_morph_overrides
+                    MenuItem::toggle(
+                        "Auto-Equip on Hover (3D Preview)",
+                        tr.wardrobe_live_preview,
+                        act(TrainerAction::ToggleWardrobeLivePreview),
+                        ApplyMode::LiveInstant,
+                        "OFF (Recommended): nothing equips until you press Enter / Click • ON: auto-try-on on hover",
+                        "Keep OFF for clean browsing & zero unintended outfit swaps while scrolling.",
                     ),
-                ),
-                MenuItem::value(
-                    "Styling Target",
-                    target_lbl,
-                    act(TrainerAction::ToggleWardrobeTargetNpc),
-                    ApplyMode::LiveInstant,
-                    "Switch between styling yourself (Player) or dressing/sculpting the Nearest NPC",
-                    "Works for clothes, hair, tattoos, variations & 27-axis body sculpting!",
-                ),
-                MenuItem::toggle(
-                    "Auto-Equip on Hover (3D Preview)",
-                    tr.wardrobe_live_preview,
-                    act(TrainerAction::ToggleWardrobeLivePreview),
-                    ApplyMode::LiveInstant,
-                    "OFF (Recommended): nothing equips until you press Enter / Click • ON: auto-try-on on hover",
-                    "Keep OFF for clean browsing & zero unintended outfit swaps while scrolling.",
-                ),
-                MenuItem::toggle(
-                    "Smart Auto-Fit & Anti-Clip Engine",
-                    tr.wardrobe_smart_fit,
-                    act(TrainerAction::ToggleWardrobeSmartFit),
-                    ApplyMode::LiveInstant,
-                    "Clears conflicting under-layers (bra/old shirts/boots vs sneakers) + runs 2-pass expression fit rebind",
-                    "Recommended ON — fixes chest clipping, floating hats & loose shoulders!",
-                ),
-                MenuItem::toggle(
-                    "Layer Open Jackets Over Shirts",
-                    tr.wardrobe_jacket_layer,
-                    act(TrainerAction::ToggleWardrobeJacketLayer),
-                    ApplyMode::LiveInstant,
-                    "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
-                    "Pullover hoodies always clear bulky inner layers automatically.",
-                ),
-                MenuItem::toggle(
-                    "Keep Masks & Headgear in Cutscenes",
-                    eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS),
-                    act(TrainerAction::ToggleKeepCutsceneMasks),
-                    ApplyMode::LiveInstant,
-                    "Stops cutscenes & cars from stripping masks, hats, helmets & fursuit heads",
-                    "Chase/Apex/Gorilla/Swamp fursuits are auto-protected! Turn ON to keep ANY mask, hat, helmet, bandana, or headgear on Lucia/Jason & swapped characters during cutscenes.",
-                ),
-                MenuItem::divider("CHASE & LIONESS FURSUIT MOD"),
-                MenuItem::toggle(
-                    "Chase & Lioness Mod (Females + NPCs)",
-                    eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
-                    act(TrainerAction::ToggleBurkaMode),
-                    ApplyMode::LiveInstant,
-                    "Swaps every female player (Lucia) & female NPC (strippers, dancers, pedestrians) into Chase & Lioness fursuits!",
-                    format!(
-                        "Auto-swaps nearby NPCs within 90 m via native Fursuit Looks (zero nudity/clipping) • Swapped: {}",
-                        hook::burka_dressed_count()
+                    MenuItem::toggle(
+                        "Smart Auto-Fit & Anti-Clip Engine",
+                        tr.wardrobe_smart_fit,
+                        act(TrainerAction::ToggleWardrobeSmartFit),
+                        ApplyMode::LiveInstant,
+                        "Clears conflicting under-layers (bra/old shirts/boots vs sneakers) + runs 2-pass expression fit rebind",
+                        "Recommended ON — fixes chest clipping, floating hats & loose shoulders!",
                     ),
-                ),
-                MenuItem::value(
-                    "Fursuit Style",
-                    m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize
-                        % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
-                    act(TrainerAction::CycleBurkaStyle),
-                    ApplyMode::LiveInstant,
-                    "Chase & Lioness Mix (50/50) | Chase Only (Fox Fursuit) | Lioness Only (Apex Fursuit)",
-                    "Uses GTA VI's native Furverts Chase (Look #2) & Apex Lioness (Look #3) archetypes.",
-                ),
-                MenuItem::value(
-                    "Fursuit Target Scope",
-                    m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize
-                        % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
-                    act(TrainerAction::CycleBurkaScope),
-                    ApplyMode::LiveInstant,
-                    "All Females (Lucia + Female NPCs) | Female NPCs Only | Everyone | Player Only",
-                    "Default swaps Lucia + every female NPC (strippers, beach & street NPCs) into Chase & Lioness.",
-                ),
-                MenuItem::action_btn(
-                    "Swap Player to Chase / Lioness Now",
-                    act(TrainerAction::ApplyBurkaPlayerNow),
-                    ApplyMode::Action,
-                    "Immediately swaps your player character into the selected Chase or Lioness fursuit",
-                    "Uses native FURVERTS_KEY fursuit streaming with clean look protection.",
-                ),
-                MenuItem::action_btn(
-                    "Swap All Nearby Females Now (Burst)",
-                    act(TrainerAction::ApplyBurkaNearbyNow),
-                    ApplyMode::Action,
-                    "Immediately swaps eligible player + nearby female NPCs, strippers & dancers within 90 m into Chase & Lioness",
-                    "Great inside clubs, Vice Beach, or crowded streets!",
-                ),
-                MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
-                MenuItem::submenu_badge(
-                    "1. Tops & Outerwear",
-                    SubmenuId::TrainerClothingTops,
-                    format!("{tops_cnt}"),
-                    tops_cnt > 0,
-                    ApplyMode::Action,
-                    "T-Shirts, Shirts & Blouses, Tank Tops, Jackets, Hoodies, Vests, Sweatshirts & Dresses",
-                    "Segregated by garment type + dynamic style sub-filter + live 3D hover preview.",
-                ),
-                MenuItem::submenu_badge(
-                    "2. Bottoms & Underwear",
-                    SubmenuId::TrainerClothingBottoms,
-                    format!("{bottoms_cnt}"),
-                    bottoms_cnt > 0,
-                    ApplyMode::Action,
-                    "Pants & Jeans, Shorts, Skirts, Bras & Bikini Tops, and Bottoms & Swimwear",
-                    "Cleanly separates Bras from Swim/Bottom underwear with 1-click anti-clip clear.",
-                ),
-                MenuItem::submenu_badge(
-                    "3. Headwear, Eyewear & Masks",
-                    SubmenuId::TrainerClothingHeadwear,
-                    format!("{headwear_cnt}"),
-                    headwear_cnt > 0,
-                    ApplyMode::Action,
-                    "Hats (Beanies, Caps, Bucket, Visors, Fedoras, Cowboy), Shades & Tactical Masks",
-                    "Uses native REPLACE + skull/hair fit rebind so hats sit cleanly on your head!",
-                ),
-                MenuItem::submenu_badge(
-                    "4. Footwear & Accessories",
-                    SubmenuId::TrainerClothingFootwear,
-                    format!("{footwear_cnt}"),
-                    footwear_cnt > 0,
-                    ApplyMode::Action,
-                    "Sneakers & Shoes, Boots, Backpacks, Duffel Bags, Watches & Gloves",
-                    "Boots & Sneakers cleanly exclude each other; Bags/Watches/Gloves stack cleanly!",
-                ),
-                MenuItem::submenu_badge(
-                    "5. All Clothing Catalog (Unified)",
-                    SubmenuId::TrainerClothingBrowser,
-                    format!("{total_wardrobe}"),
-                    total_wardrobe > 0,
-                    ApplyMode::Action,
-                    "Unified browser across all 17 clothing slots with Style Sub-Filter & Live 3D Preview",
-                    "Full catalog view with instant pagination & colorway cycling.",
-                ),
-                MenuItem::divider("OUTFITS, SALON, BODY & FIT STUDIO"),
-                MenuItem::submenu_badge(
-                    "Custom Characters (Arthur Morgan & Packs)",
-                    SubmenuId::TrainerCustomChars,
-                    format!("{} PACKS", eng::custom_char_packs().len()),
-                    true,
-                    ApplyMode::Action,
-                    "Load drop-in Custom Character Packs from characters\\ (Arthur Morgan & custom packs)",
-                    "Applies full outfits, 185 cm physique & morphs with zero nudity or boot/beard clipping.",
-                ),
-                MenuItem::submenu_badge(
-                    "6. Full Outfits & Saved Looks",
-                    SubmenuId::TrainerOutfitsManager,
-                    format!("{saved_cnt} SAVED"),
-                    saved_cnt > 0 || outfit_cnt > 0,
-                    ApplyMode::Action,
-                    "Save/Load Outfit+Body JSON presets & browse segregated Lucia / Jason / Unisex Outfits",
-                    "Live 3D hover preview works across all 353+ full outfits!",
-                ),
-                MenuItem::submenu_badge(
-                    "7. Hair, Beard & Grooming",
-                    SubmenuId::TrainerGroomingStudio,
-                    "SALON",
-                    total_wardrobe > 0,
-                    ApplyMode::Action,
-                    "593 Hairstyles, 322 Hair Colors, 128 Beards, Mustaches & Stubble with Style Sub-Filter",
-                    "Live 3D salon try-on • Auto-hides male facial hair on Lucia under Strict Rig.",
-                ),
-                MenuItem::submenu_badge(
-                    "8. Tattoo Studio (By Area & Zone)",
-                    SubmenuId::TrainerTattooStudio,
-                    format!("{tat_cnt}"),
-                    tat_cnt > 0,
-                    ApplyMode::Action,
-                    "1,458 GTA VI Tattoos grouped into 5 Major Body Areas + 13 Exact Sub-Zones",
-                    "Live 3D hover preview + 1-click zone or full laser removal.",
-                ),
-                MenuItem::submenu_badge(
-                    "9. Body Modification & Sculptor",
-                    SubmenuId::TrainerBodyStudio,
-                    format!("{morph_cnt} AXES"),
-                    morph_cnt > 0,
-                    ApplyMode::LiveInstant,
-                    "16 Official Body Shapes, Fat/Muscle/Height/Scale sliders & 27 Granular Morphs",
-                    "Drag sliders with mouse or use Left/Right — Lock Physique across outfits!",
-                ),
-                MenuItem::submenu_badge(
-                    "10. Fit Adjustments & Worn Parts",
-                    SubmenuId::TrainerEquippedParts,
-                    format!("{}", equipped.len()),
-                    !equipped.is_empty() || total_wardrobe > 0,
-                    ApplyMode::Action,
-                    "Rebind Clothing Fit Now, Quick-Clear Any Slot (15 groups) & inspect live worn items",
-                    "Auto-scans worn parts on open — Left removes any slot, Enter/Right cycles colors!",
-                ),
-                MenuItem::divider("QUICK WARDROBE ACTIONS"),
-                MenuItem::action_btn(
-                    "Rebind Clothing Fit & Morphs Now",
-                    act(TrainerAction::RebindWardrobeFitNow),
-                    ApplyMode::Action,
-                    "Forces immediate 2-pass MetaPed expression & body-fit rebind on your active character",
-                    "Fixes any stiff shoulders, floating hats, or body-morph clipping instantly!",
-                ),
-                MenuItem::action_btn(
-                    "Cycle Outfit Color / Texture Variants",
-                    act(TrainerAction::CycleOutfitVariationsNow),
-                    ApplyMode::Action,
-                    "Steps colorways & textures across your currently equipped clothing",
-                    "Preserves Smart Auto-Fit mode.",
-                ),
-                MenuItem::action_btn(
-                    "Randomize Full Wardrobe",
-                    act(TrainerAction::RandomizeWardrobeNow),
-                    ApplyMode::Action,
-                    "Instantly rolls a fresh outfit seed for your character",
-                    "Fast inspiration button.",
-                ),
-                MenuItem::action_btn(
-                    "Steal Nearest NPC's Outfit",
-                    act(TrainerAction::StealNearestNpcOutfit),
-                    ApplyMode::Action,
-                    "Copies the closest pedestrian's exact clothes onto you",
-                    "Works on almost any street NPC.",
-                ),
-                MenuItem::action_btn(
-                    "Strip to Underwear",
-                    act(TrainerAction::StreakerStripSelf),
-                    ApplyMode::Action,
-                    "Removes outer layers to inspect body morphs & tattoos clearly",
-                    "Click Restore Default Outfit anytime.",
-                ),
-                MenuItem::action_btn(
-                    "Restore Default Outfit",
-                    act(TrainerAction::RestoreDefaultOutfit),
-                    ApplyMode::Action,
-                    "Cleanly restores your character's default wardrobe",
-                    "Instant wardrobe reset.",
-                ),
-            ]
+                    MenuItem::toggle(
+                        "Layer Open Jackets Over Shirts",
+                        tr.wardrobe_jacket_layer,
+                        act(TrainerAction::ToggleWardrobeJacketLayer),
+                        ApplyMode::LiveInstant,
+                        "ON = Wear jackets/blazers over your T-shirt/tank | OFF = Replace inner top cleanly",
+                        "Pullover hoodies always clear bulky inner layers automatically.",
+                    ),
+                    MenuItem::toggle(
+                        "Keep Masks & Headgear in Cutscenes",
+                        eng::is_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS),
+                        act(TrainerAction::ToggleKeepCutsceneMasks),
+                        ApplyMode::LiveInstant,
+                        "Stops cutscenes & cars from stripping masks, hats, helmets & fursuit heads",
+                        "Chase/Apex/Gorilla/Swamp fursuits are auto-protected! Turn ON to keep ANY mask, hat, helmet, bandana, or headgear on Lucia/Jason & swapped characters during cutscenes.",
+                    ),
+                ],
+                2 => vec![
+                    MenuItem::action_btn(
+                        "Rebind Clothing Fit & Morphs Now",
+                        act(TrainerAction::RebindWardrobeFitNow),
+                        ApplyMode::Action,
+                        "Forces immediate 2-pass MetaPed expression & body-fit rebind on your active character",
+                        "Fixes any stiff shoulders, floating hats, or body-morph clipping instantly!",
+                    ),
+                    MenuItem::action_btn(
+                        "Cycle Outfit Color / Texture Variants",
+                        act(TrainerAction::CycleOutfitVariationsNow),
+                        ApplyMode::Action,
+                        "Steps colorways & textures across your currently equipped clothing",
+                        "Preserves Smart Auto-Fit mode.",
+                    ),
+                    MenuItem::action_btn(
+                        "Randomize Full Wardrobe",
+                        act(TrainerAction::RandomizeWardrobeNow),
+                        ApplyMode::Action,
+                        "Instantly rolls a fresh outfit seed for your character",
+                        "Fast inspiration button.",
+                    ),
+                    MenuItem::action_btn(
+                        "Steal Nearest NPC's Outfit",
+                        act(TrainerAction::StealNearestNpcOutfit),
+                        ApplyMode::Action,
+                        "Copies the closest pedestrian's exact clothes onto you",
+                        "Works on almost any street NPC.",
+                    ),
+                    MenuItem::action_btn(
+                        "Strip to Underwear",
+                        act(TrainerAction::StreakerStripSelf),
+                        ApplyMode::Action,
+                        "Removes outer layers to inspect body morphs & tattoos clearly",
+                        "Click Restore Default Outfit anytime.",
+                    ),
+                    MenuItem::action_btn(
+                        "Restore Default Outfit",
+                        act(TrainerAction::RestoreDefaultOutfit),
+                        ApplyMode::Action,
+                        "Cleanly restores your character's default wardrobe",
+                        "Instant wardrobe reset.",
+                    ),
+                ],
+                3 => vec![
+                    MenuItem::toggle(
+                        "Chase & Lioness Mod (Females + NPCs)",
+                        eng::is_loop_ex(hook::LOOP_EX_BURKA_MODE),
+                        act(TrainerAction::ToggleBurkaMode),
+                        ApplyMode::LiveInstant,
+                        "Swaps every female player (Lucia) & female NPC (strippers, dancers, pedestrians) into Chase & Lioness fursuits!",
+                        format!(
+                            "Auto-swaps nearby NPCs within 90 m via native Fursuit Looks (zero nudity/clipping) • Swapped: {}",
+                            hook::burka_dressed_count()
+                        ),
+                    ),
+                    MenuItem::value(
+                        "Fursuit Style",
+                        m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES[hook::burka_mode_style() as usize
+                            % m0_trainer_engine::wardrobe::BURKA_STYLE_NAMES.len()],
+                        act(TrainerAction::CycleBurkaStyle),
+                        ApplyMode::LiveInstant,
+                        "Chase & Lioness Mix (50/50) | Chase Only (Fox Fursuit) | Lioness Only (Apex Fursuit)",
+                        "Uses GTA VI's native Furverts Chase (Look #2) & Apex Lioness (Look #3) archetypes.",
+                    ),
+                    MenuItem::value(
+                        "Fursuit Target Scope",
+                        m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES[hook::burka_mode_scope() as usize
+                            % m0_trainer_engine::wardrobe::BURKA_SCOPE_NAMES.len()],
+                        act(TrainerAction::CycleBurkaScope),
+                        ApplyMode::LiveInstant,
+                        "All Females (Lucia + Female NPCs) | Female NPCs Only | Everyone | Player Only",
+                        "Default swaps Lucia + every female NPC (strippers, beach & street NPCs) into Chase & Lioness.",
+                    ),
+                    MenuItem::action_btn(
+                        "Swap Player to Chase / Lioness Now",
+                        act(TrainerAction::ApplyBurkaPlayerNow),
+                        ApplyMode::Action,
+                        "Immediately swaps your player character into the selected Chase or Lioness fursuit",
+                        "Uses native FURVERTS_KEY fursuit streaming with clean look protection.",
+                    ),
+                    MenuItem::action_btn(
+                        "Swap All Nearby Females Now (Burst)",
+                        act(TrainerAction::ApplyBurkaNearbyNow),
+                        ApplyMode::Action,
+                        "Immediately swaps eligible player + nearby female NPCs, strippers & dancers within 90 m into Chase & Lioness",
+                        "Great inside clubs, Vice Beach, or crowded streets!",
+                    ),
+                ],
+                _ => vec![
+                    status_row,
+                    MenuItem::divider("SEGREGATED CLOTHING DEPARTMENTS"),
+                    MenuItem::submenu_badge(
+                        "1. Tops & Outerwear",
+                        SubmenuId::TrainerClothingTops,
+                        format!("{tops_cnt}"),
+                        tops_cnt > 0,
+                        ApplyMode::Action,
+                        "T-Shirts, Shirts & Blouses, Tank Tops, Jackets, Hoodies, Vests, Sweatshirts & Dresses",
+                        "Segregated by garment type + dynamic style sub-filter + live 3D hover preview.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "2. Bottoms & Underwear",
+                        SubmenuId::TrainerClothingBottoms,
+                        format!("{bottoms_cnt}"),
+                        bottoms_cnt > 0,
+                        ApplyMode::Action,
+                        "Pants & Jeans, Shorts, Skirts, Bras & Bikini Tops, and Bottoms & Swimwear",
+                        "Cleanly separates Bras from Swim/Bottom underwear with 1-click anti-clip clear.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "3. Headwear, Eyewear & Masks",
+                        SubmenuId::TrainerClothingHeadwear,
+                        format!("{headwear_cnt}"),
+                        headwear_cnt > 0,
+                        ApplyMode::Action,
+                        "Hats (Beanies, Caps, Bucket, Visors, Fedoras, Cowboy), Shades & Tactical Masks",
+                        "Uses native REPLACE + skull/hair fit rebind so hats sit cleanly on your head!",
+                    ),
+                    MenuItem::submenu_badge(
+                        "4. Footwear & Accessories",
+                        SubmenuId::TrainerClothingFootwear,
+                        format!("{footwear_cnt}"),
+                        footwear_cnt > 0,
+                        ApplyMode::Action,
+                        "Sneakers & Shoes, Boots, Backpacks, Duffel Bags, Watches & Gloves",
+                        "Boots & Sneakers cleanly exclude each other; Bags/Watches/Gloves stack cleanly!",
+                    ),
+                    MenuItem::submenu_badge(
+                        "5. All Clothing Catalog (Unified)",
+                        SubmenuId::TrainerClothingBrowser,
+                        format!("{total_wardrobe}"),
+                        total_wardrobe > 0,
+                        ApplyMode::Action,
+                        "Unified browser across all 17 clothing slots with Style Sub-Filter & Live 3D Preview",
+                        "Full catalog view with instant pagination & colorway cycling.",
+                    ),
+                    MenuItem::divider("OUTFITS, SALON, BODY & FIT STUDIO"),
+                    MenuItem::submenu_badge(
+                        "Custom Characters (Arthur Morgan & Packs)",
+                        SubmenuId::TrainerCustomChars,
+                        format!("{} PACKS", eng::custom_char_packs().len()),
+                        true,
+                        ApplyMode::Action,
+                        "Load drop-in Custom Character Packs from characters\\ (Arthur Morgan & custom packs)",
+                        "Applies full outfits, 185 cm physique & morphs with zero nudity or boot/beard clipping.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "6. Full Outfits & Saved Looks",
+                        SubmenuId::TrainerOutfitsManager,
+                        format!("{saved_cnt} SAVED"),
+                        saved_cnt > 0 || outfit_cnt > 0,
+                        ApplyMode::Action,
+                        "Save/Load Outfit+Body JSON presets & browse segregated Lucia / Jason / Unisex Outfits",
+                        "Live 3D hover preview works across all 353+ full outfits!",
+                    ),
+                    MenuItem::submenu_badge(
+                        "7. Hair, Beard & Grooming",
+                        SubmenuId::TrainerGroomingStudio,
+                        "SALON",
+                        total_wardrobe > 0,
+                        ApplyMode::Action,
+                        "593 Hairstyles, 322 Hair Colors, 128 Beards, Mustaches & Stubble with Style Sub-Filter",
+                        "Live 3D salon try-on • Auto-hides male facial hair on Lucia under Strict Rig.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "8. Tattoo Studio (By Area & Zone)",
+                        SubmenuId::TrainerTattooStudio,
+                        format!("{tat_cnt}"),
+                        tat_cnt > 0,
+                        ApplyMode::Action,
+                        "1,458 GTA VI Tattoos grouped into 5 Major Body Areas + 13 Exact Sub-Zones",
+                        "Live 3D hover preview + 1-click zone or full laser removal.",
+                    ),
+                    MenuItem::submenu_badge(
+                        "9. Body Modification & Sculptor",
+                        SubmenuId::TrainerBodyStudio,
+                        format!("{morph_cnt} AXES"),
+                        morph_cnt > 0,
+                        ApplyMode::LiveInstant,
+                        "16 Official Body Shapes, Fat/Muscle/Height/Scale sliders & 27 Granular Morphs",
+                        "Drag sliders with mouse or use Left/Right — Lock Physique across outfits!",
+                    ),
+                    MenuItem::submenu_badge(
+                        "10. Fit Adjustments & Worn Parts",
+                        SubmenuId::TrainerEquippedParts,
+                        format!("{}", equipped.len()),
+                        !equipped.is_empty() || total_wardrobe > 0,
+                        ApplyMode::Action,
+                        "Rebind Clothing Fit Now, Quick-Clear Any Slot (15 groups) & inspect live worn items",
+                        "Auto-scans worn parts on open — Left removes any slot, Enter/Right cycles colors!",
+                    ),
+                ],
+            }
         }
 
         SubmenuId::TrainerClothingTops => build_wardrobe_dept_rows(tr, 0),
@@ -8402,6 +8786,11 @@ pub fn execute_trainer_action(
             let on = !eng::is_loop(hook::LOOP_VEH_FLY);
             eng::set_loop(hook::LOOP_VEH_FLY, on);
         }
+        ToggleNoFlightHeightLimit => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT);
+            eng::set_loop_ex(hook::LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT, on);
+            eng::enqueue(MainThreadCmd::SetNoFlightHeightLimit(on));
+        }
         ToggleVehDriveWater => {
             let on = !eng::is_loop(hook::LOOP_VEH_DRIVE_ON_WATER);
             eng::set_loop(hook::LOOP_VEH_DRIVE_ON_WATER, on);
@@ -8465,6 +8854,34 @@ pub fn execute_trainer_action(
             }
             eng::enqueue(MainThreadCmd::ToggleVehicleEngine);
             return Some(("Toggled vehicle engine".into(), true));
+        }
+        ToggleVehHeadlights => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.veh_headlights_on = !tr.veh_headlights_on;
+            eng::enqueue(MainThreadCmd::SetVehicleHeadlights(tr.veh_headlights_on));
+            return Some((
+                format!(
+                    "Vehicle Headlights {}",
+                    if tr.veh_headlights_on { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
+        }
+        ToggleVehHighBeams => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            tr.veh_highbeams_on = !tr.veh_highbeams_on;
+            eng::enqueue(MainThreadCmd::SetVehicleHighBeams(tr.veh_highbeams_on));
+            return Some((
+                format!(
+                    "Vehicle High Beams {}",
+                    if tr.veh_highbeams_on { "ON" } else { "OFF" }
+                ),
+                true,
+            ));
         }
         OpenAllDoors => {
             if let Some(w) = require_attached_or_warn() {
@@ -8633,6 +9050,15 @@ pub fn execute_trainer_action(
         }
         CycleFunGun => {
             tr.fun_gun_idx = step_idx(tr.fun_gun_idx, eng::FUN_GUN_MODES.len(), delta);
+            hook::set_fun_gun_mode(tr.fun_gun_idx as u32);
+            eng::set_loop(hook::LOOP_FUN_GUN, tr.fun_gun_idx != 0);
+            return Some((
+                format!("Fun Gun -> {}", eng::FUN_GUN_MODES[tr.fun_gun_idx]),
+                true,
+            ));
+        }
+        SetFunGunMode(idx) => {
+            tr.fun_gun_idx = idx.min(eng::FUN_GUN_MODES.len().saturating_sub(1));
             hook::set_fun_gun_mode(tr.fun_gun_idx as u32);
             eng::set_loop(hook::LOOP_FUN_GUN, tr.fun_gun_idx != 0);
             return Some((

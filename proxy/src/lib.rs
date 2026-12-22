@@ -2192,51 +2192,7 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
         });
     }
 
-    m0_mod_menu::live_bench::record_present_frame_fast();
-    let bench_sampling = m0_mod_menu::live_bench::is_sampling_active();
     if !m0_mod_menu::has_overlay_to_draw() {
-        if bench_sampling {
-            if let Some(ctx_arc) = resolve_swapchain_ctx(sc_raw, true) {
-                if let Ok(mut ctx_guard) = ctx_arc.lock() {
-                    if ctx_guard.mem_last_time.elapsed() >= Duration::from_millis(250) {
-                        ctx_guard.mem_last_time = Instant::now();
-                        let (mut vram_used, mut vram_budget, mut shared_vram) = (0u32, 0u32, 0u32);
-                        if let Some(ref adapter) = ctx_guard.adapter3 {
-                            let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                            if unsafe {
-                                adapter.QueryVideoMemoryInfo(
-                                    0,
-                                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
-                                    &mut local,
-                                )
-                            }
-                            .is_ok()
-                            {
-                                vram_used = (local.CurrentUsage / (1024 * 1024)) as u32;
-                                vram_budget = (local.Budget / (1024 * 1024)) as u32;
-                            }
-                            let mut nonlocal = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-                            if unsafe {
-                                adapter.QueryVideoMemoryInfo(
-                                    0,
-                                    DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
-                                    &mut nonlocal,
-                                )
-                            }
-                            .is_ok()
-                            {
-                                shared_vram = (nonlocal.CurrentUsage / (1024 * 1024)) as u32;
-                            }
-                        }
-                        m0_mod_menu::live_bench::update_vram_sample(
-                            vram_used,
-                            vram_budget,
-                            shared_vram,
-                        );
-                    }
-                }
-            }
-        }
         return;
     }
 
@@ -2253,8 +2209,7 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
         return;
     }
 
-    let mem_poll_ms = if bench_sampling { 250 } else { 500 };
-    if ctx.mem_last_time.elapsed() >= Duration::from_millis(mem_poll_ms) {
+    if ctx.mem_last_time.elapsed() >= Duration::from_millis(500) {
         ctx.mem_last_time = Instant::now();
         let (mut vram_used, mut vram_budget, mut shared_vram) = (0u32, 0u32, 0u32);
         if let Some(ref adapter) = ctx.adapter3 {
@@ -2275,9 +2230,6 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
             {
                 shared_vram = (nonlocal.CurrentUsage / (1024 * 1024)) as u32;
             }
-        }
-        if bench_sampling {
-            m0_mod_menu::live_bench::update_vram_sample(vram_used, vram_budget, shared_vram);
         }
         let (ws, commit, free_ram, total_ram) =
             m0_mod_menu::telemetry::query_process_and_system_ram();

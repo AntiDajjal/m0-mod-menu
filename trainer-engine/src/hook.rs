@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{FlushInstructionCache, Read
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
     PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
-    PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+    PAGE_READWRITE, PAGE_WRITECOPY, VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -164,6 +164,8 @@ pub const LOOP_EX_BURKA_MODE: u64 = 1 << 58;
 pub const LOOP_EX_LOCK_GROOMING: u64 = 1 << 59;
 /// M0 v1.7.10: Keeps masks, fursuit heads, hats, helmets, bandanas & headgear ON during cutscenes, vehicles & interiors.
 pub const LOOP_EX_KEEP_CUTSCENE_MASKS: u64 = 1 << 60;
+/// Removes the aircraft altitude ceiling, downward ceiling push, lift cutoff & alarm for planes and helicopters.
+pub const LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT: u64 = 1 << 61;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -837,6 +839,8 @@ pub enum MainThreadCmd {
     BecomeNearestNpc,
     /// v3.1.4 Schema v33: Native Disable Vehicle Camera Auto-Center (zeroes/restores 6 vehicle-only auto-center globals).
     SetDisableVehCamAutoCenter(bool),
+    /// Removes max flight altitude ceiling, stall push & HUD alarm for planes and helicopters.
+    SetNoFlightHeightLimit(bool),
     /// v3.1.6: Spawns a random small physics-enabled prop 2.5m above the crosshair WorldProbe impact point.
     SpawnRandomPropAtCrosshair,
     /// v3.1.6 Rainbomizer v3: Opt-in toggle for swapping already-spawned street cars (OFF by default when spawn-time hooks are active).
@@ -2153,6 +2157,10 @@ static RIOT_NPCS: Mutex<BoundedEntCache> = Mutex::new(BoundedEntCache::new(256))
 static LAST_LOCKED_PHYSIQUE_PED: AtomicU64 = AtomicU64::new(0);
 static LAST_RADIO_MUTED_VEH: AtomicU64 = AtomicU64::new(0);
 static LAST_VEH_GOD_PTR: AtomicU64 = AtomicU64::new(0);
+static DOORS_OPENED_VEH_PTR: AtomicU64 = AtomicU64::new(0);
+static DOORS_OPENED_POS_X_BITS: AtomicU32 = AtomicU32::new(0);
+static DOORS_OPENED_POS_Y_BITS: AtomicU32 = AtomicU32::new(0);
+static DOORS_OPENED_POS_Z_BITS: AtomicU32 = AtomicU32::new(0);
 static LAST_GRIP_VEH_PTR: AtomicU64 = AtomicU64::new(0);
 static LAST_GRIP_APPLIED_BITS: AtomicU32 = AtomicU32::new(0);
 static STRIP_WORLD_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -2221,6 +2229,7 @@ fn clear_all_loop_entity_caches() {
     LAST_LOCKED_PHYSIQUE_PED.store(0, Ordering::Relaxed);
     LAST_RADIO_MUTED_VEH.store(0, Ordering::Relaxed);
     LAST_VEH_GOD_PTR.store(0, Ordering::Relaxed);
+    DOORS_OPENED_VEH_PTR.store(0, Ordering::Relaxed);
     LAST_GRIP_VEH_PTR.store(0, Ordering::Relaxed);
     LAST_GRIP_APPLIED_BITS.store(0, Ordering::Relaxed);
     STRIP_WORLD_WAS_ACTIVE.store(false, Ordering::Relaxed);
@@ -3871,8 +3880,18 @@ struct RegisteredVehRuntime {
 
 static REGISTERED_VEH_RT: OnceLock<Mutex<RegisteredVehRuntime>> = OnceLock::new();
 static UI_REGISTERED_SNAPSHOT: OnceLock<Mutex<RegisteredVehiclesSnapshot>> = OnceLock::new();
+#[derive(Clone, Debug)]
+struct PendingSavedVehApply {
+    veh: u64,
+    ent_id: u32,
+    preset: trainer::SavedCustomVehicle,
+    ticks_left: u32,
+}
+
 static PENDING_REGISTERED_VEH_POST: Mutex<Option<(u64, trainer::SavedCustomVehicle, Option<[f32; 4]>)>> =
     Mutex::new(None);
+static PENDING_SAVED_VEH_APPLY: Mutex<Vec<PendingSavedVehApply>> = Mutex::new(Vec::new());
+static HAS_PENDING_SAVED_VEH_APPLY: AtomicBool = AtomicBool::new(false);
 static BOOT_RESTORED_VEH_TOAST: Mutex<Option<String>> = Mutex::new(None);
 static CURRENT_VEH_IS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -7592,6 +7611,10 @@ pub fn uninstall() -> Result<(), &'static str> {
         *g = None;
     }
     HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = PENDING_SAVED_VEH_APPLY.lock() {
+        g.clear();
+    }
+    HAS_PENDING_SAVED_VEH_APPLY.store(false, Ordering::Relaxed);
     if let Ok(mut w) = DELETE_WATCH.lock() {
         w.clear();
     }
@@ -7692,6 +7715,7 @@ pub fn uninstall() -> Result<(), &'static str> {
     restore_cash_caps_vanilla();
     CASH_BOOT_OVERCAP_CHECKED.store(false, Ordering::Relaxed);
     apply_disable_veh_cam_autocenter(h.base, &h.rvas, false);
+    apply_set_no_flight_height_limit(h.base, &h.rvas, false);
     let mut coop_despawn = crate::coop::leave_lobby();
     for veh_ptr in drain_and_clear_coop_veh_pins(h.base, &h.rvas) {
         if veh_ptr > 0x10000 && !coop_despawn.contains(&veh_ptr) {
@@ -8767,12 +8791,40 @@ extern "system" fn menyoo_main_tick_trampoline() {
         } else {
             LAST_VEH_GOD_PTR.store(0, Ordering::Relaxed);
         }
-        if !repaired_veh_this_tick
-            && (loops & LOOP_VEH_AUTO_REPAIR) != 0
-            && tick % 45 == 0
-            && let Some(veh) = active_or_last_vehicle(base, &rvas)
-        {
-            repair_vehicle_silent_on(base, &rvas, veh);
+        if !repaired_veh_this_tick && (loops & LOOP_VEH_AUTO_REPAIR) != 0 && tick % 45 == 0 {
+            let seated = read_current_vehicle(base, &rvas);
+            let mut opened_veh = DOORS_OPENED_VEH_PTR.load(Ordering::Relaxed);
+            if opened_veh != 0
+                && let Some(veh) = seated
+            {
+                let clear_guard = if veh != opened_veh {
+                    true
+                } else {
+                    let ox = f32::from_bits(DOORS_OPENED_POS_X_BITS.load(Ordering::Relaxed));
+                    let oy = f32::from_bits(DOORS_OPENED_POS_Y_BITS.load(Ordering::Relaxed));
+                    let oz = f32::from_bits(DOORS_OPENED_POS_Z_BITS.load(Ordering::Relaxed));
+                    ox.is_finite()
+                        && oy.is_finite()
+                        && oz.is_finite()
+                        && trainer::read_entity_basis_and_pos(veh, &rvas).is_some_and(
+                            |(_, _, _, pos)| {
+                                let dx = pos[0] - ox;
+                                let dy = pos[1] - oy;
+                                let dz = pos[2] - oz;
+                                dx * dx + dy * dy + dz * dz > 25.0
+                            },
+                        )
+                };
+                if clear_guard {
+                    DOORS_OPENED_VEH_PTR.store(0, Ordering::Relaxed);
+                    opened_veh = 0;
+                }
+            }
+            if let Some(veh) =
+                should_run_auto_repair_tick(seated, loops, repaired_veh_this_tick, opened_veh)
+            {
+                repair_vehicle_silent_on(base, &rvas, veh);
+            }
         }
         if (loops & LOOP_AUTO_CLEAN) != 0 && tick % 45 == 0 {
             if let Some(veh) = active_or_last_vehicle(base, &rvas) {
@@ -9077,6 +9129,50 @@ fn apply_player_god_mode(base: u64, rvas: &RvaTable, enable: bool) {
                 unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_armor) as usize) };
             f(ped);
         }
+    }
+}
+
+/// Decides whether periodic `LOOP_VEH_AUTO_REPAIR` should invoke full `CVehicle::Fix`
+/// (`fn_vehicle_repair_silent`, which slams open trunks, hoods, and doors shut).
+///
+/// Only runs while the player is actually seated inside a vehicle (`read_current_vehicle`),
+/// skips redundant full repairs when `LOOP_VEH_GOD` is already protecting the car, and
+/// skips while the player has explicitly opened doors/trunk on that vehicle until they drive off.
+#[inline]
+fn should_run_auto_repair_tick(
+    seated_veh: Option<u64>,
+    loops: u64,
+    repaired_veh_this_tick: bool,
+    doors_opened_veh: u64,
+) -> Option<u64> {
+    if repaired_veh_this_tick
+        || (loops & LOOP_VEH_AUTO_REPAIR) == 0
+        || (loops & LOOP_VEH_GOD) != 0
+    {
+        return None;
+    }
+    let veh = seated_veh?;
+    if veh <= 0x10000 || doors_opened_veh == veh {
+        return None;
+    }
+    Some(veh)
+}
+
+#[inline]
+fn mark_vehicle_doors_opened(veh: u64, rvas: &RvaTable) {
+    let pos = trainer::read_entity_basis_and_pos(veh, rvas)
+        .map(|(_, _, _, p)| p)
+        .unwrap_or([f32::NAN; 3]);
+    DOORS_OPENED_POS_X_BITS.store(pos[0].to_bits(), Ordering::Relaxed);
+    DOORS_OPENED_POS_Y_BITS.store(pos[1].to_bits(), Ordering::Relaxed);
+    DOORS_OPENED_POS_Z_BITS.store(pos[2].to_bits(), Ordering::Relaxed);
+    DOORS_OPENED_VEH_PTR.store(veh, Ordering::Relaxed);
+}
+
+#[inline]
+fn clear_vehicle_doors_opened_if(veh: u64) {
+    if DOORS_OPENED_VEH_PTR.load(Ordering::Relaxed) == veh {
+        DOORS_OPENED_VEH_PTR.store(0, Ordering::Relaxed);
     }
 }
 
@@ -10365,6 +10461,7 @@ fn step_extra_powers_and_photo_freeze(
     }
     step_temperament_verify(base, rvas);
     step_spawn_paint_settle(base, rvas);
+    step_pending_saved_veh_apply(base, rvas);
     step_customize_rescan(base, rvas);
     step_ghost_vehicle_preview(base, rvas, menu_open);
     step_auto_sync_active_metaped_type(base, rvas, tick);
@@ -10416,6 +10513,10 @@ fn step_extra_powers_and_photo_freeze(
     // any non-zero slot in case Pause -> Settings profile sync rewrote them (`< 0.001 ms`).
     if (loops_ex & LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER) != 0 && tick % 30 == 0 {
         apply_disable_veh_cam_autocenter(base, rvas, true);
+    }
+    let want_no_flight_cap = (loops_ex & LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT) != 0;
+    if want_no_flight_cap != FLIGHT_HEIGHT_PATCHED.load(Ordering::Relaxed) {
+        apply_set_no_flight_height_limit(base, rvas, want_no_flight_cap);
     }
     // Startup Preset Save-Load / Protagonist-Switch Ped Watcher (`< 10 ns` at 2 Hz when preset active).
     if PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0 {
@@ -11026,7 +11127,8 @@ fn try_complete_veh_drop(
                     if let Ok(mut g) = PENDING_SAVED_VEH_POST.try_lock()
                         && let Some(preset) = g.take()
                     {
-                        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &preset);
+                        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &preset, false);
+                        schedule_pending_saved_veh_mods(base, rvas, veh, preset);
                     }
                     log_veh_spawn_breadcrumb(&format!(
                         "done saved handle=0x{after_handle:X} veh=0x{veh:X} warp={warp_inside}"
@@ -11395,6 +11497,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::VehicleRepairSilent => {
             if let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) {
+                clear_vehicle_doors_opened_if(veh);
                 repair_vehicle_silent_on(base, rvas, veh);
             }
         }
@@ -12790,7 +12893,7 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
                         Some(VehPostSpawn::SavedCustom),
                     );
                 } else {
-                    apply_saved_custom_vehicle_now(base, rvas, None, &preset);
+                    apply_saved_custom_vehicle_now(base, rvas, None, &preset, true);
                 }
             }
         }
@@ -12816,6 +12919,14 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::SetDisableVehCamAutoCenter(disable) => {
             apply_disable_veh_cam_autocenter(base, rvas, disable);
+        }
+        MainThreadCmd::SetNoFlightHeightLimit(enable) => {
+            if enable {
+                LOOP_MASK_EX.fetch_or(LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT, Ordering::AcqRel);
+            } else {
+                LOOP_MASK_EX.fetch_and(!LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT, Ordering::AcqRel);
+            }
+            apply_set_no_flight_height_limit(base, rvas, enable);
         }
         MainThreadCmd::SpawnRandomPropAtCrosshair => {
             apply_spawn_random_small_prop_at_crosshair(base, rvas);
@@ -12948,6 +13059,257 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
     }
 }
 
+// Verified `game_scarlett_master.exe` aircraft flight-height ceiling signatures:
+// 1. `0x0018f650` GetAircraftHeightAboveFlightLimit(CVehicle* veh, float z) -> f32
+//    Patch `je +0x11` at `+9` to 6x NOP so it always returns 0.0f (no ceiling push/stall/alarm).
+// 2. `0x00b84c90` GetAircraftFlightHeightLimit(CVehicle* veh) -> f32
+//    Patch first 10B to `mov eax, 0x47C35000 (100000.0f); vmovd xmm0, eax; ret`.
+const FLIGHT_OVER_LIMIT_PROLOGUE: [u8; 20] = [
+    0x48, 0x85, 0xC9, 0x74, 0x0A, 0x80, 0x79, 0x30, 0x02, 0x0F, 0x84, 0x11, 0x00, 0x00, 0x00, 0xC5,
+    0xF8, 0x57, 0xC0, 0xC3,
+];
+const FLIGHT_OVER_LIMIT_JE_OFF: usize = 9;
+const FLIGHT_OVER_LIMIT_ORIG: [u8; 6] = [0x0F, 0x84, 0x11, 0x00, 0x00, 0x00];
+const FLIGHT_OVER_LIMIT_PATCH: [u8; 6] = [0x90; 6];
+const FLIGHT_LIMIT_PROLOGUE: [u8; 12] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8D, 0x7C, 0x24, 0x28,
+];
+const FLIGHT_LIMIT_ORIG: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x50, 0x48, 0x8D, 0x7C];
+const FLIGHT_LIMIT_PATCH: [u8; 10] = [0xB8, 0x00, 0x50, 0xC3, 0x47, 0xC5, 0xF9, 0x6E, 0xC0, 0xC3];
+
+// RAGE 9 engine-wide hard world-Z ceiling (`game_scarlett_master.exe`):
+// Raised to 15,000 m (~49,212 ft), strictly inside the broadphase int16 grid clamp (±16,383 m).
+// OOB entity cleanup loop (`0x004d50b0`) uses 2,600 m -> 14,900 m (~48,884 ft).
+const WORLD_Z_MAX_ORIG: f32 = 2700.0;
+const WORLD_Z_MAX_PATCH: f32 = 15000.0;
+const WORLD_OOB_Z_MAX_ORIG: f32 = 2600.0;
+const WORLD_OOB_Z_MAX_PATCH: f32 = 14900.0;
+
+#[derive(Clone, Copy)]
+struct WorldZPatchSlot {
+    addr: usize,
+    orig: f32,
+    patched: f32,
+}
+
+struct FlightHeightPatchSites {
+    over_limit_addr: usize,
+    limit_addr: usize,
+    world_z_slots: [WorldZPatchSlot; 5],
+}
+
+fn write_f32_protected(addr: usize, val: f32) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let bytes = val.to_ne_bytes();
+    let mut old_prot: u32 = 0;
+    let ok = unsafe {
+        VirtualProtect(addr as *const _, bytes.len(), PAGE_READWRITE, &mut old_prot) != 0
+            || VirtualProtect(addr as *const _, bytes.len(), PAGE_WRITECOPY, &mut old_prot) != 0
+    };
+    if !ok {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        let mut tmp: u32 = 0;
+        let _ = VirtualProtect(addr as *const _, bytes.len(), old_prot, &mut tmp);
+    }
+    true
+}
+
+fn patch_f32_checked(addr: usize, expected_orig: f32, patched: f32, enable: bool) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let cur = unsafe { std::ptr::read_unaligned(addr as *const u32) };
+    let is_orig = cur == expected_orig.to_bits();
+    let is_patched = cur == patched.to_bits();
+    if enable {
+        if is_patched {
+            true
+        } else if is_orig {
+            write_f32_protected(addr, patched)
+        } else {
+            false
+        }
+    } else if is_patched {
+        write_f32_protected(addr, expected_orig)
+    } else {
+        is_orig
+    }
+}
+
+fn apply_world_z_patch_slots(slots: &[WorldZPatchSlot], enable: bool) -> usize {
+    let mut ok_count = 0usize;
+    for slot in slots {
+        if patch_f32_checked(slot.addr, slot.orig, slot.patched, enable) {
+            ok_count += 1;
+        }
+    }
+    ok_count
+}
+
+static FLIGHT_HEIGHT_PATCHED: AtomicBool = AtomicBool::new(false);
+static FLIGHT_HEIGHT_PATCH_LOCK: Mutex<Option<FlightHeightPatchSites>> = Mutex::new(None);
+
+fn write_code_bytes(addr: usize, bytes: &[u8]) -> bool {
+    if addr == 0 || bytes.is_empty() {
+        return false;
+    }
+    let mut old_prot: u32 = 0;
+    let ok = unsafe {
+        VirtualProtect(
+            addr as *const _,
+            bytes.len(),
+            PAGE_EXECUTE_READWRITE,
+            &mut old_prot,
+        ) != 0
+            || VirtualProtect(
+                addr as *const _,
+                bytes.len(),
+                PAGE_EXECUTE_WRITECOPY,
+                &mut old_prot,
+            ) != 0
+    };
+    if !ok {
+        return false;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+        let _ = FlushInstructionCache(GetCurrentProcess(), addr as *const _, bytes.len());
+        let mut tmp: u32 = 0;
+        let _ = VirtualProtect(addr as *const _, bytes.len(), old_prot, &mut tmp);
+    }
+    true
+}
+
+fn apply_flight_height_patch_at(over_limit_fn: usize, limit_fn: usize, enable: bool) -> bool {
+    let mut any_ok = false;
+
+    if over_limit_fn != 0 {
+        let cur = unsafe { std::slice::from_raw_parts(over_limit_fn as *const u8, 20) };
+        let is_orig = cur == FLIGHT_OVER_LIMIT_PROLOGUE;
+        let is_patched = cur[..9] == FLIGHT_OVER_LIMIT_PROLOGUE[..9]
+            && cur[9..15] == FLIGHT_OVER_LIMIT_PATCH
+            && cur[15..20] == FLIGHT_OVER_LIMIT_PROLOGUE[15..20];
+        if enable {
+            if is_patched {
+                any_ok = true;
+            } else if is_orig {
+                any_ok |= write_code_bytes(
+                    over_limit_fn + FLIGHT_OVER_LIMIT_JE_OFF,
+                    &FLIGHT_OVER_LIMIT_PATCH,
+                );
+            }
+        } else if is_patched {
+            any_ok |= write_code_bytes(
+                over_limit_fn + FLIGHT_OVER_LIMIT_JE_OFF,
+                &FLIGHT_OVER_LIMIT_ORIG,
+            );
+        } else if is_orig {
+            any_ok = true;
+        }
+    }
+
+    if limit_fn != 0 {
+        let cur = unsafe { std::slice::from_raw_parts(limit_fn as *const u8, 12) };
+        let is_orig = cur == FLIGHT_LIMIT_PROLOGUE;
+        let is_patched = cur[..10] == FLIGHT_LIMIT_PATCH && cur[10..12] == [0x24, 0x28];
+        if enable {
+            if is_patched {
+                any_ok = true;
+            } else if is_orig {
+                any_ok |= write_code_bytes(limit_fn, &FLIGHT_LIMIT_PATCH);
+            }
+        } else if is_patched {
+            any_ok |= write_code_bytes(limit_fn, &FLIGHT_LIMIT_ORIG);
+        } else if is_orig {
+            any_ok = true;
+        }
+    }
+
+    any_ok
+}
+
+fn apply_set_no_flight_height_limit(base: u64, rvas: &RvaTable, enable: bool) {
+    let Ok(mut guard) = FLIGHT_HEIGHT_PATCH_LOCK.lock() else {
+        return;
+    };
+    if enable {
+        let over_limit_addr = if base != 0 && rvas.flight_height_over_limit_fn != 0 {
+            (base + rvas.flight_height_over_limit_fn) as usize
+        } else {
+            0
+        };
+        let limit_addr = if base != 0 && rvas.flight_height_limit_fn != 0 {
+            (base + rvas.flight_height_limit_fn) as usize
+        } else {
+            0
+        };
+        if over_limit_addr == 0 && limit_addr == 0 {
+            return;
+        }
+        let slot = |rva: u64, orig: f32, patched: f32| WorldZPatchSlot {
+            addr: if base != 0 && rva != 0 {
+                (base + rva) as usize
+            } else {
+                0
+            },
+            orig,
+            patched,
+        };
+        let world_z_slots = [
+            slot(rvas.world_limits_max_z, WORLD_Z_MAX_ORIG, WORLD_Z_MAX_PATCH),
+            slot(
+                rvas.world_limits_cached_max_z,
+                WORLD_Z_MAX_ORIG,
+                WORLD_Z_MAX_PATCH,
+            ),
+            slot(
+                rvas.world_limits_max_vec_z,
+                WORLD_Z_MAX_ORIG,
+                WORLD_Z_MAX_PATCH,
+            ),
+            slot(
+                rvas.world_limits_z_max_f32,
+                WORLD_Z_MAX_ORIG,
+                WORLD_Z_MAX_PATCH,
+            ),
+            slot(
+                rvas.world_oob_z_max_f32,
+                WORLD_OOB_Z_MAX_ORIG,
+                WORLD_OOB_Z_MAX_PATCH,
+            ),
+        ];
+        let ok = apply_flight_height_patch_at(over_limit_addr, limit_addr, true);
+        let wz_ok = apply_world_z_patch_slots(&world_z_slots, true);
+        if ok || wz_ok > 0 {
+            *guard = Some(FlightHeightPatchSites {
+                over_limit_addr,
+                limit_addr,
+                world_z_slots,
+            });
+            if !FLIGHT_HEIGHT_PATCHED.swap(true, Ordering::AcqRel) {
+                crate::log_trainer_once(&format!(
+                    "No Flight Height Limit ON (over_limit=0x{over_limit_addr:X}, hud_limit=0x{limit_addr:X}, world_z_slots={wz_ok}/5 -> 15000m / ~49,212ft)"
+                ));
+            }
+        } else {
+            crate::log_trainer_once("No Flight Height Limit skipped: prologue signature mismatch");
+        }
+    } else if let Some(sites) = guard.take() {
+        let _ = apply_flight_height_patch_at(sites.over_limit_addr, sites.limit_addr, false);
+        let _ = apply_world_z_patch_slots(&sites.world_z_slots, false);
+        if FLIGHT_HEIGHT_PATCHED.swap(false, Ordering::AcqRel) {
+            crate::log_trainer_once("No Flight Height Limit OFF (original flight ceiling restored)");
+        }
+    } else {
+        FLIGHT_HEIGHT_PATCHED.store(false, Ordering::Release);
+    }
+}
+
 /// Schema v33 (`v3.1.4`): Native `Disable Vehicle Camera Auto-Center` (`0.000 ms`, zero hooks,
 /// 100% isolated to vehicles â€” leaves on-foot, mount, aiming, look-around & first-person untouched!).
 /// - `OFF -> ON`: snapshots all 6 vehicle-only `i32` globals once (fallback `[10,10,4,4]` & `[5,5]`),
@@ -13041,11 +13403,137 @@ pub(crate) fn should_apply_rgb_override(rgb: [u8; 3]) -> bool {
     rgb != [0, 0, 0]
 }
 
+/// `snapshot_live_vehicle_custom` stores `0.5` as the unspecified/default gloss sentinel
+/// (it cannot read live shader wetness back). Skip calling `veh_set_shader_wetness(0.5)` on
+/// registered cars that still carry that sentinel; apply explicit custom gloss values (`0.0`, `1.0`, etc.).
+#[inline]
+pub(crate) fn should_apply_saved_gloss(gloss: f32) -> bool {
+    gloss.is_finite() && (gloss - 0.5).abs() > 0.01
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavedModApplyPlan {
+    SkipEmpty,
+    SkipAlreadyFitted,
+    AddOnly,
+    Replace { old_item: u32 },
+}
+
+/// Plans how to apply a saved MetaVehicle mod item without stacking duplicate parts on top of
+/// stock or matching items (notably `Headlights / Front Lights` `0x1e614435`).
+#[inline]
+pub(crate) fn plan_saved_mod_item_apply(live_item: u32, target_item: u32) -> SavedModApplyPlan {
+    if target_item == 0 {
+        SavedModApplyPlan::SkipEmpty
+    } else if live_item == target_item {
+        SavedModApplyPlan::SkipAlreadyFitted
+    } else if live_item != 0 {
+        SavedModApplyPlan::Replace { old_item: live_item }
+    } else {
+        SavedModApplyPlan::AddOnly
+    }
+}
+
+fn apply_saved_mod_items_dedup(
+    base: u64,
+    rvas: &RvaTable,
+    target_veh: u64,
+    mod_items: &[(u32, u32)],
+) {
+    if mod_items.is_empty() || target_veh <= 0x10000 {
+        return;
+    }
+    let _guard = SavedVehTargetGuard;
+    SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(target_veh));
+    let ent_id = trainer::safe_read::<u32>((target_veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    for &(cat_hash, item_hash) in mod_items {
+        let live = if ent_id != 0 && cat_hash != 0 {
+            read_veh_mod_in_category(base, rvas, ent_id, cat_hash)
+        } else {
+            0
+        };
+        match plan_saved_mod_item_apply(live, item_hash) {
+            SavedModApplyPlan::SkipEmpty | SavedModApplyPlan::SkipAlreadyFitted => {}
+            SavedModApplyPlan::Replace { old_item } => {
+                let _ = remove_vehicle_lsc_item(base, rvas, cat_hash, old_item);
+                let _ = apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+            }
+            SavedModApplyPlan::AddOnly => {
+                let _ = apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
+            }
+        }
+    }
+}
+
+fn schedule_pending_saved_veh_mods(
+    base: u64,
+    rvas: &RvaTable,
+    veh: u64,
+    preset: trainer::SavedCustomVehicle,
+) {
+    if veh <= 0x10000 || preset.mod_items.is_empty() {
+        return;
+    }
+    let ent_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
+    if ent_id == 0 {
+        return;
+    }
+    if let Ok(mut q) = PENDING_SAVED_VEH_APPLY.try_lock() {
+        q.retain(|j| j.veh != veh);
+        if q.len() >= 8 {
+            q.remove(0);
+        }
+        // Wait ~25 ticks (~0.4 s) for async variation/stock mod-kit init to settle before
+        // comparing `read_veh_mod_in_category` and applying only non-duplicate / changed items.
+        q.push(PendingSavedVehApply {
+            veh,
+            ent_id,
+            preset,
+            ticks_left: 25,
+        });
+        HAS_PENDING_SAVED_VEH_APPLY.store(true, Ordering::Release);
+    }
+}
+
+fn step_pending_saved_veh_apply(base: u64, rvas: &RvaTable) {
+    if !HAS_PENDING_SAVED_VEH_APPLY.load(Ordering::Acquire) {
+        return;
+    }
+    let ready: Vec<PendingSavedVehApply> = {
+        let Ok(mut q) = PENDING_SAVED_VEH_APPLY.try_lock() else {
+            return;
+        };
+        let mut due = Vec::new();
+        let mut i = 0usize;
+        while i < q.len() {
+            let alive = veh_ptr_still_is(base, rvas, q[i].veh, q[i].ent_id);
+            if !alive {
+                q.remove(i);
+                continue;
+            }
+            if q[i].ticks_left <= 1 {
+                due.push(q.remove(i));
+            } else {
+                q[i].ticks_left -= 1;
+                i += 1;
+            }
+        }
+        if q.is_empty() {
+            HAS_PENDING_SAVED_VEH_APPLY.store(false, Ordering::Relaxed);
+        }
+        due
+    };
+    for job in ready {
+        apply_saved_mod_items_dedup(base, rvas, job.veh, &job.preset.mod_items);
+    }
+}
+
 fn apply_saved_custom_vehicle_now(
     base: u64,
     rvas: &RvaTable,
     target_veh: Option<u64>,
     v: &trainer::SavedCustomVehicle,
+    apply_mods: bool,
 ) {
     let _guard = SavedVehTargetGuard;
     if let Some(veh) = target_veh
@@ -13141,7 +13629,9 @@ fn apply_saved_custom_vehicle_now(
         let tint_param = (f32::from(v.window_tint) / 6.0).clamp(0.0, 1.0);
         apply_vehicle_tint_param(base, rvas, tint_param);
     }
-    apply_vehicle_gloss(base, rvas, v.gloss);
+    if should_apply_saved_gloss(v.gloss) {
+        apply_vehicle_gloss(base, rvas, v.gloss);
+    }
     if v.livery > 0 {
         apply_vehicle_livery(base, rvas, v.livery);
     }
@@ -13172,10 +13662,8 @@ fn apply_saved_custom_vehicle_now(
             apply_vehicle_extra(base, rvas, extra_id, true);
         }
     }
-    for &(cat_hash, item_hash) in &v.mod_items {
-        if item_hash != 0 {
-            apply_vehicle_lsc_item(base, rvas, cat_hash, item_hash);
-        }
+    if apply_mods && let Some(veh) = resolved_veh {
+        apply_saved_mod_items_dedup(base, rvas, veh, &v.mod_items);
     }
 }
 
@@ -13267,6 +13755,10 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
         *g = None;
     }
     HAS_SPAWN_PAINT_SETTLE.store(false, Ordering::Relaxed);
+    if let Ok(mut g) = PENDING_SAVED_VEH_APPLY.lock() {
+        g.clear();
+    }
+    HAS_PENDING_SAVED_VEH_APPLY.store(false, Ordering::Relaxed);
     if let Ok(mut w) = DELETE_WATCH.lock() {
         w.clear();
     }
@@ -13336,6 +13828,7 @@ fn apply_reset_all_to_vanilla(base: u64, rvas: &RvaTable) {
     set_startup_preset_veh_spec(None);
     set_startup_preset_watch_ped_swap(false);
     apply_disable_veh_cam_autocenter(base, rvas, false);
+    apply_set_no_flight_height_limit(base, rvas, false);
     reset_detached_cam_seed();
     CARRIED_PED_PTR.store(0, Ordering::Relaxed);
     restore_cash_caps_vanilla();
@@ -17696,6 +18189,7 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
     };
     match mode {
         VEH_DOOR_MODE_OPEN if rvas.fn_veh_door_open != 0 => {
+            mark_vehicle_doors_opened(veh, rvas);
             // Unlock the vehicle so locked NPC/Mission doors still swing open, and wake physics.
             if rvas.fn_veh_set_lock_flag != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
@@ -17733,6 +18227,7 @@ fn apply_vehicle_doors(base: u64, rvas: &RvaTable, mode: u8, door_idx: i32) {
             }
         }
         VEH_DOOR_MODE_SHUT if rvas.fn_veh_door_shut != 0 => {
+            clear_vehicle_doors_opened_if(veh);
             if rvas.fn_veh_set_door_control != 0
                 && let Some(h) = get_entity_script_handle(base, rvas, veh)
             {
@@ -26764,6 +27259,11 @@ fn apply_vehicle_door_latch(base: u64, rvas: &RvaTable, door_idx: i32, open: boo
     let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
+    if open {
+        mark_vehicle_doors_opened(veh, rvas);
+    } else {
+        clear_vehicle_doors_opened_if(veh);
+    }
     if rvas.fn_veh_set_door_control != 0
         && let Some(h) = get_entity_script_handle(base, rvas, veh)
     {
@@ -36274,14 +36774,12 @@ fn bypass_vehicle_immobilizer_ex(
         unfreeze(veh);
     }
 
-    // Layer 1: Door-Lock Engine API, 64-bit lock-reason/override bitsets & door lock flags
-    if rvas.fn_veh_set_doors_locked_direct != 0 {
-        // SAFETY: verified 2-arg `SET_VEHICLE_DOORS_LOCKED(CVehicle*, u32 lock_state=1 UNLOCKED)`.
-        let set_locked: extern "system" fn(u64, u32) =
-            unsafe { std::mem::transmute((base + rvas.fn_veh_set_doors_locked_direct) as usize) };
-        set_locked(veh, 1);
-        layers_mask |= 1 << 0;
-    }
+    // Layer 1: Door-Lock Engine API, 64-bit lock-reason/override bitsets & door lock flags.
+    // In periodic keepalive mode (`!force_count && !allow_layer4_cb`), only invoke native
+    // door-lock setters when a lock bit was actually set so already-unlocked parked vehicles
+    // never get unnecessary lock-component churn while players open trunks/doors.
+    let periodic_keepalive = !force_count && !allow_layer4_cb;
+    let mut lock_bits_cleared = false;
     if rvas.fn_get_veh_door_lock_comp != 0 {
         let get_dc: extern "system" fn(u32) -> u64 =
             unsafe { std::mem::transmute((base + rvas.fn_get_veh_door_lock_comp) as usize) };
@@ -36293,6 +36791,7 @@ fn bypass_vehicle_immobilizer_ex(
                     && trainer::safe_write::<u64>(addr, 0)
                 {
                     changed = true;
+                    lock_bits_cleared = true;
                     layers_mask |= 1 << 0;
                 }
             }
@@ -36302,6 +36801,7 @@ fn bypass_vehicle_immobilizer_ex(
                     && trainer::safe_write::<u64>(addr, 0)
                 {
                     changed = true;
+                    lock_bits_cleared = true;
                     layers_mask |= 1 << 0;
                 }
             }
@@ -36312,6 +36812,7 @@ fn bypass_vehicle_immobilizer_ex(
                     && trainer::safe_write::<u8>(addr, b & !0x0a)
                 {
                     changed = true;
+                    lock_bits_cleared = true;
                     layers_mask |= 1 << 0;
                 }
             }
@@ -36322,27 +36823,42 @@ fn bypass_vehicle_immobilizer_ex(
                     && trainer::safe_write::<u8>(addr, b & !0x42)
                 {
                     changed = true;
+                    lock_bits_cleared = true;
                     layers_mask |= 1 << 0;
                 }
             }
-            if rvas.fn_veh_door_lock_set_state != 0 {
+            let pending_flags_unlock = if rvas.veh_door_lock_flags_off != 0 {
+                let addr = dc.wrapping_add(rvas.veh_door_lock_flags_off) as usize;
+                trainer::safe_read::<u32>(addr)
+                    .and_then(compute_unlocked_door_flags)
+                    .map(|unlocked| (addr, unlocked))
+            } else {
+                None
+            };
+            if pending_flags_unlock.is_some() {
+                lock_bits_cleared = true;
+            }
+            if (!periodic_keepalive || lock_bits_cleared) && rvas.fn_veh_door_lock_set_state != 0 {
                 // SAFETY: verified 4-arg `veh_door_lock_set_state(lock_comp, 0, 0, 0)`.
                 let set_state: extern "system" fn(u64, u8, u8, u8) =
                     unsafe { std::mem::transmute((base + rvas.fn_veh_door_lock_set_state) as usize) };
                 set_state(dc, 0, 0, 0);
                 layers_mask |= 1 << 0;
             }
-            if rvas.veh_door_lock_flags_off != 0 {
-                let addr = dc.wrapping_add(rvas.veh_door_lock_flags_off) as usize;
-                if let Some(cur) = trainer::safe_read::<u32>(addr)
-                    && let Some(unlocked) = compute_unlocked_door_flags(cur)
-                    && trainer::safe_write(addr, unlocked)
-                {
-                    changed = true;
-                    layers_mask |= 1 << 0;
-                }
+            if let Some((addr, unlocked)) = pending_flags_unlock
+                && trainer::safe_write(addr, unlocked)
+            {
+                changed = true;
+                layers_mask |= 1 << 0;
             }
         }
+    }
+    if (!periodic_keepalive || lock_bits_cleared) && rvas.fn_veh_set_doors_locked_direct != 0 {
+        // SAFETY: verified 2-arg `SET_VEHICLE_DOORS_LOCKED(CVehicle*, u32 lock_state=1 UNLOCKED)`.
+        let set_locked: extern "system" fn(u64, u32) =
+            unsafe { std::mem::transmute((base + rvas.fn_veh_set_doors_locked_direct) as usize) };
+        set_locked(veh, 1);
+        layers_mask |= 1 << 0;
     }
 
     // Layer 2: Exclusive Driver slots & Seat Manager entry-lock flags
@@ -39871,7 +40387,8 @@ fn complete_registered_vehicle_spawn(
         clear_vehicle_alarm_bit_on(base, rvas, veh);
     }
     if let Some((p, _)) = staged {
-        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &p);
+        apply_saved_custom_vehicle_now(base, rvas, Some(veh), &p, false);
+        schedule_pending_saved_veh_mods(base, rvas, veh, p);
     }
     let _ = trainer::detach_last_spawned_vehicle(base, rvas);
     let ent_id = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
@@ -54003,5 +54520,367 @@ mod tests {
 
         let (p, n) = metaped_catalog_probe_order(2, 1);
         assert_eq!(&p[..n], &[0, 2, 1]);
+    }
+
+    #[test]
+    fn flight_height_ceiling_patch_executes_cleanly_restores_and_rejects_mismatch() {
+        let page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_EXECUTE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(page, 0, "VirtualAlloc RWX test buffer failed");
+
+        let over_fn = page;
+        let limit_fn = page + 64;
+        let bad_fn = page + 128;
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                FLIGHT_OVER_LIMIT_PROLOGUE.as_ptr(),
+                over_fn as *mut u8,
+                FLIGHT_OVER_LIMIT_PROLOGUE.len(),
+            );
+            std::ptr::copy_nonoverlapping(
+                FLIGHT_LIMIT_PROLOGUE.as_ptr(),
+                limit_fn as *mut u8,
+                FLIGHT_LIMIT_PROLOGUE.len(),
+            );
+            std::ptr::write_bytes(bad_fn as *mut u8, 0xCC, 24);
+        }
+
+        // 1. Mismatched prologues MUST be rejected without mutating a single byte.
+        assert!(!apply_flight_height_patch_at(bad_fn, bad_fn + 32, true));
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(bad_fn as *const u8, 20),
+                &[0xCC; 20]
+            );
+        }
+
+        // 2. Patching valid prologues succeeds and installs NOPs + 100000.0f return stub.
+        assert!(apply_flight_height_patch_at(over_fn, limit_fn, true));
+        unsafe {
+            let over_cur = std::slice::from_raw_parts(over_fn as *const u8, 20);
+            assert_eq!(&over_cur[9..15], &[0x90; 6]);
+            let limit_cur = std::slice::from_raw_parts(limit_fn as *const u8, 12);
+            assert_eq!(&limit_cur[..10], &FLIGHT_LIMIT_PATCH);
+            assert_eq!(&limit_cur[10..12], &[0x24, 0x28]);
+
+            // 3. Actually execute both patched stubs!
+            let mut dummy_veh = [0u8; 0x40];
+            dummy_veh[0x30] = 2; // CVehicle entity type
+            let call_over: extern "system" fn(*const u8, f32) -> f32 = std::mem::transmute(over_fn);
+            assert_eq!(call_over(dummy_veh.as_ptr(), 5000.0), 0.0);
+
+            let call_limit: extern "system" fn(*const u8) -> f32 = std::mem::transmute(limit_fn);
+            assert_eq!(call_limit(dummy_veh.as_ptr()), 100_000.0);
+        }
+
+        // 4. Disabling restores exact original prologue bytes cleanly.
+        assert!(apply_flight_height_patch_at(over_fn, limit_fn, false));
+        unsafe {
+            assert_eq!(
+                std::slice::from_raw_parts(over_fn as *const u8, 20),
+                &FLIGHT_OVER_LIMIT_PROLOGUE
+            );
+            assert_eq!(
+                std::slice::from_raw_parts(limit_fn as *const u8, 12),
+                &FLIGHT_LIMIT_PROLOGUE
+            );
+            let _ = VirtualFree(page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn world_z_ceiling_slots_patch_restore_and_reject_mismatch() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        // Allocate two pages: one writable (simulating .bss) and one flipped to PAGE_READONLY (simulating .rdata).
+        let rw_page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        let ro_page = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4096,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(rw_page, 0);
+        assert_ne!(ro_page, 0);
+
+        let bss_max_z = rw_page;
+        let bss_cached_max_z = rw_page + 4;
+        let uninit_slot = rw_page + 8;
+        let bogus_slot = rw_page + 12;
+
+        let ro_vec_z = ro_page;
+        let ro_z_max = ro_page + 4;
+        let ro_oob_z = ro_page + 8;
+
+        unsafe {
+            std::ptr::write_unaligned(bss_max_z as *mut f32, WORLD_Z_MAX_ORIG);
+            std::ptr::write_unaligned(bss_cached_max_z as *mut f32, WORLD_Z_MAX_ORIG);
+            std::ptr::write_unaligned(uninit_slot as *mut f32, 0.0);
+            std::ptr::write_unaligned(bogus_slot as *mut f32, 1234.0);
+
+            std::ptr::write_unaligned(ro_vec_z as *mut f32, WORLD_Z_MAX_ORIG);
+            std::ptr::write_unaligned(ro_z_max as *mut f32, WORLD_Z_MAX_ORIG);
+            std::ptr::write_unaligned(ro_oob_z as *mut f32, WORLD_OOB_Z_MAX_ORIG);
+
+            let mut old_prot: u32 = 0;
+            assert_ne!(
+                VirtualProtect(ro_page as *const _, 4096, PAGE_READONLY, &mut old_prot),
+                0
+            );
+        }
+
+        let valid_slots = [
+            WorldZPatchSlot {
+                addr: bss_max_z,
+                orig: WORLD_Z_MAX_ORIG,
+                patched: WORLD_Z_MAX_PATCH,
+            },
+            WorldZPatchSlot {
+                addr: bss_cached_max_z,
+                orig: WORLD_Z_MAX_ORIG,
+                patched: WORLD_Z_MAX_PATCH,
+            },
+            WorldZPatchSlot {
+                addr: ro_vec_z,
+                orig: WORLD_Z_MAX_ORIG,
+                patched: WORLD_Z_MAX_PATCH,
+            },
+            WorldZPatchSlot {
+                addr: ro_z_max,
+                orig: WORLD_Z_MAX_ORIG,
+                patched: WORLD_Z_MAX_PATCH,
+            },
+            WorldZPatchSlot {
+                addr: ro_oob_z,
+                orig: WORLD_OOB_Z_MAX_ORIG,
+                patched: WORLD_OOB_Z_MAX_PATCH,
+            },
+        ];
+
+        // 1. Patch all 5 valid slots (including PAGE_READONLY pages).
+        assert_eq!(apply_world_z_patch_slots(&valid_slots, true), 5);
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(bss_max_z as *const f32),
+                WORLD_Z_MAX_PATCH
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(bss_cached_max_z as *const f32),
+                WORLD_Z_MAX_PATCH
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_vec_z as *const f32),
+                WORLD_Z_MAX_PATCH
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_z_max as *const f32),
+                WORLD_Z_MAX_PATCH
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_oob_z as *const f32),
+                WORLD_OOB_Z_MAX_PATCH
+            );
+        }
+
+        // 2. Reject uninitialized 0.0f and bogus 1234.0f slots without modifying them.
+        assert!(!patch_f32_checked(
+            uninit_slot,
+            WORLD_Z_MAX_ORIG,
+            WORLD_Z_MAX_PATCH,
+            true
+        ));
+        assert!(!patch_f32_checked(
+            bogus_slot,
+            WORLD_Z_MAX_ORIG,
+            WORLD_Z_MAX_PATCH,
+            true
+        ));
+        unsafe {
+            assert_eq!(std::ptr::read_unaligned(uninit_slot as *const f32), 0.0);
+            assert_eq!(std::ptr::read_unaligned(bogus_slot as *const f32), 1234.0);
+        }
+
+        // 3. Restore all 5 slots back to exact originals.
+        assert_eq!(apply_world_z_patch_slots(&valid_slots, false), 5);
+        unsafe {
+            assert_eq!(
+                std::ptr::read_unaligned(bss_max_z as *const f32),
+                WORLD_Z_MAX_ORIG
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(bss_cached_max_z as *const f32),
+                WORLD_Z_MAX_ORIG
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_vec_z as *const f32),
+                WORLD_Z_MAX_ORIG
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_z_max as *const f32),
+                WORLD_Z_MAX_ORIG
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(ro_oob_z as *const f32),
+                WORLD_OOB_Z_MAX_ORIG
+            );
+            let _ = VirtualFree(rw_page as *mut _, 0, MEM_RELEASE);
+            let _ = VirtualFree(ro_page as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn auto_repair_skips_on_foot_veh_god_and_opened_doors() {
+        let veh_a = 0x2000_1000u64;
+        let veh_b = 0x2000_2000u64;
+
+        // On foot (seated_veh == None): never fire CVehicle::Fix on parked car!
+        assert_eq!(
+            should_run_auto_repair_tick(None, LOOP_VEH_AUTO_REPAIR, false, 0),
+            None
+        );
+        // Loop disabled
+        assert_eq!(
+            should_run_auto_repair_tick(Some(veh_a), 0, false, 0),
+            None
+        );
+        // Redundant when Vehicle God Mode is already protecting the vehicle
+        assert_eq!(
+            should_run_auto_repair_tick(
+                Some(veh_a),
+                LOOP_VEH_AUTO_REPAIR | LOOP_VEH_GOD,
+                false,
+                0
+            ),
+            None
+        );
+        // Already repaired this tick
+        assert_eq!(
+            should_run_auto_repair_tick(Some(veh_a), LOOP_VEH_AUTO_REPAIR, true, 0),
+            None
+        );
+        // User explicitly opened doors/trunk on veh_a
+        assert_eq!(
+            should_run_auto_repair_tick(Some(veh_a), LOOP_VEH_AUTO_REPAIR, false, veh_a),
+            None
+        );
+        // Seated in veh_a with auto-repair ON, veh god OFF, and doors closed (or opened on veh_b)
+        assert_eq!(
+            should_run_auto_repair_tick(Some(veh_a), LOOP_VEH_AUTO_REPAIR, false, 0),
+            Some(veh_a)
+        );
+        assert_eq!(
+            should_run_auto_repair_tick(Some(veh_a), LOOP_VEH_AUTO_REPAIR, false, veh_b),
+            Some(veh_a)
+        );
+    }
+
+    #[test]
+    fn saved_mod_item_apply_plan_dedups_and_replaces_and_gloss_sentinel_skips() {
+        assert_eq!(plan_saved_mod_item_apply(0, 0), SavedModApplyPlan::SkipEmpty);
+        assert_eq!(
+            plan_saved_mod_item_apply(0xb14cfd87, 0),
+            SavedModApplyPlan::SkipEmpty
+        );
+        // Stock headlight mod already fitted on fresh spawn -> must skip to prevent stacking!
+        assert_eq!(
+            plan_saved_mod_item_apply(0xb14cfd87, 0xb14cfd87),
+            SavedModApplyPlan::SkipAlreadyFitted
+        );
+        // Different saved mod item vs stock -> must remove old item before adding new one!
+        assert_eq!(
+            plan_saved_mod_item_apply(0x11111111, 0x22222222),
+            SavedModApplyPlan::Replace {
+                old_item: 0x11111111
+            }
+        );
+        // Empty slot -> safe to add directly.
+        assert_eq!(
+            plan_saved_mod_item_apply(0, 0xb14cfd87),
+            SavedModApplyPlan::AddOnly
+        );
+
+        // Unspecified default sentinel `0.5` from `snapshot_live_vehicle_custom` must not force wetness.
+        assert!(!should_apply_saved_gloss(0.5));
+        assert!(!should_apply_saved_gloss(f32::NAN));
+        assert!(should_apply_saved_gloss(0.0));
+        assert!(should_apply_saved_gloss(1.0));
+    }
+
+    #[test]
+    fn periodic_immobilizer_keepalive_skips_door_lock_setters_when_unlocked() {
+        use std::sync::atomic::{AtomicPtr, AtomicU32};
+
+        static MOCK_DC_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static SET_STATE_CALLS: AtomicU32 = AtomicU32::new(0);
+        static SET_LOCKED_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn mock_get_dc(_ent_id: u32) -> u64 {
+            MOCK_DC_PTR.load(Ordering::Relaxed) as u64
+        }
+        extern "system" fn mock_set_state(_dc: u64, _a: u8, _b: u8, _c: u8) {
+            SET_STATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "system" fn mock_set_locked(_veh: u64, _state: u32) {
+            SET_LOCKED_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut veh_buf = [0u8; 0x100];
+        let mut dc_buf = [0u8; 0x100];
+        // Entity id = 42 at offset 0x10
+        veh_buf[0x10..0x14].copy_from_slice(&42u32.to_le_bytes());
+        // Already unlocked door flags (1) at offset 0x60
+        dc_buf[0x60..0x64].copy_from_slice(&1u32.to_le_bytes());
+        MOCK_DC_PTR.store(dc_buf.as_mut_ptr(), Ordering::Relaxed);
+        SET_STATE_CALLS.store(0, Ordering::Relaxed);
+        SET_LOCKED_CALLS.store(0, Ordering::Relaxed);
+
+        let mut rvas = RvaTable::default();
+        rvas.ped_entity_id = 0x10;
+        rvas.fn_get_veh_door_lock_comp = mock_get_dc as *const () as usize as u64;
+        rvas.fn_veh_door_lock_set_state = mock_set_state as *const () as usize as u64;
+        rvas.fn_veh_set_doors_locked_direct = mock_set_locked as *const () as usize as u64;
+        rvas.veh_door_lock_bitset_off = 0x20;
+        rvas.veh_door_lock_override_off = 0x28;
+        rvas.veh_door_lock_flags_off = 0x60;
+        rvas.veh_door_lock_flags61_off = 0x61;
+        rvas.veh_door_lock_flags63_off = 0x63;
+
+        let veh = veh_buf.as_mut_ptr() as u64;
+        // 1. Periodic keepalive on already-unlocked vehicle: zero setter churn
+        assert!(!bypass_vehicle_immobilizer_ex(0, &rvas, veh, false, false));
+        assert_eq!(SET_STATE_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(SET_LOCKED_CALLS.load(Ordering::Relaxed), 0);
+
+        // 2. Periodic keepalive when locked flag is set: clears bit and invokes both setters
+        dc_buf[0x60..0x64].copy_from_slice(&0x0au32.to_le_bytes());
+        assert!(bypass_vehicle_immobilizer_ex(0, &rvas, veh, false, false));
+        assert_eq!(SET_STATE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(SET_LOCKED_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(u32::from_le_bytes(dc_buf[0x60..0x64].try_into().unwrap()), 1);
+
+        // 3. Explicit disarm (force_count = true): invokes both setters even when already unlocked
+        SET_STATE_CALLS.store(0, Ordering::Relaxed);
+        SET_LOCKED_CALLS.store(0, Ordering::Relaxed);
+        let _ = bypass_vehicle_immobilizer_ex(0, &rvas, veh, true, true);
+        assert_eq!(SET_STATE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(SET_LOCKED_CALLS.load(Ordering::Relaxed), 1);
+
+        MOCK_DC_PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
     }
 }

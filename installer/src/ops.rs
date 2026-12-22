@@ -203,6 +203,7 @@ pub fn detect_recent_crash_log(raw_path: &Path, is_vodka: bool, is_bogdy: bool) 
             candidates.push(l.join("logs").join("crashes.log"));
         }
         candidates.push(raw_path.join("logs").join("crashes.log"));
+        candidates.push(raw_path.join("data").join("7952987A").join("temp").join("crashes.log"));
         candidates.push(raw_path.join("crashes.log"));
     } else if is_vodka {
         if let Some(vd) = normalize_vodka_dir(raw_path) {
@@ -213,6 +214,7 @@ pub fn detect_recent_crash_log(raw_path: &Path, is_vodka: bool, is_bogdy: bool) 
         }
     } else {
         candidates.push(raw_path.join("logs").join("crashes.log"));
+        candidates.push(raw_path.join("data").join("7952987A").join("temp").join("crashes.log"));
         candidates.push(raw_path.join("crashes.log"));
     }
 
@@ -3750,9 +3752,11 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
 // Native VODKA Booster Engine (skuza-oss/vodka — root vodka.exe, mods\, launcher-config.json)
 // ============================================================================
 
-/// Accepts a valid Larp folder (`bin\larp.exe`), VODKA folder (`vodka.exe`), or VIctory Bogdy folder (`victory-amd.exe`).
+/// Accepts a valid Larp folder (`bin\larp.exe`), LMB folder (`larp-launcher.exe` / `lmb.toml`),
+/// VODKA folder (`vodka.exe`), or VIctory Bogdy folder (`victory-amd.exe`).
 pub fn normalize_port_dir_any(raw: &Path) -> Option<PathBuf> {
-    normalize_larp_dir(raw)
+    normalize_lmb_dir(raw)
+        .or_else(|| normalize_larp_dir(raw))
         .or_else(|| normalize_vodka_dir(raw))
         .or_else(|| normalize_bogdy_dir(raw))
 }
@@ -6318,20 +6322,30 @@ pub fn set_bogdy_dualsense(
     ))
 }
 
-fn is_leonidamp_mod_entry(name: &str) -> bool {
+fn is_multiplayer_mod_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "eagle-eye.dll" | "eagle-eye.dll.bak" | "eagle-eye" | "kerosene"
-    )
+        lower.as_str(),
+        "eagle-eye.dll"
+            | "eagle-eye.dll.bak"
+            | "eagle-eye"
+            | "kerosene"
+            | "vimp.asi"
+            | "vimp.asi.bak"
+            | "vimp.ini"
+            | "vimp.ini.bak"
+            | "vimp_stream.dll"
+            | "vimp_stream.dll.bak"
+    ) || lower.starts_with("vimp-")
 }
 
-fn mods_dir_contains_leonidamp(mods_dir: &Path) -> bool {
+fn mods_dir_contains_multiplayer_mods(mods_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(mods_dir) else {
         return false;
     };
     entries
         .flatten()
-        .any(|e| is_leonidamp_mod_entry(&e.file_name().to_string_lossy()))
+        .any(|e| is_multiplayer_mod_entry(&e.file_name().to_string_lossy()))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -6350,24 +6364,25 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// When `<port_dir>\mods` contains LeonidaMP files (`eagle-eye.dll`, `eagle-eye\`, `Kerosene\`),
-/// mirrors non-multiplayer mods (such as `BogdyMenu.asi` or `ViceHook.dll`) into
-/// `<port_dir>\M0ModMenu\mods-sp` while omitting LeonidaMP and leaving `<port_dir>\mods` untouched
-/// so LeonidaMP Launchers continue to work when launched explicitly.
+/// When `<port_dir>\mods` contains LeonidaMP or VI:MP multiplayer files (`eagle-eye.dll`,
+/// `eagle-eye\`, `Kerosene\`, `vimp.asi`, `vimp.ini`, `vimp_stream.dll`, `vimp-*`), mirrors
+/// non-multiplayer mods (such as `BogdyMenu.asi` and its `ViceHook.dll`) into
+/// `<port_dir>\M0ModMenu\mods-sp` while omitting multiplayer mods and leaving `<port_dir>\mods`
+/// untouched so multiplayer launchers continue to work when launched explicitly.
 pub fn stage_singleplayer_mods_dir(port_dir: &Path) -> Option<(PathBuf, usize)> {
     let mods_dir = port_dir.join("mods");
-    if !mods_dir.is_dir() || !mods_dir_contains_leonidamp(&mods_dir) {
+    if !mods_dir.is_dir() || !mods_dir_contains_multiplayer_mods(&mods_dir) {
         return None;
     }
     let sp_dir = port_dir.join("M0ModMenu").join("mods-sp");
     let _ = std::fs::remove_dir_all(&sp_dir);
     let _ = std::fs::create_dir_all(&sp_dir);
-    let mut non_mp_count = 0usize;
+    let mut kept: Vec<PathBuf> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&mods_dir) {
         for entry in entries.flatten() {
             let fname = entry.file_name();
             let name = fname.to_string_lossy();
-            if is_leonidamp_mod_entry(&name) {
+            if is_multiplayer_mod_entry(&name) {
                 continue;
             }
             let src_p = entry.path();
@@ -6379,14 +6394,30 @@ pub fn stage_singleplayer_mods_dir(port_dir: &Path) -> Option<(PathBuf, usize)> 
             {
                 continue;
             }
-            let dst_p = sp_dir.join(&fname);
-            if src_p.is_dir() {
-                if copy_dir_recursive(&src_p, &dst_p).is_ok() {
-                    non_mp_count += 1;
-                }
-            } else if src_p.is_file() && std::fs::copy(&src_p, &dst_p).is_ok() {
+            kept.push(src_p);
+        }
+    }
+    let has_non_mp_asi = kept.iter().any(|p| {
+        p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("asi"))
+    });
+    let mut non_mp_count = 0usize;
+    for src_p in kept {
+        let Some(fname) = src_p.file_name() else {
+            continue;
+        };
+        if !has_non_mp_asi && fname.to_string_lossy().eq_ignore_ascii_case("vicehook.dll") {
+            continue;
+        }
+        let dst_p = sp_dir.join(fname);
+        if src_p.is_dir() {
+            if copy_dir_recursive(&src_p, &dst_p).is_ok() {
                 non_mp_count += 1;
             }
+        } else if src_p.is_file() && std::fs::copy(&src_p, &dst_p).is_ok() {
+            non_mp_count += 1;
         }
     }
     Some((sp_dir, non_mp_count))
@@ -6804,6 +6835,1093 @@ pub fn launch_bogdy_game(
     _series_s: bool,
 ) -> Result<String, String> {
     Err("Direct VIctory Bogdy launch is supported on Windows only.".into())
+}
+
+// ============================================================================
+// Native larp-more-better (LMB v0.8.1) Launcher Engine
+// (`larp-launcher.exe`, `lmb.toml`, `bin\larp.exe` / `bin\larp-znver5.exe`, `mods\M0ModMenu.dll`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+pub struct LmbStatus {
+    pub profile: String,
+    pub rr_raw: bool,
+    pub rt_crisp: bool,
+    pub fg_mult: String,
+    pub cache_dir: String,
+    pub nvprofile_ok: Option<bool>,
+}
+
+impl Default for LmbStatus {
+    fn default() -> Self {
+        Self {
+            profile: "ps5_pro".into(),
+            rr_raw: false,
+            rt_crisp: false,
+            fg_mult: "off".into(),
+            cache_dir: String::new(),
+            nvprofile_ok: None,
+        }
+    }
+}
+
+/// Validates and normalizes a `larp-more-better` (LMB) folder path.
+/// Accepts `<LMB>\`, `<LMB>\bin\`, `<LMB>\mods\`, or a parent folder containing `LarpMoreBetter\`.
+pub fn normalize_lmb_dir(raw: &Path) -> Option<PathBuf> {
+    let trimmed = raw
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    let mut cands = vec![p.clone()];
+    if let Some(parent) = p.parent() {
+        cands.push(parent.to_path_buf());
+    }
+    cands.push(p.join("LarpMoreBetter"));
+    cands.push(p.join("larp-more-better"));
+    for cand in cands {
+        let has_exe = cand.join("bin").join("larp.exe").is_file()
+            || cand.join("bin").join("larp-znver5.exe").is_file();
+        if has_exe && m0_mod_menu::injector::is_lmb_root(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Auto-detects an existing `larp-more-better` installation on disk.
+pub fn auto_detect_lmb_dir() -> Option<PathBuf> {
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cands.push(dir.to_path_buf());
+        if let Some(p1) = dir.parent() {
+            cands.push(p1.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.clone());
+        cands.push(cwd.join("LarpMoreBetter"));
+    }
+    cands.push(PathBuf::from(r"D:\GTA VI v1.0.2.1\LarpMoreBetter"));
+    if let Some(vd) = auto_detect_vodka_dir()
+        && let Some(parent) = vd.parent()
+    {
+        cands.push(parent.join("LarpMoreBetter"));
+    }
+    if let Some(ld) = auto_detect_larp_dir()
+        && let Some(parent) = ld.parent()
+    {
+        cands.push(parent.join("LarpMoreBetter"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let up = PathBuf::from(profile);
+        cands.push(up.join("Desktop").join("LarpMoreBetter"));
+        cands.push(up.join("Downloads").join("LarpMoreBetter"));
+    }
+    for c in cands {
+        if let Some(found) = normalize_lmb_dir(&c) {
+            return Some(found);
+        }
+    }
+    for drive in ['C', 'D', 'E', 'F'] {
+        let root = PathBuf::from(format!("{drive}:\\"));
+        let Ok(entries) = std::fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten().take(48) {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            if name.contains("larpmorebetter") || name.contains("larp-more-better") {
+                if let Some(found) = normalize_lmb_dir(&p) {
+                    return Some(found);
+                }
+            }
+            if let Ok(sub) = std::fs::read_dir(&p) {
+                for se in sub.flatten().take(32) {
+                    let sp = se.path();
+                    if !sp.is_dir() {
+                        continue;
+                    }
+                    let sname = sp
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    if (sname.contains("larpmorebetter") || sname.contains("larp-more-better"))
+                        && let Some(found) = normalize_lmb_dir(&sp)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if an LMB game process (`larp.exe`, `larp-znver5.exe`, `lmb.exe`, `game_scarlett_master.exe`) is running.
+#[inline]
+pub fn is_lmb_running() -> bool {
+    is_larp_running()
+}
+
+/// Returns true when M0 Mod Menu is installed inside `<LMB>\mods\M0ModMenu.dll`.
+#[inline]
+pub fn is_m0_installed_lmb(lmb_dir: &Path) -> bool {
+    lmb_dir.join("mods").join("M0ModMenu.dll").is_file()
+}
+
+fn strip_toml_comment(raw: &str) -> &str {
+    let mut in_sq = false;
+    let mut in_dq = false;
+    for (i, ch) in raw.char_indices() {
+        match ch {
+            '\'' if !in_dq => in_sq = !in_sq,
+            '"' if !in_sq => in_dq = !in_dq,
+            '#' if !in_sq && !in_dq => return &raw[..i],
+            _ => {}
+        }
+    }
+    raw
+}
+
+/// Reads a scalar value from `[section] key = ...` in `lmb.toml`, trimming quotes and comments.
+pub fn read_lmb_toml_val(txt: &str, section: &str, key: &str) -> Option<String> {
+    let mut cur_sec = String::new();
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+            cur_sec = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if cur_sec == section.to_ascii_lowercase()
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case(key)
+        {
+            let clean = strip_toml_comment(v).trim();
+            let unq = if (clean.starts_with('"') && clean.ends_with('"') && clean.len() >= 2)
+                || (clean.starts_with('\'') && clean.ends_with('\'') && clean.len() >= 2)
+            {
+                &clean[1..clean.len() - 1]
+            } else {
+                clean
+            };
+            return Some(unq.to_owned());
+        }
+    }
+    None
+}
+
+/// Losslessly updates or inserts `(section, key, toml_value_literal)` entries inside `lmb.toml`,
+/// preserving existing comments, `[controls]`, `[overrides]`, `game_dir`, `cache_dir`, and `card_budget`.
+pub fn upsert_lmb_toml_entries(txt: &str, updates: &[(&str, &str, String)]) -> String {
+    let mut lines: Vec<String> = if txt.is_empty() {
+        Vec::new()
+    } else {
+        txt.lines().map(|l| l.to_owned()).collect()
+    };
+    let mut applied = vec![false; updates.len()];
+
+    // Pass 1: replace existing keys in place within their matching section.
+    let mut cur_sec = String::new();
+    for line in &mut lines {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+            cur_sec = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let mut replacement: Option<String> = None;
+        if let Some((k, _)) = t.split_once('=') {
+            let kt = k.trim();
+            for (idx, &(sec, key, ref val)) in updates.iter().enumerate() {
+                if !applied[idx]
+                    && cur_sec == sec.to_ascii_lowercase()
+                    && kt.eq_ignore_ascii_case(key)
+                {
+                    replacement = Some(format!("{key} = {val}"));
+                    applied[idx] = true;
+                    break;
+                }
+            }
+        }
+        if let Some(new_line) = replacement {
+            *line = new_line;
+        }
+    }
+
+    // Pass 2: insert missing keys at the end of their section (or append new section).
+    let mut section_order: Vec<String> = Vec::new();
+    for (idx, &(sec, _, _)) in updates.iter().enumerate() {
+        if !applied[idx] {
+            let low = sec.to_ascii_lowercase();
+            if !section_order.contains(&low) {
+                section_order.push(low);
+            }
+        }
+    }
+    for sec_low in section_order {
+        let mut to_insert = Vec::new();
+        let mut sec_header = sec_low.clone();
+        for (idx, &(sec, key, ref val)) in updates.iter().enumerate() {
+            if !applied[idx] && sec.to_ascii_lowercase() == sec_low {
+                sec_header = sec.to_owned();
+                to_insert.push(format!("{key} = {val}"));
+                applied[idx] = true;
+            }
+        }
+        if to_insert.is_empty() {
+            continue;
+        }
+        // Locate header for sec_low
+        let mut header_idx = None;
+        for (i, l) in lines.iter().enumerate() {
+            let t = l.trim();
+            if t.starts_with('[')
+                && t.ends_with(']')
+                && !t.starts_with("[[")
+                && t[1..t.len() - 1].trim().eq_ignore_ascii_case(&sec_low)
+            {
+                header_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(hi) = header_idx {
+            let mut ins_at = lines.len();
+            for (i, l) in lines.iter().enumerate().skip(hi + 1) {
+                let t = l.trim();
+                if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+                    ins_at = i;
+                    while ins_at > hi + 1 && lines[ins_at - 1].trim().is_empty() {
+                        ins_at -= 1;
+                    }
+                    break;
+                }
+            }
+            for (offset, row) in to_insert.into_iter().enumerate() {
+                lines.insert(ins_at + offset, row);
+            }
+        } else {
+            if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.push(format!("[{sec_header}]"));
+            lines.extend(to_insert);
+        }
+    }
+
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn toml_single_quoted_path(p: &Path) -> String {
+    format!("'{}'", p.display().to_string().replace('\'', "''"))
+}
+
+fn lmb_choose_exe(lmb_dir: &Path) -> PathBuf {
+    let default_exe = lmb_dir.join("bin").join("larp.exe");
+    let zen5_exe = lmb_dir.join("bin").join("larp-znver5.exe");
+    if !zen5_exe.is_file() || !default_exe.is_file() {
+        return if default_exe.is_file() {
+            default_exe
+        } else {
+            zen5_exe
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = std::process::Command::new(&default_exe)
+            .arg("cpu-variant")
+            .current_dir(lmb_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if txt.contains("znver5") {
+                return zen5_exe;
+            }
+        }
+    }
+    default_exe
+}
+
+/// Probes `bin\larp.exe nv-profile` (read-only, hidden window) for NVIDIA shader heap size.
+pub fn probe_lmb_nvprofile_status(lmb_dir: &Path) -> Option<bool> {
+    let exe = lmb_dir.join("bin").join("larp.exe");
+    if !exe.is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new(&exe)
+            .arg("nv-profile")
+            .current_dir(lmb_dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if combined.contains("2048 MiB")
+            || combined.contains("1024 MiB")
+            || combined.contains("0x80000000")
+            || combined.contains("0x40000000")
+        {
+            Some(true)
+        } else if out.status.success() {
+            Some(false)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+        None
+    }
+}
+
+/// Reads current `lmb.toml` settings and (optionally) probes NVIDIA shader heap status.
+pub fn read_lmb_status(lmb_dir: &Path, check_nv: bool) -> LmbStatus {
+    let toml_path = lmb_dir.join("lmb.toml");
+    let txt = std::fs::read_to_string(&toml_path).unwrap_or_default();
+    let profile = read_lmb_toml_val(&txt, "meta", "profile").unwrap_or_else(|| "ps5_pro".into());
+    let rr_raw = read_lmb_toml_val(&txt, "graphics", "rr_raw")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"));
+    let rt_crisp = read_lmb_toml_val(&txt, "graphics", "rt_ultra")
+        .is_some_and(|v| v.eq_ignore_ascii_case("crisp"));
+    let fg_mult =
+        read_lmb_toml_val(&txt, "graphics", "fg_multiplier").unwrap_or_else(|| "off".into());
+    let cache_dir = read_lmb_toml_val(&txt, "meta", "cache_dir")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| lmb_dir.join("cache-v08").display().to_string());
+    let nvprofile_ok = if check_nv {
+        probe_lmb_nvprofile_status(lmb_dir)
+    } else {
+        None
+    };
+    LmbStatus {
+        profile,
+        rr_raw,
+        rt_crisp,
+        fg_mult,
+        cache_dir,
+        nvprofile_ok,
+    }
+}
+
+/// Loads saved preset from `<LMB>\M0ModMenu\M0Config.ini`, falling back to `[meta] profile` in `lmb.toml`.
+pub fn load_preset_from_lmb(lmb_dir: &Path, hw: &HardwareProfile) -> PresetChoice {
+    let m0_dir = lmb_dir.join("M0ModMenu");
+    if m0_dir.join("M0Config.ini").is_file() {
+        let cfg = BoostConfig::load(&m0_dir, hw);
+        let mapped = PresetChoice::from_active_profile(cfg.active_profile);
+        if mapped != PresetChoice::KeepCurrent {
+            return mapped.clamp_for_hw(hw);
+        }
+    }
+    let txt = std::fs::read_to_string(lmb_dir.join("lmb.toml")).unwrap_or_default();
+    let prof = read_lmb_toml_val(&txt, "meta", "profile").unwrap_or_default();
+    match prof.trim().to_ascii_lowercase().as_str() {
+        "ps5_pro" => PresetChoice::Ps5ProQuality,
+        "high_end_pc" => PresetChoice::MaxVisualsRt,
+        "series_s" => PresetChoice::MaxFpsSeriesS,
+        "low_spec_8gb" => PresetChoice::LowVramSafe,
+        "series_x" => PresetChoice::SeriesXBalanced,
+        _ => PresetChoice::SmartBalanced,
+    }
+    .clamp_for_hw(hw)
+}
+
+const LMB_V081_PS5_PRO_RAW: &[(&str, &str)] = &[
+    ("lighting_quality", "high"),
+    ("particle_quality", "high"),
+    ("subsurface_scatter_quality", "high"),
+    ("tessellation", "high"),
+    ("texture_quality", "high"),
+    ("volumetrics_quality", "high"),
+    ("water_quality", "high"),
+    ("async_compute_enabled", "off"),
+    ("damage_models_enabled", "on"),
+    ("decal_quality", "high"),
+    ("decoration_resolution_shift", "0"),
+    ("deepsurface_quality", "high"),
+    ("fur_display_quality", "high"),
+    ("hair_gpu_memory_budget", "high"),
+    ("hair_simulation_quality", "high"),
+    ("max_tex_upgrades_per_frame", "20"),
+    ("texture_streaming_quality", "high"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
+    ("pom_quality", "high"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "high"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "2"),
+    ("volumetrics_lighting_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("water_lighting_quality", "high"),
+    ("water_simulation_quality", "high"),
+    ("water_surface_wave_sim_quality", "high"),
+    ("weapon_max_texture_quality", "high"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "off"),
+    ("timecycle_quality", "medium"),
+    ("bvh_quality", "ultra"),
+    ("rt_directional_shadows", "low"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("global_illumination_quality", "high"),
+    ("reflection_quality", "high"),
+    ("mirror_quality", "high"),
+    ("directional_shadow_quality", "high"),
+    ("local_shadow_quality", "medium"),
+    ("soft_shadows", "high"),
+    ("directional_screen_space_shadow_quality", "2"),
+];
+
+const LMB_V081_HIGH_END_RAW: &[(&str, &str)] = &[
+    ("lighting_quality", "ultra"),
+    ("particle_quality", "ultra"),
+    ("subsurface_scatter_quality", "ultra"),
+    ("tessellation", "ultra"),
+    ("texture_quality", "ultra"),
+    ("volumetrics_quality", "ultra"),
+    ("water_quality", "high"),
+    ("async_compute_enabled", "off"),
+    ("damage_models_enabled", "on"),
+    ("decal_quality", "ultra"),
+    ("decoration_resolution_shift", "0"),
+    ("deepsurface_quality", "high"),
+    ("fur_display_quality", "ultra"),
+    ("hair_gpu_memory_budget", "ultra"),
+    ("hair_simulation_quality", "ultra"),
+    ("tex_lod_scale_global", "4"),
+    ("tex_lod_scale_mat_high", "1"),
+    ("tex_lod_scale_mat_med", "2"),
+    ("tex_lod_scale_mat_low", "2"),
+    ("tex_lod_scale_buildings", "2"),
+    ("tex_lod_scale_objects", "2"),
+    ("tex_lod_scale_hd", "4"),
+    ("tex_lod_scale_orphan_hd", "4"),
+    ("tex_lod_scale_lod", "8"),
+    ("tex_lod_scale_slod1", "16"),
+    ("tex_lod_scale_slod2", "32"),
+    ("tex_lod_scale_slod3", "64"),
+    ("tex_lod_scale_slod4", "128"),
+    ("small_cull_threshold", "4"),
+    ("max_tex_upgrades_per_frame", "40"),
+    ("texture_streaming_quality", "ultra"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
+    ("pom_quality", "ultra"),
+    ("shadow_alpha_shadow_quality", "high"),
+    ("shadow_alpha_tinted_shadows", "on"),
+    ("shadow_grass_shadows", "ultra"),
+    ("shadow_long_shadows", "on"),
+    ("shadow_particle_shadows", "on"),
+    ("ssro_sample_count", "8"),
+    ("vehicle_lod_bias", "-0.5"),
+    ("vehicle_max_texture_quality", "ultra"),
+    ("vehicle_hd_count", "8"),
+    ("volumetrics_lighting_quality", "ultra"),
+    ("volumetrics_raymarch_resolution_unclamped", "on"),
+    ("water_lighting_quality", "ultra"),
+    ("water_simulation_quality", "ultra"),
+    ("water_surface_wave_sim_quality", "ultra"),
+    ("water_tessellation_quality", "ultra"),
+    ("weapon_max_texture_quality", "ultra"),
+    ("map_msaa", "on"),
+    ("vrs_enabled", "off"),
+    ("timecycle_quality", "ultra"),
+    ("manual_mip_bias", "0"),
+    ("bvh_quality", "ultra+"),
+    ("rt_directional_shadows", "low"),
+    ("rt_lod_light_shadows", "on"),
+    ("rt_dynamic_shadows", "on"),
+    ("global_illumination_quality", "high"),
+    ("reflection_quality", "ultra"),
+    ("mirror_quality", "ultra"),
+    ("directional_shadow_quality", "ultra"),
+    ("local_shadow_quality", "ultra"),
+    ("soft_shadows", "ultra"),
+    ("directional_screen_space_shadow_quality", "3"),
+];
+
+/// Applies a preset to `<LMB>\M0ModMenu\M0Config.ini` and losslessly updates `<LMB>\lmb.toml`
+/// matching `larp-more-better v0.8.1` (never creates `options.ini`, preserves user paths & overrides).
+pub fn apply_preset_to_lmb(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find a valid larp-more-better install inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    let m0_dir = lmb_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    if let Some(sp) = preset.to_smart_preset() {
+        cfg.apply_preset(sp, hw);
+    }
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.open_pad = hk.open_pad;
+    cfg.trainer_pad = hk.trainer_pad;
+    cfg.waypoint_pad = hk.waypoint_pad;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = true;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_cfg = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed to save {}: {e}", m0_dir.join("M0Config.ini").display()))?;
+
+    let toml_path = lmb_dir.join("lmb.toml");
+    let existing = std::fs::read_to_string(&toml_path).unwrap_or_default();
+
+    let upscaler = if hw.is_nvidia { "\"dlss\"" } else { "\"fsr\"" };
+    let (profile, console, mode, rr, rr_raw, rt_ultra, fg_mult, latency, low_mem, vram_lim, stream_bud, raw_table): (
+        &str, &str, &str, bool, bool, &str, &str, &str, &str, &str, i64, &[(&str, &str)],
+    ) = match preset {
+        PresetChoice::Ps5ProQuality => (
+            "ps5_pro",
+            "series-x",
+            "balanced",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "2x",
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_PS5_PRO_RAW,
+        ),
+        PresetChoice::MaxVisualsRt | PresetChoice::MaxRtSeriesX2k => (
+            "high_end_pc",
+            "series-x",
+            "quality",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "2x",
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_HIGH_END_RAW,
+        ),
+        PresetChoice::MaxRtSeriesX4k => (
+            "high_end_pc",
+            "series-x",
+            "balanced",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "3x",
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_HIGH_END_RAW,
+        ),
+        PresetChoice::SmartBalanced | PresetChoice::SeriesXBalanced => {
+            if hw.vram_mb >= 11_500 {
+                (
+                    "ps5_pro",
+                    "series-x",
+                    "balanced",
+                    hw.is_nvidia,
+                    hw.is_nvidia,
+                    "crisp",
+                    "2x",
+                    if hw.is_nvidia { "reflex_boost" } else { "off" },
+                    "auto",
+                    "off",
+                    0,
+                    LMB_V081_PS5_PRO_RAW,
+                )
+            } else {
+                (
+                    "series_x",
+                    "series-x",
+                    "quality",
+                    false,
+                    false,
+                    "off",
+                    "2x",
+                    if hw.is_nvidia { "reflex_boost" } else { "off" },
+                    "auto",
+                    "off",
+                    0,
+                    &[],
+                )
+            }
+        }
+        PresetChoice::MaxFpsSeriesS | PresetChoice::MaxRtSeriesS2k | PresetChoice::MaxRtSeriesS4k => (
+            "series_s",
+            "series-s",
+            "balanced",
+            false,
+            false,
+            "off",
+            "2x",
+            if hw.is_nvidia { "reflex" } else { "off" },
+            "auto",
+            "off",
+            0,
+            &[],
+        ),
+        PresetChoice::LowVramSafe => (
+            "low_spec_8gb",
+            "series-s",
+            "quality",
+            false,
+            false,
+            "off",
+            "2x",
+            if hw.is_nvidia { "reflex" } else { "off" },
+            "on",
+            "85",
+            3600,
+            &[],
+        ),
+        PresetChoice::Dlss5Neural => (
+            "ps5_pro",
+            "series-x",
+            "balanced",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "off",
+            if hw.is_nvidia { "reflex" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_PS5_PRO_RAW,
+        ),
+        PresetChoice::StockClean | PresetChoice::KeepCurrent => (
+            "series_x",
+            "series-x",
+            "quality",
+            false,
+            false,
+            "off",
+            "off",
+            "off",
+            "auto",
+            "off",
+            0,
+            &[],
+        ),
+    };
+
+    let mut updates: Vec<(&str, &str, String)> = vec![
+        ("meta", "schema_version", "1".into()),
+        ("meta", "console", format!("\"{console}\"")),
+        ("meta", "profile", format!("\"{profile}\"")),
+        ("graphics", "upscaler", upscaler.into()),
+        ("graphics", "upscaler_mode", format!("\"{mode}\"")),
+        ("graphics", "dlss_preset", "\"default\"".into()),
+        ("graphics", "ray_reconstruction", rr.to_string()),
+        ("graphics", "rr_mode", "\"default\"".into()),
+        ("graphics", "rr_raw", rr_raw.to_string()),
+        ("graphics", "rr_rt_blend", "\"off\"".into()),
+        ("graphics", "rt_ultra", format!("\"{rt_ultra}\"")),
+        ("graphics", "rt_gi_ultra", "false".into()),
+        ("graphics", "tree_tessellation", "false".into()),
+        ("graphics", "hair_tile_shadows", "true".into()),
+        ("graphics", "aniso_16", "true".into()),
+        ("graphics", "weather_fix", "true".into()),
+        ("graphics", "rain_fix", "true".into()),
+        ("graphics", "water_disturber_order", "true".into()),
+        ("graphics", "fg_backend", "\"auto\"".into()),
+        ("graphics", "fg_multiplier", format!("\"{fg_mult}\"")),
+        ("graphics", "fg_camera", "\"projection\"".into()),
+        ("graphics", "latency_mode", format!("\"{latency}\"")),
+        ("graphics", "low_memory", format!("\"{low_mem}\"")),
+        ("graphics", "ui_half", "\"default\"".into()),
+        ("graphics", "vram_limit", format!("\"{vram_lim}\"")),
+        ("graphics", "stream_budget", stream_bud.to_string()),
+    ];
+
+    if read_lmb_toml_val(&existing, "meta", "game_dir").is_none_or(|s| s.trim().is_empty())
+        && let Some(parent) = lmb_dir.parent()
+        && parent.join("game_scarlett_master.exe").is_file()
+    {
+        updates.push(("meta", "game_dir", toml_single_quoted_path(parent)));
+    }
+    if read_lmb_toml_val(&existing, "meta", "cache_dir").is_none_or(|s| s.trim().is_empty()) {
+        updates.push((
+            "meta",
+            "cache_dir",
+            toml_single_quoted_path(&lmb_dir.join("cache-v08")),
+        ));
+    }
+    for &(k, v) in raw_table {
+        updates.push(("raw_block", k, format!("\"{v}\"")));
+    }
+
+    let updated = upsert_lmb_toml_entries(&existing, &updates);
+    m0_mod_menu::config::atomic_write_text(&toml_path, &updated)
+        .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
+
+    Ok(vec![
+        format!("Applied preset: {} -> {}", preset.name(), saved_cfg.display()),
+        format!(
+            "Synced lmb.toml (profile={profile}, rr_raw={rr_raw}, rt_ultra={rt_ultra}, fg={fg_mult}) — user paths & [overrides] preserved!"
+        ),
+        "READY! Click '▶ Direct Play' to boot immediately, or '▶ LMB App' to open larp-launcher.exe."
+            .into(),
+    ])
+}
+
+/// Saves hotkeys, language & update settings into `<LMB>\M0ModMenu\M0Config.ini` (keeps `mod_menu_only = true`).
+pub fn save_hotkeys_to_lmb(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+) -> Result<(HotkeySettings, String), String> {
+    let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find a valid larp-more-better install inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    hk.mod_menu_only = true;
+    let m0_dir = lmb_dir.join("M0ModMenu");
+    let mut cfg = BoostConfig::load(&m0_dir, hw);
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.open_pad = hk.open_pad;
+    cfg.trainer_pad = hk.trainer_pad;
+    cfg.waypoint_pad = hk.waypoint_pad;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = true;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_path = cfg.save(&m0_dir).map_err(|e| {
+        format!("Failed to save {}: {e}", m0_dir.join("M0Config.ini").display())
+    })?;
+    let sanitized = HotkeySettings {
+        open_vk: cfg.open_vk,
+        trainer_vk: cfg.trainer_vk,
+        waypoint_vk: cfg.waypoint_vk,
+        open_pad: cfg.open_pad,
+        trainer_pad: cfg.trainer_pad,
+        waypoint_pad: cfg.waypoint_pad,
+        auto_check_updates: cfg.auto_check_updates,
+        auto_install_updates: cfg.auto_install_updates,
+        mod_menu_only: true,
+        language: cfg.language,
+    };
+    let summary = format!(
+        "Saved LMB settings -> {}  (Mode=LMB F4-Only | Lang={} | Trainer=[{}] | Waypoint=[{}])",
+        saved_path.display(),
+        sanitized.language.ini_val(),
+        vk_display_name(sanitized.trainer_vk),
+        vk_display_name(sanitized.waypoint_vk),
+    );
+    Ok((sanitized, summary))
+}
+
+/// Installs LMB-native M0 Mod Menu (`mods\M0ModMenu.dll` + `M0ModMenu\trainer\`) without touching
+/// `bin\dxgi.dll` or creating `options.ini`, then optionally syncs `lmb.toml` for the chosen preset.
+pub fn install_m0_lmb(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find a valid larp-more-better install inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    if is_lmb_running() {
+        return Err(
+            "larp.exe / game_scarlett_master.exe is currently running! Close the game first, then click Install again."
+                .into(),
+        );
+    }
+    hk.mod_menu_only = true;
+    let mut log = install_m0(&lmb_dir, hw, hk)?;
+    if preset != PresetChoice::KeepCurrent {
+        log.extend(apply_preset_to_lmb(&lmb_dir, hw, hk, preset)?);
+    }
+    Ok(log)
+}
+
+/// Cleanly removes `mods\M0ModMenu.dll` (and `M0ModMenu\` if `purge_config`), leaving LMB files intact.
+pub fn uninstall_m0_lmb(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find a valid larp-more-better install inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    if is_lmb_running() {
+        return Err(
+            "larp.exe / game_scarlett_master.exe is currently running! Close the game first, then click Uninstall again."
+                .into(),
+        );
+    }
+    let mut log = uninstall_m0_common(&lmb_dir, &lmb_dir.join("bin"), false, purge_config)?;
+    if let Some(last) = log.last_mut() {
+        *last = "LMB M0 uninstall complete (lmb.toml, saves & cache-v08 untouched).".into();
+    }
+    Ok(log)
+}
+
+/// Toggles Beer RR (Raw Reflections) `[graphics] rr_raw` in `lmb.toml` (enabling Crisp RT + RR when ON).
+pub fn toggle_lmb_rr_raw(raw_path: &Path) -> Result<(bool, String), String> {
+    let lmb_dir = normalize_lmb_dir(raw_path)
+        .ok_or_else(|| "Select a valid LarpMoreBetter folder on Dashboard first.".to_owned())?;
+    let toml_path = lmb_dir.join("lmb.toml");
+    let txt = std::fs::read_to_string(&toml_path).unwrap_or_default();
+    let cur = read_lmb_toml_val(&txt, "graphics", "rr_raw")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "on" | "yes"));
+    let next = !cur;
+    let mut updates = vec![("graphics", "rr_raw", next.to_string())];
+    if next {
+        updates.push(("graphics", "rt_ultra", "\"crisp\"".into()));
+        updates.push(("graphics", "ray_reconstruction", "true".into()));
+    }
+    let updated = upsert_lmb_toml_entries(&txt, &updates);
+    m0_mod_menu::config::atomic_write_text(&toml_path, &updated)
+        .map_err(|e| format!("Failed to update {}: {e}", toml_path.display()))?;
+    let msg = if next {
+        "Beer RR (Raw Reflections) ON + Crisp RT + DLSS RR enabled in lmb.toml.".into()
+    } else {
+        "Beer RR (Raw Reflections) OFF in lmb.toml.".into()
+    };
+    Ok((next, msg))
+}
+
+/// Cycles Frame Generation multiplier (`off` -> `2x` -> `3x` -> `4x` -> `off`) in `lmb.toml`.
+pub fn cycle_lmb_fg_mult(raw_path: &Path) -> Result<(String, String), String> {
+    let lmb_dir = normalize_lmb_dir(raw_path)
+        .ok_or_else(|| "Select a valid LarpMoreBetter folder on Dashboard first.".to_owned())?;
+    let toml_path = lmb_dir.join("lmb.toml");
+    let txt = std::fs::read_to_string(&toml_path).unwrap_or_default();
+    let cur = read_lmb_toml_val(&txt, "graphics", "fg_multiplier")
+        .unwrap_or_else(|| "off".into())
+        .to_ascii_lowercase();
+    let next = match cur.as_str() {
+        "off" | "1x" | "" => "2x",
+        "2x" => "3x",
+        "3x" => "4x",
+        _ => "off",
+    };
+    let updated = upsert_lmb_toml_entries(
+        &txt,
+        &[("graphics", "fg_multiplier", format!("\"{next}\""))],
+    );
+    m0_mod_menu::config::atomic_write_text(&toml_path, &updated)
+        .map_err(|e| format!("Failed to update {}: {e}", toml_path.display()))?;
+    Ok((
+        next.into(),
+        format!("LMB Frame Generation multiplier set to {next} in lmb.toml."),
+    ))
+}
+
+/// Launches `bin\larp.exe nv-profile --mb <2048|1024>` elevated via UAC.
+pub fn run_lmb_nv_profile_fix(raw_path: &Path, hw: &HardwareProfile) -> Result<String, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path)
+        .ok_or_else(|| "Select a valid LarpMoreBetter folder on Dashboard first.".to_owned())?;
+    let exe = lmb_dir.join("bin").join("larp.exe");
+    if !exe.is_file() {
+        return Err(format!("Missing {}", exe.display()));
+    }
+    let mb = if hw.vram_mb >= 11_500 || hw.vram_mb == 0 {
+        2048
+    } else {
+        1024
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ps = format!(
+            "Start-Process -FilePath '{}' -ArgumentList 'nv-profile','--mb','{mb}' -WorkingDirectory '{}' -Verb RunAs",
+            exe.display().to_string().replace('\'', "''"),
+            lmb_dir.display().to_string().replace('\'', "''"),
+        );
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed launching elevated LMB nv-profile: {e}"))?;
+        Ok(format!(
+            "Launched elevated NVIDIA Shader Heap fix (bin\\larp.exe nv-profile --mb {mb}) — accept UAC prompt!"
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mb;
+        Err("Elevated nv-profile fix is supported on Windows only.".into())
+    }
+}
+
+/// Opens the configured LMB shader cache directory (`cache-v08`) in Windows Explorer.
+pub fn open_lmb_cache_dir(raw_path: &Path) -> Result<String, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path)
+        .ok_or_else(|| "Select a valid LarpMoreBetter folder on Dashboard first.".to_owned())?;
+    let status = read_lmb_status(&lmb_dir, false);
+    let dir = PathBuf::from(&status.cache_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    launch_local_executable(&dir)
+}
+
+/// Launches `larp-more-better v0.8.1` either via Direct Play (`bin\larp.exe run ... --execute --config lmb.toml`)
+/// or via the official `larp-launcher.exe`.
+#[cfg(windows)]
+pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, String> {
+    let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Select a valid LarpMoreBetter folder first (missing bin\\larp.exe in {}).",
+            raw_path.display()
+        )
+    })?;
+    if is_lmb_running() {
+        return Err(
+            "larp.exe / game_scarlett_master.exe is already running! Close the active game window before launching again."
+                .into(),
+        );
+    }
+    if !direct_play {
+        let launcher = lmb_dir.join("larp-launcher.exe");
+        if !launcher.is_file() {
+            return Err(format!(
+                "larp-launcher.exe not found inside {}. Use '▶ Direct Play' instead.",
+                lmb_dir.display()
+            ));
+        }
+        remove_zone_identifier(&launcher);
+        launch_local_executable(&launcher)?;
+        return Ok(format!(
+            "Launched official larp-more-better launcher ({})!",
+            launcher.display()
+        ));
+    }
+
+    let toml_path = lmb_dir.join("lmb.toml");
+    let txt = std::fs::read_to_string(&toml_path).unwrap_or_default();
+    let game_dir = read_lmb_toml_val(&txt, "meta", "game_dir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            lmb_dir
+                .parent()
+                .filter(|p| p.join("game_scarlett_master.exe").is_file())
+                .map(|p| p.to_path_buf())
+        })
+        .ok_or_else(|| {
+            "Could not locate game_dir in lmb.toml. Open '▶ LMB App' once to select your GTA VI folder."
+                .to_owned()
+        })?;
+    let game_exe = game_dir.join("game_scarlett_master.exe");
+    if !game_exe.is_file() {
+        return Err(format!("game_scarlett_master.exe not found in {}", game_dir.display()));
+    }
+    let cache_dir = read_lmb_toml_val(&txt, "meta", "cache_dir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| lmb_dir.join("cache-v08"));
+    let data_dir = lmb_dir.join("data");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let _ = std::fs::create_dir_all(&data_dir);
+    let console = match read_lmb_toml_val(&txt, "meta", "console")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "series-s" => "series-s",
+        _ => "series-x",
+    };
+
+    let larp_exe = lmb_choose_exe(&lmb_dir);
+    remove_zone_identifier(&larp_exe);
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let mut cmd = std::process::Command::new(&larp_exe);
+    cmd.arg("run")
+        .arg(&game_exe)
+        .arg("--execute")
+        .arg("--config")
+        .arg(&toml_path)
+        .arg("--console")
+        .arg(console)
+        .current_dir(&lmb_dir)
+        .env("LARP_GAME_DIR", &game_dir)
+        .env("LARP_DATA_DIR", &data_dir)
+        .env("LARP_CACHE_DIR", &cache_dir)
+        .env("LARP_CONFIG", &toml_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+
+    cmd.spawn()
+        .map_err(|e| format!("Failed to launch {}: {e}", larp_exe.display()))?;
+    Ok(format!(
+        "Launched larp-more-better Direct Play ({}, {console})!",
+        larp_exe
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn launch_lmb_game(_raw_path: &Path, _direct_play: bool) -> Result<String, String> {
+    Err("Direct larp-more-better launch is supported on Windows only.".into())
 }
 
 // ============================================================================
@@ -9908,6 +11026,43 @@ mod tests {
         assert!(!sp.join("Kerosene").exists());
         assert!(bogdy.join("mods").join("eagle-eye.dll").is_file());
 
+        // 3. VODKA with only VI:MP mods -> isolates vimp* + ViceHook.dll, sets LARP_NO_MODS=1, keeps original intact
+        let vodka_vimp = base.join("vodka_vimp");
+        std::fs::create_dir_all(vodka_vimp.join("mods")).unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("vimp.asi"), b"asi").unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("vimp.ini"), b"ini").unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("vimp_stream.dll"), b"MZ").unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("ViceHook.dll"), b"hook").unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("vimp-catz.log"), b"log").unwrap();
+        std::fs::write(vodka_vimp.join("mods").join("vimp-sesion.txt"), b"sess").unwrap();
+
+        let vimp_env = vodka_direct_launch_env(&vodka_vimp, &vodka_vimp, "{}", &hw);
+        assert!(
+            vimp_env
+                .iter()
+                .any(|(k, v)| *k == "LARP_MODS_DIR" && v.ends_with("M0ModMenu\\mods-sp")),
+            "{vimp_env:?}"
+        );
+        assert!(
+            vimp_env.iter().any(|(k, v)| *k == "LARP_MODS_DIR_ONLY" && v == "1"),
+            "{vimp_env:?}"
+        );
+        assert!(
+            vimp_env.iter().any(|(k, v)| *k == "LARP_NO_MODS" && v == "1"),
+            "{vimp_env:?}"
+        );
+        let vimp_sp = vodka_vimp.join("M0ModMenu").join("mods-sp");
+        assert!(!vimp_sp.join("vimp.asi").exists());
+        assert!(!vimp_sp.join("vimp.ini").exists());
+        assert!(!vimp_sp.join("vimp_stream.dll").exists());
+        assert!(!vimp_sp.join("ViceHook.dll").exists());
+        assert!(!vimp_sp.join("vimp-catz.log").exists());
+        assert!(!vimp_sp.join("vimp-sesion.txt").exists());
+        assert!(vodka_vimp.join("mods").join("vimp.asi").is_file());
+        assert!(vodka_vimp.join("mods").join("vimp.ini").is_file());
+        assert!(vodka_vimp.join("mods").join("vimp_stream.dll").is_file());
+        assert!(vodka_vimp.join("mods").join("ViceHook.dll").is_file());
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10177,5 +11332,83 @@ mod tests {
         let note = detect_recent_crash_log(&tmp, false, false);
         assert!(note.is_some());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lmb_normalize_preset_sync_toggles_and_uninstall_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("m0_lmb_roundtrip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(dir.join("larp-launcher.exe"), b"stub").unwrap();
+        std::fs::write(dir.join("bin").join("larp.exe"), b"stub").unwrap();
+        std::fs::write(
+            dir.join("lmb.toml"),
+            "[meta]\nschema_version = 1\ngame_dir = 'D:\\Games\\GTA6'\ncache_dir = 'D:\\Cache\\v08'\nprofile = \"series_x\"\n\n[overrides]\nLARP_D16_BIAS = \"1\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(normalize_lmb_dir(&dir), Some(dir.clone()));
+        assert_eq!(normalize_lmb_dir(&dir.join("bin")), Some(dir.clone()));
+
+        let mut hw = HardwareProfile::default();
+        hw.is_nvidia = true;
+        hw.is_amd = false;
+        hw.vram_mb = 16_050;
+        let hk = HotkeySettings::default();
+
+        // PS5 Pro sync preserves game_dir, cache_dir, and [overrides]
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::Ps5ProQuality).unwrap();
+        let txt = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&txt, "meta", "game_dir").as_deref(), Some("D:\\Games\\GTA6"));
+        assert_eq!(read_lmb_toml_val(&txt, "meta", "cache_dir").as_deref(), Some("D:\\Cache\\v08"));
+        assert_eq!(read_lmb_toml_val(&txt, "overrides", "LARP_D16_BIAS").as_deref(), Some("1"));
+        assert_eq!(read_lmb_toml_val(&txt, "meta", "profile").as_deref(), Some("ps5_pro"));
+        assert_eq!(read_lmb_toml_val(&txt, "graphics", "rr_raw").as_deref(), Some("true"));
+        assert_eq!(read_lmb_toml_val(&txt, "graphics", "rt_ultra").as_deref(), Some("crisp"));
+        assert_eq!(read_lmb_toml_val(&txt, "raw_block", "texture_streaming_quality").as_deref(), Some("high"));
+        assert_eq!(read_lmb_toml_val(&txt, "raw_block", "ped_max_texture_quality").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&txt, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("20"));
+        assert!(!dir.join("options.ini").exists(), "must never create options.ini for LMB");
+
+        // High End PC, Low VRAM, and DLSS 5 Neural presets
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::MaxVisualsRt).unwrap();
+        let he = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&he, "meta", "profile").as_deref(), Some("high_end_pc"));
+        assert_eq!(read_lmb_toml_val(&he, "raw_block", "bvh_quality").as_deref(), Some("ultra+"));
+        assert_eq!(read_lmb_toml_val(&he, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("40"));
+
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::LowVramSafe).unwrap();
+        let lv = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&lv, "meta", "profile").as_deref(), Some("low_spec_8gb"));
+        assert_eq!(read_lmb_toml_val(&lv, "graphics", "vram_limit").as_deref(), Some("85"));
+        assert_eq!(read_lmb_toml_val(&lv, "graphics", "stream_budget").as_deref(), Some("3600"));
+        assert_eq!(read_lmb_toml_val(&lv, "graphics", "rr_raw").as_deref(), Some("false"));
+
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::Dlss5Neural).unwrap();
+        let d5 = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&d5, "graphics", "fg_multiplier").as_deref(), Some("off"));
+        assert_eq!(read_lmb_toml_val(&d5, "graphics", "rr_raw").as_deref(), Some("true"));
+
+        // Power toggles
+        let (rr_next, _) = toggle_lmb_rr_raw(&dir).unwrap();
+        assert!(!rr_next);
+        let (fg_next, _) = cycle_lmb_fg_mult(&dir).unwrap();
+        assert_eq!(fg_next, "2x");
+        let (fg_next2, _) = cycle_lmb_fg_mult(&dir).unwrap();
+        assert_eq!(fg_next2, "3x");
+
+        // Install & Uninstall roundtrip (LMB-native mods\M0ModMenu.dll only)
+        if !is_lmb_running() {
+            install_m0_lmb(&dir, &hw, hk, PresetChoice::Ps5ProQuality).unwrap();
+            assert!(is_m0_installed_lmb(&dir));
+            assert!(!dir.join("bin").join("dxgi.dll").exists());
+            assert!(!dir.join("options.ini").exists());
+            assert!(dir.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+
+            uninstall_m0_lmb(&dir, true).unwrap();
+            assert!(!is_m0_installed_lmb(&dir));
+            assert!(dir.join("lmb.toml").is_file());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5151,7 +5151,7 @@ pub const PS5_PRO_SETTINGS: &[(&str, &str)] = &[
     ("mirror_quality", "high"),
     ("lighting_quality", "high"),
     ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "high"),
+    ("local_shadow_quality", "medium"),
     ("shadow_soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "2"),
     ("shadow_alpha_shadow_quality", "high"),
@@ -5166,7 +5166,7 @@ pub const PS5_PRO_SETTINGS: &[(&str, &str)] = &[
     ("particle_quality", "high"),
     ("subsurface_scatter_quality", "high"),
     ("tessellation", "high"),
-    ("volumetrics_quality", "medium"),
+    ("volumetrics_quality", "high"),
     ("volumetrics_lighting_quality", "medium"),
     ("volumetrics_raymarch_resolution_unclamped", "on"),
     ("water_quality", "high"),
@@ -5175,17 +5175,19 @@ pub const PS5_PRO_SETTINGS: &[(&str, &str)] = &[
     ("water_surface_wave_sim_quality", "high"),
     ("damage_models_enabled", "on"),
     ("decal_quality", "high"),
+    ("decoration_resolution_shift", "0"),
     ("deepsurface_quality", "high"),
     ("fur_display_quality", "high"),
     ("hair_gpu_memory_budget", "high"),
     ("hair_simulation_quality", "high"),
     ("pom_quality", "high"),
-    ("texture_streaming_quality", "medium"),
-    ("ped_max_texture_quality", "high"),
-    ("ped_prop_max_texture_quality", "high"),
+    ("max_tex_upgrades_per_frame", "20"),
+    ("texture_streaming_quality", "high"),
+    ("ped_max_texture_quality", "ultra"),
+    ("ped_prop_max_texture_quality", "ultra"),
     ("vehicle_max_texture_quality", "ultra"),
     ("vehicle_hd_count", "2"),
-    ("weapon_max_texture_quality", "medium"),
+    ("weapon_max_texture_quality", "high"),
     ("tree_tessellation_enabled", "off"),
     ("map_msaa", "on"),
     ("vrs_enabled", "off"),
@@ -9671,7 +9673,13 @@ fur_display_quality = high
         assert!(v_txt.contains("bvh_quality = ultra"), "{v_txt}");
         assert!(v_txt.contains("vrs_enabled = off"), "{v_txt}");
         assert!(v_txt.contains("global_illumination_quality = high"), "{v_txt}");
-        assert!(v_txt.contains("volumetrics_quality = medium"), "{v_txt}");
+        assert!(v_txt.contains("volumetrics_quality = high"), "{v_txt}");
+        assert!(v_txt.contains("local_shadow_quality = medium"), "{v_txt}");
+        assert!(v_txt.contains("texture_streaming_quality = high"), "{v_txt}");
+        assert!(v_txt.contains("ped_max_texture_quality = ultra"), "{v_txt}");
+        assert!(v_txt.contains("ped_prop_max_texture_quality = ultra"), "{v_txt}");
+        assert!(v_txt.contains("weapon_max_texture_quality = high"), "{v_txt}");
+        assert!(v_txt.contains("max_tex_upgrades_per_frame = 20"), "{v_txt}");
         assert!(!v_txt.contains("anisotropy"), "VODKA settings.ini must not write anisotropy: {v_txt}");
 
         let b_ini = dir.join("bogdy_ps5.ini");

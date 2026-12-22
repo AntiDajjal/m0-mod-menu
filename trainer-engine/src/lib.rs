@@ -17,7 +17,6 @@ pub mod presets;
 pub mod protag_roster;
 pub mod protag_swap;
 pub mod scripts;
-pub mod settings_bridge;
 pub mod trainer;
 pub mod wardrobe;
 
@@ -796,7 +795,6 @@ fn try_attach_once() -> bool {
                     st.status_note = note.clone();
                 }
                 log_trainer_once(&note);
-                let _ = settings_bridge::try_install(base);
                 return true;
             }
             Err(e) => {
@@ -809,9 +807,6 @@ fn try_attach_once() -> bool {
                 log_trainer_once(&note);
                 if !protag_swap::is_installed() {
                     let _ = protag_swap::try_install(base);
-                }
-                if !settings_bridge::is_hooked() {
-                    let _ = settings_bridge::try_install(base);
                 }
             }
         }
@@ -972,7 +967,6 @@ pub fn reload() -> String {
 
 pub fn shutdown() {
     STOP_WATCHER.store(true, Ordering::Release);
-    settings_bridge::uninstall();
     protag_swap::uninstall();
     if hook::is_installed() {
         let _ = hook::uninstall();

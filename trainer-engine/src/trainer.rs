@@ -1750,6 +1750,13 @@ pub struct RvaTable {
     pub fn_detach_entity: u64,
     // Schema v22 (Wave 10D: TRUE Rainbomizer ambient-only callsite hooks & params offsets)
     pub rainbo_veh_callsite_1: u64,
+    pub flight_height_over_limit_fn: u64,
+    pub flight_height_limit_fn: u64,
+    pub world_limits_max_z: u64,
+    pub world_limits_cached_max_z: u64,
+    pub world_limits_max_vec_z: u64,
+    pub world_limits_z_max_f32: u64,
+    pub world_oob_z_max_f32: u64,
     pub rainbo_veh_callsite_2: u64,
     pub rainbo_veh_callsite_3: u64,
     pub rainbo_veh_callsite_4: u64,
@@ -2981,6 +2988,20 @@ impl RvaTable {
         t.fn_detach_entity = parse_json_hex(&text, "detach_entity").unwrap_or(0);
         // Schema v22 (Wave 10D TRUE Rainbomizer)
         t.rainbo_veh_callsite_1 = parse_json_hex(&text, "rainbo_veh_callsite_1").unwrap_or(0);
+        t.flight_height_over_limit_fn =
+            parse_json_hex(&text, "flight_height_over_limit_fn").unwrap_or(0x0018_f650);
+        t.flight_height_limit_fn =
+            parse_json_hex(&text, "flight_height_limit_fn").unwrap_or(0x00b8_4c90);
+        t.world_limits_max_z =
+            parse_json_hex(&text, "world_limits_max_z").unwrap_or(0x0a9d_6098);
+        t.world_limits_cached_max_z =
+            parse_json_hex(&text, "world_limits_cached_max_z").unwrap_or(0x09e2_4f48);
+        t.world_limits_max_vec_z =
+            parse_json_hex(&text, "world_limits_max_vec_z").unwrap_or(0x0615_b258);
+        t.world_limits_z_max_f32 =
+            parse_json_hex(&text, "world_limits_z_max_f32").unwrap_or(0x0615_dd3c);
+        t.world_oob_z_max_f32 =
+            parse_json_hex(&text, "world_oob_z_max_f32").unwrap_or(0x0616_8438);
         t.rainbo_veh_callsite_2 = parse_json_hex(&text, "rainbo_veh_callsite_2").unwrap_or(0);
         t.rainbo_veh_callsite_3 = parse_json_hex(&text, "rainbo_veh_callsite_3").unwrap_or(0);
         t.rainbo_veh_callsite_4 = parse_json_hex(&text, "rainbo_veh_callsite_4").unwrap_or(0);
@@ -4270,6 +4291,13 @@ impl RvaTable {
             self.fn_attach_to_physical_direct,
             self.fn_detach_entity,
             self.rainbo_veh_callsite_1,
+            self.flight_height_over_limit_fn,
+            self.flight_height_limit_fn,
+            self.world_limits_max_z,
+            self.world_limits_cached_max_z,
+            self.world_limits_max_vec_z,
+            self.world_limits_z_max_f32,
+            self.world_oob_z_max_f32,
             self.rainbo_veh_callsite_2,
             self.rainbo_veh_callsite_3,
             self.rainbo_veh_callsite_4,

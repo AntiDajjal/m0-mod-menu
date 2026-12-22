@@ -2,8 +2,8 @@
 1 24 "m0_setup.manifest"
 
 1 VERSIONINFO
-FILEVERSION 2,1,0,0
-PRODUCTVERSION 2,1,0,0
+FILEVERSION 2,2,0,0
+PRODUCTVERSION 2,2,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -13,11 +13,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Moiz Chouhan — M0 Mod Menu"
       VALUE "FileDescription", "VIctory Bogdy NVIDIA Special Launcher (M0) — NVIDIA-Oriented Booster, Streamline Crash Shield, Direct Play & Trainer for VIctory Bogdy"
-      VALUE "FileVersion", "2.1.0.0"
+      VALUE "FileVersion", "2.2.0.0"
       VALUE "InternalName", "VIctory-Bogdy-nvidia-Launcher"
       VALUE "OriginalFilename", "VIctory-Bogdy-nvidia-Launcher.exe"
       VALUE "ProductName", "M0 VIctory Bogdy NVIDIA Launcher"
-      VALUE "ProductVersion", "2.1.0"
+      VALUE "ProductVersion", "2.2.0"
     END
   END
   BLOCK "VarFileInfo"
