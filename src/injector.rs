@@ -1012,7 +1012,79 @@ pub fn build_switch_plan(cfg: &BoostConfig, hw: &HardwareProfile) -> Vec<(&'stat
         plan.push(("LARP_PERF_OVERLAY", "1".into()));
     }
 
+    // Golden Hour v0.6.8 / Frontier opt-out & RR switches (default ON => unset except RR_RAW=1)
+    if !cfg.gh_rr_raw {
+        plan.push(("LARP_RR_RAW", "0".into()));
+    } else if hw.is_nvidia && cfg.vodka_ray_reconstruction {
+        plan.push(("LARP_RR_RAW", "1".into()));
+    }
+    if !cfg.gh_rr_coat {
+        plan.push(("LARP_RR_COAT", "0".into()));
+    }
+    if !cfg.gh_rt_gi_ultra {
+        plan.push(("LARP_RT_GI_ULTRA", "0".into()));
+    }
+    if !cfg.gh_skip_aim_prefetch {
+        plan.push(("LARP_SKIP_AIM_PREFETCH", "0".into()));
+    }
+    if !cfg.gh_wave_folded {
+        plan.push(("LARP_WAVE_FOLDED", "0".into()));
+    }
+    if !cfg.gh_d16_bias {
+        plan.push(("LARP_D16_BIAS", "0".into()));
+    }
+    if !cfg.gh_record_room {
+        plan.push(("LARP_RECORD_ROOM", "0".into()));
+    }
+    if !cfg.gh_native_menu {
+        plan.push(("LARP_NATIVE_MENU", "0".into()));
+    }
+
     plan
+}
+
+/// Clears stale Golden Hour / Frontier `LARP_*` overrides from the process environment so
+/// toggling switches back to `true` (or switching to Stock Clean) removes leftover `"0"` values.
+pub fn cleanup_golden_hour_env(cfg: &BoostConfig, hw: &HardwareProfile) {
+    if !cfg.inject_enabled {
+        for k in [
+            "LARP_RR_RAW",
+            "LARP_RR_COAT",
+            "LARP_RT_GI_ULTRA",
+            "LARP_SKIP_AIM_PREFETCH",
+            "LARP_WAVE_FOLDED",
+            "LARP_D16_BIAS",
+            "LARP_RECORD_ROOM",
+            "LARP_NATIVE_MENU",
+        ] {
+            remove_env_var(k);
+        }
+        return;
+    }
+    if cfg.gh_rr_raw && !(hw.is_nvidia && cfg.vodka_ray_reconstruction) {
+        remove_env_var("LARP_RR_RAW");
+    }
+    if cfg.gh_rr_coat {
+        remove_env_var("LARP_RR_COAT");
+    }
+    if cfg.gh_rt_gi_ultra {
+        remove_env_var("LARP_RT_GI_ULTRA");
+    }
+    if cfg.gh_skip_aim_prefetch {
+        remove_env_var("LARP_SKIP_AIM_PREFETCH");
+    }
+    if cfg.gh_wave_folded {
+        remove_env_var("LARP_WAVE_FOLDED");
+    }
+    if cfg.gh_d16_bias {
+        remove_env_var("LARP_D16_BIAS");
+    }
+    if cfg.gh_record_room {
+        remove_env_var("LARP_RECORD_ROOM");
+    }
+    if cfg.gh_native_menu {
+        remove_env_var("LARP_NATIVE_MENU");
+    }
 }
 
 /// Stack/loader-lock-safe Phase A env subset parsed directly from `M0Config.ini` without
@@ -1359,6 +1431,9 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     rep.is_larp_host = larp;
 
     if !larp || lmb || !cfg.inject_enabled {
+        if larp && !lmb && !cfg.inject_enabled {
+            cleanup_golden_hour_env(cfg, hw);
+        }
         return;
     }
 
@@ -1600,6 +1675,7 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !cfg.dsp_reverb_bypass {
         remove_env_var("LARP_DSP_REVERB");
     }
+    cleanup_golden_hour_env(cfg, hw);
 
     let mut plan = build_switch_plan(cfg, hw);
     if bogdy {
@@ -3635,6 +3711,25 @@ pub fn sync_options_ini_at(
                 }
                 upsert_ini_key(&mut lines, None, k, &v);
             }
+            if cfg.fps_cap == 0
+                && !matches!(
+                    cfg.active_profile,
+                    crate::config::ActiveProfile::Template(crate::config::SmartPreset::StockClean)
+                )
+            {
+                let has_60_cap = lines.iter().any(|l| {
+                    let t = l.trim();
+                    !t.starts_with(';')
+                        && !t.starts_with('#')
+                        && t.split_once('=').is_some_and(|(k, v)| {
+                            k.trim().eq_ignore_ascii_case("frame_rate")
+                                && v.split([';', '#']).next().unwrap_or("").trim() == "60"
+                        })
+                });
+                if has_60_cap {
+                    upsert_ini_key(&mut lines, None, "frame_rate", "unlimited");
+                }
+            }
         }
     }
 
@@ -4027,7 +4122,44 @@ fn sync_f10_settings_ini_at_impl(
     };
     let is_low_vram = (eff_stream > 0 && eff_stream <= 2000)
         || (hw.vram_mb > 0 && hw.vram_mb < 7_500);
-    let tex_detail = if is_low_vram { "1 level down" } else { "full" };
+    let is_max_fps_preset = !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && (matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(
+                crate::config::SmartPreset::MaxFpsSeriesS
+                    | crate::config::SmartPreset::LowVramSafe
+            )
+        ) || matches!(
+            cfg.f10_picture_target,
+            F10PictureTarget::SeriesS1080NoFg
+                | F10PictureTarget::SeriesS1080Quality2xFg
+                | F10PictureTarget::SeriesS1440NoFg
+                | F10PictureTarget::SeriesS1440Quality2xFg
+        ));
+    let is_perf_or_balanced_preset = !is_max_fps_preset
+        && !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(
+                crate::config::SmartPreset::SeriesXBalanced
+                    | crate::config::SmartPreset::SmartBalanced
+            )
+        );
+    let is_series_x_balanced = !is_max_fps_preset
+        && !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(crate::config::SmartPreset::SeriesXBalanced)
+        );
+
+    let tex_detail = if is_low_vram || is_max_fps_preset {
+        "1 level down"
+    } else {
+        "full"
+    };
     let reflex2_enabled = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
     let reflex = if !hw.is_nvidia || cfg.reflex_mode == ReflexMode::Off {
         "off"
@@ -4062,7 +4194,11 @@ fn sync_f10_settings_ini_at_impl(
     };
 
     let entries: Vec<(&str, &str)> = if let Some(res) = cfg.f10_picture_target.target_resolution() {
-        let up_mode = if cfg.f10_picture_target == F10PictureTarget::SeriesX1440Balanced3xFg {
+        let up_mode = if is_max_fps_preset {
+            "performance"
+        } else if cfg.f10_picture_target == F10PictureTarget::SeriesX1440Balanced3xFg
+            || is_series_x_balanced
+        {
             "balanced"
         } else {
             "quality"
@@ -4189,11 +4325,53 @@ fn sync_f10_settings_ini_at_impl(
     }
     if cfg.ultra_rt_visuals && !for_vodka {
         upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
     } else if cfg.ps5_pro_quality && !for_vodka {
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
         for &(k, v) in PS5_PRO_SETTINGS {
             upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    } else if is_max_fps_preset && !for_vodka {
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "on");
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "1 level down");
+        upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "default");
+        for (k, v) in [
+            ("global_illumination_quality", "low"),
+            ("reflection_quality", "low"),
+            ("bvh_quality", "low"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("volumetrics_quality", "low"),
+        ] {
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    } else if is_perf_or_balanced_preset && !for_vodka {
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "default");
+        upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "default");
+        for &k in [
+            "global_illumination_quality",
+            "reflection_quality",
+            "bvh_quality",
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "volumetrics_quality",
+        ]
+        .iter()
+        {
+            let is_ultra = lines.iter().any(|l| {
+                let t = l.trim();
+                !t.starts_with(';')
+                    && !t.starts_with('#')
+                    && t.split_once('=').is_some_and(|(lk, lv)| {
+                        lk.trim().eq_ignore_ascii_case(k)
+                            && lv.trim().eq_ignore_ascii_case("ultra")
+                    })
+            });
+            if is_ultra {
+                upsert_ini_key(&mut lines, Some("untested"), k, "default");
+            }
         }
     }
     if hw.is_amd_rx_9000() && !for_vodka {
@@ -4881,6 +5059,51 @@ pub fn apply_bogdy_nvidia_switch_plan_adjustments_at(
 /// - When Streamline Shield is ON: routes `frame_generator = fsr` so optional 2x FG works cleanly
 ///   without loading `sl.dlss_g.dll`.
 /// - Never touches `options.ini` or launcher `config.json` (preserves built shader cache identity!).
+/// Parses inline `; Values: ...` comment lines from a Bogdy `settings.ini` so
+/// `sync_bogdy_settings_ini_at` never writes values rejected by the host schema
+/// (for example `upscaler = dlss` or `frame_generator = dlss` on AMD-only Bogdy v3.1.1).
+fn bogdy_ini_inline_allowed_values(lines: &[String], key: &str) -> Option<Vec<String>> {
+    let mut pending_vals: Option<Vec<String>> = None;
+    for raw in lines {
+        let t = raw.trim();
+        if let Some(rest) = t.strip_prefix(';').or_else(|| t.strip_prefix('#')) {
+            let r = rest.trim();
+            if let Some(after) = r
+                .strip_prefix("Values:")
+                .or_else(|| r.strip_prefix("values:"))
+            {
+                let cut_paren = after.split('(').next().unwrap_or(after);
+                let cut_sent = cut_paren.split(". ").next().unwrap_or(cut_paren);
+                let cut_dot = cut_sent.trim_end_matches('.');
+                let vals: Vec<String> = cut_dot
+                    .split(',')
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !vals.is_empty() {
+                    pending_vals = Some(vals);
+                }
+            }
+            continue;
+        }
+        if t.is_empty() || t.starts_with('[') {
+            pending_vals = None;
+            continue;
+        }
+        if let Some((k, _)) = t.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                return pending_vals;
+            }
+            pending_vals = None;
+        }
+    }
+    None
+}
+
+/// Syncs VIctory Bogdy's `<BOGDY_DATA_DIR>\7952987A\settings.ini` with schema-valid settings:
+/// respects inline `; Values:` constraints (e.g. Bogdy v3.1.1 AMD-only `upscaler`/`frame_generator`),
+/// never writes invalid `ray_tracing = on` (normalizing to `full`/`lite`/`off`), and cleanly
+/// downgrades stale `[untested]` ultra keys when switching presets.
 pub fn sync_bogdy_settings_ini_at(
     path: &Path,
     cfg: &BoostConfig,
@@ -4937,19 +5160,78 @@ pub fn sync_bogdy_settings_ini_at(
             });
     let rt_is_off = rt_env_off || rt_launcher_off;
 
+    let allowed_upscaler = bogdy_ini_inline_allowed_values(&lines, "upscaler");
+    let allowed_fg = bogdy_ini_inline_allowed_values(&lines, "frame_generator");
+    let upscaler_allows_dlss = allowed_upscaler
+        .as_ref()
+        .is_none_or(|vals| vals.iter().any(|v| v == "dlss"));
+    let fg_allows_dlss = allowed_fg
+        .as_ref()
+        .is_none_or(|vals| vals.iter().any(|v| v == "dlss"));
+
+    // Sanitize any legacy invalid `ray_tracing = on` (Bogdy v3.1.1 only accepts default, off, lite, full).
+    for line in &mut lines {
+        let t = line.trim();
+        if !t.starts_with(';')
+            && !t.starts_with('#')
+            && let Some((k, v)) = t.split_once('=')
+            && k.trim().eq_ignore_ascii_case("ray_tracing")
+            && v.split([';', '#'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("on")
+        {
+            *line = "ray_tracing = full".to_owned();
+        }
+    }
+
     if hw.is_nvidia {
-        let up = match cfg.upscaler_choice.env_val() {
+        let raw_up = match cfg.upscaler_choice.env_val() {
             Some(v) => v,
             None => "dlss",
         };
+        let up = if raw_up == "dlss" && !upscaler_allows_dlss {
+            if allowed_upscaler
+                .as_ref()
+                .is_some_and(|vals| vals.iter().any(|v| v == "fsr"))
+            {
+                "fsr"
+            } else {
+                "default"
+            }
+        } else if let Some(ref vals) = allowed_upscaler
+            && !vals.iter().any(|v| v.eq_ignore_ascii_case(raw_up))
+        {
+            if vals.iter().any(|v| v == "fsr") {
+                "fsr"
+            } else {
+                "default"
+            }
+        } else {
+            raw_up
+        };
         upsert_ini_key(&mut lines, Some("picture"), "upscaler", up);
-        let preset = cfg.dlss_preset.env_val_opt().unwrap_or("M").to_ascii_uppercase();
-        upsert_ini_key(&mut lines, Some("picture"), "dlss_preset", &preset);
+        if upscaler_allows_dlss {
+            let preset = cfg.dlss_preset.env_val_opt().unwrap_or("M").to_ascii_uppercase();
+            upsert_ini_key(&mut lines, Some("picture"), "dlss_preset", &preset);
+        }
 
-        let fg_backend = if shield_on {
+        let raw_fg = if shield_on || !fg_allows_dlss {
             "fsr"
         } else {
             cfg.frame_generator_choice.env_val().unwrap_or("dlss")
+        };
+        let fg_backend = if let Some(ref vals) = allowed_fg
+            && !vals.iter().any(|v| v.eq_ignore_ascii_case(raw_fg))
+        {
+            if vals.iter().any(|v| v == "fsr") {
+                "fsr"
+            } else {
+                "default"
+            }
+        } else {
+            raw_fg
         };
         upsert_ini_key(&mut lines, Some("picture"), "frame_generator", fg_backend);
 
@@ -4980,13 +5262,46 @@ pub fn sync_bogdy_settings_ini_at(
     let ultra_fg_cap_2x =
         cfg.ultra_rt_visuals && hw.is_nvidia && hw.vram_mb > 0 && hw.vram_mb <= 18_432;
 
+    let bogdy_max_fps = !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && (matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(
+                crate::config::SmartPreset::MaxFpsSeriesS
+                    | crate::config::SmartPreset::LowVramSafe
+            )
+        ) || matches!(
+            cfg.f10_picture_target,
+            F10PictureTarget::SeriesS1080NoFg
+                | F10PictureTarget::SeriesS1080Quality2xFg
+                | F10PictureTarget::SeriesS1440NoFg
+                | F10PictureTarget::SeriesS1440Quality2xFg
+        ));
+    let bogdy_series_x_balanced = !bogdy_max_fps
+        && !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(crate::config::SmartPreset::SeriesXBalanced)
+        );
+    let bogdy_balanced = !bogdy_max_fps
+        && !bogdy_series_x_balanced
+        && !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(crate::config::SmartPreset::SmartBalanced)
+        );
+
     if cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent {
-        let up_mode = match cfg.f10_picture_target {
-            F10PictureTarget::SeriesX1440Balanced3xFg => "balanced",
-            F10PictureTarget::SeriesS1080NoFg | F10PictureTarget::SeriesS1080Quality2xFg => {
-                "performance"
-            }
-            _ => "quality",
+        let up_mode = if bogdy_max_fps {
+            "performance"
+        } else if cfg.f10_picture_target == F10PictureTarget::SeriesX1440Balanced3xFg
+            || bogdy_series_x_balanced
+        {
+            "balanced"
+        } else {
+            "quality"
         };
         upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", up_mode);
         let fg_val = if dlss5_fg_excludes
@@ -5069,6 +5384,7 @@ pub fn sync_bogdy_settings_ini_at(
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
         upsert_ini_key(&mut lines, Some("picture"), "depth_of_field", "off");
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "off");
 
         for (k, v) in [
             ("global_illumination_quality", "ultra"),
@@ -5118,6 +5434,72 @@ pub fn sync_bogdy_settings_ini_at(
                 continue;
             }
             upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    } else if bogdy_max_fps {
+        upsert_ini_key(&mut lines, Some("picture"), "picture_mode", "series-s");
+        upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", "performance");
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "on");
+        upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "1 level down");
+        for (k, v) in [
+            ("global_illumination_quality", "low"),
+            ("reflection_quality", "low"),
+            ("lighting_quality", "low"),
+            ("bvh_quality", "low"),
+            ("rt_directional_shadows", "off"),
+            ("rt_local_shadows", "off"),
+            ("rt_dynamic_shadows", "off"),
+            ("directional_shadow_quality", "low"),
+            ("local_shadow_quality", "low"),
+            ("shadow_soft_shadows", "off"),
+            ("volumetrics_quality", "low"),
+            ("subsurface_scatter_quality", "low"),
+            ("pom_quality", "low"),
+            ("water_quality", "low"),
+            ("mirror_quality", "low"),
+            ("texture_streaming_quality", "low"),
+            ("ped_max_texture_quality", "medium"),
+            ("weapon_max_texture_quality", "low"),
+            ("max_tex_upgrades_per_frame", "4"),
+            ("lod_scale", "0.75"),
+            ("grass_lod", "0.5"),
+            ("manual_mip_bias", "0"),
+        ] {
+            upsert_ini_key(&mut lines, Some("untested"), k, v);
+        }
+    } else if bogdy_series_x_balanced || bogdy_balanced {
+        upsert_ini_key(&mut lines, Some("picture"), "picture_mode", "series-x");
+        upsert_ini_key(
+            &mut lines,
+            Some("picture"),
+            "upscaler_mode",
+            if bogdy_series_x_balanced { "balanced" } else { "quality" },
+        );
+        upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "default");
+        for k in [
+            "global_illumination_quality",
+            "reflection_quality",
+            "lighting_quality",
+            "bvh_quality",
+            "rt_directional_shadows",
+            "rt_local_shadows",
+            "rt_dynamic_shadows",
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "shadow_soft_shadows",
+            "volumetrics_quality",
+            "subsurface_scatter_quality",
+            "pom_quality",
+            "water_quality",
+            "mirror_quality",
+            "texture_streaming_quality",
+            "ped_max_texture_quality",
+            "weapon_max_texture_quality",
+            "max_tex_upgrades_per_frame",
+            "lod_scale",
+            "grass_lod",
+            "manual_mip_bias",
+        ] {
+            upsert_ini_key(&mut lines, Some("untested"), k, "default");
         }
     }
     if hw.is_amd_rx_9000() && !rt_is_off {
@@ -5233,8 +5615,37 @@ pub fn sync_vodka_settings_ini_at(
     use crate::config::VodkaSyncMask;
 
     let mask = cfg.vodka_sync_mask;
+    let is_tuned_active_preset = matches!(
+        cfg.active_profile,
+        crate::config::ActiveProfile::Template(p)
+            if p != crate::config::SmartPreset::SmartBalanced
+                && p != crate::config::SmartPreset::StockClean
+    );
     let full_sync = cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent
+        || is_tuned_active_preset
         || mask.contains(VodkaSyncMask::ALL);
+    let vodka_max_fps = !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && (matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(
+                crate::config::SmartPreset::MaxFpsSeriesS
+                    | crate::config::SmartPreset::LowVramSafe
+            )
+        ) || matches!(
+            cfg.f10_picture_target,
+            F10PictureTarget::SeriesS1080NoFg
+                | F10PictureTarget::SeriesS1080Quality2xFg
+                | F10PictureTarget::SeriesS1440NoFg
+                | F10PictureTarget::SeriesS1440Quality2xFg
+        ));
+    let vodka_series_x_balanced = !vodka_max_fps
+        && !cfg.ultra_rt_visuals
+        && !cfg.ps5_pro_quality
+        && matches!(
+            cfg.active_profile,
+            crate::config::ActiveProfile::Template(crate::config::SmartPreset::SeriesXBalanced)
+        );
     let reflex2_on = hw.supports_reflex2() && cfg.reflex_mode == ReflexMode::Reflex2FrameWarp;
     let dlss5_fg_excludes_larp = cfg.dlss5_enabled && cfg.dlss5_fg_mult >= 2;
     let dlss5_vram_guard = cfg.dlss5_enabled && (hw.vram_mb == 0 || hw.vram_mb <= 18_432);
@@ -5456,6 +5867,9 @@ pub fn sync_vodka_settings_ini_at(
         if cfg.ultra_rt_visuals {
             upsert_ini_key(&mut lines, Some("picture"), "global_illumination_quality", "ultra");
             upsert_ini_key(&mut lines, Some("picture"), "reflection_quality", "ultra");
+            upsert_ini_key(&mut lines, Some("picture"), "bvh_quality", "ultra");
+            upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "off");
+            upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", "quality");
             if hw.is_nvidia {
                 upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
             }
@@ -5465,6 +5879,75 @@ pub fn sync_vodka_settings_ini_at(
             for &(k, v) in PS5_PRO_SETTINGS {
                 upsert_ini_key(&mut lines, Some("untested"), k, v);
             }
+        } else if vodka_max_fps {
+            for (k, v) in [
+                ("global_illumination_quality", "low"),
+                ("reflection_quality", "low"),
+                ("bvh_quality", "low"),
+                ("mirror_quality", "low"),
+                ("directional_shadow_quality", "low"),
+                ("local_shadow_quality", "low"),
+                ("volumetrics_quality", "low"),
+                ("texture_detail", "1 level down"),
+                ("vrs_enabled", "on"),
+                ("upscaler_mode", "performance"),
+                ("ray_reconstruction", "off"),
+            ] {
+                upsert_ini_key(&mut lines, Some("picture"), k, v);
+            }
+            let ds = if cfg.vodka_draw_scale_pct < 96 {
+                vodka_draw_scale_ini_val(cfg.vodka_draw_scale_pct)
+            } else {
+                "70%"
+            };
+            let cd = if cfg.vodka_crowd_density_pct < 93 {
+                vodka_density_ini_val(cfg.vodka_crowd_density_pct)
+            } else {
+                "75%"
+            };
+            let td = if cfg.vodka_traffic_density_pct < 93 {
+                vodka_density_ini_val(cfg.vodka_traffic_density_pct)
+            } else {
+                "75%"
+            };
+            upsert_ini_key(&mut lines, Some("picture"), "draw_scale", ds);
+            upsert_ini_key(&mut lines, Some("picture"), "crowd_density", cd);
+            upsert_ini_key(&mut lines, Some("picture"), "traffic_density", td);
+        } else if vodka_series_x_balanced
+            || matches!(
+                cfg.active_profile,
+                crate::config::ActiveProfile::Template(crate::config::SmartPreset::SmartBalanced)
+            )
+        {
+            for k in [
+                "global_illumination_quality",
+                "reflection_quality",
+                "bvh_quality",
+                "mirror_quality",
+                "directional_shadow_quality",
+                "local_shadow_quality",
+                "volumetrics_quality",
+            ] {
+                let is_ultra = lines.iter().any(|l| {
+                    let t = l.trim();
+                    !t.starts_with(';')
+                        && !t.starts_with('#')
+                        && t.split_once('=').is_some_and(|(lk, lv)| {
+                            lk.trim().eq_ignore_ascii_case(k)
+                                && lv.trim().eq_ignore_ascii_case("ultra")
+                        })
+                });
+                if is_ultra {
+                    upsert_ini_key(&mut lines, Some("picture"), k, "default");
+                }
+            }
+            upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "default");
+            upsert_ini_key(
+                &mut lines,
+                Some("picture"),
+                "upscaler_mode",
+                if vodka_series_x_balanced { "balanced" } else { "quality" },
+            );
         }
         if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
             upsert_ini_key(&mut lines, Some("untested"), "rt_local_shadows", "low");
@@ -5824,7 +6307,14 @@ pub fn patch_vodka_launcher_config_at(
     let mut changed = 0usize;
 
     let mask = cfg.vodka_sync_mask;
+    let is_tuned_active_preset = matches!(
+        cfg.active_profile,
+        crate::config::ActiveProfile::Template(p)
+            if p != crate::config::SmartPreset::SmartBalanced
+                && p != crate::config::SmartPreset::StockClean
+    );
     let full_sync = cfg.f10_picture_target != F10PictureTarget::KeepUserCurrent
+        || is_tuned_active_preset
         || mask.contains(VodkaSyncMask::ALL);
     let sync_budgets = full_sync || mask.contains(VodkaSyncMask::LAUNCHER_BUDGETS);
     let sync_dlss_preset = full_sync || mask.contains(VodkaSyncMask::LAUNCHER_DLSS_PRESET);
@@ -9876,6 +10366,203 @@ fur_display_quality = high
         assert!(
             patched_40.contains("\"useMfgUnlocker\": false"),
             "RTX 40 + openNR must keep useMfgUnlocker=false:\n{patched_40}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_visuals_to_max_fps_resets_ultra_keys_on_all_ports() {
+        let dir = std::env::temp_dir().join(format!("m0_round5_downgrade_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 4080".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2704,
+            vram_mb: 16_384,
+        });
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+
+        // --- 1. Larp / Golden Hour settings.ini ---
+        let larp_ini = dir.join("larp_settings.ini");
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        sync_f10_settings_ini_at(&larp_ini, &cfg, &hw).unwrap();
+        let larp_hi = std::fs::read_to_string(&larp_ini).unwrap();
+        assert!(larp_hi.contains("upscaler_mode = quality"), "{larp_hi}");
+        assert!(larp_hi.contains("vrs_enabled = off"), "{larp_hi}");
+        assert!(larp_hi.contains("texture_detail = full"), "{larp_hi}");
+
+        cfg.apply_preset(SmartPreset::MaxFpsSeriesS, &hw);
+        sync_f10_settings_ini_at(&larp_ini, &cfg, &hw).unwrap();
+        let larp_lo = std::fs::read_to_string(&larp_ini).unwrap();
+        for expected in [
+            "upscaler_mode = performance",
+            "vrs_enabled = on",
+            "texture_detail = 1 level down",
+            "texture_level_bias = default",
+            "global_illumination_quality = low",
+            "reflection_quality = low",
+            "bvh_quality = low",
+            "directional_shadow_quality = low",
+            "local_shadow_quality = low",
+            "volumetrics_quality = low",
+        ] {
+            assert!(larp_lo.contains(expected), "Larp missing `{expected}`:\n{larp_lo}");
+        }
+
+        // --- 2. VODKA flat settings.ini ---
+        let vodka_ini = dir.join("vodka_settings.ini");
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        sync_vodka_settings_ini_at(&vodka_ini, &cfg, &hw).unwrap();
+        let vodka_hi = std::fs::read_to_string(&vodka_ini).unwrap();
+        assert!(vodka_hi.contains("global_illumination_quality = ultra"), "{vodka_hi}");
+        assert!(vodka_hi.contains("reflection_quality = ultra"), "{vodka_hi}");
+        assert!(vodka_hi.contains("bvh_quality = ultra"), "{vodka_hi}");
+
+        cfg.apply_preset(SmartPreset::MaxFpsSeriesS, &hw);
+        sync_vodka_settings_ini_at(&vodka_ini, &cfg, &hw).unwrap();
+        let vodka_lo = std::fs::read_to_string(&vodka_ini).unwrap();
+        for expected in [
+            "global_illumination_quality = low",
+            "reflection_quality = low",
+            "bvh_quality = low",
+            "mirror_quality = low",
+            "directional_shadow_quality = low",
+            "local_shadow_quality = low",
+            "volumetrics_quality = low",
+            "texture_detail = 1 level down",
+            "vrs_enabled = on",
+            "upscaler_mode = performance",
+            "ray_reconstruction = off",
+            "draw_scale = 70%",
+            "crowd_density = 75%",
+            "traffic_density = 75%",
+        ] {
+            assert!(vodka_lo.contains(expected), "VODKA missing `{expected}`:\n{vodka_lo}");
+        }
+        assert!(!vodka_lo.contains("= ultra"), "VODKA left stale ultra:\n{vodka_lo}");
+
+        // --- 3. Bogdy settings.ini ---
+        let bogdy_ini = dir.join("bogdy_settings.ini");
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        sync_bogdy_settings_ini_at(&bogdy_ini, &cfg, &hw).unwrap();
+        let bogdy_hi = std::fs::read_to_string(&bogdy_ini).unwrap();
+        assert!(bogdy_hi.contains("global_illumination_quality = ultra"), "{bogdy_hi}");
+        assert!(bogdy_hi.contains("lod_scale = 1.5"), "{bogdy_hi}");
+
+        cfg.apply_preset(SmartPreset::MaxFpsSeriesS, &hw);
+        sync_bogdy_settings_ini_at(&bogdy_ini, &cfg, &hw).unwrap();
+        let bogdy_lo = std::fs::read_to_string(&bogdy_ini).unwrap();
+        for expected in [
+            "picture_mode = series-s",
+            "upscaler_mode = performance",
+            "vrs_enabled = on",
+            "texture_detail = 1 level down",
+            "global_illumination_quality = low",
+            "reflection_quality = low",
+            "lighting_quality = low",
+            "bvh_quality = low",
+            "rt_directional_shadows = off",
+            "rt_local_shadows = off",
+            "rt_dynamic_shadows = off",
+            "directional_shadow_quality = low",
+            "local_shadow_quality = low",
+            "shadow_soft_shadows = off",
+            "volumetrics_quality = low",
+            "subsurface_scatter_quality = low",
+            "pom_quality = low",
+            "water_quality = low",
+            "mirror_quality = low",
+            "texture_streaming_quality = low",
+            "ped_max_texture_quality = medium",
+            "weapon_max_texture_quality = low",
+            "max_tex_upgrades_per_frame = 4",
+            "lod_scale = 0.75",
+            "grass_lod = 0.5",
+            "manual_mip_bias = 0",
+        ] {
+            assert!(bogdy_lo.contains(expected), "Bogdy missing `{expected}`:\n{bogdy_lo}");
+        }
+        assert!(!bogdy_lo.contains("= ultra"), "Bogdy left stale ultra:\n{bogdy_lo}");
+
+        // --- 4. SeriesXBalanced resets stale ultra keys back to default ---
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        sync_bogdy_settings_ini_at(&bogdy_ini, &cfg, &hw).unwrap();
+        cfg.apply_preset(SmartPreset::SeriesXBalanced, &hw);
+        sync_bogdy_settings_ini_at(&bogdy_ini, &cfg, &hw).unwrap();
+        let bogdy_bal = std::fs::read_to_string(&bogdy_ini).unwrap();
+        assert!(bogdy_bal.contains("picture_mode = series-x"), "{bogdy_bal}");
+        assert!(bogdy_bal.contains("upscaler_mode = balanced"), "{bogdy_bal}");
+        assert!(bogdy_bal.contains("global_illumination_quality = default"), "{bogdy_bal}");
+        assert!(bogdy_bal.contains("lod_scale = default"), "{bogdy_bal}");
+        assert!(!bogdy_bal.contains("= ultra"), "Bogdy SeriesXBalanced left stale ultra:\n{bogdy_bal}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bogdy_v311_schema_rejects_dlss_and_normalizes_ray_tracing_on() {
+        let dir = std::env::temp_dir().join(format!("m0_bogdy_v311_schema_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut hw = HardwareProfile {
+            logical_cpus: 16,
+            total_ram_mb: 32_768,
+            display_w: 2560,
+            display_h: 1440,
+            display_hz: 144,
+            ..HardwareProfile::default()
+        };
+        hw.update_gpu_full(crate::config::DxgiGpuInfo {
+            name: "NVIDIA GeForce RTX 5060 Ti".into(),
+            vendor_id: 0x10DE,
+            device_id: 0x2D04,
+            vram_mb: 16_311,
+        });
+
+        // Simulate Bogdy v3.1.1 AMD-only settings.ini with inline `; Values:` comments + stale invalid `ray_tracing = on`.
+        let bogdy_v311 = dir.join("settings.ini");
+        std::fs::write(
+            &bogdy_v311,
+            "[picture]\n\
+             ; Values: default, off, fsr. Takes effect at once.\n\
+             upscaler = fsr\n\
+             ; Values: default, fsr, xess, bogdy (experimental: 3x/4x).\n\
+             frame_generator = fsr\n\
+             [untested]\n\
+             [controls]\n\
+             ray_tracing = on\n",
+        )
+        .unwrap();
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        sync_bogdy_settings_ini_at(&bogdy_v311, &cfg, &hw).unwrap();
+
+        let out = std::fs::read_to_string(&bogdy_v311).unwrap();
+        assert!(
+            out.contains("upscaler = fsr") && !out.contains("upscaler = dlss"),
+            "Bogdy v3.1.1 must NOT write rejected `upscaler = dlss`:\n{out}"
+        );
+        assert!(
+            out.contains("frame_generator = fsr") && !out.contains("frame_generator = dlss"),
+            "Bogdy v3.1.1 must NOT write rejected `frame_generator = dlss`:\n{out}"
+        );
+        assert!(
+            out.contains("ray_tracing = full") && !out.contains("ray_tracing = on"),
+            "Bogdy v3.1.1 must normalize invalid `ray_tracing = on` to `ray_tracing = full`:\n{out}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -20,6 +20,7 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let profile = env::var("PROFILE").unwrap_or_else(|_| "debug".into());
 
+    println!("cargo:rerun-if-changed=m0_universal.rc");
     println!("cargo:rerun-if-changed=m0_setup.rc");
     println!("cargo:rerun-if-changed=m0_vodka.rc");
     println!("cargo:rerun-if-changed=m0_bogdy.rc");
@@ -73,6 +74,7 @@ fn main() {
     if target_os == "windows" && target_env == "msvc" {
         let rc_exe = find_rc_exe().unwrap_or_else(|| PathBuf::from("rc.exe"));
         for (bin_name, rc_file, res_file) in [
+            ("M0-Universal-Launcher", "m0_universal.rc", "m0_universal.res"),
             ("M0-Mod-Menu-Larp", "m0_setup.rc", "m0_setup.res"),
             ("M0-Vodka-Booster", "m0_vodka.rc", "m0_vodka.res"),
             ("VIctory-Bogdy-nvidia-Launcher", "m0_bogdy.rc", "m0_bogdy.res"),

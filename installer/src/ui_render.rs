@@ -19,6 +19,9 @@ use crate::ui_state::{
 const M0_LOGO_RAW: &[u8] = include_bytes!("../../assets/m0_logo_128x68.bin");
 const M0_LOGO_SRC_W: usize = 128;
 const M0_LOGO_SRC_H: usize = 68;
+const DISCORD_LOGO_RAW: &[u8] = include_bytes!("../assets/discord_logo_48.bin");
+const BMAC_LOGO_RAW: &[u8] = include_bytes!("../assets/bmac_logo_48.bin");
+const BRAND_ICON_SRC: usize = 48;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Returns the native Win32 `EDIT` background well color matching `theme`.
@@ -200,29 +203,29 @@ impl ThemePalette {
     }
 }
 
-fn resample_badge(dw: usize, dh: usize) -> Vec<u32> {
-    let src: Vec<u32> = M0_LOGO_RAW
+fn resample_rgba_buf(raw: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u32> {
+    let src: Vec<u32> = raw
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    if dw == M0_LOGO_SRC_W && dh == M0_LOGO_SRC_H {
+    if dw == sw && dh == sh {
         return src;
     }
     let mut out = vec![0u32; dw * dh];
     for dy in 0..dh {
-        let fy = (dy as f32 + 0.5) * (M0_LOGO_SRC_H as f32 / dh as f32) - 0.5;
-        let y0 = (fy.floor() as isize).clamp(0, M0_LOGO_SRC_H as isize - 1) as usize;
-        let y1 = (y0 + 1).min(M0_LOGO_SRC_H - 1);
+        let fy = (dy as f32 + 0.5) * (sh as f32 / dh as f32) - 0.5;
+        let y0 = (fy.floor() as isize).clamp(0, sh as isize - 1) as usize;
+        let y1 = (y0 + 1).min(sh - 1);
         let ty = (fy - y0 as f32).clamp(0.0, 1.0);
         for dx in 0..dw {
-            let fx = (dx as f32 + 0.5) * (M0_LOGO_SRC_W as f32 / dw as f32) - 0.5;
-            let x0 = (fx.floor() as isize).clamp(0, M0_LOGO_SRC_W as isize - 1) as usize;
-            let x1 = (x0 + 1).min(M0_LOGO_SRC_W - 1);
+            let fx = (dx as f32 + 0.5) * (sw as f32 / dw as f32) - 0.5;
+            let x0 = (fx.floor() as isize).clamp(0, sw as isize - 1) as usize;
+            let x1 = (x0 + 1).min(sw - 1);
             let tx = (fx - x0 as f32).clamp(0.0, 1.0);
-            let p00 = src[y0 * M0_LOGO_SRC_W + x0];
-            let p10 = src[y0 * M0_LOGO_SRC_W + x1];
-            let p01 = src[y1 * M0_LOGO_SRC_W + x0];
-            let p11 = src[y1 * M0_LOGO_SRC_W + x1];
+            let p00 = src[y0 * sw + x0];
+            let p10 = src[y0 * sw + x1];
+            let p01 = src[y1 * sw + x0];
+            let p11 = src[y1 * sw + x1];
             let bilerp = |shift: u32| -> u32 {
                 let c00 = ((p00 >> shift) & 0xFF) as f32;
                 let c10 = ((p10 >> shift) & 0xFF) as f32;
@@ -239,6 +242,10 @@ fn resample_badge(dw: usize, dh: usize) -> Vec<u32> {
     out
 }
 
+fn resample_badge(dw: usize, dh: usize) -> Vec<u32> {
+    resample_rgba_buf(M0_LOGO_RAW, M0_LOGO_SRC_W, M0_LOGO_SRC_H, dw, dh)
+}
+
 fn m0_logo_pixels_sidebar() -> &'static [u32] {
     static PIXELS: OnceLock<Vec<u32>> = OnceLock::new();
     PIXELS.get_or_init(|| resample_badge(88, 46))
@@ -250,7 +257,7 @@ fn m0_logo_pixels_watermark() -> &'static [u32] {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum FontRole {
+pub(crate) enum FontRole {
     Title,
     UiBold,
     UiMed,
@@ -513,7 +520,22 @@ impl LauncherRenderer {
         }
     }
 
+    pub fn ensure_size(&mut self, w: usize, h: usize) {
+        if self.w != w || self.h != h {
+            self.w = w;
+            self.h = h;
+            self.pixels.resize(w * h, 0);
+        }
+    }
+
     pub fn render(&mut self, state: &mut LauncherState, draw_path_text: bool) {
+        if state.is_universal() {
+            let (uw, uh) = state.window_size();
+            self.ensure_size(uw as usize, uh as usize);
+            crate::universal_ui::render_universal(self, state, draw_path_text);
+            return;
+        }
+        self.ensure_size(BASE_W as usize, BASE_H as usize);
         state.hit_rects.clear();
         let pal = ThemePalette::for_theme(state.theme);
 
@@ -834,7 +856,9 @@ impl LauncherRenderer {
             AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA", tr(lang, "BOGDY NVIDIA")),
             AppEdition::LarpMoreBetter => ("M0 LMB", "LAUNCHER", tr(lang, "LMB v0.8.1")),
             AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY", tr(lang, "ALL PC PORTS")),
-            AppEdition::LarpSetup => ("M0 MOD", "MENU", tr(lang, "LARP EDITION")),
+            AppEdition::LarpSetup | AppEdition::Universal => {
+                ("M0 MOD", "MENU", tr(lang, "LARP EDITION"))
+            }
         };
         let w1 = self.measure(FontRole::Title, 15, line1);
         self.draw_text(
@@ -1474,7 +1498,7 @@ impl LauncherRenderer {
             AppEdition::VictoryBogdyNvidia => "M0 BOGDY NVIDIA",
             AppEdition::LarpMoreBetter => "M0 LMB LAUNCHER",
             AppEdition::TrainerOnly => "M0 TRAINER ONLY",
-            AppEdition::LarpSetup => "M0 MOD MENU",
+            AppEdition::LarpSetup | AppEdition::Universal => "M0 MOD MENU",
         };
         if pal.is_cyber_violet {
             self.draw_text(
@@ -1497,7 +1521,7 @@ impl LauncherRenderer {
                 AppEdition::VictoryBogdyNvidia => ("M0 BOGDY", "NVIDIA"),
                 AppEdition::LarpMoreBetter => ("M0 LMB", "LAUNCHER"),
                 AppEdition::TrainerOnly => ("M0 TRAINER", "ONLY"),
-                AppEdition::LarpSetup => ("M0 MOD", "MENU"),
+                AppEdition::LarpSetup | AppEdition::Universal => ("M0 MOD", "MENU"),
             };
             self.draw_text(cx, 58, cx + 380, FontRole::Title, 25, h_top, pal.text_primary);
             self.draw_text(cx + 1, 82, cx + 380, FontRole::Title, 25, h_bot, Rgba::new(168, 102, 255, 255));
@@ -2024,11 +2048,16 @@ impl LauncherRenderer {
         );
 
         if draw_path_text {
+            let bogdy_placeholder = if state.bogdy_version.is_empty() {
+                "D:\\VIctoryBogdy\\v3.1.1".to_owned()
+            } else {
+                format!("D:\\VIctoryBogdy\\{}", state.bogdy_version)
+            };
             let shown = if state.larp_path_text.is_empty() {
                 if state.is_lmb() {
                     "D:\\GTA VI v1.0.2.1\\LarpMoreBetter"
                 } else if state.is_bogdy() {
-                    "D:\\VIctoryBogdy\\v2.5.0"
+                    bogdy_placeholder.as_str()
                 } else if state.is_vodka() {
                     "D:\\Games\\GTA VI\\vodka-win64"
                 } else {
@@ -4998,6 +5027,65 @@ impl LauncherRenderer {
         );
     }
 
+    pub(crate) fn draw_m0_logo_scaled(&mut self, x: i32, y: i32, dst_w: usize, dst_h: usize) {
+        if dst_w == 0 || dst_h == 0 {
+            return;
+        }
+        if dst_w == 56 && dst_h == 30 {
+            static PIXELS_56X30: OnceLock<Vec<u32>> = OnceLock::new();
+            let px = PIXELS_56X30.get_or_init(|| resample_badge(56, 30));
+            self.blit_premul(x, y, 56, 30, px);
+        } else if dst_w == M0_LOGO_SRC_W && dst_h == M0_LOGO_SRC_H {
+            self.blit_premul(x, y, dst_w, dst_h, m0_logo_pixels_watermark());
+        } else {
+            let px = resample_badge(dst_w, dst_h);
+            self.blit_premul(x, y, dst_w, dst_h, &px);
+        }
+    }
+
+    pub(crate) fn draw_m0_logo_watermark(&mut self, x: i32, y: i32, alpha: f32) {
+        self.blit_premul_alpha(
+            x,
+            y,
+            M0_LOGO_SRC_W,
+            M0_LOGO_SRC_H,
+            m0_logo_pixels_watermark(),
+            alpha,
+        );
+    }
+
+    pub(crate) fn draw_discord_logo_scaled(&mut self, x: i32, y: i32, size: usize) {
+        if size == 0 {
+            return;
+        }
+        if size == 24 {
+            static DC_24: OnceLock<Vec<u32>> = OnceLock::new();
+            let px = DC_24.get_or_init(|| {
+                resample_rgba_buf(DISCORD_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, 24, 24)
+            });
+            self.blit_premul(x, y, 24, 24, px);
+        } else {
+            let px = resample_rgba_buf(DISCORD_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, size, size);
+            self.blit_premul(x, y, size, size, &px);
+        }
+    }
+
+    pub(crate) fn draw_bmac_logo_scaled(&mut self, x: i32, y: i32, size: usize) {
+        if size == 0 {
+            return;
+        }
+        if size == 26 {
+            static BMAC_26: OnceLock<Vec<u32>> = OnceLock::new();
+            let px = BMAC_26.get_or_init(|| {
+                resample_rgba_buf(BMAC_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, 26, 26)
+            });
+            self.blit_premul(x, y, 26, 26, px);
+        } else {
+            let px = resample_rgba_buf(BMAC_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, size, size);
+            self.blit_premul(x, y, size, size, &px);
+        }
+    }
+
     fn blit_premul(&mut self, dx: i32, dy: i32, iw: usize, ih: usize, src: &[u32]) {
         for sy in 0..ih {
             let py = dy + sy as i32;
@@ -5072,7 +5160,7 @@ impl LauncherRenderer {
         }
     }
 
-    fn measure(&mut self, role: FontRole, px: i32, text: &str) -> i32 {
+    pub(crate) fn measure(&mut self, role: FontRole, px: i32, text: &str) -> i32 {
         #[cfg(windows)]
         {
             if let Some(ref mut tc) = self.text {
@@ -5082,7 +5170,7 @@ impl LauncherRenderer {
         (text.len() as i32) * (px / 2).max(6)
     }
 
-    fn draw_text_right(
+    pub(crate) fn draw_text_right(
         &mut self,
         right_x: i32,
         y: i32,
@@ -5097,7 +5185,7 @@ impl LauncherRenderer {
         self.draw_text(x, y, right_x + 4, role, px, text, color);
     }
 
-    fn draw_text_ellipsis(
+    pub(crate) fn draw_text_ellipsis(
         &mut self,
         x: i32,
         y: i32,
@@ -5133,7 +5221,7 @@ impl LauncherRenderer {
         self.draw_text(x, y, max_x, role, px, &clipped, color);
     }
 
-    fn draw_text(
+    pub(crate) fn draw_text(
         &mut self,
         x: i32,
         y: i32,
@@ -5520,6 +5608,301 @@ fn draw_icon_clock(c: &mut CanvasBuf<'_>, cx: i32, cy: i32, col: Rgba) {
     }
     draw_line_aa(c, cx as f32, cy as f32, cx as f32, (cy - 3) as f32, 0.75, col);
     draw_line_aa(c, cx as f32, cy as f32, (cx + 3) as f32, (cy + 1) as f32, 0.75, col);
+}
+
+/// Anti-aliased filled ellipse helper for crisp vector logo silhouettes.
+fn fill_ellipse_aa(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, rx: f32, ry: f32, col: Rgba) {
+    if col.a == 0 || rx <= 0.1 || ry <= 0.1 {
+        return;
+    }
+    let x0 = (cx - rx - 1.5).floor() as i32;
+    let x1 = (cx + rx + 1.5).ceil() as i32;
+    let y0 = (cy - ry - 1.5).floor() as i32;
+    let y1 = (cy + ry + 1.5).ceil() as i32;
+    let edge_px = rx.min(ry).max(1.0);
+    for py in y0..=y1 {
+        let dy = (py as f32 - cy) / ry;
+        for px in x0..=x1 {
+            let dx = (px as f32 - cx) / rx;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let cov = ((1.0 - dist) * edge_px + 0.5).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                let a = ((cov * f32::from(col.a)).round() as i32).clamp(0, 255) as u8;
+                if a > 0 {
+                    blend_px(c, px, py, Rgba::new(col.r, col.g, col.b, a));
+                }
+            }
+        }
+    }
+}
+
+/// Anti-aliased stroked ring/ellipse helper for crisp vector icons.
+fn stroke_ellipse_aa(
+    c: &mut CanvasBuf<'_>,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    thickness: f32,
+    col: Rgba,
+) {
+    if col.a == 0 || rx <= 0.2 || ry <= 0.2 {
+        return;
+    }
+    let half = (thickness * 0.5).max(0.45);
+    let x0 = (cx - rx - half - 1.5).floor() as i32;
+    let x1 = (cx + rx + half + 1.5).ceil() as i32;
+    let y0 = (cy - ry - half - 1.5).floor() as i32;
+    let y1 = (cy + ry + half + 1.5).ceil() as i32;
+    let scale = rx.min(ry).max(1.0);
+    for py in y0..=y1 {
+        let dy = (py as f32 - cy) / ry;
+        for px in x0..=x1 {
+            let dx = (px as f32 - cx) / rx;
+            let r = (dx * dx + dy * dy).sqrt();
+            let px_dist = (r - 1.0).abs() * scale;
+            let cov = (half + 0.55 - px_dist).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                let a = ((cov * f32::from(col.a)).round() as i32).clamp(0, 255) as u8;
+                if a > 0 {
+                    blend_px(c, px, py, Rgba::new(col.r, col.g, col.b, a));
+                }
+            }
+        }
+    }
+}
+
+/// Proper Discord Clyde gamepad-mascot vector logo centered at `(cx, cy)` (~20x16 footprint).
+#[allow(dead_code)]
+pub(crate) fn draw_uni_logo_discord(
+    c: &mut CanvasBuf<'_>,
+    cx: f32,
+    cy: f32,
+    col: Rgba,
+    eye_bg: Rgba,
+) {
+    // Upper-left & upper-right rounded shoulder arcs / antenna bumps
+    fill_ellipse_aa(c, cx - 5.2, cy - 4.3, 3.3, 2.3, col);
+    fill_ellipse_aa(c, cx + 5.2, cy - 4.3, 3.3, 2.3, col);
+    // Main Clyde head body (wide oval with slightly curved top & dipped chin)
+    let x0 = (cx - 10.5).floor() as i32;
+    let x1 = (cx + 10.5).ceil() as i32;
+    let y0 = (cy - 8.5).floor() as i32;
+    let y1 = (cy + 8.5).ceil() as i32;
+    for py in y0..=y1 {
+        let dy = py as f32 - cy;
+        for px in x0..=x1 {
+            let dx = px as f32 - cx;
+            // Slightly wider toward the lower cheeks like Clyde's silhouette
+            let cheek_w = 8.4 + ((dy + 3.0) * 0.14).clamp(-0.6, 1.3);
+            let nx = dx / cheek_w;
+            // Subtle top-center dip and bottom-center notch (gamepad chin)
+            let top_dip = (-((dx / 3.8).powi(2))).exp() * 1.15;
+            let bot_notch = (-((dx / 2.9).powi(2))).exp() * 1.95;
+            let top_y = -6.0 + top_dip;
+            let bot_y = 6.2 - bot_notch;
+            let mid_y = (top_y + bot_y) * 0.5;
+            let half_h = ((bot_y - top_y) * 0.5).max(1.0);
+            let ny = (dy - mid_y) / half_h;
+            // Superellipse (p=2.6) for crisp rounded-gamepad cheeks
+            let d = (nx.abs().powf(2.6) + ny.abs().powf(2.6)).powf(1.0 / 2.6);
+            let cov = ((1.0 - d) * 6.5 + 0.5).clamp(0.0, 1.0);
+            if cov > 0.01 {
+                let a = ((cov * f32::from(col.a)).round() as i32).clamp(0, 255) as u8;
+                if a > 0 {
+                    blend_px(c, px, py, Rgba::new(col.r, col.g, col.b, a));
+                }
+            }
+        }
+    }
+    // Signature twin Clyde eyes punched out in tile background color
+    fill_ellipse_aa(c, cx - 3.3, cy + 0.4, 1.85, 2.15, eye_bg);
+    fill_ellipse_aa(c, cx + 3.3, cy + 0.4, 1.85, 2.15, eye_bg);
+}
+
+/// Proper Buy Me a Coffee cup vector logo centered at `(cx, cy)` (~20x20 footprint).
+#[allow(dead_code)]
+pub(crate) fn draw_uni_logo_bmac(
+    c: &mut CanvasBuf<'_>,
+    cx: f32,
+    cy: f32,
+    cup_col: Rgba,
+    inner_col: Rgba,
+) {
+    // 1. Subtle wavy steam wisps above the lid
+    for &(sx, h) in &[(cx - 2.6, 3.0f32), (cx + 0.6, 3.6f32)] {
+        draw_line_aa(
+            c,
+            sx - 0.5,
+            cy - 6.8,
+            sx + 0.6,
+            cy - 6.8 - h,
+            0.55,
+            with_alpha(cup_col, 195),
+        );
+    }
+
+    // 2. Crisp flared lid / rim on top of cup
+    let lid_x = (cx - 7.5).round() as i32;
+    let lid_y = (cy - 5.8).round() as i32;
+    c.fill_rounded_rect(lid_x, lid_y, 13, 2, 1, cup_col);
+    c.fill_rounded_rect(lid_x + 2, lid_y - 2, 9, 2, 1, with_alpha(cup_col, 235));
+
+    // 3. Tapered coffee cup body (slightly narrower at the base like the BMAC cup)
+    let y_top = cy - 3.2;
+    let y_bot = cy + 7.4;
+    for py in (y_top.floor() as i32)..=(y_bot.ceil() as i32) {
+        let t = ((py as f32 - y_top) / (y_bot - y_top)).clamp(0.0, 1.0);
+        let half_w = 5.8 - t * 1.45;
+        let left = cx - 1.0 - half_w;
+        let right = cx - 1.0 + half_w;
+        let corner_y = if py as f32 > y_bot - 1.4 {
+            ((y_bot - py as f32) / 1.4).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        for px in (left.floor() as i32 - 1)..=(right.ceil() as i32 + 1) {
+            let d_l = (px as f32 - left + 0.5).clamp(0.0, 1.0);
+            let d_r = (right - px as f32 + 0.5).clamp(0.0, 1.0);
+            let cov = d_l.min(d_r) * corner_y;
+            if cov > 0.01 {
+                let a = ((cov * f32::from(cup_col.a)).round() as i32).clamp(0, 255) as u8;
+                if a > 0 {
+                    blend_px(c, px, py, Rgba::new(cup_col.r, cup_col.g, cup_col.b, a));
+                }
+            }
+        }
+    }
+
+    // 4. Curved cup handle on the right side (D-ring arc)
+    let hx = cx + 4.3;
+    let hy = cy + 1.3;
+    for deg in -82..=82 {
+        let a = (deg as f32).to_radians();
+        let px = hx + a.cos() * 3.1;
+        let py = hy + a.sin() * 3.3;
+        c.fill_circle_aa(px, py, 0.85, cup_col);
+    }
+
+    // 5. Little heart emblem carved in the center of the cup (BMAC signature detail)
+    let hcx = cx - 1.0;
+    let hcy = cy + 1.6;
+    c.fill_circle_aa(hcx - 1.25, hcy - 0.55, 1.35, inner_col);
+    c.fill_circle_aa(hcx + 1.25, hcy - 0.55, 1.35, inner_col);
+    draw_line_aa(c, hcx - 2.1, hcy + 0.1, hcx, hcy + 2.3, 0.85, inner_col);
+    draw_line_aa(c, hcx + 2.1, hcy + 0.1, hcx, hcy + 2.3, 0.85, inner_col);
+    c.fill_circle_aa(hcx, hcy + 0.5, 1.0, inner_col);
+}
+
+/// Proper World Globe vector logo centered at `(cx, cy)` with outer ring, meridian & latitude arcs.
+pub(crate) fn draw_uni_logo_globe(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    let r = 7.4f32;
+    // Outer circle
+    stroke_ellipse_aa(c, cx, cy, r, r, 1.35, col);
+    // Inner vertical meridian ellipse
+    stroke_ellipse_aa(c, cx, cy, r * 0.48, r - 0.2, 1.05, with_alpha(col, 225));
+    // Equator horizontal chord
+    draw_line_aa(c, cx - r + 0.6, cy, cx + r - 0.6, cy, 0.6, with_alpha(col, 225));
+    // Upper & lower latitude arcs
+    for &sign in &[-1.0f32, 1.0f32] {
+        let ly = cy + sign * 3.4;
+        let chord = (r * r - 3.4 * 3.4).max(1.0).sqrt() - 0.4;
+        for step in 0..16 {
+            let t0 = step as f32 / 16.0;
+            let t1 = (step + 1) as f32 / 16.0;
+            let x0 = cx - chord + t0 * chord * 2.0;
+            let x1 = cx - chord + t1 * chord * 2.0;
+            let bend0 = (t0 * std::f32::consts::PI).sin() * (-sign * 0.9);
+            let bend1 = (t1 * std::f32::consts::PI).sin() * (-sign * 0.9);
+            draw_line_aa(c, x0, ly + bend0, x1, ly + bend1, 0.5, with_alpha(col, 195));
+        }
+    }
+}
+
+/// Proper Terminal / Console window vector icon centered at `(cx, cy)` (~20x16 footprint).
+pub(crate) fn draw_uni_logo_terminal(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    let x = (cx - 9.0).round() as i32;
+    let y = (cy - 7.0).round() as i32;
+    let w = 18;
+    let h = 14;
+    // Rounded console frame + subtle header divider
+    c.stroke_rounded_rect(x, y, w, h, 3, col);
+    c.fill_rect(x + 1, y + 4, w - 2, 1, with_alpha(col, 130));
+    // Tiny header dots (left)
+    c.fill_rect(x + 3, y + 2, 1, 1, with_alpha(col, 210));
+    c.fill_rect(x + 5, y + 2, 1, 1, with_alpha(col, 175));
+    // Crisp `>` chevron
+    draw_line_aa(c, (x + 4) as f32, (y + 7) as f32, (x + 7) as f32, (y + 9) as f32, 0.72, col);
+    draw_line_aa(c, (x + 7) as f32, (y + 9) as f32, (x + 4) as f32, (y + 11) as f32, 0.72, col);
+    // Crisp `_` cursor underscore
+    c.fill_rect(x + 9, y + 11, 5, 1, col);
+}
+
+/// Crisp vector nav icon: Home house centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_home(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    // Pitched roof
+    draw_line_aa(c, cx, cy - 6.8, cx - 7.2, cy - 0.6, 0.85, col);
+    draw_line_aa(c, cx, cy - 6.8, cx + 7.2, cy - 0.6, 0.85, col);
+    // House walls & base
+    draw_line_aa(c, cx - 5.2, cy - 1.2, cx - 5.2, cy + 6.2, 0.8, col);
+    draw_line_aa(c, cx + 5.2, cy - 1.2, cx + 5.2, cy + 6.2, 0.8, col);
+    draw_line_aa(c, cx - 5.2, cy + 6.2, cx + 5.2, cy + 6.2, 0.8, col);
+    // Door
+    c.stroke_rounded_rect((cx - 1.8).round() as i32, (cy + 1.2).round() as i32, 4, 5, 1, with_alpha(col, 215));
+}
+
+/// Crisp vector nav icon: Graphics (layered aperture / display sliders) centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_graphics(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    // Rotated diamond prism with inner core dot (crisp vector replacement for `◈`)
+    draw_line_aa(c, cx, cy - 7.0, cx + 7.0, cy, 0.85, col);
+    draw_line_aa(c, cx + 7.0, cy, cx, cy + 7.0, 0.85, col);
+    draw_line_aa(c, cx, cy + 7.0, cx - 7.0, cy, 0.85, col);
+    draw_line_aa(c, cx - 7.0, cy, cx, cy - 7.0, 0.85, col);
+    // Inner facets
+    draw_line_aa(c, cx, cy - 3.6, cx + 3.6, cy, 0.65, with_alpha(col, 190));
+    draw_line_aa(c, cx + 3.6, cy, cx, cy + 3.6, 0.65, with_alpha(col, 190));
+    draw_line_aa(c, cx, cy + 3.6, cx - 3.6, cy, 0.65, with_alpha(col, 190));
+    draw_line_aa(c, cx - 3.6, cy, cx, cy - 3.6, 0.65, with_alpha(col, 190));
+    c.fill_circle_aa(cx, cy, 1.5, col);
+}
+
+/// Crisp vector nav icon: Tuning (precision equalizer sliders) centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_tuning(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    let rows: &[(f32, f32)] = &[(-4.5, -2.2), (0.0, 3.0), (4.5, -0.8)];
+    for &(dy, kx) in rows {
+        let y = cy + dy;
+        draw_line_aa(c, cx - 6.8, y, cx + 6.8, y, 0.68, with_alpha(col, 190));
+        c.fill_circle_aa(cx + kx, y, 2.0, col);
+    }
+}
+
+/// Crisp vector nav icon: Keybinds (compact keyboard with keycaps) centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_keybinds(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    let x = (cx - 7.5).round() as i32;
+    let y = (cy - 5.0).round() as i32;
+    c.stroke_rounded_rect(x, y, 16, 11, 2, col);
+    // Top row keycaps
+    for kx in [3, 6, 9, 12] {
+        c.fill_rect(x + kx, y + 3, 2, 2, col);
+    }
+    // Spacebar
+    c.fill_rect(x + 4, y + 7, 8, 2, with_alpha(col, 225));
+}
+
+/// Crisp vector nav icon: Settings (8-tooth precision gear) centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_settings(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    // Gear outer ring & inner hub
+    stroke_ellipse_aa(c, cx, cy, 4.4, 4.4, 1.35, col);
+    stroke_ellipse_aa(c, cx, cy, 1.8, 1.8, 0.9, with_alpha(col, 210));
+    // 8 radial teeth
+    for i in 0..8 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_4;
+        let x0 = cx + a.cos() * 4.7;
+        let y0 = cy + a.sin() * 4.7;
+        let x1 = cx + a.cos() * 6.8;
+        let y1 = cy + a.sin() * 6.8;
+        draw_line_aa(c, x0, y0, x1, y1, 0.85, col);
+    }
 }
 
 /// World globe / constellation backdrop across the top-right Dashboard hero zone.

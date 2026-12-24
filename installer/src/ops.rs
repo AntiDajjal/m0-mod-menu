@@ -4980,8 +4980,8 @@ fn find_newest_bogdy_version_in(parent: &Path) -> Option<PathBuf> {
 }
 
 /// Normalizes a user-supplied VIctory Bogdy path:
-/// accepts a version folder containing `victory-amd.exe` (e.g. `D:\VIctoryBogdy\v2.5.0`),
-/// a parent root containing `v2.5.0\victory-amd.exe` / `versions\v*\victory-amd.exe`,
+/// accepts a version folder containing `victory-amd.exe` (e.g. `D:\VIctoryBogdy\v3.1.1`),
+/// a parent root containing `v3.1.1\victory-amd.exe` / `versions\v*\victory-amd.exe`,
 /// or a drive/folder containing `VIctoryBogdy\`.
 pub fn normalize_bogdy_dir(raw: &Path) -> Option<PathBuf> {
     let trimmed = raw
@@ -5126,7 +5126,7 @@ pub fn resolve_bogdy_game_dir(bogdy_dir: &Path) -> Option<PathBuf> {
 /// Auto-detects an existing VIctory Bogdy installation (`victory-amd.exe`):
 /// 1. Reads `%LOCALAPPDATA%\VIctoryBogdy\launcher\config.json` (`install_dir` + `selected`).
 /// 2. Checks `%LOCALAPPDATA%\VIctoryBogdy\launcher\versions\`, nearby folders, Desktop, Downloads,
-///    and shallow drive roots (e.g. `D:\VIctoryBogdy\v2.5.0`).
+///    and shallow drive roots (e.g. `D:\VIctoryBogdy\v3.1.1`).
 pub fn auto_detect_bogdy_dir() -> Option<PathBuf> {
     if let Some(cfg_p) = find_bogdy_launcher_config()
         && let Ok(txt) = std::fs::read_to_string(&cfg_p)
@@ -5507,8 +5507,52 @@ pub fn stage_bogdy_vodka_dlss_fg_runtime(
     Ok((dst, log))
 }
 
+/// Returns the detected VIctory Bogdy engine version string (e.g. `"3.1.1"` or `"v2.5.0"`)
+/// by reading `<bogdy_dir>\scripts\settings.schema.json` (`"engine": "..."`) or the folder name.
+pub fn detect_bogdy_engine_version(bogdy_dir: &Path) -> Option<String> {
+    let schema = bogdy_dir.join("scripts").join("settings.schema.json");
+    if let Ok(txt) = std::fs::read_to_string(&schema)
+        && let Some(ver) = json_extract_string_field(&txt, "engine")
+    {
+        let t = ver.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    bogdy_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| s.starts_with('v') || s.starts_with('V'))
+        .map(str::to_owned)
+}
+
+/// Returns `true` when the installed VIctory Bogdy engine is v3.0+ AMD-only (`victory-amd.exe`
+/// refuses non-AMD GPUs with `VICTORY BOGDY IS AMD ONLY`, directing NVIDIA users to VIctory Suspect / VODKA).
+pub fn is_bogdy_v3_amd_only(bogdy_dir: &Path) -> bool {
+    let Some(ver) = detect_bogdy_engine_version(bogdy_dir) else {
+        return false;
+    };
+    let clean = ver.trim().trim_start_matches(['v', 'V']);
+    let major = clean
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    if major < 3 {
+        return false;
+    }
+    let build_info = bogdy_dir.join("build-info.json");
+    if let Ok(txt) = std::fs::read_to_string(&build_info)
+        && let Some(prof) = json_extract_string_field(&txt, "profile")
+    {
+        return prof.trim().eq_ignore_ascii_case("amd");
+    }
+    true
+}
+
 /// Patches `<bogdy_dir>\scripts\ENV_AMD.ps1` with M0's NVIDIA anti-crash & CPU/streaming block
-/// (creating `ENV_AMD.ps1.orig.bak` on first patch). Safe and idempotent on both stock V2.5.0
+/// (creating `ENV_AMD.ps1.orig.bak` on first patch). Safe and idempotent on stock V2.5–V3.1.1
 /// `ENV_AMD.ps1` and already-patched files.
 pub fn patch_bogdy_env_amd_nvidia(
     bogdy_dir: &Path,
@@ -5527,6 +5571,7 @@ pub fn patch_bogdy_env_amd_nvidia(
     let text = std::fs::read_to_string(&env_ps1)
         .map_err(|e| format!("Failed reading ENV_AMD.ps1: {e}"))?;
 
+    let is_v3_amd = is_bogdy_v3_amd_only(bogdy_dir);
     let no_sl = injector::resolve_bogdy_no_streamline_dir(bogdy_dir);
     let _ = std::fs::create_dir_all(&no_sl);
     let no_sl_escaped = no_sl.display().to_string().replace('\'', "''");
@@ -5544,7 +5589,15 @@ pub fn patch_bogdy_env_amd_nvidia(
     } else {
         "512"
     };
-    let streamline_block = if streamline_shield {
+    let streamline_block = if is_v3_amd {
+        "            'BOGDY_SETTINGS_SINGLE_SOURCE'    = '1'\r\n\
+         \x20           'BOGDY_CORE_V3'                   = '1'\r\n\
+         \x20           'BOGDY_NO_TEARING'                = '0'\r\n\
+         \x20           'BOGDY_FG_PACE_MADE'              = '1'\r\n\
+         \x20           'BOGDY_FG_EVEN_START'             = '1'\r\n\
+         \x20           'BOGDY_VSYNC'                     = '0'\r\n"
+            .to_owned()
+    } else if streamline_shield {
         format!("            'BOGDY_STREAMLINE_DIR'            = '{no_sl_escaped}'\r\n")
     } else {
         let (nv_sl, _) = stage_bogdy_vodka_dlss_fg_runtime(bogdy_dir)?;
@@ -5557,6 +5610,12 @@ pub fn patch_bogdy_env_amd_nvidia(
              \x20           'BOGDY_MFG_STREAMLINE_MOST'       = '1'\r\n\
              \x20           'BOGDY_VSYNC'                     = '0'\r\n"
         )
+    };
+
+    let sharpener_block = if is_v3_amd {
+        ""
+    } else {
+        "            'BOGDY_SHARPENER'                 = 'rcas'\r\n"
     };
 
     let tdr_guard_block = if hw.vram_mb > 0 && hw.vram_mb <= 18_432 {
@@ -5581,7 +5640,7 @@ pub fn patch_bogdy_env_amd_nvidia(
          \x20           'BOGDY_NV_HOLD_FREED_VIEWS'       = '1'\r\n\
          \x20           'BOGDY_NV_ALIAS_SHARE_BY_NEED'    = '1'\r\n\
          \x20           'BOGDY_THROTTLE_NV_COMPILER'      = '1'\r\n\
-         \x20           'BOGDY_SHARPENER'                 = 'rcas'\r\n\
+         {sharpener_block}\
          {tdr_guard_block}\
          \x20           'BOGDY_DSTORAGE_STAGING_MB'       = '256'\r\n\
          \x20           'BOGDY_DSTORAGE_PRIORITY'         = 'above'\r\n\
@@ -5771,7 +5830,7 @@ pub fn install_m0_bogdy(
 ) -> Result<Vec<String>, String> {
     let bogdy_dir = normalize_bogdy_dir(raw_path).ok_or_else(|| {
         format!(
-            "Could not find victory-amd.exe inside:\r\n{}\r\n\r\nPlease select your VIctory Bogdy folder (e.g. D:\\VIctoryBogdy\\v2.5.0).",
+            "Could not find victory-amd.exe inside:\r\n{}\r\n\r\nPlease select your VIctory Bogdy folder (e.g. D:\\VIctoryBogdy\\v3.1.1).",
             raw_path.display()
         )
     })?;
@@ -5899,7 +5958,8 @@ pub fn install_m0_bogdy(
         }
 
         let mut install_cfg = BoostConfig::load(&m0_dir, hw);
-        if hw.is_nvidia && !install_cfg.bogdy_streamline_shield {
+        let is_v3_amd = is_bogdy_v3_amd_only(&bogdy_dir);
+        if !is_v3_amd && hw.is_nvidia && !install_cfg.bogdy_streamline_shield {
             match stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir) {
                 Ok((_, stage_logs)) => log.extend(stage_logs),
                 Err(e) => log.push(format!("Note: VODKA Streamline runtime staging skipped ({e})")),
@@ -5950,6 +6010,13 @@ pub fn install_m0_bogdy(
     let (saved_hk, hk_msg) = save_hotkeys_to_bogdy(&bogdy_dir, hw, hk)?;
     log.push(hk_msg);
 
+    if hw.is_nvidia && is_bogdy_v3_amd_only(&bogdy_dir) {
+        let ver = detect_bogdy_engine_version(&bogdy_dir).unwrap_or_else(|| "3.x".into());
+        log.push(format!(
+            "WARN: VIctory Bogdy v{ver} is AMD Radeon-only (victory-amd.exe refuses NVIDIA GPUs). Use VODKA / Larp / LMB or VIctory Suspect for NVIDIA!"
+        ));
+    }
+
     let cache_dir = resolve_bogdy_cache_dir();
     log.push(format!(
         "Shader Cache preserved intact -> {} (zero shader re-scan!).",
@@ -5988,6 +6055,7 @@ pub fn apply_preset_to_bogdy(
             raw_path.display()
         )
     })?;
+    let is_v3_amd = is_bogdy_v3_amd_only(&bogdy_dir);
     let m0_dir = bogdy_dir.join("M0ModMenu");
     let mut cfg = BoostConfig::load(&m0_dir, hw);
     let keep_shield = cfg.bogdy_streamline_shield;
@@ -5995,7 +6063,11 @@ pub fn apply_preset_to_bogdy(
         cfg.apply_preset(sp, hw);
     }
     cfg.bogdy_streamline_shield = keep_shield;
-    if hw.is_nvidia && !cfg.bogdy_streamline_shield {
+    if is_v3_amd {
+        if cfg.frame_generator_choice == m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss {
+            cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Fsr;
+        }
+    } else if hw.is_nvidia && !cfg.bogdy_streamline_shield {
         cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss;
     }
     cfg.open_vk = hk.open_vk;
@@ -6035,12 +6107,18 @@ pub fn apply_preset_to_bogdy(
         }
     }
 
-    if hw.is_nvidia && !cfg.bogdy_streamline_shield {
+    if !is_v3_amd && hw.is_nvidia && !cfg.bogdy_streamline_shield {
         if let Ok((_, stage_logs)) = stage_bogdy_vodka_dlss_fg_runtime(&bogdy_dir) {
             for l in stage_logs {
                 log.push(l);
             }
         }
+    }
+    if hw.is_nvidia && is_v3_amd {
+        let ver = detect_bogdy_engine_version(&bogdy_dir).unwrap_or_else(|| "3.x".into());
+        log.push(format!(
+            "WARN: VIctory Bogdy v{ver} is AMD Radeon-only — NVIDIA GPUs require VODKA / Larp / LMB or VIctory Suspect."
+        ));
     }
     if cfg.ultra_rt_visuals {
         log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&bogdy_dir, hw, true, false));
@@ -6243,7 +6321,7 @@ pub fn set_bogdy_ray_tracing(
     }
     if let Ok(existing) = std::fs::read_to_string(&f10_ini) {
         let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
-        injector::upsert_ini_key(&mut lines, None, "ray_tracing", if enabled { "on" } else { "off" });
+        injector::upsert_ini_key(&mut lines, None, "ray_tracing", if enabled { "full" } else { "off" });
         let mut out = lines.join("\n");
         out.push('\n');
         let _ = m0_mod_menu::config::atomic_write_text(&f10_ini, &out);
@@ -6613,8 +6691,9 @@ pub fn bogdy_nvidia_direct_launch_env(
     bogdy_dir: &Path,
     hw: &HardwareProfile,
 ) -> Vec<(&'static str, String)> {
+    let is_v3_amd = is_bogdy_v3_amd_only(bogdy_dir);
     let m0_cfg = BoostConfig::load(&bogdy_dir.join("M0ModMenu"), hw);
-    if hw.is_nvidia && !m0_cfg.bogdy_streamline_shield {
+    if !is_v3_amd && hw.is_nvidia && !m0_cfg.bogdy_streamline_shield {
         let _ = stage_bogdy_vodka_dlss_fg_runtime(bogdy_dir);
     }
     let base_plan = injector::build_switch_plan(&m0_cfg, hw);
@@ -6644,7 +6723,7 @@ pub fn bogdy_nvidia_direct_launch_env(
         .unwrap_or_default();
     let rt_on = json_extract_bool_field(&lcfg_txt, "ray_tracing").unwrap_or(false);
     upsert("BOGDY_RT", if rt_on { "hardware" } else { "off" }.into());
-    if !rt_on {
+    if !rt_on && !is_v3_amd {
         upsert("BOGDY_RR", "off".into());
     }
     if json_extract_bool_field(&lcfg_txt, "skip_intro").unwrap_or(false) {
@@ -6681,7 +6760,7 @@ pub fn bogdy_nvidia_direct_launch_env(
     if bogdy_dir.join("fsr").is_dir() {
         upsert("BOGDY_FSR_PATH", bogdy_dir.join("fsr").to_string_lossy().into_owned());
     }
-    if bogdy_dir.join("dlss").is_dir() {
+    if !is_v3_amd && bogdy_dir.join("dlss").is_dir() {
         upsert("BOGDY_DLSS_PATH", bogdy_dir.join("dlss").to_string_lossy().into_owned());
     }
     if bogdy_dir.join("xess").is_dir() {
@@ -6700,6 +6779,37 @@ pub fn bogdy_nvidia_direct_launch_env(
             "BOGDY_MNK_BINDINGS",
             bogdy_dir.join("bindings.ini").to_string_lossy().into_owned(),
         );
+    }
+    if is_v3_amd {
+        // v3.1.1 Deluxe: emit verified new switches and strip switches removed from engine-switches.txt
+        upsert("BOGDY_SETTINGS_SINGLE_SOURCE", "1".into());
+        upsert("BOGDY_CORE_V3", "1".into());
+        let fps_mode = match m0_cfg.fps_cap {
+            0 => "unlimited",
+            1..=30 => "30",
+            31..=40 => "40",
+            41..=60 => "60",
+            _ => "120",
+        };
+        upsert("BOGDY_FPS_MODE", fps_mode.into());
+        upsert(
+            "BOGDY_FG_VRAM_RESERVE_MB",
+            if hw.vram_mb > 0 && hw.vram_mb <= 10_240 { "512" } else { "1024" }.into(),
+        );
+        upsert(
+            "BOGDY_TEXTURE_DETAIL",
+            if hw.is_under_12gb_vram() { "1 level down" } else { "max" }.into(),
+        );
+        envs.retain(|(k, _)| {
+            !matches!(
+                *k,
+                "BOGDY_STREAMLINE_DIR"
+                    | "BOGDY_DLSS_PATH"
+                    | "BOGDY_RR"
+                    | "BOGDY_SHARPENER"
+                    | "BOGDY_MFG_STREAMLINE_MOST"
+            )
+        });
     }
     if !rt_on {
         envs.retain(|(k, _)| *k != "BOGDY_RR_PREWARM_SR");
@@ -6804,6 +6914,12 @@ pub fn launch_bogdy_game(
 
     let mut hw = HardwareProfile::detect_basic();
     hw.probe_dxgi_now();
+    if hw.is_nvidia && is_bogdy_v3_amd_only(&bogdy_dir) {
+        let ver = detect_bogdy_engine_version(&bogdy_dir).unwrap_or_else(|| "3.x".into());
+        return Err(format!(
+            "VIctory Bogdy v{ver} is AMD Radeon-only — victory-amd.exe refuses NVIDIA GPUs. Switch to VODKA, Larp, LMB, or VIctory Suspect on NVIDIA!"
+        ));
+    }
     for (k, v) in bogdy_nvidia_direct_launch_env(&bogdy_dir, &hw) {
         cmd.env(k, v);
     }
@@ -7381,6 +7497,78 @@ const LMB_V081_HIGH_END_RAW: &[(&str, &str)] = &[
 
 /// Applies a preset to `<LMB>\M0ModMenu\M0Config.ini` and losslessly updates `<LMB>\lmb.toml`
 /// matching `larp-more-better v0.8.1` (never creates `options.ini`, preserves user paths & overrides).
+const LMB_V081_MAX_FPS_RAW: &[(&str, &str)] = &[
+    ("lighting_quality", "low"),
+    ("particle_quality", "low"),
+    ("subsurface_scatter_quality", "low"),
+    ("tessellation", "low"),
+    ("texture_quality", "medium"),
+    ("volumetrics_quality", "low"),
+    ("water_quality", "low"),
+    ("decal_quality", "low"),
+    ("deepsurface_quality", "low"),
+    ("fur_display_quality", "low"),
+    ("hair_gpu_memory_budget", "low"),
+    ("hair_simulation_quality", "low"),
+    ("max_tex_upgrades_per_frame", "4"),
+    ("texture_streaming_quality", "low"),
+    ("ped_max_texture_quality", "medium"),
+    ("ped_prop_max_texture_quality", "low"),
+    ("pom_quality", "low"),
+    ("shadow_alpha_shadow_quality", "low"),
+    ("shadow_alpha_tinted_shadows", "off"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_long_shadows", "off"),
+    ("shadow_particle_shadows", "off"),
+    ("vehicle_max_texture_quality", "medium"),
+    ("volumetrics_lighting_quality", "low"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("water_lighting_quality", "low"),
+    ("water_simulation_quality", "low"),
+    ("water_surface_wave_sim_quality", "low"),
+    ("water_tessellation_quality", "low"),
+    ("weapon_max_texture_quality", "low"),
+    ("map_msaa", "off"),
+    ("vrs_enabled", "on"),
+    ("timecycle_quality", "low"),
+    ("bvh_quality", "low"),
+    ("rt_directional_shadows", "off"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "off"),
+    ("global_illumination_quality", "low"),
+    ("reflection_quality", "low"),
+    ("mirror_quality", "low"),
+    ("directional_shadow_quality", "low"),
+    ("local_shadow_quality", "low"),
+    ("soft_shadows", "low"),
+    ("directional_screen_space_shadow_quality", "0"),
+];
+
+/// Removes an entire `[section]` (header + body until the next `[...]`) from a TOML string.
+fn strip_lmb_toml_section(txt: &str, section: &str) -> String {
+    let sec_low = section.to_ascii_lowercase();
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    for line in txt.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
+            let name = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            skipping = name == sec_low;
+            if skipping {
+                continue;
+            }
+        }
+        if !skipping {
+            out.push(line);
+        }
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() && !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
 pub fn apply_preset_to_lmb(
     raw_path: &Path,
     hw: &HardwareProfile,
@@ -7498,7 +7686,7 @@ pub fn apply_preset_to_lmb(
         PresetChoice::MaxFpsSeriesS | PresetChoice::MaxRtSeriesS2k | PresetChoice::MaxRtSeriesS4k => (
             "series_s",
             "series-s",
-            "balanced",
+            "performance",
             false,
             false,
             "off",
@@ -7507,12 +7695,12 @@ pub fn apply_preset_to_lmb(
             "auto",
             "off",
             0,
-            &[],
+            LMB_V081_MAX_FPS_RAW,
         ),
         PresetChoice::LowVramSafe => (
             "low_spec_8gb",
             "series-s",
-            "quality",
+            "performance",
             false,
             false,
             "off",
@@ -7521,7 +7709,7 @@ pub fn apply_preset_to_lmb(
             "on",
             "85",
             3600,
-            &[],
+            LMB_V081_MAX_FPS_RAW,
         ),
         PresetChoice::Dlss5Neural => (
             "ps5_pro",
@@ -7581,6 +7769,9 @@ pub fn apply_preset_to_lmb(
         ("graphics", "vram_limit", format!("\"{vram_lim}\"")),
         ("graphics", "stream_budget", stream_bud.to_string()),
     ];
+    if read_lmb_toml_val(&existing, "meta", "launcher_preset").is_some() {
+        updates.push(("meta", "launcher_preset", format!("\"{profile}\"")));
+    }
 
     if read_lmb_toml_val(&existing, "meta", "game_dir").is_none_or(|s| s.trim().is_empty())
         && let Some(parent) = lmb_dir.parent()
@@ -7599,7 +7790,10 @@ pub fn apply_preset_to_lmb(
         updates.push(("raw_block", k, format!("\"{v}\"")));
     }
 
-    let updated = upsert_lmb_toml_entries(&existing, &updates);
+    // Strip any stale [raw_block] from an earlier heavier preset (e.g. tex_lod_scale_global = "4"
+    // or bvh_quality = "ultra+") before writing the new preset's raw_block cleanly!
+    let base_toml = strip_lmb_toml_section(&existing, "raw_block");
+    let updated = upsert_lmb_toml_entries(&base_toml, &updates);
     m0_mod_menu::config::atomic_write_text(&toml_path, &updated)
         .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
 
@@ -10915,6 +11109,44 @@ mod tests {
         let env_shield = bogdy_nvidia_direct_launch_env(&v25, &hw);
         assert!(env_shield.iter().any(|(k, v)| *k == "BOGDY_STREAMLINE_DIR" && v.to_ascii_lowercase().contains("no-streamline")));
 
+        // Verify v3.1.1 Deluxe AMD-only detection, ENV_AMD.ps1 patch, and dead-switch stripping
+        assert!(!is_bogdy_v3_amd_only(&v25));
+        let v311 = tmp.join("v3.1.1");
+        std::fs::create_dir_all(v311.join("scripts")).unwrap();
+        std::fs::create_dir_all(v311.join("fsr")).unwrap();
+        std::fs::create_dir_all(v311.join("dlss")).unwrap();
+        std::fs::write(v311.join("victory-amd.exe"), b"MZ").unwrap();
+        std::fs::write(v311.join("build-info.json"), r#"{"profile":"amd","cpuTarget":"x86-64-v3"}"#).unwrap();
+        std::fs::write(v311.join("scripts").join("settings.schema.json"), r#"{"schema":1,"engine":"3.1.1"}"#).unwrap();
+        std::fs::write(v311.join("scripts").join("ENV_AMD.ps1"), stock_ps1).unwrap();
+        assert_eq!(detect_bogdy_engine_version(&v311).as_deref(), Some("3.1.1"));
+        assert!(is_bogdy_v3_amd_only(&v311));
+        assert_eq!(normalize_bogdy_dir(&tmp), Some(v311.clone()));
+
+        patch_bogdy_env_amd_nvidia(&v311, &hw, false).unwrap();
+        let patched_v311 = std::fs::read_to_string(v311.join("scripts").join("ENV_AMD.ps1")).unwrap();
+        assert!(patched_v311.contains("BOGDY_SETTINGS_SINGLE_SOURCE"), "{patched_v311}");
+        assert!(patched_v311.contains("BOGDY_CORE_V3"), "{patched_v311}");
+        assert!(!patched_v311.contains("BOGDY_STREAMLINE_DIR"), "{patched_v311}");
+        assert!(!patched_v311.contains("BOGDY_SHARPENER"), "{patched_v311}");
+        assert!(!patched_v311.contains("BOGDY_MFG_STREAMLINE_MOST"), "{patched_v311}");
+
+        let env_v311 = bogdy_nvidia_direct_launch_env(&v311, &hw);
+        assert!(env_v311.iter().any(|(k, v)| *k == "BOGDY_SETTINGS_SINGLE_SOURCE" && v == "1"));
+        assert!(env_v311.iter().any(|(k, v)| *k == "BOGDY_CORE_V3" && v == "1"));
+        assert!(env_v311.iter().any(|(k, _)| *k == "BOGDY_FPS_MODE"));
+        assert!(env_v311.iter().any(|(k, _)| *k == "BOGDY_FG_VRAM_RESERVE_MB"));
+        assert!(env_v311.iter().any(|(k, _)| *k == "BOGDY_TEXTURE_DETAIL"));
+        for dead in [
+            "BOGDY_STREAMLINE_DIR",
+            "BOGDY_DLSS_PATH",
+            "BOGDY_RR",
+            "BOGDY_SHARPENER",
+            "BOGDY_MFG_STREAMLINE_MOST",
+        ] {
+            assert!(!env_v311.iter().any(|(k, _)| *k == dead), "dead v3.1.1 switch {dead} must be omitted");
+        }
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -11370,12 +11602,27 @@ mod tests {
         assert_eq!(read_lmb_toml_val(&txt, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("20"));
         assert!(!dir.join("options.ini").exists(), "must never create options.ini for LMB");
 
-        // High End PC, Low VRAM, and DLSS 5 Neural presets
+        // High End PC -> MaxFpsSeriesS MUST clear heavy [raw_block] ultra overrides!
         apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::MaxVisualsRt).unwrap();
         let he = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
         assert_eq!(read_lmb_toml_val(&he, "meta", "profile").as_deref(), Some("high_end_pc"));
         assert_eq!(read_lmb_toml_val(&he, "raw_block", "bvh_quality").as_deref(), Some("ultra+"));
+        assert_eq!(read_lmb_toml_val(&he, "raw_block", "tex_lod_scale_global").as_deref(), Some("4"));
         assert_eq!(read_lmb_toml_val(&he, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("40"));
+
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::MaxFpsSeriesS).unwrap();
+        let mf = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&mf, "meta", "console").as_deref(), Some("series-s"));
+        assert_eq!(read_lmb_toml_val(&mf, "meta", "profile").as_deref(), Some("series_s"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "upscaler_mode").as_deref(), Some("performance"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "rt_ultra").as_deref(), Some("off"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "rr_raw").as_deref(), Some("false"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "bvh_quality").as_deref(), Some("low"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "reflection_quality").as_deref(), Some("low"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "volumetrics_quality").as_deref(), Some("low"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "vrs_enabled").as_deref(), Some("on"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "tex_lod_scale_global"), None);
+        assert_eq!(read_lmb_toml_val(&mf, "overrides", "LARP_D16_BIAS").as_deref(), Some("1"));
 
         apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::LowVramSafe).unwrap();
         let lv = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
@@ -11383,6 +11630,7 @@ mod tests {
         assert_eq!(read_lmb_toml_val(&lv, "graphics", "vram_limit").as_deref(), Some("85"));
         assert_eq!(read_lmb_toml_val(&lv, "graphics", "stream_budget").as_deref(), Some("3600"));
         assert_eq!(read_lmb_toml_val(&lv, "graphics", "rr_raw").as_deref(), Some("false"));
+        assert_eq!(read_lmb_toml_val(&lv, "graphics", "upscaler_mode").as_deref(), Some("performance"));
 
         apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::Dlss5Neural).unwrap();
         let d5 = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();

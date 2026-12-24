@@ -3626,9 +3626,315 @@ pub struct BoostConfig {
     /// VIctory Bogdy NVIDIA Streamline crash shield (bypasses `sl.dlss_g.dll` swapchain hook
     /// while keeping native NGX DLSS upscaling, NVAPI Reflex, and FSR 2x FG available).
     pub bogdy_streamline_shield: bool,
+    // --- Golden Hour v0.6.8 / Frontier `LARP_*` Switches (all default ON) ---
+    pub gh_rr_raw: bool,
+    pub gh_rr_coat: bool,
+    pub gh_rt_gi_ultra: bool,
+    pub gh_skip_aim_prefetch: bool,
+    pub gh_wave_folded: bool,
+    pub gh_d16_bias: bool,
+    pub gh_record_room: bool,
+    pub gh_native_menu: bool,
     /// Runtime-only dirty bitmask of VODKA groups explicitly changed in M0.
     /// Never serialized to `M0Config.ini`.
     pub vodka_sync_mask: VodkaSyncMask,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GhPresetTier {
+    Light = 0,
+    Balanced = 1,
+    High = 2,
+    Max = 3,
+}
+
+impl GhPresetTier {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Light => "Light",
+            Self::Balanced => "Balanced",
+            Self::High => "High",
+            Self::Max => "Max",
+        }
+    }
+
+    pub const fn down(self) -> Self {
+        match self {
+            Self::Light | Self::Balanced => Self::Light,
+            Self::High => Self::Balanced,
+            Self::Max => Self::High,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GoldenHourAdvice {
+    pub tier: GhPresetTier,
+    pub reasons: Vec<String>,
+    pub upscaler: &'static str,
+    pub upscaler_mode: &'static str,
+    pub frame_generation: &'static str,
+    pub limit_busy_rows: bool,
+}
+
+/// Returns `(upscaler, upscaler_mode, frame_generation)` tailored to any requested
+/// Golden Hour preset tier and the user's hardware profile (exact `fit(tier, pc)` logic).
+pub fn golden_hour_fit_for_tier(
+    tier: GhPresetTier,
+    hw: &HardwareProfile,
+) -> (&'static str, &'static str, &'static str) {
+    let low = hw.gpu_name.to_ascii_lowercase();
+    let is_nvidia = hw.is_nvidia || hw.gpu_vendor == GpuVendor::Nvidia;
+    let is_rtx40_50 = is_nvidia
+        && (matches!(hw.gpu_arch, GpuArch::NvidiaBlackwell | GpuArch::NvidiaAda)
+            || low.contains("rtx 50")
+            || low.contains("rtx 40"));
+    let is_blackwell = is_nvidia
+        && (hw.gpu_arch == GpuArch::NvidiaBlackwell
+            || low.contains("rtx 50")
+            || low.contains("blackwell"));
+    let pixels = (hw.display_w as u64) * (hw.display_h as u64);
+    let is_4k = pixels >= 7_000_000;
+    let is_1440p = !is_4k && pixels >= 3_200_000;
+
+    let upscaler = if is_nvidia {
+        if is_rtx40_50 && (hw.vram_mb == 0 || hw.vram_mb >= 7_500) {
+            "dlss-rr"
+        } else {
+            "dlss"
+        }
+    } else {
+        "fsr"
+    };
+
+    let upscaler_mode = if is_4k {
+        match tier {
+            GhPresetTier::Light => "performance",
+            GhPresetTier::Balanced => "balanced",
+            GhPresetTier::High | GhPresetTier::Max => "quality",
+        }
+    } else if is_1440p {
+        match tier {
+            GhPresetTier::Light => "balanced",
+            GhPresetTier::Balanced | GhPresetTier::High => "quality",
+            GhPresetTier::Max => "ultra quality",
+        }
+    } else {
+        match tier {
+            GhPresetTier::Light => "balanced",
+            GhPresetTier::Balanced | GhPresetTier::High => "quality",
+            GhPresetTier::Max => "ultra quality",
+        }
+    };
+
+    let frame_generation = match tier {
+        GhPresetTier::Light => "off",
+        GhPresetTier::Max if is_blackwell => "3x",
+        GhPresetTier::Balanced | GhPresetTier::High | GhPresetTier::Max => "2x",
+    };
+
+    (upscaler, upscaler_mode, frame_generation)
+}
+
+/// Golden Hour v0.6.8 smart preset advisor matching GPU speed-class, laptop/4K step-downs,
+/// VRAM caps, RR denoiser compatibility, and CPU/RAM busy-row limits.
+pub fn golden_hour_preset_advice(hw: &HardwareProfile) -> GoldenHourAdvice {
+    let low = hw.gpu_name.to_ascii_lowercase();
+    let is_laptop = low.contains("laptop")
+        || low.contains("mobile")
+        || low.contains("max-q")
+        || low.contains("maxq")
+        || low.contains("notebook");
+    let is_4k = (hw.display_w as u64) * (hw.display_h as u64) >= 7_000_000;
+    let cpu_is_x3d = hw.cpu_brand.to_ascii_lowercase().contains("x3d");
+    let is_nvidia = hw.is_nvidia || hw.gpu_vendor == GpuVendor::Nvidia;
+    let is_amd = hw.is_amd || hw.gpu_vendor == GpuVendor::Amd;
+    let is_intel = hw.is_intel || hw.gpu_vendor == GpuVendor::Intel;
+    let is_ti = low.contains(" ti");
+    let is_super = low.contains("super");
+    let is_xt = low.contains(" xt");
+    let is_xtx = low.contains("xtx");
+
+    let mut tier = if is_nvidia {
+        if low.contains("5090")
+            || low.contains("5080")
+            || low.contains("pro 6000")
+            || low.contains("pro 5000")
+            || low.contains("4090")
+            || (low.contains("5070") && is_ti)
+            || (low.contains("4080") && is_super)
+        {
+            GhPresetTier::Max
+        } else if low.contains("5070")
+            || (low.contains("5060") && is_ti && (hw.vram_mb == 0 || hw.vram_mb >= 14_500))
+            || low.contains("4080")
+            || low.contains("4070")
+            || (low.contains("4060") && is_ti && hw.vram_mb >= 14_500)
+            || low.contains("3090")
+            || low.contains("3080")
+        {
+            GhPresetTier::High
+        } else if low.contains("5060")
+            || low.contains("5050")
+            || low.contains("4060")
+            || low.contains("4050")
+            || low.contains("3070")
+            || (low.contains("3060") && is_ti)
+            || low.contains("2080")
+        {
+            GhPresetTier::Balanced
+        } else if low.contains("3060")
+            || low.contains("3050")
+            || low.contains("2070")
+            || low.contains("2060")
+        {
+            GhPresetTier::Light
+        } else if hw.vram_mb >= 15_500 {
+            GhPresetTier::High
+        } else if hw.vram_mb >= 10_000 {
+            GhPresetTier::Balanced
+        } else {
+            GhPresetTier::Light
+        }
+    } else if is_amd {
+        if is_xtx || low.contains("9070 xt") {
+            GhPresetTier::High
+        } else if low.contains("9070")
+            || low.contains("7900")
+            || low.contains("7800")
+            || low.contains("6950")
+            || low.contains("6900")
+            || low.contains("6800")
+        {
+            GhPresetTier::High
+        } else if low.contains("9060")
+            || low.contains("7700")
+            || (low.contains("7600") && is_xt)
+            || low.contains("6750")
+            || low.contains("6700")
+        {
+            GhPresetTier::Balanced
+        } else if low.contains("7600")
+            || low.contains("6650")
+            || low.contains("6600")
+            || low.contains("6500")
+            || low.contains("6400")
+        {
+            GhPresetTier::Light
+        } else if hw.vram_mb >= 15_500 {
+            GhPresetTier::High
+        } else if hw.vram_mb >= 10_000 {
+            GhPresetTier::Balanced
+        } else {
+            GhPresetTier::Light
+        }
+    } else if is_intel {
+        if low.contains("b580") || low.contains("b570") || low.contains("arc b") {
+            GhPresetTier::Balanced
+        } else if low.contains("a770") && hw.vram_mb >= 14_500 {
+            GhPresetTier::Balanced
+        } else if low.contains("arc a")
+            || low.contains("a770")
+            || low.contains("a750")
+            || low.contains("a580")
+            || low.contains("a380")
+        {
+            GhPresetTier::Light
+        } else if hw.vram_mb >= 11_000 {
+            GhPresetTier::Balanced
+        } else {
+            GhPresetTier::Light
+        }
+    } else if hw.vram_mb >= 15_500 {
+        GhPresetTier::High
+    } else if hw.vram_mb >= 10_000 {
+        GhPresetTier::Balanced
+    } else {
+        GhPresetTier::Light
+    };
+
+    let base_tier = tier;
+    let mut reasons = Vec::new();
+
+    if is_laptop {
+        tier = tier.down();
+        reasons.push(
+            "Laptop/Mobile/Max-Q GPU stepped down one tier for thermal & power headroom.".into(),
+        );
+    }
+    if is_4k {
+        tier = tier.down();
+        reasons.push("4K display (7M+ px) stepped down one tier for steady frame times.".into());
+    }
+    if hw.vram_mb > 0 && hw.vram_mb < 7_500 && tier > GhPresetTier::Light {
+        tier = GhPresetTier::Light;
+        reasons.push(format!(
+            "{} GB VRAM caps preset at Light to avoid eviction stutter.",
+            hw.vram_mb.div_ceil(1024)
+        ));
+    } else if hw.vram_mb > 0 && hw.vram_mb < 10_000 && tier > GhPresetTier::Balanced {
+        tier = GhPresetTier::Balanced;
+        reasons.push(format!(
+            "{} GB VRAM caps preset at Balanced to keep RT within budget.",
+            hw.vram_mb.div_ceil(1024)
+        ));
+    } else if hw.vram_mb > 0 && hw.vram_mb < 14_500 && tier > GhPresetTier::High {
+        tier = GhPresetTier::High;
+        reasons.push(format!(
+            "{} GB VRAM caps preset at High (Max requires 16 GB+).",
+            hw.vram_mb.div_ceil(1024)
+        ));
+    }
+
+    let is_rtx20_30 = is_nvidia
+        && (matches!(hw.gpu_arch, GpuArch::NvidiaAmpere | GpuArch::NvidiaTuring)
+            || low.contains("rtx 30")
+            || low.contains("rtx 20"));
+
+    let (upscaler, upscaler_mode, frame_generation) = golden_hour_fit_for_tier(tier, hw);
+    if is_nvidia && upscaler == "dlss" && (is_rtx20_30 || (hw.vram_mb > 0 && hw.vram_mb < 7_500)) {
+        reasons.push(
+            "Using DLSS without RR (RTX 20/30 or <8 GB VRAM can show RR grain).".into(),
+        );
+    }
+
+    let low_ram = hw.total_ram_mb > 0 && hw.total_ram_mb <= 16_896;
+    // Note: HardwareProfile tracks logical_cpus (no separate physical_cores field).
+    // 6-core/12-thread non-X3D CPUs report logical_cpus <= 12; X3D CPUs are exempted.
+    let fewer_cores = hw.logical_cpus > 0 && hw.logical_cpus <= 12 && !cpu_is_x3d;
+    let limit_busy_rows = fewer_cores || low_ram;
+
+    if low_ram {
+        reasons.push(format!(
+            "RAM <= 16 GB ({} MB) — busy scene rows held at default.",
+            hw.total_ram_mb
+        ));
+    } else if fewer_cores {
+        reasons.push(format!(
+            "{} logical threads (non-X3D) — busy scene rows held at default.",
+            hw.logical_cpus
+        ));
+    }
+
+    if reasons.is_empty() {
+        reasons.push(format!(
+            "{} speed class maps directly to {} ({} {} + FG {}).",
+            hw.gpu_name,
+            base_tier.name(),
+            upscaler.to_ascii_uppercase(),
+            upscaler_mode,
+            frame_generation
+        ));
+    }
+
+    GoldenHourAdvice {
+        tier,
+        reasons,
+        upscaler,
+        upscaler_mode,
+        frame_generation,
+        limit_busy_rows,
+    }
 }
 
 /// VODKA `upscaler_sharpener` selection (`rcas` clean anti-ringing vs `cas` micro-contrast).
@@ -3852,6 +4158,14 @@ impl BoostConfig {
             vodka_crowd_density_pct: 100,
             vodka_traffic_density_pct: 100,
             bogdy_streamline_shield: false,
+            gh_rr_raw: true,
+            gh_rr_coat: true,
+            gh_rt_gi_ultra: true,
+            gh_skip_aim_prefetch: true,
+            gh_wave_folded: true,
+            gh_d16_bias: true,
+            gh_record_room: true,
+            gh_native_menu: true,
             vodka_sync_mask: VodkaSyncMask::NONE,
         };
         cfg.enforce_reflex2_mutual_exclusion(hw);
@@ -4254,16 +4568,30 @@ impl BoostConfig {
 
         self.ultra_rt_visuals = false;
         self.ps5_pro_quality = false;
+        let adv = golden_hour_preset_advice(hw);
+        // Keep Golden Hour stability fixes ON across all tuned presets.
+        self.gh_skip_aim_prefetch = true;
+        self.gh_wave_folded = true;
+        self.gh_d16_bias = true;
+        self.gh_record_room = true;
 
         match preset {
             SmartPreset::SmartBalanced => {
                 self.f10_picture_target = F10PictureTarget::KeepUserCurrent;
                 self.neural_clarity = hw.recommended_neural_clarity();
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rt_gi_ultra = adv.tier == GhPresetTier::Max;
+                self.gh_rr_raw = adv.tier >= GhPresetTier::High;
+                self.gh_rr_coat = true;
+                self.vodka_ray_reconstruction = adv.upscaler == "dlss-rr";
                 self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
-                self.vodka_crowd_density_pct = 100;
-                self.vodka_traffic_density_pct = 100;
+                if adv.limit_busy_rows {
+                    self.vodka_crowd_density_pct = 75;
+                    self.vodka_traffic_density_pct = 75;
+                } else {
+                    self.vodka_crowd_density_pct = 100;
+                    self.vodka_traffic_density_pct = 100;
+                }
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxFpsSeriesS => {
@@ -4285,9 +4613,12 @@ impl BoostConfig {
                 // Zero-copy native upscaler sharpening + RS Motion-Adaptive RCAS gives maximum FPS!
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.rs_anti_blur = true;
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rt_gi_ultra = false;
+                self.gh_rr_raw = false;
+                self.gh_rr_coat = true;
+                self.vodka_ray_reconstruction = false;
                 self.vodka_async_compute = false;
-                self.vodka_draw_scale_pct = 85;
+                self.vodka_draw_scale_pct = 75;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
                 apply_nvidia_standard_defaults(self);
@@ -4316,11 +4647,19 @@ impl BoostConfig {
                 self.pipeline_wait_ms = hw.recommended_pipeline_wait_ms();
                 self.neural_clarity = hw.recommended_neural_clarity();
                 self.rs_anti_blur = true;
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rt_gi_ultra = false;
+                self.gh_rr_raw = false;
+                self.gh_rr_coat = true;
+                self.vodka_ray_reconstruction = adv.upscaler == "dlss-rr";
                 self.vodka_async_compute = false;
-                self.vodka_draw_scale_pct = 100;
-                self.vodka_crowd_density_pct = 100;
-                self.vodka_traffic_density_pct = 100;
+                self.vodka_draw_scale_pct = 85;
+                if adv.limit_busy_rows {
+                    self.vodka_crowd_density_pct = 75;
+                    self.vodka_traffic_density_pct = 75;
+                } else {
+                    self.vodka_crowd_density_pct = 100;
+                    self.vodka_traffic_density_pct = 100;
+                }
                 apply_nvidia_standard_defaults(self);
             }
             SmartPreset::MaxRtDlss5CitySafe
@@ -4421,7 +4760,10 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 self.rs_anti_blur = true;
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rr_raw = true;
+                self.gh_rr_coat = true;
+                self.gh_rt_gi_ultra = hw.vram_mb == 0 || hw.vram_mb >= 14_500;
+                self.vodka_ray_reconstruction = hw.is_nvidia && (hw.vram_mb == 0 || hw.vram_mb >= 8_000);
                 self.vodka_async_compute = false;
                 self.weather_fix = true;
                 self.vodka_draw_scale_pct = 100;
@@ -4470,7 +4812,10 @@ impl BoostConfig {
                 self.neural_clarity = NeuralClarityMode::Off;
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 self.rs_anti_blur = true;
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rr_raw = true;
+                self.gh_rr_coat = true;
+                self.gh_rt_gi_ultra = hw.vram_mb == 0 || hw.vram_mb >= 14_500;
+                self.vodka_ray_reconstruction = hw.is_nvidia && (hw.vram_mb == 0 || hw.vram_mb >= 8_000);
                 self.vodka_async_compute = false;
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
@@ -4501,9 +4846,12 @@ impl BoostConfig {
                 self.kept_mips_mb = 512;
                 self.dstorage_staging_mb = 32;
                 self.neural_clarity = hw.recommended_neural_clarity();
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.gh_rt_gi_ultra = false;
+                self.gh_rr_raw = false;
+                self.gh_rr_coat = true;
+                self.vodka_ray_reconstruction = false;
                 self.vodka_async_compute = false;
-                self.vodka_draw_scale_pct = 85;
+                self.vodka_draw_scale_pct = 75;
                 self.vodka_crowd_density_pct = 75;
                 self.vodka_traffic_density_pct = 75;
                 apply_nvidia_standard_defaults(self);
@@ -4646,6 +4994,14 @@ impl BoostConfig {
                 self.vodka_draw_scale_pct = 100;
                 self.vodka_crowd_density_pct = 100;
                 self.vodka_traffic_density_pct = 100;
+                self.gh_rr_raw = true;
+                self.gh_rr_coat = true;
+                self.gh_rt_gi_ultra = true;
+                self.gh_skip_aim_prefetch = true;
+                self.gh_wave_folded = true;
+                self.gh_d16_bias = true;
+                self.gh_record_room = true;
+                self.gh_native_menu = true;
             }
         }
         // Whenever a preset enables Larp native F10 Frame Gen (e.g. Series X Max RT 4x FG,
@@ -5142,6 +5498,14 @@ impl BoostConfig {
             get_u32("vodka_traffic_density_pct", cfg.vodka_traffic_density_pct);
         cfg.bogdy_streamline_shield =
             get_bool("bogdy_streamline_shield", cfg.bogdy_streamline_shield);
+        cfg.gh_rr_raw = get_bool("gh_rr_raw", cfg.gh_rr_raw);
+        cfg.gh_rr_coat = get_bool("gh_rr_coat", cfg.gh_rr_coat);
+        cfg.gh_rt_gi_ultra = get_bool("gh_rt_gi_ultra", cfg.gh_rt_gi_ultra);
+        cfg.gh_skip_aim_prefetch = get_bool("gh_skip_aim_prefetch", cfg.gh_skip_aim_prefetch);
+        cfg.gh_wave_folded = get_bool("gh_wave_folded", cfg.gh_wave_folded);
+        cfg.gh_d16_bias = get_bool("gh_d16_bias", cfg.gh_d16_bias);
+        cfg.gh_record_room = get_bool("gh_record_room", cfg.gh_record_room);
+        cfg.gh_native_menu = get_bool("gh_native_menu", cfg.gh_native_menu);
 
         // One-time migration for configs written before v1.7.14 where NVIDIA defaulted to
         // reflex_sleep=1 (causing ~50 ms Streamline pre-tick sleep stalls) and Blackwell
@@ -5358,7 +5722,17 @@ impl BoostConfig {
              vodka_draw_scale_pct={}\r\n\
              vodka_crowd_density_pct={}\r\n\
              vodka_traffic_density_pct={}\r\n\
-             bogdy_streamline_shield={}\r\n",
+             bogdy_streamline_shield={}\r\n\
+             \r\n\
+             [GoldenHour]\r\n\
+             gh_rr_raw={}\r\n\
+             gh_rr_coat={}\r\n\
+             gh_rt_gi_ultra={}\r\n\
+             gh_skip_aim_prefetch={}\r\n\
+             gh_wave_folded={}\r\n\
+             gh_d16_bias={}\r\n\
+             gh_record_room={}\r\n\
+             gh_native_menu={}\r\n",
             env!("CARGO_PKG_VERSION"),
             self.auto_tuned_gpu,
             self.auto_tuned_vram_mb,
@@ -5519,6 +5893,14 @@ impl BoostConfig {
             self.vodka_crowd_density_pct,
             self.vodka_traffic_density_pct,
             b_u8(self.bogdy_streamline_shield),
+            b_u8(self.gh_rr_raw),
+            b_u8(self.gh_rr_coat),
+            b_u8(self.gh_rt_gi_ultra),
+            b_u8(self.gh_skip_aim_prefetch),
+            b_u8(self.gh_wave_folded),
+            b_u8(self.gh_d16_bias),
+            b_u8(self.gh_record_room),
+            b_u8(self.gh_native_menu),
         )
     }
 
@@ -6862,5 +7244,260 @@ mod tests {
         let loaded = BoostConfig::load(&dir, &hw);
         assert_eq!(loaded.picture, p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn golden_hour_switches_ini_roundtrip_and_defaults() {
+        let dir = std::env::temp_dir().join(format!("m0_gh_ini_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        assert!(cfg.gh_rr_raw);
+        assert!(cfg.gh_rr_coat);
+        assert!(cfg.gh_rt_gi_ultra);
+        assert!(cfg.gh_skip_aim_prefetch);
+        assert!(cfg.gh_wave_folded);
+        assert!(cfg.gh_d16_bias);
+        assert!(cfg.gh_record_room);
+        assert!(cfg.gh_native_menu);
+
+        cfg.gh_rr_raw = false;
+        cfg.gh_rr_coat = false;
+        cfg.gh_rt_gi_ultra = false;
+        cfg.gh_skip_aim_prefetch = false;
+        cfg.gh_wave_folded = false;
+        cfg.gh_d16_bias = false;
+        cfg.gh_record_room = false;
+        cfg.gh_native_menu = false;
+        cfg.save(&dir).unwrap();
+
+        let loaded = BoostConfig::load(&dir, &hw);
+        assert!(!loaded.gh_rr_raw);
+        assert!(!loaded.gh_rr_coat);
+        assert!(!loaded.gh_rt_gi_ultra);
+        assert!(!loaded.gh_skip_aim_prefetch);
+        assert!(!loaded.gh_wave_folded);
+        assert!(!loaded.gh_d16_bias);
+        assert!(!loaded.gh_record_room);
+        assert!(!loaded.gh_native_menu);
+
+        let mut stock = loaded;
+        stock.apply_preset(SmartPreset::StockClean, &hw);
+        assert!(stock.gh_rr_raw);
+        assert!(stock.gh_rr_coat);
+        assert!(stock.gh_rt_gi_ultra);
+        assert!(stock.gh_skip_aim_prefetch);
+        assert!(stock.gh_wave_folded);
+        assert!(stock.gh_d16_bias);
+        assert!(stock.gh_record_room);
+        assert!(stock.gh_native_menu);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn gh_hw(name: &str, vendor_id: u32, vram_mb: u32, w: u32, h: u32, cpu: &str, threads: u32, ram_mb: u64) -> HardwareProfile {
+        let (gpu_vendor, gpu_arch) = classify_gpu(name, vendor_id);
+        HardwareProfile {
+            logical_cpus: threads,
+            cpu_brand: cpu.into(),
+            total_ram_mb: ram_mb,
+            gpu_name: name.into(),
+            gpu_vendor_id: vendor_id,
+            gpu_device_id: 0,
+            gpu_vendor,
+            gpu_arch,
+            vram_mb,
+            is_nvidia: gpu_vendor == GpuVendor::Nvidia,
+            is_amd: gpu_vendor == GpuVendor::Amd,
+            is_intel: gpu_vendor == GpuVendor::Intel,
+            is_ryzen_or_amd_cpu: cpu.to_ascii_lowercase().contains("amd") || cpu.to_ascii_lowercase().contains("ryzen"),
+            is_intel_hybrid_cpu: false,
+            display_w: w,
+            display_h: h,
+            display_hz: 144,
+            windows_hdr_active: false,
+            hdr_supported: false,
+        }
+    }
+
+    #[test]
+    fn golden_hour_preset_advisor_gpu_matrix() {
+        // RTX 5090 1440p -> Max + dlss-rr
+        let adv_5090_2k = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 5090", 0x10DE, 32_607, 2560, 1440, "AMD Ryzen 9 9950X3D", 32, 65_536,
+        ));
+        assert_eq!(adv_5090_2k.tier, GhPresetTier::Max);
+        assert_eq!(adv_5090_2k.upscaler, "dlss-rr");
+        assert!(!adv_5090_2k.limit_busy_rows);
+
+        // RTX 5090 4K -> High (stepped down from Max)
+        let adv_5090_4k = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 5090", 0x10DE, 32_607, 3840, 2160, "AMD Ryzen 9 9950X3D", 32, 65_536,
+        ));
+        assert_eq!(adv_5090_4k.tier, GhPresetTier::High);
+        assert_eq!(adv_5090_4k.upscaler, "dlss-rr");
+        assert_eq!(adv_5090_4k.upscaler_mode, "quality");
+
+        // RTX 5060 Ti 16G 1440p -> High + dlss-rr
+        let adv_5060ti = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 5060 Ti", 0x10DE, 16_311, 2560, 1440, "AMD Ryzen 7 7800X3D", 16, 32_768,
+        ));
+        assert_eq!(adv_5060ti.tier, GhPresetTier::High);
+        assert_eq!(adv_5060ti.upscaler, "dlss-rr");
+
+        // RTX 4060 Laptop 8G 1080p -> Light (stepped down from Balanced) + still dlss-rr!
+        let adv_4060l = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 4060 Laptop GPU", 0x10DE, 8_188, 1920, 1080, "Intel Core i7-13700H", 20, 32_768,
+        ));
+        assert_eq!(adv_4060l.tier, GhPresetTier::Light);
+        assert_eq!(adv_4060l.upscaler, "dlss-rr");
+
+        // RTX 3080 10G -> High + dlss (no RR) with grain reason note
+        let adv_3080 = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 3080", 0x10DE, 10_077, 2560, 1440, "AMD Ryzen 7 5800X3D", 16, 32_768,
+        ));
+        assert_eq!(adv_3080.tier, GhPresetTier::High);
+        assert_eq!(adv_3080.upscaler, "dlss");
+        assert!(adv_3080.reasons.iter().any(|r| r.to_ascii_lowercase().contains("grain")));
+
+        // RX 9070 XT 16G -> High + fsr
+        let adv_9070 = golden_hour_preset_advice(&gh_hw(
+            "AMD Radeon RX 9070 XT", 0x1002, 16_304, 2560, 1440, "AMD Ryzen 7 9800X3D", 16, 32_768,
+        ));
+        assert_eq!(adv_9070.tier, GhPresetTier::High);
+        assert_eq!(adv_9070.upscaler, "fsr");
+
+        // Arc B580 12G -> Balanced + fsr
+        let adv_b580 = golden_hour_preset_advice(&gh_hw(
+            "Intel Arc B580 Graphics", 0x8086, 12_288, 2560, 1440, "AMD Ryzen 7 7700", 16, 32_768,
+        ));
+        assert_eq!(adv_b580.tier, GhPresetTier::Balanced);
+        assert_eq!(adv_b580.upscaler, "fsr");
+
+        // 6-core non-X3D (12 threads, 32GB) -> limit_busy_rows = true
+        let adv_6c_std = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 4070", 0x10DE, 12_282, 2560, 1440, "AMD Ryzen 5 7600", 12, 32_768,
+        ));
+        assert!(adv_6c_std.limit_busy_rows);
+
+        // 6-core X3D (12 threads, 32GB) -> limit_busy_rows = false
+        let adv_6c_x3d = golden_hour_preset_advice(&gh_hw(
+            "NVIDIA GeForce RTX 4070", 0x10DE, 12_282, 2560, 1440, "AMD Ryzen 5 7600X3D", 12, 32_768,
+        ));
+        assert!(!adv_6c_x3d.limit_busy_rows);
+    }
+
+    #[test]
+    fn golden_hour_fit_for_tier_and_preset_coordination() {
+        let hw_5090_1440 = gh_hw(
+            "NVIDIA GeForce RTX 5090", 0x10DE, 32_607, 2560, 1440, "AMD Ryzen 9 9950X3D", 32, 65_536,
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::Light, &hw_5090_1440),
+            ("dlss-rr", "balanced", "off")
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::Balanced, &hw_5090_1440),
+            ("dlss-rr", "quality", "2x")
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::High, &hw_5090_1440),
+            ("dlss-rr", "quality", "2x")
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::Max, &hw_5090_1440),
+            ("dlss-rr", "ultra quality", "3x")
+        );
+
+        let hw_5090_4k = gh_hw(
+            "NVIDIA GeForce RTX 5090", 0x10DE, 32_607, 3840, 2160, "AMD Ryzen 9 9950X3D", 32, 65_536,
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::Light, &hw_5090_4k),
+            ("dlss-rr", "performance", "off")
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::Max, &hw_5090_4k),
+            ("dlss-rr", "quality", "3x")
+        );
+
+        let hw_5060ti = gh_hw(
+            "NVIDIA GeForce RTX 5060 Ti", 0x10DE, 16_311, 2560, 1440, "AMD Ryzen 7 7800X3D", 16, 32_768,
+        );
+        let hw_3080 = gh_hw(
+            "NVIDIA GeForce RTX 3080", 0x10DE, 10_077, 2560, 1440, "AMD Ryzen 7 5800X3D", 16, 32_768,
+        );
+        let hw_6c_16g = gh_hw(
+            "NVIDIA GeForce RTX 4060", 0x10DE, 8_188, 1920, 1080, "AMD Ryzen 5 7600", 12, 16_384,
+        );
+        assert_eq!(
+            golden_hour_fit_for_tier(GhPresetTier::High, &hw_3080),
+            ("dlss", "quality", "2x")
+        );
+
+        // SmartBalanced (Auto-Tune) coordinates with advisor tier
+        let mut c = BoostConfig::for_hardware(&hw_5090_1440);
+        c.apply_preset(SmartPreset::SmartBalanced, &hw_5090_1440);
+        assert!(c.gh_rt_gi_ultra);
+        assert!(c.gh_rr_raw);
+        assert!(c.gh_rr_coat);
+        assert!(c.vodka_ray_reconstruction);
+        assert_eq!(c.vodka_crowd_density_pct, 100);
+
+        c.apply_preset(SmartPreset::SmartBalanced, &hw_5060ti);
+        assert!(!c.gh_rt_gi_ultra);
+        assert!(c.gh_rr_raw);
+        assert!(c.vodka_ray_reconstruction);
+
+        c.apply_preset(SmartPreset::SmartBalanced, &hw_3080);
+        assert!(!c.gh_rt_gi_ultra);
+        assert!(c.gh_rr_raw);
+        assert!(!c.vodka_ray_reconstruction);
+
+        c.apply_preset(SmartPreset::SmartBalanced, &hw_6c_16g);
+        assert!(!c.gh_rt_gi_ultra);
+        assert!(!c.gh_rr_raw);
+        assert!(c.vodka_ray_reconstruction);
+        assert_eq!(c.vodka_crowd_density_pct, 75);
+        assert_eq!(c.vodka_traffic_density_pct, 75);
+
+        // MaxFpsSeriesS / LowVramSafe disable RR & use 75% draw scale for genuine raw FPS;
+        // SeriesXBalanced keeps GI Ultra & RR Raw OFF with 85% draw scale.
+        for preset in [SmartPreset::MaxFpsSeriesS, SmartPreset::LowVramSafe] {
+            c.apply_preset(preset, &hw_5090_1440);
+            assert!(!c.gh_rt_gi_ultra);
+            assert!(!c.gh_rr_raw);
+            assert!(c.gh_rr_coat);
+            assert!(!c.vodka_ray_reconstruction);
+            assert_eq!(c.vodka_draw_scale_pct, 75);
+            assert!(c.gh_skip_aim_prefetch && c.gh_wave_folded && c.gh_d16_bias && c.gh_record_room);
+
+            c.apply_preset(preset, &hw_3080);
+            assert!(!c.vodka_ray_reconstruction);
+        }
+        c.apply_preset(SmartPreset::SeriesXBalanced, &hw_5090_1440);
+        assert!(!c.gh_rt_gi_ultra);
+        assert!(!c.gh_rr_raw);
+        assert!(c.gh_rr_coat);
+        assert!(c.vodka_ray_reconstruction);
+        assert_eq!(c.vodka_draw_scale_pct, 85);
+        c.apply_preset(SmartPreset::SeriesXBalanced, &hw_3080);
+        assert!(!c.vodka_ray_reconstruction);
+        c.apply_preset(SmartPreset::SeriesXBalanced, &hw_6c_16g);
+        assert_eq!(c.vodka_crowd_density_pct, 75);
+        assert_eq!(c.vodka_traffic_density_pct, 75);
+
+        // MaxVisualsRt / Ps5ProQuality enable raw RR + coat, gate GI Ultra on >= 14.5 GB VRAM
+        for preset in [SmartPreset::MaxVisualsRt, SmartPreset::Ps5ProQuality] {
+            c.apply_preset(preset, &hw_5060ti);
+            assert!(c.gh_rr_raw && c.gh_rr_coat && c.gh_rt_gi_ultra);
+            assert!(c.vodka_ray_reconstruction);
+
+            c.apply_preset(preset, &hw_3080);
+            assert!(c.gh_rr_raw && c.gh_rr_coat);
+            assert!(!c.gh_rt_gi_ultra);
+            assert!(c.vodka_ray_reconstruction);
+        }
     }
 }

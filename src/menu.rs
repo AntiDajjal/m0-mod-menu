@@ -504,6 +504,14 @@ pub enum ItemAction {
     ToggleReflex2AllowFg,
     ToggleReflex2TrueKeys,
     ToggleVodkaRayReconstruction,
+    ToggleGhRrRaw,
+    ToggleGhRrCoat,
+    ToggleGhRtGiUltra,
+    ToggleGhSkipAimPrefetch,
+    ToggleGhWaveFolded,
+    ToggleGhD16Bias,
+    ToggleGhRecordRoom,
+    ToggleGhNativeMenu,
     CycleVodkaSharpener,
     ToggleVodkaAsyncCompute,
     ToggleVodkaVsync,
@@ -3631,6 +3639,46 @@ impl BoostMenuState {
                 save_auto = true;
                 sync_vodka_settings = true;
             }
+            ItemAction::ToggleGhRrRaw => {
+                self.cfg.gh_rr_raw = !self.cfg.gh_rr_raw;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhRrCoat => {
+                self.cfg.gh_rr_coat = !self.cfg.gh_rr_coat;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhRtGiUltra => {
+                self.cfg.gh_rt_gi_ultra = !self.cfg.gh_rt_gi_ultra;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhSkipAimPrefetch => {
+                self.cfg.gh_skip_aim_prefetch = !self.cfg.gh_skip_aim_prefetch;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhWaveFolded => {
+                self.cfg.gh_wave_folded = !self.cfg.gh_wave_folded;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhD16Bias => {
+                self.cfg.gh_d16_bias = !self.cfg.gh_d16_bias;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhRecordRoom => {
+                self.cfg.gh_record_room = !self.cfg.gh_record_room;
+                custom_tweaked = true;
+                save_auto = true;
+            }
+            ItemAction::ToggleGhNativeMenu => {
+                self.cfg.gh_native_menu = !self.cfg.gh_native_menu;
+                custom_tweaked = true;
+                save_auto = true;
+            }
             ItemAction::CycleVodkaSharpener => {
                 self.cfg.vodka_sharpener = self.cfg.vodka_sharpener.next();
                 self.cfg
@@ -6157,6 +6205,47 @@ impl BoostMenuState {
                     "Prevents decoded cache from filling your SSD",
                     "Caps Larp\\cache\\dstorage size (64-128 GB ideal).",
                 ),
+                MenuItem::divider("GOLDEN HOUR / FRONTIER FIXES"),
+                MenuItem::toggle(
+                    "Skip Aim Zoom Prefetch",
+                    c.gh_skip_aim_prefetch,
+                    ItemAction::ToggleGhSkipAimPrefetch,
+                    ApplyMode::SyncSettings,
+                    "LARP_SKIP_AIM_PREFETCH — reduces zoom-in/out frame spikes",
+                    "Disables extra prefetch bursts when aiming or releasing zoom (takes effect on restart).",
+                ),
+                MenuItem::toggle(
+                    "Wave-Folded Fog/Sky Fix",
+                    c.gh_wave_folded,
+                    ItemAction::ToggleGhWaveFolded,
+                    ApplyMode::SyncSettings,
+                    "LARP_WAVE_FOLDED — fixes dark/white blocks in fog/sky",
+                    "Prevents wave-folding artifacts on 32-lane NVIDIA hosts (takes effect on restart).",
+                ),
+                MenuItem::toggle(
+                    "D16 Headlight Shadow Fix",
+                    c.gh_d16_bias,
+                    ItemAction::ToggleGhD16Bias,
+                    ApplyMode::SyncSettings,
+                    "LARP_D16_BIAS — removes shadow ripples on headlights",
+                    "Applies depth bias correction for ring-shaped car headlight ripples (next launch).",
+                ),
+                MenuItem::toggle(
+                    "40K Draw Record Room",
+                    c.gh_record_room,
+                    ItemAction::ToggleGhRecordRoom,
+                    ApplyMode::SyncSettings,
+                    "LARP_RECORD_ROOM — prevents crowded 0xC0000005 crashes",
+                    "Expands draw record pool to 40,000 entries for dense scenes (next launch).",
+                ),
+                MenuItem::toggle(
+                    "Native F10 Pause Menu",
+                    c.gh_native_menu,
+                    ItemAction::ToggleGhNativeMenu,
+                    ApplyMode::SyncSettings,
+                    "LARP_NATIVE_MENU — Golden Hour F10 inside Pause Settings",
+                    "Keep ON for Golden Hour's native Pause Settings integration (next launch).",
+                ),
                 ]);
                 items
             }
@@ -6310,6 +6399,31 @@ impl BoostMenuState {
                         ApplyMode::SyncSettings,
                         "Experimental RAM trimmer (keep OFF normally)",
                         "Frees idle host copies after 8 frames when needed.",
+                    ),
+                    MenuItem::divider("GOLDEN HOUR RT & RR"),
+                    MenuItem::toggle(
+                        "Raw RR Reflections",
+                        c.gh_rr_raw,
+                        ItemAction::ToggleGhRrRaw,
+                        ApplyMode::SyncSettings,
+                        "LARP_RR_RAW — Foxhound raw per-pixel RR reflections",
+                        "Emits LARP_RR_RAW=1 when Ray Reconstruction is enabled, or 0 to disable (next launch).",
+                    ),
+                    MenuItem::toggle(
+                        "RR Clear Coat / Wet Film",
+                        c.gh_rr_coat,
+                        ItemAction::ToggleGhRrCoat,
+                        ApplyMode::SyncSettings,
+                        "LARP_RR_COAT — clear coat & wet film roughness guides",
+                        "Keeps wet-surface roughness guides active for Ray Reconstruction (next launch).",
+                    ),
+                    MenuItem::toggle(
+                        "RT GI Ultra Tier",
+                        c.gh_rt_gi_ultra,
+                        ItemAction::ToggleGhRtGiUltra,
+                        ApplyMode::SyncSettings,
+                        "LARP_RT_GI_ULTRA — true GI Ultra (OFF holds at High)",
+                        "Allows true Ultra RT Global Illumination tier on Golden Hour / Frontier (next launch).",
                     ),
                 ]
             }

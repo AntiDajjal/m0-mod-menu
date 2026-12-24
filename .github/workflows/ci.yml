@@ -31,14 +31,16 @@ jobs:
       - name: Run installer unit tests
         run: cargo test -p m0-setup
 
-      - name: Build release Larp, VODKA, VIctory Bogdy NVIDIA & Trainer-Only EXEs
+      - name: Build release Universal, Larp, LMB, VODKA, VIctory Bogdy NVIDIA & Trainer-Only EXEs
         run: cargo build --release -p m0-setup
 
       - name: Package & checksum release artifacts
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\M0-Universal-Launcher.exe dist\M0-Universal-Launcher.exe
           Copy-Item target\release\M0-Mod-Menu-Larp.exe dist\M0-Mod-Menu-Larp.exe
+          Copy-Item target\release\M0-LarpMoreBetter-Launcher.exe dist\M0-LarpMoreBetter-Launcher.exe
           Copy-Item target\release\M0-Vodka-Booster.exe dist\M0-Vodka-Booster.exe
           Copy-Item target\release\VIctory-Bogdy-nvidia-Launcher.exe dist\VIctory-Bogdy-nvidia-Launcher.exe
           Copy-Item target\release\M0-Trainer-Only.exe dist\M0-Trainer-Only.exe

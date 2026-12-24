@@ -5,12 +5,16 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use m0_mod_menu::animator::damp;
-use m0_mod_menu::config::{HardwareProfile, Language};
+use m0_mod_menu::config::{BoostConfig, HardwareProfile, Language};
 use m0_mod_menu::updater::UpdateState;
 
 use crate::ops;
+use crate::universal_ops::{
+    self, GraphicsSubTab, LegacyArtifact, RuntimeTarget, SettingId, Top5Preset, TuningSubTab,
+    UniversalPaths,
+};
 
-/// Logical DIP dimensions (`900x620` modern wide glass layout, scaled crisply for 100%–200% DPI).
+/// Logical DIP dimensions (`900x620` legacy glass layout, scaled crisply for 100%–200% DPI).
 pub const BASE_W: i32 = 900;
 pub const BASE_H: i32 = 620;
 pub const TOPBAR_H: i32 = 44;
@@ -18,6 +22,19 @@ pub const SIDEBAR_W: i32 = 176;
 pub const CONTENT_X: i32 = SIDEBAR_W;
 pub const CONTENT_W: i32 = BASE_W - SIDEBAR_W;
 pub const DRAWER_MAX_H: i32 = 220;
+
+/// M0 Universal Launcher v3.0 — 4-Zone Desktop Shell logical DIP dimensions (`1200x740`).
+pub const UNI_W: i32 = 1200;
+pub const UNI_H: i32 = 740;
+pub const UNI_TOP_H: i32 = 54;
+pub const UNI_RAIL_W: i32 = 68;
+pub const UNI_INSPECT_W: i32 = 276;
+pub const UNI_DOCK_H: i32 = 64;
+/// Global setting search native EDIT box in the Universal Top Command Bar.
+pub const UNI_SEARCH_X: i32 = 548;
+pub const UNI_SEARCH_Y: i32 = 14;
+pub const UNI_SEARCH_W: i32 = 216;
+pub const UNI_SEARCH_H: i32 = 26;
 
 /// Native path input box placement (in logical DIP coordinates, visible on Dashboard tab only).
 pub const PATH_EDIT_X: i32 = CONTENT_X + 40;
@@ -66,6 +83,9 @@ impl LauncherTheme {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppEdition {
+    /// `M0-Universal-Launcher.exe` — Unified v3.0 Universal Launcher consolidating Larp, VODKA,
+    /// Victory/Bogdy (AMD & NVIDIA), LarpMoreBetter (LMB), and Trainer-Only into one binary.
+    Universal,
     /// `M0-Mod-Menu-Larp.exe` — Full Larp Edition (Booster + Picture Studio + Trainer + Injector).
     LarpSetup,
     /// `M0-Vodka-Booster.exe` — Dedicated VODKA Edition (`skuza-oss/vodka`: root `vodka.exe`, `mods\`, `launcher-config.json`, VODKA `settings.ini`).
@@ -79,6 +99,11 @@ pub enum AppEdition {
 }
 
 impl AppEdition {
+    #[inline]
+    pub const fn is_universal(self) -> bool {
+        matches!(self, Self::Universal)
+    }
+
     #[inline]
     pub const fn is_standalone_only(self) -> bool {
         matches!(self, Self::TrainerOnly)
@@ -107,6 +132,36 @@ pub enum NavTab {
     Standalone = 2,
     Keybinds = 3,
     Settings = 4,
+}
+
+/// 5-item Slim Left Icon Rail navigation for M0 Universal Launcher v3.0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UniversalTab {
+    Home = 0,
+    Graphics = 1,
+    Tuning = 2,
+    Keybinds = 3,
+    Settings = 4,
+}
+
+impl UniversalTab {
+    pub const ALL: [UniversalTab; 5] = [
+        Self::Home,
+        Self::Graphics,
+        Self::Tuning,
+        Self::Keybinds,
+        Self::Settings,
+    ];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Graphics => "Graphics",
+            Self::Tuning => "Tuning",
+            Self::Keybinds => "Binds",
+            Self::Settings => "Settings",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +267,7 @@ pub enum HitId {
     ModalBackdrop,
     ModalCancelUninstall,
     ModalConfirmUninstall,
+    ModalConfirmUninstallLauncher,
     DrawerCopyLog,
     DrawerClose,
     BtnScanProcesses,
@@ -226,6 +282,37 @@ pub enum HitId {
     BtnInjectNow,
     BtnOpenStandaloneDir,
     BtnCleanStandaloneCache,
+    // --- Universal Launcher v3.0 Hit IDs ---
+    UniNav(UniversalTab),
+    UniRuntime(RuntimeTarget),
+    UniPreset(Top5Preset),
+    UniGfxSub(GraphicsSubTab),
+    UniTuneSub(TuningSubTab),
+    UniSettingRow(SettingId),
+    UniSettingPrev(SettingId),
+    UniSettingNext(SettingId),
+    UniSettingToggle(SettingId),
+    UniResetInspected,
+    UniToggleChangedOnly,
+    UniResetSection,
+    UniSearchClear,
+    UniProfileCycle,
+    UniLangCycle,
+    UniDockTarget(u8),
+    UniPlayMain,
+    UniPlaySplit,
+    UniQuickLaunch(u8),
+    UniBrowseRuntime(RuntimeTarget),
+    UniInstallRuntime(RuntimeTarget),
+    UniUninstallRuntime(RuntimeTarget),
+    UniUninstallCompleteLauncher,
+    UniOneClickFixAll,
+    UniRestartAsAdmin,
+    UniDismissAdminBanner,
+    UniRepairLarpIni,
+    UniUndoPreset,
+    UniToggleGhViseGuard,
+    UniSaveConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -319,6 +406,10 @@ pub struct LauncherState {
     pub bogdy_skip_intro: bool,
     pub bogdy_dualsense_on: bool,
     pub bogdy_dlssnr_ready: bool,
+    /// Detected VIctory Bogdy engine version string (e.g. `"v3.1.1"` from folder / `config.json`).
+    pub bogdy_version: String,
+    /// True when detected VIctory Bogdy engine is AMD-only (`build-info.json` `profile == "amd"` or `v3.x+`).
+    pub bogdy_amd_only_engine: bool,
     pub lmb_profile: String,
     pub lmb_rr_raw: bool,
     pub lmb_rt_crisp: bool,
@@ -358,6 +449,7 @@ pub struct LauncherState {
     pub log_scroll: usize,
     pub logs: Vec<LogEntry>,
     pub confirm_uninstall_open: bool,
+    pub confirm_uninstall_launcher_open: bool,
     pub dropzone_hover: bool,
     pub copied_log_until: Option<Instant>,
     /// Temporary launch/action banner shown cleanly in the dashboard footer caption.
@@ -388,9 +480,58 @@ pub struct LauncherState {
 
     /// Populated by renderer every paint so hit-testing matches painted geometry pixel-for-pixel.
     pub hit_rects: Vec<(UiRect, HitId)>,
+
+    // --- M0 Universal Launcher v3.0 State ---
+    pub uni_tab: UniversalTab,
+    pub uni_runtime: RuntimeTarget,
+    pub uni_paths: UniversalPaths,
+    /// Per-port M0 installation status: `[0=Larp, 1=Vodka, 2=Bogdy, 3=Lmb]`.
+    pub uni_installed: [bool; 4],
+    pub uni_preset: Top5Preset,
+    pub uni_profile_idx: u8,
+    pub uni_gfx_sub: GraphicsSubTab,
+    pub uni_tune_sub: TuningSubTab,
+    pub uni_search: String,
+    pub uni_show_changed: bool,
+    pub uni_hovered_setting: SettingId,
+    pub uni_scroll_y: i32,
+    pub uni_max_scroll: i32,
+    pub uni_launch_popover: bool,
+    pub uni_cfg: BoostConfig,
+    pub uni_defaults: BoostConfig,
+    pub uni_legacy_artifacts: Vec<LegacyArtifact>,
+    /// Quick console target pill on Sticky Launch Dock: 0 = Series S, 1 = Series X, 2 = PS5 Pro.
+    pub uni_dock_target: u8,
+    pub migrated_from_exe: Option<String>,
+    /// Whether the current launcher process holds Windows Administrator elevation.
+    pub is_elevated: bool,
+    /// When `Some`, displays the Administrator Rights Required UAC banner across the workspace.
+    pub admin_banner_reason: Option<String>,
+    /// True when `<port>\M0ModMenu\m0_preset_undo.ini` is available to restore previous `settings.ini` values.
+    pub uni_can_undo_preset: bool,
+    /// True when the detected Larp directory is a Golden Hour distribution (`golden-hour.json` or `GoldenHour.exe`).
+    pub gh_detected: bool,
+    /// True when Golden Hour's bundled VISE 0.9.8 trainer (`trainer.vise_menu`) is enabled in `mods.ini`.
+    pub gh_vise_enabled: bool,
+    /// Hardware-probed Golden Hour smart preset advice (tier, reasons, upscaler, FG, busy-row guard).
+    pub gh_advice: m0_mod_menu::config::GoldenHourAdvice,
 }
 
 impl LauncherState {
+    #[inline]
+    pub const fn is_universal(&self) -> bool {
+        self.edition.is_universal()
+    }
+
+    #[inline]
+    pub const fn window_size(&self) -> (i32, i32) {
+        if self.edition.is_universal() {
+            (UNI_W, UNI_H)
+        } else {
+            (BASE_W, BASE_H)
+        }
+    }
+
     #[inline]
     pub const fn is_standalone_only(&self) -> bool {
         self.edition.is_standalone_only()
@@ -464,6 +605,233 @@ impl LauncherState {
             initial_hk,
             ops::PresetChoice::KeepCurrent,
         )
+    }
+
+    pub fn new_universal(
+        hw: HardwareProfile,
+        initial_runtime: Option<RuntimeTarget>,
+        initial_dir: Option<PathBuf>,
+        initial_hk: ops::HotkeySettings,
+    ) -> Self {
+        let mut paths = if cfg!(test) {
+            UniversalPaths::default()
+        } else {
+            UniversalPaths::auto_detect_all()
+        };
+        let rt = initial_runtime.unwrap_or_else(|| paths.best_default_runtime());
+        if let Some(d) = initial_dir.as_deref() {
+            let valid = match rt {
+                RuntimeTarget::Larp => ops::normalize_larp_dir(d),
+                RuntimeTarget::Vodka => ops::normalize_vodka_dir(d),
+                RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(d),
+                RuntimeTarget::Lmb => ops::normalize_lmb_dir(d),
+                RuntimeTarget::TrainerOnly => None,
+            };
+            if let Some(norm) = valid {
+                paths.set(rt, Some(norm));
+            }
+        }
+        let active_dir = paths.get(rt).map(PathBuf::from);
+        let mut st = Self::new_with_edition(
+            AppEdition::Universal,
+            hw.clone(),
+            active_dir.clone(),
+            initial_hk,
+            ops::PresetChoice::SmartBalanced,
+        );
+        st.uni_paths = paths;
+        st.uni_runtime = rt;
+        st.uni_defaults = BoostConfig::for_hardware(&hw);
+        st.uni_cfg = universal_ops::load_universal_config(rt, active_dir.as_deref(), &hw);
+        // Keep Universal launcher language synced with saved launcher pref / active port M0Config.ini.
+        if let Some(saved_lang) = ops::load_saved_launcher_language() {
+            st.language = saved_lang;
+            st.uni_cfg.language = saved_lang;
+        } else {
+            st.language = st.uni_cfg.language;
+        }
+        st.mod_menu_only = if rt == RuntimeTarget::TrainerOnly {
+            true
+        } else {
+            st.uni_cfg.mod_menu_only
+        };
+        st.uni_preset = if st.uni_cfg.ultra_rt_visuals {
+            Top5Preset::TopNotchVisuals
+        } else if st.uni_cfg.ps5_pro_quality {
+            Top5Preset::TopNotchVisuals
+        } else {
+            Top5Preset::Balanced
+        };
+        st.uni_dock_target = if st.uni_cfg.ps5_pro_quality {
+            2
+        } else if matches!(
+            st.uni_cfg.f10_picture_target,
+            m0_mod_menu::config::F10PictureTarget::SeriesS1080Quality2xFg
+                | m0_mod_menu::config::F10PictureTarget::SeriesS1440Quality2xFg
+        ) {
+            0
+        } else {
+            1
+        };
+        st.sync_universal_runtime_status();
+        if !cfg!(test) {
+            st.uni_legacy_artifacts = universal_ops::scan_legacy_artifacts(&st.uni_paths);
+        }
+        let pending_legacy = st
+            .uni_legacy_artifacts
+            .iter()
+            .filter(|a| a.status == universal_ops::LegacyStatus::Detected)
+            .count();
+        st.push_log(
+            LogSeverity::Success,
+            format!(
+                "M0 Universal Launcher v3.0 ready — {} port(s) detected, active: {}, {} legacy build(s) found.",
+                st.uni_paths.detected_count(),
+                st.uni_runtime.full_label(st.hw.is_amd),
+                pending_legacy
+            ),
+        );
+        st
+    }
+
+    pub fn switch_universal_runtime(&mut self, rt: RuntimeTarget) {
+        self.uni_runtime = rt;
+        self.uni_scroll_y = 0;
+        self.uni_launch_popover = false;
+        let dir = self.uni_paths.get(rt).map(PathBuf::from);
+        self.uni_cfg = universal_ops::load_universal_config(rt, dir.as_deref(), &self.hw);
+        self.uni_cfg.language = self.language;
+        self.mod_menu_only = if rt == RuntimeTarget::TrainerOnly {
+            true
+        } else {
+            self.uni_cfg.mod_menu_only
+        };
+        self.sync_universal_runtime_status();
+        self.push_log(
+            LogSeverity::Info,
+            format!("Switched active runtime -> {}", rt.full_label(self.hw.is_amd)),
+        );
+    }
+
+    pub fn sync_universal_runtime_status(&mut self) {
+        let rt = self.uni_runtime;
+        let dir = self.uni_paths.get(rt).map(PathBuf::from);
+        self.larp_path_text = dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.last_loaded_dir = dir.clone();
+        self.path_valid = rt == RuntimeTarget::TrainerOnly || dir.is_some();
+        self.uni_installed = [
+            self.uni_paths.larp.as_deref().is_some_and(ops::is_m0_installed),
+            self.uni_paths.vodka.as_deref().is_some_and(ops::is_m0_installed_vodka),
+            self.uni_paths.bogdy.as_deref().is_some_and(ops::is_m0_installed_bogdy),
+            self.uni_paths.lmb.as_deref().is_some_and(ops::is_m0_installed_lmb),
+        ];
+        self.already_installed = match rt {
+            RuntimeTarget::Larp => self.uni_installed[0],
+            RuntimeTarget::Vodka => self.uni_installed[1],
+            RuntimeTarget::Bogdy => self.uni_installed[2],
+            RuntimeTarget::Lmb => self.uni_installed[3],
+            RuntimeTarget::TrainerOnly => true,
+        };
+        self.gh_detected = self
+            .uni_paths
+            .larp
+            .as_deref()
+            .is_some_and(universal_ops::is_golden_hour_dir);
+        self.gh_vise_enabled = self
+            .uni_paths
+            .larp
+            .as_deref()
+            .is_some_and(universal_ops::is_gh_vise_trainer_enabled);
+        self.uni_can_undo_preset = dir
+            .as_deref()
+            .is_some_and(|d| universal_ops::can_undo_gh_preset(rt, d));
+        self.gh_advice = m0_mod_menu::config::golden_hour_preset_advice(&self.hw);
+        self.optiscaler_detected = dir.as_deref().and_then(|d| match rt {
+            RuntimeTarget::Larp => ops::detect_optiscaler_in_larp(d),
+            RuntimeTarget::Vodka => ops::detect_optiscaler_in_vodka(d),
+            RuntimeTarget::Bogdy => ops::detect_optiscaler_in_bogdy(d),
+            _ => None,
+        });
+        self.dlss5_ready = dir.as_deref().is_some_and(ops::is_dlss5_installed);
+        self.dlss5_update_required = dir.as_deref().is_some_and(ops::is_dlss5_update_required);
+        self.fsr_latest_ready = dir.as_deref().is_some_and(ops::is_fsr_latest_installed);
+        self.fsr_update_required = dir.as_deref().is_some_and(ops::is_fsr_update_required);
+        self.amdnr_launcher_ready = dir
+            .as_deref()
+            .and_then(ops::amdnr_launcher_path)
+            .is_some();
+        self.amd_nr_backend = dir
+            .as_deref()
+            .map(ops::detect_amd_nr_backend)
+            .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None);
+        if rt == RuntimeTarget::Bogdy {
+            let (bogdy_ver, bogdy_amd_only) = dir
+                .as_deref()
+                .map(universal_ops::detect_bogdy_engine_info)
+                .unwrap_or_else(|| ("v3.1.1".to_owned(), false));
+            self.bogdy_version = bogdy_ver;
+            self.bogdy_amd_only_engine = bogdy_amd_only;
+            self.bogdy_streamline_shield = dir
+                .as_deref()
+                .map(|d| ops::load_bogdy_streamline_shield(d, &self.hw))
+                .unwrap_or(self.uni_cfg.bogdy_streamline_shield);
+            self.uni_cfg.bogdy_streamline_shield = self.bogdy_streamline_shield;
+            self.bogdy_env_patched = dir
+                .as_deref()
+                .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
+            self.bogdy_cache_dir = ops::resolve_bogdy_cache_dir().display().to_string();
+            if !cfg!(test) && self.hw.is_nvidia {
+                self.bogdy_nvprofile_ok = dir.as_deref().and_then(ops::probe_bogdy_nvprofile_status);
+            }
+        }
+        if rt == RuntimeTarget::Lmb
+            && let Some(d) = dir.as_deref()
+        {
+            let st = ops::read_lmb_status(d, !cfg!(test) && self.hw.is_nvidia);
+            self.lmb_profile = st.profile;
+            self.lmb_rr_raw = st.rr_raw;
+            self.lmb_rt_crisp = st.rt_crisp;
+            self.lmb_fg_mult = st.fg_mult;
+            self.lmb_cache_dir = st.cache_dir;
+            self.lmb_nvprofile_ok = st.nvprofile_ok;
+        }
+    }
+
+    pub fn apply_top5_preset(&mut self, preset: Top5Preset) {
+        self.uni_preset = preset;
+        self.selected_preset = preset.to_preset_choice();
+        preset.apply_to_config(&mut self.uni_cfg, &self.hw);
+        // Applying a performance/graphics preset on Larp, VODKA, or Bogdy must enable M0's
+        // booster pipeline so dxgi.dll never silently skips Phase A/B due to leaked mod_menu_only=1.
+        if matches!(
+            self.uni_runtime,
+            RuntimeTarget::Larp | RuntimeTarget::Vodka | RuntimeTarget::Bogdy
+        ) {
+            self.uni_cfg.mod_menu_only = false;
+            self.mod_menu_only = false;
+        }
+        self.uni_dock_target = if self.uni_cfg.ps5_pro_quality {
+            2
+        } else if preset == Top5Preset::MaxFps
+            || matches!(
+                self.uni_cfg.f10_picture_target,
+                m0_mod_menu::config::F10PictureTarget::SeriesS1080Quality2xFg
+                    | m0_mod_menu::config::F10PictureTarget::SeriesS1440Quality2xFg
+            )
+        {
+            0
+        } else {
+            1
+        };
+        let dir = self.uni_paths.get(self.uni_runtime);
+        let _ = universal_ops::save_universal_config(self.uni_runtime, dir, &self.uni_cfg);
+        self.push_log(
+            LogSeverity::Success,
+            format!("Applied Top 5 preset: {} ({})", preset.name(), preset.subtitle()),
+        );
     }
 
     pub fn new_with_edition(
@@ -562,6 +930,14 @@ impl LauncherState {
         } else {
             false
         };
+        let (bogdy_version, bogdy_amd_only_engine) = if is_bogdy {
+            initial_dir
+                .as_deref()
+                .map(universal_ops::detect_bogdy_engine_info)
+                .unwrap_or_else(|| ("v3.1.1".to_owned(), false))
+        } else {
+            ("v3.1.1".to_owned(), false)
+        };
         let lmb_status = if is_lmb {
             initial_dir
                 .as_deref()
@@ -600,6 +976,8 @@ impl LauncherState {
                 .unwrap_or(m0_mod_menu::amd_support::AmdNeuralBackend::None)
         };
 
+        let init_uni_cfg = BoostConfig::for_hardware(&hw);
+        let init_gh_advice = m0_mod_menu::config::golden_hour_preset_advice(&hw);
         let mut st = Self {
             edition,
             hw,
@@ -630,6 +1008,8 @@ impl LauncherState {
             bogdy_skip_intro,
             bogdy_dualsense_on,
             bogdy_dlssnr_ready,
+            bogdy_version,
+            bogdy_amd_only_engine,
             lmb_profile: lmb_status.profile,
             lmb_rr_raw: lmb_status.rr_raw,
             lmb_rt_crisp: lmb_status.rt_crisp,
@@ -667,6 +1047,7 @@ impl LauncherState {
             log_scroll: 0,
             logs: Vec::new(),
             confirm_uninstall_open: false,
+            confirm_uninstall_launcher_open: false,
             dropzone_hover: false,
             copied_log_until: None,
             status_banner: None,
@@ -689,7 +1070,32 @@ impl LauncherState {
             dl_progress_t: 0.0,
             anim_clock: 0.0,
             last_tick: Instant::now(),
-            hit_rects: Vec::with_capacity(32),
+            hit_rects: Vec::with_capacity(64),
+            uni_tab: UniversalTab::Home,
+            uni_runtime: RuntimeTarget::from_edition(edition),
+            uni_paths: UniversalPaths::default(),
+            uni_installed: [false; 4],
+            uni_preset: Top5Preset::from_preset_choice(initial_preset),
+            uni_profile_idx: 0,
+            uni_gfx_sub: GraphicsSubTab::All,
+            uni_tune_sub: TuningSubTab::All,
+            uni_search: String::new(),
+            uni_show_changed: false,
+            uni_hovered_setting: SettingId::UpscalerEngine,
+            uni_scroll_y: 0,
+            uni_max_scroll: 0,
+            uni_launch_popover: false,
+            uni_cfg: init_uni_cfg.clone(),
+            uni_defaults: init_uni_cfg,
+            uni_legacy_artifacts: Vec::new(),
+            uni_dock_target: 1,
+            migrated_from_exe: None,
+            is_elevated: universal_ops::is_process_elevated(),
+            admin_banner_reason: None,
+            uni_can_undo_preset: false,
+            gh_detected: false,
+            gh_vise_enabled: false,
+            gh_advice: init_gh_advice,
         };
         st.recent_crash_note = st
             .last_loaded_dir
@@ -743,7 +1149,7 @@ impl LauncherState {
             } else {
                 st.push_log(
                     LogSeverity::Warn,
-                    "Select or drag & drop your VIctory Bogdy folder (containing victory-amd.exe or v2.5.0\\) to install M0 NVIDIA Booster.",
+                    "Select or drag & drop your VIctory Bogdy folder (containing victory-amd.exe or v3.1.1\\) to install M0 Booster.",
                 );
             }
         } else if st.is_vodka() {
@@ -794,7 +1200,11 @@ impl LauncherState {
             waypoint_pad: self.waypoint_pad,
             auto_check_updates: self.auto_check_updates,
             auto_install_updates: self.auto_install_updates,
-            mod_menu_only: self.mod_menu_only,
+            mod_menu_only: if self.is_universal() {
+                self.uni_runtime == RuntimeTarget::TrainerOnly || self.uni_cfg.mod_menu_only
+            } else {
+                self.mod_menu_only
+            },
             language: self.language,
         }
     }
@@ -865,6 +1275,12 @@ impl LauncherState {
                 return id;
             }
         }
+        if self.is_universal() {
+            if ly < UNI_TOP_H && lx < UNI_W - 84 {
+                return HitId::TitleDrag;
+            }
+            return HitId::None;
+        }
         if (ly < TOPBAR_H && lx < BASE_W - 84) || (lx < SIDEBAR_W && ly < 130) {
             return HitId::TitleDrag;
         }
@@ -890,7 +1306,11 @@ impl LauncherState {
         }
         self.drawer_t = next_drawer;
 
-        let target_modal = if self.confirm_uninstall_open { 1.0 } else { 0.0 };
+        let target_modal = if self.confirm_uninstall_open || self.confirm_uninstall_launcher_open {
+            1.0
+        } else {
+            0.0
+        };
         let next_modal = damp(self.modal_t, target_modal, 22.0, dt);
         if (next_modal - self.modal_t).abs() > 1e-4 {
             moved = true;
@@ -974,7 +1394,14 @@ impl LauncherState {
     pub fn needs_animation_timer(&self) -> bool {
         (self.nav_pill_y - self.nav_slot_target()).abs() > 0.002
             || (self.drawer_t - if self.log_drawer_open { 1.0 } else { 0.0 }).abs() > 0.002
-            || (self.modal_t - if self.confirm_uninstall_open { 1.0 } else { 0.0 }).abs() > 0.002
+            || (self.modal_t
+                - if self.confirm_uninstall_open || self.confirm_uninstall_launcher_open {
+                    1.0
+                } else {
+                    0.0
+                })
+                .abs()
+                > 0.002
             || (self.toggle_upd_t - if self.auto_check_updates { 1.0 } else { 0.0 }).abs() > 0.002
             || (self.toggle_auto_inst_t - if self.auto_install_updates { 1.0 } else { 0.0 }).abs()
                 > 0.002
@@ -1116,5 +1543,27 @@ mod tests {
         assert_eq!(st_only.nav_slot_target(), 1.0);
         st_only.active_tab = NavTab::Settings;
         assert_eq!(st_only.nav_slot_target(), 2.0);
+    }
+
+    #[test]
+    fn new_universal_rejects_mismatched_initial_dir_for_lmb() {
+        let base = std::env::temp_dir().join(format!("m0_uni_initdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let fake_larp = base.join("Larp");
+        std::fs::create_dir_all(fake_larp.join("bin")).unwrap();
+        std::fs::write(fake_larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+
+        let hw = HardwareProfile::default();
+        let st = LauncherState::new_universal(
+            hw,
+            Some(RuntimeTarget::Lmb),
+            Some(fake_larp),
+            ops::HotkeySettings::default(),
+        );
+        assert!(
+            st.uni_paths.lmb.is_none(),
+            "Larp directory must never overwrite uni_paths.lmb"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

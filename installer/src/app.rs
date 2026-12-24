@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use crate::{i18n_setup, ops, ui_render, ui_state};
+use crate::{i18n_setup, ops, ui_render, ui_state, universal_ops};
 
 use m0_mod_menu::config::{
     HardwareProfile, is_safe_hotkey_vk, parse_hotkey_name, vk_display_name,
@@ -106,8 +106,106 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
     let hk = ops::HotkeySettings::default();
     let mut renderer = ui_render::LauncherRenderer::new();
 
+    if edition == AppEdition::Universal {
+        use ui_state::UniversalTab;
+        use universal_ops::RuntimeTarget;
+
+        let mut nv_hw = hw.clone();
+        nv_hw.is_nvidia = true;
+        nv_hw.is_amd = false;
+        nv_hw.is_intel = false;
+        nv_hw.gpu_name = "NVIDIA GeForce RTX 5060 Ti".into();
+        nv_hw.vram_mb = 16_384;
+        nv_hw.display_w = 2560;
+        nv_hw.display_h = 1440;
+        nv_hw.display_hz = 240;
+
+        let mut st = LauncherState::new_universal(
+            nv_hw.clone(),
+            Some(RuntimeTarget::Larp),
+            Some(PathBuf::from(r"D:\GTA VI\Larp")),
+            hk,
+        );
+        st.uni_paths.larp = Some(PathBuf::from(r"D:\GTA VI\Larp"));
+        st.uni_paths.vodka = Some(PathBuf::from(r"D:\GTA VI\Vodka"));
+        st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
+        st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
+        st.uni_installed = [true, true, false, false];
+        st.already_installed = true;
+        st.dlss5_ready = true;
+        st.is_elevated = false;
+        st.admin_banner_reason = None;
+        st.gh_detected = true;
+        st.gh_vise_enabled = true;
+        st.uni_can_undo_preset = true;
+        st.update_state = UpdateState::UpToDate {
+            latest_tag: format!("v{APP_VERSION}"),
+        };
+
+        for (file, tab) in [
+            ("universal_01_home.png", UniversalTab::Home),
+            ("universal_02_graphics.png", UniversalTab::Graphics),
+            ("universal_03_tuning.png", UniversalTab::Tuning),
+            ("universal_04_keybinds.png", UniversalTab::Keybinds),
+            ("universal_05_settings.png", UniversalTab::Settings),
+        ] {
+            st.uni_tab = tab;
+            st.uni_scroll_y = 0;
+            renderer.render(&mut st, true);
+            ui_render::write_canvas_png(&out_dir.join(file), &renderer.pixels, renderer.w, renderer.h)
+                .map_err(|e| format!("write {file}: {e}"))?;
+        }
+
+        // Home with crisp UAC Administrator Rights Required Banner on Bogdy NVIDIA
+        let mut bogdy_st = LauncherState::new_universal(
+            nv_hw,
+            Some(RuntimeTarget::Bogdy),
+            Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1")),
+            hk,
+        );
+        bogdy_st.uni_paths.larp = Some(PathBuf::from(r"D:\GTA VI\Larp"));
+        bogdy_st.uni_paths.vodka = Some(PathBuf::from(r"D:\GTA VI\Vodka"));
+        bogdy_st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
+        bogdy_st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
+        bogdy_st.uni_installed = [true, true, true, false];
+        bogdy_st.already_installed = true;
+        bogdy_st.is_elevated = false;
+        bogdy_st.admin_banner_reason = Some(
+            "Administrator rights required for NVIDIA Driver Shader Heap (nvprofile) and protected folder fixes."
+                .into(),
+        );
+        bogdy_st.uni_tab = UniversalTab::Home;
+        bogdy_st.uni_scroll_y = 0;
+        bogdy_st.update_state = UpdateState::UpToDate {
+            latest_tag: format!("v{APP_VERSION}"),
+        };
+        renderer.render(&mut bogdy_st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("universal_06_admin_banner.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write universal_06_admin_banner.png: {e}"))?;
+
+        // Localized Universal Home snapshots (Turkish + Simplified Chinese)
+        st.uni_tab = UniversalTab::Home;
+        st.uni_scroll_y = 0;
+        for (file, lang) in [
+            ("universal_07_tr.png", m0_mod_menu::config::Language::Turkish),
+            ("universal_08_zh.png", m0_mod_menu::config::Language::Chinese),
+        ] {
+            st.language = lang;
+            st.uni_cfg.language = lang;
+            renderer.render(&mut st, true);
+            ui_render::write_canvas_png(&out_dir.join(file), &renderer.pixels, renderer.w, renderer.h)
+                .map_err(|e| format!("write {file}: {e}"))?;
+        }
+        return Ok(());
+    }
+
     if edition == AppEdition::VictoryBogdyNvidia {
-        let bogdy_sample = PathBuf::from(r"D:\VIctoryBogdy\v2.5.0");
+        let bogdy_sample = PathBuf::from(r"D:\VIctoryBogdy\v3.1.1");
         let mut st = LauncherState::new_bogdy(
             hw,
             Some(bogdy_sample),
@@ -1100,33 +1198,27 @@ pub fn run_app(edition: ui_state::AppEdition) {
             }
             i += 1;
         }
-        match updater::check_latest_github_release_blocking(APP_VERSION) {
+        let upd = updater::check_latest_github_release_blocking(APP_VERSION);
+        match upd {
             UpdateState::UpToDate { latest_tag } => {
                 println!("[M0] Already up to date ({latest_tag}).");
                 std::process::exit(0);
             }
-            UpdateState::UpdateAvailable {
-                latest_tag,
-                setup_exe_url,
-                vodka_exe_url,
-                bogdy_exe_url,
-                standalone_exe_url,
-                sha256sums_url,
+            ref st @ UpdateState::UpdateAvailable {
+                ref latest_tag,
+                ref sha256sums_url,
                 ..
             } => {
-                let target_url = match edition {
-                    ui_state::AppEdition::TrainerOnly => standalone_exe_url,
-                    ui_state::AppEdition::VodkaBooster => vodka_exe_url,
-                    ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
-                    ui_state::AppEdition::LarpMoreBetter => None,
-                    ui_state::AppEdition::LarpSetup => setup_exe_url,
-                };
+                let legacy_kind = universal_ops::RuntimeTarget::from_edition(edition).legacy_kind();
+                let target_url = st
+                    .preferred_universal_exe_url(legacy_kind)
+                    .map(str::to_owned);
                 let Some(exe_url) = target_url else {
                     eprintln!("[M0 ERROR] Release {latest_tag} has no matching EXE asset.");
                     std::process::exit(1);
                 };
                 match updater::self_update_setup_exe_blocking(
-                    &latest_tag,
+                    latest_tag,
                     &exe_url,
                     sha256sums_url.as_deref(),
                     larp_arg.as_deref(),
@@ -1166,6 +1258,8 @@ pub fn run_app(edition: ui_state::AppEdition) {
     // or a direct drag-and-drop path onto M0-Mod-Menu-Larp.exe.
     let mut initial_arg: Option<PathBuf> = None;
     let mut post_update_from: Option<String> = None;
+    let mut migrated_from_exe: Option<String> = None;
+    let mut cli_runtime_override: Option<universal_ops::RuntimeTarget> = None;
     let mut cli_lang_override: Option<m0_mod_menu::config::Language> = None;
     let mut cli_theme_override: Option<ui_state::LauncherTheme> = None;
     let mut idx = 1usize;
@@ -1174,6 +1268,18 @@ pub fn run_app(edition: ui_state::AppEdition) {
         if a.eq_ignore_ascii_case("--post-update") {
             if let Some(prev) = args.get(idx + 1) {
                 post_update_from = Some(prev.clone());
+                idx += 2;
+                continue;
+            }
+        } else if a.eq_ignore_ascii_case("--migrated-from") {
+            if let Some(prev_exe) = args.get(idx + 1) {
+                migrated_from_exe = Some(prev_exe.clone());
+                idx += 2;
+                continue;
+            }
+        } else if a.eq_ignore_ascii_case("--runtime") {
+            if let Some(rt) = args.get(idx + 1).and_then(|s| universal_ops::RuntimeTarget::from_cli(s)) {
+                cli_runtime_override = Some(rt);
                 idx += 2;
                 continue;
             }
@@ -1206,6 +1312,8 @@ pub fn run_app(edition: ui_state::AppEdition) {
         edition,
         initial_arg,
         post_update_from,
+        migrated_from_exe,
+        cli_runtime_override,
         cli_lang_override,
         cli_theme_override,
     );
@@ -1251,7 +1359,8 @@ mod win_gui {
     use crate::ui_render::LauncherRenderer;
     use crate::ui_state::{
         BASE_H, BASE_W, HitId, LauncherState, LogSeverity, NavTab, PATH_EDIT_H, PATH_EDIT_W,
-        PATH_EDIT_X, PATH_EDIT_Y,
+        PATH_EDIT_X, PATH_EDIT_Y, UNI_SEARCH_H, UNI_SEARCH_W, UNI_SEARCH_X, UNI_SEARCH_Y,
+        UniversalTab,
     };
 
     #[link(name = "dwmapi")]
@@ -1414,12 +1523,18 @@ mod win_gui {
         }
         let cw = (rc.right - rc.left).max(1) as f32;
         let ch = (rc.bottom - rc.top).max(1) as f32;
-        let lx = ((px as f32) * (BASE_W as f32) / cw) as i32;
-        let ly = ((py as f32) * (BASE_H as f32) / ch) as i32;
+        let (bw, bh) = with_app(|ctx| ctx.ui.borrow().window_size()).unwrap_or((BASE_W, BASE_H));
+        let lx = ((px as f32) * (bw as f32) / cw) as i32;
+        let ly = ((py as f32) * (bh as f32) / ch) as i32;
         (lx, ly)
     }
 
     fn should_show_path_edit(st: &LauncherState) -> bool {
+        if st.is_universal() {
+            return !st.confirm_uninstall_open
+                && !st.confirm_uninstall_launcher_open
+                && st.modal_t < 0.05;
+        }
         !st.is_standalone_only()
             && st.active_tab == NavTab::Dashboard
             && !st.log_drawer_open
@@ -1433,14 +1548,20 @@ mod win_gui {
             let st = ctx.ui.borrow();
             let visible = should_show_path_edit(&st);
             let scale = ctx.dpi_scale.get();
-            (ctx.hwnd_edit_path, visible, scale)
+            let is_uni = st.is_universal();
+            (ctx.hwnd_edit_path, visible, scale, is_uni)
         });
-        if let Some((edit, visible, scale)) = params {
+        if let Some((edit, visible, scale, is_uni)) = params {
             unsafe {
-                let x = (PATH_EDIT_X as f32 * scale).round() as i32;
-                let y = (PATH_EDIT_Y as f32 * scale).round() as i32;
-                let w = (PATH_EDIT_W as f32 * scale).round() as i32;
-                let h = (PATH_EDIT_H as f32 * scale).round() as i32;
+                let (ex, ey, ew, eh) = if is_uni {
+                    (UNI_SEARCH_X, UNI_SEARCH_Y, UNI_SEARCH_W, UNI_SEARCH_H)
+                } else {
+                    (PATH_EDIT_X, PATH_EDIT_Y, PATH_EDIT_W, PATH_EDIT_H)
+                };
+                let x = (ex as f32 * scale).round() as i32;
+                let y = (ey as f32 * scale).round() as i32;
+                let w = (ew as f32 * scale).round() as i32;
+                let h = (eh as f32 * scale).round() as i32;
                 let _ = MoveWindow(edit, x, y, w, h, true);
                 let _ = ShowWindow(edit, if visible { SW_SHOW } else { SW_HIDE });
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1479,7 +1600,12 @@ mod win_gui {
     fn sync_scan_timer(hwnd: HWND) {
         let action = with_app(|ctx| {
             let st = ctx.ui.borrow();
-            let want = st.active_tab == NavTab::Standalone || st.auto_inject_standalone;
+            let uni_trainer_active = st.is_universal()
+                && st.uni_tab == UniversalTab::Home
+                && st.uni_runtime == universal_ops::RuntimeTarget::TrainerOnly;
+            let want = st.active_tab == NavTab::Standalone
+                || uni_trainer_active
+                || st.auto_inject_standalone;
             let cur = ctx.scan_timer_active.get();
             if want && !cur {
                 ctx.scan_timer_active.set(true);
@@ -2240,6 +2366,103 @@ mod win_gui {
         }
     }
 
+    /// Syncs ALL port-specific config files (`options.ini`, `settings.ini`, `launcher-config.json`,
+    /// `ENV_AMD.ps1`, `lmb.toml`, `OptiScaler.ini`, and `M0Config.ini`) for the active Universal
+    /// runtime and chosen preset so switching presets or clicking Play always takes real effect
+    /// in-game across Larp, VODKA, VIctory Bogdy, and LarpMoreBetter.
+    fn sync_active_universal_port_files(
+        st: &mut LauncherState,
+        preset: universal_ops::Top5Preset,
+    ) -> Option<String> {
+        use universal_ops::{RuntimeTarget, Top5Preset};
+
+        let rt = st.uni_runtime;
+        if rt == RuntimeTarget::TrainerOnly {
+            let _ = universal_ops::save_universal_config(rt, None, &st.uni_cfg);
+            return None;
+        }
+        let Some(dir) = st.uni_paths.get(rt).map(PathBuf::from) else {
+            return None;
+        };
+
+        // Ensure M0's booster is enabled on full ports when syncing graphics/presets (never leak
+        // TrainerOnly's mod_menu_only=1 into Larp / VODKA / Bogdy!).
+        if rt != RuntimeTarget::Lmb {
+            st.uni_cfg.mod_menu_only = false;
+            st.mod_menu_only = false;
+        }
+
+        let hw = st.hw.clone();
+        let mut hk = st.current_hotkeys();
+        if rt != RuntimeTarget::Lmb {
+            hk.mod_menu_only = false;
+        }
+        let choice = preset.to_preset_choice();
+        let mut summary: Option<String> = None;
+
+        // 1. Run port-native preset/file sync (options.ini, launcher-config.json, ENV_AMD.ps1,
+        //    lmb.toml, OptiScaler.ini, and port-native settings.ini).
+        let port_res = match rt {
+            RuntimeTarget::Larp => ops::apply_preset_to_larp(&dir, &hw, hk, choice),
+            RuntimeTarget::Vodka => ops::apply_preset_to_vodka(&dir, &hw, hk, choice),
+            RuntimeTarget::Bogdy => ops::apply_preset_to_bogdy(&dir, &hw, hk, choice),
+            RuntimeTarget::Lmb => ops::apply_preset_to_lmb(&dir, &hw, hk, choice),
+            RuntimeTarget::TrainerOnly => Ok(Vec::new()),
+        };
+        match port_res {
+            Ok(lines) => {
+                for l in lines {
+                    st.push_log(LogSeverity::Success, l);
+                }
+            }
+            Err(e) => {
+                st.push_log(
+                    LogSeverity::Warn,
+                    format!("{} port sync note: {e}", rt.short_label()),
+                );
+            }
+        }
+
+        // 2. Apply Golden Hour template-safe 48-key settings.ini preset (with Undo support)
+        //    for Larp, VODKA, and Bogdy.
+        if preset != Top5Preset::Custom
+            && matches!(
+                rt,
+                RuntimeTarget::Larp | RuntimeTarget::Vodka | RuntimeTarget::Bogdy
+            )
+        {
+            match universal_ops::apply_gh_settings_preset(rt, &dir, preset, &hw) {
+                Ok(msg) => {
+                    st.uni_can_undo_preset = universal_ops::can_undo_gh_preset(rt, &dir);
+                    st.push_log(LogSeverity::Success, msg.clone());
+                    summary = Some(msg);
+                }
+                Err(e) => {
+                    st.push_log(
+                        LogSeverity::Warn,
+                        format!("settings.ini preset note: {e}"),
+                    );
+                }
+            }
+        }
+
+        // 3. Re-save st.uni_cfg cleanly so any Universal-specific fine-tuning knobs and
+        //    mod_menu_only=0 remain authoritative in M0Config.ini.
+        if rt == RuntimeTarget::Lmb {
+            st.uni_cfg.mod_menu_only = true;
+            if let Some(d) = ops::normalize_lmb_dir(&dir) {
+                let ls = ops::read_lmb_status(&d, false);
+                st.lmb_profile = ls.profile;
+                st.lmb_rr_raw = ls.rr_raw;
+                st.lmb_rt_crisp = ls.rt_crisp;
+                st.lmb_fg_mult = ls.fg_mult;
+                st.lmb_cache_dir = ls.cache_dir;
+            }
+        }
+        let _ = universal_ops::save_universal_config(rt, Some(&dir), &st.uni_cfg);
+        summary
+    }
+
     fn handle_click(hwnd: HWND, hit: HitId) {
         match hit {
             HitId::None | HitId::TitleDrag => {}
@@ -2261,25 +2484,18 @@ mod win_gui {
                 let shift_down = unsafe { GetKeyState(0x10) < 0 };
                 let state = updater::current_state();
                 match state {
-                    UpdateState::UpdateAvailable {
-                        latest_tag,
-                        html_url,
-                        setup_exe_url,
-                        vodka_exe_url,
-                        bogdy_exe_url,
-                        standalone_exe_url,
-                        sha256sums_url,
+                    ref st @ UpdateState::UpdateAvailable {
+                        ref latest_tag,
+                        ref html_url,
+                        ref sha256sums_url,
                         ..
                     } => {
-                        let target_exe_url = match edition {
-                            ui_state::AppEdition::TrainerOnly => standalone_exe_url,
-                            ui_state::AppEdition::VodkaBooster => vodka_exe_url,
-                            ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url,
-                            ui_state::AppEdition::LarpMoreBetter => None,
-                            ui_state::AppEdition::LarpSetup => setup_exe_url,
-                        };
+                        let legacy_kind = universal_ops::RuntimeTarget::from_edition(edition).legacy_kind();
+                        let target_exe_url = st
+                            .preferred_universal_exe_url(legacy_kind)
+                            .map(str::to_owned);
                         if shift_down || target_exe_url.is_none() {
-                            let _ = updater::open_url_in_browser(&html_url);
+                            let _ = updater::open_url_in_browser(html_url);
                             with_app(|ctx| {
                                 ctx.ui.borrow_mut().push_log(
                                     LogSeverity::Info,
@@ -2288,7 +2504,12 @@ mod win_gui {
                             });
                             request_repaint(hwnd);
                         } else if let Some(exe_url) = target_exe_url {
-                            start_setup_self_update(hwnd, latest_tag, exe_url, sha256sums_url);
+                            start_setup_self_update(
+                                hwnd,
+                                latest_tag.clone(),
+                                exe_url,
+                                sha256sums_url.clone(),
+                            );
                         }
                     }
                     UpdateState::Downloading { .. } => {}
@@ -2432,7 +2653,7 @@ mod win_gui {
                 let prompt = if is_lmb {
                     "Select your LarpMoreBetter folder (containing larp-launcher.exe & lmb.toml)"
                 } else if is_bogdy {
-                    "Select your VIctory Bogdy folder (containing victory-amd.exe or v2.5.0)"
+                    "Select your VIctory Bogdy folder (containing victory-amd.exe or v3.1.1)"
                 } else if is_vodka {
                     "Select your VODKA folder (containing vodka.exe)"
                 } else {
@@ -2859,7 +3080,15 @@ mod win_gui {
                 let (busy, larp_str) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
-                    (st.download.active, st.larp_path_text.clone())
+                    let path_str = if st.is_universal() {
+                        st.uni_paths
+                            .get(st.uni_runtime)
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    } else {
+                        st.larp_path_text.clone()
+                    };
+                    (st.download.active, path_str)
                 })
                 .unwrap_or((true, String::new()));
                 if busy {
@@ -2956,19 +3185,29 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnDlss5 | HitId::BtnInstallFsr => {
-                let (busy, larp_str, is_nvidia, fsr_ready, fsr_upd, amdnr_upd) = with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    st.capturing_slot = 0;
-                    (
-                        st.download.active,
-                        st.larp_path_text.clone(),
-                        st.hw.is_nvidia,
-                        st.fsr_latest_ready,
-                        st.fsr_update_required,
-                        st.amdnr_update_required,
-                    )
-                })
-                .unwrap_or((true, String::new(), true, false, false, false));
+                let (busy, larp_str, is_nvidia, fsr_ready, fsr_upd, amdnr_upd, is_uni) =
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.capturing_slot = 0;
+                        let path_str = if st.is_universal() {
+                            st.uni_paths
+                                .get(st.uni_runtime)
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        } else {
+                            st.larp_path_text.clone()
+                        };
+                        (
+                            st.download.active,
+                            path_str,
+                            st.hw.is_nvidia,
+                            st.fsr_latest_ready,
+                            st.fsr_update_required,
+                            st.amdnr_update_required,
+                            st.is_universal(),
+                        )
+                    })
+                    .unwrap_or((true, String::new(), true, false, false, false, false));
                 if busy {
                     return;
                 }
@@ -3063,8 +3302,15 @@ mod win_gui {
                                     for l in lines {
                                         st.push_log(LogSeverity::Success, l);
                                     }
+                                    if is_uni {
+                                        st.sync_universal_runtime_status();
+                                    }
                                 });
-                                refresh_path_status(hwnd, None);
+                                if is_uni {
+                                    request_repaint(hwnd);
+                                } else {
+                                    refresh_path_status(hwnd, None);
+                                }
                             }
                             Err(err) => {
                                 with_app(|ctx| {
@@ -3138,11 +3384,22 @@ mod win_gui {
             HitId::BtnBogdyToggleShield => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .get(st.uni_runtime)
+                            .or(st.uni_paths.bogdy.as_deref())
+                            .map(PathBuf::from)
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let next = !st.bogdy_streamline_shield;
                     let r = ops::set_bogdy_streamline_shield(&p, &st.hw, next);
                     if r.is_ok() {
                         st.bogdy_streamline_shield = next;
+                        if st.is_universal() {
+                            st.uni_cfg.bogdy_streamline_shield = next;
+                        }
                         st.bogdy_env_patched = ops::normalize_bogdy_dir(&p)
                             .as_deref()
                             .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
@@ -3181,7 +3438,15 @@ mod win_gui {
             HitId::BtnBogdyNvProfile => {
                 let target_dir = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .bogdy
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let Some(dir) = ops::normalize_bogdy_dir(&p) else {
                         let err = "Select a valid VIctory Bogdy folder on Dashboard first.";
                         st.push_log(LogSeverity::Error, err);
@@ -3192,6 +3457,12 @@ mod win_gui {
                         ));
                         return None;
                     };
+                    if st.is_universal() && !st.is_elevated {
+                        st.admin_banner_reason = Some(
+                            "Administrator rights required for Bogdy NVIDIA Driver Shader Heap (nvprofile) fix."
+                                .into(),
+                        );
+                    }
                     st.push_log(
                         LogSeverity::Info,
                         format!(
@@ -3229,7 +3500,15 @@ mod win_gui {
             HitId::BtnBogdyPatchEnv => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .get(st.uni_runtime)
+                            .or(st.uni_paths.bogdy.as_deref())
+                            .map(PathBuf::from)
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let Some(dir) = ops::normalize_bogdy_dir(&p) else {
                         return Err("Select a valid VIctory Bogdy folder on Dashboard first.".into());
                     };
@@ -3276,7 +3555,15 @@ mod win_gui {
             HitId::BtnBogdyToggleRt => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .bogdy
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let next = !st.bogdy_rt_enabled;
                     let r = ops::set_bogdy_ray_tracing(&p, &st.hw, next);
                     if r.is_ok() {
@@ -3354,7 +3641,15 @@ mod win_gui {
             HitId::BtnBogdyToggleDualSense => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .bogdy
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let next = !st.bogdy_dualsense_on;
                     let r = ops::set_bogdy_dualsense(&p, &st.hw, next);
                     if r.is_ok() {
@@ -3390,7 +3685,15 @@ mod win_gui {
             HitId::BtnBogdyBridgeDlssNr => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .bogdy
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let r = ops::bridge_bogdy_dlssnr_from_vodka(&p);
                     if r.is_ok() {
                         st.bogdy_dlssnr_ready = ops::normalize_bogdy_dir(&p)
@@ -3423,7 +3726,15 @@ mod win_gui {
             HitId::BtnLmbToggleRrRaw => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .lmb
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let r = ops::toggle_lmb_rr_raw(&p);
                     if let Ok((next_rr, _)) = &r {
                         st.lmb_rr_raw = *next_rr;
@@ -3461,7 +3772,15 @@ mod win_gui {
             HitId::BtnLmbCycleFg => {
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .lmb
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     let r = ops::cycle_lmb_fg_mult(&p);
                     if let Ok((ref mult, _)) = r {
                         st.lmb_fg_mult = mult.clone();
@@ -3491,8 +3810,22 @@ mod win_gui {
             }
             HitId::BtnLmbNvProfile => {
                 let res = with_app(|ctx| {
-                    let st = ctx.ui.borrow();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let mut st = ctx.ui.borrow_mut();
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .lmb
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
+                    if st.is_universal() && !st.is_elevated {
+                        st.admin_banner_reason = Some(
+                            "Administrator rights required for LMB NVIDIA Driver Shader Heap (nvprofile) fix."
+                                .into(),
+                        );
+                    }
                     ops::run_lmb_nv_profile_fix(&p, &st.hw)
                 });
                 with_app(|ctx| {
@@ -3507,6 +3840,12 @@ mod win_gui {
                             ));
                         }
                         Some(Err(err)) => {
+                            if st.is_universal() && !st.is_elevated {
+                                st.admin_banner_reason = Some(
+                                    "Administrator rights required for LMB NVIDIA Driver Shader Heap (nvprofile) fix."
+                                        .into(),
+                                );
+                            }
                             st.push_log(LogSeverity::Warn, err.clone());
                             st.status_banner =
                                 Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(6)));
@@ -3519,7 +3858,15 @@ mod win_gui {
             HitId::BtnLmbOpenCache => {
                 let res = with_app(|ctx| {
                     let st = ctx.ui.borrow();
-                    let p = PathBuf::from(st.larp_path_text.trim());
+                    let p = if st.is_universal() {
+                        st.uni_paths
+                            .lmb
+                            .clone()
+                            .or_else(|| st.uni_paths.get(st.uni_runtime).map(PathBuf::from))
+                            .unwrap_or_default()
+                    } else {
+                        PathBuf::from(st.larp_path_text.trim())
+                    };
                     ops::open_lmb_cache_dir(&p)
                 });
                 with_app(|ctx| {
@@ -3583,20 +3930,36 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.capturing_slot = 0;
                     let hk = st.current_hotkeys();
-                    if st.is_standalone_only() {
-                        ops::save_standalone_settings(&st.hw, hk)
-                    } else if st.is_lmb() {
-                        let p = PathBuf::from(st.larp_path_text.trim());
-                        ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
-                    } else if st.is_bogdy() {
-                        let p = PathBuf::from(st.larp_path_text.trim());
-                        ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
-                    } else if st.is_vodka() {
-                        let p = PathBuf::from(st.larp_path_text.trim());
-                        ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                    let eff_edition = if st.is_universal() {
+                        st.uni_runtime.to_legacy_edition()
                     } else {
-                        let p = PathBuf::from(st.larp_path_text.trim());
-                        ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        st.edition
+                    };
+                    if eff_edition.is_standalone_only() {
+                        ops::save_standalone_settings(&st.hw, hk)
+                    } else {
+                        let p = if st.is_universal() {
+                            match st.uni_paths.get(st.uni_runtime) {
+                                Some(dir) => dir.to_path_buf(),
+                                None => {
+                                    return Err(format!(
+                                        "Select a valid {} folder on Home before saving keys.",
+                                        st.uni_runtime.short_label()
+                                    ));
+                                }
+                            }
+                        } else {
+                            PathBuf::from(st.larp_path_text.trim())
+                        };
+                        if eff_edition.is_lmb() {
+                            ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
+                        } else if eff_edition.is_bogdy() {
+                            ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
+                        } else if eff_edition.is_vodka() {
+                            ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
+                        } else {
+                            ops::save_hotkeys_to_larp(&p, &st.hw, hk)
+                        }
                     }
                 });
                 match res {
@@ -3674,7 +4037,24 @@ mod win_gui {
                         Instant::now() + Duration::from_secs(5),
                     ));
                     let hk = st.current_hotkeys();
-                    if st.is_standalone_only() {
+                    if st.is_universal() {
+                        st.uni_cfg.language = chosen;
+                        let dir = st.uni_paths.get(st.uni_runtime);
+                        let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                    }
+                    let eff_edition = if st.is_universal() {
+                        st.uni_runtime.to_legacy_edition()
+                    } else {
+                        st.edition
+                    };
+                    let eff_path = if st.is_universal() {
+                        st.uni_paths.get(st.uni_runtime).map(PathBuf::from)
+                    } else if st.path_valid {
+                        Some(PathBuf::from(st.larp_path_text.trim()))
+                    } else {
+                        None
+                    };
+                    if eff_edition.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
                             Ok((_, msg)) => st.push_log(LogSeverity::Success, msg),
                             Err(e) => st.push_log(
@@ -3682,13 +4062,12 @@ mod win_gui {
                                 format!("Could not save standalone language: {e}"),
                             ),
                         }
-                    } else if st.path_valid {
-                        let p = PathBuf::from(st.larp_path_text.trim());
-                        let save_res = if st.is_lmb() {
+                    } else if let Some(p) = eff_path {
+                        let save_res = if eff_edition.is_lmb() {
                             ops::save_hotkeys_to_lmb(&p, &st.hw, hk)
-                        } else if st.is_bogdy() {
+                        } else if eff_edition.is_bogdy() {
                             ops::save_hotkeys_to_bogdy(&p, &st.hw, hk)
-                        } else if st.is_vodka() {
+                        } else if eff_edition.is_vodka() {
                             ops::save_hotkeys_to_vodka(&p, &st.hw, hk)
                         } else {
                             ops::save_hotkeys_to_larp(&p, &st.hw, hk)
@@ -3840,6 +4219,19 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.auto_check_updates = !st.auto_check_updates;
                     let enabled = st.auto_check_updates;
+                    if st.is_universal() {
+                        st.uni_cfg.auto_check_updates = enabled;
+                        let dir = st.uni_paths.get(st.uni_runtime);
+                        let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!(
+                                "GitHub auto-check on launch set to {} (saved to M0Config.ini).",
+                                if enabled { "ON" } else { "OFF" }
+                            ),
+                        );
+                        return;
+                    }
                     let hk = st.current_hotkeys();
                     if st.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
@@ -3885,6 +4277,19 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.auto_install_updates = !st.auto_install_updates;
                     let enabled = st.auto_install_updates;
+                    if st.is_universal() {
+                        st.uni_cfg.auto_install_updates = enabled;
+                        let dir = st.uni_paths.get(st.uni_runtime);
+                        let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!(
+                                "Automatic M0 updates (SHA-256 verified) set to {} (saved to M0Config.ini).",
+                                if enabled { "ON" } else { "OFF" }
+                            ),
+                        );
+                        return;
+                    }
                     let hk = st.current_hotkeys();
                     if st.is_standalone_only() {
                         match ops::save_standalone_settings(&st.hw, hk) {
@@ -3982,7 +4387,16 @@ mod win_gui {
             HitId::BtnSafeLaunch => {
                 let (valid, p, edition) = with_app(|ctx| {
                     let st = ctx.ui.borrow();
-                    (st.path_valid, PathBuf::from(st.larp_path_text.trim()), st.edition)
+                    if st.is_universal() {
+                        let dir = st.uni_paths.get(st.uni_runtime).map(PathBuf::from);
+                        (
+                            dir.is_some(),
+                            dir.unwrap_or_default(),
+                            st.uni_runtime.to_legacy_edition(),
+                        )
+                    } else {
+                        (st.path_valid, PathBuf::from(st.larp_path_text.trim()), st.edition)
+                    }
                 })
                 .unwrap_or((false, PathBuf::new(), ui_state::AppEdition::LarpSetup));
                 if !valid {
@@ -4063,26 +4477,62 @@ mod win_gui {
             }
             HitId::ModalCancelUninstall | HitId::ModalBackdrop => {
                 with_app(|ctx| {
-                    ctx.ui.borrow_mut().confirm_uninstall_open = false;
+                    let mut st = ctx.ui.borrow_mut();
+                    st.confirm_uninstall_open = false;
+                    st.confirm_uninstall_launcher_open = false;
                 });
                 request_repaint(hwnd);
             }
             HitId::ModalConfirmUninstall => {
-                let res = with_app(|ctx| {
+                let (is_uni, res) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.confirm_uninstall_open = false;
-                    let p = PathBuf::from(st.larp_path_text.trim());
                     let purge = st.purge_on_uninstall;
-                    if st.is_lmb() {
-                        ops::uninstall_m0_lmb(&p, purge)
-                    } else if st.is_bogdy() {
-                        ops::uninstall_m0_bogdy(&p, purge)
-                    } else if st.is_vodka() {
-                        ops::uninstall_m0_vodka(&p, purge)
+                    if st.is_universal() {
+                        let rt = st.uni_runtime;
+                        let r = match rt {
+                            universal_ops::RuntimeTarget::TrainerOnly => {
+                                Ok(vec!["Trainer-Only has no installed game files to uninstall.".into()])
+                            }
+                            _ => match st.uni_paths.get(rt).map(PathBuf::from) {
+                                Some(dir) => match rt {
+                                    universal_ops::RuntimeTarget::Larp => {
+                                        ops::uninstall_m0(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Vodka => {
+                                        ops::uninstall_m0_vodka(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Bogdy => {
+                                        ops::uninstall_m0_bogdy(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Lmb => {
+                                        ops::uninstall_m0_lmb(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
+                                },
+                                None => Err(format!(
+                                    "No valid {} folder configured to uninstall.",
+                                    rt.short_label()
+                                )),
+                            },
+                        };
+                        (true, r)
                     } else {
-                        ops::uninstall_m0(&p, purge)
+                        let p = PathBuf::from(st.larp_path_text.trim());
+                        let r = if st.is_lmb() {
+                            ops::uninstall_m0_lmb(&p, purge)
+                        } else if st.is_bogdy() {
+                            ops::uninstall_m0_bogdy(&p, purge)
+                        } else if st.is_vodka() {
+                            ops::uninstall_m0_vodka(&p, purge)
+                        } else {
+                            ops::uninstall_m0(&p, purge)
+                        };
+                        (false, r)
                     }
-                });
+                })
+                .map(|(u, r)| (u, Some(r)))
+                .unwrap_or((false, None));
                 match res {
                     Some(Ok(lines)) => {
                         with_app(|ctx| {
@@ -4094,13 +4544,18 @@ mod win_gui {
                                 .last()
                                 .cloned()
                                 .unwrap_or_else(|| "Uninstalled M0 Mod Menu cleanly.".into());
+                            if is_uni {
+                                st.sync_universal_runtime_status();
+                            }
                             st.status_banner = Some((
                                 format!("✓ {done_msg}"),
                                 true,
                                 Instant::now() + Duration::from_secs(7),
                             ));
                         });
-                        refresh_path_status(hwnd, None);
+                        if !is_uni {
+                            refresh_path_status(hwnd, None);
+                        }
                         request_repaint(hwnd);
                     }
                     Some(Err(err)) => {
@@ -4116,6 +4571,49 @@ mod win_gui {
                         request_repaint(hwnd);
                     }
                     None => {}
+                }
+            }
+            HitId::ModalConfirmUninstallLauncher => {
+                let paths = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.confirm_uninstall_open = false;
+                    st.confirm_uninstall_launcher_open = false;
+                    st.uni_paths.clone()
+                })
+                .unwrap_or_default();
+                match universal_ops::uninstall_complete_launcher(&paths, true) {
+                    Ok(lines) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            for l in &lines {
+                                st.push_log(LogSeverity::Success, l.as_str());
+                            }
+                            st.sync_universal_runtime_status();
+                            st.status_banner = Some((
+                                "✓ Uninstalled M0 Universal Launcher — closing to finish cleanup...".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        });
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Err(err) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(
+                                LogSeverity::Error,
+                                format!("Complete Uninstall Error: {err}"),
+                            );
+                            st.status_banner = Some((
+                                format!("✗ Complete uninstall failed: {err}"),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        });
+                        request_repaint(hwnd);
+                    }
                 }
             }
             HitId::BtnScanProcesses => {
@@ -4354,6 +4852,967 @@ mod win_gui {
                 }
                 request_repaint(hwnd);
             }
+            // --- M0 Universal Launcher v3.0 Click Handlers ---
+            HitId::UniNav(tab) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_tab = tab;
+                    st.uni_scroll_y = 0;
+                    st.uni_launch_popover = false;
+                    st.capturing_slot = 0;
+                    st.confirm_uninstall_open = false;
+                    st.confirm_uninstall_launcher_open = false;
+                    if tab == UniversalTab::Home
+                        && st.uni_runtime == universal_ops::RuntimeTarget::TrainerOnly
+                    {
+                        st.refresh_standalone_procs();
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniRuntime(rt) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.switch_universal_runtime(rt);
+                    if rt == universal_ops::RuntimeTarget::TrainerOnly {
+                        st.refresh_standalone_procs();
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniPreset(preset) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.apply_top5_preset(preset);
+                    let synced = sync_active_universal_port_files(&mut st, preset);
+                    let banner = match synced {
+                        Some(msg) => format!("✓ {msg}"),
+                        None => format!("✓ Preset: {} ({})", preset.name(), preset.subtitle()),
+                    };
+                    st.status_banner = Some((banner, true, Instant::now() + Duration::from_secs(5)));
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniUndoPreset => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let rt = st.uni_runtime;
+                    let Some(dir) = st.uni_paths.get(rt).map(PathBuf::from) else {
+                        st.push_log(
+                            LogSeverity::Warn,
+                            "Select a valid game folder first to undo the last settings.ini preset.",
+                        );
+                        return;
+                    };
+                    match universal_ops::undo_gh_settings_preset(rt, &dir) {
+                        Ok(msg) => {
+                            st.uni_can_undo_preset = universal_ops::can_undo_gh_preset(rt, &dir);
+                            st.push_log(LogSeverity::Success, msg);
+                            st.status_banner = Some((
+                                "↺ Restored previous settings.ini!".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("Undo Preset: {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ Undo Preset: {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniToggleGhViseGuard => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let Some(dir) = st.uni_paths.larp.clone() else {
+                        st.push_log(
+                            LogSeverity::Warn,
+                            "Select a valid Larp / Golden Hour folder first to toggle VISE 0.9.8 Trainer.",
+                        );
+                        return;
+                    };
+                    let target_enabled = !st.gh_vise_enabled;
+                    match universal_ops::set_gh_vise_trainer_enabled(&dir, target_enabled) {
+                        Ok(msg) => {
+                            st.sync_universal_runtime_status();
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                format!("✓ {msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("VISE Guard: {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ VISE Guard: {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniGfxSub(sub) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_gfx_sub = sub;
+                    st.uni_scroll_y = 0;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniTuneSub(sub) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_tune_sub = sub;
+                    st.uni_scroll_y = 0;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSettingRow(id) => {
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().uni_hovered_setting = id;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSettingPrev(id) | HitId::UniSettingNext(id) | HitId::UniSettingToggle(id) => {
+                let delta = match hit {
+                    HitId::UniSettingPrev(_) => -1,
+                    _ => 1,
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let hw = st.hw.clone();
+                    let mut cp = st.close_on_play;
+                    universal_ops::step_setting(id, delta, &mut st.uni_cfg, &hw, &mut cp);
+                    st.close_on_play = cp;
+                    st.uni_hovered_setting = id;
+                    st.uni_preset = universal_ops::Top5Preset::Custom;
+                    st.mod_menu_only = st.uni_cfg.mod_menu_only;
+                    st.auto_check_updates = st.uni_cfg.auto_check_updates;
+                    st.auto_install_updates = st.uni_cfg.auto_install_updates;
+                    st.bogdy_streamline_shield = st.uni_cfg.bogdy_streamline_shield;
+                    let dir = st.uni_paths.get(st.uni_runtime);
+                    let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniResetInspected => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let id = st.uni_hovered_setting;
+                    let defaults = st.uni_defaults.clone();
+                    let mut cp = st.close_on_play;
+                    universal_ops::reset_single_setting(id, &mut st.uni_cfg, &defaults, &mut cp);
+                    st.close_on_play = cp;
+                    let dir = st.uni_paths.get(st.uni_runtime);
+                    let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("Reset '{}' to Auto-Tune default", universal_ops::setting_spec(id).label),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniToggleChangedOnly => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_show_changed = !st.uni_show_changed;
+                    st.uni_scroll_y = 0;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniResetSection => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_cfg = st.uni_defaults.clone();
+                    st.uni_preset = universal_ops::Top5Preset::Balanced;
+                    st.uni_show_changed = false;
+                    let dir = st.uni_paths.get(st.uni_runtime);
+                    let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                    st.push_log(LogSeverity::Info, "Reset all graphics & tuning overrides to Balanced defaults.");
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSearchClear => {
+                with_app(|ctx| {
+                    ctx.updating_path.set(true);
+                    set_window_text(ctx.hwnd_edit_path, "");
+                    ctx.updating_path.set(false);
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_search.clear();
+                    st.uni_show_changed = false;
+                    st.uni_gfx_sub = universal_ops::GraphicsSubTab::All;
+                    st.uni_tune_sub = universal_ops::TuningSubTab::All;
+                    st.uni_scroll_y = 0;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniProfileCycle => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_profile_idx = (st.uni_profile_idx + 1) % 3;
+                    let preset = match st.uni_profile_idx {
+                        1 => universal_ops::Top5Preset::MaxFps,
+                        2 => universal_ops::Top5Preset::TopNotchVisuals,
+                        _ => universal_ops::Top5Preset::Balanced,
+                    };
+                    st.apply_top5_preset(preset);
+                    let synced = sync_active_universal_port_files(&mut st, preset);
+                    let banner = match synced {
+                        Some(msg) => format!("✓ {msg}"),
+                        None => format!("✓ Preset: {} ({})", preset.name(), preset.subtitle()),
+                    };
+                    st.status_banner = Some((banner, true, Instant::now() + Duration::from_secs(5)));
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniLangCycle => {
+                let next_hit = with_app(|ctx| {
+                    match ctx.ui.borrow().language {
+                        m0_mod_menu::config::Language::English => HitId::LangTurkish,
+                        m0_mod_menu::config::Language::Turkish => HitId::LangChinese,
+                        m0_mod_menu::config::Language::Chinese => HitId::LangEnglish,
+                    }
+                })
+                .unwrap_or(HitId::LangEnglish);
+                handle_click(hwnd, next_hit);
+            }
+            HitId::UniDockTarget(idx) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_dock_target = idx.min(2);
+                    match st.uni_dock_target {
+                        0 => {
+                            st.uni_cfg.ps5_pro_quality = false;
+                            st.uni_cfg.f10_picture_target = if st.hw.display_res_tier() >= 1440 {
+                                m0_mod_menu::config::F10PictureTarget::SeriesS1440Quality2xFg
+                            } else {
+                                m0_mod_menu::config::F10PictureTarget::SeriesS1080Quality2xFg
+                            };
+                        }
+                        2 => {
+                            st.uni_cfg.ps5_pro_quality = true;
+                        }
+                        _ => {
+                            st.uni_cfg.ps5_pro_quality = false;
+                            st.uni_cfg.f10_picture_target = if st.hw.display_res_tier() >= 2160 {
+                                m0_mod_menu::config::F10PictureTarget::SeriesX4kQuality3xFg
+                            } else {
+                                m0_mod_menu::config::F10PictureTarget::SeriesX1440Quality2xFg
+                            };
+                        }
+                    }
+                    let dir = st.uni_paths.get(st.uni_runtime);
+                    let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniPlaySplit => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_launch_popover = !st.uni_launch_popover;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniPlayMain => {
+                let (rt, dir_opt, dock_target, close_on_play) = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_launch_popover = false;
+                    let dir = st.uni_paths.get(st.uni_runtime).map(PathBuf::from);
+                    let preset = st.uni_preset;
+                    let _ = sync_active_universal_port_files(&mut st, preset);
+                    (st.uni_runtime, dir, st.uni_dock_target, st.close_on_play)
+                })
+                .unwrap_or((universal_ops::RuntimeTarget::Larp, None, 1, false));
+
+                if rt == universal_ops::RuntimeTarget::TrainerOnly {
+                    handle_click(hwnd, HitId::BtnInjectNow);
+                    return;
+                }
+                let Some(dir) = dir_opt else {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.push_log(
+                            LogSeverity::Warn,
+                            format!(
+                                "Select your {} folder first (Home -> Browse…) before launching.",
+                                rt.short_label()
+                            ),
+                        );
+                        st.uni_tab = UniversalTab::Home;
+                    });
+                    request_repaint(hwnd);
+                    return;
+                };
+                let series_s = dock_target == 0;
+                let res = match rt {
+                    universal_ops::RuntimeTarget::Larp => ops::launch_larp_game(&dir, series_s),
+                    universal_ops::RuntimeTarget::Vodka => {
+                        ops::launch_vodka_game(&dir, Some(series_s))
+                    }
+                    universal_ops::RuntimeTarget::Bogdy => {
+                        ops::launch_bogdy_game(&dir, false, series_s)
+                    }
+                    universal_ops::RuntimeTarget::Lmb => ops::launch_lmb_game(&dir, true),
+                    universal_ops::RuntimeTarget::TrainerOnly => Ok("Injected".into()),
+                };
+                match res {
+                    Ok(msg) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                format!("▶ {msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        });
+                        if close_on_play {
+                            unsafe {
+                                let _ = SetTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID, 2000, None);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(LogSeverity::Error, format!("Launch failed: {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        });
+                    }
+                }
+                request_repaint(hwnd);
+            }
+            HitId::UniQuickLaunch(mode) => {
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().uni_launch_popover = false;
+                });
+                match mode {
+                    0 | 1 => {
+                        with_app(|ctx| {
+                            ctx.ui.borrow_mut().uni_dock_target = mode;
+                        });
+                        handle_click(hwnd, HitId::UniPlayMain);
+                    }
+                    2 => {
+                        let dir = with_app(|ctx| ctx.ui.borrow().uni_paths.vodka.clone()).flatten();
+                        if let Some(d) = dir {
+                            let res = ops::launch_vodka_game(&d, None);
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                match res {
+                                    Ok(m) => st.push_log(LogSeverity::Success, m),
+                                    Err(e) => st.push_log(LogSeverity::Error, e),
+                                }
+                            });
+                        } else {
+                            with_app(|ctx| {
+                                ctx.ui.borrow_mut().push_log(LogSeverity::Warn, "VODKA folder not detected — Browse on Home tab.");
+                            });
+                        }
+                        request_repaint(hwnd);
+                    }
+                    3 => handle_click(hwnd, HitId::BtnInjectNow),
+                    _ => handle_click(hwnd, HitId::BtnSafeLaunch),
+                }
+            }
+            HitId::UniBrowseRuntime(rt) => {
+                let title = format!("Select {} GTA VI Folder", rt.full_label(false));
+                if let Some(chosen) = pick_folder_dialog(hwnd, &title) {
+                    let norm = match rt {
+                        universal_ops::RuntimeTarget::Larp => ops::normalize_larp_dir(&chosen),
+                        universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(&chosen),
+                        universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(&chosen),
+                        universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(&chosen),
+                        universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
+                    }
+                    .unwrap_or(chosen);
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.uni_paths.set(rt, Some(norm.clone()));
+                        st.switch_universal_runtime(rt);
+                        st.push_log(
+                            LogSeverity::Success,
+                            format!("Verified {} folder: {}", rt.short_label(), norm.display()),
+                        );
+                    });
+                    request_repaint(hwnd);
+                }
+            }
+            HitId::UniInstallRuntime(rt) => {
+                if rt == universal_ops::RuntimeTarget::TrainerOnly {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.switch_universal_runtime(rt);
+                        st.refresh_standalone_procs();
+                        st.push_log(
+                            LogSeverity::Info,
+                            "Trainer-Only is a live injector (no game-folder install needed) — injecting into running GTA VI process...",
+                        );
+                    });
+                    handle_click(hwnd, HitId::BtnInjectNow);
+                    return;
+                }
+
+                let existing_dir = with_app(|ctx| {
+                    ctx.ui.borrow().uni_paths.get(rt).map(PathBuf::from)
+                })
+                .flatten();
+
+                let dir = match existing_dir {
+                    Some(d) => d,
+                    None => {
+                        let title = format!("Select {} GTA VI Folder to Install M0", rt.full_label(false));
+                        let Some(chosen) = pick_folder_dialog(hwnd, &title) else {
+                            return;
+                        };
+                        let norm = match rt {
+                            universal_ops::RuntimeTarget::Larp => ops::normalize_larp_dir(&chosen),
+                            universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(&chosen),
+                            universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(&chosen),
+                            universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(&chosen),
+                            universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
+                        }
+                        .unwrap_or(chosen);
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.uni_paths.set(rt, Some(norm.clone()));
+                            st.switch_universal_runtime(rt);
+                            st.push_log(
+                                LogSeverity::Info,
+                                format!("Selected {} folder: {}", rt.short_label(), norm.display()),
+                            );
+                        });
+                        norm
+                    }
+                };
+
+                let Some((hw, mut hk, preset)) = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if st.uni_runtime != rt {
+                        st.switch_universal_runtime(rt);
+                    }
+                    (st.hw.clone(), st.current_hotkeys(), st.selected_preset)
+                }) else {
+                    return;
+                };
+                if rt != universal_ops::RuntimeTarget::Lmb {
+                    hk.mod_menu_only = false;
+                }
+
+                let res = match rt {
+                    universal_ops::RuntimeTarget::Larp => ops::install_m0(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Vodka => ops::install_m0_vodka(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Bogdy => ops::install_m0_bogdy(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Lmb => ops::install_m0_lmb(&dir, &hw, hk, preset),
+                    universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
+                };
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Ok(lines) => {
+                            let mut warn_msg: Option<String> = None;
+                            for l in lines {
+                                if l.starts_with("WARN:") {
+                                    warn_msg = Some(l.clone());
+                                    st.push_log(LogSeverity::Warn, l);
+                                } else {
+                                    st.push_log(LogSeverity::Success, l);
+                                }
+                            }
+                            st.sync_universal_runtime_status();
+                            let banner_txt = match warn_msg {
+                                Some(w) => format!("✓ Installed into {} — {w}", rt.short_label()),
+                                None => format!("✓ Installed M0 Universal into {}!", rt.short_label()),
+                            };
+                            st.status_banner = Some((
+                                banner_txt,
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Error, format!("Install failed ({}): {e}", rt.short_label()));
+                            st.status_banner = Some((
+                                format!("✗ Install failed ({}): {e}", rt.short_label()),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniUninstallRuntime(rt) => {
+                if rt == universal_ops::RuntimeTarget::TrainerOnly {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.push_log(
+                            LogSeverity::Info,
+                            "Trainer-Only is a live injector with no installed game files — use 'Uninstall Complete Launcher' to remove the launcher EXE.",
+                        );
+                        st.status_banner = Some((
+                            "Trainer-Only has no game files to uninstall.".into(),
+                            true,
+                            Instant::now() + Duration::from_secs(5),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if st.uni_paths.get(rt).is_none() {
+                        let msg = format!(
+                            "Select a valid {} folder first before uninstalling.",
+                            rt.short_label()
+                        );
+                        st.push_log(LogSeverity::Error, msg.clone());
+                        st.status_banner = Some((
+                            format!("✗ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                        return;
+                    }
+                    st.switch_universal_runtime(rt);
+                    st.confirm_uninstall_launcher_open = false;
+                    st.confirm_uninstall_open = true;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniUninstallCompleteLauncher => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.confirm_uninstall_open = false;
+                    st.confirm_uninstall_launcher_open = true;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniOneClickFixAll => {
+                let snap = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.capturing_slot = 0;
+                    let admin_reason = universal_ops::admin_requirement_reason(
+                        &st.uni_paths,
+                        &st.hw,
+                        st.uni_runtime,
+                    );
+                    if let Some(ref reason) = admin_reason
+                        && !st.is_elevated
+                    {
+                        st.admin_banner_reason = Some(reason.clone());
+                        st.push_log(
+                            LogSeverity::Warn,
+                            format!("Administrator rights recommended: {reason}"),
+                        );
+                    }
+                    st.push_log(
+                        LogSeverity::Info,
+                        "Running 1-Click Fix & Install All Runtimes across detected builds...",
+                    );
+                    use universal_ops::RuntimeTarget;
+                    let will_trigger_gpu_dl = !st.download.active
+                        && st.uni_paths.get(st.uni_runtime).is_some()
+                        && ((st.hw.is_nvidia
+                            && matches!(st.uni_runtime, RuntimeTarget::Larp | RuntimeTarget::Vodka)
+                            && !st.dlss5_ready)
+                            || (st.hw.is_nvidia
+                                && st.uni_runtime == RuntimeTarget::Bogdy
+                                && !st.bogdy_amd_only_engine
+                                && !st.dlss5_ready)
+                            || (st.hw.is_amd
+                                && st.uni_runtime != RuntimeTarget::TrainerOnly
+                                && st.uni_runtime != RuntimeTarget::Lmb
+                                && !st.fsr_latest_ready));
+                    (
+                        st.uni_paths.clone(),
+                        st.hw.clone(),
+                        st.current_hotkeys(),
+                        st.selected_preset,
+                        st.is_elevated,
+                        admin_reason.is_some(),
+                        will_trigger_gpu_dl,
+                    )
+                });
+                let Some((
+                    paths,
+                    hw,
+                    hk,
+                    preset,
+                    is_elevated,
+                    admin_needed,
+                    will_trigger_gpu_dl,
+                )) = snap
+                else {
+                    return;
+                };
+
+                let mut fixed_ports: Vec<&'static str> = Vec::new();
+                let mut logs: Vec<(LogSeverity, String)> = Vec::new();
+                let mut had_err = false;
+                let mut perm_err_reason: Option<String> = None;
+                let mut bogdy_nvprofile_dir: Option<PathBuf> = None;
+
+                let is_perm_err = |err: &str| {
+                    let low = err.to_ascii_lowercase();
+                    low.contains("access is denied")
+                        || low.contains("permission denied")
+                        || low.contains("os error 5")
+                        || low.contains("administrator")
+                        || low.contains("read-only")
+                };
+
+                let mut full_port_hk = hk;
+                full_port_hk.mod_menu_only = false;
+
+                if let Some(ref dir) = paths.larp {
+                    match ops::install_m0(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Larp");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Larp] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            if !is_elevated && is_perm_err(&e) {
+                                perm_err_reason = Some(format!(
+                                    "Administrator rights required to write to protected Larp folder ({}).",
+                                    dir.display()
+                                ));
+                            }
+                            logs.push((LogSeverity::Error, format!("[Larp] Install failed: {e}")));
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.vodka {
+                    match ops::install_m0_vodka(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Vodka");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Vodka] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            if !is_elevated && is_perm_err(&e) {
+                                perm_err_reason.get_or_insert_with(|| {
+                                    format!(
+                                        "Administrator rights required to write to protected VODKA folder ({}).",
+                                        dir.display()
+                                    )
+                                });
+                            }
+                            logs.push((LogSeverity::Error, format!("[Vodka] Install failed: {e}")));
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.bogdy {
+                    match ops::install_m0_bogdy(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Bogdy");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Bogdy] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            if !is_elevated && is_perm_err(&e) {
+                                perm_err_reason.get_or_insert_with(|| {
+                                    format!(
+                                        "Administrator rights required to write to protected Bogdy folder ({}).",
+                                        dir.display()
+                                    )
+                                });
+                            }
+                            logs.push((LogSeverity::Error, format!("[Bogdy] Install failed: {e}")));
+                        }
+                    }
+                    if let Some(norm_bogdy) = ops::normalize_bogdy_dir(dir) {
+                        if is_elevated && hw.is_nvidia && !ops::is_bogdy_v3_amd_only(&norm_bogdy) {
+                            bogdy_nvprofile_dir = Some(norm_bogdy);
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.lmb {
+                    match ops::install_m0_lmb(dir, &hw, hk, preset) {
+                        Ok(lines) => {
+                            fixed_ports.push("LMB");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[LMB] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            if !is_elevated && is_perm_err(&e) {
+                                perm_err_reason.get_or_insert_with(|| {
+                                    format!(
+                                        "Administrator rights required to write to protected LMB folder ({}).",
+                                        dir.display()
+                                    )
+                                });
+                            }
+                            logs.push((LogSeverity::Error, format!("[LMB] Install failed: {e}")));
+                        }
+                    }
+                    if is_elevated && hw.is_nvidia {
+                        if will_trigger_gpu_dl {
+                            logs.push((
+                                LogSeverity::Info,
+                                "[LMB] Deferred NVIDIA Shader Heap fix until GPU runtime download finishes (avoids larp.exe lock).".into(),
+                            ));
+                        } else {
+                            match ops::run_lmb_nv_profile_fix(dir, &hw) {
+                                Ok(msg) => logs.push((LogSeverity::Success, format!("[LMB] {msg}"))),
+                                Err(e) => logs.push((LogSeverity::Warn, format!("[LMB] nvprofile note: {e}"))),
+                            }
+                        }
+                    }
+                }
+
+                let trigger_gpu_dl = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    for (sev, msg) in logs {
+                        st.push_log(sev, msg);
+                    }
+                    if !st.is_elevated && st.admin_banner_reason.is_none() {
+                        if let Some(reason) = perm_err_reason {
+                            st.admin_banner_reason = Some(reason);
+                        }
+                    }
+                    st.sync_universal_runtime_status();
+
+                    use universal_ops::RuntimeTarget;
+                    let dl_hit = if !st.download.active && st.uni_paths.get(st.uni_runtime).is_some()
+                    {
+                        if st.hw.is_nvidia
+                            && (matches!(st.uni_runtime, RuntimeTarget::Larp | RuntimeTarget::Vodka)
+                                || (st.uni_runtime == RuntimeTarget::Bogdy
+                                    && !st.bogdy_amd_only_engine))
+                            && !st.dlss5_ready
+                        {
+                            Some(HitId::BtnDlss5)
+                        } else if st.hw.is_amd
+                            && st.uni_runtime != RuntimeTarget::TrainerOnly
+                            && st.uni_runtime != RuntimeTarget::Lmb
+                            && !st.fsr_latest_ready
+                        {
+                            Some(HitId::BtnInstallFsr)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let (banner, ok) = if fixed_ports.is_empty() && !had_err {
+                        (
+                            "⚠ No detected game folders yet — click Browse Folder on Home first."
+                                .to_owned(),
+                            false,
+                        )
+                    } else if fixed_ports.is_empty() {
+                        (
+                            "✗ 1-Click Fix hit errors — click Restart as Admin (UAC) or check Log."
+                                .to_owned(),
+                            false,
+                        )
+                    } else {
+                        let list = fixed_ports.join(", ");
+                        let suffix = if dl_hit.is_some() {
+                            " + downloading GPU runtime..."
+                        } else if admin_needed && !is_elevated {
+                            " (click Restart as Admin for driver fix)"
+                        } else {
+                            ""
+                        };
+                        (format!("✓ 1-Click Fixed & Installed: {list}{suffix}"), !had_err)
+                    };
+                    st.status_banner = Some((banner, ok, Instant::now() + Duration::from_secs(8)));
+                    dl_hit
+                })
+                .flatten();
+
+                if let Some(bdir) = bogdy_nvprofile_dir {
+                    let hwnd_raw = hwnd.0 as isize;
+                    std::thread::spawn(move || {
+                        let outcome = ops::run_bogdy_nvprofile_fix_elevated_and_wait(&bdir);
+                        if let Ok(mut g) = bogdy_nvprofile_result_lock().lock() {
+                            *g = Some(outcome);
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_APP_BOGDY_NVPROFILE_DONE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    });
+                }
+                if let Some(dl_hit) = trigger_gpu_dl {
+                    handle_click(hwnd, dl_hit);
+                } else {
+                    request_repaint(hwnd);
+                }
+            }
+            HitId::UniRestartAsAdmin => {
+                let rt = with_app(|ctx| ctx.ui.borrow().uni_runtime)
+                    .unwrap_or(universal_ops::RuntimeTarget::Larp);
+                match universal_ops::relaunch_as_administrator(rt) {
+                    Ok(()) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(
+                                LogSeverity::Success,
+                                "Restarting M0 Universal Launcher as Administrator...",
+                            );
+                            st.status_banner = Some((
+                                "🛡 Restarting M0 Universal Launcher as Administrator...".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        });
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    Err(e) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(
+                                LogSeverity::Warn,
+                                format!("Administrator relaunch cancelled or failed: {e}"),
+                            );
+                            st.status_banner = Some((
+                                format!("⚠ Admin restart not completed: {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        });
+                        request_repaint(hwnd);
+                    }
+                }
+            }
+            HitId::UniDismissAdminBanner => {
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().admin_banner_reason = None;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniRepairLarpIni => {
+                let snap = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    (
+                        st.uni_paths.larp.clone(),
+                        st.hw.clone(),
+                        st.current_hotkeys(),
+                        st.selected_preset,
+                    )
+                });
+                let Some((dir_opt, hw, hk, preset)) = snap else {
+                    return;
+                };
+                let Some(dir) = dir_opt else {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "Select a valid Larp folder on Home first to repair Larp INI & launch scripts.";
+                        st.push_log(LogSeverity::Error, msg);
+                        st.status_banner = Some((
+                            format!("✗ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                };
+                let repair_preset = if preset == ops::PresetChoice::KeepCurrent {
+                    ops::PresetChoice::SmartBalanced
+                } else {
+                    preset
+                };
+                let mut larp_hk = hk;
+                larp_hk.mod_menu_only = false;
+                let mut combined_lines = Vec::new();
+                let res = ops::install_m0(&dir, &hw, larp_hk).and_then(|lines| {
+                    combined_lines.extend(lines);
+                    let plines = ops::apply_preset_to_larp(&dir, &hw, larp_hk, repair_preset)?;
+                    combined_lines.extend(plines);
+                    Ok(combined_lines)
+                });
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match res {
+                        Ok(lines) => {
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, l);
+                            }
+                            st.sync_universal_runtime_status();
+                            st.status_banner = Some((
+                                "✓ Repaired Larp options.ini, M0Config.ini & launch scripts!".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Err(e) => {
+                            if !st.is_elevated
+                                && (e.to_ascii_lowercase().contains("access is denied")
+                                    || e.to_ascii_lowercase().contains("permission denied")
+                                    || e.to_ascii_lowercase().contains("os error 5"))
+                            {
+                                st.admin_banner_reason = Some(
+                                    "Administrator rights required to repair Larp INI & launch scripts in this folder."
+                                        .into(),
+                                );
+                            }
+                            st.push_log(LogSeverity::Error, format!("Larp Repair Error: {e}"));
+                            st.status_banner = Some((
+                                format!("✗ Larp Repair failed: {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveConfig => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let preset = st.uni_preset;
+                    let synced = sync_active_universal_port_files(&mut st, preset);
+                    let dir = st.uni_paths.get(st.uni_runtime);
+                    match universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg) {
+                        Ok(p) => {
+                            st.push_log(LogSeverity::Success, format!("Saved M0 Universal config -> {}", p.display()));
+                            let banner = match synced {
+                                Some(msg) => format!("✓ Saved M0Config.ini & {msg}"),
+                                None => "✓ Saved M0Config.ini & synced port files!".into(),
+                            };
+                            st.status_banner = Some((
+                                banner,
+                                true,
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                        }
+                        Err(e) => st.push_log(LogSeverity::Error, e),
+                    }
+                });
+                request_repaint(hwnd);
+            }
         }
     }
 
@@ -4484,12 +5943,21 @@ mod win_gui {
                 let changed = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     let next = st.hit_test(lx, ly);
+                    let mut dirty = false;
+                    if let HitId::UniSettingRow(id)
+                    | HitId::UniSettingPrev(id)
+                    | HitId::UniSettingNext(id)
+                    | HitId::UniSettingToggle(id) = next
+                        && st.uni_hovered_setting != id
+                    {
+                        st.uni_hovered_setting = id;
+                        dirty = true;
+                    }
                     if st.hover_id != next {
                         st.hover_id = next;
-                        true
-                    } else {
-                        false
+                        dirty = true;
                     }
+                    dirty
                 })
                 .unwrap_or(false);
                 if changed {
@@ -4559,6 +6027,15 @@ mod win_gui {
                             st.log_scroll = st.log_scroll.saturating_sub(2);
                         }
                         true
+                    } else if st.is_universal() && st.uni_max_scroll > 0 {
+                        let step = if delta > 0 { -48 } else { 48 };
+                        let next = (st.uni_scroll_y + step).clamp(0, st.uni_max_scroll);
+                        if next != st.uni_scroll_y {
+                            st.uni_scroll_y = next;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
@@ -4575,7 +6052,9 @@ mod win_gui {
                 if wparam.0 == ANIM_TIMER_ID {
                     let poll_pad = with_app(|ctx| {
                         let st = ctx.ui.borrow();
-                        st.active_tab == NavTab::Keybinds || st.capturing_slot != 0
+                        st.active_tab == NavTab::Keybinds
+                            || (st.is_universal() && st.uni_tab == UniversalTab::Keybinds)
+                            || st.capturing_slot != 0
                     })
                     .unwrap_or(false);
                     let pad_moved = if poll_pad {
@@ -4620,7 +6099,10 @@ mod win_gui {
                 let new_dpi = (wparam.0 & 0xFFFF) as f32;
                 let raw_scale = (new_dpi / 96.0).clamp(1.0, 2.0);
                 let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                let (new_scale, phys_w, phys_h) = compute_clamped_setup_window_size(hwnd, raw_scale);
+                let (base_w, base_h) = with_app(|ctx| ctx.ui.borrow().window_size())
+                    .unwrap_or((BASE_W, BASE_H));
+                let (new_scale, phys_w, phys_h) =
+                    compute_clamped_setup_window_size(hwnd, raw_scale, base_w, base_h);
                 let old_font = with_app(|ctx| {
                     ctx.dpi_scale.set(new_scale);
                     let f = make_mono_font(new_scale);
@@ -4658,21 +6140,15 @@ mod win_gui {
                     if let UpdateState::UpdateAvailable {
                         ref latest_tag,
                         ref html_url,
-                        ref setup_exe_url,
-                        ref vodka_exe_url,
-                        ref bogdy_exe_url,
-                        ref standalone_exe_url,
                         ref sha256sums_url,
                         ..
                     } = state
                     {
-                        let target_url = match st.edition {
-                            ui_state::AppEdition::TrainerOnly => standalone_exe_url.as_ref(),
-                            ui_state::AppEdition::VodkaBooster => vodka_exe_url.as_ref(),
-                            ui_state::AppEdition::VictoryBogdyNvidia => bogdy_exe_url.as_ref(),
-                            ui_state::AppEdition::LarpMoreBetter => None,
-                            ui_state::AppEdition::LarpSetup => setup_exe_url.as_ref(),
-                        };
+                        let legacy_kind =
+                            universal_ops::RuntimeTarget::from_edition(st.edition).legacy_kind();
+                        let target_url = state
+                            .preferred_universal_exe_url(legacy_kind)
+                            .map(str::to_owned);
                         if st.auto_install_updates
                             && st.post_update_from.is_none()
                             && !st.download.active
@@ -4686,7 +6162,7 @@ mod win_gui {
                             );
                             trigger = Some((
                                 latest_tag.clone(),
-                                exe_url.clone(),
+                                exe_url,
                                 sha256sums_url.clone(),
                             ));
                         } else {
@@ -4773,7 +6249,7 @@ mod win_gui {
             }
             WM_APP_DLSS5_DONE => {
                 let res = dlss5_result_lock().lock().ok().and_then(|mut g| g.take());
-                with_app(|ctx| {
+                let is_uni = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     let dl_kind = st.download.kind;
                     st.download.reset();
@@ -4831,8 +6307,19 @@ mod win_gui {
                         }
                         None => {}
                     }
-                });
-                refresh_path_status(hwnd, None);
+                    if st.is_universal() {
+                        st.sync_universal_runtime_status();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if is_uni {
+                    request_repaint(hwnd);
+                } else {
+                    refresh_path_status(hwnd, None);
+                }
                 LRESULT(0)
             }
             WM_APP_BOGDY_NVPROFILE_DONE => {
@@ -4844,6 +6331,12 @@ mod win_gui {
                     with_app(|ctx| {
                         let mut st = ctx.ui.borrow_mut();
                         st.bogdy_nvprofile_ok = res.status;
+                        if !res.ok && st.is_universal() && !st.is_elevated {
+                            st.admin_banner_reason = Some(
+                                "Administrator rights required to apply NVIDIA Driver Shader Heap (nvprofile)."
+                                    .into(),
+                            );
+                        }
                         let sev = if res.ok {
                             LogSeverity::Success
                         } else {
@@ -4963,9 +6456,32 @@ mod win_gui {
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 if id == ID_EDIT_PATH && code == EN_CHANGE {
-                    let ignore = with_app(|ctx| ctx.updating_path.get()).unwrap_or(false);
+                    let (ignore, is_uni, edit_hwnd) = with_app(|ctx| {
+                        (
+                            ctx.updating_path.get(),
+                            ctx.ui.borrow().is_universal(),
+                            ctx.hwnd_edit_path,
+                        )
+                    })
+                    .unwrap_or((true, false, HWND::default()));
                     if !ignore {
-                        refresh_path_status(hwnd, None);
+                        if is_uni {
+                            let q = get_window_text(edit_hwnd);
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                st.uni_search = q;
+                                st.uni_scroll_y = 0;
+                                if !st.uni_search.is_empty()
+                                    && st.uni_tab != UniversalTab::Graphics
+                                    && st.uni_tab != UniversalTab::Tuning
+                                {
+                                    st.uni_tab = UniversalTab::Graphics;
+                                }
+                            });
+                            request_repaint(hwnd);
+                        } else {
+                            refresh_path_status(hwnd, None);
+                        }
                     }
                 }
                 LRESULT(0)
@@ -4988,7 +6504,12 @@ mod win_gui {
         }
     }
 
-    fn compute_clamped_setup_window_size(hwnd: HWND, raw_scale: f32) -> (f32, i32, i32) {
+    fn compute_clamped_setup_window_size(
+        hwnd: HWND,
+        raw_scale: f32,
+        base_w: i32,
+        base_h: i32,
+    ) -> (f32, i32, i32) {
         let mut scale = raw_scale.clamp(1.0, 2.0);
         unsafe {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -4999,13 +6520,13 @@ mod win_gui {
             if GetMonitorInfoW(hmon, &mut mi).as_bool() {
                 let work_w = (mi.rcWork.right - mi.rcWork.left).max(640) as f32;
                 let work_h = (mi.rcWork.bottom - mi.rcWork.top).max(480) as f32;
-                let max_scale_w = (work_w * 0.88) / BASE_W as f32;
-                let max_scale_h = (work_h * 0.88) / BASE_H as f32;
-                scale = scale.min(max_scale_w).min(max_scale_h).max(0.85);
+                let max_scale_w = (work_w * 0.92) / base_w as f32;
+                let max_scale_h = (work_h * 0.92) / base_h as f32;
+                scale = scale.min(max_scale_w).min(max_scale_h).max(0.80);
             }
         }
-        let phys_w = (BASE_W as f32 * scale).round() as i32;
-        let phys_h = (BASE_H as f32 * scale).round() as i32;
+        let phys_w = (base_w as f32 * scale).round() as i32;
+        let phys_h = (base_h as f32 * scale).round() as i32;
         (scale, phys_w, phys_h)
     }
 
@@ -5013,6 +6534,8 @@ mod win_gui {
         edition: ui_state::AppEdition,
         initial_arg: Option<PathBuf>,
         post_update_from: Option<String>,
+        migrated_from_exe: Option<String>,
+        cli_runtime_override: Option<universal_ops::RuntimeTarget>,
         cli_lang_override: Option<m0_mod_menu::config::Language>,
         cli_theme_override: Option<ui_state::LauncherTheme>,
     ) {
@@ -5063,7 +6586,7 @@ mod win_gui {
             let has_cfg = dir
                 .as_deref()
                 .is_some_and(|d| d.join("M0ModMenu").join("M0Config.ini").is_file());
-            if !has_cfg
+            if (!has_cfg || edition.is_universal())
                 && let Some(saved_lang) = ops::load_saved_launcher_language()
             {
                 hk.language = saved_lang;
@@ -5084,22 +6607,40 @@ mod win_gui {
             initial_hk.language = lang;
         }
 
-        let mut ui_state = LauncherState::new_with_edition(
-            edition,
-            hw,
-            initial_dir.clone(),
-            initial_hk,
-            initial_preset,
-        );
+        let mut ui_state = if edition.is_universal() {
+            LauncherState::new_universal(
+                hw,
+                cli_runtime_override,
+                initial_dir.clone(),
+                initial_hk,
+            )
+        } else {
+            LauncherState::new_with_edition(
+                edition,
+                hw,
+                initial_dir.clone(),
+                initial_hk,
+                initial_preset,
+            )
+        };
         if let Some(t) = cli_theme_override {
             ui_state.theme = t;
         }
         ui_state.post_update_from = post_update_from.clone();
+        if let Some(ref prev_exe) = migrated_from_exe {
+            ui_state.migrated_from_exe = Some(prev_exe.clone());
+            ui_state.push_log(
+                LogSeverity::Success,
+                format!("OTA migrated seamlessly from legacy {prev_exe} -> M0 Universal v{APP_VERSION}!"),
+            );
+        }
+        let (win_base_w, win_base_h) = ui_state.window_size();
         let renderer = LauncherRenderer::new();
 
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             let class_name = match edition {
+                ui_state::AppEdition::Universal => w!("M0ModMenuUniversalV3Wnd"),
                 ui_state::AppEdition::TrainerOnly => w!("M0ModMenuViceGlassStandaloneWnd"),
                 ui_state::AppEdition::VodkaBooster => w!("M0ModMenuViceGlassVodkaWnd"),
                 ui_state::AppEdition::VictoryBogdyNvidia => w!("M0ModMenuViceGlassBogdyNvidiaWnd"),
@@ -5120,10 +6661,13 @@ mod win_gui {
 
             // Frameless modern companion window with native Windows 11 rounded corners + shadow
             let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
-            let sx = (GetSystemMetrics(SM_CXSCREEN) - BASE_W) / 2;
-            let sy = (GetSystemMetrics(SM_CYSCREEN) - BASE_H) / 2;
+            let sx = (GetSystemMetrics(SM_CXSCREEN) - win_base_w) / 2;
+            let sy = (GetSystemMetrics(SM_CYSCREEN) - win_base_h) / 2;
 
             let title_w = to_wide(&match edition {
+                ui_state::AppEdition::Universal => format!(
+                    "M0 Universal Launcher v{APP_VERSION} — All-in-One GTA VI Mod Platform"
+                ),
                 ui_state::AppEdition::TrainerOnly => format!(
                     "M0 Trainer Only v{APP_VERSION} — Universal GTA VI Trainer & Visuals Injector"
                 ),
@@ -5147,8 +6691,8 @@ mod win_gui {
                 style,
                 sx.max(20),
                 sy.max(20),
-                BASE_W,
-                BASE_H,
+                win_base_w,
+                win_base_h,
                 None,
                 None,
                 Some(hinst),
@@ -5164,7 +6708,8 @@ mod win_gui {
             } else {
                 1.0
             };
-            let (dpi_scale, phys_w, phys_h) = compute_clamped_setup_window_size(hwnd, raw_scale);
+            let (dpi_scale, phys_w, phys_h) =
+                compute_clamped_setup_window_size(hwnd, raw_scale, win_base_w, win_base_h);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -5273,7 +6818,7 @@ mod win_gui {
                 });
             });
 
-            if edition.is_standalone_only() {
+            if edition.is_universal() || edition.is_standalone_only() {
                 sync_path_edit_visibility(hwnd);
                 sync_scan_timer(hwnd);
                 request_repaint(hwnd);
@@ -5409,8 +6954,9 @@ mod win_gui {
                     if vk == 0x1B {
                         let dismissed = with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
-                            if st.confirm_uninstall_open {
+                            if st.confirm_uninstall_open || st.confirm_uninstall_launcher_open {
                                 st.confirm_uninstall_open = false;
+                                st.confirm_uninstall_launcher_open = false;
                                 true
                             } else if st.log_drawer_open {
                                 st.log_drawer_open = false;

@@ -41,9 +41,11 @@ pub enum UpdateState {
     UpdateAvailable {
         latest_tag: String,
         html_url: String,
+        universal_exe_url: Option<String>,
         setup_exe_url: Option<String>,
         vodka_exe_url: Option<String>,
         bogdy_exe_url: Option<String>,
+        lmb_exe_url: Option<String>,
         standalone_exe_url: Option<String>,
         manual_zip_url: Option<String>,
         sha256sums_url: Option<String>,
@@ -100,6 +102,36 @@ impl UpdateState {
 
     pub fn is_busy(&self) -> bool {
         matches!(self, Self::Checking | Self::Downloading { .. })
+    }
+
+    /// Resolves the best OTA self-update EXE URL for any legacy or universal M0 launcher.
+    /// When a v3.0+ release publishes `M0-Universal-Launcher.exe`, ALL legacy builds
+    /// (`M0-Mod-Menu-Larp.exe`, `M0-Vodka-Booster.exe`, `M0-Trainer-Only.exe`,
+    /// `M0-LarpMoreBetter-Launcher.exe`, `VIctory-Bogdy-nvidia-Launcher.exe`) upgrade
+    /// directly into the Universal EXE. Falls back to the matching legacy asset if absent.
+    pub fn preferred_universal_exe_url(&self, legacy_kind: &str) -> Option<&str> {
+        let Self::UpdateAvailable {
+            universal_exe_url,
+            setup_exe_url,
+            vodka_exe_url,
+            bogdy_exe_url,
+            lmb_exe_url,
+            standalone_exe_url,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if let Some(u) = universal_exe_url.as_deref() {
+            return Some(u);
+        }
+        match legacy_kind {
+            "vodka" => vodka_exe_url.as_deref().or(setup_exe_url.as_deref()),
+            "bogdy" => bogdy_exe_url.as_deref().or(setup_exe_url.as_deref()),
+            "lmb" => lmb_exe_url.as_deref().or(setup_exe_url.as_deref()),
+            "trainer" | "standalone" => standalone_exe_url.as_deref().or(setup_exe_url.as_deref()),
+            _ => setup_exe_url.as_deref(),
+        }
     }
 }
 
@@ -306,11 +338,13 @@ pub fn spawn_in_game_install_update(
                     UpdateState::UpdateAvailable {
                         latest_tag,
                         html_url,
+                        universal_exe_url,
                         manual_zip_url,
                         sha256sums_url,
                         setup_exe_url,
                         vodka_exe_url,
                         bogdy_exe_url,
+                        lmb_exe_url,
                         standalone_exe_url,
                     } => {
                         let Some(zip_url) = manual_zip_url.clone() else {
@@ -361,9 +395,11 @@ pub fn spawn_in_game_install_update(
                                 set_state(UpdateState::UpdateAvailable {
                                     latest_tag,
                                     html_url,
+                                    universal_exe_url,
                                     setup_exe_url,
                                     vodka_exe_url,
                                     bogdy_exe_url,
+                                    lmb_exe_url,
                                     standalone_exe_url,
                                     manual_zip_url,
                                     sha256sums_url,
@@ -573,22 +609,28 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-fn extract_release_asset_urls(
-    json: &str,
-) -> (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-) {
-    let mut setup_exe: Option<String> = None;
-    let mut vodka_exe: Option<String> = None;
-    let mut bogdy_exe: Option<String> = None;
-    let mut standalone_exe: Option<String> = None;
-    let mut manual_zip: Option<String> = None;
-    let mut sha256sums: Option<String> = None;
+struct ReleaseAssetUrls {
+    universal_exe: Option<String>,
+    setup_exe: Option<String>,
+    vodka_exe: Option<String>,
+    bogdy_exe: Option<String>,
+    lmb_exe: Option<String>,
+    standalone_exe: Option<String>,
+    manual_zip: Option<String>,
+    sha256sums: Option<String>,
+}
+
+fn extract_release_asset_urls(json: &str) -> ReleaseAssetUrls {
+    let mut out = ReleaseAssetUrls {
+        universal_exe: None,
+        setup_exe: None,
+        vodka_exe: None,
+        bogdy_exe: None,
+        lmb_exe: None,
+        standalone_exe: None,
+        manual_zip: None,
+        sha256sums: None,
+    };
 
     let mut pos = 0usize;
     while let Some(rel) = json[pos..].find("\"browser_download_url\"") {
@@ -596,33 +638,39 @@ fn extract_release_asset_urls(
         if let Some(url) = extract_json_string(&json[start..], "browser_download_url") {
             let low = url.to_ascii_lowercase();
             let base = url_filename(&low);
-            if base == "m0-mod-menu-larp.exe"
-                || (setup_exe.is_none() && base == "m0-mod-menu-setup.exe")
+            if base == "m0-universal-launcher.exe"
+                || (out.universal_exe.is_none() && base == "m0-universal.exe")
             {
-                setup_exe = Some(url);
-            } else if vodka_exe.is_none() && base == "m0-vodka-booster.exe" {
-                vodka_exe = Some(url);
-            } else if bogdy_exe.is_none()
+                out.universal_exe = Some(url);
+            } else if base == "m0-mod-menu-larp.exe"
+                || (out.setup_exe.is_none() && base == "m0-mod-menu-setup.exe")
+            {
+                out.setup_exe = Some(url);
+            } else if out.vodka_exe.is_none() && base == "m0-vodka-booster.exe" {
+                out.vodka_exe = Some(url);
+            } else if out.bogdy_exe.is_none()
                 && (base == "victory-bogdy-nvidia-launcher.exe"
                     || base == "m0-victorybogdy-nvidia.exe")
             {
-                bogdy_exe = Some(url);
-            } else if standalone_exe.is_none()
+                out.bogdy_exe = Some(url);
+            } else if out.lmb_exe.is_none() && base == "m0-larpmorebetter-launcher.exe" {
+                out.lmb_exe = Some(url);
+            } else if out.standalone_exe.is_none()
                 && (base == "m0-trainer-only.exe" || base == "m0-mod-menu-standalone.exe")
             {
-                standalone_exe = Some(url);
-            } else if manual_zip.is_none()
+                out.standalone_exe = Some(url);
+            } else if out.manual_zip.is_none()
                 && base.starts_with("m0-mod-menu-")
                 && base.ends_with(".zip")
             {
-                manual_zip = Some(url);
-            } else if sha256sums.is_none() && base == "sha256sums.txt" {
-                sha256sums = Some(url);
+                out.manual_zip = Some(url);
+            } else if out.sha256sums.is_none() && base == "sha256sums.txt" {
+                out.sha256sums = Some(url);
             }
         }
         pos = start + 22;
     }
-    (setup_exe, vodka_exe, bogdy_exe, standalone_exe, manual_zip, sha256sums)
+    out
 }
 
 pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateState {
@@ -631,19 +679,20 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateSta
     };
     let html_url = extract_json_string(json, "html_url")
         .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-    let (setup_exe_url, vodka_exe_url, bogdy_exe_url, standalone_exe_url, manual_zip_url, sha256sums_url) =
-        extract_release_asset_urls(json);
+    let assets = extract_release_asset_urls(json);
 
     if is_newer_version(current_version, &tag) {
         UpdateState::UpdateAvailable {
             latest_tag: tag,
             html_url,
-            setup_exe_url,
-            vodka_exe_url,
-            bogdy_exe_url,
-            standalone_exe_url,
-            manual_zip_url,
-            sha256sums_url,
+            universal_exe_url: assets.universal_exe,
+            setup_exe_url: assets.setup_exe,
+            vodka_exe_url: assets.vodka_exe,
+            bogdy_exe_url: assets.bogdy_exe,
+            lmb_exe_url: assets.lmb_exe,
+            standalone_exe_url: assets.standalone_exe,
+            manual_zip_url: assets.manual_zip,
+            sha256sums_url: assets.sha256sums,
         }
     } else {
         UpdateState::UpToDate { latest_tag: tag }
@@ -1165,8 +1214,14 @@ where
         (final_exe, false)
     };
 
-    let mut cmd = std::process::Command::new(&target_exe);
-    cmd.arg("--post-update").arg(env!("CARGO_PKG_VERSION"));
+        let mut cmd = std::process::Command::new(&target_exe);
+        cmd.arg("--post-update").arg(env!("CARGO_PKG_VERSION"));
+        let remote_base = url_filename(setup_exe_url);
+        if remote_base.eq_ignore_ascii_case("M0-Universal-Launcher.exe")
+            && !exe_name.eq_ignore_ascii_case("M0-Universal-Launcher.exe")
+        {
+            cmd.arg("--migrated-from").arg(&exe_name);
+        }
     if let Some(dir) = larp_dir
         && !dir.as_os_str().is_empty()
     {
@@ -1709,6 +1764,7 @@ mod tests {
             UpdateState::UpdateAvailable {
                 latest_tag: "v1.7.6".into(),
                 html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v1.7.6".into(),
+                universal_exe_url: None,
                 setup_exe_url: Some(
                     "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Mod-Menu-Larp.exe"
                         .into()
@@ -1718,6 +1774,7 @@ mod tests {
                         .into()
                 ),
                 bogdy_exe_url: None,
+                lmb_exe_url: None,
                 standalone_exe_url: Some(
                     "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v1.7.6/M0-Trainer-Only.exe"
                         .into()
@@ -1732,6 +1789,23 @@ mod tests {
                 ),
             }
         );
+
+        let uni_sample = r#"{
+            "tag_name": "v3.0.0",
+            "html_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/tag/v3.0.0",
+            "assets": [
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v3.0.0/M0-Universal-Launcher.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v3.0.0/M0-Mod-Menu-Larp.exe"},
+                {"browser_download_url": "https://github.com/AntiDajjal/m0-mod-menu/releases/download/v3.0.0/SHA256SUMS.txt"}
+            ]
+        }"#;
+        let uni_st = parse_github_release_json(uni_sample, "2.2.0");
+        for kind in ["larp", "vodka", "bogdy", "lmb", "trainer"] {
+            assert_eq!(
+                uni_st.preferred_universal_exe_url(kind),
+                Some("https://github.com/AntiDajjal/m0-mod-menu/releases/download/v3.0.0/M0-Universal-Launcher.exe")
+            );
+        }
 
         let legacy_sample = r#"{
             "tag_name": "v1.7.6",

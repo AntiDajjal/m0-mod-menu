@@ -17,6 +17,446 @@ pub fn tr(lang: Language, en: &'static str) -> &'static str {
     }
 }
 
+/// Translates any M0 Universal Launcher v3.0 UI label into `lang` (English / Turkish / Simplified Chinese),
+/// falling back to the shared `tr(lang, key)` table when already localized there.
+pub fn uni_t(lang: Language, key: &'static str) -> &'static str {
+    match lang {
+        Language::English => key,
+        Language::Turkish => {
+            if let Some(hit) = uni_tr_turkish(key) {
+                hit
+            } else {
+                tr_turkish(key)
+            }
+        }
+        Language::Chinese => {
+            if let Some(hit) = uni_tr_chinese(key) {
+                hit
+            } else {
+                tr_chinese(key)
+            }
+        }
+    }
+}
+
+fn uni_tr_turkish(key: &str) -> Option<&'static str> {
+    Some(match key {
+        // Left rail & topbar
+        "Home" => "Ana Sayfa",
+        "Graphics" => "Grafikler",
+        "Tuning" => "İnce Ayar",
+        "Binds" => "Tuşlar",
+        "Settings" => "Ayarlar",
+        "Unified Mod Platform" => "Birleşik Mod Platformu",
+        "All-in-One Mod Platform" => "Hepsi Bir Arada Mod Platformu",
+        "Find a setting, env, or DLL..." => "Ayar, env veya DLL ara...",
+        "Check OTA" => "OTA Kontrol",
+        "Checking..." => "Kontrol...",
+        "Update!" => "Güncelle!",
+        "Updating..." => "Güncelleniyor...",
+        "Offline" => "Çevrimdışı",
+        "Profile 1" => "Profil 1",
+        "Clear" => "Temizle",
+        "Close" => "Kapat",
+        "Cancel" => "İptal",
+        "Copy Log" => "Günlüğü Kopyala",
+        "Copied!" => "Kopyalandı!",
+        "Dismiss" => "Kapat",
+        // Admin banner
+        "🛡 Admin Rights Required:" => "🛡 Yönetici Hakları Gerekli:",
+        "🛡 Restart as Admin (UAC)" => "🛡 Yönetici Olarak Yeniden Başlat (UAC)",
+        "🛡 Restart as Administrator (UAC)" => "🛡 Yönetici Olarak Yeniden Başlat (UAC)",
+        "✓ Running as Administrator" => "✓ Yönetici Olarak Çalışıyor",
+        "Standard User — UAC needed for driver profile / Program Files fixes" => {
+            "Standart Kullanıcı — Sürücü profili / Program Files düzeltmeleri için UAC gerekir"
+        }
+        // Home hero & telemetry
+        "⚡ Fix & Install All Runtimes" => "⚡ Tüm Çalışma Zamanlarını Düzelt ve Kur",
+        "◈ Fine-Tune Graphics" => "◈ Grafik İnce Ayarı",
+        "Fine-Tune Graphics" => "Grafik İnce Ayarı",
+        "GPU PIPELINE" => "GPU BORU HATTI",
+        "CPU & MEMORY" => "CPU VE BELLEK",
+        "DISPLAY & FPS" => "EKRAN VE FPS",
+        "BUILD STATUS" => "SÜRÜM DURUMU",
+        "SYSTEM READY" => "SİSTEM HAZIR",
+        "● M0 INSTALLED" => "● M0 KURULU",
+        "○ READY TO INSTALL" => "○ KURULUMA HAZIR",
+        "○ FOLDER NOT SET" => "○ KLASÖR SEÇİLMEDİ",
+        "INSTALLED" => "KURULU",
+        "INSTALL" => "KUR",
+        "READY" => "HAZIR",
+        "VERIFIED" => "DOĞRULANDI",
+        "Browse Folder" => "Klasör Seç",
+        "Safe Launch" => "Güvenli Başlat",
+        "Safe Launch Recovery" => "Güvenli Başlatma Kurtarma",
+        "Safe Launch Recovery (No FG/RT)" => "Güvenli Başlatma (FG/RT Kapalı)",
+        "SAFE RUN" => "GÜVENLİ",
+        "RUN FIX" => "DÜZELT",
+        "REPAIR INI" => "INI ONAR",
+        "OPEN DIR" => "KLASÖRÜ AÇ",
+        "PATCH" => "YAMA",
+        "PATCHED" => "YAMALANDI",
+        "SHIELD ON" => "KALKAN AÇIK",
+        "DLSS FG ON" => "DLSS FG AÇIK",
+        "CLASH (DISABLE)" => "ÇAKIŞMA (KAPAT)",
+        "OFF (M0 F4 SAFE)" => "KAPALI (M0 F4 GÜVENLİ)",
+        // Home Presets & Tools
+        "Top 5 Performance Presets" => "En İyi 5 Performans Ön Ayarı",
+        "Instant one-click graphics presets tuned for your active build & GPU" => {
+            "Aktif sürümünüz ve GPU'nuz için tek tıkla grafik ön ayarları"
+        }
+        "Open Graphics Manager →" => "Grafik Yöneticisini Aç →",
+        "↺ Undo Preset" => "↺ Ön Ayarı Geri Al",
+        "Max FPS" => "Maks FPS",
+        "Performance" => "Performans",
+        "Balanced" => "Dengeli",
+        "Top-Notch" => "Üst Düzey",
+        "Custom" => "Özel",
+        "Series S • Low Latency" => "Series S • Düşük Gecikme",
+        "High FPS • Crisp Scale" => "Yüksek FPS • Net Ölçek",
+        "Auto-Tune • Smart Mix" => "Oto-Ayar • Akıllı Karışım",
+        "Ultra RT • Full Visuals" => "Ultra RT • Tam Görsellik",
+        "Manual Fine-Tuning" => "Manuel İnce Ayar",
+        "Port Runtimes & Tools" => "Port Çalışma Zamanları ve Araçlar",
+        "Auto-Repair Larp INI & Launch Script" => "Larp INI ve Başlatma Betiğini Onar",
+        "Bogdy NVIDIA Shader Heap Fix (nvprofile)" => "Bogdy NVIDIA Shader Heap Düzeltmesi",
+        "Bogdy Streamline 6-DLL Crash Shield" => "Bogdy Streamline 6-DLL Çökme Kalkanı",
+        "Patch Bogdy ENV_AMD.ps1" => "Bogdy ENV_AMD.ps1 Yama",
+        "Open bogdy-cache Folder" => "bogdy-cache Klasörünü Aç",
+        "LMB NVIDIA Shader Heap Fix (nvprofile)" => "LMB NVIDIA Shader Heap Düzeltmesi",
+        "Toggle Beer RR Raw" => "Beer RR Raw Aç/Kapat",
+        "Cycle LMB FG Multiplier" => "LMB FG Çarpanını Değiştir",
+        "Open LMB Cache" => "LMB Önbelleğini Aç",
+        "VISE 0.9.8 Trainer (F4/Insert Guard)" => "VISE 0.9.8 Trainer (F4/Insert Koruması)",
+        // Trainer-Only card
+        "Live Trainer-Only Process Scanner & Injector (F4)" => {
+            "Canlı Trainer-Only Süreç Tarayıcı ve Enjektör (F4)"
+        }
+        "↻ Scan" => "↻ Tara",
+        "Inject" => "Enjekte Et",
+        "INJECTED" => "ENJEKTE EDİLDİ",
+        "Export DLL" => "DLL Dışa Aktar",
+        "+ Custom DLL" => "+ Özel DLL",
+        "No running GTA VI port detected yet." => "Henüz çalışan bir GTA VI portu algılanmadı.",
+        "● Auto-Inject on Game Launch: ON" => "● Oyun Başlatılırken Oto-Enjeksiyon: AÇIK",
+        "○ Auto-Inject on Game Launch: OFF" => "○ Oyun Başlatılırken Oto-Enjeksiyon: KAPALI",
+        // Graphics & Tuning sub-tabs
+        "All Graphics" => "Tüm Grafikler",
+        "Image Quality" => "Görüntü Kalitesi",
+        "Ray Tracing" => "Işın İzleme (RT)",
+        "Frame Gen" => "Kare Üretimi",
+        "Display & Picture" => "Ekran ve Görüntü",
+        "All Fine-Tuning" => "Tüm İnce Ayarlar",
+        "Engine & Booster" => "Motor ve Hızlandırıcı",
+        "CPU / Mem / HDR" => "CPU / Bellek / HDR",
+        "DLL Proxy & Safety" => "DLL Proxy ve Güvenlik",
+        "External Fine-Tuning & Boosters" => "Harici İnce Ayar ve Hızlandırıcılar",
+        "Show changed" => "Değişenleri göster",
+        "Reset Filters" => "Filtreleri Sıfırla",
+        "Reset section to Balanced defaults" => "Bölümü Dengeli varsayılanlara sıfırla",
+        "No settings match your current filter." => "Geçerli filtrenizle eşleşen ayar yok.",
+        "Smart Hardware Advisor" => "Akıllı Donanım Danışmanı",
+        // Keybinds tab
+        "Unified Keybinds & Trainer Shortcuts" => "Birleşik Tuş Atamaları ve Trainer Kısayolları",
+        "Open M0 Booster & Visual Studio" => "M0 Hızlandırıcı ve Görsel Stüdyoyu Aç",
+        "Open GTA VI Trainer (Wardrobe, Protagonist Swap, Showroom)" => {
+            "GTA VI Trainer'ı Aç (Gardırop, Karakter Değişimi, Galeri)"
+        }
+        "Instant Waypoint Teleport" => "Anında İşaret Noktasına Işınlanma",
+        "Controller — Open M0 Booster" => "Kontrolcü — M0 Hızlandırıcıyı Aç",
+        "Controller — Open GTA VI Trainer" => "Kontrolcü — GTA VI Trainer'ı Aç",
+        "Controller — Waypoint Teleport" => "Kontrolcü — İşaret Noktasına Işınlan",
+        "Press key..." => "Tuşa basın...",
+        "Save Keybinds" => "Tuşları Kaydet",
+        "Apply & Save Config" => "Yapılandırmayı Uygula ve Kaydet",
+        // Settings tab
+        "Launcher Settings, Elevation & Uninstall" => "Başlatıcı Ayarları, Yetki ve Kaldırma",
+        "Launcher Preferences & Language" => "Başlatıcı Tercihleri ve Dil",
+        "Interface Language" => "Arayüz Dili",
+        "Auto-Check GitHub Updates on Startup" => "Başlangıçta GitHub Güncellemelerini Kontrol Et",
+        "Auto-Install Verified DLL Updates" => "Doğrulanmış DLL Güncellemelerini Otomatik Kur",
+        "Close Launcher Automatically on Play" => "Oyun Başlayınca Başlatıcıyı Otomatik Kapat",
+        "Check GitHub OTA" => "GitHub OTA Kontrol Et",
+        "✓ Check GitHub OTA" => "✓ GitHub OTA Kontrol Et",
+        "Install OTA Update" => "OTA Güncellemesini Kur",
+        "Retry GitHub OTA" => "GitHub OTA Yeniden Dene",
+        "Checking OTA..." => "OTA Kontrol Ediliyor...",
+        "Administrator & Elevation Status" => "Yönetici ve Yetki Durumu",
+        "Uninstall & Danger Zone" => "Kaldırma ve Tehlikeli Bölge",
+        "Purge M0Config.ini & saved presets on uninstall" => {
+            "Kaldırırken M0Config.ini ve kayıtlı ön ayarları sil"
+        }
+        "Uninstall" => "Kaldır",
+        "Nothing to Uninstall" => "Kaldırılacak Bir Şey Yok",
+        "Uninstall Complete Launcher EXE" => "Başlatıcı EXE'sini Tamamen Kaldır",
+        "Uninstall Complete Launcher EXE?" => "Başlatıcı EXE Tamamen Kaldırılsın mı?",
+        "Uninstall Launcher" => "Başlatıcıyı Kaldır",
+        "Active Build: Trainer Only (No Installed DLL)" => {
+            "Aktif Sürüm: Yalnızca Trainer (Kurulu DLL Yok)"
+        }
+        // Inspector & Launch Dock
+        "LIVE INSPECTOR" => "CANLI DENETÇİ",
+        "VRAM Budget" => "VRAM Bütçesi",
+        "Est. Frame Rate" => "Tahmini FPS",
+        "Input Latency" => "Giriş Gecikmesi",
+        "Perf Impact" => "Performans Etkisi",
+        "VRAM Effect" => "VRAM Etkisi",
+        "Reset Setting to Auto" => "Ayarı Otomatiğe Sıfırla",
+        "Ready to play" => "Oynamaya hazır",
+        "▶  PLAY" => "▶  OYNA",
+        "DIRECT LAUNCH MODE" => "DOĞRUDAN BAŞLATMA MODU",
+        "Series S • Max FPS" => "Series S • Maks FPS",
+        "Series X • Full Pipeline" => "Series X • Tam Boru Hattı",
+        "Trainer-Only Inject (F4)" => "Yalnızca Trainer Enjekte (F4)",
+        "VODKA Launcher / Direct" => "VODKA Başlatıcı / Doğrudan",
+        ">_ M0 UNIVERSAL ACTIVITY LOG" => ">_ M0 EVRENSEL ETKİNLİK GÜNLÜĞÜ",
+        "Command Center" => "Komuta Merkezi",
+        "Switch builds in the top bar — install, repair, pick a preset, or launch directly with one click." => {
+            "Üst çubuktan sürüm seçin — tek tıkla kurun, onarın, ön ayar seçin veya doğrudan başlatın."
+        }
+        "Configure language, OTA updates, Administrator elevation, and per-build or complete launcher removal." => {
+            "Dili, OTA güncellemelerini, Yönetici yetkisini ve sürüm/başlatıcı kaldırma ayarlarını yapılandırın."
+        }
+        "Queries the latest verified M0 Universal release tag in the background on launch." => {
+            "Açılışta arka planda en son doğrulanmış M0 Universal sürümünü kontrol eder."
+        }
+        "Automatically stages SHA-256 verified DLSS 5 / FSR 4 runtime updates when available." => {
+            "Mevcut olduğunda SHA-256 doğrulamalı DLSS 5 / FSR 4 güncellemelerini otomatik hazırlar."
+        }
+        "Minimizes memory overhead by closing M0 Universal Launcher after launching GTA VI." => {
+            "GTA VI başlatıldıktan sonra bellek kullanımını azaltmak için başlatıcıyı kapatır."
+        }
+        "When enabled, also deletes M0 INI preferences & custom preset profiles during build uninstall." => {
+            "Etkinleştirildiğinde sürüm kaldırılırken M0 INI tercihlerini ve özel ön ayarları da siler."
+        }
+        "Trainer Only injects live into running processes — select Larp, Vodka, Bogdy, or LMB in the top bar to uninstall a build." => {
+            "Yalnızca Trainer çalışan süreçlere canlı enjekte olur — kaldırmak için üstten Larp, Vodka, Bogdy veya LMB seçin."
+        }
+        "Removes M0 proxy/mod DLL from this build and restores any preserved dxgi_chain.dll cleanly." => {
+            "M0 proxy/mod DLL dosyasını kaldırır ve korunan dxgi_chain.dll dosyasını geri yükler."
+        }
+        "Uninstalls all detected builds, cleans %LOCALAPPDATA%\\M0ModMenu\\, and deletes M0-Universal-Launcher.exe." => {
+            "Algılanan tüm sürümleri kaldırır, %LOCALAPPDATA%\\M0ModMenu\\ klasörünü temizler ve EXE'yi siler."
+        }
+        "This will cleanly remove M0-Universal-Launcher.exe and its local launcher settings." => {
+            "M0-Universal-Launcher.exe ve yerel başlatıcı ayarları temiz bir şekilde kaldırılacaktır."
+        }
+        "Your GTA VI game installations and save files will NOT be modified or deleted." => {
+            "GTA VI oyun kurulumlarınız ve kayıt dosyalarınız DEĞİŞTİRİLMEYECEK veya silinmeyecektir."
+        }
+        _ => return None,
+    })
+}
+
+fn uni_tr_chinese(key: &str) -> Option<&'static str> {
+    Some(match key {
+        // Left rail & topbar
+        "Home" => "主页",
+        "Graphics" => "画质",
+        "Tuning" => "调优",
+        "Binds" => "按键",
+        "Settings" => "设置",
+        "Unified Mod Platform" => "一体化模组平台",
+        "All-in-One Mod Platform" => "一体化模组平台",
+        "Find a setting, env, or DLL..." => "搜索设置、环境变量或 DLL...",
+        "Check OTA" => "检查更新",
+        "Checking..." => "检查中...",
+        "Update!" => "有更新!",
+        "Updating..." => "更新中...",
+        "Offline" => "离线模式",
+        "Profile 1" => "配置 1",
+        "Clear" => "清除",
+        "Close" => "关闭",
+        "Cancel" => "取消",
+        "Copy Log" => "复制日志",
+        "Copied!" => "已复制!",
+        "Dismiss" => "忽略",
+        // Admin banner
+        "🛡 Admin Rights Required:" => "🛡 需要管理员权限:",
+        "🛡 Restart as Admin (UAC)" => "🛡 以管理员重启 (UAC)",
+        "🛡 Restart as Administrator (UAC)" => "🛡 以管理员身份重启 (UAC)",
+        "✓ Running as Administrator" => "✓ 已以管理员身份运行",
+        "Standard User — UAC needed for driver profile / Program Files fixes" => {
+            "标准用户 — 驱动配置 / Program Files 修复需要 UAC 权限"
+        }
+        // Home hero & telemetry
+        "⚡ Fix & Install All Runtimes" => "⚡ 一键修复并安装全部运行库",
+        "◈ Fine-Tune Graphics" => "◈ 精细画质调优",
+        "Fine-Tune Graphics" => "精细画质调优",
+        "GPU PIPELINE" => "显卡管线",
+        "CPU & MEMORY" => "CPU 与内存",
+        "DISPLAY & FPS" => "显示与帧率",
+        "BUILD STATUS" => "版本状态",
+        "SYSTEM READY" => "系统就绪",
+        "● M0 INSTALLED" => "● M0 已安装",
+        "○ READY TO INSTALL" => "○ 准备安装",
+        "○ FOLDER NOT SET" => "○ 未选择目录",
+        "INSTALLED" => "已安装",
+        "INSTALL" => "安装",
+        "READY" => "就绪",
+        "VERIFIED" => "已验证",
+        "Browse Folder" => "浏览目录",
+        "Safe Launch" => "安全启动",
+        "Safe Launch Recovery" => "安全启动恢复",
+        "Safe Launch Recovery (No FG/RT)" => "安全启动 (关闭帧生成/光追)",
+        "SAFE RUN" => "安全启动",
+        "RUN FIX" => "运行修复",
+        "REPAIR INI" => "修复 INI",
+        "OPEN DIR" => "打开目录",
+        "PATCH" => "打补丁",
+        "PATCHED" => "已打补丁",
+        "SHIELD ON" => "护盾已开",
+        "DLSS FG ON" => "DLSS 帧生成开",
+        "CLASH (DISABLE)" => "冲突 (禁用)",
+        "OFF (M0 F4 SAFE)" => "已关 (M0 F4 安全)",
+        // Home Presets & Tools
+        "Top 5 Performance Presets" => "五大一键性能预设",
+        "Instant one-click graphics presets tuned for your active build & GPU" => {
+            "针对当前版本与显卡定制的一键画质预设"
+        }
+        "Open Graphics Manager →" => "打开画质管理器 →",
+        "↺ Undo Preset" => "↺ 撤销预设",
+        "Max FPS" => "极限帧率",
+        "Performance" => "性能优先",
+        "Balanced" => "智能均衡",
+        "Top-Notch" => "顶级画质",
+        "Custom" => "自定义",
+        "Series S • Low Latency" => "Series S • 超低延迟",
+        "High FPS • Crisp Scale" => "高帧率 • 清晰缩放",
+        "Auto-Tune • Smart Mix" => "自动调优 • 智能组合",
+        "Ultra RT • Full Visuals" => "极致光追 • 满血画质",
+        "Manual Fine-Tuning" => "手动精细调优",
+        "Port Runtimes & Tools" => "版本运行库与工具",
+        "Auto-Repair Larp INI & Launch Script" => "自动修复 Larp INI 与启动脚本",
+        "Bogdy NVIDIA Shader Heap Fix (nvprofile)" => "Bogdy NVIDIA 着色器堆修复",
+        "Bogdy Streamline 6-DLL Crash Shield" => "Bogdy Streamline 6-DLL 防崩溃护盾",
+        "Patch Bogdy ENV_AMD.ps1" => "修补 Bogdy ENV_AMD.ps1",
+        "Open bogdy-cache Folder" => "打开 bogdy-cache 目录",
+        "LMB NVIDIA Shader Heap Fix (nvprofile)" => "LMB NVIDIA 着色器堆修复",
+        "Toggle Beer RR Raw" => "切换 Beer RR 原始反射",
+        "Cycle LMB FG Multiplier" => "切换 LMB 帧生成倍率",
+        "Open LMB Cache" => "打开 LMB 缓存目录",
+        "VISE 0.9.8 Trainer (F4/Insert Guard)" => "VISE 0.9.8 修改器 (F4/Insert 防冲突)",
+        // Trainer-Only card
+        "Live Trainer-Only Process Scanner & Injector (F4)" => {
+            "实时纯修改器进程扫描与注入器 (F4)"
+        }
+        "↻ Scan" => "↻ 扫描",
+        "Inject" => "注入",
+        "INJECTED" => "已注入",
+        "Export DLL" => "导出 DLL",
+        "+ Custom DLL" => "+ 自定义 DLL",
+        "No running GTA VI port detected yet." => "暂未检测到正在运行的 GTA VI 进程。",
+        "● Auto-Inject on Game Launch: ON" => "● 游戏启动时自动注入: 开",
+        "○ Auto-Inject on Game Launch: OFF" => "○ 游戏启动时自动注入: 关",
+        // Graphics & Tuning sub-tabs
+        "All Graphics" => "全部画质",
+        "Image Quality" => "图像质量",
+        "Ray Tracing" => "光线追踪",
+        "Frame Gen" => "帧生成",
+        "Display & Picture" => "显示与画面",
+        "All Fine-Tuning" => "全部调优",
+        "Engine & Booster" => "引擎与加速",
+        "CPU / Mem / HDR" => "CPU / 内存 / HDR",
+        "DLL Proxy & Safety" => "DLL 代理与安全",
+        "External Fine-Tuning & Boosters" => "外部引擎调优与加速器",
+        "Show changed" => "仅看已修改",
+        "Reset Filters" => "重置筛选",
+        "Reset section to Balanced defaults" => "重置此分区为均衡默认值",
+        "No settings match your current filter." => "没有符合当前筛选条件的设置项。",
+        "Smart Hardware Advisor" => "智能硬件顾问",
+        // Keybinds tab
+        "Unified Keybinds & Trainer Shortcuts" => "统一按键绑定与修改器快捷键",
+        "Open M0 Booster & Visual Studio" => "打开 M0 加速器与视觉工作室",
+        "Open GTA VI Trainer (Wardrobe, Protagonist Swap, Showroom)" => {
+            "打开 GTA VI 修改器 (衣橱、主角切换、展厅)"
+        }
+        "Instant Waypoint Teleport" => "一键传送至导航标记点",
+        "Controller — Open M0 Booster" => "手柄 — 打开 M0 加速器",
+        "Controller — Open GTA VI Trainer" => "手柄 — 打开 GTA VI 修改器",
+        "Controller — Waypoint Teleport" => "手柄 — 传送至导航标记点",
+        "Press key..." => "请按键...",
+        "Save Keybinds" => "保存按键",
+        "Apply & Save Config" => "应用并保存配置",
+        // Settings tab
+        "Launcher Settings, Elevation & Uninstall" => "启动器设置、权限与卸载",
+        "Launcher Preferences & Language" => "启动器偏好与语言",
+        "Interface Language" => "界面语言",
+        "Auto-Check GitHub Updates on Startup" => "启动时自动检查 GitHub 更新",
+        "Auto-Install Verified DLL Updates" => "自动安装已校验的 DLL 更新",
+        "Close Launcher Automatically on Play" => "启动游戏后自动关闭启动器",
+        "Check GitHub OTA" => "检查 GitHub OTA",
+        "✓ Check GitHub OTA" => "✓ 检查 GitHub OTA",
+        "Install OTA Update" => "安装 OTA 更新",
+        "Retry GitHub OTA" => "重试 GitHub OTA",
+        "Checking OTA..." => "正在检查 OTA...",
+        "Administrator & Elevation Status" => "管理员与权限状态",
+        "Uninstall & Danger Zone" => "卸载与危险操作区",
+        "Purge M0Config.ini & saved presets on uninstall" => {
+            "卸载时同时清除 M0Config.ini 与已保存预设"
+        }
+        "Uninstall" => "卸载",
+        "Nothing to Uninstall" => "无可卸载项",
+        "Uninstall Complete Launcher EXE" => "完全卸载启动器 EXE",
+        "Uninstall Complete Launcher EXE?" => "确定完全卸载启动器 EXE?",
+        "Uninstall Launcher" => "卸载启动器",
+        "Active Build: Trainer Only (No Installed DLL)" => {
+            "当前版本: 仅修改器模式 (无已安装 DLL)"
+        }
+        // Inspector & Launch Dock
+        "LIVE INSPECTOR" => "实时检查器",
+        "VRAM Budget" => "显存预算",
+        "Est. Frame Rate" => "预估帧率",
+        "Input Latency" => "输入延迟",
+        "Perf Impact" => "性能影响",
+        "VRAM Effect" => "显存影响",
+        "Reset Setting to Auto" => "重置此项为自动",
+        "Ready to play" => "准备就绪",
+        "▶  PLAY" => "▶  启动游戏",
+        "DIRECT LAUNCH MODE" => "直接启动模式",
+        "Series S • Max FPS" => "Series S • 极限帧率",
+        "Series X • Full Pipeline" => "Series X • 完整管线",
+        "Trainer-Only Inject (F4)" => "仅注入修改器 (F4)",
+        "VODKA Launcher / Direct" => "VODKA 启动器 / 直启",
+        ">_ M0 UNIVERSAL ACTIVITY LOG" => ">_ M0 通用活动日志",
+        "Command Center" => "控制中心",
+        "Switch builds in the top bar — install, repair, pick a preset, or launch directly with one click." => {
+            "在顶部切换版本 — 一键安装、修复、选择预设或直接启动游戏。"
+        }
+        "Configure language, OTA updates, Administrator elevation, and per-build or complete launcher removal." => {
+            "配置界面语言、OTA 更新、管理员提权以及单版本或完整启动器卸载。"
+        }
+        "Queries the latest verified M0 Universal release tag in the background on launch." => {
+            "启动时在后台查询最新的已校验 M0 Universal 发布版本。"
+        }
+        "Automatically stages SHA-256 verified DLSS 5 / FSR 4 runtime updates when available." => {
+            "有可用更新时自动下载 SHA-256 校验的 DLSS 5 / FSR 4 运行库。"
+        }
+        "Minimizes memory overhead by closing M0 Universal Launcher after launching GTA VI." => {
+            "启动 GTA VI 后自动关闭启动器以减少内存占用。"
+        }
+        "When enabled, also deletes M0 INI preferences & custom preset profiles during build uninstall." => {
+            "启用后，卸载版本时会同时删除 M0 INI 偏好设置与自定义预设。"
+        }
+        "Trainer Only injects live into running processes — select Larp, Vodka, Bogdy, or LMB in the top bar to uninstall a build." => {
+            "纯修改器仅向运行中进程实时注入 — 请在顶部选择 Larp、Vodka、Bogdy 或 LMB 进行卸载。"
+        }
+        "Removes M0 proxy/mod DLL from this build and restores any preserved dxgi_chain.dll cleanly." => {
+            "从此版本移除 M0 代理/模组 DLL 并无损恢复保留的 dxgi_chain.dll。"
+        }
+        "Uninstalls all detected builds, cleans %LOCALAPPDATA%\\M0ModMenu\\, and deletes M0-Universal-Launcher.exe." => {
+            "卸载所有已检测版本，清理 %LOCALAPPDATA%\\M0ModMenu\\ 并删除 M0-Universal-Launcher.exe。"
+        }
+        "This will cleanly remove M0-Universal-Launcher.exe and its local launcher settings." => {
+            "这将彻底移除 M0-Universal-Launcher.exe 及其本地启动器设置。"
+        }
+        "Your GTA VI game installations and save files will NOT be modified or deleted." => {
+            "您的 GTA VI 游戏本体与存档文件不会被修改或删除。"
+        }
+        _ => return None,
+    })
+}
+
 /// Translates a `PresetChoice` display name into `lang` (sized to fit the 198px preset selector).
 pub fn preset_name(lang: Language, preset: PresetChoice) -> &'static str {
     match lang {
@@ -1354,6 +1794,50 @@ mod tests {
             assert_ne!(
                 preset_name_for_hw(Language::Chinese, preset, &hw_1080),
                 preset.display_name(&hw_1080)
+            );
+        }
+        // Verify Universal Launcher v3.0 `uni_t` covers all core tabs, presets, inspector & dock strings.
+        for &key in &[
+            "Home",
+            "Graphics",
+            "Tuning",
+            "Binds",
+            "Settings",
+            "Unified Mod Platform",
+            "Check OTA",
+            "⚡ Fix & Install All Runtimes",
+            "Top 5 Performance Presets",
+            "Performance",
+            "Balanced",
+            "Top-Notch",
+            "Custom",
+            "↺ Undo Preset",
+            "All Graphics",
+            "Image Quality",
+            "Ray Tracing",
+            "Frame Gen",
+            "Display & Picture",
+            "Engine & Booster",
+            "CPU / Mem / HDR",
+            "DLL Proxy & Safety",
+            "LIVE INSPECTOR",
+            "VRAM Budget",
+            "Reset Setting to Auto",
+            "Ready to play",
+            "▶  PLAY",
+            "Launcher Preferences & Language",
+            "Uninstall Complete Launcher EXE",
+        ] {
+            assert_eq!(uni_t(Language::English, key), key);
+            assert_ne!(
+                uni_t(Language::Turkish, key),
+                key,
+                "missing Turkish Universal translation for {key:?}"
+            );
+            assert_ne!(
+                uni_t(Language::Chinese, key),
+                key,
+                "missing Chinese Universal translation for {key:?}"
             );
         }
     }
