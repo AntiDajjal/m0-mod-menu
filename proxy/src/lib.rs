@@ -3394,6 +3394,20 @@ unsafe extern "system" fn hook_xinput_get_state(
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(dw_user_index, p_state) };
     if res == 0 && !p_state.is_null() {
+        // Full pad isolation while the menu is open: zero buttons, triggers and sticks so
+        // gameplay input cannot leak through while the trainer menu has focus.
+        if m0_mod_menu::is_menu_open() {
+            unsafe {
+                (*p_state).gamepad.w_buttons = 0;
+                (*p_state).gamepad.b_left_trigger = 0;
+                (*p_state).gamepad.b_right_trigger = 0;
+                (*p_state).gamepad.s_thumb_lx = 0;
+                (*p_state).gamepad.s_thumb_ly = 0;
+                (*p_state).gamepad.s_thumb_rx = 0;
+                (*p_state).gamepad.s_thumb_ry = 0;
+            }
+            return res;
+        }
         let mask = m0_mod_menu::xinput_suppress_mask();
         if mask != 0 {
             unsafe {
@@ -3415,6 +3429,20 @@ unsafe extern "system" fn hook_xinput_get_state_ex(
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(dw_user_index, p_state) };
     if res == 0 && !p_state.is_null() {
+        // Full pad isolation while the menu is open: zero buttons, triggers and sticks so
+        // gameplay input cannot leak through while the trainer menu has focus.
+        if m0_mod_menu::is_menu_open() {
+            unsafe {
+                (*p_state).gamepad.w_buttons = 0;
+                (*p_state).gamepad.b_left_trigger = 0;
+                (*p_state).gamepad.b_right_trigger = 0;
+                (*p_state).gamepad.s_thumb_lx = 0;
+                (*p_state).gamepad.s_thumb_ly = 0;
+                (*p_state).gamepad.s_thumb_rx = 0;
+                (*p_state).gamepad.s_thumb_ry = 0;
+            }
+            return res;
+        }
         let mask = m0_mod_menu::xinput_suppress_mask();
         if mask != 0 {
             unsafe {

@@ -119,6 +119,16 @@ pub fn should_block_game_vk(vk: u32) -> bool {
     {
         return true;
     }
+    // Full input isolation: while the menu (or its close latch) is active, suppress EVERY
+    // game-bound key. M0's own input paths read the real Win32 APIs directly (raw_key_down
+    // resolves the un-hooked user32 export), so menu navigation is unaffected.
+    if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
+        return true;
+    }
+    let latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+    if latch != 0 && mono_ms() < latch {
+        return true;
+    }
     let is_nav = matches!(
         vk,
         0x01 | 0x02
@@ -194,8 +204,9 @@ pub fn xinput_suppress_mask() -> u16 {
         return 0xFFFF;
     }
     if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
-        // D-Pad (0x000F) + LB/RB (0x0300) + A/B (0x3000)
-        0x330F
+        // Full pad isolation while the menu is open: every button is masked, and the
+        // XInput hooks also zero sticks and triggers in this mode.
+        0xFFFF
     } else {
         let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
         if until != 0 && mono_ms() < until {
