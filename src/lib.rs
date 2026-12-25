@@ -19,6 +19,7 @@ mod i18n_zh;
 pub mod injector;
 pub mod menu;
 pub mod neural_engine;
+pub mod quick_shortcuts;
 pub mod render;
 pub mod telemetry;
 pub mod theme;
@@ -2442,6 +2443,24 @@ fn input_poll_loop() {
             sync_mirrors(&rt.menu);
         }
         prev_pad_dv_chord = dv_chord;
+
+        // Quick shortcuts (QuickShortcuts.ini) run with the menu closed; M0's own combos win.
+        let quick = quick_shortcuts::poll(
+            if pad.connected { pad_btns } else { 0 },
+            is_menu_open() || any_pad_hotkey,
+            raw_key_down,
+        );
+        if !quick.is_empty() {
+            any_pad_hotkey = true;
+            let mut rt = runtime().lock().unwrap_or_else(|e| e.into_inner());
+            for action in quick {
+                if let Some((msg, ok)) = trainer_ui::execute_trainer_action(action, 0, &mut rt.menu.trainer) {
+                    rt.menu.push_toast(msg, ok);
+                }
+            }
+            rt.menu.dirty_ui = true;
+            sync_mirrors(&rt.menu);
+        }
 
         if pad.connected && is_menu_open() && !open_chord && !trainer_chord && !any_pad_hotkey {
             let fresh = pad_btns & !prev_pad_buttons;
