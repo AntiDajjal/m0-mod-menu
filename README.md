@@ -122,7 +122,7 @@ Works with **Darner, Victory, Foxhunter, Vodka, Larp, Clancy, and every other GT
 ### Option 5 — Manual Drop-In ZIP
 Download **`M0-Mod-Menu-v3.0.0-Manual-Windows-x64.zip`** and copy:
 - Standard Larp: `dxgi.dll` → `Larp\bin\dxgi.dll`, and `assets\trainer\rvas.json` & `names.json` → `Larp\M0ModMenu\trainer\`
-- VODKA (`skuza-oss/vodka`): `dxgi.dll` → `<Vodka>\dxgi.dll` (beside `vodka.exe`), and `rvas.json` & `names.json` → `<Vodka>\M0ModMenu\trainer\` — or simply run **`M0-Vodka-Booster.exe`**!
+- VODKA (`skuza-oss/vodka`): `dxgi.dll` → `<Vodka>\dxgi.dll` (beside `vodka.exe`), and `rvas.json` & `names.json` → `<Vodka>\M0ModMenu\trainer\` — or simply run **`M0-Vodka-Booster.exe`**! On **VODKA 0.9.2+** (or alongside OptiScaler / AMDNR), you can also load `M0ModMenu.dll` via `<Vodka>\mods\M0ModMenu.dll` (**Coexistence Full Mode**) as a crash-free alternative to `dxgi.dll` beside `vodka.exe`.
 - **All Other PC Ports / OptiScaler / AMDNR Users (Zero Conflict):** Do **not** overwrite `dxgi.dll`! Copy `dxgi.dll` renamed to **`M0ModMenu.dll`** → your port's **`mods\M0ModMenu.dll`** alongside `trainer\rvas.json` & `names.json` — or simply run **`M0-Trainer-Only.exe`** (or **`M0-Mod-Menu-Larp.exe`** / **`M0-Vodka-Booster.exe`**)!
 
 ### 1-Click DLSS 5 (NVIDIA) & Latest FSR 4.1.2 / AMD DLSS 5 Support
@@ -232,4 +232,6 @@ Built with gratitude to the open-source GTA / Larp community:
 - `leonida-formats` (MIT / Apache-2.0) — Cleanroom BCPack texture decompression algorithm
 - [`@eyyun`](https://github.com/eyyun) — Full Turkish (`Türkçe`) i18n localization & Unicode GDI wrapping improvements ([#1](https://github.com/AntiDajjal/m0-mod-menu/pull/1))
 - [`@wangzichaoaaron-droid`](https://github.com/wangzichaoaaron-droid) — Simplified Chinese (`简体中文`) community translation contribution & terminology ([#6](https://github.com/AntiDajjal/m0-mod-menu/issues/6))
+- [`@stummyhurtin`](https://github.com/stummyhurtin) — Weapon Loadouts (`MyLoadouts.ini`), Per-Gun Silencers, Vehicle Nitrous, Quick Shortcuts (`QuickShortcuts.ini`), Save Current Look / DLSS Preset / Max Performance fixes ([#18](https://github.com/AntiDajjal/m0-mod-menu/pull/18)) and earlier trainer fixes (`v2.0.8`); loadout concepts inspired by [`VISE`](https://github.com/letilav0/VISE) (MIT) and [`Kerosene`](https://github.com/ACDevkit/Kerosene) (MIT)
+- [`@huster-chen23`](https://github.com/huster-chen23) — Full keyboard & gamepad input isolation while the menu is open and VODKA 0.9.2 crash diagnostics ([#19](https://github.com/AntiDajjal/m0-mod-menu/issues/19), [#20](https://github.com/AntiDajjal/m0-mod-menu/pull/20))
 - [`KleberMotta/OptiScaler-DLSS5-MFG-RTX40`](https://github.com/KleberMotta/OptiScaler-DLSS5-MFG-RTX40) & RenoDX (MIT) — RTX 40 (Ada) `sm_89` temporal midpoint PTX correction algorithm for true 3x/4x/6x MFG frame timestamps

@@ -120,52 +120,13 @@ pub fn should_block_game_vk(vk: u32) -> bool {
         return true;
     }
     // Full input isolation: while the menu (or its close latch) is active, suppress EVERY
-    // game-bound key. M0's own input paths read the real Win32 APIs directly (raw_key_down
-    // resolves the un-hooked user32 export), so menu navigation is unaffected.
+    // non-zero game-bound key. M0's own input paths read the real Win32 APIs directly
+    // (raw_key_down resolves the un-hooked user32 export), so menu navigation is unaffected.
     if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
-        return true;
+        return vk != 0;
     }
     let latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
-    if latch != 0 && mono_ms() < latch {
-        return true;
-    }
-    let is_nav = matches!(
-        vk,
-        0x01 | 0x02
-            | 0x04
-            | 0x05
-            | 0x06
-            | 0x08
-            | 0x09
-            | 0x0D
-            | 0x1B
-            | 0x21
-            | 0x22
-            | 0x23
-            | 0x24
-            | 0x25
-            | 0x26
-            | 0x27
-            | 0x28
-            | 0x45
-            | 0x51
-            | 0x60
-            | 0x62
-            | 0x64
-            | 0x65
-            | 0x66
-            | 0x68
-            | 0xDB
-            | 0xDD
-    );
-    if !is_nav {
-        return false;
-    }
-    if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
-        return true;
-    }
-    let until = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
-    until != 0 && mono_ms() < until
+    latch != 0 && mono_ms() < latch && vk != 0
 }
 
 /// Translates standard Windows XInput `XINPUT_GAMEPAD.wButtons` bitmasks into Microsoft
@@ -2757,17 +2718,27 @@ mod lib_tests {
                 "expected vk=0x{vk:02X} to be blocked while menu is open"
             );
         }
-        // Regular gameplay movement key like 'W' (0x57) must NOT be blocked
-        assert!(!should_block_game_vk(0x57));
+        // Full isolation: regular gameplay keys like W/A/Space are also blocked while open.
+        for vk in [0x57u32, 0x41, 0x20] {
+            assert!(
+                should_block_game_vk(vk),
+                "expected gameplay vk=0x{vk:02X} to be blocked while menu is open"
+            );
+        }
+        // VK 0 (sentinel / unset) is never blocked
+        assert!(!should_block_game_vk(0));
 
-        // While post-close release latch is active, nav keys remain blocked
+        // While post-close release latch is active, all non-zero game VKs remain blocked
         MENU_OPEN_MIRROR.store(false, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(mono_ms().saturating_add(500), Ordering::Relaxed);
         assert!(should_block_game_vk(0x26));
+        assert!(should_block_game_vk(0x57));
+        assert!(!should_block_game_vk(0));
 
-        // Outside open + latch, nav/mouse keys are unblocked (configured hotkeys stay blocked)
+        // Outside open + latch, nav/gameplay/mouse keys are unblocked (configured hotkeys stay blocked)
         CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
         assert!(!should_block_game_vk(0x26));
+        assert!(!should_block_game_vk(0x57));
         assert!(!should_block_game_vk(0x01));
         assert!(!should_block_game_vk(0x51));
 
@@ -2782,23 +2753,18 @@ mod lib_tests {
         let prev_latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
         let prev_cap = PAD_CAPTURE_SLOT_MIRROR.load(Ordering::Acquire);
 
-        // Open state: blocks D-Pad (Up=Phone/Down/Left/Right), LB/RB, A/B; allows X/Y/Start.
+        // Open state: full pad isolation (0xFFFF) blocks every valid SDL gamepad button.
         PAD_CAPTURE_SLOT_MIRROR.store(0, Ordering::Release);
         MENU_OPEN_MIRROR.store(true, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
-        assert_eq!(xinput_suppress_mask(), 0x330F);
-        for btn in [0, 1, 9, 10, 11, 12, 13, 14] {
+        assert_eq!(xinput_suppress_mask(), 0xFFFF);
+        for btn in [0, 1, 2, 3, 6, 9, 10, 11, 12, 13, 14, 15] {
             assert!(
                 should_block_sdl_gamepad_button(btn),
                 "expected SDL button {btn} blocked while menu open"
             );
         }
-        for btn in [2, 3, 6] {
-            assert!(
-                !should_block_sdl_gamepad_button(btn),
-                "expected SDL button {btn} allowed while menu open"
-            );
-        }
+        assert!(!should_block_sdl_gamepad_button(-1));
 
         // Post-close release latch: keeps 0x330F suppressed including LB/RB.
         MENU_OPEN_MIRROR.store(false, Ordering::Release);

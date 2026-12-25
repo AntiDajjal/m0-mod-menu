@@ -669,7 +669,9 @@ fn sony_bt_input_crc32(report_without_crc: &[u8]) -> u32 {
 }
 
 /// Masks suppressed controller buttons in-place inside a raw Sony DualShock 4 or DualSense HID
-/// input report without touching sticks, triggers, motion/touch sensors, or output reports.
+/// input report. Partial masks (such as `0x330F`) leave sticks, triggers, motion/touch sensors,
+/// and output reports untouched; full isolation (`0xFFFF`) also neutralizes sticks (`0x80`) and
+/// analog triggers (`0x00`).
 ///
 /// Updates the trailing 4-byte Bluetooth CRC32 on 78-byte `0x11` / `0x31` reports **only** if the
 /// incoming report already carried a valid CRC32.
@@ -677,17 +679,21 @@ pub fn mask_sony_hid_report_in_place(buf: &mut [u8], is_dualsense: bool, suppres
     if suppress_mask == 0 || buf.len() < 10 {
         return false;
     }
-    let (b0_idx, b1_idx, b2_idx, has_bt_crc) = if is_dualsense {
+    let (stick_start, trig_idx, b0_idx, b1_idx, b2_idx, has_bt_crc) = if is_dualsense {
         match buf[0] {
-            0x01 if buf.len() >= 64 => (8usize, 9usize, 10usize, false),
-            0x01 if buf.len() >= 10 => (5usize, 6usize, 7usize, false),
-            0x31 if buf.len() >= 12 => (9usize, 10usize, 11usize, buf.len() == 78),
+            0x01 if buf.len() >= 64 => (1usize, (5usize, 6usize), 8usize, 9usize, 10usize, false),
+            0x01 if buf.len() >= 10 => (1usize, (8usize, 9usize), 5usize, 6usize, 7usize, false),
+            0x31 if buf.len() >= 12 => {
+                (2usize, (6usize, 7usize), 9usize, 10usize, 11usize, buf.len() == 78)
+            }
             _ => return false,
         }
     } else {
         match buf[0] {
-            0x01 if buf.len() >= 10 => (5usize, 6usize, 7usize, false),
-            0x11 if buf.len() >= 12 => (7usize, 8usize, 9usize, buf.len() == 78),
+            0x01 if buf.len() >= 10 => (1usize, (8usize, 9usize), 5usize, 6usize, 7usize, false),
+            0x11 if buf.len() >= 12 => {
+                (3usize, (10usize, 11usize), 7usize, 8usize, 9usize, buf.len() == 78)
+            }
             _ => return false,
         }
     };
@@ -739,6 +745,13 @@ pub fn mask_sony_hid_report_in_place(buf: &mut [u8], is_dualsense: bool, suppres
 
     if suppress_mask == 0xFFFF {
         buf[b2_idx] &= !0x07; // PS, Touchpad Click, Mute
+        // Neutralize analog sticks (0x80 center) and triggers (0x00 released).
+        buf[stick_start] = 0x80;
+        buf[stick_start + 1] = 0x80;
+        buf[stick_start + 2] = 0x80;
+        buf[stick_start + 3] = 0x80;
+        buf[trig_idx.0] = 0x00;
+        buf[trig_idx.1] = 0x00;
     }
 
     if has_bt_crc && crc_was_valid {
@@ -1177,9 +1190,63 @@ mod win_poller {
         }
     }
 
+    /// Fast pure-RawInput check for attached third-party HID gamepads/joysticks (non-Sony,
+    /// non-XInput-Microsoft) so `winmm.dll!joyGetPosEx` (which drags in legacy `DINPUT.DLL` and
+    /// can race with early shader/input init) is NEVER loaded unless such a device exists.
+    fn has_non_sony_hid_gamepad(skip_microsoft_xinput: bool) -> bool {
+        unsafe {
+            let mut count = 0u32;
+            let elem_sz = std::mem::size_of::<RawInputDeviceList>() as u32;
+            if GetRawInputDeviceList(std::ptr::null_mut(), &mut count, elem_sz) != 0 || count == 0 {
+                return false;
+            }
+            let mut list = vec![
+                RawInputDeviceList {
+                    h_device: std::ptr::null_mut(),
+                    dw_type: 0,
+                };
+                count as usize
+            ];
+            let got = GetRawInputDeviceList(list.as_mut_ptr(), &mut count, elem_sz);
+            if got == u32::MAX {
+                return false;
+            }
+            for dev in list.iter().take(got as usize) {
+                if dev.dw_type != RIM_TYPEHID {
+                    continue;
+                }
+                let mut info: RidDeviceInfo = std::mem::zeroed();
+                info.cb_size = std::mem::size_of::<RidDeviceInfo>() as u32;
+                let mut info_sz = info.cb_size;
+                let r = GetRawInputDeviceInfoW(
+                    dev.h_device,
+                    RIDI_DEVICEINFO,
+                    (&mut info as *mut RidDeviceInfo).cast(),
+                    &mut info_sz,
+                );
+                if r == u32::MAX {
+                    continue;
+                }
+                if info.hid.us_usage_page != 0x0001 || !matches!(info.hid.us_usage, 0x0004 | 0x0005)
+                {
+                    continue;
+                }
+                if info.hid.dw_vendor_id == 0x054C {
+                    continue;
+                }
+                if skip_microsoft_xinput && info.hid.dw_vendor_id == 0x045E {
+                    continue;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub struct GamepadPoller {
         xinput: Option<XInputGetStateFn>,
         joy: Option<JoyGetPosExFn>,
+        joy_slot: Option<u32>,
         xinput_slot: Option<u32>,
         sony: Option<SonyHidHandle>,
         last_probe: Instant,
@@ -1189,7 +1256,10 @@ mod win_poller {
         pub fn new() -> Self {
             Self {
                 xinput: resolve_xinput_get_state(),
-                joy: resolve_joy_get_pos_ex(),
+                // Lazily loaded ONLY if a third-party non-Sony HID gamepad is attached —
+                // avoids pulling legacy DINPUT.DLL via winmm.dll!joyGetPosEx on VODKA 0.9.2+.
+                joy: None,
+                joy_slot: None,
                 xinput_slot: None,
                 sony: None,
                 last_probe: Instant::now() - Duration::from_secs(5),
@@ -1273,94 +1343,117 @@ mod win_poller {
                 },
                 (Some(s), None) => s,
                 (None, Some(x)) => x,
-                (None, None) => self.poll_winmm_fallback().unwrap_or_default(),
+                (None, None) => self.poll_winmm_fallback(need_probe).unwrap_or_default(),
             }
         }
 
-        fn poll_winmm_fallback(&self) -> Option<GamepadState> {
-            let joy = self.joy?;
+        fn decode_joy_info(ji: &JoyInfoEx) -> GamepadState {
+            let mut m = 0u32;
+            let b = ji.dw_buttons;
+            // Standard PlayStation-style DirectInput mapping (Square/Cross/Circle/Triangle + L1..Touchpad)
+            if (b & (1 << 0)) != 0 {
+                m |= PAD_X;
+            }
+            if (b & (1 << 1)) != 0 {
+                m |= PAD_A;
+            }
+            if (b & (1 << 2)) != 0 {
+                m |= PAD_B;
+            }
+            if (b & (1 << 3)) != 0 {
+                m |= PAD_Y;
+            }
+            if (b & (1 << 4)) != 0 {
+                m |= PAD_LB;
+            }
+            if (b & (1 << 5)) != 0 {
+                m |= PAD_RB;
+            }
+            if (b & (1 << 6)) != 0 {
+                m |= PAD_LT;
+            }
+            if (b & (1 << 7)) != 0 {
+                m |= PAD_RT;
+            }
+            if (b & (1 << 8)) != 0 {
+                m |= PAD_BACK;
+            }
+            if (b & (1 << 9)) != 0 {
+                m |= PAD_START;
+            }
+            if (b & (1 << 10)) != 0 {
+                m |= PAD_L3;
+            }
+            if (b & (1 << 11)) != 0 {
+                m |= PAD_R3;
+            }
+            if (b & (1 << 13)) != 0 {
+                m |= PAD_TOUCHPAD;
+            }
+            if ji.dw_pov < 36000 {
+                let deg = ji.dw_pov / 100;
+                if deg <= 45 || deg >= 315 {
+                    m |= PAD_DPAD_UP;
+                }
+                if (45..=135).contains(&deg) {
+                    m |= PAD_DPAD_RIGHT;
+                }
+                if (135..=225).contains(&deg) {
+                    m |= PAD_DPAD_DOWN;
+                }
+                if (225..=315).contains(&deg) {
+                    m |= PAD_DPAD_LEFT;
+                }
+            }
+            let norm16 = |v: u32, inv: bool| -> f32 {
+                let r = ((v as f32 - 32767.5) / 32767.5).clamp(-1.0, 1.0);
+                if inv { -r } else { r }
+            };
+            GamepadState {
+                connected: true,
+                kind: ControllerKind::DirectInput,
+                buttons: m,
+                lt: if (m & PAD_LT) != 0 { 255 } else { 0 },
+                rt: if (m & PAD_RT) != 0 { 255 } else { 0 },
+                lx: norm16(ji.dw_xpos, false),
+                ly: norm16(ji.dw_ypos, true),
+                rx: norm16(ji.dw_zpos, false),
+                ry: norm16(ji.dw_rpos, true),
+            }
+        }
+
+        fn poll_winmm_fallback(&mut self, need_probe: bool) -> Option<GamepadState> {
             const JOY_RETURNALL: u32 = 0x00FF;
+            if let Some(slot) = self.joy_slot {
+                let joy = self.joy?;
+                let mut ji = JoyInfoEx {
+                    dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                    dw_flags: JOY_RETURNALL,
+                    ..Default::default()
+                };
+                if unsafe { joy(slot, &mut ji) } == 0 {
+                    return Some(Self::decode_joy_info(&ji));
+                }
+                self.joy_slot = None;
+                return None;
+            }
+            if !need_probe || !has_non_sony_hid_gamepad(self.xinput.is_some()) {
+                return None;
+            }
+            if self.joy.is_none() {
+                self.joy = resolve_joy_get_pos_ex();
+            }
+            let joy = self.joy?;
             for id in 0..4u32 {
                 let mut ji = JoyInfoEx {
                     dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
                     dw_flags: JOY_RETURNALL,
                     ..Default::default()
                 };
-                if unsafe { joy(id, &mut ji) } != 0 {
-                    continue;
+                if unsafe { joy(id, &mut ji) } == 0 {
+                    self.joy_slot = Some(id);
+                    return Some(Self::decode_joy_info(&ji));
                 }
-                let mut m = 0u32;
-                let b = ji.dw_buttons;
-                // Standard PlayStation-style DirectInput mapping (Square/Cross/Circle/Triangle + L1..Touchpad)
-                if (b & (1 << 0)) != 0 {
-                    m |= PAD_X;
-                }
-                if (b & (1 << 1)) != 0 {
-                    m |= PAD_A;
-                }
-                if (b & (1 << 2)) != 0 {
-                    m |= PAD_B;
-                }
-                if (b & (1 << 3)) != 0 {
-                    m |= PAD_Y;
-                }
-                if (b & (1 << 4)) != 0 {
-                    m |= PAD_LB;
-                }
-                if (b & (1 << 5)) != 0 {
-                    m |= PAD_RB;
-                }
-                if (b & (1 << 6)) != 0 {
-                    m |= PAD_LT;
-                }
-                if (b & (1 << 7)) != 0 {
-                    m |= PAD_RT;
-                }
-                if (b & (1 << 8)) != 0 {
-                    m |= PAD_BACK;
-                }
-                if (b & (1 << 9)) != 0 {
-                    m |= PAD_START;
-                }
-                if (b & (1 << 10)) != 0 {
-                    m |= PAD_L3;
-                }
-                if (b & (1 << 11)) != 0 {
-                    m |= PAD_R3;
-                }
-                if (b & (1 << 13)) != 0 {
-                    m |= PAD_TOUCHPAD;
-                }
-                if ji.dw_pov < 36000 {
-                    let deg = ji.dw_pov / 100;
-                    if deg <= 45 || deg >= 315 {
-                        m |= PAD_DPAD_UP;
-                    }
-                    if (45..=135).contains(&deg) {
-                        m |= PAD_DPAD_RIGHT;
-                    }
-                    if (135..=225).contains(&deg) {
-                        m |= PAD_DPAD_DOWN;
-                    }
-                    if (225..=315).contains(&deg) {
-                        m |= PAD_DPAD_LEFT;
-                    }
-                }
-                let norm16 = |v: u32, inv: bool| -> f32 {
-                    let r = ((v as f32 - 32767.5) / 32767.5).clamp(-1.0, 1.0);
-                    if inv { -r } else { r }
-                };
-                return Some(GamepadState {
-                    connected: true,
-                    kind: ControllerKind::DirectInput,
-                    buttons: m,
-                    lt: if (m & PAD_LT) != 0 { 255 } else { 0 },
-                    rt: if (m & PAD_RT) != 0 { 255 } else { 0 },
-                    lx: norm16(ji.dw_xpos, false),
-                    ly: norm16(ji.dw_ypos, true),
-                    rx: norm16(ji.dw_zpos, false),
-                    ry: norm16(ji.dw_rpos, true),
-                });
             }
             None
         }
@@ -1574,16 +1667,53 @@ mod tests {
         let parsed_bt = parse_dualsense_report(&ds_bt).expect("dualsense bt after mask");
         assert_eq!(parsed_bt.buttons, PAD_X | PAD_MUTE);
 
-        // 3. DS4 USB (0x01, 64B): capture mode (0xFFFF) clears everything including Touchpad.
+        // 3. DS4 USB (0x01, 64B): full isolation (0xFFFF) clears buttons, Touchpad, sticks & triggers.
         let mut ds4_usb = [0u8; 64];
         ds4_usb[0] = 0x01;
+        ds4_usb[1] = 250; // LX
+        ds4_usb[2] = 10;  // LY
+        ds4_usb[3] = 200; // RX
+        ds4_usb[4] = 40;  // RY
         ds4_usb[5] = 0 | 0x10 | 0x20 | 0x40 | 0x80;
         ds4_usb[6] = 0x01 | 0x02 | 0x10 | 0x20 | 0x40 | 0x80;
         ds4_usb[7] = 0x03; // PS + Touchpad
+        ds4_usb[8] = 255; // L2
+        ds4_usb[9] = 180; // R2
         assert!(mask_sony_hid_report_in_place(&mut ds4_usb, false, 0xFFFF));
         assert_eq!(ds4_usb[5] & 0x0F, 0x08);
+        assert_eq!(&ds4_usb[1..5], &[0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(&ds4_usb[8..10], &[0x00, 0x00]);
         let parsed_ds4 = parse_ds4_report(&ds4_usb).expect("ds4 usb after full mask");
         assert_eq!(parsed_ds4.buttons, 0);
+        assert_eq!(parsed_ds4.lt, 0);
+        assert_eq!(parsed_ds4.rt, 0);
+        assert!(parsed_ds4.lx.abs() < 0.01 && parsed_ds4.ly.abs() < 0.01);
+
+        // 3b. DualSense BT (0x31, 78B): full isolation neutralizes sticks/triggers & preserves BT CRC32.
+        let mut ds_bt_full = [0u8; 78];
+        ds_bt_full[0] = 0x31;
+        ds_bt_full[2] = 240;
+        ds_bt_full[3] = 15;
+        ds_bt_full[4] = 220;
+        ds_bt_full[5] = 30;
+        ds_bt_full[6] = 255;
+        ds_bt_full[7] = 200;
+        ds_bt_full[9] = 0 | 0x20;
+        ds_bt_full[10] = 0x01;
+        let orig_full_crc = sony_bt_input_crc32(&ds_bt_full[..74]).to_le_bytes();
+        ds_bt_full[74..78].copy_from_slice(&orig_full_crc);
+        assert!(mask_sony_hid_report_in_place(&mut ds_bt_full, true, 0xFFFF));
+        assert_eq!(&ds_bt_full[2..6], &[0x80, 0x80, 0x80, 0x80]);
+        assert_eq!(&ds_bt_full[6..8], &[0x00, 0x00]);
+        assert_eq!(
+            u32::from_le_bytes([ds_bt_full[74], ds_bt_full[75], ds_bt_full[76], ds_bt_full[77]]),
+            sony_bt_input_crc32(&ds_bt_full[..74]),
+            "DualSense BT CRC32 must stay valid after full masking"
+        );
+        let parsed_ds_bt_full = parse_dualsense_report(&ds_bt_full).expect("ds bt full mask");
+        assert_eq!(parsed_ds_bt_full.buttons, 0);
+        assert_eq!(parsed_ds_bt_full.lt, 0);
+        assert_eq!(parsed_ds_bt_full.rt, 0);
 
         // 4. DS4 BT (0x11, 78B) with valid CRC32: D-Up (0) + Cross (0x20) + Triangle (0x80), L1 (0x01)
         let mut ds4_bt = [0u8; 78];

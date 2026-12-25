@@ -2002,6 +2002,7 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
     }
     m0_mod_menu::boot_overlay_runtime(gpu_info.clone());
     install_input_iat_hooks();
+    try_patch_late_input_modules();
     proxy_log(&format!(
         "[M0 Mod Menu] Attached DX12 swapchain on GPU='{}' (vendor=0x{:04X}, {} MB VRAM).",
         gpu_info.as_ref().map_or("Unknown", |g| g.name.as_str()),
@@ -3031,10 +3032,11 @@ fn subclassed_wndproc_intercept(
             m0_mod_menu::push_mouse_wheel(delta);
             return Some(0);
         }
-        if msg == WM_MOUSEMOVE
-            && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
-        {
-            m0_mod_menu::on_canvas_mouse_move(cx, cy);
+        if msg == WM_MOUSEMOVE {
+            if let Some((cx, cy)) = client_to_canvas(hwnd, lparam) {
+                m0_mod_menu::on_canvas_mouse_move(cx, cy);
+            }
+            return Some(0);
         }
         if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
             && let Some((cx, cy)) = client_to_canvas(hwnd, lparam)
@@ -3087,6 +3089,10 @@ static ORIG_XINPUT_GET_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_XINPUT_GET_STATE_EX: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SDL_GET_KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
+static SDL3_IAT_PATCHED: AtomicBool = AtomicBool::new(false);
+static ZERO_SDL_KEYS: [u8; 1024] = [0u8; 1024];
 static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_OVERLAPPED_RESULT: AtomicUsize = AtomicUsize::new(0);
@@ -3200,6 +3206,8 @@ type SetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32, isize) -> isize;
 type GetWindowLongPtrWFn = unsafe extern "system" fn(HWND, i32) -> isize;
 type GetProcAddressFn = unsafe extern "system" fn(*mut c_void, *const u8) -> *const c_void;
 type SdlGetGamepadButtonFn = unsafe extern "system" fn(*mut c_void, i32) -> u8;
+type SdlGetGamepadAxisFn = unsafe extern "system" fn(*mut c_void, i32) -> i16;
+type SdlGetKeyboardStateFn = unsafe extern "system" fn(*mut i32) -> *const u8;
 type CreateFileWFn = unsafe extern "system" fn(
     *const u16,
     u32,
@@ -3394,9 +3402,10 @@ unsafe extern "system" fn hook_xinput_get_state(
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(dw_user_index, p_state) };
     if res == 0 && !p_state.is_null() {
-        // Full pad isolation while the menu is open: zero buttons, triggers and sticks so
-        // gameplay input cannot leak through while the trainer menu has focus.
-        if m0_mod_menu::is_menu_open() {
+        let mask = m0_mod_menu::xinput_suppress_mask();
+        // Full pad isolation while the menu is open or full mask is active: zero buttons,
+        // triggers and sticks so gameplay input cannot leak through.
+        if m0_mod_menu::is_menu_open() || mask == 0xFFFF {
             unsafe {
                 (*p_state).gamepad.w_buttons = 0;
                 (*p_state).gamepad.b_left_trigger = 0;
@@ -3408,7 +3417,6 @@ unsafe extern "system" fn hook_xinput_get_state(
             }
             return res;
         }
-        let mask = m0_mod_menu::xinput_suppress_mask();
         if mask != 0 {
             unsafe {
                 (*p_state).gamepad.w_buttons &= !mask;
@@ -3429,9 +3437,10 @@ unsafe extern "system" fn hook_xinput_get_state_ex(
     let orig: XInputGetStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(dw_user_index, p_state) };
     if res == 0 && !p_state.is_null() {
-        // Full pad isolation while the menu is open: zero buttons, triggers and sticks so
-        // gameplay input cannot leak through while the trainer menu has focus.
-        if m0_mod_menu::is_menu_open() {
+        let mask = m0_mod_menu::xinput_suppress_mask();
+        // Full pad isolation while the menu is open or full mask is active: zero buttons,
+        // triggers and sticks so gameplay input cannot leak through.
+        if m0_mod_menu::is_menu_open() || mask == 0xFFFF {
             unsafe {
                 (*p_state).gamepad.w_buttons = 0;
                 (*p_state).gamepad.b_left_trigger = 0;
@@ -3443,7 +3452,6 @@ unsafe extern "system" fn hook_xinput_get_state_ex(
             }
             return res;
         }
-        let mask = m0_mod_menu::xinput_suppress_mask();
         if mask != 0 {
             unsafe {
                 (*p_state).gamepad.w_buttons &= !mask;
@@ -3463,6 +3471,34 @@ unsafe extern "system" fn hook_sdl_get_gamepad_button(gamepad: *mut c_void, butt
     }
     let orig: SdlGetGamepadButtonFn = unsafe { std::mem::transmute(orig_ptr) };
     unsafe { orig(gamepad, button) }
+}
+
+unsafe extern "system" fn hook_sdl_get_gamepad_axis(gamepad: *mut c_void, axis: i32) -> i16 {
+    if m0_mod_menu::is_menu_open() || m0_mod_menu::xinput_suppress_mask() == 0xFFFF {
+        return 0;
+    }
+    let orig_ptr = ORIG_SDL_GET_GAMEPAD_AXIS.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return 0;
+    }
+    let orig: SdlGetGamepadAxisFn = unsafe { std::mem::transmute(orig_ptr) };
+    unsafe { orig(gamepad, axis) }
+}
+
+unsafe extern "system" fn hook_sdl_get_keyboard_state(numkeys: *mut i32) -> *const u8 {
+    let orig_ptr = ORIG_SDL_GET_KEYBOARD_STATE.load(Ordering::Acquire);
+    if orig_ptr == 0 {
+        return ZERO_SDL_KEYS.as_ptr();
+    }
+    let orig: SdlGetKeyboardStateFn = unsafe { std::mem::transmute(orig_ptr) };
+    let res = unsafe { orig(numkeys) };
+    if m0_mod_menu::is_menu_open() {
+        let len_ok = numkeys.is_null() || unsafe { *numkeys >= 0 && (*numkeys as usize) <= ZERO_SDL_KEYS.len() };
+        if len_ok {
+            return ZERO_SDL_KEYS.as_ptr();
+        }
+    }
+    res
 }
 
 #[inline]
@@ -3486,18 +3522,56 @@ unsafe extern "system" fn hook_get_proc_address(
     }
     let orig: GetProcAddressFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(h_module, lp_proc_name) };
-    if res.is_null() || (lp_proc_name as usize) <= 0xFFFF {
+    if res.is_null() {
+        return res;
+    }
+    if (lp_proc_name as usize) <= 0xFFFF {
+        if lp_proc_name as usize == 100 && !h_module.is_null() {
+            const XINPUT14_W: &[u16] = &[
+                b'x' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16,
+                b'1' as u16, b'_' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+                b'l' as u16, 0,
+            ];
+            const XINPUT13_W: &[u16] = &[
+                b'x' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16,
+                b'1' as u16, b'_' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
+                b'l' as u16, 0,
+            ];
+            let h14 = unsafe { GetModuleHandleW(XINPUT14_W.as_ptr()) };
+            let h13 = unsafe { GetModuleHandleW(XINPUT13_W.as_ptr()) };
+            if (!h14.is_null() && h14 == h_module) || (!h13.is_null() && h13 == h_module) {
+                let hook_addr = hook_xinput_get_state_ex as *const () as usize;
+                if (res as usize) != hook_addr {
+                    ORIG_XINPUT_GET_STATE_EX.store(res as usize, Ordering::Release);
+                    return hook_addr as *const c_void;
+                }
+            }
+        }
         return res;
     }
     let first = unsafe { *lp_proc_name };
-    if first == b'S' && unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadButton") } {
-        let hook_addr = hook_sdl_get_gamepad_button as *const () as usize;
-        if (res as usize) != hook_addr {
-            ORIG_SDL_GET_GAMEPAD_BUTTON.store(res as usize, Ordering::Release);
-            if !SDL_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
-                proxy_log("[M0 Mod Menu] Hooked SDL3!SDL_GetGamepadButton via GetProcAddress — controller D-Pad/Phone isolation active.");
+    if first == b'S' {
+        if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadButton") } {
+            let hook_addr = hook_sdl_get_gamepad_button as *const () as usize;
+            if (res as usize) != hook_addr {
+                ORIG_SDL_GET_GAMEPAD_BUTTON.store(res as usize, Ordering::Release);
+                if !SDL_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
+                    proxy_log("[M0 Mod Menu] Hooked SDL3!SDL_GetGamepadButton via GetProcAddress — controller D-Pad/Phone isolation active.");
+                }
+                return hook_addr as *const c_void;
             }
-            return hook_addr as *const c_void;
+        } else if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadAxis") } {
+            let hook_addr = hook_sdl_get_gamepad_axis as *const () as usize;
+            if (res as usize) != hook_addr {
+                ORIG_SDL_GET_GAMEPAD_AXIS.store(res as usize, Ordering::Release);
+                return hook_addr as *const c_void;
+            }
+        } else if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetKeyboardState") } {
+            let hook_addr = hook_sdl_get_keyboard_state as *const () as usize;
+            if (res as usize) != hook_addr {
+                ORIG_SDL_GET_KEYBOARD_STATE.store(res as usize, Ordering::Release);
+                return hook_addr as *const c_void;
+            }
         }
     } else if first == b'X' && unsafe { cstr_eq_bounded(lp_proc_name, b"XInputGetState") } {
         let hook_addr = hook_xinput_get_state as *const () as usize;
@@ -3736,6 +3810,254 @@ unsafe fn patch_iat_slot(slot: *mut usize, orig_store: &AtomicUsize, replacement
     true
 }
 
+fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
+    if hmod == 0 {
+        return;
+    }
+    unsafe {
+        // Validate DOS ("MZ") and PE32+ ("PE\0\0", 0x20B) headers before walking imports.
+        if *(hmod as *const u16) != 0x5A4D {
+            return;
+        }
+        let e_lfanew = *((hmod + 0x3C) as *const i32);
+        if e_lfanew <= 0 || e_lfanew > 0x10_0000 {
+            return;
+        }
+        let nt = hmod + e_lfanew as usize;
+        if *(nt as *const u32) != 0x0000_4550 {
+            return;
+        }
+        let opt = nt + 24;
+        if *(opt as *const u16) != 0x020B {
+            return;
+        }
+        let import_rva = *((opt + 120) as *const u32) as usize;
+        let import_size = *((opt + 124) as *const u32) as usize;
+        if import_rva == 0 || import_size < std::mem::size_of::<ImageImportDescriptor>() {
+            return;
+        }
+
+        let mut hooked_gaks = false;
+        let mut hooked_gks = false;
+        let mut hooked_gkbs = false;
+        let mut hooked_raw = false;
+        let mut hooked_swlp = false;
+        let mut hooked_gwlp = false;
+        let mut hooked_xinput = false;
+        let mut hooked_xinput_ex = false;
+        let mut hooked_sdl_btn = false;
+        let mut hooked_sdl_axis = false;
+        let mut hooked_sdl_keys = false;
+        let mut hooked_gpa = false;
+        let mut hooked_cfw = false;
+        let mut hooked_rf = false;
+        let mut hooked_gor = false;
+        let mut hooked_gorex = false;
+        let mut hooked_ch = false;
+
+        let mut desc = (hmod + import_rva) as *const ImageImportDescriptor;
+        while (*desc).name != 0 && (*desc).first_thunk != 0 {
+            let dll = read_cstr_ascii((hmod + (*desc).name as usize) as *const u8)
+                .to_ascii_lowercase();
+            let is_user32 = dll == "user32.dll";
+            let is_xinput = dll == "xinput1_4.dll"
+                || dll == "xinput1_3.dll"
+                || dll == "xinput9_1_0.dll";
+            let is_sdl3 = dll == "sdl3.dll";
+            let is_kernel32 = dll == "kernel32.dll"
+                || dll.starts_with("api-ms-win-core-libraryloader-")
+                || dll.starts_with("api-ms-win-core-file-")
+                || dll.starts_with("api-ms-win-core-io-")
+                || dll.starts_with("api-ms-win-core-handle-");
+            if is_user32 || is_xinput || is_sdl3 || is_kernel32 {
+                // Never fall back to `first_thunk` at runtime — its entries are already resolved
+                // function addresses, not name RVAs!
+                if (*desc).original_first_thunk == 0 {
+                    desc = desc.add(1);
+                    continue;
+                }
+                let oft_rva = (*desc).original_first_thunk as usize;
+                let mut orig_thunk = (hmod + oft_rva) as *const u64;
+                let mut iat_thunk = (hmod + (*desc).first_thunk as usize) as *mut usize;
+                while *orig_thunk != 0 && *iat_thunk != 0 {
+                    if (*orig_thunk & (1u64 << 63)) == 0 {
+                        let name_rva = (*orig_thunk as usize) + 2;
+                        let fn_name = read_cstr_ascii((hmod + name_rva) as *const u8);
+                        if is_user32 {
+                            match fn_name.as_str() {
+                                "GetAsyncKeyState" => {
+                                    hooked_gaks |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_ASYNC_KEY_STATE,
+                                        hook_get_async_key_state as *const () as usize,
+                                    );
+                                }
+                                "GetKeyState" => {
+                                    hooked_gks |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_KEY_STATE,
+                                        hook_get_key_state as *const () as usize,
+                                    );
+                                }
+                                "GetKeyboardState" => {
+                                    hooked_gkbs |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_KEYBOARD_STATE,
+                                        hook_get_keyboard_state as *const () as usize,
+                                    );
+                                }
+                                "GetRawInputData" => {
+                                    hooked_raw |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_RAW_INPUT_DATA,
+                                        hook_get_raw_input_data as *const () as usize,
+                                    );
+                                }
+                                "SetWindowLongPtrW" if is_main_exe => {
+                                    hooked_swlp |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_SET_WINDOW_LONG_PTR_W,
+                                        hook_set_window_long_ptr_w as *const () as usize,
+                                    );
+                                }
+                                "GetWindowLongPtrW" if is_main_exe => {
+                                    hooked_gwlp |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_WINDOW_LONG_PTR_W,
+                                        hook_get_window_long_ptr_w as *const () as usize,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        } else if is_xinput && fn_name == "XInputGetState" {
+                            hooked_xinput |= patch_iat_slot(
+                                iat_thunk,
+                                &ORIG_XINPUT_GET_STATE,
+                                hook_xinput_get_state as *const () as usize,
+                            );
+                        } else if is_sdl3 {
+                            match fn_name.as_str() {
+                                "SDL_GetGamepadButton" => {
+                                    hooked_sdl_btn |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_SDL_GET_GAMEPAD_BUTTON,
+                                        hook_sdl_get_gamepad_button as *const () as usize,
+                                    );
+                                }
+                                "SDL_GetGamepadAxis" => {
+                                    hooked_sdl_axis |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_SDL_GET_GAMEPAD_AXIS,
+                                        hook_sdl_get_gamepad_axis as *const () as usize,
+                                    );
+                                }
+                                "SDL_GetKeyboardState" => {
+                                    hooked_sdl_keys |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_SDL_GET_KEYBOARD_STATE,
+                                        hook_sdl_get_keyboard_state as *const () as usize,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        } else if is_kernel32 {
+                            match fn_name.as_str() {
+                                "GetProcAddress" if is_main_exe => {
+                                    hooked_gpa |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_PROC_ADDRESS,
+                                        hook_get_proc_address as *const () as usize,
+                                    );
+                                }
+                                "CreateFileW" => {
+                                    hooked_cfw |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_CREATE_FILE_W,
+                                        hook_create_file_w as *const () as usize,
+                                    );
+                                }
+                                "ReadFile" => {
+                                    hooked_rf |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_READ_FILE,
+                                        hook_read_file as *const () as usize,
+                                    );
+                                }
+                                "GetOverlappedResult" => {
+                                    hooked_gor |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_OVERLAPPED_RESULT,
+                                        hook_get_overlapped_result as *const () as usize,
+                                    );
+                                }
+                                "GetOverlappedResultEx" => {
+                                    hooked_gorex |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_GET_OVERLAPPED_RESULT_EX,
+                                        hook_get_overlapped_result_ex as *const () as usize,
+                                    );
+                                }
+                                "CloseHandle" => {
+                                    hooked_ch |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_CLOSE_HANDLE,
+                                        hook_close_handle as *const () as usize,
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if is_xinput && (*orig_thunk & 0xFFFF) == 100 {
+                        hooked_xinput_ex |= patch_iat_slot(
+                            iat_thunk,
+                            &ORIG_XINPUT_GET_STATE_EX,
+                            hook_xinput_get_state_ex as *const () as usize,
+                        );
+                    }
+                    orig_thunk = orig_thunk.add(1);
+                    iat_thunk = iat_thunk.add(1);
+                }
+            }
+            desc = desc.add(1);
+        }
+        let target = if is_main_exe { "exe" } else { "SDL3.dll" };
+        proxy_log(&format!(
+            "[M0 Mod Menu] Input isolation IAT hooks ({target}): GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} GetRawInputData={} SetWindowLongPtrW={} GetWindowLongPtrW={} XInputGetState={} XInputGetStateEx={} SDL_Btn={} SDL_Axis={} SDL_Keys={} GetProcAddress={} CreateFileW={} ReadFile={} GetOverlappedResult={} GetOverlappedResultEx={} CloseHandle={}",
+            hooked_gaks,
+            hooked_gks,
+            hooked_gkbs,
+            hooked_raw,
+            hooked_swlp,
+            hooked_gwlp,
+            hooked_xinput,
+            hooked_xinput_ex,
+            hooked_sdl_btn,
+            hooked_sdl_axis,
+            hooked_sdl_keys,
+            hooked_gpa,
+            hooked_cfw,
+            hooked_rf,
+            hooked_gor,
+            hooked_gorex,
+            hooked_ch
+        ));
+    }
+}
+
+fn try_patch_late_input_modules() {
+    if !m0_mod_menu::input_hooks_enabled() || SDL3_IAT_PATCHED.load(Ordering::Acquire) {
+        return;
+    }
+    const SDL3_W: &[u16] = &[
+        b'S' as u16, b'D' as u16, b'L' as u16, b'3' as u16, b'.' as u16, b'd' as u16,
+        b'l' as u16, b'l' as u16, 0,
+    ];
+    let sdl3 = unsafe { GetModuleHandleW(SDL3_W.as_ptr()) } as usize;
+    if sdl3 != 0 && !SDL3_IAT_PATCHED.swap(true, Ordering::AcqRel) {
+        patch_module_input_iat(sdl3, false);
+    }
+}
+
 fn install_input_iat_hooks() {
     IAT_INPUT_HOOKED.call_once(|| {
         pin_self_module();
@@ -3744,205 +4066,9 @@ fn install_input_iat_hooks() {
             return;
         }
         let hmod = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
-        if hmod == 0 {
-            return;
-        }
-        unsafe {
-            // Validate DOS ("MZ") and PE32+ ("PE\0\0", 0x20B) headers before walking imports.
-            if *(hmod as *const u16) != 0x5A4D {
-                return;
-            }
-            let e_lfanew = *((hmod + 0x3C) as *const i32);
-            if e_lfanew <= 0 || e_lfanew > 0x10_0000 {
-                return;
-            }
-            let nt = hmod + e_lfanew as usize;
-            if *(nt as *const u32) != 0x0000_4550 {
-                return;
-            }
-            let opt = nt + 24;
-            if *(opt as *const u16) != 0x020B {
-                return;
-            }
-            let import_rva = *((opt + 120) as *const u32) as usize;
-            let import_size = *((opt + 124) as *const u32) as usize;
-            if import_rva == 0 || import_size < std::mem::size_of::<ImageImportDescriptor>() {
-                return;
-            }
-
-            let mut hooked_gaks = false;
-            let mut hooked_gks = false;
-            let mut hooked_gkbs = false;
-            let mut hooked_raw = false;
-            let mut hooked_swlp = false;
-            let mut hooked_gwlp = false;
-            let mut hooked_xinput = false;
-            let mut hooked_xinput_ex = false;
-            let mut hooked_gpa = false;
-            let mut hooked_cfw = false;
-            let mut hooked_rf = false;
-            let mut hooked_gor = false;
-            let mut hooked_gorex = false;
-            let mut hooked_ch = false;
-
-            let mut desc = (hmod + import_rva) as *const ImageImportDescriptor;
-            while (*desc).name != 0 && (*desc).first_thunk != 0 {
-                let dll = read_cstr_ascii((hmod + (*desc).name as usize) as *const u8)
-                    .to_ascii_lowercase();
-                let is_user32 = dll == "user32.dll";
-                let is_xinput = dll == "xinput1_4.dll"
-                    || dll == "xinput1_3.dll"
-                    || dll == "xinput9_1_0.dll";
-                let is_kernel32 = dll == "kernel32.dll"
-                    || dll.starts_with("api-ms-win-core-libraryloader-")
-                    || dll.starts_with("api-ms-win-core-file-")
-                    || dll.starts_with("api-ms-win-core-io-")
-                    || dll.starts_with("api-ms-win-core-handle-");
-                if is_user32 || is_xinput || is_kernel32 {
-                    // Never fall back to `first_thunk` at runtime — its entries are already resolved
-                    // function addresses, not name RVAs!
-                    if (*desc).original_first_thunk == 0 {
-                        desc = desc.add(1);
-                        continue;
-                    }
-                    let oft_rva = (*desc).original_first_thunk as usize;
-                    let mut orig_thunk = (hmod + oft_rva) as *const u64;
-                    let mut iat_thunk = (hmod + (*desc).first_thunk as usize) as *mut usize;
-                    while *orig_thunk != 0 && *iat_thunk != 0 {
-                        if (*orig_thunk & (1u64 << 63)) == 0 {
-                            let name_rva = (*orig_thunk as usize) + 2;
-                            let fn_name = read_cstr_ascii((hmod + name_rva) as *const u8);
-                            if is_user32 {
-                                match fn_name.as_str() {
-                                    "GetAsyncKeyState" => {
-                                        hooked_gaks |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_ASYNC_KEY_STATE,
-                                            hook_get_async_key_state as *const () as usize,
-                                        );
-                                    }
-                                    "GetKeyState" => {
-                                        hooked_gks |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_KEY_STATE,
-                                            hook_get_key_state as *const () as usize,
-                                        );
-                                    }
-                                    "GetKeyboardState" => {
-                                        hooked_gkbs |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_KEYBOARD_STATE,
-                                            hook_get_keyboard_state as *const () as usize,
-                                        );
-                                    }
-                                    "GetRawInputData" => {
-                                        hooked_raw |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_RAW_INPUT_DATA,
-                                            hook_get_raw_input_data as *const () as usize,
-                                        );
-                                    }
-                                    "SetWindowLongPtrW" => {
-                                        hooked_swlp |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_SET_WINDOW_LONG_PTR_W,
-                                            hook_set_window_long_ptr_w as *const () as usize,
-                                        );
-                                    }
-                                    "GetWindowLongPtrW" => {
-                                        hooked_gwlp |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_WINDOW_LONG_PTR_W,
-                                            hook_get_window_long_ptr_w as *const () as usize,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            } else if is_xinput && fn_name == "XInputGetState" {
-                                hooked_xinput |= patch_iat_slot(
-                                    iat_thunk,
-                                    &ORIG_XINPUT_GET_STATE,
-                                    hook_xinput_get_state as *const () as usize,
-                                );
-                            } else if is_kernel32 {
-                                match fn_name.as_str() {
-                                    "GetProcAddress" => {
-                                        hooked_gpa |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_PROC_ADDRESS,
-                                            hook_get_proc_address as *const () as usize,
-                                        );
-                                    }
-                                    "CreateFileW" => {
-                                        hooked_cfw |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_CREATE_FILE_W,
-                                            hook_create_file_w as *const () as usize,
-                                        );
-                                    }
-                                    "ReadFile" => {
-                                        hooked_rf |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_READ_FILE,
-                                            hook_read_file as *const () as usize,
-                                        );
-                                    }
-                                    "GetOverlappedResult" => {
-                                        hooked_gor |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_OVERLAPPED_RESULT,
-                                            hook_get_overlapped_result as *const () as usize,
-                                        );
-                                    }
-                                    "GetOverlappedResultEx" => {
-                                        hooked_gorex |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_GET_OVERLAPPED_RESULT_EX,
-                                            hook_get_overlapped_result_ex as *const () as usize,
-                                        );
-                                    }
-                                    "CloseHandle" => {
-                                        hooked_ch |= patch_iat_slot(
-                                            iat_thunk,
-                                            &ORIG_CLOSE_HANDLE,
-                                            hook_close_handle as *const () as usize,
-                                        );
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        } else if is_xinput && (*orig_thunk & 0xFFFF) == 100 {
-                            hooked_xinput_ex |= patch_iat_slot(
-                                iat_thunk,
-                                &ORIG_XINPUT_GET_STATE_EX,
-                                hook_xinput_get_state_ex as *const () as usize,
-                            );
-                        }
-                        orig_thunk = orig_thunk.add(1);
-                        iat_thunk = iat_thunk.add(1);
-                    }
-                }
-                desc = desc.add(1);
-            }
-            proxy_log(&format!(
-                "[M0 Mod Menu] Input isolation IAT hooks: GetAsyncKeyState={} GetKeyState={} GetKeyboardState={} GetRawInputData={} SetWindowLongPtrW={} GetWindowLongPtrW={} XInputGetState={} XInputGetStateEx={} GetProcAddress={} CreateFileW={} ReadFile={} GetOverlappedResult={} GetOverlappedResultEx={} CloseHandle={}",
-                hooked_gaks,
-                hooked_gks,
-                hooked_gkbs,
-                hooked_raw,
-                hooked_swlp,
-                hooked_gwlp,
-                hooked_xinput,
-                hooked_xinput_ex,
-                hooked_gpa,
-                hooked_cfw,
-                hooked_rf,
-                hooked_gor,
-                hooked_gorex,
-                hooked_ch
-            ));
-        }
+        patch_module_input_iat(hmod, true);
     });
+    try_patch_late_input_modules();
 }
 
 #[cfg(test)]
