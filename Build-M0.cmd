@@ -18,7 +18,7 @@ if defined VCVARS (
 cd /d "%ROOT%"
 
 echo ============================================================================
-echo  M0 Universal Launcher v3.0.0 - Building Core DLL ^& Universal Desktop EXE
+echo  M0 Universal Launcher v3.1.0 - Building Core DLL ^& Universal Desktop EXE
 echo ============================================================================
 echo.
 

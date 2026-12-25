@@ -575,7 +575,7 @@ fn draw_top_command_bar(
     r.draw_text(prof_x + prof_w - 13, 20, prof_x + prof_w - 4, FontRole::UiBold, 10, "▾", pal.text_muted);
     state.hit_rects.push((prof_rc, HitId::UniProfileCycle));
 
-    // Clean Update Status Pill (Check OTA / v3.0.0 OK / Update!)
+    // Clean Update Status Pill (Check OTA / v3.1.0 OK / Update!)
     let upd_x = 1030;
     let upd_w = 104;
     let upd_rc = UiRect::new(upd_x, 12, upd_w, 30);
