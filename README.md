@@ -220,6 +220,52 @@ This runs the full workspace unit test suite (including the 6-PC hardware auto-t
 
 ---
 
+## Contributors
+
+Big thanks to everyone helping build, test, translate, and improve **M0 Mod Menu**!
+
+<table align="center">
+  <tr>
+    <td align="center" width="160">
+      <a href="https://github.com/AntiDajjal">
+        <img src="https://github.com/AntiDajjal.png?size=96" width="72" alt="AntiDajjal" /><br />
+        <sub><b>@AntiDajjal</b></sub>
+      </a><br />
+      <sub>Creator &amp; Maintainer</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/stummyhurtin">
+        <img src="https://github.com/stummyhurtin.png?size=96" width="72" alt="stummyhurtin" /><br />
+        <sub><b>@stummyhurtin</b></sub>
+      </a><br />
+      <sub>Loadouts, Silencers, Nitrous &amp; Trainer Fixes (<a href="https://github.com/AntiDajjal/m0-mod-menu/pull/18">#18</a>)</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/huster-chen23">
+        <img src="https://github.com/huster-chen23.png?size=96" width="72" alt="huster-chen23" /><br />
+        <sub><b>@huster-chen23</b></sub>
+      </a><br />
+      <sub>Input Isolation &amp; VODKA Diagnostics (<a href="https://github.com/AntiDajjal/m0-mod-menu/pull/20">#20</a>)</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/eyyun">
+        <img src="https://github.com/eyyun.png?size=96" width="72" alt="eyyun" /><br />
+        <sub><b>@eyyun</b></sub>
+      </a><br />
+      <sub>Turkish (Türkçe) i18n &amp; GDI Fixes (<a href="https://github.com/AntiDajjal/m0-mod-menu/pull/1">#1</a>)</sub>
+    </td>
+    <td align="center" width="160">
+      <a href="https://github.com/wangzichaoaaron-droid">
+        <img src="https://github.com/wangzichaoaaron-droid.png?size=96" width="72" alt="wangzichaoaaron-droid" /><br />
+        <sub><b>@wangzichaoaaron-droid</b></sub>
+      </a><br />
+      <sub>Simplified Chinese (简体中文) (<a href="https://github.com/AntiDajjal/m0-mod-menu/issues/6">#6</a>)</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## License & Credits
 
 Created & maintained by **[Moiz Chouhan](https://buymeacoffee.com/m012)** ([Buy Me a Coffee](https://buymeacoffee.com/m012)).
