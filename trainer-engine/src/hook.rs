@@ -194,9 +194,19 @@ const DPF_COLLISIONS: u32 = 2;
 /// `eDamageProofFlags::DPF_NotDamagedByAnything` = 4 (verified from metadata).
 const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 
+mod extras;
+pub use extras::{
+    infinite_nitrous_on, keep_silencers_on, max_perf_grip, max_perf_neon, player_in_vehicle,
+    schedule_silencer_fit, set_infinite_nitrous, set_keep_silencers, set_max_perf_grip, set_max_perf_neon,
+};
+
 /// Engine action queued from Menyoo UI/Hotkeys and executed safely on the main simulation thread.
 #[derive(Clone, Copy, Debug)]
 pub enum MainThreadCmd {
+    /// Gives the car you're in nitrous if it has none, then fills it (see `extras`).
+    FillNitrous,
+    /// Fits (`true`) or removes (`false`) silencers on every gun the player carries.
+    Silencers(bool),
     ReplenishAndRepair,
     PedReplenishSilent,
     VehicleRepairSilent,
@@ -5869,6 +5879,90 @@ pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
     true
 }
 
+/// A weapon loadout waiting its turn: "Remove All Weapons" runs first, then (after `wait` ticks)
+/// its weapons go through the normal give queue, then ammo is topped up.
+#[derive(Clone, Copy)]
+struct PendingLoadout {
+    items: [(u32, u32, u32); 6],
+    count: usize,
+    gave: bool,
+    wait: u32,
+    /// Fit silencers once the weapons are in (the silenced kit).
+    silenced: bool,
+}
+
+static PENDING_LOADOUT: Mutex<Option<PendingLoadout>> = Mutex::new(None);
+
+/// Swaps what you carry for up to 6 weapons (2 long guns, 2 handguns, 1 melee, 1 throwable).
+/// Everything you carry is removed first, so nothing is dropped or swapped out by the game.
+pub fn enqueue_weapon_loadout(items: &[(u32, u32, u32)], silenced: bool) -> bool {
+    if !is_installed() {
+        return false;
+    }
+    let mut arr = [(0u32, 0u32, 0u32); 6];
+    let mut count = 0usize;
+    for &t in items {
+        if t.0 != 0 && count < arr.len() && !arr[..count].iter().any(|x| x.0 == t.0) {
+            arr[count] = t;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return false;
+    }
+    enqueue(MainThreadCmd::RemoveAllWeapons);
+    *PENDING_LOADOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingLoadout {
+        items: arr,
+        count,
+        gave: false,
+        wait: 20,
+        silenced,
+    });
+    true
+}
+
+fn loadout_pending() -> bool {
+    PENDING_LOADOUT.try_lock().map(|g| g.is_some()).unwrap_or(true)
+}
+
+/// Returns true while the loadout is still waiting (the give queue then sits this tick out).
+fn step_pending_loadout(base: u64, rvas: &RvaTable) -> bool {
+    let Ok(mut g) = PENDING_LOADOUT.try_lock() else {
+        return true;
+    };
+    let Some(job) = g.as_mut() else {
+        return false;
+    };
+    if job.wait > 0 {
+        job.wait -= 1;
+        return true;
+    }
+    if !job.gave {
+        // Removal has had time to land: hand the weapons to the normal give queue (it equips the
+        // first one, Long Gun 1), then wait a moment so their ammo pools exist before topping up.
+        if let Ok(mut cands) = WEAPON_EQUIP_CANDS.lock() {
+            cands.clear();
+        }
+        let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        for &t in &job.items[..job.count] {
+            q.push_back(t);
+        }
+        drop(q);
+        job.gave = true;
+        job.wait = 45;
+        return false;
+    }
+    let silenced = job.silenced;
+    *g = None;
+    drop(g);
+    apply_refill_all_ammo(base, rvas);
+    enqueue(MainThreadCmd::InstantRefillWeaponAmmo);
+    if silenced {
+        extras::schedule_silencer_fit();
+    }
+    false
+}
+
 /// Refreshes the cached `RvaTable` inside the active hook (e.g. after `Ctrl+F7` hot-reload).
 pub fn refresh_rvas(rvas: &RvaTable) {
     if let Ok(mut g) = HOOK_STATE.lock()
@@ -8100,7 +8194,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     let pending_ped = HAS_PENDING_PED.load(Ordering::Relaxed);
     let pending_ped_q = HAS_PED_SPAWN_QUEUE.load(Ordering::Relaxed);
     let pending_escort = HAS_PENDING_ESCORT.load(Ordering::Relaxed);
-    let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed);
+    let pending_weps = HAS_WEAPON_QUEUE.load(Ordering::Relaxed) || loadout_pending();
     let pending_text = HAS_TEXT_RESOLVE.load(Ordering::Relaxed);
     let has_plugins = crate::plugins::has_loaded_plugins();
     let has_scripts = crate::scripts::has_running_scripts();
@@ -8313,6 +8407,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         && !has_scripts
         && !(has_rainbo && tick % 20 == 0)
         && !has_coop
+        && !extras::needs_tick()
     {
         MAIN_TICKS.store(tick, Ordering::Release);
         return;
@@ -8398,7 +8493,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
 
     // 1b. Drain batched Give All Weapons queue smoothly (4 weapons/tick = zero frame hitch!).
     let t_wep0 = Instant::now();
-    if pending_weps {
+    if pending_weps && !step_pending_loadout(base, &rvas) {
         step_weapon_give_queue(base, &rvas);
     }
     if need_wep_equip {
@@ -8684,6 +8779,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
     // 5c. First-Person ped visibility hygiene, Detached Photo/Drone Cam, & Extra Chaos/Powers/Photo Freeze.
     step_first_person_and_detached_cam(base, &rvas, loops, loops_ex, tick, menu_open);
     step_extra_powers_and_photo_freeze(base, &rvas, loops_ex, tick, menu_open);
+    extras::tick(base, &rvas);
 
     // 5d. Schema v11.0 Extended Loops (Player Powers, Eagle Eye, Animal Ride, Carry, Tow, Slam, Triggerbot,
     //     Tranq Rounds, PTFX Flame/Wheel Trails, Teleporter Portals, Live FOV Lock, Rope Tether, Task Seq)!
@@ -12007,6 +12103,10 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         }
         MainThreadCmd::MaxUpgradeVehicle => {
             apply_max_upgrade_vehicle(base, rvas);
+        }
+        MainThreadCmd::FillNitrous => extras::fill_nitrous_current(base, rvas),
+        MainThreadCmd::Silencers(fit) => {
+            crate::log_trainer_once(&extras::apply_silencers(base, rvas, fit, true));
         }
         MainThreadCmd::SetWeaponFlashlight(on) => {
             apply_weapon_flashlight(base, rvas, on);
@@ -24444,7 +24544,9 @@ pub(crate) const MAX_UPGRADE_MOD_BITS: [u32; 6] = [23, 24, 25, 26, 28, 29];
 ///   wheeled road vehicles with a live `CVehicleWheelComp`, preventing NULL-pointer crashes and never
 ///   leaking global grip or hydraulics onto future spawned vehicles!
 fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
-    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+    // Only the car you're in: upgrading the last or a nearby car surprised people.
+    let Some(veh) = read_current_vehicle(base, rvas) else {
+        crate::log_trainer_once("Max Performance: get in the car first");
         return;
     };
     let _guard = SavedVehTargetGuard;
@@ -24470,8 +24572,12 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
             safe_veh_apply_variation(base, rvas, var_comp);
         }
         apply_vehicle_bulletproof_tires(base, rvas, true);
-        let eng = read_veh_engine_comp(base, rvas, veh);
-        apply_vehicle_grip_mult_to_veh_raw(base, rvas, veh, wc, eng, 1.35);
+        if extras::max_perf_grip() {
+            let eng = read_veh_engine_comp(base, rvas, veh);
+            apply_vehicle_grip_mult_to_veh_raw(base, rvas, veh, wc, eng, 1.35);
+        }
+    }
+    if vehicle_supports_road_mods(veh_type) && wc > 0x10000 && extras::max_perf_neon() {
         // Underglow on all four sides in a random bright colour (full saturation, any hue).
         let hue = (next_wave2_rng() % 360) as f32 / 60.0;
         let x = 1.0 - (hue % 2.0 - 1.0).abs();
@@ -24485,6 +24591,9 @@ fn apply_max_upgrade_vehicle(base: u64, rvas: &RvaTable) {
         };
         apply_vehicle_neon_enabled_on(base, rvas, veh, true);
         apply_vehicle_neon_rgb_on(base, rvas, veh, rgb);
+    }
+    match extras::fill_nitrous_on(base, rvas, veh) {
+        Ok(m) | Err(m) => crate::log_trainer_once(&m),
     }
     let saved_rgb = LAST_VEH_CUSTOM_RGB.load(Ordering::Relaxed);
     if (saved_rgb & 0x0100_0000) != 0 && LAST_VEH_CUSTOM_RGB_VEH.load(Ordering::Relaxed) == veh {
@@ -43494,38 +43603,59 @@ pub(crate) const MAX_OUT_LABELS: [&str; 4] = ["Engine", "Brakes", "Transmission"
 /// the list, not a better one. Change those on "Customize This Car" instead.
 fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
     // Scan through the customize page so the car's stock parts are remembered first, and
-    // "Customize This Car > Reset to Original" can undo this upgrade.
-    let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
+    // "Customize This Car > Reset to Original" can undo this upgrade. Only the car you're in.
+    let Some(veh) = read_current_vehicle(base, rvas) else {
         return;
     };
     let _guard = SavedVehTargetGuard;
     SAVED_VEH_TARGET_OVERRIDE.with(|c| c.set(veh));
     scan_customize_vehicle(base, rvas, veh);
     let ent = trainer::safe_read::<u32>((veh + rvas.ped_entity_id) as usize).unwrap_or(0);
-    let target_hashes: Vec<u32> = MAX_OUT_LABELS
-        .iter()
-        .map(|lbl| rvas.veh_mod_category_hash(lbl))
-        .filter(|&h| h != 0)
-        .collect();
     let (_, cats) = lsc_categories_snapshot();
-    for cat in cats {
-        let wanted = target_hashes.contains(&cat.cat_hash)
-            || MAX_OUT_LABELS
-                .iter()
-                .any(|lbl| cat.label.eq_ignore_ascii_case(lbl));
-        if wanted && let Some(&top_item) = cat.items.last() {
-            // Take the fitted item off first, so slots that stack items don't end up with two.
-            let live = read_veh_mod_in_category(base, rvas, ent, cat.cat_hash);
-            if live == top_item {
-                continue;
-            }
-            if live != 0 {
-                remove_vehicle_lsc_item(base, rvas, cat.cat_hash, live);
-            }
-            apply_vehicle_lsc_item(base, rvas, cat.cat_hash, top_item);
+    let mut fitted: Vec<String> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    let mut checks: Vec<(&'static str, u32, u32, String)> = Vec::new();
+    for label in MAX_OUT_LABELS {
+        let cat_hash = rvas.veh_mod_category_hash(label);
+        let Some(cat) = cats.iter().find(|c| {
+            (cat_hash != 0 && c.cat_hash == cat_hash) || c.label.eq_ignore_ascii_case(label)
+        }) else {
+            missing.push(label);
+            continue;
+        };
+        // The best part by its name (highest level / stage, else race > sport > street), not
+        // simply the last one in the list.
+        let Some((top_item, idx)) = extras::pick_best_part(&cat.items, &cat.item_names) else {
+            continue;
+        };
+        // Take the fitted item off first, so slots that stack items don't end up with two.
+        let live = read_veh_mod_in_category(base, rvas, ent, cat.cat_hash);
+        if live == top_item {
+            continue;
         }
+        if live != 0 {
+            remove_vehicle_lsc_item(base, rvas, cat.cat_hash, live);
+        }
+        let accepted = apply_vehicle_lsc_item(base, rvas, cat.cat_hash, top_item);
+        let name = extras::part_label(&cat.item_names, idx, top_item);
+        // The game fits the part a moment later, so it's checked again in 1.5 s (see the
+        // "Max Performance check" line); here only the game's own yes/no to the command.
+        fitted.push(format!("{label}: {name}{}", if accepted { "" } else { " (game said no)" }));
+        checks.push((label, cat.cat_hash, top_item, name));
     }
+    extras::queue_maxperf_check(ent, checks);
     apply_super_wash_vehicle(base, rvas);
+    let fitted_txt = if fitted.is_empty() {
+        "nothing new".to_owned()
+    } else {
+        fitted.join(", ")
+    };
+    let lists_txt = match missing.len() {
+        0 => "this car's shop has all four lists".to_owned(),
+        1 => format!("this car's shop has no {} list", missing[0]),
+        _ => format!("this car's shop has no {} lists", missing.join(", ")),
+    };
+    crate::log_trainer_once(&format!("Max Performance: fitted [{fitted_txt}]; {lists_txt}"));
 }
 
 #[repr(C, align(16))]

@@ -131,6 +131,7 @@ pub enum SubmenuId {
     TrainerRegisteredVehicles,
     TrainerWeapons,
     TrainerWeaponArmory,
+    TrainerWeaponLoadouts,
     TrainerTeleport,
     TrainerWorld,
     TrainerPeds,
@@ -177,6 +178,7 @@ impl SubmenuId {
                 | Self::TrainerRegisteredVehicles
                 | Self::TrainerWeapons
                 | Self::TrainerWeaponArmory
+                | Self::TrainerWeaponLoadouts
                 | Self::TrainerTeleport
                 | Self::TrainerWorld
                 | Self::TrainerPeds
@@ -250,6 +252,7 @@ impl SubmenuId {
             Self::TrainerRegisteredVehicles => "MY REGISTERED VEHICLES",
             Self::TrainerWeapons => "WEAPONS & FUN",
             Self::TrainerWeaponArmory => "WEAPON SELECTOR",
+            Self::TrainerWeaponLoadouts => "WEAPON LOADOUTS",
             Self::TrainerTeleport => "TELEPORT ATLAS",
             Self::TrainerWorld => "WORLD & WEATHER",
             Self::TrainerPeds => "SQUAD & CHAOS",
@@ -303,6 +306,7 @@ impl SubmenuId {
             Self::TrainerRegisteredVehicles => "PERSONAL CARS, BIKES, BOATS & AIRCRAFT",
             Self::TrainerWeapons => "ARSENAL & FUN GUNS",
             Self::TrainerWeaponArmory => "SELECT & EQUIP ANY WEAPON",
+            Self::TrainerWeaponLoadouts => "READY-MADE KITS & YOUR OWN LOADOUTS",
             Self::TrainerTeleport => "TELEPORT & WORLD ATLAS",
             Self::TrainerWorld => "TIME, WEATHER & PHYSICS",
             Self::TrainerPeds => "BODYGUARDS, NPCS & CHAOS",
@@ -4405,6 +4409,10 @@ impl BoostMenuState {
     }
 
     pub fn tick_periodic(&mut self) {
+        if let Some((text, ok)) = crate::trainer_ui::finish_pending_save_look(&mut self.trainer) {
+            self.push_toast(text, ok);
+            self.dirty_ui = true;
+        }
         if let Some(tag) = crate::updater::take_update_applied_notice() {
             self.push_toast(
                 format!(
@@ -4459,6 +4467,7 @@ impl BoostMenuState {
                         | SubmenuId::TrainerRegisteredVehicles
                         | SubmenuId::TrainerWeapons
                         | SubmenuId::TrainerWeaponArmory
+                        | SubmenuId::TrainerWeaponLoadouts
                         | SubmenuId::TrainerPeds
                         | SubmenuId::TrainerGoofyHub
                         | SubmenuId::TrainerChaosRoulette

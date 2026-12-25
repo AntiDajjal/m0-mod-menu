@@ -1103,6 +1103,16 @@ struct PhaseABootFlags {
     ds_triggers: bool,
     trainer_compat: bool,
     dsp_reverb_bypass: bool,
+    /// DLSS model preset, set here (not only in Phase B) because Larp reads `LARP_DLSS_PRESET`
+    /// once at startup, and Phase B can run too late or with the GPU not yet identified.
+    dlss_preset: Option<crate::config::DlssPresetMode>,
+    /// The GPU M0 saw on an earlier run (`auto_tuned_gpu`) is NVIDIA, so NVIDIA-only switches are safe.
+    saved_gpu_is_nvidia: bool,
+}
+
+fn gpu_name_is_nvidia(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    low.contains("nvidia") || low.contains("geforce") || low.contains("rtx")
 }
 
 impl Default for PhaseABootFlags {
@@ -1120,6 +1130,8 @@ impl Default for PhaseABootFlags {
             ds_triggers: false,
             trainer_compat: false,
             dsp_reverb_bypass: false,
+            dlss_preset: None,
+            saved_gpu_is_nvidia: false,
         }
     }
 }
@@ -1139,6 +1151,8 @@ impl PhaseABootFlags {
             ds_triggers: cfg.ds_triggers,
             trainer_compat: cfg.trainer_compat,
             dsp_reverb_bypass: cfg.dsp_reverb_bypass,
+            dlss_preset: Some(cfg.dlss_preset),
+            saved_gpu_is_nvidia: gpu_name_is_nvidia(&cfg.auto_tuned_gpu),
         }
     }
 
@@ -1173,6 +1187,10 @@ impl PhaseABootFlags {
                 "ds_triggers" => flags.ds_triggers = parse_bool(val),
                 "trainer_compat" => flags.trainer_compat = parse_bool(val),
                 "dsp_reverb_bypass" => flags.dsp_reverb_bypass = parse_bool(val),
+                "dlss_preset" => {
+                    flags.dlss_preset = Some(crate::config::DlssPresetMode::from_str(val));
+                }
+                "auto_tuned_gpu" => flags.saved_gpu_is_nvidia = gpu_name_is_nvidia(val),
                 _ => {}
             }
         }
@@ -1329,6 +1347,13 @@ fn apply_phase_a_flags_env(
         set_early("LARP_DSP_REVERB", "0");
     } else {
         remove_env_var("LARP_DSP_REVERB");
+    }
+    // A value the VODKA launcher already set is left alone.
+    if flags.saved_gpu_is_nvidia
+        && let Some(preset) = flags.dlss_preset.and_then(|p| p.env_val_opt())
+        && (!vodka || std::env::var_os("LARP_DLSS_PRESET").is_none())
+    {
+        set_early("LARP_DLSS_PRESET", preset);
     }
 }
 
@@ -1522,7 +1547,10 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     if !hw.is_nvidia || !cfg.nvapi_cvv {
         remove_env_var("LARP_CVV");
     }
-    if !vodka && (!hw.supports_dlss() || cfg.dlss_preset.env_val_opt().is_none()) {
+    // Only drop a Phase A `LARP_DLSS_PRESET` when the GPU is known not to do DLSS: an
+    // unidentified GPU (vendor Unknown) keeps it.
+    let gpu_known = hw.gpu_vendor != crate::config::GpuVendor::Unknown;
+    if !vodka && ((gpu_known && !hw.supports_dlss()) || cfg.dlss_preset.env_val_opt().is_none()) {
         remove_env_var("LARP_DLSS_PRESET");
     }
     if cfg.descriptor_stripes.env_val().is_none() {

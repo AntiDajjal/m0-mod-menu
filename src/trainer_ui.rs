@@ -409,6 +409,10 @@ pub struct TrainerUiState {
     pub world_tab: u8,
     pub peds_tab: u8,
     pub wardrobe_tab: u8,
+    /// Which of "My Loadouts" the edit rows change (0..3).
+    pub loadout_edit_idx: usize,
+    /// Save Look waits for a fresh read of the worn clothes: `(inspect seq before, started at)`.
+    pub pending_save_look: Option<(u64, std::time::Instant)>,
 }
 
 impl Default for TrainerUiState {
@@ -531,6 +535,8 @@ impl Default for TrainerUiState {
             world_tab: 0,
             peds_tab: 0,
             wardrobe_tab: 0,
+            pending_save_look: None,
+            loadout_edit_idx: 0,
         }
     }
 }
@@ -642,6 +648,19 @@ pub enum TrainerAction {
 
     // Weapons & Fun Guns
     GiveAllWeapons,
+    // Weapon loadouts (ideas from VISE and Kerosene, both MIT)
+    EquipReadyKit(u8),
+    EquipMyLoadout(u8),
+    CycleLoadoutEdit,
+    CycleLoadoutPlace(u8),
+    ClearMyLoadout,
+    SilencersOn,
+    SilencersOff,
+    ToggleKeepSilencers,
+    FillNitrous,
+    ToggleInfiniteNitrous,
+    ToggleMaxPerfGrip,
+    ToggleMaxPerfNeon,
     RefillAllAmmo,
     RemoveAllWeapons,
     ToggleInfAmmo,
@@ -1226,6 +1245,97 @@ fn collect_weapon_armory_entries() -> Vec<ArmoryWeaponEntry> {
             .cmp(&b.label.to_ascii_lowercase())
     });
     out
+}
+
+fn weapon_display_name(armory: &[ArmoryWeaponEntry], hash32: u32) -> String {
+    if hash32 == 0 {
+        return "Empty".into();
+    }
+    armory
+        .iter()
+        .find(|w| w.hash32 == hash32)
+        .map(|w| w.label.clone())
+        .or_else(|| eng::names::lookup_weapon(hash32))
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| format!("Weapon 0x{hash32:08X}"))
+}
+
+/// "Empty" first, then every weapon that fits this place, A to Z.
+fn loadout_place_choices(place: usize) -> Vec<(u32, String)> {
+    let kind = eng::my_lists::PLACE_KINDS[place.min(eng::my_lists::LOADOUT_PLACES - 1)];
+    let mut out = vec![(0u32, "Empty".to_owned())];
+    for w in collect_weapon_armory_entries() {
+        if eng::my_lists::place_accepts(kind, w.category, &w.label) {
+            out.push((w.hash32, w.label));
+        }
+    }
+    out
+}
+
+/// Swaps what you carry for these weapons (removes everything first, then gives them + full ammo).
+fn equip_loadout(name: &str, hashes: &[u32], silenced: bool) -> (String, bool) {
+    let armory = collect_weapon_armory_entries();
+    let mut triples: Vec<(u32, u32, u32)> = Vec::new();
+    let mut missing = 0usize;
+    for &h in hashes {
+        if h == 0 {
+            continue;
+        }
+        if let Some(w) = armory.iter().find(|w| w.hash32 == h) {
+            triples.push((w.hash32, w.award_hash32, w.ammo_award_hash32));
+        } else if eng::names::lookup_weapon(h).is_some() {
+            triples.push((h, 0, 0));
+        } else {
+            missing += 1;
+        }
+    }
+    if triples.is_empty() {
+        return (
+            "None of these weapons are loaded yet. Try again in a few seconds.".into(),
+            false,
+        );
+    }
+    if !hook::enqueue_weapon_loadout(&triples, silenced) {
+        return (
+            "Trainer standby — load into GTA VI world to execute live".into(),
+            false,
+        );
+    }
+    if missing > 0 {
+        (
+            format!(
+                "Equipping {name}: {} weapons ({missing} not in this game version)",
+                triples.len()
+            ),
+            true,
+        )
+    } else {
+        (
+            format!("Equipping {name}: {} weapons + full ammo", triples.len()),
+            true,
+        )
+    }
+}
+
+/// Finishes a Save Look started by `SaveCurrentLookNow` once the game thread has read the worn
+/// clothes (or after 3 s). Returns the toast to show, or `None` while still waiting.
+pub fn finish_pending_save_look(tr: &mut TrainerUiState) -> Option<(String, bool)> {
+    let (seq, started) = tr.pending_save_look?;
+    let fresh = hook::inspected_metaped_parts_seq() != seq;
+    if !fresh && started.elapsed() < std::time::Duration::from_secs(3) {
+        return None;
+    }
+    tr.pending_save_look = None;
+    if !fresh {
+        return Some(("Couldn't read your outfit, nothing saved. Try Save Look again.".into(), false));
+    }
+    if hook::inspected_metaped_parts().1.iter().all(|p| p.item_hash == 0) {
+        return Some(("No clothes found on your character, nothing saved.".into(), false));
+    }
+    match eng::save_current_look(None, tr.body_fat, tr.body_muscle, tr.body_height_cm, tr.body_scale) {
+        Ok(name) => Some((format!("Saved Outfit & Body preset -> {name}.json"), true)),
+        Err(e) => Some((e, false)),
+    }
 }
 
 fn count_bits(mask: u64, bits: &[u64]) -> usize {
@@ -4928,6 +5038,21 @@ pub fn build_trainer_items(
                         "Gas tank stays permanently full",
                         "Cross Leonida without stopping at fuel stations.",
                     ),
+                    MenuItem::action_btn(
+                        "Fill Nitrous",
+                        act(TrainerAction::FillNitrous),
+                        ApplyMode::Action,
+                        "Gives the car you're in nitrous if it has none, then fills it",
+                        "Uses the game's own Nitrous Boost part where the car takes it, else a nitrous tank.",
+                    ),
+                    MenuItem::toggle(
+                        "Infinite Nitrous",
+                        hook::infinite_nitrous_on(),
+                        act(TrainerAction::ToggleInfiniteNitrous),
+                        ApplyMode::LiveInstant,
+                        "On: tops up nitrous every second while you drive",
+                        "Any car you get into gets nitrous too.",
+                    ),
                     MenuItem::toggle(
                         "Horn Boost (Nitro)",
                         eng::is_loop(hook::LOOP_VEH_HORN_BOOST),
@@ -5153,8 +5278,31 @@ pub fn build_trainer_items(
                         "Max Performance Upgrade",
                         act(TrainerAction::MaxUpgradeVeh),
                         ApplyMode::Action,
-                        "Maxes engine, turbo, brakes, suspension & armor",
-                        "Instant top-spec street build on your current ride.",
+                        "Best engine, brakes, transmission & turbo, nitrous, repair (+ grip & neon if on below)",
+                        "Only the car you're in. Doesn't change body parts or ride height. Customize This Car > Reset to Original undoes the parts. What it fitted goes in M0_mod_menu.log.",
+                    ),
+                    MenuItem::toggle(
+                        "Max Performance: Race Grip",
+                        hook::max_perf_grip(),
+                        act(TrainerAction::ToggleMaxPerfGrip),
+                        ApplyMode::LiveInstant,
+                        "On: Max Performance also sets 1.35x grip",
+                        "Off: the car keeps its own grip. Takes effect on the next Max Performance press.",
+                    ),
+                    MenuItem::toggle(
+                        "Max Performance: Random Neon",
+                        hook::max_perf_neon(),
+                        act(TrainerAction::ToggleMaxPerfNeon),
+                        ApplyMode::LiveInstant,
+                        "On: Max Performance also turns on neon in a random colour",
+                        "Off: no neon change.",
+                    ),
+                    MenuItem::status(
+                        "Quick Shortcuts",
+                        crate::quick_shortcuts::summary(),
+                        crate::quick_shortcuts::any_active(),
+                        "One press runs one action, no menu needed",
+                        "Change them in M0ModMenu\\trainer\\QuickShortcuts.ini (works within 2 s, even in game).",
                     ),
                     MenuItem::action_btn(
                         "Flip Upright",
@@ -5301,6 +5449,15 @@ pub fn build_trainer_items(
                             wpn_photo_cnt
                         ),
                     ),
+                    MenuItem::submenu_badge(
+                        "Weapon Loadouts",
+                        SubmenuId::TrainerWeaponLoadouts,
+                        "KITS",
+                        true,
+                        ApplyMode::Action,
+                        "One press swaps what you carry for a full set of 6 weapons",
+                        "8 ready-made kits (one silenced) + 3 loadouts you build yourself.",
+                    ),
                     MenuItem::action_btn(
                         "Give All Weapons",
                         act(TrainerAction::GiveAllWeapons),
@@ -5321,6 +5478,29 @@ pub fn build_trainer_items(
                         ApplyMode::Action,
                         "Clears your current weapon inventory",
                         "Useful for clean roleplay resets.",
+                    ),
+                    MenuItem::divider("SILENCERS"),
+                    MenuItem::action_btn(
+                        "Silencers On",
+                        act(TrainerAction::SilencersOn),
+                        ApplyMode::Action,
+                        "Fits each gun you carry with its own silencer (guns that take one)",
+                        "Result goes in M0_mod_menu.log. Revolvers, the .50 pistol and some others have no silencer in the game.",
+                    ),
+                    MenuItem::action_btn(
+                        "Silencers Off",
+                        act(TrainerAction::SilencersOff),
+                        ApplyMode::Action,
+                        "Takes the silencers off the guns you carry",
+                        "Result goes in M0_mod_menu.log.",
+                    ),
+                    MenuItem::toggle(
+                        "Keep Silencers On",
+                        hook::keep_silencers_on(),
+                        act(TrainerAction::ToggleKeepSilencers),
+                        ApplyMode::LiveInstant,
+                        "On: re-fits silencers every 2 seconds",
+                        "For when a silencer drops off after switching or picking up guns.",
                     ),
                     MenuItem::divider("AMMO & CONDITION"),
                     MenuItem::toggle(
@@ -5351,6 +5531,70 @@ pub fn build_trainer_items(
             }
         }
 
+        SubmenuId::TrainerWeaponLoadouts => {
+            let armory = collect_weapon_armory_entries();
+            let mut rows = vec![MenuItem::divider("READY-MADE KITS")];
+            for (i, kit) in eng::my_lists::READY_KITS.iter().enumerate() {
+                let names: Vec<String> =
+                    kit.weapons.iter().map(|&h| weapon_display_name(&armory, h)).collect();
+                rows.push(MenuItem::action_btn(
+                    kit.name,
+                    act(TrainerAction::EquipReadyKit(i as u8)),
+                    ApplyMode::Action,
+                    "Removes what you carry, then gives these 6 weapons + full ammo",
+                    format!("{}  •  {}", kit.blurb, names.join(", ")),
+                ));
+            }
+            rows.push(MenuItem::divider("MY LOADOUTS"));
+            for i in 0..eng::my_lists::MY_LOADOUT_COUNT {
+                let lo = eng::my_lists::my_loadout(i);
+                let names: Vec<String> = lo
+                    .iter()
+                    .filter(|&&h| h != 0)
+                    .map(|&h| weapon_display_name(&armory, h))
+                    .collect();
+                rows.push(MenuItem::action_btn(
+                    &format!("Equip My Loadout {}", i + 1),
+                    act(TrainerAction::EquipMyLoadout(i as u8)),
+                    ApplyMode::Action,
+                    "Removes what you carry, then gives this loadout + full ammo",
+                    if names.is_empty() {
+                        "Empty. Pick its weapons under Edit My Loadout below.".to_owned()
+                    } else {
+                        names.join(", ")
+                    },
+                ));
+            }
+            let idx = tr.loadout_edit_idx.min(eng::my_lists::MY_LOADOUT_COUNT - 1);
+            let lo = eng::my_lists::my_loadout(idx);
+            rows.push(MenuItem::divider("EDIT MY LOADOUT"));
+            rows.push(MenuItem::value(
+                "Editing",
+                format!("My Loadout {}", idx + 1),
+                act(TrainerAction::CycleLoadoutEdit),
+                ApplyMode::LiveInstant,
+                "Left / Right picks which of your 3 loadouts the rows below change",
+                "Every change saves right away to MyLoadouts.ini.",
+            ));
+            for (place, &h) in lo.iter().enumerate() {
+                rows.push(MenuItem::value(
+                    eng::my_lists::PLACE_NAMES[place],
+                    weapon_display_name(&armory, h),
+                    act(TrainerAction::CycleLoadoutPlace(place as u8)),
+                    ApplyMode::LiveInstant,
+                    "Left / Right to pick a weapon (only ones that fit this place)",
+                    "You carry 2 long guns, 2 handguns, 1 melee and 1 throwable.",
+                ));
+            }
+            rows.push(MenuItem::action_btn(
+                "Empty This Loadout",
+                act(TrainerAction::ClearMyLoadout),
+                ApplyMode::Action,
+                "Sets all 6 places of the loadout you're editing to Empty",
+                "",
+            ));
+            rows
+        }
         SubmenuId::TrainerWeaponArmory => {
             let cat_name = eng::WEAPON_CATEGORIES[tr.wep_cat_idx.min(eng::WEAPON_CATEGORIES.len() - 1)];
             let armory = collect_weapon_armory_entries();
@@ -8117,6 +8361,12 @@ pub fn execute_trainer_action(
             | RefillAllAmmo
             | RemoveAllWeapons
             | GiveWeapon(_, _, _)
+            | EquipReadyKit(_)
+            | EquipMyLoadout(_)
+            | ClearMyLoadout
+            | SilencersOn
+            | SilencersOff
+            | FillNitrous
             | SkyfallDrop
             | SaveCurrentSpot
             | TeleportBookmark(_)
@@ -8725,6 +8975,12 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            if !hook::player_in_vehicle() {
+                return Some((
+                    "Get in the car first: Max Performance only upgrades the car you're in".into(),
+                    false,
+                ));
+            }
             eng::enqueue(MainThreadCmd::MaxUpgradeVehicle);
             eng::enqueue(MainThreadCmd::MaxOutVehicleLscMods);
             return Some(("Installed Max Performance & LSC Upgrades".into(), true));
@@ -8993,6 +9249,110 @@ pub fn execute_trainer_action(
                 format!("Granted {} GTA VI weapons + full ammo", triples.len()),
                 true,
             ));
+        }
+        EquipReadyKit(i) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let kits = &eng::my_lists::READY_KITS;
+            let kit = &kits[(i as usize).min(kits.len() - 1)];
+            return Some(equip_loadout(kit.name, &kit.weapons, kit.silenced));
+        }
+        EquipMyLoadout(i) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let lo = eng::my_lists::my_loadout(i as usize);
+            if lo.iter().all(|&h| h == 0) {
+                return Some((
+                    format!(
+                        "My Loadout {} is empty. Pick its weapons under Edit My Loadout first.",
+                        i as usize + 1
+                    ),
+                    false,
+                ));
+            }
+            return Some(equip_loadout(&format!("My Loadout {}", i as usize + 1), &lo, false));
+        }
+        CycleLoadoutEdit => {
+            tr.loadout_edit_idx =
+                step_idx(tr.loadout_edit_idx, eng::my_lists::MY_LOADOUT_COUNT, delta);
+            return Some((format!("Editing My Loadout {}", tr.loadout_edit_idx + 1), true));
+        }
+        CycleLoadoutPlace(place) => {
+            let place = (place as usize).min(eng::my_lists::LOADOUT_PLACES - 1);
+            let cands = loadout_place_choices(place);
+            let idx = tr.loadout_edit_idx.min(eng::my_lists::MY_LOADOUT_COUNT - 1);
+            let cur = eng::my_lists::my_loadout(idx)[place];
+            let pos = cands.iter().position(|c| c.0 == cur).unwrap_or(0);
+            let next = step_idx(pos, cands.len(), delta);
+            let (hash32, name) = cands[next].clone();
+            return Some(match eng::my_lists::set_my_loadout_place(idx, place, hash32) {
+                Ok(()) => (
+                    format!("{}: {name}", eng::my_lists::PLACE_NAMES[place]),
+                    true,
+                ),
+                Err(e) => (e, false),
+            });
+        }
+        ClearMyLoadout => {
+            let idx = tr.loadout_edit_idx.min(eng::my_lists::MY_LOADOUT_COUNT - 1);
+            return Some(
+                match eng::my_lists::set_my_loadout(idx, [0; eng::my_lists::LOADOUT_PLACES]) {
+                    Ok(()) => (format!("Emptied My Loadout {}", idx + 1), true),
+                    Err(e) => (e, false),
+                },
+            );
+        }
+        SilencersOn => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::Silencers(true));
+            return Some(("Fitting silencers (result in M0_mod_menu.log)".into(), true));
+        }
+        SilencersOff => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::Silencers(false));
+            return Some(("Taking silencers off".into(), true));
+        }
+        ToggleKeepSilencers => {
+            let on = !hook::keep_silencers_on();
+            hook::set_keep_silencers(on);
+            return Some((
+                if on { "Keep Silencers On: ON" } else { "Keep Silencers On: OFF" }.into(),
+                true,
+            ));
+        }
+        FillNitrous => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            if !hook::player_in_vehicle() {
+                return Some(("Get in a car first".into(), false));
+            }
+            eng::enqueue(MainThreadCmd::FillNitrous);
+            return Some(("Filling nitrous (result in M0_mod_menu.log)".into(), true));
+        }
+        ToggleInfiniteNitrous => {
+            let on = !hook::infinite_nitrous_on();
+            hook::set_infinite_nitrous(on);
+            return Some((
+                if on { "Infinite Nitrous ON" } else { "Infinite Nitrous OFF" }.into(),
+                true,
+            ));
+        }
+        ToggleMaxPerfGrip => {
+            let on = !hook::max_perf_grip();
+            hook::set_max_perf_grip(on);
+            return Some((format!("Max Performance race grip {}", if on { "ON" } else { "OFF" }), true));
+        }
+        ToggleMaxPerfNeon => {
+            let on = !hook::max_perf_neon();
+            hook::set_max_perf_neon(on);
+            return Some((format!("Max Performance neon {}", if on { "ON" } else { "OFF" }), true));
         }
         RefillAllAmmo => {
             if let Some(w) = require_attached_or_warn() {
@@ -11133,7 +11493,16 @@ pub fn execute_trainer_action(
         }
         SaveCurrentLookNow => {
             if eng::status().attached {
+                // The read runs later on the game thread, so save only once it has finished
+                // (see `finish_pending_save_look`); saving right away wrote the previous read,
+                // which is empty when nothing was read yet this session.
+                if tr.pending_save_look.is_some() {
+                    return Some(("Still reading your outfit...".into(), true));
+                }
+                let seq = hook::inspected_metaped_parts_seq();
                 eng::enqueue(MainThreadCmd::InspectEquippedMetaPedParts { nearest_npc: false });
+                tr.pending_save_look = Some((seq, std::time::Instant::now()));
+                return Some(("Reading your outfit...".into(), true));
             }
             match eng::save_current_look(
                 None,
@@ -11895,5 +12264,54 @@ mod registered_vehicle_ui_tests {
         assert!(ItemAction::Trainer(TrainerAction::RegisterCurrentVeh).is_non_stepper_button());
         assert!(ItemAction::Trainer(TrainerAction::DeliverRegisteredVeh(0)).is_non_stepper_button());
         assert!(ItemAction::Trainer(TrainerAction::SetActiveRegisteredVeh(1)).is_non_stepper_button());
+    }
+}
+
+#[cfg(test)]
+mod loadout_ui_tests {
+    use super::*;
+
+    #[test]
+    fn loadouts_page_lists_kits_mine_and_edit_rows() {
+        let tr = TrainerUiState::default();
+        let items = build_trainer_items(
+            SubmenuId::TrainerWeaponLoadouts,
+            &tr,
+            crate::config::Language::English,
+        );
+        let count = |f: &dyn Fn(&TrainerAction) -> bool| {
+            items
+                .iter()
+                .filter(|it| matches!(&it.action, ItemAction::Trainer(a) if f(a)))
+                .count()
+        };
+        assert_eq!(count(&|a| matches!(a, TrainerAction::EquipReadyKit(_))), 8);
+        assert_eq!(count(&|a| matches!(a, TrainerAction::EquipMyLoadout(_))), 3);
+        assert_eq!(count(&|a| matches!(a, TrainerAction::CycleLoadoutPlace(_))), 6);
+        assert_eq!(count(&|a| matches!(a, TrainerAction::ClearMyLoadout)), 1);
+
+        let weapons = build_trainer_items(SubmenuId::TrainerWeapons, &tr, crate::config::Language::English);
+        assert!(weapons
+            .iter()
+            .any(|it| it.action == ItemAction::OpenSubmenu(SubmenuId::TrainerWeaponLoadouts)));
+        assert!(weapons
+            .iter()
+            .any(|it| it.action == ItemAction::Trainer(TrainerAction::SilencersOn)));
+
+        // The rows sit on different sub-tabs, so look through all of them.
+        let customs: Vec<MenuItem> = (0..crate::menu::TRAINER_CUSTOMS_SUBTABS.len() as u8)
+            .flat_map(|t| {
+                let tr = TrainerUiState { customs_tab: t, ..TrainerUiState::default() };
+                build_trainer_items(SubmenuId::TrainerVehicleCustoms, &tr, crate::config::Language::English)
+            })
+            .collect();
+        for a in [
+            TrainerAction::FillNitrous,
+            TrainerAction::ToggleInfiniteNitrous,
+            TrainerAction::ToggleMaxPerfGrip,
+            TrainerAction::ToggleMaxPerfNeon,
+        ] {
+            assert!(customs.iter().any(|it| it.action == ItemAction::Trainer(a)), "{a:?}");
+        }
     }
 }

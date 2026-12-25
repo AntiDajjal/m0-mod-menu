@@ -11,6 +11,7 @@ pub mod custom_chars;
 pub mod goofy;
 pub mod hook;
 pub mod menu;
+pub mod my_lists;
 pub mod names;
 pub mod plugins;
 pub mod presets;
