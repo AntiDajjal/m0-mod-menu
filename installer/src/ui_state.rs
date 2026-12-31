@@ -295,6 +295,7 @@ pub enum HitId {
     UniResetInspected,
     UniToggleChangedOnly,
     UniResetSection,
+    UniResetStockZeroIntervention,
     UniSearchClear,
     UniProfileCycle,
     UniLangCycle,
@@ -313,6 +314,13 @@ pub enum HitId {
     UniUndoPreset,
     UniToggleGhViseGuard,
     UniSaveConfig,
+    // --- Universal Launcher Round 11: 9-Port Picker, Upstream Updater & Features Hub ---
+    UniTogglePortPicker,
+    UniCheckPortUpdates,
+    UniUpdateActivePort,
+    UniOpenPortRepo,
+    UniFeatureTab(u8),
+    UniInstallFeature(universal_ops::FeatureId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -481,12 +489,23 @@ pub struct LauncherState {
     /// Populated by renderer every paint so hit-testing matches painted geometry pixel-for-pixel.
     pub hit_rects: Vec<(UiRect, HitId)>,
 
-    // --- M0 Universal Launcher v3.0 State ---
+    // --- M0 Universal Launcher v3.1 State ---
     pub uni_tab: UniversalTab,
     pub uni_runtime: RuntimeTarget,
     pub uni_paths: UniversalPaths,
-    /// Per-port M0 installation status: `[0=Larp, 1=Vodka, 2=Bogdy, 3=Lmb]`.
-    pub uni_installed: [bool; 4],
+    /// Per-port M0 installation status indexed by `RuntimeTarget::port_index()`:
+    /// `[0=Larp, 1=Vodka, 2=Bogdy, 3=Lmb, 4=Tequila, 5=Suspect, 6=Mandy, 7=Leila]`.
+    pub uni_installed: [bool; universal_ops::PORT_COUNT],
+    /// Per-port upstream release update status indexed by `RuntimeTarget::port_index()`.
+    pub port_updates: [universal_ops::PortUpdateState; universal_ops::PORT_COUNT],
+    /// Whether the Top Command Bar 3×3 9-port picker popover is open.
+    pub uni_port_picker_open: bool,
+    /// Active tab in Home's Runtimes & Features Hub (`0 = Port Tools`, `1 = Required Runtimes`, `2 = Upscalers & Add-Ons`).
+    pub uni_feature_tab: u8,
+    /// Cached Runtimes & Good-to-Have Features Hub specs for the active port.
+    pub uni_features: Vec<universal_ops::FeatureSpec>,
+    /// Active background feature/port-update download progress: `(Option<FeatureId>, label, done, total, stage)`.
+    pub uni_feature_busy: Option<(Option<universal_ops::FeatureId>, String, u64, u64, String)>,
     pub uni_preset: Top5Preset,
     pub uni_profile_idx: u8,
     pub uni_gfx_sub: GraphicsSubTab,
@@ -507,6 +526,9 @@ pub struct LauncherState {
     pub is_elevated: bool,
     /// When `Some`, displays the Administrator Rights Required UAC banner across the workspace.
     pub admin_banner_reason: Option<String>,
+    /// True when the user selected **Reset to Stock (0 M0 Gfx)** (`SmartPreset::StockClean`).
+    /// While active, launcher play/save/sync actions never inject M0 graphics presets, env vars, or INI edits.
+    pub uni_stock_zero_intervention: bool,
     /// True when `<port>\M0ModMenu\m0_preset_undo.ini` is available to restore previous `settings.ini` values.
     pub uni_can_undo_preset: bool,
     /// True when the detected Larp directory is a Golden Hour distribution (`golden-hour.json` or `GoldenHour.exe`).
@@ -515,6 +537,11 @@ pub struct LauncherState {
     pub gh_vise_enabled: bool,
     /// Hardware-probed Golden Hour smart preset advice (tier, reasons, upscaler, FG, busy-row guard).
     pub gh_advice: m0_mod_menu::config::GoldenHourAdvice,
+    /// Single-flight debounce timestamp for game launches so rapid double-clicks never spawn two instances.
+    pub last_game_launch_at: Option<Instant>,
+    /// When clicking PLAY on an uninstalled upstream port, queues automatic M0 install as soon as
+    /// the fresh port download completes in `WM_APP_PORT_UPDATE_INSTALL_DONE`.
+    pub uni_auto_install_after_port_download: Option<RuntimeTarget>,
 }
 
 impl LauncherState {
@@ -625,6 +652,10 @@ impl LauncherState {
                 RuntimeTarget::Vodka => ops::normalize_vodka_dir(d),
                 RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(d),
                 RuntimeTarget::Lmb => ops::normalize_lmb_dir(d),
+                RuntimeTarget::Tequila => ops::normalize_tequila_dir(d),
+                RuntimeTarget::Suspect => ops::normalize_suspect_dir(d),
+                RuntimeTarget::Mandy => ops::normalize_mandy_dir(d),
+                RuntimeTarget::Leila => ops::normalize_leila_dir(d),
                 RuntimeTarget::TrainerOnly => None,
             };
             if let Some(norm) = valid {
@@ -655,24 +686,9 @@ impl LauncherState {
         } else {
             st.uni_cfg.mod_menu_only
         };
-        st.uni_preset = if st.uni_cfg.ultra_rt_visuals {
-            Top5Preset::TopNotchVisuals
-        } else if st.uni_cfg.ps5_pro_quality {
-            Top5Preset::TopNotchVisuals
-        } else {
-            Top5Preset::Balanced
-        };
-        st.uni_dock_target = if st.uni_cfg.ps5_pro_quality {
-            2
-        } else if matches!(
-            st.uni_cfg.f10_picture_target,
-            m0_mod_menu::config::F10PictureTarget::SeriesS1080Quality2xFg
-                | m0_mod_menu::config::F10PictureTarget::SeriesS1440Quality2xFg
-        ) {
-            0
-        } else {
-            1
-        };
+        st.uni_preset = Self::detect_top5_preset(&st.uni_cfg);
+        st.uni_stock_zero_intervention = Self::is_stock_zero_intervention(&st.uni_cfg);
+        st.uni_dock_target = Self::detect_dock_target(&st.uni_cfg, st.uni_preset);
         st.sync_universal_runtime_status();
         if !cfg!(test) {
             st.uni_legacy_artifacts = universal_ops::scan_legacy_artifacts(&st.uni_paths);
@@ -685,7 +701,8 @@ impl LauncherState {
         st.push_log(
             LogSeverity::Success,
             format!(
-                "M0 Universal Launcher v3.0 ready — {} port(s) detected, active: {}, {} legacy build(s) found.",
+                "M0 Universal Launcher v{} ready — {} port(s) detected, active: {}, {} legacy build(s) found.",
+                env!("CARGO_PKG_VERSION"),
                 st.uni_paths.detected_count(),
                 st.uni_runtime.full_label(st.hw.is_amd),
                 pending_legacy
@@ -694,13 +711,69 @@ impl LauncherState {
         st
     }
 
+    pub fn is_stock_zero_intervention(cfg: &BoostConfig) -> bool {
+        matches!(
+            cfg.active_profile,
+            m0_mod_menu::config::ActiveProfile::Template(
+                m0_mod_menu::config::SmartPreset::StockClean
+            )
+        )
+    }
+
+    fn detect_top5_preset(cfg: &BoostConfig) -> Top5Preset {
+        use m0_mod_menu::config::{ActiveProfile, SmartPreset};
+        match cfg.active_profile {
+            ActiveProfile::Template(SmartPreset::MaxFpsSeriesS | SmartPreset::LowVramSafe) => {
+                Top5Preset::MaxFps
+            }
+            ActiveProfile::Template(SmartPreset::SeriesXBalanced) => Top5Preset::Performance,
+            ActiveProfile::Template(SmartPreset::SmartBalanced) => Top5Preset::Balanced,
+            ActiveProfile::Template(SmartPreset::StockClean) => Top5Preset::Custom,
+            ActiveProfile::Template(
+                SmartPreset::MaxVisualsRt
+                | SmartPreset::Ps5ProQuality
+                | SmartPreset::Dlss5Neural
+                | SmartPreset::MaxRtDlss5CitySafe
+                | SmartPreset::MaxRtSeriesS2k
+                | SmartPreset::MaxRtSeriesX4k
+                | SmartPreset::MaxRtSeriesS4k,
+            ) => Top5Preset::TopNotchVisuals,
+            ActiveProfile::Custom | ActiveProfile::CustomSlot(_) => Top5Preset::Custom,
+        }
+    }
+
+    fn detect_dock_target(cfg: &BoostConfig, preset: Top5Preset) -> u8 {
+        if cfg.ps5_pro_quality {
+            2
+        } else if preset == Top5Preset::MaxFps
+            || matches!(
+                cfg.f10_picture_target,
+                m0_mod_menu::config::F10PictureTarget::SeriesS1080Quality2xFg
+                    | m0_mod_menu::config::F10PictureTarget::SeriesS1440Quality2xFg
+            )
+        {
+            0
+        } else {
+            1
+        }
+    }
+
     pub fn switch_universal_runtime(&mut self, rt: RuntimeTarget) {
         self.uni_runtime = rt;
         self.uni_scroll_y = 0;
         self.uni_launch_popover = false;
+        self.uni_port_picker_open = false;
         let dir = self.uni_paths.get(rt).map(PathBuf::from);
         self.uni_cfg = universal_ops::load_universal_config(rt, dir.as_deref(), &self.hw);
         self.uni_cfg.language = self.language;
+        self.uni_preset = Self::detect_top5_preset(&self.uni_cfg);
+        self.uni_stock_zero_intervention = Self::is_stock_zero_intervention(&self.uni_cfg);
+        self.selected_preset = if self.uni_stock_zero_intervention {
+            ops::PresetChoice::StockClean
+        } else {
+            self.uni_preset.to_preset_choice()
+        };
+        self.uni_dock_target = Self::detect_dock_target(&self.uni_cfg, self.uni_preset);
         self.mod_menu_only = if rt == RuntimeTarget::TrainerOnly {
             true
         } else {
@@ -727,14 +800,18 @@ impl LauncherState {
             self.uni_paths.vodka.as_deref().is_some_and(ops::is_m0_installed_vodka),
             self.uni_paths.bogdy.as_deref().is_some_and(ops::is_m0_installed_bogdy),
             self.uni_paths.lmb.as_deref().is_some_and(ops::is_m0_installed_lmb),
+            self.uni_paths.tequila.as_deref().is_some_and(ops::is_m0_installed_tequila),
+            self.uni_paths.suspect.as_deref().is_some_and(ops::is_m0_installed_suspect),
+            self.uni_paths.mandy.as_deref().is_some_and(ops::is_m0_installed_mandy),
+            self.uni_paths.leila.as_deref().is_some_and(ops::is_m0_installed_leila),
         ];
-        self.already_installed = match rt {
-            RuntimeTarget::Larp => self.uni_installed[0],
-            RuntimeTarget::Vodka => self.uni_installed[1],
-            RuntimeTarget::Bogdy => self.uni_installed[2],
-            RuntimeTarget::Lmb => self.uni_installed[3],
-            RuntimeTarget::TrainerOnly => true,
-        };
+        self.already_installed = rt
+            .port_index()
+            .map_or(true, |idx| self.uni_installed[idx]);
+        if !cfg!(test) {
+            self.uni_features =
+                universal_ops::inspect_features_hub(rt, dir.as_deref(), &self.hw);
+        }
         self.gh_detected = self
             .uni_paths
             .larp
@@ -801,6 +878,7 @@ impl LauncherState {
     }
 
     pub fn apply_top5_preset(&mut self, preset: Top5Preset) {
+        self.uni_stock_zero_intervention = false;
         self.uni_preset = preset;
         self.selected_preset = preset.to_preset_choice();
         preset.apply_to_config(&mut self.uni_cfg, &self.hw);
@@ -1074,7 +1152,12 @@ impl LauncherState {
             uni_tab: UniversalTab::Home,
             uni_runtime: RuntimeTarget::from_edition(edition),
             uni_paths: UniversalPaths::default(),
-            uni_installed: [false; 4],
+            uni_installed: [false; universal_ops::PORT_COUNT],
+            port_updates: std::array::from_fn(|_| universal_ops::PortUpdateState::Idle),
+            uni_port_picker_open: false,
+            uni_feature_tab: 0,
+            uni_features: Vec::new(),
+            uni_feature_busy: None,
             uni_preset: Top5Preset::from_preset_choice(initial_preset),
             uni_profile_idx: 0,
             uni_gfx_sub: GraphicsSubTab::All,
@@ -1091,11 +1174,14 @@ impl LauncherState {
             uni_dock_target: 1,
             migrated_from_exe: None,
             is_elevated: universal_ops::is_process_elevated(),
+            uni_stock_zero_intervention: initial_preset == ops::PresetChoice::StockClean,
             admin_banner_reason: None,
             uni_can_undo_preset: false,
             gh_detected: false,
             gh_vise_enabled: false,
             gh_advice: init_gh_advice,
+            last_game_launch_at: None,
+            uni_auto_install_after_port_download: None,
         };
         st.recent_crash_note = st
             .last_loaded_dir
@@ -1565,5 +1651,38 @@ mod tests {
             "Larp directory must never overwrite uni_paths.lmb"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detect_top5_preset_and_dock_target_roundtrip_all_profiles() {
+        use m0_mod_menu::config::{ActiveProfile, SmartPreset};
+        let hw = HardwareProfile::default();
+        let mut cfg = BoostConfig::for_hardware(&hw);
+
+        cfg.active_profile = ActiveProfile::Template(SmartPreset::MaxFpsSeriesS);
+        cfg.ps5_pro_quality = false;
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::MaxFps);
+        assert_eq!(LauncherState::detect_dock_target(&cfg, Top5Preset::MaxFps), 0);
+
+        cfg.active_profile = ActiveProfile::Template(SmartPreset::SeriesXBalanced);
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::Performance);
+        assert_eq!(LauncherState::detect_dock_target(&cfg, Top5Preset::Performance), 1);
+
+        cfg.active_profile = ActiveProfile::Template(SmartPreset::SmartBalanced);
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::Balanced);
+
+        cfg.active_profile = ActiveProfile::Template(SmartPreset::Ps5ProQuality);
+        cfg.ps5_pro_quality = true;
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::TopNotchVisuals);
+        assert_eq!(LauncherState::detect_dock_target(&cfg, Top5Preset::TopNotchVisuals), 2);
+
+        cfg.active_profile = ActiveProfile::Custom;
+        cfg.ps5_pro_quality = false;
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::Custom);
+        assert!(!LauncherState::is_stock_zero_intervention(&cfg));
+
+        cfg.active_profile = ActiveProfile::Template(SmartPreset::StockClean);
+        assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::Custom);
+        assert!(LauncherState::is_stock_zero_intervention(&cfg));
     }
 }

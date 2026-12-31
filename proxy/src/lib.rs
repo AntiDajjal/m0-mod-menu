@@ -70,13 +70,14 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateThread, GetCurrentProcessId, ResetEvent, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, ClipCursor, CreateWindowExW, DestroyWindow, GCLP_HBRBACKGROUND,
-    GWLP_WNDPROC, GetClientRect, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-    SetClassLongPtrW, SetWindowLongPtrW, ShowCursor, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-    WS_OVERLAPPEDWINDOW,
+    CallWindowProcW, ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    GCLP_HBRBACKGROUND, GWLP_WNDPROC, GetClientRect, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SetClassLongPtrW,
+    SetWindowLongPtrW, ShowCursor, WM_ACTIVATE, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDBLCLK,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 const WM_INPUT: u32 = 0x00FF;
@@ -1084,10 +1085,10 @@ fn hook_dummy_dx12_vtables(
     let title_w: [u16; 3] = [b'M' as u16, b'0' as u16, 0];
     let dummy_hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
             class_w.as_ptr(),
             title_w.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_POPUP,
             0,
             0,
             2,
@@ -1589,7 +1590,11 @@ unsafe extern "system" fn hooked_create_swapchain_for_hwnd(
         return HRESULT(-2147467259i32);
     }
     let orig: CreateSwapChainForHwndFn = unsafe { std::mem::transmute(orig_ptr) };
-    if !hwnd.is_null() {
+    let desc_viable = p_desc.is_null() || {
+        let d = unsafe { &*p_desc };
+        (d.Width == 0 || d.Width >= 320) && (d.Height == 0 || d.Height >= 240)
+    };
+    if !hwnd.is_null() && desc_viable {
         let _ = catch_unwind(AssertUnwindSafe(|| paint_hwnd_black_background(hwnd)));
     }
     let was_in = IN_CREATE_SC.with(|c| c.replace(true));
@@ -1940,6 +1945,11 @@ fn try_register_dx12_swapchain(sc_raw: *mut c_void, device_or_queue: *mut c_void
     }));
 }
 
+#[inline]
+fn is_viable_game_swapchain_dims(width: u64, height: u32) -> bool {
+    width >= 320 && height >= 240
+}
+
 fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut c_void, hwnd: HWND) {
     let Some(queue) = unwrap_queue(device_or_queue) else {
         if !NON_DX12_LOGGED.swap(true, Ordering::Relaxed) {
@@ -1977,10 +1987,13 @@ fn try_register_dx12_swapchain_inner(sc_raw: *mut c_void, device_or_queue: *mut 
 
     let (adapter3, gpu_info) = query_adapter3_and_info(&device);
     check_phase_b_injection(gpu_info.clone());
-    // Seed initial swapchain HDR state before spawning the DLSS 5 worker thread so `Dlss5HdrMode::Auto`
-    // avoids a 15-20s NS_HDR=0 -> NS_HDR=1 teardown/rebuild race on the first Present frame.
+    // Never attach overlay or HWND subclass to tiny probe/helper swapchains (e.g. 2x2 dummy
+    // swapchains created by mods, interposers, or overlays) — only real game swapchains!
     if let Ok(back) = unsafe { swapchain3.GetBuffer::<ID3D12Resource>(0) } {
         let bdesc = unsafe { back.GetDesc() };
+        if !is_viable_game_swapchain_dims(bdesc.Width, bdesc.Height) {
+            return;
+        }
         let init_hdr = matches!(
             bdesc.Format,
             DXGI_FORMAT_R10G10B10A2_UNORM | DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -2669,29 +2682,54 @@ fn install_hwnd_subclass(hwnd: HWND) {
     paint_hwnd_black_background(hwnd);
     let key = hwnd as usize;
     m0_mod_menu::register_window_hwnd(key);
-    let Ok(mut map) = orig_wndprocs().lock() else {
-        return;
+    let newly_subclassed = {
+        let Ok(mut map) = orig_wndprocs().lock() else {
+            return;
+        };
+        // Prune destroyed windows (Larp v1.2.0 #1329 swapchain/window rebuild).
+        map.retain(|&h, _| h == key || unsafe { IsWindow(h as HWND) != 0 });
+        if let Some(&prev) = map.get(&key) {
+            FAST_WNDPROC_HWND.store(0, Ordering::Release);
+            FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
+            FAST_WNDPROC_HWND.store(key, Ordering::Release);
+            return;
+        }
+        let prev = unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                subclassed_wndproc as *const () as isize,
+            )
+        };
+        if prev != 0 {
+            map.insert(key, prev);
+            FAST_WNDPROC_HWND.store(0, Ordering::Release);
+            FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
+            FAST_WNDPROC_HWND.store(key, Ordering::Release);
+            true
+        } else {
+            false
+        }
     };
-    // Prune destroyed windows (Larp v1.2.0 #1329 swapchain/window rebuild).
-    map.retain(|&h, _| h == key || unsafe { IsWindow(h as HWND) != 0 });
-    if let Some(&prev) = map.get(&key) {
-        FAST_WNDPROC_HWND.store(0, Ordering::Release);
-        FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
-        FAST_WNDPROC_HWND.store(key, Ordering::Release);
-        return;
-    }
-    let prev = unsafe {
-        SetWindowLongPtrW(
-            hwnd,
-            GWLP_WNDPROC,
-            subclassed_wndproc as *const () as isize,
-        )
-    };
-    if prev != 0 {
-        map.insert(key, prev);
-        FAST_WNDPROC_HWND.store(0, Ordering::Release);
-        FAST_WNDPROC_FN.store(prev as usize, Ordering::Relaxed);
-        FAST_WNDPROC_HWND.store(key, Ordering::Release);
+    // Drop `orig_wndprocs` mutex BEFORE logging, and NEVER call synchronous cross-thread USER32
+    // APIs like `GetWindowTextW` / `SendMessageW` here: `CreateSwapChainForHwnd` runs on a GPU /
+    // Streamline render thread while the UI thread owning `hwnd` may be blocked waiting on init!
+    if newly_subclassed {
+        let (vis, cw, ch) = unsafe {
+            let vis = IsWindowVisible(hwnd) != 0;
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let _ = GetClientRect(hwnd, &mut rc);
+            (vis, rc.right - rc.left, rc.bottom - rc.top)
+        };
+        proxy_log(&format!(
+            "[M0 Mod Menu] Subclassed game HWND=0x{:X} client={}x{} visible={}",
+            key, cw, ch, vis
+        ));
     }
 }
 
@@ -2787,36 +2825,76 @@ fn client_to_canvas(hwnd: HWND, lparam: LPARAM) -> Option<(i32, i32)> {
 static CURSOR_RELEASED_BY_BOOST: AtomicBool = AtomicBool::new(false);
 static CURSOR_WAS_HIDDEN: AtomicBool = AtomicBool::new(false);
 
+#[inline]
+fn should_restore_game_cursor_clip(
+    is_visible: bool,
+    is_iconic: bool,
+    is_foreground: bool,
+    width: i32,
+    height: i32,
+) -> bool {
+    is_visible && !is_iconic && is_foreground && width >= 320 && height >= 240
+}
+
+fn release_cursor_state_on_focus_loss() {
+    let was_released = CURSOR_RELEASED_BY_BOOST.swap(false, Ordering::AcqRel);
+    CURSOR_WAS_HIDDEN.store(false, Ordering::Relaxed);
+    if was_released {
+        unsafe {
+            let _ = ClipCursor(std::ptr::null());
+        }
+    }
+}
+
 fn sync_larp_cursor_for_menu(hwnd: HWND, menu_open: bool) {
     if menu_open {
         if !CURSOR_RELEASED_BY_BOOST.swap(true, Ordering::AcqRel) {
             unsafe {
                 let mut cnt = ShowCursor(1);
                 if cnt <= 0 {
-                    while cnt < 0 {
+                    let mut steps = 0u32;
+                    while cnt < 0 && steps < 16 {
                         cnt = ShowCursor(1);
+                        steps += 1;
                     }
-                    let _ = ClipCursor(std::ptr::null());
                     CURSOR_WAS_HIDDEN.store(true, Ordering::Relaxed);
                 } else {
                     // Cursor was already visible — balance refcount cleanly.
                     let _ = ShowCursor(0);
                     CURSOR_WAS_HIDDEN.store(false, Ordering::Relaxed);
                 }
+                // Always unclip cursor while M0 menu is open so mouse navigation works even
+                // when the host clips the cursor without decrementing ShowCursor below 0.
+                let _ = ClipCursor(std::ptr::null());
             }
         }
-    } else if CURSOR_RELEASED_BY_BOOST.swap(false, Ordering::AcqRel)
-        && CURSOR_WAS_HIDDEN.swap(false, Ordering::Relaxed)
-    {
+    } else if CURSOR_RELEASED_BY_BOOST.swap(false, Ordering::AcqRel) {
+        let was_hidden = CURSOR_WAS_HIDDEN.swap(false, Ordering::Relaxed);
         unsafe {
-            while ShowCursor(0) >= 0 {}
             let mut rc = RECT {
                 left: 0,
                 top: 0,
                 right: 0,
                 bottom: 0,
             };
-            if GetClientRect(hwnd, &mut rc) != 0 {
+            let got_rc = GetClientRect(hwnd, &mut rc) != 0;
+            let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
+            let can_restore = got_rc
+                && should_restore_game_cursor_clip(
+                    IsWindowVisible(hwnd) != 0,
+                    IsIconic(hwnd) != 0,
+                    GetForegroundWindow() == hwnd,
+                    cw,
+                    ch,
+                );
+            if can_restore {
+                if was_hidden {
+                    let mut steps = 0u32;
+                    while ShowCursor(0) >= 0 && steps < 16 {
+                        steps += 1;
+                    }
+                }
                 let mut tl = POINT {
                     x: rc.left,
                     y: rc.top,
@@ -2827,13 +2905,15 @@ fn sync_larp_cursor_for_menu(hwnd: HWND, menu_open: bool) {
                 };
                 let _ = ClientToScreen(hwnd, &mut tl);
                 let _ = ClientToScreen(hwnd, &mut br);
-                let clip = RECT {
-                    left: tl.x,
-                    top: tl.y,
-                    right: br.x,
-                    bottom: br.y,
-                };
-                let _ = ClipCursor(&clip);
+                if br.x > tl.x && br.y > tl.y {
+                    let clip = RECT {
+                        left: tl.x,
+                        top: tl.y,
+                        right: br.x,
+                        bottom: br.y,
+                    };
+                    let _ = ClipCursor(&clip);
+                }
             }
         }
     }
@@ -2864,7 +2944,16 @@ unsafe extern "system" fn subclassed_wndproc(
     if orig != 0 {
         let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             unsafe { std::mem::transmute(orig) };
-        unsafe { CallWindowProcW(Some(f), hwnd, msg, wparam, lparam) }
+        let res = unsafe { CallWindowProcW(Some(f), hwnd, msg, wparam, lparam) };
+        if msg == WM_NCDESTROY {
+            if FAST_WNDPROC_HWND.load(Ordering::Acquire) == key {
+                FAST_WNDPROC_HWND.store(0, Ordering::Release);
+            }
+            if let Ok(mut map) = orig_wndprocs().lock() {
+                map.remove(&key);
+            }
+        }
+        res
     } else {
         0
     }
@@ -2934,7 +3023,13 @@ fn subclassed_wndproc_intercept(
         }
     }
     if msg == WM_DESTROY {
+        release_cursor_state_on_focus_loss();
         m0_mod_menu::on_game_window_destroyed(hwnd as usize);
+        return None;
+    }
+    if msg == WM_KILLFOCUS || (msg == WM_ACTIVATE && (wparam & 0xFFFF) == 0) {
+        release_cursor_state_on_focus_loss();
+        return None;
     }
     let menu_open = m0_mod_menu::is_menu_open();
     sync_larp_cursor_for_menu(hwnd, menu_open);
@@ -2978,9 +3073,10 @@ fn subclassed_wndproc_intercept(
     if !mod_only && msg == WM_SYSCHAR && is_vk_swallowed(open_vk) {
         return Some(0);
     }
-    // Swallow nav/arrow keys even during the 300ms post-close release latch while preserving Alt+F4.
+    // Swallow nav/gameplay keys even during the 300ms post-close release latch while preserving Alt+F4 and Alt+Tab.
     if matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)
-        && !(msg == WM_SYSKEYDOWN && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk) || wvk == 0x73))
+        && !(msg == WM_SYSKEYDOWN
+            && (wvk == trainer_vk || (wp_vk != 0 && wvk == wp_vk) || wvk == 0x73 || wvk == 0x09))
         && m0_mod_menu::should_block_game_vk(wvk)
     {
         let is_repeat = (lparam & (1 << 30)) != 0;
@@ -2990,7 +3086,11 @@ fn subclassed_wndproc_intercept(
         return Some(0);
     }
 
-    if !menu_open && msg == WM_INPUT {
+    if !menu_open
+        && msg == WM_INPUT
+        && !m0_mod_menu::is_mod_menu_only()
+        && m0_mod_menu::is_rs_anti_blur_enabled()
+    {
         // Sample raw mouse delta (non-destructively) for Motion-Adaptive Luma RCAS camera anti-blur.
         use windows_sys::Win32::UI::Input::{
             GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -3023,9 +3123,10 @@ fn subclassed_wndproc_intercept(
     }
 
     if m0_mod_menu::is_menu_open() {
-        // Block Larp's Raw Input mouse camera look while Boost menu is open!
+        // Block Larp's Raw Input mouse camera look while Boost menu is open, calling
+        // DefWindowProcW per MSDN so Windows always frees the HRAWINPUT kernel buffer cleanly!
         if msg == WM_INPUT {
-            return Some(0);
+            return Some(unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) });
         }
         if msg == WM_MOUSEWHEEL {
             let delta = ((wparam >> 16) as u16) as i16 as i32;
@@ -3281,7 +3382,13 @@ unsafe extern "system" fn hook_get_keyboard_state(lp_key_state: *mut u8) -> i32 
         for vk in 0u32..256u32 {
             if m0_mod_menu::should_block_game_vk(vk) {
                 unsafe {
-                    *lp_key_state.add(vk as usize) = 0;
+                    let slot = lp_key_state.add(vk as usize);
+                    if matches!(vk, 0x14 | 0x90 | 0x91) {
+                        // Preserve toggle-state bit (0x01) for CapsLock / NumLock / ScrollLock.
+                        *slot &= !0x80;
+                    } else {
+                        *slot = 0;
+                    }
                 }
             }
         }
@@ -3488,11 +3595,16 @@ unsafe extern "system" fn hook_sdl_get_gamepad_axis(gamepad: *mut c_void, axis: 
 unsafe extern "system" fn hook_sdl_get_keyboard_state(numkeys: *mut i32) -> *const u8 {
     let orig_ptr = ORIG_SDL_GET_KEYBOARD_STATE.load(Ordering::Acquire);
     if orig_ptr == 0 {
+        if !numkeys.is_null() {
+            unsafe {
+                *numkeys = 512;
+            }
+        }
         return ZERO_SDL_KEYS.as_ptr();
     }
     let orig: SdlGetKeyboardStateFn = unsafe { std::mem::transmute(orig_ptr) };
     let res = unsafe { orig(numkeys) };
-    if m0_mod_menu::is_menu_open() {
+    if m0_mod_menu::should_block_sdl_keyboard() {
         let len_ok = numkeys.is_null() || unsafe { *numkeys >= 0 && (*numkeys as usize) <= ZERO_SDL_KEYS.len() };
         if len_ok {
             return ZERO_SDL_KEYS.as_ptr();
@@ -3542,7 +3654,12 @@ unsafe extern "system" fn hook_get_proc_address(
             if (!h14.is_null() && h14 == h_module) || (!h13.is_null() && h13 == h_module) {
                 let hook_addr = hook_xinput_get_state_ex as *const () as usize;
                 if (res as usize) != hook_addr {
-                    ORIG_XINPUT_GET_STATE_EX.store(res as usize, Ordering::Release);
+                    let _ = ORIG_XINPUT_GET_STATE_EX.compare_exchange(
+                        0,
+                        res as usize,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
                     return hook_addr as *const c_void;
                 }
             }
@@ -3554,7 +3671,12 @@ unsafe extern "system" fn hook_get_proc_address(
         if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadButton") } {
             let hook_addr = hook_sdl_get_gamepad_button as *const () as usize;
             if (res as usize) != hook_addr {
-                ORIG_SDL_GET_GAMEPAD_BUTTON.store(res as usize, Ordering::Release);
+                let _ = ORIG_SDL_GET_GAMEPAD_BUTTON.compare_exchange(
+                    0,
+                    res as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 if !SDL_HOOK_LOGGED.swap(true, Ordering::AcqRel) {
                     proxy_log("[M0 Mod Menu] Hooked SDL3!SDL_GetGamepadButton via GetProcAddress — controller D-Pad/Phone isolation active.");
                 }
@@ -3563,20 +3685,35 @@ unsafe extern "system" fn hook_get_proc_address(
         } else if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetGamepadAxis") } {
             let hook_addr = hook_sdl_get_gamepad_axis as *const () as usize;
             if (res as usize) != hook_addr {
-                ORIG_SDL_GET_GAMEPAD_AXIS.store(res as usize, Ordering::Release);
+                let _ = ORIG_SDL_GET_GAMEPAD_AXIS.compare_exchange(
+                    0,
+                    res as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 return hook_addr as *const c_void;
             }
         } else if unsafe { cstr_eq_bounded(lp_proc_name, b"SDL_GetKeyboardState") } {
             let hook_addr = hook_sdl_get_keyboard_state as *const () as usize;
             if (res as usize) != hook_addr {
-                ORIG_SDL_GET_KEYBOARD_STATE.store(res as usize, Ordering::Release);
+                let _ = ORIG_SDL_GET_KEYBOARD_STATE.compare_exchange(
+                    0,
+                    res as usize,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 return hook_addr as *const c_void;
             }
         }
     } else if first == b'X' && unsafe { cstr_eq_bounded(lp_proc_name, b"XInputGetState") } {
         let hook_addr = hook_xinput_get_state as *const () as usize;
         if (res as usize) != hook_addr {
-            ORIG_XINPUT_GET_STATE.store(res as usize, Ordering::Release);
+            let _ = ORIG_XINPUT_GET_STATE.compare_exchange(
+                0,
+                res as usize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
             return hook_addr as *const c_void;
         }
     }
@@ -3810,6 +3947,15 @@ unsafe fn patch_iat_slot(slot: *mut usize, orig_store: &AtomicUsize, replacement
     true
 }
 
+/// Only patch `user32.dll` input APIs (`GetAsyncKeyState`, `GetKeyState`, `GetKeyboardState`,
+/// `GetRawInputData`, `SetWindowLongPtrW`, `GetWindowLongPtrW`) inside the main host executable,
+/// NEVER inside `SDL3.dll` (where hooking `user32!GetRawInputData`/`GetKeyboardState` breaks SDL3's
+/// internal input pump; `SDL3.dll` only needs Sony HID + XInput hooks for DS4/DualSense isolation).
+#[inline]
+fn should_patch_user32_iat_for_module(is_main_exe: bool) -> bool {
+    is_main_exe
+}
+
 fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
     if hmod == 0 {
         return;
@@ -3856,10 +4002,14 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
         let mut hooked_ch = false;
 
         let mut desc = (hmod + import_rva) as *const ImageImportDescriptor;
-        while (*desc).name != 0 && (*desc).first_thunk != 0 {
+        let mut desc_off = 0usize;
+        while desc_off + std::mem::size_of::<ImageImportDescriptor>() <= import_size
+            && (*desc).name != 0
+            && (*desc).first_thunk != 0
+        {
             let dll = read_cstr_ascii((hmod + (*desc).name as usize) as *const u8)
                 .to_ascii_lowercase();
-            let is_user32 = dll == "user32.dll";
+            let is_user32 = dll == "user32.dll" && should_patch_user32_iat_for_module(is_main_exe);
             let is_xinput = dll == "xinput1_4.dll"
                 || dll == "xinput1_3.dll"
                 || dll == "xinput9_1_0.dll";
@@ -3874,6 +4024,7 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
                 // function addresses, not name RVAs!
                 if (*desc).original_first_thunk == 0 {
                     desc = desc.add(1);
+                    desc_off += std::mem::size_of::<ImageImportDescriptor>();
                     continue;
                 }
                 let oft_rva = (*desc).original_first_thunk as usize;
@@ -4019,6 +4170,7 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
                 }
             }
             desc = desc.add(1);
+            desc_off += std::mem::size_of::<ImageImportDescriptor>();
         }
         let target = if is_main_exe { "exe" } else { "SDL3.dll" };
         proxy_log(&format!(
@@ -4073,7 +4225,10 @@ fn install_input_iat_hooks() {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_monotonic_deadline_ns;
+    use super::{
+        compute_monotonic_deadline_ns, is_viable_game_swapchain_dims,
+        should_patch_user32_iat_for_module, should_restore_game_cursor_clip,
+    };
 
     #[test]
     fn monotonic_fps_cap_deadline_avoids_drift_and_clamps_on_hitch() {
@@ -4095,5 +4250,45 @@ mod tests {
         let (dl2, next2) = compute_monotonic_deadline_ns(next1, target, hitch_now, target);
         assert_eq!(dl2, hitch_now);
         assert_eq!(next2, hitch_now + target);
+    }
+
+    #[test]
+    fn round12_swapchain_cursor_and_sdl3_user32_guards() {
+        // Tiny/dummy probe swapchains (<320x240) must NEVER be subclassed or overwrite ACTIVE_HWND.
+        assert!(!is_viable_game_swapchain_dims(2, 2));
+        assert!(!is_viable_game_swapchain_dims(16, 16));
+        assert!(!is_viable_game_swapchain_dims(319, 240));
+        assert!(!is_viable_game_swapchain_dims(320, 239));
+        assert!(is_viable_game_swapchain_dims(1039, 952));
+        assert!(is_viable_game_swapchain_dims(1920, 1080));
+        assert!(is_viable_game_swapchain_dims(2560, 1440));
+
+        // Cursor clip restore requires visible, non-minimized, foreground, non-tiny game window.
+        assert!(should_restore_game_cursor_clip(true, false, true, 1920, 1080));
+        assert!(!should_restore_game_cursor_clip(false, false, true, 1920, 1080));
+        assert!(!should_restore_game_cursor_clip(true, true, true, 1920, 1080));
+        assert!(!should_restore_game_cursor_clip(true, false, false, 1920, 1080));
+        assert!(!should_restore_game_cursor_clip(true, false, true, 0, 0));
+        assert!(!should_restore_game_cursor_clip(true, false, true, 100, 100));
+
+        // Only the main host exe gets user32 IAT hooks — never SDL3.dll!
+        assert!(should_patch_user32_iat_for_module(true));
+        assert!(!should_patch_user32_iat_for_module(false));
+    }
+
+    #[test]
+    fn round14_proxy_never_calls_synchronous_cross_thread_get_window_text_or_send_message() {
+        // `CreateSwapChainForHwnd` / `Present` run on GPU/Streamline threads while the HWND's UI
+        // thread may be blocked waiting on init. Calling `GetWindowTextW` (sends synchronous
+        // `WM_GETTEXT`) or `SendMessageW` causes an instant AB/BA deadlock -> 20s stall -> crash!
+        let src = include_str!("lib.rs");
+        let code_before_tests = src.split("#[cfg(test)]").next().unwrap_or(src);
+        assert!(
+            !code_before_tests.contains("GetWindowTextW(")
+                && !code_before_tests.contains("GetWindowTextA(")
+                && !code_before_tests.contains("SendMessageW(")
+                && !code_before_tests.contains("SendMessageA("),
+            "proxy/src/lib.rs must never call synchronous cross-thread GetWindowText/SendMessage APIs!"
+        );
     }
 }

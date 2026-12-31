@@ -565,6 +565,7 @@ pub enum TrainerAction {
     ToggleTelekinesis,
     HulkGroundSlam,
     ToggleInfStamina,
+    ToggleInfiniteFocus,
     ToggleNeverDrown,
     ToggleNoRagdoll,
     ToggleUnflinchable,
@@ -731,6 +732,10 @@ pub enum TrainerAction {
     ToggleProtagSwapPlaces,
     ToggleProtagPersistSwap,
     ToggleKeepCutsceneMasks,
+    ToggleIronManMode,
+    ApplyIronManSuit(u8),
+    ToggleIronManFlight,
+    IronManRepulsorBlast,
     ResetProtagSwapDefaults,
     RepairProtagonistFaceAndBody,
     OpenProtagRoster(usize),
@@ -1367,6 +1372,8 @@ fn player_active_count() -> usize {
             hook::LOOP_EX_SUPER_PUNCH,
             hook::LOOP_EX_TELEKINESIS,
             hook::LOOP_EX_NO_HIT_REACTIONS,
+            hook::LOOP_EX_EAGLE_EYE,
+            hook::LOOP_EX_IRON_MAN,
             hook::LOOP_EX_PLAYER_SCALE,
             hook::LOOP_EX_DISABLE_VEH_CAM_AUTOCENTER,
             hook::LOOP_EX_NO_CINEMATIC_SLOWMO,
@@ -1631,6 +1638,20 @@ fn active_metaped_gender_label(tr: &TrainerUiState) -> String {
         1 => "Female (Lucia)".to_owned(),
         0 | 2 => "Male (Jason)".to_owned(),
         _ => "Detecting Rig...".to_owned(),
+    }
+}
+
+/// Returns `true` only for explicit cross-rig wardrobe filter modes (`"all"`, `"m"`, `"f"`).
+#[inline]
+fn wardrobe_gender_allows_cross(raw: &str) -> bool {
+    matches!(raw, "all" | "m" | "f")
+}
+
+/// Truncates `s` to at most `max_chars` Unicode scalar values without slicing inside a UTF-8 char.
+fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
     }
 }
 
@@ -2795,11 +2816,7 @@ fn build_wardrobe_dept_rows(tr: &TrainerUiState, dept: u8) -> Vec<MenuItem> {
     for it in &items[start..end] {
         let g = eng::names::normalize_gender_code(&it.gender);
         let style = extract_wardrobe_style(&it.name);
-        let short_style = if style.len() > 14 {
-            &style[..14]
-        } else {
-            style.as_str()
-        };
+        let short_style = truncate_chars(&style, 14);
         rows.push(MenuItem::value(
             &it.name,
             format!("{g} • {short_style}"),
@@ -3349,10 +3366,12 @@ pub fn apply_trainer_preset(tr: &mut TrainerUiState, preset: &eng::presets::Trai
     tr.wardrobe_live_preview = s.wardrobe_live_preview;
     tr.wardrobe_smart_fit = s.wardrobe_smart_fit;
     tr.wardrobe_jacket_layer = s.wardrobe_jacket_layer;
+    let allow_cross = wardrobe_gender_allows_cross(WARDROBE_GENDERS[tr.wardrobe_gender_idx].1);
+    hook::set_wardrobe_fit_settings(tr.wardrobe_smart_fit, tr.wardrobe_jacket_layer, allow_cross);
     eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
         smart_fit: tr.wardrobe_smart_fit,
         jacket_layer_over_top: tr.wardrobe_jacket_layer,
-        allow_cross_gender: tr.wardrobe_gender_idx != 0,
+        allow_cross_gender: allow_cross,
     });
 
     // 6. Physique & granular body morphs (only touched when the preset saved custom body edits!).
@@ -4079,6 +4098,14 @@ pub fn build_trainer_items(
                         ApplyMode::LiveInstant,
                         "Sprint and swim forever without fatigue",
                         "Continuously refills stamina bar on the main game tick.",
+                    ),
+                    MenuItem::toggle(
+                        "Infinite Focus",
+                        eng::is_loop_ex(hook::LOOP_EX_EAGLE_EYE),
+                        act(TrainerAction::ToggleInfiniteFocus),
+                        ApplyMode::LiveInstant,
+                        "Special ability & focus bar stay locked at 100%",
+                        "Refills focus cores & bar every 4 ticks with zero health, armor, or RPG stat side effects.",
                     ),
                     MenuItem::toggle(
                         "Never Drown",
@@ -6279,8 +6306,57 @@ pub fn build_trainer_items(
                     custom_badge,
                     !custom_packs.is_empty(),
                     ApplyMode::Action,
-                    "Play Custom Character Packs (Arthur Morgan + Furverts Fursuits + characters\\ packs!)",
+                    "Play Custom Character Packs (Arthur Morgan + Furverts Fursuits + Iron Man + characters\\ packs!)",
                     "Auto-switches rig if needed, equips layer-sorted clothes & locks physique/morphs.",
+                ),
+                MenuItem::divider("IRON MAN"),
+                MenuItem::toggle(
+                    "Iron Man Mode (Flight + Repulsors)",
+                    eng::is_loop_ex(hook::LOOP_EX_IRON_MAN),
+                    act(TrainerAction::ToggleIronManMode),
+                    ApplyMode::LiveInstant,
+                    "Impact shield + F11 / LB+RB flight + MMB / R3 repulsor blast",
+                    "100% original pure-Rust M0 suit mode inspired by armored flight concepts.",
+                ),
+                MenuItem::action_btn(
+                    "Suit Up: Iron Man (Red & Gold)",
+                    act(TrainerAction::ApplyIronManSuit(0)),
+                    ApplyMode::Action,
+                    "Equips Mark Red & Gold suit (or Rescue Suit on Lucia) + enables Iron Man Mode",
+                    "Verified GTA VI 1.0.2.1 wardrobe items with cutscene mask protection ON.",
+                ),
+                MenuItem::action_btn(
+                    "Suit Up: Iron Man (Stealth Tact)",
+                    act(TrainerAction::ApplyIronManSuit(1)),
+                    ApplyMode::Action,
+                    "Equips Stealth Tactical suit (or Rescue Suit on Lucia) + enables Iron Man Mode",
+                    "Verified GTA VI 1.0.2.1 wardrobe items with cutscene mask protection ON.",
+                ),
+                MenuItem::toggle(
+                    "Iron Man Flight (F11 / LB+RB)",
+                    hook::iron_man_flight_active(),
+                    act(TrainerAction::ToggleIronManFlight),
+                    ApplyMode::LiveInstant,
+                    "Hover in mid-air; WASD/Stick move, Space/X up, Ctrl/B down, Shift/RT/L3 boost",
+                    "Plain F11 avoids larp/VISE/M0's reserved Ctrl+F11 & F8 keys.",
+                ),
+                MenuItem::action_btn(
+                    "Fire Repulsor Blast",
+                    act(TrainerAction::IronManRepulsorBlast),
+                    ApplyMode::Action,
+                    "Fires a camera-aimed repulsor blast with radial knockback",
+                    "While flying you can also tap Middle Mouse or R3 to fire.",
+                ),
+                MenuItem::status(
+                    "VIronMan.asi (VISE Plugin)",
+                    if hook::iron_man_external_asi_detected() {
+                        "DETECTED"
+                    } else {
+                        "NOT FOUND"
+                    },
+                    hook::iron_man_external_asi_detected(),
+                    "Optional closed-source plugin by ApolloVulpez (not bundled by M0)",
+                    "Info only: github.com/ApolloVulpez/VIronMan — M0's built-in mode is 100% original Rust.",
                 ),
                 MenuItem::divider("LUCIA"),
                 MenuItem::value(
@@ -6815,6 +6891,16 @@ pub fn build_trainer_items(
                     "Built into [F4] Trainer — no standalone DLL or F5 clash",
                     "Insert=Boost | F4=Trainer+Swap | F6=Waypoint | F7-F10=Larp.",
                 ),
+                {
+                    let mod_rep = eng::mod_compat::scan_installed_mods_cached();
+                    MenuItem::status(
+                        "Installed Mods Health",
+                        mod_rep.short_badge(),
+                        mod_rep.is_clean(),
+                        "Read-only conflict & dependency scan across mods/ and plugins/",
+                        mod_rep.summary_line(),
+                    )
+                },
                 MenuItem::divider("MAINTENANCE"),
                 MenuItem::value(
                     "Language / Dil / 语言",
@@ -7538,11 +7624,7 @@ pub fn build_trainer_items(
             for it in &items[start..end] {
                 let g = eng::names::normalize_gender_code(&it.gender);
                 let style = extract_wardrobe_style(&it.name);
-                let short_style = if style.len() > 14 {
-                    &style[..14]
-                } else {
-                    style.as_str()
-                };
+                let short_style = truncate_chars(&style, 14);
                 rows.push(MenuItem::value(
                     &it.name,
                     format!("{g} • {short_style}"),
@@ -7800,11 +7882,7 @@ pub fn build_trainer_items(
             for it in &items[start..end] {
                 let g = eng::names::normalize_gender_code(&it.gender);
                 let style = extract_wardrobe_style(&it.name);
-                let short_style = if style.len() > 14 {
-                    &style[..14]
-                } else {
-                    style.as_str()
-                };
+                let short_style = truncate_chars(&style, 14);
                 rows.push(MenuItem::value(
                     &it.name,
                     format!("{g} • {short_style}"),
@@ -8385,6 +8463,8 @@ pub fn execute_trainer_action(
             | ClearZombieHorde
             | SpawnPed(_)
             | ResetProtagSwapDefaults
+            | ApplyIronManSuit(_)
+            | IronManRepulsorBlast
             | RepairProtagonistFaceAndBody
             | OpenProtagRoster(_)
             | SelectProtagRosterChar(_, _)
@@ -8652,6 +8732,10 @@ pub fn execute_trainer_action(
         ToggleInfStamina => {
             let on = !eng::is_loop(hook::LOOP_INF_STAMINA);
             eng::set_loop(hook::LOOP_INF_STAMINA, on);
+        }
+        ToggleInfiniteFocus => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_EAGLE_EYE);
+            eng::set_loop_ex(hook::LOOP_EX_EAGLE_EYE, on);
         }
         ToggleNeverDrown => {
             let on = !eng::is_loop(hook::LOOP_NEVER_DROWN);
@@ -8975,7 +9059,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            if !hook::player_in_vehicle() {
+            if hook::player_in_vehicle_sampled() && !hook::player_in_vehicle() {
                 return Some((
                     "Get in the car first: Max Performance only upgrades the car you're in".into(),
                     false,
@@ -9330,7 +9414,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
-            if !hook::player_in_vehicle() {
+            if hook::player_in_vehicle_sampled() && !hook::player_in_vehicle() {
                 return Some(("Get in a car first".into(), false));
             }
             eng::enqueue(MainThreadCmd::FillNitrous);
@@ -9902,7 +9986,84 @@ pub fn execute_trainer_action(
                 true,
             ));
         }
+        ToggleIronManMode => {
+            let on = !eng::is_loop_ex(hook::LOOP_EX_IRON_MAN);
+            eng::set_loop_ex(hook::LOOP_EX_IRON_MAN, on);
+            if !on {
+                hook::set_iron_man_flight(false);
+                eng::enqueue(MainThreadCmd::SetIronManFlight(false));
+            }
+            return Some((
+                if on {
+                    "Iron Man Mode ON — press F11 / LB+RB to fly, MMB / R3 for Repulsor Blast!".into()
+                } else {
+                    "Iron Man Mode OFF".into()
+                },
+                true,
+            ));
+        }
+        ApplyIronManSuit(variant) => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            let packs = eng::custom_char_packs();
+            let Some(pack_idx) = packs.iter().position(|p| p.id == "iron_man") else {
+                return Some(("Iron Man built-in suit pack not found".into(), false));
+            };
+            let outfit_idx = if hook::active_player_metaped_type() == 1 {
+                2
+            } else {
+                usize::from(variant.min(1))
+            };
+            eng::set_loop_ex(hook::LOOP_EX_IRON_MAN, true);
+            eng::set_loop_ex(hook::LOOP_EX_KEEP_CUTSCENE_MASKS, true);
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
+            match eng::apply_custom_char_outfit(pack_idx, outfit_idx, false) {
+                Ok((label, outfit)) => {
+                    tr.body_fat = outfit.body_fat;
+                    tr.body_muscle = outfit.body_muscle;
+                    tr.body_height_cm = outfit.body_height_cm;
+                    tr.body_scale = eng::custom_chars::effective_override_scale(
+                        outfit.body_height_cm,
+                        outfit.player_scale,
+                    )
+                    .unwrap_or((f32::from(outfit.body_height_cm) / 180.0).clamp(0.65, 1.35));
+                    tr.body_morph_values.clear();
+                    for (h, v) in outfit.granular_morphs {
+                        tr.body_morph_values.insert(h, v);
+                    }
+                    return Some((format!("Suiting up: {label} (Iron Man Mode ON)!"), true));
+                }
+                Err(e) => return Some((e, false)),
+            }
+        }
+        ToggleIronManFlight => {
+            let next = !hook::iron_man_flight_active();
+            if next {
+                eng::set_loop_ex(hook::LOOP_EX_IRON_MAN, true);
+            }
+            hook::set_iron_man_flight(next);
+            eng::enqueue(MainThreadCmd::SetIronManFlight(next));
+            return Some((
+                if next {
+                    "Iron Man Flight ON — WASD/Stick move, Space/X up, Ctrl/B down, Shift/RT boost, MMB/R3 blast".into()
+                } else {
+                    "Iron Man Flight OFF".into()
+                },
+                true,
+            ));
+        }
+        IronManRepulsorBlast => {
+            if let Some(w) = require_attached_or_warn() {
+                return Some(w);
+            }
+            eng::enqueue(MainThreadCmd::IronManRepulsorBlast);
+            return Some(("Repulsor Blast!".into(), true));
+        }
         ResetProtagSwapDefaults => {
+            eng::set_loop_ex(hook::LOOP_EX_IRON_MAN, false);
+            hook::set_iron_man_flight(false);
+            eng::enqueue(MainThreadCmd::SetIronManFlight(false));
             eng::protag_swap::force_repair_protagonist_bodies();
             eng::enqueue(MainThreadCmd::RestoreOriginalCharacterClean {
                 restore_default_outfit: true,
@@ -10051,6 +10212,7 @@ pub fn execute_trainer_action(
 
         // --- Engine & Status ---
         ReloadTrainerFiles => {
+            eng::mod_compat::invalidate_mod_compat_cache();
             let msg = eng::reload();
             return Some((msg, true));
         }
@@ -11100,7 +11262,7 @@ pub fn execute_trainer_action(
             tr.outfit_page = 0;
             tr.tattoo_page = 0;
             let raw = WARDROBE_GENDERS[tr.wardrobe_gender_idx].1;
-            let allow_cross = raw == "all" || raw == "m" || raw == "f";
+            let allow_cross = wardrobe_gender_allows_cross(raw);
             hook::set_wardrobe_fit_settings(tr.wardrobe_smart_fit, tr.wardrobe_jacket_layer, allow_cross);
             if eng::status().attached {
                 eng::enqueue(MainThreadCmd::SetWardrobeFitSettings {
@@ -11237,6 +11399,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             eng::enqueue(MainThreadCmd::CycleEquippedOutfitVariations {
                 step_or_random: 1,
                 nearest_npc: tr.wardrobe_nearest_npc,
@@ -11422,6 +11585,7 @@ pub fn execute_trainer_action(
                 return Some(("Equip any clothing item first!".into(), false));
             }
             tr.last_equipped_var_idx = tr.last_equipped_var_idx.wrapping_add(1) % 16;
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             eng::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
                 item_hash: tr.last_equipped_item,
                 var_idx: tr.last_equipped_var_idx,
@@ -11543,6 +11707,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             match eng::load_and_apply_saved_look(name, tr.wardrobe_nearest_npc) {
                 Ok(saved) => {
                     tr.body_fat = saved.body_fat;
@@ -11814,6 +11979,7 @@ pub fn execute_trainer_action(
             }
             tr.last_equipped_item = item_hash;
             tr.last_equipped_var_idx = tr.last_equipped_var_idx.wrapping_add(1) % 16;
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             eng::enqueue(MainThreadCmd::EquipMetaPedItemVariant {
                 item_hash,
                 var_idx: tr.last_equipped_var_idx,
@@ -11828,6 +11994,7 @@ pub fn execute_trainer_action(
             if let Some(w) = require_attached_or_warn() {
                 return Some(w);
             }
+            eng::enqueue(MainThreadCmd::ConfirmWardrobePreview);
             match eng::apply_custom_char_outfit(pack_idx, outfit_idx, false) {
                 Ok((label, outfit)) => {
                     tr.body_fat = outfit.body_fat;
@@ -12313,5 +12480,71 @@ mod loadout_ui_tests {
         ] {
             assert!(customs.iter().any(|it| it.action == ItemAction::Trainer(a)), "{a:?}");
         }
+    }
+
+    #[test]
+    fn truncate_chars_handles_multibyte_utf8_safely() {
+        assert_eq!(truncate_chars("Pullover Hoodie", 14), "Pullover Hoodi");
+        assert_eq!(truncate_chars("Short", 14), "Short");
+        assert_eq!(truncate_chars("Şık Ceketler & Üstler", 14), "Şık Ceketler &");
+        assert_eq!(truncate_chars("夹克外套牛仔长裤运动休闲短袖", 6), "夹克外套牛仔");
+    }
+
+    #[test]
+    fn wardrobe_gender_allows_cross_matches_only_cross_modes() {
+        for strict in ["auto", "f+u", "m+u", "u"] {
+            assert!(!wardrobe_gender_allows_cross(strict), "{strict}");
+        }
+        for cross in ["f", "m", "all"] {
+            assert!(wardrobe_gender_allows_cross(cross), "{cross}");
+        }
+    }
+
+    #[test]
+    fn infinite_focus_and_iron_man_controls_are_present() {
+        let player_survival = build_trainer_items(
+            SubmenuId::TrainerPlayer,
+            &TrainerUiState {
+                player_tab: 2,
+                ..TrainerUiState::default()
+            },
+            crate::config::Language::English,
+        );
+        assert!(player_survival.iter().any(|it| {
+            it.label == "Infinite Focus"
+                && it.action == ItemAction::Trainer(TrainerAction::ToggleInfiniteFocus)
+        }));
+
+        let swapped = build_trainer_items(
+            SubmenuId::TrainerProtagSwap,
+            &TrainerUiState::default(),
+            crate::config::Language::English,
+        );
+        for label in [
+            "IRON MAN",
+            "Iron Man Mode (Flight + Repulsors)",
+            "Suit Up: Iron Man (Red & Gold)",
+            "Suit Up: Iron Man (Stealth Tact)",
+            "Iron Man Flight (F11 / LB+RB)",
+            "Fire Repulsor Blast",
+            "VIronMan.asi (VISE Plugin)",
+        ] {
+            assert!(
+                swapped.iter().any(|it| it.label == label),
+                "missing Iron Man item '{label}' in TrainerProtagSwap"
+            );
+        }
+
+        let status_items = build_trainer_items(
+            SubmenuId::TrainerStatus,
+            &TrainerUiState::default(),
+            crate::config::Language::English,
+        );
+        assert!(
+            status_items
+                .iter()
+                .any(|it| it.label == "Installed Mods Health"),
+            "missing Installed Mods Health row in TrainerStatus"
+        );
     }
 }

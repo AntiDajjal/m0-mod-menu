@@ -2927,7 +2927,8 @@ impl HardwareProfile {
         }
     }
 
-    /// Limits command-list recording thread thrash on <=12-thread CPUs.
+    /// Limits command-list recording thread thrash on <=12-thread CPUs while keeping
+    /// Tequila `Ememas07#20` parity (`8` workers) on 16–23T CPUs when async compute is off.
     pub fn recommended_subrender_workers(&self) -> SubrenderWorkersMode {
         if self.logical_cpus <= 8 {
             SubrenderWorkersMode::Two
@@ -2935,6 +2936,18 @@ impl HardwareProfile {
             SubrenderWorkersMode::Three
         } else {
             SubrenderWorkersMode::Auto
+        }
+    }
+
+    /// Tequila `Ememas07#20`: optimal classic subrender worker count (`8` on 16–23T CPUs
+    /// when async compute is off; safe `5` on <=12T CPUs).
+    pub fn tequila_auto_subrender_workers(&self, async_compute_on: bool) -> u32 {
+        if self.logical_cpus > 0 && self.logical_cpus <= 12 {
+            5
+        } else if (16..=23).contains(&self.logical_cpus) && !async_compute_on {
+            8
+        } else {
+            8
         }
     }
 
@@ -3020,6 +3033,24 @@ impl HardwareProfile {
             || g.contains("9090")
             || g.contains("rx 90")
             || g.contains("rdna 4")
+    }
+
+    /// True on AMD Radeon RX 7000 (RDNA 3) or RX 9000 (RDNA 4) cards where Tequila v1.0.1-rc2
+    /// holds `rt_local_shadows = low` to avoid `DXGI_ERROR_DEVICE_HUNG` (`Ememas07#73`).
+    pub fn needs_amd_rt_local_shadows_low(&self) -> bool {
+        if !self.is_amd {
+            return false;
+        }
+        if self.is_amd_rx_9000() {
+            return true;
+        }
+        let g = self.gpu_name.to_ascii_lowercase();
+        g.contains("7600")
+            || g.contains("7700")
+            || g.contains("7800")
+            || g.contains("7900")
+            || g.contains("rx 7")
+            || g.contains("rdna 3")
     }
 
     /// True when detected VRAM is strictly below 12 GiB using `ps5.rs` rounding (`(mb + 512) / 1024`).
@@ -3982,6 +4013,17 @@ impl Default for BoostConfig {
 }
 
 impl BoostConfig {
+    /// Returns `true` when M0 is in strict Stock / 0-M0-Graphics-Intervention mode
+    /// (`ActiveProfile::Template(SmartPreset::StockClean)` or `inject_enabled == false`).
+    #[inline]
+    pub fn is_stock_clean(&self) -> bool {
+        !self.inject_enabled
+            || matches!(
+                self.active_profile,
+                ActiveProfile::Template(SmartPreset::StockClean)
+            )
+    }
+
     pub fn for_hardware(hw: &HardwareProfile) -> Self {
         let mut cfg = Self {
             active_profile: ActiveProfile::Template(SmartPreset::SmartBalanced),
@@ -4072,7 +4114,7 @@ impl BoostConfig {
             },
             rs_anti_blur: true,
             rs_motion_sharpness_pct: if hw.is_nvidia { 100 } else { 45 },
-            dlss_preset: if hw.is_nvidia {
+            dlss_preset: if hw.supports_dlss_fg() {
                 DlssPresetMode::ModelM
             } else {
                 DlssPresetMode::ModelK
@@ -4556,7 +4598,11 @@ impl BoostConfig {
 
         let apply_nvidia_standard_defaults = |cfg: &mut Self| {
             if hw.is_nvidia {
-                cfg.dlss_preset = DlssPresetMode::ModelM;
+                cfg.dlss_preset = if hw.supports_dlss_fg() {
+                    DlssPresetMode::ModelM
+                } else {
+                    DlssPresetMode::ModelK
+                };
                 cfg.picture = PictureSettings::from_preset(PicturePreset::CrispNoBlur);
                 cfg.rs_anti_blur = true;
                 cfg.rs_motion_sharpness_pct = 100;
@@ -4747,8 +4793,10 @@ impl BoostConfig {
                 apply_nvidia_standard_defaults(self);
                 self.ps5_pro_quality = true;
                 self.ultra_rt_visuals = false;
-                self.dlss_preset = if hw.is_nvidia {
+                self.dlss_preset = if hw.supports_dlss_fg() {
                     DlssPresetMode::ModelM
+                } else if hw.is_nvidia {
+                    DlssPresetMode::ModelK
                 } else {
                     self.dlss_preset
                 };
@@ -4798,8 +4846,10 @@ impl BoostConfig {
                 };
                 apply_nvidia_standard_defaults(self);
                 self.ultra_rt_visuals = true;
-                self.dlss_preset = if hw.is_nvidia {
+                self.dlss_preset = if hw.supports_dlss_fg() {
                     DlssPresetMode::ModelM
+                } else if hw.is_nvidia {
+                    DlssPresetMode::ModelK
                 } else {
                     self.dlss_preset
                 };
@@ -4885,7 +4935,11 @@ impl BoostConfig {
                 self.dlss5_skin_protection = true;
                 self.dlss5_presr_spatial_comp = true;
                 self.apply_dlss5_profile(Dlss5Profile::Natural);
-                self.dlss_preset = DlssPresetMode::ModelM;
+                self.dlss_preset = if hw.supports_dlss_fg() {
+                    DlssPresetMode::ModelM
+                } else {
+                    DlssPresetMode::ModelK
+                };
                 self.reflex_mode = ReflexMode::Reflex1;
                 self.mfg_unlocker = false;
                 self.frame_generator_choice = FrameGeneratorChoiceMode::Auto;
@@ -4953,6 +5007,9 @@ impl BoostConfig {
                 self.reflex2_anti_smear = true;
                 self.reflex2_draw_ahead_pct = 70;
                 self.reflex2_truekeys = false;
+                self.hdr_enabled = false;
+                self.stretch_aspect = false;
+                self.display_mode = DisplayModeOpt::Borderless;
                 self.keep_drawn_pipelines = true;
                 self.keep_world_load = false;
                 self.keep_graphics_pipelines = false;
@@ -4986,7 +5043,7 @@ impl BoostConfig {
                 self.dlss5_enabled = false;
                 self.dlss5_fg_mult = 0;
                 self.dlss5_split_pct = 0;
-                self.vodka_ray_reconstruction = hw.is_nvidia;
+                self.vodka_ray_reconstruction = false;
                 self.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 self.vodka_async_compute = false;
                 self.vodka_vsync = false;
@@ -5002,6 +5059,8 @@ impl BoostConfig {
                 self.gh_d16_bias = true;
                 self.gh_record_room = true;
                 self.gh_native_menu = true;
+                self.mfg_unlocker = false;
+                self.bogdy_streamline_shield = false;
             }
         }
         // Whenever a preset enables Larp native F10 Frame Gen (e.g. Series X Max RT 4x FG,
@@ -7493,11 +7552,23 @@ mod tests {
             c.apply_preset(preset, &hw_5060ti);
             assert!(c.gh_rr_raw && c.gh_rr_coat && c.gh_rt_gi_ultra);
             assert!(c.vodka_ray_reconstruction);
+            assert_eq!(c.dlss_preset, DlssPresetMode::ModelM);
 
             c.apply_preset(preset, &hw_3080);
             assert!(c.gh_rr_raw && c.gh_rr_coat);
             assert!(!c.gh_rt_gi_ultra);
             assert!(c.vodka_ray_reconstruction);
+            assert_eq!(c.dlss_preset, DlssPresetMode::ModelK, "RTX 20/30 must use fast Model K");
         }
+
+        // RTX 20/30 MaxFpsSeriesS must also stay on Model K, and 1440p <= 75 Hz disables FG.
+        let mut hw_3080_60hz = hw_3080.clone();
+        hw_3080_60hz.vram_mb = 12_288;
+        hw_3080_60hz.display_hz = 60;
+        c.apply_preset(SmartPreset::MaxFpsSeriesS, &hw_3080_60hz);
+        assert_eq!(c.dlss_preset, DlssPresetMode::ModelK);
+        assert_eq!(c.f10_picture_target, F10PictureTarget::SeriesS1440NoFg);
+        assert_eq!(c.vodka_crowd_density_pct, 75);
+        assert_eq!(c.vodka_traffic_density_pct, 75);
     }
 }

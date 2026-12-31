@@ -541,13 +541,75 @@ pub fn launch_local_executable(_exe_path: &Path) -> Result<String, String> {
     Err("Launching Windows executables is supported on Windows only.".into())
 }
 
+/// Opens an HTTPS URL in the user's default browser via Windows `ShellExecuteW`.
+#[cfg(windows)]
+pub fn open_url_in_browser(url: &str) -> Result<String, String> {
+    if !url.starts_with("https://") || url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(format!("Refusing non-HTTPS or invalid URL: {url}"));
+    }
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let rc = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    } as isize;
+    if rc > 32 {
+        Ok(format!("Opened {url}"))
+    } else {
+        Err(format!("Failed opening URL {url} (code {rc})"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_url_in_browser(_url: &str) -> Result<String, String> {
+    Err("Opening browser URLs is supported on Windows only.".into())
+}
+
+/// Opens a local folder in Windows Explorer via `ShellExecuteW`.
+#[cfg(windows)]
+pub fn open_folder_in_explorer(dir: &Path) -> Result<String, String> {
+    let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    let dir_w: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            dir_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1, // SW_SHOWNORMAL
+        )
+    } as isize;
+    if rc > 32 {
+        Ok(format!("Opened {}", dir.display()))
+    } else {
+        Err(format!("Failed opening folder {} (code {rc})", dir.display()))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_folder_in_explorer(_dir: &Path) -> Result<String, String> {
+    Err("Opening folders is supported on Windows only.".into())
+}
+
 pub const DLSS5_RUNTIME_HOST: &str = neural_engine::NEURALSCREEN_ARCHIVE_HOST;
 pub const DLSS5_RUNTIME_PATH: &str = neural_engine::NEURALSCREEN_ARCHIVE_PATH;
 pub const DLSS5_RUNTIME_URL: &str = neural_engine::NEURALSCREEN_ARCHIVE_URL;
 pub const DLSS5_RUNTIME_SHA256: &str = neural_engine::NEURALSCREEN_ARCHIVE_SHA256;
 pub const DLSS5_RUNTIME_SIZE_BYTES: u64 = neural_engine::NEURALSCREEN_ARCHIVE_SIZE_BYTES;
 
-fn crc32_ieee(data: &[u8]) -> u32 {
+pub(crate) fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
         crc ^= u32::from(b);
@@ -559,7 +621,7 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-fn is_unsafe_zip_entry_path(raw_name: &str) -> bool {
+pub(crate) fn is_unsafe_zip_entry_path(raw_name: &str) -> bool {
     if raw_name.starts_with('/') || raw_name.starts_with('\\') || raw_name.contains(':') {
         return true;
     }
@@ -2209,8 +2271,20 @@ impl PresetChoice {
     pub fn display_summary(self, hw: &HardwareProfile) -> &'static str {
         let res = self.effective_res_tier(hw);
         match (self, res) {
-            (Self::MaxFpsSeriesS, 1080) => "Highest FPS & lowest VRAM — Series S 1080p + Quality + 2x FG",
-            (Self::MaxFpsSeriesS, _) => "Highest FPS & lowest VRAM — Series S 1440p + Quality + 2x FG",
+            (Self::MaxFpsSeriesS, 1080) => {
+                if hw.is_low_refresh_panel() {
+                    "Highest FPS & lowest VRAM — Series S 1080p + Performance + No FG"
+                } else {
+                    "Highest FPS & lowest VRAM — Series S 1080p + Performance + 2x FG"
+                }
+            }
+            (Self::MaxFpsSeriesS, _) => {
+                if hw.is_low_refresh_panel() {
+                    "Highest FPS & lowest VRAM — Series S 1440p + Performance + No FG"
+                } else {
+                    "Highest FPS & lowest VRAM — Series S 1440p + Performance + 2x FG"
+                }
+            }
             (Self::SeriesXBalanced, 1080) => "Crisp 1080p Series X RT + Quality + 2x FG + Neural Clarity",
             (Self::SeriesXBalanced, 2160) => "Crisp 4K 2160p Series X RT + Quality + 3x FG + Neural Clarity",
             (Self::SeriesXBalanced, _) => "Crisp 1440p Series X RT + Quality + 2x FG + Neural Clarity",
@@ -2319,7 +2393,7 @@ impl PresetChoice {
         match self {
             Self::KeepCurrent => "Preserves your saved custom tweaks & F10 settings untouched",
             Self::SmartBalanced => "Auto-tuned for your exact GPU, VRAM, CPU & RAM (Recommended)",
-            Self::MaxFpsSeriesS => "Highest FPS & lowest VRAM — Series S + Quality + 2x FG",
+            Self::MaxFpsSeriesS => "Highest FPS & lowest VRAM — Series S + Performance + 2x FG",
             Self::SeriesXBalanced => "Crisp 1440p Series X RT + Quality + 2x FG + Neural Clarity",
             Self::MaxRtSeriesX2k => "1440p Series X Full RT + 4x FG (Shader-hash-safe City RT)",
             Self::MaxRtSeriesS2k => "1440p Series S Max RT + 3x FG (Lower VRAM & CPU draw calls)",
@@ -2397,34 +2471,43 @@ pub fn apply_preset_to_larp(
         saved_path.display()
     )];
 
-    // Sync options.ini (strict options.ps1-safe) + F10 settings.ini if preset sets a picture target
+    // Sync options.ini (strict options.ps1-safe) + F10 settings.ini if preset sets a picture target.
+    // Under StockClean (0 M0 Gfx), skip touching settings.ini/OptiScaler.ini completely.
     let opt_ini = larp_dir.join("options.ini");
     if opt_ini.is_file() {
         if let Err(e) = injector::sync_options_ini_at(&opt_ini, &cfg, hw) {
             log.push(format!("Note: options.ini sync skipped ({e})"));
         } else {
-            log.push("Synced Larp\\options.ini (strict options.ps1-safe)".into());
+            log.push(if cfg.is_stock_clean() {
+                "Reset Larp\\options.ini back to stock defaults (0 M0 Gfx)".into()
+            } else {
+                "Synced Larp\\options.ini (strict options.ps1-safe)".into()
+            });
         }
     }
-    if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent {
+    if !cfg.is_stock_clean() {
         let f10_ini = larp_dir.join("data").join("7952987A").join("settings.ini");
-        if let Some(parent) = f10_ini.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+            || (preset != PresetChoice::KeepCurrent && f10_ini.is_file())
+        {
+            if let Some(parent) = f10_ini.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = injector::sync_f10_settings_ini_at(&f10_ini, &cfg, hw) {
+                log.push(format!("Note: F10 settings.ini sync skipped ({e})"));
+            } else {
+                log.push(format!(
+                    "Synced F10 picture profile ({}) + RS Anti-Blur -> data\\7952987A\\settings.ini",
+                    cfg.f10_picture_target.name()
+                ));
+            }
         }
-        if let Err(e) = injector::sync_f10_settings_ini_at(&f10_ini, &cfg, hw) {
-            log.push(format!("Note: F10 settings.ini sync skipped ({e})"));
-        } else {
-            log.push(format!(
-                "Synced F10 picture profile ({}) + RS Anti-Blur -> data\\7952987A\\settings.ini",
-                cfg.f10_picture_target.name()
-            ));
-        }
-    }
-    let opti_ini = larp_dir.join("bin").join("OptiScaler.ini");
-    if opti_ini.is_file() {
-        match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
-            Ok(msg) => log.push(msg),
-            Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
+        let opti_ini = larp_dir.join("bin").join("OptiScaler.ini");
+        if opti_ini.is_file() {
+            match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
+                Ok(msg) => log.push(msg),
+                Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
+            }
         }
     }
     if cfg.ultra_rt_visuals {
@@ -2436,8 +2519,8 @@ pub fn apply_preset_to_larp(
                 .into(),
         );
     }
-    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
-        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low for clean RT shadows.".into());
+    if hw.needs_amd_rt_local_shadows_low() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 7000/9000 workaround: rt_local_shadows=low for clean RT shadows.".into());
     }
     log.push(format!(
         "READY! Click 'LAUNCH {}' below, or run your normal series-x.cmd / series-s.cmd launcher anytime.",
@@ -2930,6 +3013,45 @@ fn verify_payload<'a>(bytes: &'a [u8], expected_len: usize, label: &str) -> Resu
         ));
     }
     Ok(bytes)
+}
+
+/// Returns `true` when `dll_path` exists as a regular file and its contents exactly match the
+/// embedded `dxgi.dll` payload compiled into this launcher (fast length check + streaming compare).
+pub fn is_embedded_m0_dll_current(dll_path: &Path) -> bool {
+    use std::io::Read;
+
+    if PAYLOAD_DXGI.len() != meta::DXGI_RAW_LEN {
+        return false;
+    }
+    let Ok(md) = std::fs::metadata(dll_path) else {
+        return false;
+    };
+    if !md.is_file() || md.len() != PAYLOAD_DXGI.len() as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(dll_path) else {
+        return false;
+    };
+    let mut buf = [0u8; 64 * 1024];
+    let mut offset = 0usize;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => return offset == PAYLOAD_DXGI.len(),
+            Ok(n) => {
+                let end = offset + n;
+                if end > PAYLOAD_DXGI.len() || buf[..n] != PAYLOAD_DXGI[offset..end] {
+                    return false;
+                }
+                offset = end;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn embedded_dxgi_bytes() -> &'static [u8] {
+    PAYLOAD_DXGI
 }
 
 /// Normalizes a user-supplied path (accepts either `Larp\`, `Larp\bin\`, or a GTA VI parent folder containing `Larp\`).
@@ -3753,9 +3875,14 @@ pub fn uninstall_m0(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, 
 // ============================================================================
 
 /// Accepts a valid Larp folder (`bin\larp.exe`), LMB folder (`larp-launcher.exe` / `lmb.toml`),
-/// VODKA folder (`vodka.exe`), or VIctory Bogdy folder (`victory-amd.exe`).
+/// VODKA folder (`vodka.exe`), Tequila folder (`tequila.exe`), Bogdy folder (`victory-amd.exe`),
+/// Suspect folder, Mandy folder, or Leila folder (`leila.exe`).
 pub fn normalize_port_dir_any(raw: &Path) -> Option<PathBuf> {
     normalize_lmb_dir(raw)
+        .or_else(|| normalize_tequila_dir(raw))
+        .or_else(|| normalize_suspect_dir(raw))
+        .or_else(|| normalize_mandy_dir(raw))
+        .or_else(|| normalize_leila_dir(raw))
         .or_else(|| normalize_larp_dir(raw))
         .or_else(|| normalize_vodka_dir(raw))
         .or_else(|| normalize_bogdy_dir(raw))
@@ -4447,44 +4574,48 @@ pub fn apply_preset_to_vodka(
         let _ = std::fs::remove_file(&nr_lock);
     }
     let f10_ini = data_dir.join("7952987A").join("settings.ini");
-    if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
-        || f10_ini.is_file()
-    {
-        if let Some(parent) = f10_ini.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    if !cfg.is_stock_clean() {
+        if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
+            || (preset != PresetChoice::KeepCurrent && f10_ini.is_file())
+        {
+            if let Some(parent) = f10_ini.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = injector::sync_vodka_settings_ini_at(&f10_ini, &cfg, hw) {
+                log.push(format!("Note: VODKA settings.ini sync skipped ({e})"));
+            } else {
+                log.push(format!(
+                    "Synced VODKA picture profile ({}) + Anti-Blur strips -> {}",
+                    cfg.f10_picture_target.name(),
+                    f10_ini.display()
+                ));
+            }
         }
-        if let Err(e) = injector::sync_vodka_settings_ini_at(&f10_ini, &cfg, hw) {
-            log.push(format!("Note: VODKA settings.ini sync skipped ({e})"));
-        } else {
-            log.push(format!(
-                "Synced VODKA picture profile ({}) + Anti-Blur strips -> {}",
-                cfg.f10_picture_target.name(),
-                f10_ini.display()
-            ));
-        }
-    }
 
-    // Safely sync existing tuning keys inside VODKA's launcher-config.json if present
-    if let Some(lcfg) = find_vodka_launcher_config(&vodka_dir) {
-        match patch_vodka_launcher_config_at(&lcfg, &cfg, hw) {
-            Ok(n) if n > 0 => log.push(format!(
-                "Updated {n} tuning knob(s) in {} (paths & theme untouched)",
-                lcfg.display()
-            )),
-            Ok(_) => log.push(format!(
-                "VODKA {} already aligned with preset",
-                lcfg.display()
-            )),
-            Err(e) => log.push(format!("Note: launcher-config.json sync skipped ({e})")),
+        // Safely sync existing tuning keys inside VODKA's launcher-config.json if present
+        if let Some(lcfg) = find_vodka_launcher_config(&vodka_dir) {
+            match patch_vodka_launcher_config_at(&lcfg, &cfg, hw) {
+                Ok(n) if n > 0 => log.push(format!(
+                    "Updated {n} tuning knob(s) in {} (paths & theme untouched)",
+                    lcfg.display()
+                )),
+                Ok(_) => log.push(format!(
+                    "VODKA {} already aligned with preset",
+                    lcfg.display()
+                )),
+                Err(e) => log.push(format!("Note: launcher-config.json sync skipped ({e})")),
+            }
         }
-    }
 
-    let opti_ini = vodka_exe_dir(&vodka_dir).join("OptiScaler.ini");
-    if opti_ini.is_file() {
-        match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
-            Ok(msg) => log.push(msg),
-            Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
+        let opti_ini = vodka_exe_dir(&vodka_dir).join("OptiScaler.ini");
+        if opti_ini.is_file() {
+            match injector::optimize_optiscaler_v10_ini_at(&opti_ini, &cfg, hw) {
+                Ok(msg) => log.push(msg),
+                Err(e) => log.push(format!("Note: OptiScaler.ini tune skipped ({e})")),
+            }
         }
+    } else {
+        log.push("Stock Clean (0 M0 Gfx): left VODKA settings.ini, launcher-config.json & OptiScaler.ini untouched.".into());
     }
     if cfg.ultra_rt_visuals {
         log.extend(ensure_or_warn_dlssnr_for_ultra_visuals(&vodka_dir, hw, false, true));
@@ -4495,8 +4626,8 @@ pub fn apply_preset_to_vodka(
                 .into(),
         );
     }
-    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
-        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low for clean RT shadows.".into());
+    if hw.needs_amd_rt_local_shadows_low() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 7000/9000 workaround: rt_local_shadows=low for clean RT shadows.".into());
     }
 
     log.push("READY! Click 'VODKA Launcher' or 'Direct Play' below to run VODKA with M0 Booster!".into());
@@ -4546,29 +4677,31 @@ pub fn vodka_direct_launch_env(
 ) -> Vec<(&'static str, String)> {
     let mut envs = Vec::new();
     envs.push(("NO_COLOR", "1".into()));
+    let m0_cfg = BoostConfig::load(&vodka_dir.join("M0ModMenu"), hw);
     let rt_val = json_extract_string_field(cfg_txt, "rt")
         .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "hardware".to_owned());
-    envs.push(("LARP_RT", rt_val));
-    let ultrawide_on = json_extract_bool_field(cfg_txt, "ultrawide").unwrap_or(false);
-    if ultrawide_on {
-        envs.push(("LARP_ULTRAWIDE", "1".into()));
-    }
-    let res = json_extract_string_field(cfg_txt, "resolution")
-        .and_then(|raw| {
-            let trimmed = raw.trim();
-            let (w_s, h_s) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))?;
-            let w = w_s.trim().parse::<u32>().ok()?;
-            let h = h_s.trim().parse::<u32>().ok()?;
-            (w >= 1280 && h >= 720).then(|| format!("{w}x{h}"))
-        })
-        .or_else(|| {
-            (!ultrawide_on && hw.display_w >= 1280 && hw.display_h >= 720)
-                .then(|| format!("{}x{}", hw.display_w, hw.display_h))
-        });
-    if let Some(r) = res {
-        envs.push(("LARP_RESOLUTION", r));
+        .filter(|s| !s.is_empty());
+    if !m0_cfg.is_stock_clean() {
+        envs.push(("LARP_RT", rt_val.unwrap_or_else(|| "hardware".to_owned())));
+        let ultrawide_on = json_extract_bool_field(cfg_txt, "ultrawide").unwrap_or(false);
+        if ultrawide_on {
+            envs.push(("LARP_ULTRAWIDE", "1".into()));
+        }
+        let res = json_extract_string_field(cfg_txt, "resolution")
+            .and_then(|raw| {
+                let trimmed = raw.trim();
+                let (w_s, h_s) = trimmed.split_once('x').or_else(|| trimmed.split_once('X'))?;
+                let w = w_s.trim().parse::<u32>().ok()?;
+                let h = h_s.trim().parse::<u32>().ok()?;
+                (w >= 1280 && h >= 720).then(|| format!("{w}x{h}"))
+            })
+            .or_else(|| {
+                (!ultrawide_on && hw.display_w >= 1280 && hw.display_h >= 720)
+                    .then(|| format!("{}x{}", hw.display_w, hw.display_h))
+            });
+        if let Some(r) = res {
+            envs.push(("LARP_RESOLUTION", r));
+        }
     }
     if let Some(dlss_dir) = [exe_dir.join("dlss"), vodka_dir.join("dlss"), exe_dir.to_path_buf()]
         .into_iter()
@@ -4606,11 +4739,13 @@ pub fn vodka_direct_launch_env(
             vodka_dir.join("mods").to_string_lossy().into_owned(),
         ));
     }
-    if let Some(rain_fix) = json_extract_bool_field(cfg_txt, "rainFix") {
-        envs.push(("LARP_RAIN_FIX", if rain_fix { "1" } else { "0" }.into()));
-    }
-    if json_extract_bool_field(cfg_txt, "noLetterbox") == Some(true) {
-        envs.push(("LARP_NO_LETTERBOX", "1".into()));
+    if !m0_cfg.is_stock_clean() {
+        if let Some(rain_fix) = json_extract_bool_field(cfg_txt, "rainFix") {
+            envs.push(("LARP_RAIN_FIX", if rain_fix { "1" } else { "0" }.into()));
+        }
+        if json_extract_bool_field(cfg_txt, "noLetterbox") == Some(true) {
+            envs.push(("LARP_NO_LETTERBOX", "1".into()));
+        }
     }
     if vodka_dir.join("bindings.ini").is_file() {
         envs.push((
@@ -4618,7 +4753,11 @@ pub fn vodka_direct_launch_env(
             vodka_dir.join("bindings.ini").to_string_lossy().into_owned(),
         ));
     }
-    let m0_cfg = BoostConfig::load(&vodka_dir.join("M0ModMenu"), hw);
+    if m0_cfg.is_stock_clean() {
+        // Strict 0-M0-Graphics-Intervention: keep ONLY host asset paths & bindings vars
+        // (zero M0 display, RT, resolution, Reflex, DLSS, MFG, or scheduler env overrides!).
+        return envs;
+    }
     if !m0_cfg.mod_menu_only && m0_cfg.inject_enabled {
         envs.push((
             "LARP_DISPLAY_MODE",
@@ -6064,6 +6203,9 @@ pub fn apply_preset_to_bogdy(
     }
     cfg.bogdy_streamline_shield = keep_shield;
     if is_v3_amd {
+        if cfg.upscaler_choice == m0_mod_menu::config::UpscalerChoiceMode::Dlss {
+            cfg.upscaler_choice = m0_mod_menu::config::UpscalerChoiceMode::Fsr;
+        }
         if cfg.frame_generator_choice == m0_mod_menu::config::FrameGeneratorChoiceMode::Dlss {
             cfg.frame_generator_choice = m0_mod_menu::config::FrameGeneratorChoiceMode::Fsr;
         }
@@ -6084,22 +6226,30 @@ pub fn apply_preset_to_bogdy(
         )
     })?;
 
+    let bogdy_flavor = if is_v3_amd { "AMD" } else { "NVIDIA" };
     let mut log = vec![format!(
-        "Applied VIctory Bogdy NVIDIA preset: {} -> {}",
+        "Applied VIctory Bogdy {bogdy_flavor} preset: {} -> {}",
         preset.name(),
         saved_path.display()
     )];
 
+    if preset == PresetChoice::StockClean {
+        // Strict 0-M0-Graphics-Intervention: leave Bogdy settings.ini, ENV_AMD.ps1, and OptiScaler.ini untouched!
+        log.push("Stock Clean (0 M0 Gfx): left Bogdy settings.ini, ENV_AMD.ps1 & OptiScaler.ini untouched.".into());
+        log.push("READY! Click '▶ Direct Play' below to launch with zero M0 graphics overrides.".into());
+        return Ok(log);
+    }
+
     let f10_ini = resolve_bogdy_data_dir().join("7952987A").join("settings.ini");
     if cfg.f10_picture_target != m0_mod_menu::config::F10PictureTarget::KeepUserCurrent
-        || f10_ini.is_file()
+        || (preset != PresetChoice::KeepCurrent && f10_ini.is_file())
     {
         if let Some(parent) = f10_ini.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         match injector::sync_bogdy_settings_ini_at(&f10_ini, &cfg, hw) {
             Ok(()) => log.push(format!(
-                "Synced VIctory Bogdy NVIDIA profile ({}) -> {}",
+                "Synced VIctory Bogdy {bogdy_flavor} profile ({}) -> {}",
                 cfg.f10_picture_target.name(),
                 f10_ini.display()
             )),
@@ -6139,8 +6289,8 @@ pub fn apply_preset_to_bogdy(
                 .into(),
         );
     }
-    if hw.is_amd_rx_9000() && !cfg.f10_picture_target.is_series_s() {
-        log.push("Applied RX 9000 (RDNA 4) workaround: rt_local_shadows=low + FSR FG proxy enabled.".into());
+    if hw.needs_amd_rt_local_shadows_low() && !cfg.f10_picture_target.is_series_s() {
+        log.push("Applied RX 7000/9000 workaround: rt_local_shadows=low + FSR FG proxy enabled.".into());
     }
     if bogdy_dir.join("scripts").join("ENV_AMD.ps1").is_file() {
         if let Ok(msg) = patch_bogdy_env_amd_nvidia(&bogdy_dir, hw, cfg.bogdy_streamline_shield) {
@@ -6693,11 +6843,47 @@ pub fn bogdy_nvidia_direct_launch_env(
 ) -> Vec<(&'static str, String)> {
     let is_v3_amd = is_bogdy_v3_amd_only(bogdy_dir);
     let m0_cfg = BoostConfig::load(&bogdy_dir.join("M0ModMenu"), hw);
+    let mut envs: Vec<(&'static str, String)> = Vec::new();
+    let mut upsert = |k: &'static str, v: String| {
+        if let Some(slot) = envs.iter_mut().find(|(ek, _)| *ek == k) {
+            slot.1 = v;
+        } else {
+            envs.push((k, v));
+        }
+    };
+    if m0_cfg.is_stock_clean() {
+        // Strict 0-M0-Graphics-Intervention: keep ONLY host runtime/asset paths and bindings.
+        upsert("NO_COLOR", "1".into());
+        if bogdy_dir.join("fsr").is_dir() {
+            upsert("BOGDY_FSR_PATH", bogdy_dir.join("fsr").to_string_lossy().into_owned());
+        }
+        if !is_v3_amd && bogdy_dir.join("dlss").is_dir() {
+            upsert("BOGDY_DLSS_PATH", bogdy_dir.join("dlss").to_string_lossy().into_owned());
+        }
+        if bogdy_dir.join("xess").is_dir() {
+            upsert("BOGDY_XESS_PATH", bogdy_dir.join("xess").to_string_lossy().into_owned());
+        }
+        if let Some((sp_mods, non_mp_count)) = stage_singleplayer_mods_dir(bogdy_dir) {
+            upsert("BOGDY_MODS_DIR", sp_mods.to_string_lossy().into_owned());
+            if non_mp_count == 0 {
+                upsert("BOGDY_NO_MODS", "1".into());
+            }
+        } else if bogdy_dir.join("mods").is_dir() {
+            upsert("BOGDY_MODS_DIR", bogdy_dir.join("mods").to_string_lossy().into_owned());
+        }
+        if bogdy_dir.join("bindings.ini").is_file() {
+            upsert(
+                "BOGDY_MNK_BINDINGS",
+                bogdy_dir.join("bindings.ini").to_string_lossy().into_owned(),
+            );
+        }
+        return envs;
+    }
     if !is_v3_amd && hw.is_nvidia && !m0_cfg.bogdy_streamline_shield {
         let _ = stage_bogdy_vodka_dlss_fg_runtime(bogdy_dir);
     }
     let base_plan = injector::build_switch_plan(&m0_cfg, hw);
-    let mut envs =
+    envs =
         injector::apply_bogdy_nvidia_switch_plan_adjustments_at(&base_plan, &m0_cfg, hw, bogdy_dir);
 
     let mut upsert = |k: &'static str, v: String| {
@@ -7383,8 +7569,6 @@ const LMB_V081_PS5_PRO_RAW: &[(&str, &str)] = &[
     ("subsurface_scatter_quality", "high"),
     ("tessellation", "high"),
     ("texture_quality", "high"),
-    ("volumetrics_quality", "high"),
-    ("water_quality", "high"),
     ("async_compute_enabled", "off"),
     ("damage_models_enabled", "on"),
     ("decal_quality", "high"),
@@ -7419,11 +7603,7 @@ const LMB_V081_PS5_PRO_RAW: &[(&str, &str)] = &[
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
-    ("reflection_quality", "high"),
     ("mirror_quality", "high"),
-    ("directional_shadow_quality", "high"),
-    ("local_shadow_quality", "medium"),
-    ("soft_shadows", "high"),
     ("directional_screen_space_shadow_quality", "2"),
 ];
 
@@ -7433,8 +7613,6 @@ const LMB_V081_HIGH_END_RAW: &[(&str, &str)] = &[
     ("subsurface_scatter_quality", "ultra"),
     ("tessellation", "ultra"),
     ("texture_quality", "ultra"),
-    ("volumetrics_quality", "ultra"),
-    ("water_quality", "high"),
     ("async_compute_enabled", "off"),
     ("damage_models_enabled", "on"),
     ("decal_quality", "ultra"),
@@ -7487,60 +7665,48 @@ const LMB_V081_HIGH_END_RAW: &[(&str, &str)] = &[
     ("rt_lod_light_shadows", "on"),
     ("rt_dynamic_shadows", "on"),
     ("global_illumination_quality", "high"),
-    ("reflection_quality", "ultra"),
     ("mirror_quality", "ultra"),
-    ("directional_shadow_quality", "ultra"),
-    ("local_shadow_quality", "ultra"),
-    ("soft_shadows", "ultra"),
     ("directional_screen_space_shadow_quality", "3"),
 ];
 
 /// Applies a preset to `<LMB>\M0ModMenu\M0Config.ini` and losslessly updates `<LMB>\lmb.toml`
 /// matching `larp-more-better v0.8.1` (never creates `options.ini`, preserves user paths & overrides).
+/// Primary quality keys (`directional_shadow_quality`, `local_shadow_quality`, `soft_shadows`,
+/// `reflection_quality`, `volumetrics_quality`, `water_quality`, `lod_scale`) live strictly in
+/// `[graphics]` so LMB's shared-layout parser never moves keys or drops `[raw_block]` duplicates.
+/// Shadow/GI/lighting tiers are kept at Xbox Series S retail (`"default"`) to eliminate
+/// sun-facing surface flickering observed when forcing below-retail `low` shadow/GI tiers.
 const LMB_V081_MAX_FPS_RAW: &[(&str, &str)] = &[
-    ("lighting_quality", "low"),
     ("particle_quality", "low"),
     ("subsurface_scatter_quality", "low"),
     ("tessellation", "low"),
     ("texture_quality", "medium"),
-    ("volumetrics_quality", "low"),
-    ("water_quality", "low"),
     ("decal_quality", "low"),
     ("deepsurface_quality", "low"),
     ("fur_display_quality", "low"),
     ("hair_gpu_memory_budget", "low"),
     ("hair_simulation_quality", "low"),
-    ("max_tex_upgrades_per_frame", "4"),
+    ("max_tex_upgrades_per_frame", "5"),
     ("texture_streaming_quality", "low"),
     ("ped_max_texture_quality", "medium"),
     ("ped_prop_max_texture_quality", "low"),
     ("pom_quality", "low"),
-    ("shadow_alpha_shadow_quality", "low"),
-    ("shadow_alpha_tinted_shadows", "off"),
-    ("shadow_grass_shadows", "low"),
-    ("shadow_long_shadows", "off"),
-    ("shadow_particle_shadows", "off"),
     ("vehicle_max_texture_quality", "medium"),
-    ("volumetrics_lighting_quality", "low"),
+    ("vehicle_hd_count", "0"),
+    ("vehicle_lod_bias", "0.5"),
+    ("grass_lod", "0.25"),
+    ("small_cull_threshold", "4"),
+    ("tree_quality", "low"),
+    ("imposter_quality", "low"),
     ("volumetrics_raymarch_resolution_unclamped", "off"),
-    ("water_lighting_quality", "low"),
     ("water_simulation_quality", "low"),
     ("water_surface_wave_sim_quality", "low"),
     ("water_tessellation_quality", "low"),
+    ("water_reflection_ssr", "off"),
     ("weapon_max_texture_quality", "low"),
     ("map_msaa", "off"),
-    ("vrs_enabled", "on"),
-    ("timecycle_quality", "low"),
-    ("bvh_quality", "low"),
-    ("rt_directional_shadows", "off"),
-    ("rt_lod_light_shadows", "off"),
-    ("rt_dynamic_shadows", "off"),
-    ("global_illumination_quality", "low"),
-    ("reflection_quality", "low"),
+    ("vrs_enabled", "off"),
     ("mirror_quality", "low"),
-    ("directional_shadow_quality", "low"),
-    ("local_shadow_quality", "low"),
-    ("soft_shadows", "low"),
     ("directional_screen_space_shadow_quality", "0"),
 ];
 
@@ -7601,10 +7767,72 @@ pub fn apply_preset_to_lmb(
         .save(&m0_dir)
         .map_err(|e| format!("Failed to save {}: {e}", m0_dir.join("M0Config.ini").display()))?;
 
+    if preset == PresetChoice::KeepCurrent {
+        return Ok(vec![
+            format!("Kept current LMB preset -> {}", saved_cfg.display()),
+            "Preserved existing lmb.toml & [overrides] untouched.".into(),
+        ]);
+    }
+
     let toml_path = lmb_dir.join("lmb.toml");
     let existing = std::fs::read_to_string(&toml_path).unwrap_or_default();
 
+    if preset == PresetChoice::StockClean {
+        // Strict 0-M0-Graphics-Intervention on LMB: remove M0's [raw_block] overrides and reset
+        // meta/graphics to neutral stock values without deleting user paths or [overrides].
+        let base_toml = strip_lmb_toml_section(&existing, "raw_block");
+        let stock_updates: Vec<(&str, &str, String)> = vec![
+            ("meta", "console", "\"series-x\"".into()),
+            ("meta", "profile", "\"series_x\"".into()),
+            ("graphics", "upscaler_mode", "\"default\"".into()),
+            ("graphics", "dlss_preset", "\"default\"".into()),
+            ("graphics", "ray_reconstruction", "false".into()),
+            ("graphics", "rr_mode", "\"default\"".into()),
+            ("graphics", "rr_raw", "false".into()),
+            ("graphics", "rr_rt_blend", "\"off\"".into()),
+            ("graphics", "rt_ultra", "\"off\"".into()),
+            ("graphics", "rt_gi_ultra", "false".into()),
+            ("graphics", "fg_multiplier", "\"off\"".into()),
+            ("graphics", "latency_mode", "\"off\"".into()),
+            ("graphics", "low_memory", "\"auto\"".into()),
+            ("graphics", "vram_limit", "\"off\"".into()),
+            ("graphics", "stream_budget", "0".into()),
+            ("graphics", "directional_shadow_quality", "\"default\"".into()),
+            ("graphics", "local_shadow_quality", "\"default\"".into()),
+            ("graphics", "soft_shadows", "\"default\"".into()),
+            ("graphics", "reflection_quality", "\"default\"".into()),
+            ("graphics", "volumetrics_quality", "\"default\"".into()),
+            ("graphics", "water_quality", "\"default\"".into()),
+            ("graphics", "view_distance", "1.0".into()),
+            ("graphics", "lod_scale", "\"default\"".into()),
+        ];
+        let mut updates = stock_updates;
+        if read_lmb_toml_val(&base_toml, "meta", "launcher_preset").is_some() {
+            updates.push(("meta", "launcher_preset", "\"series_x\"".into()));
+        }
+        let updated = upsert_lmb_toml_entries(&base_toml, &updates);
+        m0_mod_menu::config::atomic_write_text(&toml_path, &updated)
+            .map_err(|e| format!("Failed to write {}: {e}", toml_path.display()))?;
+        return Ok(vec![
+            format!("Reset to Stock Clean (0 M0 Gfx) -> {}", saved_cfg.display()),
+            "Stripped [raw_block] overrides & reset lmb.toml graphics to defaults (paths & [overrides] preserved).".into(),
+        ]);
+    }
+
     let upscaler = if hw.is_nvidia { "\"dlss\"" } else { "\"fsr\"" };
+    let max_fps_mode = if hw.display_res_tier() >= 2160 {
+        "ultra performance"
+    } else {
+        "performance"
+    };
+    let is_rtx50 = hw.supports_dlss_mfg() || hw.gpu_name.to_ascii_lowercase().contains("rtx 50");
+    let max_fps_fg = if hw.is_low_refresh_panel() {
+        "off"
+    } else if is_rtx50 && hw.display_hz >= 144 && hw.vram_mb >= 10_000 {
+        "3x"
+    } else {
+        "2x"
+    };
     let (profile, console, mode, rr, rr_raw, rt_ultra, fg_mult, latency, low_mem, vram_lim, stream_bud, raw_table): (
         &str, &str, &str, bool, bool, &str, &str, &str, &str, &str, i64, &[(&str, &str)],
     ) = match preset {
@@ -7650,7 +7878,7 @@ pub fn apply_preset_to_lmb(
             0,
             LMB_V081_HIGH_END_RAW,
         ),
-        PresetChoice::SmartBalanced | PresetChoice::SeriesXBalanced => {
+        PresetChoice::SmartBalanced => {
             if hw.vram_mb >= 11_500 {
                 (
                     "ps5_pro",
@@ -7683,15 +7911,57 @@ pub fn apply_preset_to_lmb(
                 )
             }
         }
-        PresetChoice::MaxFpsSeriesS | PresetChoice::MaxRtSeriesS2k | PresetChoice::MaxRtSeriesS4k => (
-            "series_s",
-            "series-s",
-            "performance",
+        PresetChoice::SeriesXBalanced => (
+            "series_x",
+            "series-x",
+            "balanced",
             false,
             false,
             "off",
             "2x",
-            if hw.is_nvidia { "reflex" } else { "off" },
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            &[],
+        ),
+        PresetChoice::MaxRtSeriesS2k => (
+            "series_s",
+            "series-s",
+            "quality",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "2x",
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_PS5_PRO_RAW,
+        ),
+        PresetChoice::MaxRtSeriesS4k => (
+            "series_s",
+            "series-s",
+            "balanced",
+            hw.is_nvidia,
+            hw.is_nvidia,
+            "crisp",
+            "3x",
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
+            "auto",
+            "off",
+            0,
+            LMB_V081_PS5_PRO_RAW,
+        ),
+        PresetChoice::MaxFpsSeriesS => (
+            "series_s",
+            "series-s",
+            max_fps_mode,
+            false,
+            false,
+            "off",
+            max_fps_fg,
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
             "auto",
             "off",
             0,
@@ -7700,12 +7970,12 @@ pub fn apply_preset_to_lmb(
         PresetChoice::LowVramSafe => (
             "low_spec_8gb",
             "series-s",
-            "performance",
+            max_fps_mode,
             false,
             false,
             "off",
             "2x",
-            if hw.is_nvidia { "reflex" } else { "off" },
+            if hw.is_nvidia { "reflex_boost" } else { "off" },
             "on",
             "85",
             3600,
@@ -7741,21 +8011,58 @@ pub fn apply_preset_to_lmb(
         ),
     };
 
+    let (dir_sh, loc_sh, soft_sh, refl_q, vol_q, water_q, hair_tile_sh, view_dist, lod_sc, dlss_pre): (
+        &str, &str, &str, &str, &str, &str, bool, &str, &str, &str,
+    ) = match preset {
+        // Keep Xbox Series S retail shadow/GI/volumetrics/water floor ("default") so sun-facing
+        // surfaces never flicker, while aggressively slashing CPU draw calls via view_distance + lod_scale.
+        PresetChoice::MaxFpsSeriesS | PresetChoice::LowVramSafe => (
+            "default", "default", "default", "default", "default", "default", true, "0.65", "0.5", "k",
+        ),
+        PresetChoice::SeriesXBalanced => (
+            "medium", "medium", "medium", "medium", "medium", "medium", true, "1.0", "default", "default",
+        ),
+        PresetChoice::SmartBalanced if hw.vram_mb < 11_500 => (
+            "medium", "medium", "medium", "medium", "medium", "medium", true, "1.0", "default", "default",
+        ),
+        PresetChoice::Ps5ProQuality
+        | PresetChoice::SmartBalanced
+        | PresetChoice::MaxRtSeriesS2k
+        | PresetChoice::MaxRtSeriesS4k
+        | PresetChoice::Dlss5Neural => (
+            "high", "medium", "high", "high", "high", "high", true, "1.0", "default", "default",
+        ),
+        PresetChoice::MaxVisualsRt | PresetChoice::MaxRtSeriesX2k | PresetChoice::MaxRtSeriesX4k => (
+            "ultra", "ultra", "ultra", "ultra", "ultra", "high", true, "1.0", "default", "default",
+        ),
+        PresetChoice::StockClean | PresetChoice::KeepCurrent => (
+            "default", "default", "default", "default", "default", "default", true, "1.0", "default", "default",
+        ),
+    };
+
     let mut updates: Vec<(&str, &str, String)> = vec![
         ("meta", "schema_version", "1".into()),
         ("meta", "console", format!("\"{console}\"")),
         ("meta", "profile", format!("\"{profile}\"")),
         ("graphics", "upscaler", upscaler.into()),
         ("graphics", "upscaler_mode", format!("\"{mode}\"")),
-        ("graphics", "dlss_preset", "\"default\"".into()),
+        ("graphics", "dlss_preset", format!("\"{dlss_pre}\"")),
         ("graphics", "ray_reconstruction", rr.to_string()),
         ("graphics", "rr_mode", "\"default\"".into()),
         ("graphics", "rr_raw", rr_raw.to_string()),
         ("graphics", "rr_rt_blend", "\"off\"".into()),
         ("graphics", "rt_ultra", format!("\"{rt_ultra}\"")),
         ("graphics", "rt_gi_ultra", "false".into()),
+        ("graphics", "directional_shadow_quality", format!("\"{dir_sh}\"")),
+        ("graphics", "local_shadow_quality", format!("\"{loc_sh}\"")),
+        ("graphics", "soft_shadows", format!("\"{soft_sh}\"")),
+        ("graphics", "reflection_quality", format!("\"{refl_q}\"")),
+        ("graphics", "volumetrics_quality", format!("\"{vol_q}\"")),
+        ("graphics", "water_quality", format!("\"{water_q}\"")),
         ("graphics", "tree_tessellation", "false".into()),
-        ("graphics", "hair_tile_shadows", "true".into()),
+        ("graphics", "hair_tile_shadows", hair_tile_sh.to_string()),
+        ("graphics", "view_distance", view_dist.into()),
+        ("graphics", "lod_scale", format!("\"{lod_sc}\"")),
         ("graphics", "aniso_16", "true".into()),
         ("graphics", "weather_fix", "true".into()),
         ("graphics", "rain_fix", "true".into()),
@@ -8082,7 +8389,19 @@ pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, Str
     remove_zone_identifier(&larp_exe);
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let logs_dir = lmb_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("m0-direct-play.log");
+    let (stdout_io, stderr_io, logged_to_file) = match std::fs::File::create(&log_path) {
+        Ok(out_f) => match out_f.try_clone() {
+            Ok(err_f) => (Stdio::from(out_f), Stdio::from(err_f), true),
+            Err(_) => (Stdio::from(out_f), Stdio::null(), true),
+        },
+        Err(_) => (Stdio::null(), Stdio::null(), false),
+    };
 
     let mut cmd = std::process::Command::new(&larp_exe);
     cmd.arg("run")
@@ -8093,24 +8412,32 @@ pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, Str
         .arg("--console")
         .arg(console)
         .current_dir(&lmb_dir)
-        .env("LARP_GAME_DIR", &game_dir)
+        .stdin(Stdio::null())
+        .stdout(stdout_io)
+        .stderr(stderr_io)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    // Scrub inherited LARP_*/BOGDY_*/DARNER_* env vars so stale launcher state never corrupts LMB.
+    scrub_larp_env(&mut cmd);
+    cmd.env("LARP_GAME_DIR", &game_dir)
         .env("LARP_DATA_DIR", &data_dir)
         .env("LARP_CACHE_DIR", &cache_dir)
-        .env("LARP_CONFIG", &toml_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NEW_PROCESS_GROUP);
+        .env("LARP_CONFIG", &toml_path);
 
     cmd.spawn()
         .map_err(|e| format!("Failed to launch {}: {e}", larp_exe.display()))?;
-    Ok(format!(
-        "Launched larp-more-better Direct Play ({}, {console})!",
-        larp_exe
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-    ))
+    let exe_name = larp_exe
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    if logged_to_file {
+        Ok(format!(
+            "Launched larp-more-better Direct Play ({exe_name}, {console}) — log: logs\\m0-direct-play.log!"
+        ))
+    } else {
+        Ok(format!(
+            "Launched larp-more-better Direct Play ({exe_name}, {console})!"
+        ))
+    }
 }
 
 #[cfg(not(windows))]
@@ -9711,6 +10038,608 @@ pub fn inject_standalone_m0(
         ));
     }
     Ok(log)
+}
+
+// ============================================================================
+// Tequila, Suspect, Mandy & Leila Port Detection & M0 Install/Uninstall Helpers
+// ============================================================================
+
+fn clean_dir_input(raw: &Path) -> Option<PathBuf> {
+    let trimmed = raw
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .trim_end_matches(['\\', '/'])
+        .to_owned();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(trimmed))
+}
+
+fn auto_detect_named_port<F>(
+    folder_names: &[&str],
+    local_app_names: &[&str],
+    normalize: F,
+) -> Option<PathBuf>
+where
+    F: Fn(&Path) -> Option<PathBuf>,
+{
+    let mut cands = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        cands.push(dir.to_path_buf());
+        if let Some(p1) = dir.parent() {
+            cands.push(p1.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        cands.push(cwd.clone());
+        for name in folder_names {
+            cands.push(cwd.join(name));
+        }
+    }
+    for name in folder_names {
+        cands.push(PathBuf::from(r"D:\GTA VI v1.0.2.1").join(name));
+        cands.push(PathBuf::from(r"D:\GTA VI").join(name));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let la = PathBuf::from(local);
+        for name in local_app_names {
+            cands.push(la.join(name));
+        }
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let up = PathBuf::from(profile);
+        for name in folder_names {
+            cands.push(up.join("Desktop").join(name));
+            cands.push(up.join("Downloads").join(name));
+        }
+    }
+    for c in cands {
+        if let Some(found) = normalize(&c) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn install_m0_mods_only_port(
+    port_dir: &Path,
+    port_label: &str,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+    preserve_mod_menu_only: bool,
+) -> Result<Vec<String>, String> {
+    let mods_dir = port_dir.join("mods");
+    let m0_dir = port_dir.join("M0ModMenu");
+    let trainer_dir = m0_dir.join("trainer");
+    let dxgi_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
+    let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
+    let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
+
+    std::fs::create_dir_all(&mods_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", mods_dir.display()))?;
+    std::fs::create_dir_all(&trainer_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", trainer_dir.display()))?;
+
+    let dll_dst = mods_dir.join("M0ModMenu.dll");
+    write_file_replacing_locked(&dll_dst, &dxgi_bytes, "mods\\M0ModMenu.dll")
+        .map_err(|e| format!("{e} (close {port_label} before installing)"))?;
+    write_file_replacing_locked(&trainer_dir.join("rvas.json"), &rvas_bytes, "rvas.json")?;
+    write_file_replacing_locked(&trainer_dir.join("names.json"), &names_bytes, "names.json")?;
+
+    if preserve_mod_menu_only {
+        hk.mod_menu_only = true;
+    }
+    let mut cfg = if m0_dir.join("M0Config.ini").is_file() {
+        BoostConfig::load(&m0_dir, hw)
+    } else {
+        BoostConfig::for_hardware(hw)
+    };
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.open_pad = hk.open_pad;
+    cfg.trainer_pad = hk.trainer_pad;
+    cfg.waypoint_pad = hk.waypoint_pad;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = hk.mod_menu_only;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_cfg = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed saving M0Config.ini: {e}"))?;
+
+    Ok(vec![
+        format!("Installed {port_label} M0 Mod Menu -> {}", dll_dst.display()),
+        format!("Deployed trainer RVAs & names -> {}", trainer_dir.display()),
+        format!("Saved config -> {}", saved_cfg.display()),
+    ])
+}
+
+/// Normalizes a Tequila install folder (`tequila.exe`, `tequila-portable.txt`, or `native\tequila-native.exe`).
+pub fn normalize_tequila_dir(raw: &Path) -> Option<PathBuf> {
+    let p = clean_dir_input(raw)?;
+    if injector::is_tequila_root(&p) {
+        return Some(p);
+    }
+    for sub in ["Tequila", "tequila", "tequila-n", "tequila-win64"] {
+        let c = p.join(sub);
+        if injector::is_tequila_root(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn auto_detect_tequila_dir() -> Option<PathBuf> {
+    auto_detect_named_port(
+        &["Tequila", "tequila-win64"],
+        &["tequila-n", "Tequila"],
+        normalize_tequila_dir,
+    )
+}
+
+pub fn is_m0_installed_tequila(dir: &Path) -> bool {
+    is_m0_proxy_dll(&dir.join("dxgi.dll")) || dir.join("mods").join("M0ModMenu.dll").is_file()
+}
+
+pub fn install_m0_tequila(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let teq_dir = normalize_tequila_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find tequila.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    if is_tequila_running() || is_larp_running() {
+        return Err("Tequila / game process is running! Close the game first.".into());
+    }
+    // Tequila loads mods\*.dll natively and avoids clobbering any custom dxgi.dll / OptiScaler hook.
+    let mut log = install_m0_mods_only_port(&teq_dir, "Tequila", hw, hk, false)?;
+    log.push("Tequila ready: zero options.ini writes (uses LARP_* + data\\7952987A\\settings.ini).".into());
+    Ok(log)
+}
+
+pub fn apply_preset_to_tequila(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let teq_dir = normalize_tequila_dir(raw_path)
+        .ok_or_else(|| format!("Invalid Tequila folder: {}", raw_path.display()))?;
+    let m0_dir = teq_dir.join("M0ModMenu");
+    std::fs::create_dir_all(&m0_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", m0_dir.display()))?;
+    let mut cfg = if m0_dir.join("M0Config.ini").is_file() {
+        BoostConfig::load(&m0_dir, hw)
+    } else {
+        BoostConfig::for_hardware(hw)
+    };
+    cfg.language = hk.language;
+    if preset == PresetChoice::StockClean {
+        cfg.apply_preset(SmartPreset::StockClean, hw);
+        cfg.save(&m0_dir)
+            .map_err(|e| format!("Failed saving M0Config.ini: {e}"))?;
+        return Ok(vec!["Tequila set to Stock Clean (0 M0 graphics intervention).".into()]);
+    }
+    if preset != PresetChoice::KeepCurrent {
+        let sp = match preset {
+            PresetChoice::MaxFpsSeriesS | PresetChoice::LowVramSafe => SmartPreset::MaxFpsSeriesS,
+            PresetChoice::SeriesXBalanced => SmartPreset::SeriesXBalanced,
+            PresetChoice::SmartBalanced => SmartPreset::SmartBalanced,
+            PresetChoice::Ps5ProQuality => SmartPreset::Ps5ProQuality,
+            PresetChoice::MaxVisualsRt
+            | PresetChoice::MaxRtSeriesX2k
+            | PresetChoice::MaxRtSeriesS2k
+            | PresetChoice::MaxRtSeriesX4k
+            | PresetChoice::MaxRtSeriesS4k
+            | PresetChoice::Dlss5Neural => SmartPreset::MaxVisualsRt,
+            PresetChoice::KeepCurrent | PresetChoice::StockClean => SmartPreset::SmartBalanced,
+        };
+        cfg.apply_preset(sp, hw);
+    }
+    cfg.sanitize_guardrails();
+    cfg.save(&m0_dir)
+        .map_err(|e| format!("Failed saving M0Config.ini: {e}"))?;
+    let settings_ini = teq_dir.join("data").join("7952987A").join("settings.ini");
+    let mut log = vec![format!(
+        "Saved Tequila preset {:?} -> {}",
+        preset,
+        m0_dir.join("M0Config.ini").display()
+    )];
+    if settings_ini.is_file() {
+        injector::sync_f10_settings_ini_at(&settings_ini, &cfg, hw)?;
+        log.push(format!("Synced Tequila settings -> {}", settings_ini.display()));
+    }
+    Ok(log)
+}
+
+pub fn uninstall_m0_tequila(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let teq_dir = normalize_tequila_dir(raw_path)
+        .ok_or_else(|| format!("Invalid Tequila folder: {}", raw_path.display()))?;
+    uninstall_m0_common(&teq_dir, &teq_dir, false, purge_config)
+}
+
+/// Checks whether a directory looks like a Suspect install (`classic\suspect-classic.exe` or `native\suspect-native*.exe`).
+pub fn is_suspect_root(root: &Path) -> bool {
+    if root.join("classic").join("suspect-classic.exe").is_file()
+        || root.join("native").join("suspect-native.exe").is_file()
+        || root.join("suspect-classic.exe").is_file()
+        || root.join("suspect-native.exe").is_file()
+    {
+        return true;
+    }
+    let native = root.join("native");
+    if let Ok(rd) = std::fs::read_dir(&native) {
+        for entry in rd.flatten().take(32) {
+            if let Some(n) = entry.path().file_name().and_then(|s| s.to_str())
+                && injector::is_suspect_exe_name(n)
+                && n.to_ascii_lowercase().ends_with(".exe")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn normalize_suspect_dir(raw: &Path) -> Option<PathBuf> {
+    let p = clean_dir_input(raw)?;
+    if is_suspect_root(&p) {
+        return Some(p);
+    }
+    for sub in ["Suspect", "suspect", "VIctory-Suspect"] {
+        let c = p.join(sub);
+        if is_suspect_root(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn auto_detect_suspect_dir() -> Option<PathBuf> {
+    auto_detect_named_port(
+        &["Suspect", "VIctory-Suspect"],
+        &["Suspect"],
+        normalize_suspect_dir,
+    )
+}
+
+pub fn is_m0_installed_suspect(dir: &Path) -> bool {
+    dir.join("mods").join("M0ModMenu.dll").is_file()
+        || is_m0_proxy_dll(&dir.join("dxgi.dll"))
+        || is_m0_proxy_dll(&dir.join("classic").join("dxgi.dll"))
+        || is_m0_proxy_dll(&dir.join("native").join("dxgi.dll"))
+}
+
+pub fn install_m0_suspect(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let dir = normalize_suspect_dir(raw_path)
+        .ok_or_else(|| format!("Could not find Suspect install inside:\r\n{}", raw_path.display()))?;
+    install_m0_mods_only_port(&dir, "Suspect", hw, hk, false)
+}
+
+pub fn uninstall_m0_suspect(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let dir = normalize_suspect_dir(raw_path)
+        .ok_or_else(|| format!("Invalid Suspect folder: {}", raw_path.display()))?;
+    uninstall_m0_common(&dir, &dir, false, purge_config)
+}
+
+/// Checks whether a directory looks like a Mandy install (`Mandy.exe` / `mandy.exe`).
+pub fn is_mandy_root(root: &Path) -> bool {
+    root.join("Mandy.exe").is_file() || root.join("mandy.exe").is_file()
+}
+
+pub fn normalize_mandy_dir(raw: &Path) -> Option<PathBuf> {
+    let p = clean_dir_input(raw)?;
+    if is_mandy_root(&p) {
+        return Some(p);
+    }
+    for sub in ["Mandy", "mandy", "mandy-win64"] {
+        let c = p.join(sub);
+        if is_mandy_root(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn auto_detect_mandy_dir() -> Option<PathBuf> {
+    auto_detect_named_port(&["Mandy", "mandy-win64"], &["Mandy", "mandy"], normalize_mandy_dir)
+}
+
+pub fn is_m0_installed_mandy(dir: &Path) -> bool {
+    dir.join("mods").join("M0ModMenu.dll").is_file() || is_m0_proxy_dll(&dir.join("dxgi.dll"))
+}
+
+pub fn install_m0_mandy(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let dir = normalize_mandy_dir(raw_path)
+        .ok_or_else(|| format!("Could not find Mandy.exe inside:\r\n{}", raw_path.display()))?;
+    install_m0_mods_only_port(&dir, "Mandy", hw, hk, false)
+}
+
+pub fn uninstall_m0_mandy(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let dir = normalize_mandy_dir(raw_path)
+        .ok_or_else(|| format!("Invalid Mandy folder: {}", raw_path.display()))?;
+    uninstall_m0_common(&dir, &dir, false, purge_config)
+}
+
+/// Normalizes a Leila portable install folder (`leila.exe` or `Leila.V*.exe`).
+pub fn normalize_leila_dir(raw: &Path) -> Option<PathBuf> {
+    let p = clean_dir_input(raw)?;
+    if injector::is_leila_root(&p) {
+        return Some(p);
+    }
+    for sub in ["Leila", "leila"] {
+        let c = p.join(sub);
+        if injector::is_leila_root(&c) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+pub fn auto_detect_leila_dir() -> Option<PathBuf> {
+    auto_detect_named_port(&["Leila", "leila"], &["Leila", "leila"], normalize_leila_dir)
+}
+
+pub fn is_m0_installed_leila(dir: &Path) -> bool {
+    dir.join("mods").join("M0ModMenu.dll").is_file()
+}
+
+pub fn install_m0_leila(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let dir = normalize_leila_dir(raw_path)
+        .ok_or_else(|| format!("Could not find leila.exe inside:\r\n{}", raw_path.display()))?;
+    // Leila auto-loads mods\ and uses LEILA_* env vars, so keep M0 strictly in F4 Trainer-only mode.
+    let mut log = install_m0_mods_only_port(&dir, "Leila", hw, hk, true)?;
+    log.push("Leila isolation ON: mod_menu_only=1 (zero LARP_* env leakage into leila.exe).".into());
+    Ok(log)
+}
+
+pub fn uninstall_m0_leila(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let dir = normalize_leila_dir(raw_path)
+        .ok_or_else(|| format!("Invalid Leila folder: {}", raw_path.display()))?;
+    uninstall_m0_common(&dir, &dir, false, purge_config)
+}
+
+pub fn is_tequila_running() -> bool {
+    find_running_process(&["tequila.exe", "tequila-native.exe", "game_scarlett_master.exe"])
+        .is_some()
+}
+
+pub fn is_suspect_running() -> bool {
+    find_running_process(&["suspect-classic.exe", "suspect-native.exe", "game_scarlett_master.exe"])
+        .is_some()
+}
+
+pub fn is_mandy_running() -> bool {
+    find_running_process(&["Mandy.exe", "mandy.exe", "game_scarlett_master.exe"]).is_some()
+}
+
+pub fn is_leila_running() -> bool {
+    find_running_process(&["leila.exe", "game_scarlett_master.exe"]).is_some()
+}
+
+fn find_tequila_game_dir(teq_dir: &Path, cfg_txt: &str) -> Option<PathBuf> {
+    json_extract_string_field(cfg_txt, "gameDir")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.join("game_scarlett_master.exe").is_file())
+        .or_else(|| {
+            teq_dir
+                .parent()
+                .filter(|p| p.join("game_scarlett_master.exe").is_file())
+                .map(Path::to_path_buf)
+        })
+        .or_else(|| {
+            teq_dir
+                .join("game_scarlett_master.exe")
+                .is_file()
+                .then(|| teq_dir.to_path_buf())
+        })
+}
+
+fn find_leila_exe(dir: &Path) -> Option<PathBuf> {
+    let primary = dir.join("leila.exe");
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten().take(48) {
+        let p = entry.path();
+        if p.is_file()
+            && let Some(n) = p.file_name().and_then(|s| s.to_str())
+            && injector::is_leila_exe_name(n)
+            && n.to_ascii_lowercase().ends_with(".exe")
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Launches Tequila cleanly as a **single** process (`tequila.exe run ... --execute`),
+/// falling back to `tequila-launcher.exe` ONLY if `game_scarlett_master.exe` cannot be located.
+#[cfg(windows)]
+pub fn launch_tequila_game(raw_path: &Path, series_s: bool) -> Result<String, String> {
+    let teq_dir = normalize_tequila_dir(raw_path)
+        .ok_or_else(|| format!("Select a valid Tequila folder first ({}).", raw_path.display()))?;
+    if is_tequila_running() || is_larp_running() {
+        return Err("Tequila / game process is already running! Close it first.".into());
+    }
+    let teq_exe = teq_dir.join("tequila.exe");
+    let cfg_txt = std::fs::read_to_string(teq_dir.join("launcher-config.json")).unwrap_or_default();
+    let Some(game_dir) = find_tequila_game_dir(&teq_dir, &cfg_txt) else {
+        let launcher = teq_dir.join("tequila-launcher.exe");
+        if launcher.is_file() {
+            remove_zone_identifier(&launcher);
+            launch_local_executable(&launcher)?;
+            return Ok(format!("Opened Tequila Launcher ({}).", launcher.display()));
+        }
+        return Err("Could not locate game_scarlett_master.exe for Tequila (set gameDir in launcher-config.json).".into());
+    };
+    if !teq_exe.is_file() {
+        return Err(format!("tequila.exe not found inside {}.", teq_dir.display()));
+    }
+    let data_dir = json_extract_string_field(&cfg_txt, "dataDir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| teq_dir.join("data"));
+    let cache_dir = json_extract_string_field(&cfg_txt, "cacheDir")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| teq_dir.join("cache"));
+    let shader_replace = json_extract_string_field(&cfg_txt, "shaderReplace")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| teq_dir.join("shader-replace"));
+    let console = if series_s { "series-s" } else { "series-x" };
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let logs_dir = teq_dir.join("logs");
+    let _ = std::fs::create_dir_all(&logs_dir);
+    let (stdout_io, stderr_io) = match std::fs::File::create(logs_dir.join("m0-direct-play.log")) {
+        Ok(out_f) => match out_f.try_clone() {
+            Ok(err_f) => (Stdio::from(out_f), Stdio::from(err_f)),
+            Err(_) => (Stdio::from(out_f), Stdio::null()),
+        },
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+
+    remove_zone_identifier(&teq_exe);
+    let mut cmd = std::process::Command::new(&teq_exe);
+    cmd.arg("run")
+        .arg(game_dir.join("game_scarlett_master.exe"))
+        .arg("--execute")
+        .arg("--console")
+        .arg(console)
+        .current_dir(&teq_dir)
+        .stdin(Stdio::null())
+        .stdout(stdout_io)
+        .stderr(stderr_io)
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    scrub_larp_env(&mut cmd);
+    cmd.env("LARP_GAME_DIR", &game_dir)
+        .env("LARP_DATA_DIR", &data_dir)
+        .env("LARP_CACHE_DIR", &cache_dir);
+    if shader_replace.is_dir() {
+        cmd.env("LARP_SHADER_REPLACE", &shader_replace);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", teq_exe.display()))?;
+    Ok(format!("Launched Tequila Direct Play ({console}) — log: logs\\m0-direct-play.log!"))
+}
+
+#[cfg(not(windows))]
+pub fn launch_tequila_game(_raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    Err("Tequila launch is supported on Windows only.".into())
+}
+
+/// Launches Suspect cleanly (single process: official launcher or direct engine exe).
+#[cfg(windows)]
+pub fn launch_suspect_game(raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    let dir = normalize_suspect_dir(raw_path)
+        .ok_or_else(|| format!("Select a valid Suspect folder first ({}).", raw_path.display()))?;
+    if is_suspect_running() {
+        return Err("Suspect / game process is already running! Close it first.".into());
+    }
+    let exe = [
+        dir.join("Suspect-Launcher.exe"),
+        dir.join("VIctory-Suspect-Launcher.exe"),
+        dir.join("native").join("suspect-native.exe"),
+        dir.join("classic").join("suspect-classic.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| format!("No Suspect executable found inside {}.", dir.display()))?;
+    remove_zone_identifier(&exe);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    scrub_larp_env(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", exe.display()))?;
+    Ok(format!("Launched Suspect ({})!", exe.display()))
+}
+
+#[cfg(not(windows))]
+pub fn launch_suspect_game(_raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    Err("Suspect launch is supported on Windows only.".into())
+}
+
+/// Launches Mandy cleanly (single process with scrubbed `LARP_*` env).
+#[cfg(windows)]
+pub fn launch_mandy_game(raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    let dir = normalize_mandy_dir(raw_path)
+        .ok_or_else(|| format!("Select a valid Mandy folder first ({}).", raw_path.display()))?;
+    if is_mandy_running() {
+        return Err("Mandy / game process is already running! Close it first.".into());
+    }
+    let exe = [dir.join("Mandy.exe"), dir.join("mandy.exe")]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| format!("Mandy.exe not found inside {}.", dir.display()))?;
+    remove_zone_identifier(&exe);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    scrub_larp_env(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", exe.display()))?;
+    Ok(format!("Launched Mandy ({})!", exe.display()))
+}
+
+#[cfg(not(windows))]
+pub fn launch_mandy_game(_raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    Err("Mandy launch is supported on Windows only.".into())
+}
+
+/// Launches Leila cleanly (single portable process with scrubbed `LARP_*` env so `LEILA_*` stays isolated).
+#[cfg(windows)]
+pub fn launch_leila_game(raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    let dir = normalize_leila_dir(raw_path)
+        .ok_or_else(|| format!("Select a valid Leila folder first ({}).", raw_path.display()))?;
+    if is_leila_running() {
+        return Err("Leila / game process is already running! Close it first.".into());
+    }
+    let exe = find_leila_exe(&dir)
+        .ok_or_else(|| format!("leila.exe not found inside {}.", dir.display()))?;
+    remove_zone_identifier(&exe);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.current_dir(&dir);
+    scrub_larp_env(&mut cmd);
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", exe.display()))?;
+    Ok(format!("Launched Leila ({}, isolated LEILA_* env)!", exe.display()))
+}
+
+#[cfg(not(windows))]
+pub fn launch_leila_game(_raw_path: &Path, _series_s: bool) -> Result<String, String> {
+    Err("Leila launch is supported on Windows only.".into())
 }
 
 #[cfg(test)]
@@ -11575,7 +12504,7 @@ mod tests {
         std::fs::write(dir.join("bin").join("larp.exe"), b"stub").unwrap();
         std::fs::write(
             dir.join("lmb.toml"),
-            "[meta]\nschema_version = 1\ngame_dir = 'D:\\Games\\GTA6'\ncache_dir = 'D:\\Cache\\v08'\nprofile = \"series_x\"\n\n[overrides]\nLARP_D16_BIAS = \"1\"\n",
+            "[meta]\nschema_version = 1\ngame_dir = 'D:\\Games\\GTA6'\ncache_dir = 'D:\\Cache\\v08'\nprofile = \"series_x\"\n\n[graphics]\ndirectional_shadow_quality = \"high\"\nlocal_shadow_quality = \"medium\"\nsoft_shadows = \"high\"\nreflection_quality = \"high\"\nvolumetrics_quality = \"high\"\nwater_quality = \"high\"\n\n[overrides]\nLARP_D16_BIAS = \"1\"\n",
         )
         .unwrap();
 
@@ -11602,10 +12531,26 @@ mod tests {
         assert_eq!(read_lmb_toml_val(&txt, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("20"));
         assert!(!dir.join("options.ini").exists(), "must never create options.ini for LMB");
 
-        // High End PC -> MaxFpsSeriesS MUST clear heavy [raw_block] ultra overrides!
+        // High End PC -> MaxFpsSeriesS MUST update [graphics] AND clear heavy [raw_block] ultra overrides!
         apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::MaxVisualsRt).unwrap();
         let he = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
         assert_eq!(read_lmb_toml_val(&he, "meta", "profile").as_deref(), Some("high_end_pc"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "directional_shadow_quality").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "local_shadow_quality").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "soft_shadows").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "reflection_quality").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "volumetrics_quality").as_deref(), Some("ultra"));
+        assert_eq!(read_lmb_toml_val(&he, "graphics", "water_quality").as_deref(), Some("high"));
+        for dup_key in [
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "soft_shadows",
+            "reflection_quality",
+            "volumetrics_quality",
+            "water_quality",
+        ] {
+            assert_eq!(read_lmb_toml_val(&he, "raw_block", dup_key), None, "duplicate `{dup_key}` in [raw_block]");
+        }
         assert_eq!(read_lmb_toml_val(&he, "raw_block", "bvh_quality").as_deref(), Some("ultra+"));
         assert_eq!(read_lmb_toml_val(&he, "raw_block", "tex_lod_scale_global").as_deref(), Some("4"));
         assert_eq!(read_lmb_toml_val(&he, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("40"));
@@ -11615,14 +12560,80 @@ mod tests {
         assert_eq!(read_lmb_toml_val(&mf, "meta", "console").as_deref(), Some("series-s"));
         assert_eq!(read_lmb_toml_val(&mf, "meta", "profile").as_deref(), Some("series_s"));
         assert_eq!(read_lmb_toml_val(&mf, "graphics", "upscaler_mode").as_deref(), Some("performance"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "dlss_preset").as_deref(), Some("k"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "latency_mode").as_deref(), Some("reflex_boost"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "fg_multiplier").as_deref(), Some("off"));
         assert_eq!(read_lmb_toml_val(&mf, "graphics", "rt_ultra").as_deref(), Some("off"));
         assert_eq!(read_lmb_toml_val(&mf, "graphics", "rr_raw").as_deref(), Some("false"));
-        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "bvh_quality").as_deref(), Some("low"));
-        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "reflection_quality").as_deref(), Some("low"));
-        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "volumetrics_quality").as_deref(), Some("low"));
-        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "vrs_enabled").as_deref(), Some("on"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "directional_shadow_quality").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "local_shadow_quality").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "soft_shadows").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "reflection_quality").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "volumetrics_quality").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "water_quality").as_deref(), Some("default"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "hair_tile_shadows").as_deref(), Some("true"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "view_distance").as_deref(), Some("0.65"));
+        assert_eq!(read_lmb_toml_val(&mf, "graphics", "lod_scale").as_deref(), Some("0.5"));
+        for dup_key in [
+            "directional_shadow_quality",
+            "local_shadow_quality",
+            "soft_shadows",
+            "reflection_quality",
+            "volumetrics_quality",
+            "water_quality",
+            "lod_scale",
+        ] {
+            assert_eq!(read_lmb_toml_val(&mf, "raw_block", dup_key), None, "duplicate `{dup_key}` in [raw_block]");
+        }
+        for retail_kept in [
+            "global_illumination_quality",
+            "lighting_quality",
+            "directional_shadow_quality",
+            "shadow_soft_shadows",
+            "bvh_quality",
+            "rt_directional_shadows",
+            "rt_dynamic_shadows",
+        ] {
+            assert_eq!(read_lmb_toml_val(&mf, "raw_block", retail_kept), None, "must keep Series S retail `{retail_kept}`");
+        }
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "vrs_enabled").as_deref(), Some("off"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "directional_screen_space_shadow_quality").as_deref(), Some("0"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "grass_lod").as_deref(), Some("0.25"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "small_cull_threshold").as_deref(), Some("4"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "vehicle_hd_count").as_deref(), Some("0"));
+        assert_eq!(read_lmb_toml_val(&mf, "raw_block", "max_tex_upgrades_per_frame").as_deref(), Some("5"));
         assert_eq!(read_lmb_toml_val(&mf, "raw_block", "tex_lod_scale_global"), None);
         assert_eq!(read_lmb_toml_val(&mf, "overrides", "LARP_D16_BIAS").as_deref(), Some("1"));
+
+        // RTX 5060 Ti @ 300 Hz gets 3x MFG on MaxFpsSeriesS.
+        let mut hw50 = hw.clone();
+        hw50.gpu_name = "NVIDIA GeForce RTX 5060 Ti".into();
+        hw50.display_hz = 300;
+        apply_preset_to_lmb(&dir, &hw50, hk, PresetChoice::MaxFpsSeriesS).unwrap();
+        let mf50 = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&mf50, "graphics", "fg_multiplier").as_deref(), Some("3x"));
+
+        // SeriesXBalanced must be distinct from Ps5ProQuality (no forced PS5 Pro ultra RT / rr_raw).
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::SeriesXBalanced).unwrap();
+        let sxb = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&sxb, "meta", "profile").as_deref(), Some("series_x"));
+        assert_eq!(read_lmb_toml_val(&sxb, "graphics", "upscaler_mode").as_deref(), Some("balanced"));
+        assert_eq!(read_lmb_toml_val(&sxb, "graphics", "rr_raw").as_deref(), Some("false"));
+        assert_eq!(read_lmb_toml_val(&sxb, "graphics", "rt_ultra").as_deref(), Some("off"));
+
+        // MaxRtSeriesS2k / MaxRtSeriesS4k must preserve RT instead of collapsing to all-low MaxFps.
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::MaxRtSeriesS2k).unwrap();
+        let mrs2 = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&mrs2, "meta", "console").as_deref(), Some("series-s"));
+        assert_eq!(read_lmb_toml_val(&mrs2, "graphics", "rt_ultra").as_deref(), Some("crisp"));
+        assert_eq!(read_lmb_toml_val(&mrs2, "graphics", "rr_raw").as_deref(), Some("true"));
+        assert_eq!(read_lmb_toml_val(&mrs2, "graphics", "fg_multiplier").as_deref(), Some("2x"));
+
+        // KeepCurrent must leave lmb.toml untouched.
+        apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::KeepCurrent).unwrap();
+        let kept = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
+        assert_eq!(read_lmb_toml_val(&kept, "meta", "console").as_deref(), Some("series-s"));
+        assert_eq!(read_lmb_toml_val(&kept, "graphics", "fg_multiplier").as_deref(), Some("2x"));
 
         apply_preset_to_lmb(&dir, &hw, hk, PresetChoice::LowVramSafe).unwrap();
         let lv = std::fs::read_to_string(dir.join("lmb.toml")).unwrap();
@@ -11658,5 +12669,28 @@ mod tests {
             assert!(dir.join("lmb.toml").is_file());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_port_launch_helpers_find_game_dir_and_leila_exe() {
+        let tmp = std::env::temp_dir().join(format!("m0_new_port_launch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game = tmp.join("Game");
+        let teq = game.join("Tequila");
+        let leila = tmp.join("Leila");
+        std::fs::create_dir_all(&teq).unwrap();
+        std::fs::create_dir_all(&leila).unwrap();
+        std::fs::write(game.join("game_scarlett_master.exe"), b"MZ").unwrap();
+        let cfg = format!(
+            "{{\"paths\":{{\"gameDir\":\"{}\"}}}}",
+            game.display().to_string().replace('\\', "\\\\")
+        );
+        assert_eq!(find_tequila_game_dir(&teq, &cfg), Some(game.clone()));
+        assert_eq!(find_tequila_game_dir(&teq, "{}"), Some(game));
+
+        assert!(find_leila_exe(&leila).is_none());
+        std::fs::write(leila.join("Leila.V2.3.exe"), b"MZ").unwrap();
+        assert_eq!(find_leila_exe(&leila), Some(leila.join("Leila.V2.3.exe")));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

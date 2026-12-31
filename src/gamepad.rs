@@ -744,7 +744,9 @@ pub fn mask_sony_hid_report_in_place(buf: &mut [u8], is_dualsense: bool, suppres
     buf[b1_idx] = b1;
 
     if suppress_mask == 0xFFFF {
-        buf[b2_idx] &= !0x07; // PS, Touchpad Click, Mute
+        buf[b1_idx] &= !0x0C; // L2 / R2 digital trigger bits
+        // Clear PS + Touchpad click (+ Mute on DualSense only; bit 2 is frame counter on DS4).
+        buf[b2_idx] &= if is_dualsense { !0x07 } else { !0x03 };
         // Neutralize analog sticks (0x80 center) and triggers (0x00 released).
         buf[stick_start] = 0x80;
         buf[stick_start + 1] = 0x80;
@@ -1681,6 +1683,7 @@ mod tests {
         ds4_usb[9] = 180; // R2
         assert!(mask_sony_hid_report_in_place(&mut ds4_usb, false, 0xFFFF));
         assert_eq!(ds4_usb[5] & 0x0F, 0x08);
+        assert_eq!(ds4_usb[6] & 0x0C, 0x00, "digital L2/R2 bits must be cleared under 0xFFFF");
         assert_eq!(&ds4_usb[1..5], &[0x80, 0x80, 0x80, 0x80]);
         assert_eq!(&ds4_usb[8..10], &[0x00, 0x00]);
         let parsed_ds4 = parse_ds4_report(&ds4_usb).expect("ds4 usb after full mask");
@@ -1689,7 +1692,7 @@ mod tests {
         assert_eq!(parsed_ds4.rt, 0);
         assert!(parsed_ds4.lx.abs() < 0.01 && parsed_ds4.ly.abs() < 0.01);
 
-        // 3b. DualSense BT (0x31, 78B): full isolation neutralizes sticks/triggers & preserves BT CRC32.
+        // 3b. DualSense BT (0x31, 78B): full isolation neutralizes sticks/triggers (incl. digital L2/R2) & preserves BT CRC32.
         let mut ds_bt_full = [0u8; 78];
         ds_bt_full[0] = 0x31;
         ds_bt_full[2] = 240;
@@ -1699,12 +1702,15 @@ mod tests {
         ds_bt_full[6] = 255;
         ds_bt_full[7] = 200;
         ds_bt_full[9] = 0 | 0x20;
-        ds_bt_full[10] = 0x01;
+        ds_bt_full[10] = 0x01 | 0x04 | 0x08; // L1 + digital L2/R2
+        ds_bt_full[11] = 0x07; // PS + Touchpad + Mute
         let orig_full_crc = sony_bt_input_crc32(&ds_bt_full[..74]).to_le_bytes();
         ds_bt_full[74..78].copy_from_slice(&orig_full_crc);
         assert!(mask_sony_hid_report_in_place(&mut ds_bt_full, true, 0xFFFF));
         assert_eq!(&ds_bt_full[2..6], &[0x80, 0x80, 0x80, 0x80]);
         assert_eq!(&ds_bt_full[6..8], &[0x00, 0x00]);
+        assert_eq!(ds_bt_full[10] & 0x0C, 0x00, "DualSense digital L2/R2 bits must be cleared under 0xFFFF");
+        assert_eq!(ds_bt_full[11] & 0x07, 0x00, "DualSense PS/Touchpad/Mute must be cleared under 0xFFFF");
         assert_eq!(
             u32::from_le_bytes([ds_bt_full[74], ds_bt_full[75], ds_bt_full[76], ds_bt_full[77]]),
             sony_bt_input_crc32(&ds_bt_full[..74]),
@@ -1731,6 +1737,15 @@ mod tests {
         );
         let parsed_ds4_bt = parse_ds4_report(&ds4_bt).expect("ds4 bt after mask");
         assert_eq!(parsed_ds4_bt.buttons, PAD_Y);
+
+        // 4b. DS4 USB (0x01, 64B): full isolation clears PS/Touchpad (0x03) without wiping frame counter bit 2 (0x04).
+        let mut ds4_cnt = [0u8; 64];
+        ds4_cnt[0] = 0x01;
+        ds4_cnt[6] = 0x0C; // digital L2/R2
+        ds4_cnt[7] = 0x03 | 0x04; // PS + Touchpad + counter LSB
+        assert!(mask_sony_hid_report_in_place(&mut ds4_cnt, false, 0xFFFF));
+        assert_eq!(ds4_cnt[6] & 0x0C, 0x00);
+        assert_eq!(ds4_cnt[7] & 0x07, 0x04, "DS4 frame counter bit 2 must stay intact");
 
         // 5. Diagonal D-Up+D-Right when only D-Up is masked should become D-Right (2).
         let mut diag = [0u8; 64];

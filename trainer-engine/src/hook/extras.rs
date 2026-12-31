@@ -248,6 +248,9 @@ fn weapon_object_hash(base: u64, rvas: &RvaTable, obj: u64) -> u32 {
 /// guns again that refused every silencer before; Keep Silencers On leaves those alone, so it doesn't
 /// swap their muzzle part off and on every 2 seconds. Returns the line for `M0_mod_menu.log`.
 pub(super) fn apply_silencers(base: u64, rvas: &RvaTable, fit: bool, retry_refused: bool) -> String {
+    if !fit {
+        cancel_pending_silencer_fit();
+    }
     let add_rva = resolve(rvas, &WEP_ADD_OBJECT_COMPONENTS);
     let rem_rva = resolve(rvas, &WEP_REMOVE_OBJECT_COMPONENT);
     let on_rva = resolve(rvas, &WEP_IS_MOD_ON_OBJECT);
@@ -344,7 +347,7 @@ pub(super) fn apply_silencers(base: u64, rvas: &RvaTable, fit: bool, retry_refus
         // The gun's own parts didn't take (seen on the Duke 556): try a part that worked before,
         // then every other silencer in the table once, and remember the result (0 = none fits).
         let learned = learned_part(hash);
-        if learned == Some(0) {
+        if !retry_refused && learned == Some(0) {
             failed.push(name);
             continue;
         }
@@ -421,6 +424,11 @@ pub fn schedule_silencer_fit() {
     let now = clock_ms();
     PENDING_FIT_AT[0].store(now + 1_200, Ordering::Relaxed);
     PENDING_FIT_AT[1].store(now + 3_500, Ordering::Relaxed);
+}
+
+fn cancel_pending_silencer_fit() {
+    PENDING_FIT_AT[0].store(0, Ordering::Relaxed);
+    PENDING_FIT_AT[1].store(0, Ordering::Relaxed);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -557,15 +565,22 @@ fn clock_ms() -> u64 {
     CLOCK_START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
-/// `true` when the player was in a vehicle at the last check (updated about twice a second).
+/// `true` when the player was in a vehicle at the last check (updated about every 150 ms).
 pub fn player_in_vehicle() -> bool {
     PLAYER_IN_VEHICLE.load(Ordering::Relaxed)
+}
+
+/// `true` once the main tick has sampled `player_in_vehicle()` at least once.
+pub fn player_in_vehicle_sampled() -> bool {
+    LAST_INCAR_MS.load(Ordering::Relaxed) != 0
 }
 
 /// Cheap check for the main tick's idle path: `true` when something below is due.
 pub(super) fn needs_tick() -> bool {
     let now = clock_ms();
-    now.saturating_sub(LAST_INCAR_MS.load(Ordering::Relaxed)) >= 500
+    let last_incar = LAST_INCAR_MS.load(Ordering::Relaxed);
+    last_incar == 0
+        || now.saturating_sub(last_incar) >= 150
         || (INFINITE_NITROUS.load(Ordering::Relaxed)
             && now.saturating_sub(LAST_NITROUS_MS.load(Ordering::Relaxed)) >= 1_000)
         || (KEEP_SILENCERS.load(Ordering::Relaxed)
@@ -583,8 +598,10 @@ pub(super) fn needs_tick() -> bool {
 /// Runs on the game's main thread every tick.
 pub(super) fn tick(base: u64, rvas: &RvaTable) {
     let now = clock_ms();
-    if now.saturating_sub(LAST_INCAR_MS.load(Ordering::Relaxed)) >= 500 {
-        LAST_INCAR_MS.store(now, Ordering::Relaxed);
+    if LAST_INCAR_MS.load(Ordering::Relaxed) == 0
+        || now.saturating_sub(LAST_INCAR_MS.load(Ordering::Relaxed)) >= 150
+    {
+        LAST_INCAR_MS.store(now.max(1), Ordering::Relaxed);
         PLAYER_IN_VEHICLE.store(super::read_current_vehicle(base, rvas).is_some(), Ordering::Relaxed);
     }
     if INFINITE_NITROUS.load(Ordering::Relaxed)

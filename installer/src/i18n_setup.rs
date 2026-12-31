@@ -17,7 +17,7 @@ pub fn tr(lang: Language, en: &'static str) -> &'static str {
     }
 }
 
-/// Translates any M0 Universal Launcher v3.0 UI label into `lang` (English / Turkish / Simplified Chinese),
+/// Translates any M0 Universal Launcher v3.1 UI label into `lang` (English / Turkish / Simplified Chinese),
 /// falling back to the shared `tr(lang, key)` table when already localized there.
 pub fn uni_t(lang: Language, key: &'static str) -> &'static str {
     match lang {
@@ -41,10 +41,10 @@ pub fn uni_t(lang: Language, key: &'static str) -> &'static str {
 
 fn uni_tr_turkish(key: &str) -> Option<&'static str> {
     Some(match key {
-        // Left rail & topbar
-        "Home" => "Ana Sayfa",
-        "Graphics" => "Grafikler",
-        "Tuning" => "İnce Ayar",
+        // Left rail & topbar (short, crisp labels tuned for the 68px icon rail)
+        "Home" => "Ana",
+        "Graphics" => "Grafik",
+        "Tuning" => "İnce",
         "Binds" => "Tuşlar",
         "Settings" => "Ayarlar",
         "Unified Mod Platform" => "Birleşik Mod Platformu",
@@ -71,14 +71,23 @@ fn uni_tr_turkish(key: &str) -> Option<&'static str> {
             "Standart Kullanıcı — Sürücü profili / Program Files düzeltmeleri için UAC gerekir"
         }
         // Home hero & telemetry
-        "⚡ Fix & Install All Runtimes" => "⚡ Tüm Çalışma Zamanlarını Düzelt ve Kur",
+        "⚡ Fix & Install All Runtimes" => "⚡ Tümünü Düzelt ve Kur",
         "◈ Fine-Tune Graphics" => "◈ Grafik İnce Ayarı",
         "Fine-Tune Graphics" => "Grafik İnce Ayarı",
         "GPU PIPELINE" => "GPU BORU HATTI",
         "CPU & MEMORY" => "CPU VE BELLEK",
+        "DISPLAY" => "EKRAN",
         "DISPLAY & FPS" => "EKRAN VE FPS",
         "BUILD STATUS" => "SÜRÜM DURUMU",
         "SYSTEM READY" => "SİSTEM HAZIR",
+        "Est. VRAM" => "Tahmini VRAM",
+        "Core Mode" => "Çekirdek Modu",
+        "FPS Cap" => "FPS Sınırı",
+        "Uncapped" => "Sınırsız",
+        "Builds" => "Sürüm",
+        "Port(s) Auto-Detected" => "Port Algılandı",
+        "Active Build Control" => "Aktif Sürüm Kontrolü",
+        "1-CLICK INSTALL" => "1-TIK KUR",
         "● M0 INSTALLED" => "● M0 KURULU",
         "○ READY TO INSTALL" => "○ KURULUMA HAZIR",
         "○ FOLDER NOT SET" => "○ KLASÖR SEÇİLMEDİ",
@@ -106,7 +115,41 @@ fn uni_tr_turkish(key: &str) -> Option<&'static str> {
             "Aktif sürümünüz ve GPU'nuz için tek tıkla grafik ön ayarları"
         }
         "Open Graphics Manager →" => "Grafik Yöneticisini Aç →",
-        "↺ Undo Preset" => "↺ Ön Ayarı Geri Al",
+        "↺ Undo Preset" => "↺ Geri Al",
+        "↺ Reset to Stock (0 M0 Gfx)" => "↺ Stoka Sıfırla (0 M0 Gfx)",
+        "✓ Stock (0 M0 Gfx)" => "✓ Stok (0 M0 Gfx)",
+        "✓ Stock Active (0 M0 Gfx)" => "✓ Stok Aktif (0 M0 Gfx)",
+        "Stock (0 M0 Gfx)" => "Stok (0 M0 Gfx)",
+        "Zero M0 preset/INI/env overrides; F4 stays on" => {
+            "0 M0 ön ayar/INI/env; F4 aktif kalır"
+        }
+        // Round 11: Multi-Port Picker, Upstream Updater & Runtimes/Features Hub
+        "↻ Ports" => "↻ Portlar",
+        "Check All Repos" => "Tüm Repoları Kontrol Et",
+        "↻ Check All Repos" => "↻ Tümünü Kontrol Et",
+        "Select GTA VI Port / Build (9)" => "GTA VI Port / Sürüm Seç (9)",
+        "↻ Check" => "↻ Kontrol",
+        "⬇ Update" => "⬇ Güncelle",
+        "⬇ Download" => "⬇ İndir",
+        "Download" => "İndir",
+        "Downloadable" => "İndirilebilir",
+        "Not installed yet — click Download or Browse Folder." => {
+            "Henüz kurulu değil — İndir veya Klasör Seç'e tıklayın."
+        }
+        "Repo ↗" => "Repo ↗",
+        "Runtimes & Features Hub" => "Çalışma Zamanları ve Özellikler",
+        "Port Tools" => "Port Araçları",
+        "Required Runtimes" => "Gerekli Runtimelar",
+        "Upscalers & Add-Ons" => "Yükselticiler ve Ekler",
+        "No features in this category." => "Bu kategoride özellik yok.",
+        "Active build uses upstream tracking — click Check to query latest release." => {
+            "Aktif sürüm resmi repo takibinde — son sürüm için Kontrol'e tıklayın."
+        }
+        "UPDATES!" => "GÜNCELLE!",
+        "FOUND" => "BULUNDU",
+        "M0 OK" => "M0 TAMAM",
+        "MISSING" => "EKSİK",
+        "UPD!" => "GÜN!",
         "Max FPS" => "Maks FPS",
         "Performance" => "Performans",
         "Balanced" => "Dengeli",
@@ -203,6 +246,8 @@ fn uni_tr_turkish(key: &str) -> Option<&'static str> {
         "VRAM Effect" => "VRAM Etkisi",
         "Reset Setting to Auto" => "Ayarı Otomatiğe Sıfırla",
         "Ready to play" => "Oynamaya hazır",
+        "Auto-installs M0 on Play" => "Oynarken M0 otomatik kurulur",
+        "Downloads port on Play" => "Oynarken port indirilir",
         "▶  PLAY" => "▶  OYNA",
         "DIRECT LAUNCH MODE" => "DOĞRUDAN BAŞLATMA MODU",
         "Series S • Max FPS" => "Series S • Maks FPS",
@@ -285,9 +330,18 @@ fn uni_tr_chinese(key: &str) -> Option<&'static str> {
         "Fine-Tune Graphics" => "精细画质调优",
         "GPU PIPELINE" => "显卡管线",
         "CPU & MEMORY" => "CPU 与内存",
+        "DISPLAY" => "显示",
         "DISPLAY & FPS" => "显示与帧率",
         "BUILD STATUS" => "版本状态",
         "SYSTEM READY" => "系统就绪",
+        "Est. VRAM" => "预估显存",
+        "Core Mode" => "核心模式",
+        "FPS Cap" => "帧率上限",
+        "Uncapped" => "无上限",
+        "Builds" => "个版本",
+        "Port(s) Auto-Detected" => "个端口已自动检测",
+        "Active Build Control" => "当前版本控制",
+        "1-CLICK INSTALL" => "一键安装",
         "● M0 INSTALLED" => "● M0 已安装",
         "○ READY TO INSTALL" => "○ 准备安装",
         "○ FOLDER NOT SET" => "○ 未选择目录",
@@ -316,6 +370,40 @@ fn uni_tr_chinese(key: &str) -> Option<&'static str> {
         }
         "Open Graphics Manager →" => "打开画质管理器 →",
         "↺ Undo Preset" => "↺ 撤销预设",
+        "↺ Reset to Stock (0 M0 Gfx)" => "↺ 恢复原版 (0 M0 干预)",
+        "✓ Stock (0 M0 Gfx)" => "✓ 原版 (0 M0 干预)",
+        "✓ Stock Active (0 M0 Gfx)" => "✓ 原版生效中 (0 M0 干预)",
+        "Stock (0 M0 Gfx)" => "原版 (0 M0 干预)",
+        "Zero M0 preset/INI/env overrides; F4 stays on" => {
+            "零 M0 预设/INI/env 覆盖；F4 正常可用"
+        }
+        // Round 11: Multi-Port Picker, Upstream Updater & Runtimes/Features Hub
+        "↻ Ports" => "↻ 版本库",
+        "Check All Repos" => "检查全部仓库",
+        "↻ Check All Repos" => "↻ 检查全部仓库",
+        "Select GTA VI Port / Build (9)" => "选择 GTA VI 移植版本 (9)",
+        "↻ Check" => "↻ 检查",
+        "⬇ Update" => "⬇ 更新",
+        "⬇ Download" => "⬇ 下载",
+        "Download" => "下载",
+        "Downloadable" => "可下载",
+        "Not installed yet — click Download or Browse Folder." => {
+            "尚未安装 — 点击下载或浏览目录。"
+        }
+        "Repo ↗" => "仓库 ↗",
+        "Runtimes & Features Hub" => "运行库与功能中心",
+        "Port Tools" => "版本工具",
+        "Required Runtimes" => "必备运行库",
+        "Upscalers & Add-Ons" => "超分与扩展",
+        "No features in this category." => "当前分类暂无项目。",
+        "Active build uses upstream tracking — click Check to query latest release." => {
+            "当前版本支持上游自动检查 — 点击检查获取最新版本。"
+        }
+        "UPDATES!" => "有更新!",
+        "FOUND" => "已发现",
+        "M0 OK" => "已装M0",
+        "MISSING" => "未安装",
+        "UPD!" => "新版本",
         "Max FPS" => "极限帧率",
         "Performance" => "性能优先",
         "Balanced" => "智能均衡",
@@ -412,6 +500,8 @@ fn uni_tr_chinese(key: &str) -> Option<&'static str> {
         "VRAM Effect" => "显存影响",
         "Reset Setting to Auto" => "重置此项为自动",
         "Ready to play" => "准备就绪",
+        "Auto-installs M0 on Play" => "启动时自动安装 M0",
+        "Downloads port on Play" => "启动时自动下载版本",
         "▶  PLAY" => "▶  启动游戏",
         "DIRECT LAUNCH MODE" => "直接启动模式",
         "Series S • Max FPS" => "Series S • 极限帧率",
@@ -1796,7 +1886,7 @@ mod tests {
                 preset.display_name(&hw_1080)
             );
         }
-        // Verify Universal Launcher v3.0 `uni_t` covers all core tabs, presets, inspector & dock strings.
+        // Verify Universal Launcher v3.1 `uni_t` covers all core tabs, presets, inspector & dock strings.
         for &key in &[
             "Home",
             "Graphics",
@@ -1812,6 +1902,22 @@ mod tests {
             "Top-Notch",
             "Custom",
             "↺ Undo Preset",
+            "↺ Reset to Stock (0 M0 Gfx)",
+            "✓ Stock (0 M0 Gfx)",
+            "✓ Stock Active (0 M0 Gfx)",
+            "Stock (0 M0 Gfx)",
+            "Zero M0 preset/INI/env overrides; F4 stays on",
+            "Select GTA VI Port / Build (9)",
+            "↻ Check",
+            "⬇ Update",
+            "⬇ Download",
+            "Download",
+            "Downloadable",
+            "Not installed yet — click Download or Browse Folder.",
+            "Runtimes & Features Hub",
+            "Port Tools",
+            "Required Runtimes",
+            "Upscalers & Add-Ons",
             "All Graphics",
             "Image Quality",
             "Ray Tracing",
@@ -1824,6 +1930,8 @@ mod tests {
             "VRAM Budget",
             "Reset Setting to Auto",
             "Ready to play",
+            "Auto-installs M0 on Play",
+            "Downloads port on Play",
             "▶  PLAY",
             "Launcher Preferences & Language",
             "Uninstall Complete Launcher EXE",

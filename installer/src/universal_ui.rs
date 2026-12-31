@@ -1,6 +1,6 @@
-//! M0 Universal Launcher v3.0 — Native 32-bit BGRA 4-Zone Desktop Renderer.
+//! M0 Universal Launcher v3.1.0 — Native 32-bit BGRA 4-Zone Desktop Renderer.
 //!
-//! Adopts the visual hierarchy, layout, and UX interaction model of the M0 Universal v3.0
+//! Adopts the visual hierarchy, layout, and UX interaction model of the M0 Universal v3.1.0
 //! reference design:
 //! - Slim Left Icon Rail (5 views: Home, Graphics, Tuning, Binds, Settings + Discord, Buy Me a Coffee, Language switcher, Activity Log)
 //! - Top Command Bar (Real M0 Logo + Active Runtime Switcher + Global Setting Search + Real Hardware Badge + Profile + Update Pill)
@@ -23,8 +23,8 @@ use crate::ui_state::{
     UNI_SEARCH_W, UNI_SEARCH_X, UNI_SEARCH_Y, UNI_TOP_H, UNI_W, UiRect, UniversalTab,
 };
 use crate::universal_ops::{
-    self, ALL_SETTINGS, ControlKind, GraphicsSubTab, RuntimeTarget, SettingId, Top5Preset,
-    TuningSubTab,
+    self, ALL_SETTINGS, ControlKind, FeatureCategory, FeatureStatus, GraphicsSubTab,
+    PortUpdateState, RepoHostKind, RuntimeTarget, SettingId, Top5Preset, TuningSubTab,
 };
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -215,6 +215,11 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
         draw_launch_popover(r, state, &pal);
     }
 
+    // 8b. 9-Port Upstream Switcher Popover (below Top Command Bar)
+    if state.uni_port_picker_open {
+        draw_port_picker_popover(r, state, &pal);
+    }
+
     // 9. Confirm Uninstall Modals (Complete Launcher EXE or Active Port)
     if state.confirm_uninstall_launcher_open {
         draw_uni_uninstall_launcher_modal(r, state, &pal);
@@ -353,12 +358,159 @@ fn draw_admin_rights_banner(
 }
 
 fn is_runtime_installed(state: &LauncherState, rt: RuntimeTarget) -> bool {
-    match rt {
-        RuntimeTarget::Larp => state.uni_installed[0],
-        RuntimeTarget::Vodka => state.uni_installed[1],
-        RuntimeTarget::Bogdy => state.uni_installed[2],
-        RuntimeTarget::Lmb => state.uni_installed[3],
-        RuntimeTarget::TrainerOnly => true,
+    match rt.port_index() {
+        Some(idx) => state.uni_installed[idx],
+        None => true,
+    }
+}
+
+fn count_available_port_updates(state: &LauncherState) -> usize {
+    state.port_updates.iter().filter(|u| u.can_update()).count()
+}
+
+fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
+    let lang = state.language;
+    let px = 198;
+    let py = UNI_TOP_H + 4;
+    let pw = 574;
+    let ph = 248;
+    {
+        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        // Subtle drop shadow + panel frame
+        c.fill_rounded_rect(px + 2, py + 4, pw, ph, 12, Rgba::new(0, 0, 0, 145));
+        c.fill_rounded_rect(px, py, pw, ph, 12, Rgba::new(17, 21, 31, 252));
+        c.stroke_rounded_rect(px, py, pw, ph, 12, pal.border_strong);
+        c.fill_rect(px + 12, py + 40, pw - 24, 1, pal.border_subtle);
+    }
+    r.draw_text_ellipsis(
+        px + 14,
+        py + 12,
+        px + pw - 160,
+        FontRole::UiBold,
+        13,
+        uni_t(lang, "Select GTA VI Port / Build (9)"),
+        pal.text_primary,
+    );
+    let chk_lbl = uni_t(lang, "↻ Check All Repos");
+    let chk_w = (r.measure(FontRole::UiBold, 10, chk_lbl) + 18).clamp(112, 152);
+    let chk_rc = UiRect::new(px + pw - chk_w - 12, py + 8, chk_w, 24);
+    let chk_hov = state.hover_id == HitId::UniCheckPortUpdates;
+    {
+        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        c.fill_rounded_rect(
+            chk_rc.x,
+            chk_rc.y,
+            chk_rc.w,
+            chk_rc.h,
+            6,
+            if chk_hov { pal.accent } else { pal.accent_soft },
+        );
+        c.stroke_rounded_rect(chk_rc.x, chk_rc.y, chk_rc.w, chk_rc.h, 6, with_alpha(pal.accent, 155));
+    }
+    let ctw = r.measure(FontRole::UiBold, 10, chk_lbl);
+    r.draw_text_ellipsis(
+        chk_rc.x + ((chk_rc.w - ctw) / 2).max(4),
+        chk_rc.y + 6,
+        chk_rc.x + chk_rc.w - 4,
+        FontRole::UiBold,
+        10,
+        chk_lbl,
+        if chk_hov { pal.text_on_accent } else { pal.accent },
+    );
+    state.hit_rects.push((chk_rc, HitId::UniCheckPortUpdates));
+
+    let tile_w = 176;
+    let tile_h = 56;
+    let gx = 10;
+    let gy = 9;
+    let start_x = px + 13;
+    let start_y = py + 50;
+    for (i, &rt) in RuntimeTarget::ALL.iter().enumerate() {
+        let col_i = (i % 3) as i32;
+        let row_i = (i / 3) as i32;
+        let tx = start_x + col_i * (tile_w + gx);
+        let ty = start_y + row_i * (tile_h + gy);
+        let rc = UiRect::new(tx, ty, tile_w, tile_h);
+        let active = state.uni_runtime == rt;
+        let hover = state.hover_id == HitId::UniRuntime(rt);
+        let installed = is_runtime_installed(state, rt);
+        let detected = rt == RuntimeTarget::TrainerOnly || state.uni_paths.get(rt).is_some();
+        let upd_state = rt.port_index().map(|idx| &state.port_updates[idx]);
+        let has_upd = upd_state.map(|u| u.can_update()).unwrap_or(false);
+        let (dot_col, badge_txt, badge_col) = if rt == RuntimeTarget::TrainerOnly {
+            (pal.accent, "F4", pal.accent)
+        } else if has_upd {
+            (pal.warning, uni_t(lang, "UPD!"), pal.warning)
+        } else if installed {
+            (pal.success, uni_t(lang, "M0 OK"), pal.success)
+        } else if detected {
+            (pal.warning, uni_t(lang, "FOUND"), pal.warning)
+        } else {
+            (pal.text_muted, uni_t(lang, "MISSING"), pal.text_muted)
+        };
+        {
+            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let bg = if active {
+                pal.accent_soft
+            } else if hover {
+                pal.bg_elevated
+            } else {
+                pal.bg_well
+            };
+            let bd = if active {
+                pal.accent
+            } else if has_upd {
+                with_alpha(pal.warning, 165)
+            } else if hover {
+                pal.border_strong
+            } else {
+                pal.border_subtle
+            };
+            c.fill_rounded_rect(tx, ty, tile_w, tile_h, 8, bg);
+            c.stroke_rounded_rect(tx, ty, tile_w, tile_h, 8, bd);
+            c.fill_circle_aa((tx + 12) as f32, (ty + 17) as f32, 3.3, dot_col);
+        }
+        let bw = (r.measure(FontRole::MonoBold, 8, badge_txt) + 10).clamp(32, 62);
+        let bx = tx + tile_w - bw - 8;
+        r.draw_text_ellipsis(
+            tx + 21,
+            ty + 10,
+            bx - 4,
+            FontRole::UiBold,
+            12,
+            rt.short_label(),
+            if active { pal.accent } else { pal.text_primary },
+        );
+        r.draw_text_right(tx + tile_w - 8, ty + 12, bx, FontRole::MonoBold, 8, badge_txt, badge_col);
+        let repo = universal_ops::port_upstream_repo(rt);
+        let can_fresh_dl = !detected && repo.host_kind != RepoHostKind::None;
+        let sub_line = if rt == RuntimeTarget::TrainerOnly {
+            "Live Process Injector".to_owned()
+        } else if let Some(u) = upd_state {
+            let st = u.short_status();
+            if st.is_empty() || matches!(u, PortUpdateState::Idle) {
+                if can_fresh_dl {
+                    format!("{} • {}", uni_t(lang, "Downloadable"), repo.display_repo)
+                } else {
+                    repo.display_repo.to_owned()
+                }
+            } else {
+                st
+            }
+        } else {
+            repo.display_repo.to_owned()
+        };
+        let sub_col = if has_upd {
+            pal.warning
+        } else if matches!(upd_state, Some(PortUpdateState::UpToDate { .. } | PortUpdateState::Installed { .. })) {
+            pal.success
+        } else if can_fresh_dl {
+            pal.accent
+        } else {
+            pal.text_muted
+        };
+        r.draw_text_ellipsis(tx + 10, ty + 32, tx + tile_w - 8, FontRole::MonoReg, 9, &sub_line, sub_col);
+        state.hit_rects.push((rc, HitId::UniRuntime(rt)));
     }
 }
 
@@ -382,7 +534,7 @@ fn draw_top_command_bar(
     // Real embedded M0 Logo (56x30)
     r.draw_m0_logo_scaled(10, 12, 56, 30);
 
-    // Brand text (dynamically spaced so M0 UNIVERSAL and v3.0 badge never overlap)
+    // Brand text (dynamically spaced so M0 UNIVERSAL and v3.1 badge never overlap)
     let brand_lbl = "M0 UNIVERSAL";
     let brand_w = r.measure(FontRole::UiBold, 11, brand_lbl);
     let vpill_x = (70 + brand_w + 1).min(160);
@@ -393,7 +545,7 @@ fn draw_top_command_bar(
         c.stroke_rounded_rect(vpill_x, 11, 30, 16, 4, with_alpha(pal.accent, 110));
     }
     let lang = state.language;
-    r.draw_text(vpill_x + 4, 13, vpill_x + 29, FontRole::MonoBold, 9, "v3.0", pal.accent);
+    r.draw_text(vpill_x + 4, 13, vpill_x + 29, FontRole::MonoBold, 9, "v3.1", pal.accent);
     r.draw_text_ellipsis(
         70,
         29,
@@ -404,67 +556,121 @@ fn draw_top_command_bar(
         pal.text_muted,
     );
 
-    // High-contrast 5-Build Switcher Bar (Larp | Vodka | Bogdy | LMB | Trainer)
+    // Compact 9-Port Active Selector + Quick Check Updates pill (fits cleanly beside UNI_SEARCH_X = 548)
     let sw_x = 198;
     let sw_y = 9;
     let sw_h = 36;
-    let pill_w = 64;
-    let sw_w = pill_w * 5 + 6;
+    let pick_w = 220;
+    let upd_btn_w = 100;
+    let pick_rc = UiRect::new(sw_x, sw_y, pick_w, sw_h);
+    let chk_rc = UiRect::new(sw_x + pick_w + 6, sw_y, upd_btn_w, sw_h);
+    let active_rt = state.uni_runtime;
+    let active_inst = is_runtime_installed(state, active_rt);
+    let active_det = active_rt == RuntimeTarget::TrainerOnly || state.uni_paths.get(active_rt).is_some();
+    let pick_hov = state.hover_id == HitId::UniTogglePortPicker || state.uni_port_picker_open;
+    let chk_hov = state.hover_id == HitId::UniCheckPortUpdates;
+    let avail_updates = count_available_port_updates(state);
+    let any_checking = state.port_updates.iter().any(|u| matches!(u, PortUpdateState::Checking));
+    let dot_col = if active_inst && active_rt != RuntimeTarget::TrainerOnly {
+        pal.success
+    } else if active_det && active_rt != RuntimeTarget::TrainerOnly {
+        pal.warning
+    } else {
+        pal.accent
+    };
     {
         let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rounded_rect(sw_x, sw_y, sw_w, sw_h, 9, pal.bg_surface);
-        c.stroke_rounded_rect(sw_x, sw_y, sw_w, sw_h, 9, pal.border_strong);
-    }
-    for (i, &rt) in RuntimeTarget::ALL.iter().enumerate() {
-        let px = sw_x + 3 + (i as i32) * pill_w;
-        let py = sw_y + 3;
-        let pw = pill_w - 2;
-        let ph = sw_h - 6;
-        let rc = UiRect::new(px, py, pw, ph);
-        let active = state.uni_runtime == rt;
-        let hover = state.hover_id == HitId::UniRuntime(rt);
-        let installed = is_runtime_installed(state, rt);
-        let detected = rt == RuntimeTarget::TrainerOnly || state.uni_paths.get(rt).is_some();
-        {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-            if active {
-                c.fill_rounded_rect(px, py, pw, ph, 7, pal.accent);
-                c.stroke_rounded_rect(px, py, pw, ph, 7, Rgba::new(255, 255, 255, 130));
-            } else if hover {
-                c.fill_rounded_rect(px, py, pw, ph, 7, Rgba::new(255, 255, 255, 26));
-                c.stroke_rounded_rect(px, py, pw, ph, 7, pal.border_strong);
-            } else {
-                c.fill_rounded_rect(px, py, pw, ph, 7, Rgba::new(255, 255, 255, 8));
-                c.stroke_rounded_rect(px, py, pw, ph, 7, Rgba::new(255, 255, 255, 18));
-            }
-            if !active {
-                if installed && rt != RuntimeTarget::TrainerOnly {
-                    c.fill_circle_aa((px + pw - 6) as f32, (py + 6) as f32, 2.5, pal.success);
-                } else if detected && rt != RuntimeTarget::TrainerOnly {
-                    c.fill_circle_aa((px + pw - 6) as f32, (py + 6) as f32, 2.2, pal.warning);
-                }
-            }
-        }
-        let col = if active {
-            pal.text_on_accent
-        } else if hover {
-            pal.text_primary
-        } else {
-            pal.text_secondary
-        };
-        let lbl = rt.short_label();
-        let tw = r.measure(FontRole::UiBold, 11, lbl);
-        r.draw_text(
-            px + ((pw - tw) / 2).max(3),
-            py + 8,
-            px + pw - 2,
-            FontRole::UiBold,
-            11,
-            lbl,
-            col,
+        c.fill_rounded_rect(
+            pick_rc.x,
+            pick_rc.y,
+            pick_rc.w,
+            pick_rc.h,
+            9,
+            if pick_hov { pal.bg_elevated } else { pal.bg_surface },
         );
-        state.hit_rects.push((rc, HitId::UniRuntime(rt)));
+        c.stroke_rounded_rect(
+            pick_rc.x,
+            pick_rc.y,
+            pick_rc.w,
+            pick_rc.h,
+            9,
+            if state.uni_port_picker_open || pick_hov { pal.accent } else { pal.border_strong },
+        );
+        c.fill_circle_aa((pick_rc.x + 14) as f32, (pick_rc.y + 18) as f32, 3.8, dot_col);
+        // Quick count pill inside selector
+        c.fill_rounded_rect(pick_rc.x + pick_rc.w - 46, pick_rc.y + 9, 24, 18, 5, Rgba::new(255, 255, 255, 18));
+
+        let chk_bg = if avail_updates > 0 {
+            Rgba::new(251, 180, 36, if chk_hov { 54 } else { 32 })
+        } else if chk_hov {
+            pal.bg_elevated
+        } else {
+            pal.bg_surface
+        };
+        let chk_bd = if avail_updates > 0 {
+            pal.warning
+        } else if any_checking {
+            pal.accent
+        } else {
+            pal.border_strong
+        };
+        c.fill_rounded_rect(chk_rc.x, chk_rc.y, chk_rc.w, chk_rc.h, 9, chk_bg);
+        c.stroke_rounded_rect(chk_rc.x, chk_rc.y, chk_rc.w, chk_rc.h, 9, chk_bd);
     }
+    r.draw_text_ellipsis(
+        pick_rc.x + 25,
+        pick_rc.y + 10,
+        pick_rc.x + pick_rc.w - 52,
+        FontRole::UiBold,
+        12,
+        active_rt.full_label(state.hw.is_amd),
+        pal.text_primary,
+    );
+    let cnt_lbl = format!("{}", RuntimeTarget::ALL.len());
+    r.draw_text(
+        pick_rc.x + pick_rc.w - 38,
+        pick_rc.y + 12,
+        pick_rc.x + pick_rc.w - 24,
+        FontRole::MonoBold,
+        9,
+        &cnt_lbl,
+        pal.text_secondary,
+    );
+    r.draw_text(
+        pick_rc.x + pick_rc.w - 17,
+        pick_rc.y + 11,
+        pick_rc.x + pick_rc.w - 5,
+        FontRole::UiBold,
+        11,
+        if state.uni_port_picker_open { "▴" } else { "▾" },
+        pal.text_muted,
+    );
+    let chk_txt = if any_checking {
+        uni_t(lang, "Checking...").to_owned()
+    } else if avail_updates > 0 {
+        format!("{avail_updates} {}", uni_t(lang, "UPD!"))
+    } else {
+        uni_t(lang, "↻ Ports").to_owned()
+    };
+    let chk_col = if avail_updates > 0 {
+        pal.warning
+    } else if any_checking {
+        pal.accent
+    } else {
+        pal.text_secondary
+    };
+    let chk_tw = r.measure(FontRole::UiBold, 11, &chk_txt);
+    r.draw_text_ellipsis(
+        chk_rc.x + ((chk_rc.w - chk_tw) / 2).max(4),
+        chk_rc.y + 11,
+        chk_rc.x + chk_rc.w - 4,
+        FontRole::UiBold,
+        11,
+        &chk_txt,
+        chk_col,
+    );
+    state.hit_rects.push((pick_rc, HitId::UniTogglePortPicker));
+    state.hit_rects.push((chk_rc, HitId::UniCheckPortUpdates));
 
     // Global Setting Search box (matches native EDIT control UNI_SEARCH_*)
     {
@@ -575,7 +781,7 @@ fn draw_top_command_bar(
     r.draw_text(prof_x + prof_w - 13, 20, prof_x + prof_w - 4, FontRole::UiBold, 10, "▾", pal.text_muted);
     state.hit_rects.push((prof_rc, HitId::UniProfileCycle));
 
-    // Clean Update Status Pill (Check OTA / v3.1.0 OK / Update!)
+    // Clean Update Status Pill (Check OTA / v4.0.0 OK / Update!)
     let upd_x = 1030;
     let upd_w = 104;
     let upd_rc = UiRect::new(upd_x, 12, upd_w, 30);
@@ -663,9 +869,9 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     }
 
     for (idx, &tab) in UniversalTab::ALL.iter().enumerate() {
-        let bx = 8;
+        let bx = 4;
         let by = rail_y + 12 + (idx as i32) * 56;
-        let bw = UNI_RAIL_W - 16;
+        let bw = UNI_RAIL_W - 8;
         let bh = 48;
         let rc = UiRect::new(bx, by, bw, bh);
         let active = state.uni_tab == tab;
@@ -700,13 +906,15 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         }
 
         let lbl = uni_t(state.language, tab.short_label());
-        let lw = r.measure(FontRole::UiBold, 10, lbl);
-        r.draw_text_ellipsis(
-            bx + ((bw - lw) / 2).max(2),
+        // Subtract TextCache's 6px padding when centering so labels sit optically centered without premature ellipsis.
+        let lw_ink = (r.measure(FontRole::UiBold, 9, lbl) - 6).max(0);
+        let lx = bx + ((bw - lw_ink) / 2).max(1);
+        r.draw_text(
+            lx,
             by + 30,
-            bx + bw - 1,
+            bx + bw,
             FontRole::UiBold,
-            10,
+            9,
             lbl,
             col,
         );
@@ -916,7 +1124,7 @@ fn draw_top5_preset_bar(
     for (i, &preset) in Top5Preset::ALL.iter().enumerate() {
         let px = x + (i as i32) * (card_w + gap);
         let rc = UiRect::new(px, y, card_w + skew, card_h);
-        let active = state.uni_preset == preset;
+        let active = !state.uni_stock_zero_intervention && state.uni_preset == preset;
         let hover = state.hover_id == HitId::UniPreset(preset);
 
         {
@@ -1102,7 +1310,77 @@ fn draw_home_view(
         uni_t(lang, "Switch builds in the top bar — install, repair, pick a preset, or launch directly with one click."),
         pal.text_secondary,
     );
-    cy += 24;
+    cy += 22;
+
+    // 9-Port Quick Switcher Strip (all 9 targets immediately visible in 1 click on Home)
+    let strip_gap = 6;
+    let strip_pw = (cw - strip_gap * 8) / 9;
+    let strip_h = 30;
+    let strip_x0 = cx + (cw - (strip_pw * 9 + strip_gap * 8)) / 2;
+    for (i, &rt) in RuntimeTarget::ALL.iter().enumerate() {
+        let px = strip_x0 + (i as i32) * (strip_pw + strip_gap);
+        let rc = UiRect::new(px, cy, strip_pw, strip_h);
+        let active = active_rt == rt;
+        let hover = state.hover_id == HitId::UniRuntime(rt);
+        let inst = is_runtime_installed(state, rt);
+        let det = rt == RuntimeTarget::TrainerOnly || state.uni_paths.get(rt).is_some();
+        let has_upd = rt.port_index().map(|idx| state.port_updates[idx].can_update()).unwrap_or(false);
+        {
+            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let bg = if active {
+                pal.accent
+            } else if hover {
+                pal.bg_elevated
+            } else {
+                pal.bg_surface
+            };
+            let bd = if active {
+                pal.accent
+            } else if has_upd {
+                with_alpha(pal.warning, 165)
+            } else if hover {
+                pal.border_strong
+            } else {
+                pal.border_subtle
+            };
+            c.fill_rounded_rect(px, cy, strip_pw, strip_h, 7, bg);
+            c.stroke_rounded_rect(px, cy, strip_pw, strip_h, 7, bd);
+            if !active {
+                let dcol = if rt == RuntimeTarget::TrainerOnly {
+                    pal.accent
+                } else if has_upd {
+                    pal.warning
+                } else if inst {
+                    pal.success
+                } else if det {
+                    pal.warning
+                } else {
+                    Rgba::new(255, 255, 255, 55)
+                };
+                c.fill_circle_aa((px + 10) as f32, (cy + strip_h / 2) as f32, 2.7, dcol);
+                if has_upd {
+                    c.fill_circle_aa((px + strip_pw - 8) as f32, (cy + 7) as f32, 2.6, pal.warning);
+                }
+            }
+        }
+        let lbl = rt.short_label();
+        let col = if active {
+            pal.text_on_accent
+        } else if hover || inst || det {
+            pal.text_primary
+        } else {
+            pal.text_muted
+        };
+        let lw = r.measure(FontRole::UiBold, 10, lbl);
+        let lx = if active {
+            px + ((strip_pw - lw) / 2).max(4)
+        } else {
+            px + 17 + ((strip_pw - 24 - lw) / 2).max(0)
+        };
+        r.draw_text_ellipsis(lx, cy + 8, px + strip_pw - 5, FontRole::UiBold, 10, lbl, col);
+        state.hit_rects.push((rc, HitId::UniRuntime(rt)));
+    }
+    cy += strip_h + 10;
 
     // 4-Card Real Hardware Telemetry Strip
     let card_gap = 12;
@@ -1119,7 +1397,7 @@ fn draw_home_view(
                 "DLSS 5"
             },
             format!("{} • {}GB", state.hw.short_gpu_name(), state.hw.vram_gb_rounded()),
-            format!("Est. VRAM: {:.1}–{:.1} GB", est.vram_low_gb, est.vram_high_gb),
+            format!("{}: {:.1}–{:.1} GB", uni_t(lang, "Est. VRAM"), est.vram_low_gb, est.vram_high_gb),
             pal.accent,
         ),
         (
@@ -1130,7 +1408,7 @@ fn draw_home_view(
                 "Multi-Core"
             },
             format!("{} Threads • {}GB RAM", state.hw.logical_cpus, state.hw.total_ram_gb_rounded()),
-            format!("Core Mode: {}", state.uni_cfg.cores_mode.name()),
+            format!("{}: {}", uni_t(lang, "Core Mode"), state.uni_cfg.cores_mode.name()),
             pal.accent_secondary,
         ),
         (
@@ -1139,13 +1417,15 @@ fn draw_home_view(
             format!("{}×{} @ {}Hz", state.hw.display_w, state.hw.display_h, state.hw.display_hz),
             if state.uni_cfg.fps_cap > 0 {
                 format!(
-                    "FPS Cap: {} • {}",
+                    "{}: {} • {}",
+                    uni_t(lang, "FPS Cap"),
                     state.uni_cfg.fps_cap,
                     if state.uni_cfg.hdr_enabled { "HDR10" } else { "SDR" }
                 )
             } else {
                 format!(
-                    "Uncapped • {}",
+                    "{} • {}",
+                    uni_t(lang, "Uncapped"),
                     if state.uni_cfg.hdr_enabled { "HDR10 Auto" } else { "SDR / VRR" }
                 )
             },
@@ -1154,8 +1434,8 @@ fn draw_home_view(
         (
             uni_t(lang, "BUILD STATUS"),
             if installed_count > 0 { uni_t(lang, "INSTALLED") } else { uni_t(lang, "READY") },
-            format!("{installed_count} / 4 Builds"),
-            format!("{} Port(s) Auto-Detected", state.uni_paths.detected_count()),
+            format!("{installed_count} / {} {}", universal_ops::PORT_COUNT, uni_t(lang, "Builds")),
+            format!("{} {}", state.uni_paths.detected_count(), uni_t(lang, "Port(s) Auto-Detected")),
             pal.success,
         ),
     ];
@@ -1374,7 +1654,7 @@ fn draw_home_view(
         // Active Build Control Bar: Path, Browse Folder, Install/Reinstall, Safe Launch
         let show_bogdy_amd_warn =
             active_rt == RuntimeTarget::Bogdy && state.hw.is_nvidia && state.bogdy_amd_only_engine;
-        let bar_h = if show_bogdy_amd_warn { 126 } else { 92 };
+        let bar_h = if show_bogdy_amd_warn { 160 } else { 126 };
         let is_installed = is_runtime_installed(state, active_rt);
         let rt_name = active_rt.short_label();
         let bogdy_ver = if state.bogdy_version.is_empty() {
@@ -1407,14 +1687,16 @@ fn draw_home_view(
 
         let hdr = if active_rt == RuntimeTarget::Bogdy {
             format!(
-                "Active Build Control • {} {}  ({})",
+                "{} • {} {}  ({})",
+                uni_t(lang, "Active Build Control"),
                 active_rt.full_label(state.hw.is_amd),
                 bogdy_ver,
                 active_rt.dock_chip(state.hw.is_amd)
             )
         } else {
             format!(
-                "Active Build Control • {}  ({})",
+                "{} • {}  ({})",
+                uni_t(lang, "Active Build Control"),
                 active_rt.full_label(state.hw.is_amd),
                 active_rt.dock_chip(state.hw.is_amd)
             )
@@ -1599,8 +1881,237 @@ fn draw_home_view(
         state.hit_rects.push((btn_inst, HitId::UniInstallRuntime(active_rt)));
         state.hit_rects.push((btn_safe, HitId::BtnSafeLaunch));
 
+        // Upstream Repo & Per-Port Auto-Update / Fresh Download Strip
+        let upd_y = cy + 84;
+        let upd_h = 30;
+        let repo = universal_ops::port_upstream_repo(active_rt);
+        let port_dir_missing = state.uni_paths.get(active_rt).is_none();
+        let has_upstream = repo.host_kind != RepoHostKind::None;
+        let port_upd = active_rt.port_index().map(|idx| &state.port_updates[idx]);
+        let can_upd = port_upd.map(|u| u.can_update()).unwrap_or(false);
+        let is_busy_dl = matches!(port_upd, Some(PortUpdateState::Downloading { .. }));
+        let is_checking = matches!(port_upd, Some(PortUpdateState::Checking));
+        let show_fresh_dl = port_dir_missing && has_upstream && !is_busy_dl;
+        let has_repo_url =
+            port_upd.and_then(|u| u.html_url()).is_some() || !repo.html_url.is_empty();
+
+        let chk_btn_lbl = uni_t(lang, "↻ Check");
+        let act_chk_w = (r.measure(FontRole::UiBold, 10, chk_btn_lbl) + 18).clamp(76, 108);
+        let act_chk_rc = UiRect::new(cx + cw - 16 - act_chk_w, upd_y + 3, act_chk_w, 24);
+
+        let dl_upd_lbl: Option<(String, bool, bool)> = if show_fresh_dl {
+            let lbl = match port_upd {
+                Some(PortUpdateState::UpdateAvailable { latest, .. }) if !latest.is_empty() => {
+                    format!("{} {latest}", uni_t(lang, "⬇ Download"))
+                }
+                _ => uni_t(lang, "⬇ Download").to_owned(),
+            };
+            Some((lbl, true, is_checking))
+        } else if can_upd {
+            Some((uni_t(lang, "⬇ Update").to_owned(), false, false))
+        } else {
+            None
+        };
+        let dl_upd_rc = dl_upd_lbl.as_ref().map(|(lbl, _, _)| {
+            let w = (r.measure(FontRole::UiBold, 10, lbl) + 20).clamp(96, 168);
+            UiRect::new(act_chk_rc.x - w - 6, upd_y + 3, w, 24)
+        });
+        let repo_btn_rc = if has_repo_url {
+            let right = dl_upd_rc.map(|rc| rc.x - 6).unwrap_or(act_chk_rc.x - 6);
+            let rlbl = uni_t(lang, "Repo ↗");
+            let rw = (r.measure(FontRole::UiBold, 10, rlbl) + 18).clamp(64, 90);
+            Some(UiRect::new(right - rw, upd_y + 3, rw, 24))
+        } else {
+            None
+        };
+        let strip_text_max_x = repo_btn_rc
+            .or(dl_upd_rc)
+            .map(|rc| rc.x - 10)
+            .unwrap_or(act_chk_rc.x - 10);
+        {
+            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let strip_bd = if can_upd {
+                with_alpha(pal.warning, 145)
+            } else if show_fresh_dl {
+                with_alpha(pal.accent, 145)
+            } else {
+                pal.border_subtle
+            };
+            c.fill_rounded_rect(cx + 16, upd_y, cw - 32, upd_h, 7, pal.bg_well);
+            c.stroke_rounded_rect(cx + 16, upd_y, cw - 32, upd_h, 7, strip_bd);
+
+            let h_chk = state.hover_id == HitId::UniCheckPortUpdates;
+            c.fill_rounded_rect(
+                act_chk_rc.x,
+                act_chk_rc.y,
+                act_chk_rc.w,
+                act_chk_rc.h,
+                6,
+                if h_chk { pal.bg_elevated } else { Rgba::new(255, 255, 255, 14) },
+            );
+            c.stroke_rounded_rect(act_chk_rc.x, act_chk_rc.y, act_chk_rc.w, act_chk_rc.h, 6, pal.border_strong);
+
+            if let (Some(drc), Some((_, is_fresh, disabled))) = (dl_upd_rc, dl_upd_lbl.as_ref()) {
+                let h_d = !*disabled && state.hover_id == HitId::UniUpdateActivePort;
+                let (dbg, dbd) = if *disabled {
+                    (Rgba::new(255, 255, 255, 10), pal.border_subtle)
+                } else if *is_fresh {
+                    (
+                        with_alpha(pal.accent, if h_d { 245 } else { 215 }),
+                        Rgba::new(255, 255, 255, 120),
+                    )
+                } else {
+                    (
+                        Rgba::new(251, 180, 36, if h_d { 68 } else { 40 }),
+                        pal.warning,
+                    )
+                };
+                c.fill_rounded_rect(drc.x, drc.y, drc.w, drc.h, 6, dbg);
+                c.stroke_rounded_rect(drc.x, drc.y, drc.w, drc.h, 6, dbd);
+            }
+
+            if let Some(rrc) = repo_btn_rc {
+                let h_r = state.hover_id == HitId::UniOpenPortRepo;
+                c.fill_rounded_rect(
+                    rrc.x,
+                    rrc.y,
+                    rrc.w,
+                    rrc.h,
+                    6,
+                    if h_r { pal.accent_soft } else { Rgba::new(255, 255, 255, 10) },
+                );
+                c.stroke_rounded_rect(
+                    rrc.x,
+                    rrc.y,
+                    rrc.w,
+                    rrc.h,
+                    6,
+                    if h_r { pal.accent } else { pal.border_strong },
+                );
+            }
+        }
+        let repo_lbl = if repo.display_repo.is_empty() {
+            "Local / Manual Build"
+        } else {
+            repo.display_repo
+        };
+        let repo_w = (r.measure(FontRole::MonoBold, 10, repo_lbl) + 4).min(240);
+        let repo_rc = UiRect::new(cx + 26, upd_y + 4, repo_w, 22);
+        r.draw_text_ellipsis(
+            repo_rc.x,
+            upd_y + 8,
+            (repo_rc.x + repo_w).min(strip_text_max_x),
+            FontRole::MonoBold,
+            10,
+            repo_lbl,
+            if has_repo_url { pal.accent } else { pal.text_muted },
+        );
+        if has_repo_url {
+            state.hit_rects.push((repo_rc, HitId::UniOpenPortRepo));
+        }
+
+        let status_x = repo_rc.x + repo_w + 12;
+        if let Some(PortUpdateState::Downloading { done_bytes, total_bytes, stage, .. }) = port_upd {
+            if strip_text_max_x > status_x + 120 {
+                let frac = if *total_bytes > 0 {
+                    (*done_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
+                } else {
+                    0.35
+                };
+                let bar_w = (strip_text_max_x - status_x - 160).clamp(80, 240);
+                {
+                    let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                    c.fill_rounded_rect(status_x, upd_y + 11, bar_w, 8, 4, Rgba::new(255, 255, 255, 22));
+                    c.fill_rounded_rect(
+                        status_x,
+                        upd_y + 11,
+                        ((bar_w as f32) * frac).max(6.0) as i32,
+                        8,
+                        4,
+                        pal.accent,
+                    );
+                }
+                let ptxt = format!(
+                    "{:.1}/{:.1} MB • {}",
+                    *done_bytes as f64 / 1_048_576.0,
+                    *total_bytes as f64 / 1_048_576.0,
+                    stage
+                );
+                r.draw_text_ellipsis(status_x + bar_w + 8, upd_y + 8, strip_text_max_x, FontRole::MonoReg, 10, &ptxt, pal.accent);
+            }
+        } else {
+            let st_txt = match port_upd {
+                None | Some(PortUpdateState::Idle) => {
+                    if port_dir_missing && has_upstream {
+                        uni_t(lang, "Not installed yet — click Download or Browse Folder.").to_owned()
+                    } else {
+                        uni_t(lang, "Active build uses upstream tracking — click Check to query latest release.").to_owned()
+                    }
+                }
+                Some(other) => other.short_status(),
+            };
+            let st_col = match port_upd {
+                Some(PortUpdateState::UpdateAvailable { .. }) => pal.warning,
+                Some(PortUpdateState::UpToDate { .. } | PortUpdateState::Installed { .. }) => pal.success,
+                Some(PortUpdateState::Error(_)) => pal.danger,
+                Some(PortUpdateState::Checking) => pal.accent,
+                _ if port_dir_missing && has_upstream => pal.text_primary,
+                _ => pal.text_secondary,
+            };
+            if strip_text_max_x > status_x + 20 {
+                r.draw_text_ellipsis(status_x, upd_y + 8, strip_text_max_x, FontRole::UiMed, 10, &st_txt, st_col);
+            }
+        }
+        let cbtw = r.measure(FontRole::UiBold, 10, chk_btn_lbl);
+        r.draw_text_ellipsis(
+            act_chk_rc.x + ((act_chk_rc.w - cbtw) / 2).max(4),
+            act_chk_rc.y + 6,
+            act_chk_rc.x + act_chk_rc.w - 4,
+            FontRole::UiBold,
+            10,
+            chk_btn_lbl,
+            pal.text_primary,
+        );
+        state.hit_rects.push((act_chk_rc, HitId::UniCheckPortUpdates));
+        if let (Some(drc), Some((ref dl_lbl, is_fresh, disabled))) = (dl_upd_rc, dl_upd_lbl) {
+            let dtw = r.measure(FontRole::UiBold, 10, dl_lbl);
+            let dcol = if disabled {
+                pal.text_muted
+            } else if is_fresh {
+                pal.text_on_accent
+            } else {
+                pal.warning
+            };
+            r.draw_text_ellipsis(
+                drc.x + ((drc.w - dtw) / 2).max(4),
+                drc.y + 6,
+                drc.x + drc.w - 4,
+                FontRole::UiBold,
+                10,
+                dl_lbl,
+                dcol,
+            );
+            if !disabled {
+                state.hit_rects.push((drc, HitId::UniUpdateActivePort));
+            }
+        }
+        if let Some(rrc) = repo_btn_rc {
+            let rlbl = uni_t(lang, "Repo ↗");
+            let rtw = r.measure(FontRole::UiBold, 10, rlbl);
+            r.draw_text_ellipsis(
+                rrc.x + ((rrc.w - rtw) / 2).max(4),
+                rrc.y + 6,
+                rrc.x + rrc.w - 4,
+                FontRole::UiBold,
+                10,
+                rlbl,
+                pal.accent,
+            );
+            state.hit_rects.push((rrc, HitId::UniOpenPortRepo));
+        }
+
         if show_bogdy_amd_warn {
-            let warn_y = cy + 84;
+            let warn_y = cy + 120;
             let warn_h = 30;
             let warn_msg = format!(
                 "Bogdy {bogdy_ver} is AMD-only — use VODKA/Larp on NVIDIA (or VIctory Suspect for NVIDIA GPUs)"
@@ -1632,10 +2143,53 @@ fn draw_home_view(
         c.fill_rounded_rect(cx, cy, cw, preset_card_h, 14, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, preset_card_h, 14, pal.border_subtle);
     }
-    r.draw_text_ellipsis(cx + 16, cy + 12, cx + 220, FontRole::UiBold, 13, uni_t(lang, "Top 5 Performance Presets"), pal.text_primary);
-    let open_gfx_rc = UiRect::new(cx + cw - 190, cy + 10, 176, 22);
+    let ph_lbl = uni_t(lang, "Top 5 Performance Presets");
+    let ph_w = r.measure(FontRole::UiBold, 13, ph_lbl).clamp(120, 228);
+    r.draw_text_ellipsis(cx + 16, cy + 12, cx + 16 + ph_w, FontRole::UiBold, 13, ph_lbl, pal.text_primary);
+    let open_gfx_lbl = uni_t(lang, "Open Graphics Manager →");
+    let open_gfx_w = (r.measure(FontRole::UiBold, 11, open_gfx_lbl) + 6).clamp(112, 196);
+    let open_gfx_rc = UiRect::new(cx + cw - 16 - open_gfx_w, cy + 10, open_gfx_w, 22);
+    let stock_active = state.uni_stock_zero_intervention;
+    let stock_lbl = if stock_active {
+        uni_t(lang, "✓ Stock (0 M0 Gfx)")
+    } else {
+        uni_t(lang, "↺ Reset to Stock (0 M0 Gfx)")
+    };
+    let stock_w = (r.measure(FontRole::UiBold, 10, stock_lbl) + 18).clamp(132, 220);
+    let stock_rc = UiRect::new(open_gfx_rc.x - stock_w - 8, cy + 8, stock_w, 24);
+    let stock_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
+    {
+        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let sbg = if stock_active {
+            with_alpha(pal.success, if stock_hov { 56 } else { 38 })
+        } else if stock_hov {
+            with_alpha(pal.success, 30)
+        } else {
+            Rgba::new(255, 255, 255, 14)
+        };
+        let sbd = if stock_active || stock_hov {
+            pal.success
+        } else {
+            with_alpha(pal.success, 130)
+        };
+        c.fill_rounded_rect(stock_rc.x, stock_rc.y, stock_rc.w, stock_rc.h, 7, sbg);
+        c.stroke_rounded_rect(stock_rc.x, stock_rc.y, stock_rc.w, stock_rc.h, 7, sbd);
+    }
+    let stw = r.measure(FontRole::UiBold, 10, stock_lbl);
+    r.draw_text_ellipsis(
+        stock_rc.x + ((stock_rc.w - stw) / 2).max(4),
+        stock_rc.y + 6,
+        stock_rc.x + stock_rc.w - 4,
+        FontRole::UiBold,
+        10,
+        stock_lbl,
+        if stock_active || stock_hov { pal.success } else { pal.text_primary },
+    );
+    state.hit_rects.push((stock_rc, HitId::UniResetStockZeroIntervention));
     let sub_max_x = if state.uni_can_undo_preset {
-        let undo_rc = UiRect::new(open_gfx_rc.x - 118, cy + 8, 108, 24);
+        let ulbl = uni_t(lang, "↺ Undo Preset");
+        let uw = (r.measure(FontRole::UiBold, 10, ulbl) + 16).clamp(84, 128);
+        let undo_rc = UiRect::new(stock_rc.x - uw - 8, cy + 8, uw, 24);
         let undo_hov = state.hover_id == HitId::UniUndoPreset;
         {
             let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
@@ -1653,7 +2207,6 @@ fn draw_home_view(
             );
             c.stroke_rounded_rect(undo_rc.x, undo_rc.y, undo_rc.w, undo_rc.h, 7, pal.warning);
         }
-        let ulbl = uni_t(lang, "↺ Undo Preset");
         let utw = r.measure(FontRole::UiBold, 10, ulbl);
         r.draw_text_ellipsis(
             undo_rc.x + ((undo_rc.w - utw) / 2).max(4),
@@ -1667,18 +2220,21 @@ fn draw_home_view(
         state.hit_rects.push((undo_rc, HitId::UniUndoPreset));
         undo_rc.x - 10
     } else {
-        open_gfx_rc.x - 10
+        stock_rc.x - 10
     };
-    r.draw_text_ellipsis(
-        cx + 224,
-        cy + 14,
-        sub_max_x,
-        FontRole::UiReg,
-        11,
-        uni_t(lang, "Instant one-click graphics presets tuned for your active build & GPU"),
-        pal.text_secondary,
-    );
-    r.draw_text_right(cx + cw - 16, cy + 13, open_gfx_rc.x, FontRole::UiBold, 11, uni_t(lang, "Open Graphics Manager →"), pal.accent);
+    let sub_x = cx + 16 + ph_w + 10;
+    if sub_max_x > sub_x + 60 {
+        r.draw_text_ellipsis(
+            sub_x,
+            cy + 14,
+            sub_max_x,
+            FontRole::UiReg,
+            11,
+            uni_t(lang, "Instant one-click graphics presets tuned for your active build & GPU"),
+            pal.text_secondary,
+        );
+    }
+    r.draw_text_right(cx + cw - 16, cy + 13, open_gfx_rc.x, FontRole::UiBold, 11, open_gfx_lbl, pal.accent);
     state.hit_rects.push((open_gfx_rc, HitId::UniNav(UniversalTab::Graphics)));
     draw_top5_preset_bar(r, state, pal, cx + 14, cy + 40, cw - 28);
     cy += preset_card_h + 14;
@@ -1691,20 +2247,20 @@ fn draw_home_view(
             if state.hw.is_amd {
                 action_items.push((
                     "AMD FSR 4.1.2 + FSR-FG 4.0.2".into(),
-                    if state.fsr_latest_ready { "INSTALLED" } else { "1-CLICK INSTALL" }.into(),
+                    uni_t(lang, if state.fsr_latest_ready { "INSTALLED" } else { "1-CLICK INSTALL" }).into(),
                     HitId::BtnInstallFsr,
                     u8::from(state.fsr_latest_ready),
                 ));
                 action_items.push((
                     "AMDNR 0.3.5.8 / AMDLSS5 Coexistence".into(),
-                    if state.amdnr_launcher_ready { "READY" } else { "INSTALL" }.into(),
+                    uni_t(lang, if state.amdnr_launcher_ready { "READY" } else { "INSTALL" }).into(),
                     HitId::BtnInstallAmdnr,
                     u8::from(state.amdnr_launcher_ready),
                 ));
             } else if state.hw.is_nvidia {
                 action_items.push((
                     "NeuralScreen v2.7.1 (DLSS 5)".into(),
-                    if state.dlss5_ready { "VERIFIED" } else { "1-CLICK INSTALL" }.into(),
+                    uni_t(lang, if state.dlss5_ready { "VERIFIED" } else { "1-CLICK INSTALL" }).into(),
                     HitId::BtnDlss5,
                     u8::from(state.dlss5_ready),
                 ));
@@ -1848,6 +2404,32 @@ fn draw_home_view(
                 0,
             ));
         }
+        RuntimeTarget::Tequila
+        | RuntimeTarget::Suspect
+        | RuntimeTarget::Mandy
+        | RuntimeTarget::Leila => {
+            if state.hw.is_amd {
+                action_items.push((
+                    "AMD FSR 4.1.2 + FSR-FG 4.0.2".into(),
+                    uni_t(lang, if state.fsr_latest_ready { "INSTALLED" } else { "INSTALL" }).into(),
+                    HitId::BtnInstallFsr,
+                    u8::from(state.fsr_latest_ready),
+                ));
+            } else if state.hw.is_nvidia {
+                action_items.push((
+                    "NeuralScreen v2.7.1 (DLSS 5)".into(),
+                    uni_t(lang, if state.dlss5_ready { "VERIFIED" } else { "INSTALL" }).into(),
+                    HitId::BtnDlss5,
+                    u8::from(state.dlss5_ready),
+                ));
+            }
+            action_items.push((
+                uni_t(lang, "Safe Launch Recovery (No FG/RT)").into(),
+                uni_t(lang, "SAFE RUN").into(),
+                HitId::BtnSafeLaunch,
+                0,
+            ));
+        }
         RuntimeTarget::TrainerOnly => {
             action_items.push((
                 "Open Unified Keybinds & [F4] Shortcuts".into(),
@@ -1864,74 +2446,271 @@ fn draw_home_view(
         }
     }
 
-    let rows = (action_items.len() + 1) / 2;
-    let panel_h = 46 + (rows as i32) * 48 + 8;
+    // Runtimes & Features Hub (3 tabs: Port Tools | Required Runtimes | Upscalers & Add-Ons)
+    let feat_tab = state.uni_feature_tab.min(2);
+    let hub_feature_idxs: Vec<usize> = if feat_tab == 1 {
+        state
+            .uni_features
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.category == FeatureCategory::RequiredRuntime)
+            .map(|(i, _)| i)
+            .collect()
+    } else if feat_tab == 2 {
+        state
+            .uni_features
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| {
+                matches!(
+                    f.category,
+                    FeatureCategory::GpuUpscaler | FeatureCategory::GoodToHave
+                )
+            })
+            .map(|(i, _)| i)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let item_count = if feat_tab == 0 {
+        action_items.len()
+    } else {
+        hub_feature_idxs.len().max(1)
+    };
+    let rows = (item_count + 1) / 2;
+    let row_step = if feat_tab == 0 { 48 } else { 58 };
+    let busy_extra = if state.uni_feature_busy.is_some() { 28 } else { 0 };
+    let panel_h = 46 + busy_extra + (rows as i32) * row_step + 10;
     {
         let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
         c.fill_rounded_rect(cx, cy, cw, panel_h, 14, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, panel_h, 14, pal.border_subtle);
     }
-    let tools_hdr = format!("{} — {}", active_rt.full_label(state.hw.is_amd), uni_t(lang, "Port Runtimes & Tools"));
-    r.draw_text_ellipsis(cx + 16, cy + 13, cx + cw - 200, FontRole::UiBold, 13, &tools_hdr, pal.text_primary);
-    let open_set_rc = UiRect::new(cx + cw - 190, cy + 11, 176, 22);
-    r.draw_text_right(cx + cw - 16, cy + 14, cx + cw - 190, FontRole::UiBold, 11, uni_t(lang, "Settings"), pal.text_muted);
-    state.hit_rects.push((open_set_rc, HitId::UniNav(UniversalTab::Settings)));
 
-    let item_gap = 12;
-    let item_w = (cw - 28 - item_gap) / 2;
-    for (idx, (title, badge, hit, tone)) in action_items.iter().enumerate() {
-        let col_i = (idx % 2) as i32;
-        let row_i = (idx / 2) as i32;
-        let rx = cx + 14 + col_i * (item_w + item_gap);
-        let ry = cy + 42 + row_i * 48;
-        let rc = UiRect::new(rx, ry, item_w, 40);
-        let hover = state.hover_id == *hit;
-        let badge_w = (r.measure(FontRole::MonoBold, 9, badge) + 18).clamp(96, 134);
-        let badge_x = rc.x + rc.w - badge_w - 10;
-        let (badge_bg, badge_fg, badge_bd) = match *tone {
-            1 => (Rgba::new(34, 211, 138, 32), pal.success, with_alpha(pal.success, 110)),
-            2 => (Rgba::new(251, 180, 36, 38), pal.warning, with_alpha(pal.warning, 165)),
-            _ => (pal.accent_soft, pal.accent, with_alpha(pal.accent, 110)),
-        };
+    // Right-aligned 3-tab segmented switcher inside Hub header
+    let tab_labels = [
+        (0u8, uni_t(lang, "Port Tools")),
+        (1u8, uni_t(lang, "Required Runtimes")),
+        (2u8, uni_t(lang, "Upscalers & Add-Ons")),
+    ];
+    let mut tab_x = cx + cw - 14;
+    let mut tab_rects: Vec<(UiRect, u8, &str)> = Vec::new();
+    for &(tid, tlbl) in tab_labels.iter().rev() {
+        let tw = (r.measure(FontRole::UiBold, 10, tlbl) + 20).clamp(86, 172);
+        tab_x -= tw;
+        tab_rects.push((UiRect::new(tab_x, cy + 9, tw, 24), tid, tlbl));
+        tab_x -= 6;
+    }
+    let tools_hdr = format!("{} — {}", active_rt.short_label(), uni_t(lang, "Runtimes & Features Hub"));
+    r.draw_text_ellipsis(cx + 16, cy + 13, tab_x - 8, FontRole::UiBold, 13, &tools_hdr, pal.text_primary);
+    for (trc, tid, tlbl) in tab_rects {
+        let act = feat_tab == tid;
+        let hov = state.hover_id == HitId::UniFeatureTab(tid);
         {
             let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
             c.fill_rounded_rect(
-                rc.x,
-                rc.y,
-                rc.w,
-                rc.h,
-                9,
-                if hover { pal.bg_elevated } else { pal.bg_well },
-            );
-            c.stroke_rounded_rect(
-                rc.x,
-                rc.y,
-                rc.w,
-                rc.h,
-                9,
-                if *tone == 2 {
-                    with_alpha(pal.warning, 145)
-                } else if hover {
-                    pal.border_strong
+                trc.x,
+                trc.y,
+                trc.w,
+                trc.h,
+                6,
+                if act {
+                    pal.accent_soft
+                } else if hov {
+                    pal.bg_elevated
                 } else {
-                    pal.border_subtle
+                    pal.bg_well
                 },
             );
-            c.fill_rounded_rect(badge_x, rc.y + 10, badge_w, 20, 6, badge_bg);
-            c.stroke_rounded_rect(badge_x, rc.y + 10, badge_w, 20, 6, badge_bd);
+            c.stroke_rounded_rect(
+                trc.x,
+                trc.y,
+                trc.w,
+                trc.h,
+                6,
+                if act { pal.accent } else { pal.border_subtle },
+            );
         }
-        r.draw_text_ellipsis(rc.x + 12, rc.y + 13, badge_x - 8, FontRole::UiBold, 11, title, pal.text_primary);
-        let btw = r.measure(FontRole::MonoBold, 9, badge);
-        r.draw_text(
-            badge_x + ((badge_w - btw) / 2).max(4),
-            rc.y + 14,
-            badge_x + badge_w - 4,
-            FontRole::MonoBold,
-            9,
-            badge,
-            badge_fg,
+        let ltw = r.measure(FontRole::UiBold, 10, tlbl);
+        r.draw_text_ellipsis(
+            trc.x + ((trc.w - ltw) / 2).max(4),
+            trc.y + 6,
+            trc.x + trc.w - 4,
+            FontRole::UiBold,
+            10,
+            tlbl,
+            if act { pal.accent } else { pal.text_secondary },
         );
-        state.hit_rects.push((rc, *hit));
+        state.hit_rects.push((trc, HitId::UniFeatureTab(tid)));
+    }
+
+    let mut grid_y = cy + 42;
+    if let Some((_, ref blbl, done, total, ref stage)) = state.uni_feature_busy {
+        let frac = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        let bw = cw - 28;
+        {
+            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            c.fill_rounded_rect(cx + 14, grid_y, bw, 20, 6, pal.bg_well);
+            c.fill_rounded_rect(
+                cx + 14,
+                grid_y,
+                ((bw as f32) * frac).max(8.0) as i32,
+                20,
+                6,
+                with_alpha(pal.accent, 65),
+            );
+            c.stroke_rounded_rect(cx + 14, grid_y, bw, 20, 6, with_alpha(pal.accent, 140));
+        }
+        let btxt = if total > 0 {
+            format!("{blbl}: {:.1}/{:.1} MB • {stage}", done as f64 / 1_048_576.0, total as f64 / 1_048_576.0)
+        } else {
+            format!("{blbl} • {stage}")
+        };
+        r.draw_text_ellipsis(cx + 22, grid_y + 4, cx + cw - 22, FontRole::MonoBold, 10, &btxt, pal.accent);
+        grid_y += busy_extra;
+    }
+
+    let item_gap = 12;
+    let item_w = (cw - 28 - item_gap) / 2;
+    if feat_tab == 0 {
+        for (idx, (title, badge, hit, tone)) in action_items.iter().enumerate() {
+            let col_i = (idx % 2) as i32;
+            let row_i = (idx / 2) as i32;
+            let rx = cx + 14 + col_i * (item_w + item_gap);
+            let ry = grid_y + row_i * 48;
+            let rc = UiRect::new(rx, ry, item_w, 40);
+            let hover = state.hover_id == *hit;
+            let badge_w = (r.measure(FontRole::MonoBold, 9, badge) + 18).clamp(96, 134);
+            let badge_x = rc.x + rc.w - badge_w - 10;
+            let (badge_bg, badge_fg, badge_bd) = match *tone {
+                1 => (Rgba::new(34, 211, 138, 32), pal.success, with_alpha(pal.success, 110)),
+                2 => (Rgba::new(251, 180, 36, 38), pal.warning, with_alpha(pal.warning, 165)),
+                _ => (pal.accent_soft, pal.accent, with_alpha(pal.accent, 110)),
+            };
+            {
+                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                c.fill_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9,
+                    if hover { pal.bg_elevated } else { pal.bg_well },
+                );
+                c.stroke_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9,
+                    if *tone == 2 {
+                        with_alpha(pal.warning, 145)
+                    } else if hover {
+                        pal.border_strong
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+                c.fill_rounded_rect(badge_x, rc.y + 10, badge_w, 20, 6, badge_bg);
+                c.stroke_rounded_rect(badge_x, rc.y + 10, badge_w, 20, 6, badge_bd);
+            }
+            r.draw_text_ellipsis(rc.x + 12, rc.y + 13, badge_x - 8, FontRole::UiBold, 11, title, pal.text_primary);
+            let btw = r.measure(FontRole::MonoBold, 9, badge);
+            r.draw_text(
+                badge_x + ((badge_w - btw) / 2).max(4),
+                rc.y + 14,
+                badge_x + badge_w - 4,
+                FontRole::MonoBold,
+                9,
+                badge,
+                badge_fg,
+            );
+            state.hit_rects.push((rc, *hit));
+        }
+    } else if hub_feature_idxs.is_empty() {
+        r.draw_text(
+            cx + 18,
+            grid_y + 16,
+            cx + cw - 18,
+            FontRole::UiReg,
+            12,
+            uni_t(lang, "No features in this category."),
+            pal.text_muted,
+        );
+    } else {
+        for (idx, &fi) in hub_feature_idxs.iter().enumerate() {
+            let spec = &state.uni_features[fi];
+            let col_i = (idx % 2) as i32;
+            let row_i = (idx / 2) as i32;
+            let rx = cx + 14 + col_i * (item_w + item_gap);
+            let ry = grid_y + row_i * 58;
+            let rc = UiRect::new(rx, ry, item_w, 50);
+            let hit = HitId::UniInstallFeature(spec.id);
+            let hover = state.hover_id == hit;
+            let (st_txt, st_col, st_bg, st_bd) = match &spec.status {
+                FeatureStatus::Ready(s) => (
+                    s.as_str(),
+                    pal.success,
+                    Rgba::new(34, 211, 138, 30),
+                    with_alpha(pal.success, 120),
+                ),
+                FeatureStatus::Missing(s) | FeatureStatus::UpdateAvailable(s) => (
+                    s.as_str(),
+                    pal.warning,
+                    Rgba::new(251, 180, 36, 36),
+                    with_alpha(pal.warning, 160),
+                ),
+                FeatureStatus::Optional(s) => (
+                    s.as_str(),
+                    pal.accent,
+                    pal.accent_soft,
+                    with_alpha(pal.accent, 115),
+                ),
+            };
+            let act_w = (r.measure(FontRole::MonoBold, 9, spec.action_label) + 18).clamp(84, 132);
+            let act_x = rc.x + rc.w - act_w - 10;
+            {
+                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                c.fill_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9,
+                    if hover { pal.bg_elevated } else { pal.bg_well },
+                );
+                c.stroke_rounded_rect(
+                    rc.x,
+                    rc.y,
+                    rc.w,
+                    rc.h,
+                    9,
+                    if hover { pal.accent } else { pal.border_subtle },
+                );
+                c.fill_rounded_rect(act_x, rc.y + 15, act_w, 20, 6, st_bg);
+                c.stroke_rounded_rect(act_x, rc.y + 15, act_w, 20, 6, st_bd);
+            }
+            let title_max_x = act_x - 8;
+            r.draw_text_ellipsis(rc.x + 12, rc.y + 9, title_max_x, FontRole::UiBold, 11, spec.label, pal.text_primary);
+            let sub_line = format!("{st_txt} • {}", spec.detail);
+            r.draw_text_ellipsis(rc.x + 12, rc.y + 28, title_max_x, FontRole::UiReg, 10, &sub_line, st_col);
+            let atw = r.measure(FontRole::MonoBold, 9, spec.action_label);
+            r.draw_text_ellipsis(
+                act_x + ((act_w - atw) / 2).max(4),
+                rc.y + 19,
+                act_x + act_w - 4,
+                FontRole::MonoBold,
+                9,
+                spec.action_label,
+                st_col,
+            );
+            state.hit_rects.push((rc, hit));
+        }
     }
 
     let content_bottom = cy + panel_h + state.uni_scroll_y;
@@ -2078,15 +2857,21 @@ fn draw_settings_view(
                 state.gh_advice.frame_generation
             )
         };
-        let adv_text_max_x = if state.uni_can_undo_preset {
-            let undo_rc = UiRect::new(cx + cw - 110, cy + 3, 104, 24);
+        {
+            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            c.fill_rounded_rect(cx, cy, cw, adv_h, 8, pal.bg_surface);
+            c.stroke_rounded_rect(cx, cy, cw, adv_h, 8, with_alpha(pal.accent, 115));
+            c.fill_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, pal.accent_soft);
+            c.stroke_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, with_alpha(pal.accent, 150));
+        }
+        let mut right_edge = cx + cw - 6;
+        if state.uni_can_undo_preset {
+            let ulbl = uni_t(lang, "↺ Undo Preset");
+            let uw = (r.measure(FontRole::UiBold, 10, ulbl) + 16).clamp(84, 124);
+            let undo_rc = UiRect::new(right_edge - uw, cy + 3, uw, 24);
             let undo_hov = state.hover_id == HitId::UniUndoPreset;
             {
                 let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-                c.fill_rounded_rect(cx, cy, cw, adv_h, 8, pal.bg_surface);
-                c.stroke_rounded_rect(cx, cy, cw, adv_h, 8, with_alpha(pal.accent, 115));
-                c.fill_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, pal.accent_soft);
-                c.stroke_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, with_alpha(pal.accent, 150));
                 c.fill_rounded_rect(
                     undo_rc.x,
                     undo_rc.y,
@@ -2101,7 +2886,6 @@ fn draw_settings_view(
                 );
                 c.stroke_rounded_rect(undo_rc.x, undo_rc.y, undo_rc.w, undo_rc.h, 6, pal.warning);
             }
-            let ulbl = uni_t(lang, "↺ Undo Preset");
             let utw = r.measure(FontRole::UiBold, 10, ulbl);
             r.draw_text_ellipsis(
                 undo_rc.x + ((undo_rc.w - utw) / 2).max(4),
@@ -2113,17 +2897,39 @@ fn draw_settings_view(
                 pal.warning,
             );
             state.hit_rects.push((undo_rc, HitId::UniUndoPreset));
-            undo_rc.x - 10
-        } else {
+            right_edge = undo_rc.x - 6;
+        }
+        if state.uni_stock_zero_intervention {
+            let sp_lbl = uni_t(lang, "✓ Stock (0 M0 Gfx)");
+            let sp_w = (r.measure(FontRole::UiBold, 10, sp_lbl) + 16).clamp(112, 168);
+            let sp_rc = UiRect::new(right_edge - sp_w, cy + 3, sp_w, 24);
+            let sp_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
             {
                 let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-                c.fill_rounded_rect(cx, cy, cw, adv_h, 8, pal.bg_surface);
-                c.stroke_rounded_rect(cx, cy, cw, adv_h, 8, with_alpha(pal.accent, 115));
-                c.fill_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, pal.accent_soft);
-                c.stroke_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, with_alpha(pal.accent, 150));
+                c.fill_rounded_rect(
+                    sp_rc.x,
+                    sp_rc.y,
+                    sp_rc.w,
+                    sp_rc.h,
+                    6,
+                    with_alpha(pal.success, if sp_hov { 54 } else { 36 }),
+                );
+                c.stroke_rounded_rect(sp_rc.x, sp_rc.y, sp_rc.w, sp_rc.h, 6, pal.success);
             }
-            cx + cw - 10
-        };
+            let sptw = r.measure(FontRole::UiBold, 10, sp_lbl);
+            r.draw_text_ellipsis(
+                sp_rc.x + ((sp_rc.w - sptw) / 2).max(4),
+                sp_rc.y + 6,
+                sp_rc.x + sp_rc.w - 4,
+                FontRole::UiBold,
+                10,
+                sp_lbl,
+                pal.success,
+            );
+            state.hit_rects.push((sp_rc, HitId::UniResetStockZeroIntervention));
+            right_edge = sp_rc.x - 6;
+        }
+        let adv_text_max_x = right_edge - 4;
         let btw = r.measure(FontRole::MonoBold, 9, &adv_badge);
         r.draw_text(
             cx + 6 + ((adv_badge_w - btw) / 2).max(4),
@@ -2521,6 +3327,54 @@ fn draw_right_inspector(
     r.draw_text_ellipsis(rst_sec.x + 10, rst_sec.y + 8, rst_sec.x + iw - 8, FontRole::UiMed, 11, uni_t(lang, "Reset section to Balanced defaults"), pal.text_muted);
     state.hit_rects.push((rst_sec, HitId::UniResetSection));
     iy += 38;
+
+    let rst_stock_rc = UiRect::new(ix, iy, iw, 34);
+    let rst_stock_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
+    let stock_active = state.uni_stock_zero_intervention;
+    {
+        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let bg = if stock_active {
+            with_alpha(pal.success, if rst_stock_hov { 54 } else { 36 })
+        } else if rst_stock_hov {
+            with_alpha(pal.success, 28)
+        } else {
+            Rgba::new(255, 255, 255, 10)
+        };
+        let bd = if stock_active || rst_stock_hov {
+            pal.success
+        } else {
+            with_alpha(pal.success, 130)
+        };
+        c.fill_rounded_rect(rst_stock_rc.x, rst_stock_rc.y, rst_stock_rc.w, rst_stock_rc.h, 9, bg);
+        c.stroke_rounded_rect(rst_stock_rc.x, rst_stock_rc.y, rst_stock_rc.w, rst_stock_rc.h, 9, bd);
+    }
+    let rst_stock_lbl = if stock_active {
+        uni_t(lang, "✓ Stock Active (0 M0 Gfx)")
+    } else {
+        uni_t(lang, "↺ Reset to Stock (0 M0 Gfx)")
+    };
+    let rs_tw = r.measure(FontRole::UiBold, 11, rst_stock_lbl);
+    r.draw_text_ellipsis(
+        rst_stock_rc.x + ((rst_stock_rc.w - rs_tw) / 2).max(6),
+        rst_stock_rc.y + 10,
+        rst_stock_rc.x + iw - 6,
+        FontRole::UiBold,
+        11,
+        rst_stock_lbl,
+        if stock_active || rst_stock_hov { pal.success } else { pal.text_primary },
+    );
+    state.hit_rects.push((rst_stock_rc, HitId::UniResetStockZeroIntervention));
+    iy += 37;
+    r.draw_text_ellipsis(
+        ix + 4,
+        iy,
+        ix + iw - 4,
+        FontRole::UiReg,
+        9,
+        uni_t(lang, "Zero M0 preset/INI/env overrides; F4 stays on"),
+        if stock_active { pal.success } else { pal.text_muted },
+    );
+    iy += 20;
 
     let save_rc = UiRect::new(ix, iy, iw, 34);
     {
@@ -3245,23 +4099,49 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
     r.draw_text(ver_rc.x + 10, ver_rc.y + 22, ver_rc.x + ver_rc.w - 4, FontRole::MonoBold, 9, "SHA-256 OK", pal.success);
     state.hit_rects.push((ver_rc, HitId::BtnActivityLog));
 
-    // Status + Runtime Chip + Live Preset Summary
-    {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_circle_aa(116.0, (dy + 22) as f32, 4.0, pal.success);
-        c.fill_rounded_rect(236, dy + 13, 156, 19, 5, Rgba::new(255, 255, 255, 16));
-    }
+    // Status + Runtime Chip + Live Preset Summary (chip placed dynamically after status text)
     let lang = state.language;
+    let dock_rt = state.uni_runtime;
+    let dock_dot_col = if state.status_banner.is_some() || dock_rt == RuntimeTarget::TrainerOnly {
+        pal.success
+    } else if state.uni_paths.get(dock_rt).is_some() && !is_runtime_installed(state, dock_rt) {
+        pal.accent
+    } else if state.uni_paths.get(dock_rt).is_none()
+        && universal_ops::port_upstream_repo(dock_rt).host_kind != RepoHostKind::None
+    {
+        pal.warning
+    } else {
+        pal.success
+    };
     let status_title = if let Some((ref msg, _, _)) = state.status_banner {
         msg.as_str()
+    } else if dock_rt != RuntimeTarget::TrainerOnly
+        && state.uni_paths.get(dock_rt).is_some()
+        && !is_runtime_installed(state, dock_rt)
+    {
+        uni_t(lang, "Auto-installs M0 on Play")
+    } else if dock_rt != RuntimeTarget::TrainerOnly
+        && state.uni_paths.get(dock_rt).is_none()
+        && universal_ops::port_upstream_repo(dock_rt).host_kind != RepoHostKind::None
+    {
+        uni_t(lang, "Downloads port on Play")
     } else {
         uni_t(lang, "Ready to play")
     };
-    r.draw_text_ellipsis(126, dy + 15, 230, FontRole::UiBold, 13, status_title, pal.text_primary);
+    let status_max_w = 300;
+    let status_w = r.measure(FontRole::UiBold, 13, status_title).clamp(48, status_max_w);
+    let chip_x = (126 + status_w + 8).min(586);
+    let chip_w = 156.min((748 - chip_x).max(96));
+    {
+        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        c.fill_circle_aa(116.0, (dy + 22) as f32, 4.0, dock_dot_col);
+        c.fill_rounded_rect(chip_x, dy + 13, chip_w, 19, 5, Rgba::new(255, 255, 255, 16));
+    }
+    r.draw_text_ellipsis(126, dy + 15, chip_x - 8, FontRole::UiBold, 13, status_title, pal.text_primary);
     r.draw_text_ellipsis(
-        242,
+        chip_x + 6,
         dy + 16,
-        388,
+        chip_x + chip_w - 6,
         FontRole::MonoBold,
         10,
         state.uni_runtime.dock_chip(state.hw.is_amd),
@@ -3273,9 +4153,14 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
         2 => "PS5 Pro",
         _ => "Series X",
     };
+    let preset_lbl = if state.uni_stock_zero_intervention {
+        uni_t(lang, "Stock (0 M0 Gfx)")
+    } else {
+        uni_t(lang, state.uni_preset.name())
+    };
     let summary = format!(
         "{}, {}, {}, {}×{} @ {}Hz",
-        state.uni_preset.name(),
+        preset_lbl,
         target_lbl,
         universal_ops::format_setting_value(
             SettingId::UpscalerEngine,
@@ -3461,7 +4346,7 @@ fn draw_uni_uninstall_modal(r: &mut LauncherRenderer, state: &mut LauncherState,
         mx + mw - 20,
         FontRole::UiReg,
         11,
-        "Removes M0 proxy/mod DLL from this build and restores any preserved dxgi_chain.dll cleanly.",
+        uni_t(state.language, "Removes M0 proxy/mod DLL from this build and restores any preserved dxgi_chain.dll cleanly."),
         pal.text_secondary,
     );
     let cancel_rc = UiRect::new(mx + mw - 234, my + mh - 50, 100, 34);

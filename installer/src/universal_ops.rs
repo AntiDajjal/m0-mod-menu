@@ -17,30 +17,62 @@ use crate::ops;
 use crate::ui_state::AppEdition;
 
 /// Active GTA VI PC port / runtime pipeline selected in the Universal Launcher Top Command Bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Existing discriminants `0..=4` stay stable for backward compatibility.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeTarget {
     Larp = 0,
     Vodka = 1,
     Bogdy = 2,
     Lmb = 3,
     TrainerOnly = 4,
+    Tequila = 5,
+    Suspect = 6,
+    Mandy = 7,
+    Leila = 8,
 }
 
+/// Number of concrete game ports (all `RuntimeTarget` variants except `TrainerOnly`).
+pub const PORT_COUNT: usize = 8;
+
 impl RuntimeTarget {
-    pub const ALL: [RuntimeTarget; 5] = [
+    pub const ALL: [RuntimeTarget; 9] = [
         RuntimeTarget::Larp,
         RuntimeTarget::Vodka,
+        RuntimeTarget::Tequila,
         RuntimeTarget::Bogdy,
+        RuntimeTarget::Suspect,
         RuntimeTarget::Lmb,
+        RuntimeTarget::Mandy,
+        RuntimeTarget::Leila,
         RuntimeTarget::TrainerOnly,
     ];
+
+    /// Fixed slot index `0..PORT_COUNT` for per-port arrays (`uni_installed`, `port_updates`).
+    /// Slots `0..=3` preserve the legacy Larp/Vodka/Bogdy/LMB order.
+    pub const fn port_index(self) -> Option<usize> {
+        match self {
+            Self::Larp => Some(0),
+            Self::Vodka => Some(1),
+            Self::Bogdy => Some(2),
+            Self::Lmb => Some(3),
+            Self::Tequila => Some(4),
+            Self::Suspect => Some(5),
+            Self::Mandy => Some(6),
+            Self::Leila => Some(7),
+            Self::TrainerOnly => None,
+        }
+    }
 
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Larp => "Larp",
             Self::Vodka => "Vodka",
+            Self::Tequila => "Tequila",
             Self::Bogdy => "Bogdy",
+            Self::Suspect => "Suspect",
             Self::Lmb => "LMB",
+            Self::Mandy => "Mandy",
+            Self::Leila => "Leila",
             Self::TrainerOnly => "Trainer",
         }
     }
@@ -49,6 +81,7 @@ impl RuntimeTarget {
         match self {
             Self::Larp => "Larp Full Edition",
             Self::Vodka => "VODKA Booster",
+            Self::Tequila => "Tequila RTX Parity",
             Self::Bogdy => {
                 if is_amd {
                     "Bogdy AMD (FSR 4)"
@@ -56,7 +89,10 @@ impl RuntimeTarget {
                     "Bogdy NVIDIA Pro"
                 }
             }
+            Self::Suspect => "VIctory Suspect",
             Self::Lmb => "LarpMoreBetter (LMB)",
+            Self::Mandy => "Mandy PC Port",
+            Self::Leila => "Leila Portable",
             Self::TrainerOnly => "Trainer Only (F4)",
         }
     }
@@ -65,6 +101,7 @@ impl RuntimeTarget {
         match self {
             Self::Larp => "Larp/bin/dxgi.dll",
             Self::Vodka => "Vodka/dxgi.dll",
+            Self::Tequila => "Tequila/mods/M0",
             Self::Bogdy => {
                 if is_amd {
                     "Bogdy AMD (ENV_AMD)"
@@ -72,7 +109,10 @@ impl RuntimeTarget {
                     "Bogdy NV (Streamline)"
                 }
             }
+            Self::Suspect => "Suspect/mods/M0",
             Self::Lmb => "LMB mods\\M0ModMenu.dll",
+            Self::Mandy => "Mandy/mods/M0",
+            Self::Leila => "Leila/mods/M0 (Isolated)",
             Self::TrainerOnly => "Trainer Only (F4)",
         }
     }
@@ -81,19 +121,23 @@ impl RuntimeTarget {
         match self {
             Self::Larp => "larp",
             Self::Vodka => "vodka",
+            Self::Tequila => "tequila",
             Self::Bogdy => "bogdy",
+            Self::Suspect => "suspect",
             Self::Lmb => "lmb",
+            Self::Mandy => "mandy",
+            Self::Leila => "leila",
             Self::TrainerOnly => "trainer",
         }
     }
 
     pub const fn to_legacy_edition(self) -> AppEdition {
         match self {
-            Self::Larp => AppEdition::LarpSetup,
+            Self::Larp | Self::Tequila | Self::Suspect | Self::Mandy => AppEdition::LarpSetup,
             Self::Vodka => AppEdition::VodkaBooster,
             Self::Bogdy => AppEdition::VictoryBogdyNvidia,
             Self::Lmb => AppEdition::LarpMoreBetter,
-            Self::TrainerOnly => AppEdition::TrainerOnly,
+            Self::Leila | Self::TrainerOnly => AppEdition::TrainerOnly,
         }
     }
 
@@ -110,9 +154,13 @@ impl RuntimeTarget {
     pub fn from_cli(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "larp" | "larpcity" => Some(Self::Larp),
-            "vodka" => Some(Self::Vodka),
+            "vodka" | "vodka-continued" => Some(Self::Vodka),
+            "tequila" => Some(Self::Tequila),
             "bogdy" | "victory" | "brodgy" => Some(Self::Bogdy),
+            "suspect" | "victory-suspect" => Some(Self::Suspect),
             "lmb" | "larpmorebetter" | "larp-more-better" => Some(Self::Lmb),
+            "mandy" => Some(Self::Mandy),
+            "leila" => Some(Self::Leila),
             "trainer" | "trainer-only" | "f4" | "standalone" => Some(Self::TrainerOnly),
             _ => None,
         }
@@ -124,8 +172,12 @@ impl RuntimeTarget {
 pub struct UniversalPaths {
     pub larp: Option<PathBuf>,
     pub vodka: Option<PathBuf>,
+    pub tequila: Option<PathBuf>,
     pub bogdy: Option<PathBuf>,
+    pub suspect: Option<PathBuf>,
     pub lmb: Option<PathBuf>,
+    pub mandy: Option<PathBuf>,
+    pub leila: Option<PathBuf>,
 }
 
 impl UniversalPaths {
@@ -133,8 +185,12 @@ impl UniversalPaths {
         Self {
             larp: ops::auto_detect_larp_dir(),
             vodka: ops::auto_detect_vodka_dir(),
+            tequila: ops::auto_detect_tequila_dir(),
             bogdy: ops::auto_detect_bogdy_dir(),
+            suspect: ops::auto_detect_suspect_dir(),
             lmb: ops::auto_detect_lmb_dir(),
+            mandy: ops::auto_detect_mandy_dir(),
+            leila: ops::auto_detect_leila_dir(),
         }
     }
 
@@ -142,8 +198,12 @@ impl UniversalPaths {
         match rt {
             RuntimeTarget::Larp => self.larp.as_deref(),
             RuntimeTarget::Vodka => self.vodka.as_deref(),
+            RuntimeTarget::Tequila => self.tequila.as_deref(),
             RuntimeTarget::Bogdy => self.bogdy.as_deref(),
+            RuntimeTarget::Suspect => self.suspect.as_deref(),
             RuntimeTarget::Lmb => self.lmb.as_deref(),
+            RuntimeTarget::Mandy => self.mandy.as_deref(),
+            RuntimeTarget::Leila => self.leila.as_deref(),
             RuntimeTarget::TrainerOnly => None,
         }
     }
@@ -152,8 +212,12 @@ impl UniversalPaths {
         match rt {
             RuntimeTarget::Larp => self.larp = path,
             RuntimeTarget::Vodka => self.vodka = path,
+            RuntimeTarget::Tequila => self.tequila = path,
             RuntimeTarget::Bogdy => self.bogdy = path,
+            RuntimeTarget::Suspect => self.suspect = path,
             RuntimeTarget::Lmb => self.lmb = path,
+            RuntimeTarget::Mandy => self.mandy = path,
+            RuntimeTarget::Leila => self.leila = path,
             RuntimeTarget::TrainerOnly => {}
         }
     }
@@ -163,20 +227,37 @@ impl UniversalPaths {
             RuntimeTarget::Larp
         } else if self.vodka.is_some() {
             RuntimeTarget::Vodka
+        } else if self.tequila.is_some() {
+            RuntimeTarget::Tequila
         } else if self.bogdy.is_some() {
             RuntimeTarget::Bogdy
+        } else if self.suspect.is_some() {
+            RuntimeTarget::Suspect
         } else if self.lmb.is_some() {
             RuntimeTarget::Lmb
+        } else if self.mandy.is_some() {
+            RuntimeTarget::Mandy
+        } else if self.leila.is_some() {
+            RuntimeTarget::Leila
         } else {
             RuntimeTarget::Larp
         }
     }
 
     pub fn detected_count(&self) -> usize {
-        [&self.larp, &self.vodka, &self.bogdy, &self.lmb]
-            .iter()
-            .filter(|p| p.is_some())
-            .count()
+        [
+            &self.larp,
+            &self.vodka,
+            &self.tequila,
+            &self.bogdy,
+            &self.suspect,
+            &self.lmb,
+            &self.mandy,
+            &self.leila,
+        ]
+        .iter()
+        .filter(|p| p.is_some())
+        .count()
     }
 }
 
@@ -252,7 +333,8 @@ impl Top5Preset {
         match self {
             Self::MaxFps => {
                 cfg.apply_preset(SmartPreset::MaxFpsSeriesS, hw);
-                cfg.f10_picture_target = F10PictureTarget::SeriesS1080Quality2xFg;
+                // Preserve SmartPreset::MaxFpsSeriesS's resolution- & low-Hz-aware target
+                // (never blindly force 1080p + 2x FG on 1440p/4K or 60 Hz displays).
                 cfg.ultra_rt_visuals = false;
                 cfg.ps5_pro_quality = false;
                 cfg.dlss5_enabled = false;
@@ -266,10 +348,8 @@ impl Top5Preset {
                 cfg.gh_record_room = true;
                 cfg.vodka_ray_reconstruction = false;
                 cfg.vodka_draw_scale_pct = 75;
-                if adv.limit_busy_rows {
-                    cfg.vodka_crowd_density_pct = 75;
-                    cfg.vodka_traffic_density_pct = 75;
-                }
+                cfg.vodka_crowd_density_pct = 75;
+                cfg.vodka_traffic_density_pct = 75;
                 if hw.is_nvidia {
                     cfg.reflex_mode = ReflexMode::Reflex1;
                 } else if hw.is_amd {
@@ -308,20 +388,37 @@ impl Top5Preset {
                 cfg.apply_preset(SmartPreset::SmartBalanced, hw);
                 cfg.vodka_sharpener = VodkaSharpenerMode::Rcas;
                 cfg.vodka_draw_scale_pct = 100;
+                let low_hz = hw.is_low_refresh_panel();
                 cfg.f10_picture_target = match adv.tier {
                     GhPresetTier::Light => {
                         if hw.display_res_tier() >= 1440 {
-                            F10PictureTarget::SeriesS1440Quality2xFg
+                            if low_hz {
+                                F10PictureTarget::SeriesS1440NoFg
+                            } else {
+                                F10PictureTarget::SeriesS1440Quality2xFg
+                            }
+                        } else if low_hz {
+                            F10PictureTarget::SeriesS1080NoFg
                         } else {
                             F10PictureTarget::SeriesS1080Quality2xFg
                         }
                     }
                     GhPresetTier::Balanced | GhPresetTier::High => {
-                        F10PictureTarget::SeriesX1440Quality2xFg
+                        if low_hz {
+                            F10PictureTarget::SeriesX1440NoFg
+                        } else {
+                            F10PictureTarget::SeriesX1440Quality2xFg
+                        }
                     }
                     GhPresetTier::Max => {
                         if hw.display_res_tier() >= 2160 {
-                            F10PictureTarget::SeriesX4kQuality3xFg
+                            if low_hz {
+                                F10PictureTarget::SeriesX4kNoFg
+                            } else {
+                                F10PictureTarget::SeriesX4kQuality3xFg
+                            }
+                        } else if low_hz {
+                            F10PictureTarget::SeriesX1440NoFg
                         } else {
                             F10PictureTarget::SeriesX1440Quality2xFg
                         }
@@ -345,7 +442,11 @@ impl Top5Preset {
                 cfg.neural_clarity = NeuralClarityMode::Crisp;
                 if hw.is_nvidia {
                     cfg.upscaler_choice = UpscalerChoiceMode::Dlss;
-                    cfg.dlss_preset = DlssPresetMode::ModelM;
+                    cfg.dlss_preset = if hw.supports_dlss_fg() {
+                        DlssPresetMode::ModelM
+                    } else {
+                        DlssPresetMode::ModelK
+                    };
                 } else if hw.is_amd {
                     cfg.upscaler_choice = UpscalerChoiceMode::Fsr;
                     cfg.fsr_fg_version = FsrFgVersionMode::V402;
@@ -4008,6 +4109,30 @@ fn uninstall_complete_launcher_inner(
                 Err(e) => logs.push(format!("LMB skipped: {e}")),
             }
         }
+        if let Some(dir) = paths.tequila.as_deref() {
+            match ops::uninstall_m0_tequila(dir, true) {
+                Ok(lines) => logs.extend(lines),
+                Err(e) => logs.push(format!("Tequila skipped: {e}")),
+            }
+        }
+        if let Some(dir) = paths.suspect.as_deref() {
+            match ops::uninstall_m0_suspect(dir, true) {
+                Ok(lines) => logs.extend(lines),
+                Err(e) => logs.push(format!("Suspect skipped: {e}")),
+            }
+        }
+        if let Some(dir) = paths.mandy.as_deref() {
+            match ops::uninstall_m0_mandy(dir, true) {
+                Ok(lines) => logs.extend(lines),
+                Err(e) => logs.push(format!("Mandy skipped: {e}")),
+            }
+        }
+        if let Some(dir) = paths.leila.as_deref() {
+            match ops::uninstall_m0_leila(dir, true) {
+                Ok(lines) => logs.extend(lines),
+                Err(e) => logs.push(format!("Leila skipped: {e}")),
+            }
+        }
     }
 
     // Clean standalone staging directory first (may live inside or outside %LOCALAPPDATA%\M0ModMenu).
@@ -4232,8 +4357,12 @@ fn admin_requirement_reason_unprivileged(
     for (name, opt) in [
         ("Larp", &paths.larp),
         ("VODKA", &paths.vodka),
+        ("Tequila", &paths.tequila),
         ("Bogdy", &paths.bogdy),
+        ("Suspect", &paths.suspect),
         ("LMB", &paths.lmb),
+        ("Mandy", &paths.mandy),
+        ("Leila", &paths.leila),
     ] {
         if let Some(dir) = opt.as_deref()
             && is_protected_or_readonly_dir(dir)
@@ -4295,28 +4424,29 @@ pub const GH_FITTED: &[&str] = &[
     "reflex",
 ];
 
-/// Golden Hour Light tier (48 validated `settings.ini` keys) tuned for maximum raw FPS.
+/// Golden Hour Light tier (48 validated `settings.ini` keys) tuned for maximum raw FPS
+/// while keeping Xbox Series S retail shadow/GI/lighting floors to prevent sun-shadow flickering.
 pub const GH_LIGHT: &[(&str, &str)] = &[
     // Lighting / GI / RT (9)
-    ("global_illumination_quality", "low"),
+    ("global_illumination_quality", "medium"),
     ("reflection_quality", "low"),
     ("mirror_quality", "low"),
-    ("lighting_quality", "low"),
+    ("lighting_quality", "medium"),
     ("bvh_quality", "low"),
-    ("rt_directional_shadows", "off"),
-    ("rt_local_shadows", "off"),
+    ("rt_directional_shadows", "low"),
+    ("rt_local_shadows", "low"),
     ("rt_lod_light_shadows", "off"),
-    ("rt_dynamic_shadows", "off"),
+    ("rt_dynamic_shadows", "on"),
     // Shadows (9)
-    ("directional_shadow_quality", "low"),
+    ("directional_shadow_quality", "medium"),
     ("local_shadow_quality", "low"),
-    ("shadow_soft_shadows", "low"),
-    ("directional_screen_space_shadow_quality", "1"),
+    ("shadow_soft_shadows", "default"),
+    ("directional_screen_space_shadow_quality", "0"),
     ("shadow_alpha_shadow_quality", "low"),
     ("shadow_alpha_tinted_shadows", "off"),
     ("shadow_grass_shadows", "low"),
     ("shadow_long_shadows", "off"),
-    ("shadow_particle_shadows", "off"),
+    ("shadow_particle_shadows", "default"),
     // Volumetrics, Water, Particles & Shaders (14)
     ("volumetrics_quality", "low"),
     ("volumetrics_lighting_quality", "low"),
@@ -4333,15 +4463,15 @@ pub const GH_LIGHT: &[(&str, &str)] = &[
     ("pom_quality", "low"),
     ("decal_quality", "low"),
     // Busy / Streaming / Geometry / Hair / Fur (16)
-    ("lod_scale", "0.75"),
-    ("grass_lod", "0.5"),
-    ("small_cull_threshold", "2"),
-    ("max_tex_upgrades_per_frame", "4"),
+    ("lod_scale", "0.5"),
+    ("grass_lod", "0.25"),
+    ("small_cull_threshold", "4"),
+    ("max_tex_upgrades_per_frame", "5"),
     ("texture_streaming_quality", "low"),
     ("ped_max_texture_quality", "medium"),
     ("ped_prop_max_texture_quality", "medium"),
     ("vehicle_max_texture_quality", "medium"),
-    ("vehicle_hd_count", "1"),
+    ("vehicle_hd_count", "0"),
     ("weapon_max_texture_quality", "medium"),
     ("tree_quality", "low"),
     ("tree_tessellation_enabled", "off"),
@@ -4821,7 +4951,14 @@ pub fn apply_gh_settings_preset(
     let tier = match preset {
         Top5Preset::MaxFps => GhPresetTier::Light,
         Top5Preset::Performance => GhPresetTier::Balanced,
-        Top5Preset::Balanced => advice.tier,
+        // Keep Balanced strictly above Performance even on entry-level GPUs whose advisor tier is Light.
+        Top5Preset::Balanced => {
+            if advice.tier == GhPresetTier::Light {
+                GhPresetTier::Balanced
+            } else {
+                advice.tier
+            }
+        }
         Top5Preset::TopNotchVisuals => GhPresetTier::Max,
         Top5Preset::Custom => {
             return Ok("Custom preset keeps your current settings.ini unchanged.".into());
@@ -4893,7 +5030,21 @@ pub fn apply_gh_settings_preset(
             continue;
         }
 
-        let mut desired = if tier == GhPresetTier::Balanced {
+        let mut desired = if preset == Top5Preset::Performance {
+            match k {
+                "rt_directional_shadows" | "rt_local_shadows" => "low".to_owned(),
+                "rt_lod_light_shadows" | "tree_tessellation_enabled" => "off".to_owned(),
+                "rt_dynamic_shadows" => "on".to_owned(),
+                "directional_screen_space_shadow_quality" => "0".to_owned(),
+                _ if GH_BUSY.contains(&k) => "default".to_owned(),
+                _ => match v {
+                    "low" => "medium".to_owned(),
+                    "off" => "off".to_owned(),
+                    "1" => "2".to_owned(),
+                    other => other.to_owned(),
+                },
+            }
+        } else if tier == GhPresetTier::Balanced {
             "default".to_owned()
         } else {
             v.to_owned()
@@ -4911,6 +5062,10 @@ pub fn apply_gh_settings_preset(
         if advice.limit_busy_rows && tier > GhPresetTier::Balanced && GH_BUSY.contains(&k) {
             desired = "default".to_owned();
         }
+        // Tequila v1.0.1-rc2 `Ememas07#73`: AMD RX 7000/9000 hold `rt_local_shadows = low` to avoid DEVICE_HUNG.
+        if hw.needs_amd_rt_local_shadows_low() && k == "rt_local_shadows" {
+            desired = "low".to_owned();
+        }
 
         let validated = validate_against_template(target_key, &desired, &allowed_map, is_gh);
         planned.push((target_key, validated));
@@ -4918,8 +5073,9 @@ pub fn apply_gh_settings_preset(
 
     // Extra raw-FPS / visual-fidelity levers (`vrs_enabled`, `texture_detail`, Bogdy `picture_mode`,
     // and VODKA-native `ray_reconstruction`, `draw_scale`, `crowd_density`, `traffic_density`).
+    // Keep `vrs_enabled = off` even on Max FPS: coarse 2x2 shading destabilizes shadow edges & reflections.
     let (vrs_val, tex_detail_val) = match preset {
-        Top5Preset::MaxFps => ("on", "1 level down"),
+        Top5Preset::MaxFps => ("off", "1 level down"),
         Top5Preset::TopNotchVisuals => ("off", "full"),
         _ => ("default", "full"),
     };
@@ -4949,17 +5105,20 @@ pub fn apply_gh_settings_preset(
         planned.push(("ray_tracing", validated));
     }
 
+    let bogdy_amd_only = rt == RuntimeTarget::Bogdy && detect_bogdy_engine_info(port_dir).1;
     if rt == RuntimeTarget::Vodka || existing_keys.contains("ray_reconstruction") {
-        let rr_val = match preset {
-            Top5Preset::MaxFps => "off",
-            Top5Preset::TopNotchVisuals => {
-                if hw.is_nvidia { "on" } else { "off" }
-            }
-            _ => {
-                if advice.upscaler == "dlss-rr" {
-                    "on"
-                } else {
-                    "off"
+        let rr_val = if bogdy_amd_only || !hw.is_nvidia {
+            "off"
+        } else {
+            match preset {
+                Top5Preset::MaxFps | Top5Preset::Performance => "off",
+                Top5Preset::TopNotchVisuals => "on",
+                _ => {
+                    if advice.upscaler == "dlss-rr" {
+                        "on"
+                    } else {
+                        "off"
+                    }
                 }
             }
         };
@@ -4967,11 +5126,40 @@ pub fn apply_gh_settings_preset(
         planned.push(("ray_reconstruction", validated));
     }
 
+    if existing_keys.contains("full_reflections") {
+        let fr_val = match preset {
+            Top5Preset::TopNotchVisuals => "on",
+            Top5Preset::MaxFps => "off",
+            _ => "default",
+        };
+        let validated = validate_against_template("full_reflections", fr_val, &allowed_map, is_gh);
+        planned.push(("full_reflections", validated));
+    }
+    if existing_keys.contains("beer_rr") {
+        let beer_val = if preset == Top5Preset::TopNotchVisuals
+            && hw.is_nvidia
+            && !hw.is_under_12gb_vram()
+            && !bogdy_amd_only
+        {
+            "on"
+        } else if preset == Top5Preset::MaxFps || preset == Top5Preset::Performance {
+            "off"
+        } else {
+            "default"
+        };
+        let validated = validate_against_template("beer_rr", beer_val, &allowed_map, is_gh);
+        planned.push(("beer_rr", validated));
+    }
+
     if rt == RuntimeTarget::Vodka || existing_keys.contains("draw_scale") {
         let (draw_s, crowd_s, traffic_s) = match preset {
-            Top5Preset::MaxFps => ("75%", "75%", "75%"),
+            Top5Preset::MaxFps => (
+                m0_mod_menu::injector::vodka_draw_scale_ini_val(75),
+                "75%",
+                "75%",
+            ),
             Top5Preset::Performance => (
-                "85%",
+                m0_mod_menu::injector::vodka_draw_scale_ini_val(85),
                 if advice.limit_busy_rows { "75%" } else { "default" },
                 if advice.limit_busy_rows { "75%" } else { "default" },
             ),
@@ -5006,24 +5194,34 @@ pub fn apply_gh_settings_preset(
             "performance"
         };
         let gpu_l = hw.gpu_name.to_ascii_lowercase();
-        let supports_2x_fg =
-            hw.is_amd || gpu_l.contains("rtx 40") || gpu_l.contains("rtx 50");
-        if supports_2x_fg && hw.vram_mb >= 10_000 {
+        let supports_2x_fg = hw.supports_dlss_fg()
+            || hw.is_amd
+            || gpu_l.contains("rtx 40")
+            || gpu_l.contains("rtx 50");
+        let is_rtx50 = hw.supports_dlss_mfg() || gpu_l.contains("rtx 50");
+        if is_rtx50 && hw.display_hz >= 144 && hw.vram_mb >= 10_000 {
+            fg = "3x";
+        } else if supports_2x_fg && hw.vram_mb >= 10_000 && !hw.is_low_refresh_panel() {
             fg = "2x";
         } else {
             fg = "off";
         }
     } else if preset == Top5Preset::Performance {
+        if up == "dlss-rr" {
+            up = "dlss";
+        }
         up_mode = match up_mode {
             "ultra quality" => "quality",
             "quality" => "balanced",
             other => other,
         };
-    } else if preset == Top5Preset::TopNotchVisuals {
-        up_mode = "quality";
+        if hw.is_low_refresh_panel() {
+            fg = "off";
+        }
+    } else if hw.is_low_refresh_panel() {
+        fg = "off";
     }
 
-    let bogdy_amd_only = rt == RuntimeTarget::Bogdy && detect_bogdy_engine_info(port_dir).1;
     let fitted_upscaler = if bogdy_amd_only && (up == "dlss" || up == "dlss-rr") {
         "fsr"
     } else {
@@ -5152,6 +5350,253 @@ pub fn undo_gh_settings_preset(rt: RuntimeTarget, port_dir: &Path) -> Result<Str
     Ok(format!(
         "Restored {restored} settings.ini key(s) ({preserved} manual F10 edit(s) preserved)."
     ))
+}
+
+/// Resets every M0-managed graphics key already present in `settings.ini` back to `"default"`
+/// (or preserves any non-graphics keys untouched) when no `m0_preset_undo.ini` snapshot exists.
+fn reset_settings_ini_graphics_keys_to_default(
+    rt: RuntimeTarget,
+    port_dir: &Path,
+) -> Result<Option<String>, String> {
+    let settings_path = resolve_gh_settings_ini_path(rt, port_dir);
+    if !settings_path.is_file() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&settings_path)
+        .map_err(|e| format!("Failed reading {}: {e}", settings_path.display()))?;
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+
+    let mut managed: HashSet<&str> = HashSet::with_capacity(GH_LIGHT.len() + 24);
+    for &(k, _) in GH_LIGHT {
+        managed.insert(k);
+    }
+    for &(legacy, v14) in LARP_V14_KEY_ALIASES {
+        managed.insert(legacy);
+        managed.insert(v14);
+    }
+    for k in [
+        "upscaler",
+        "upscaler_mode",
+        "upscaler_sharpening",
+        "upscaler_sharpener",
+        "frame_generation",
+        "frame_generator",
+        "reflex",
+        "vrs_enabled",
+        "texture_detail",
+        "texture_level_bias",
+        "manual_mip_bias",
+        "anisotropy",
+        "picture_mode",
+        "ray_tracing",
+        "ray_reconstruction",
+        "beer_rr",
+        "full_reflections",
+        "neural_rendering",
+        "draw_scale",
+        "crowd_density",
+        "traffic_density",
+        "motion_blur",
+        "motion_blur_limit",
+        "motion_blur_scale",
+        "depth_of_field",
+        "vignette",
+        "aim_vignette",
+        "dark_edges",
+        "heat_haze",
+        "film_grain",
+        "desired_fps",
+    ] {
+        managed.insert(k);
+    }
+
+    let mut reset_count = 0usize;
+    for line in &mut lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') || t.starts_with('#') || t.starts_with('[') {
+            continue;
+        }
+        let Some((k, v)) = t.split_once('=') else {
+            continue;
+        };
+        let key_trim = k.trim();
+        let key_low = key_trim.to_ascii_lowercase();
+        let val_trim = v.split([';', '#']).next().unwrap_or("").trim();
+        if managed.contains(key_low.as_str()) && !val_trim.eq_ignore_ascii_case("default") {
+            *line = format!("{key_trim} = default");
+            reset_count += 1;
+        }
+    }
+
+    if reset_count > 0 {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        atomic_write_file(&settings_path, &out)?;
+        Ok(Some(format!(
+            "Reset {reset_count} M0-managed graphics key(s) to default -> {}",
+            settings_path.display()
+        )))
+    } else {
+        Ok(Some(format!(
+            "Graphics keys already at default in {}",
+            settings_path.display()
+        )))
+    }
+}
+
+/// True 1-click **Reset to Default (0 M0 Graphics Intervention)**:
+/// - Switches `cfg` to `SmartPreset::StockClean` (`inject_enabled = false`, zero DLSS/FSR/FG/RT/HDR/post-processing overrides)
+///   while preserving hotkeys, language, updates, and `[F4]` Trainer access (`mod_menu_only` kept as-is).
+/// - Saves `M0Config.ini` for the active runtime (when `dir` is provided).
+/// - Reverts port files cleanly without corrupting user saves, paths, or non-graphics settings:
+///   - `Larp` / `VODKA` / `Bogdy`: restores `m0_preset_undo.ini` if present, otherwise resets M0-managed
+///     graphics keys already present in `settings.ini` to `"default"`.
+///   - `Larp`: resets `options.ini` back to stock defaults (strict `options.ps1`-safe).
+///   - `Bogdy`: restores `scripts\ENV_AMD.ps1.orig.bak` if present (completely removes M0's env patch).
+///   - `LMB`: strips M0 `[raw_block]` overrides & resets `lmb.toml` graphics knobs to neutral defaults
+///     (preserving user paths & `[overrides]`).
+/// - Leaves `OptiScaler.ini` and `launcher-config.json` untouched on reset.
+pub fn reset_to_stock_zero_intervention(
+    rt: RuntimeTarget,
+    dir: Option<&Path>,
+    cfg: &mut BoostConfig,
+    hw: &HardwareProfile,
+) -> Result<Vec<String>, String> {
+    let keep_mod_menu_only = cfg.mod_menu_only;
+    let keep_open_vk = cfg.open_vk;
+    let keep_trainer_vk = cfg.trainer_vk;
+    let keep_waypoint_vk = cfg.waypoint_vk;
+    let keep_deliver_veh_vk = cfg.deliver_veh_vk;
+    let keep_open_pad = cfg.open_pad;
+    let keep_trainer_pad = cfg.trainer_pad;
+    let keep_waypoint_pad = cfg.waypoint_pad;
+    let keep_deliver_veh_pad = cfg.deliver_veh_pad;
+    let keep_quick_hotkeys = cfg.quick_hotkeys;
+    let keep_mouse_nav = cfg.mouse_nav;
+    let keep_input_hooks = cfg.input_hooks;
+    let keep_language = cfg.language;
+    let keep_theme = cfg.theme;
+    let keep_ui_scale = cfg.ui_scale;
+    let keep_auto_check = cfg.auto_check_updates;
+    let keep_auto_install = cfg.auto_install_updates;
+    let keep_ds_triggers = cfg.ds_triggers;
+    let keep_prompts_mode = cfg.prompts_mode;
+
+    cfg.apply_preset(SmartPreset::StockClean, hw);
+    cfg.mod_menu_only = keep_mod_menu_only;
+    cfg.open_vk = keep_open_vk;
+    cfg.trainer_vk = keep_trainer_vk;
+    cfg.waypoint_vk = keep_waypoint_vk;
+    cfg.deliver_veh_vk = keep_deliver_veh_vk;
+    cfg.open_pad = keep_open_pad;
+    cfg.trainer_pad = keep_trainer_pad;
+    cfg.waypoint_pad = keep_waypoint_pad;
+    cfg.deliver_veh_pad = keep_deliver_veh_pad;
+    cfg.quick_hotkeys = keep_quick_hotkeys;
+    cfg.mouse_nav = keep_mouse_nav;
+    cfg.input_hooks = keep_input_hooks;
+    cfg.language = keep_language;
+    cfg.theme = keep_theme;
+    cfg.ui_scale = keep_ui_scale;
+    cfg.auto_check_updates = keep_auto_check;
+    cfg.auto_install_updates = keep_auto_install;
+    cfg.ds_triggers = keep_ds_triggers;
+    cfg.prompts_mode = keep_prompts_mode;
+    cfg.sanitize_guardrails();
+
+    let mut log = vec![
+        "Switched M0 profile to Stock Clean (0 M0 Gfx Intervention — F4 Trainer & Insert Menu stay active)."
+            .to_owned(),
+    ];
+
+    let Some(raw_dir) = dir else {
+        return Ok(log);
+    };
+
+    if rt == RuntimeTarget::TrainerOnly {
+        save_universal_config(rt, Some(raw_dir), cfg)?;
+        log.push("Saved Stock Clean config for Trainer-Only mode.".into());
+        return Ok(log);
+    }
+
+    let port_dir = match rt {
+        RuntimeTarget::Larp => ops::normalize_larp_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Vodka => ops::normalize_vodka_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Tequila => ops::normalize_tequila_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Suspect => ops::normalize_suspect_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Lmb => ops::normalize_lmb_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Mandy => ops::normalize_mandy_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Leila => ops::normalize_leila_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::TrainerOnly => raw_dir.to_path_buf(),
+    };
+
+    save_universal_config(rt, Some(&port_dir), cfg)?;
+    log.push(format!(
+        "Saved Stock Clean (inject_enabled=0) -> {}",
+        port_dir.join("M0ModMenu").join("M0Config.ini").display()
+    ));
+
+    match rt {
+        RuntimeTarget::Larp
+        | RuntimeTarget::Vodka
+        | RuntimeTarget::Tequila
+        | RuntimeTarget::Bogdy
+        | RuntimeTarget::Suspect
+        | RuntimeTarget::Mandy => {
+            if can_undo_gh_preset(rt, &port_dir) {
+                match undo_gh_settings_preset(rt, &port_dir) {
+                    Ok(msg) => log.push(format!("Preset Undo: {msg}")),
+                    Err(e) => log.push(format!("Note: undo snapshot restore skipped ({e})")),
+                }
+            }
+            if let Some(msg) = reset_settings_ini_graphics_keys_to_default(rt, &port_dir)? {
+                log.push(msg);
+            }
+            if rt == RuntimeTarget::Larp {
+                let opt_ini = port_dir.join("options.ini");
+                if opt_ini.is_file() {
+                    m0_mod_menu::injector::sync_options_ini_at(&opt_ini, cfg, hw)?;
+                    log.push("Reset Larp\\options.ini back to stock defaults (options.ps1-safe).".into());
+                }
+            }
+            if rt == RuntimeTarget::Bogdy {
+                let env_ps1 = port_dir.join("scripts").join("ENV_AMD.ps1");
+                let orig_bak = port_dir.join("scripts").join("ENV_AMD.ps1.orig.bak");
+                if orig_bak.is_file() {
+                    std::fs::copy(&orig_bak, &env_ps1)
+                        .map_err(|e| format!("Failed restoring ENV_AMD.ps1 from backup: {e}"))?;
+                    log.push("Restored Bogdy scripts\\ENV_AMD.ps1 from ENV_AMD.ps1.orig.bak (0 M0 env patches).".into());
+                }
+            }
+        }
+        RuntimeTarget::Leila => {
+            log.push("Leila isolation preserved: zero LARP_* or options.ini changes made.".into());
+        }
+        RuntimeTarget::Lmb => {
+            let hk = ops::HotkeySettings {
+                open_vk: cfg.open_vk,
+                trainer_vk: cfg.trainer_vk,
+                waypoint_vk: cfg.waypoint_vk,
+                open_pad: cfg.open_pad,
+                trainer_pad: cfg.trainer_pad,
+                waypoint_pad: cfg.waypoint_pad,
+                auto_check_updates: cfg.auto_check_updates,
+                auto_install_updates: cfg.auto_install_updates,
+                mod_menu_only: cfg.mod_menu_only,
+                language: cfg.language,
+            };
+            if port_dir.join("lmb.toml").is_file() {
+                match ops::apply_preset_to_lmb(&port_dir, hw, hk, ops::PresetChoice::StockClean) {
+                    Ok(mut l) => log.append(&mut l),
+                    Err(e) => log.push(format!("Note: lmb.toml stock reset skipped ({e})")),
+                }
+            }
+        }
+        RuntimeTarget::TrainerOnly => {}
+    }
+
+    Ok(log)
 }
 
 /// Extracts a simple `"key": "value"` JSON string field without pulling in a JSON parser crate.
@@ -5316,6 +5761,2322 @@ pub fn set_gh_vise_trainer_enabled(dir: &Path, enabled: bool) -> Result<String, 
             path.display()
         ))
     }
+}
+
+// ============================================================================
+// PER-PORT UPSTREAM AUTO-UPDATER (GitHub + Forgejo/Codefloe, WinHTTP HTTPS)
+// ============================================================================
+
+/// Upstream API flavor used for a port's public release feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoHostKind {
+    GitHub,
+    Forgejo,
+    None,
+}
+
+/// Official upstream repository metadata for a supported GTA VI PC port.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortUpstreamRepo {
+    pub target: RuntimeTarget,
+    pub display_repo: &'static str,
+    pub host_kind: RepoHostKind,
+    pub api_url: &'static str,
+    pub html_url: &'static str,
+    pub asset_hint: &'static str,
+}
+
+/// Strict HTTPS host allowlist for upstream port checks, downloads, and official runtimes.
+pub const ALLOWED_PORT_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "codefloe.com",
+    "git.gtahub.st",
+    "lucia.st",
+    "victorybogdy.xyz",
+    "download.visualstudio.microsoft.com",
+];
+
+const VCREDIST_X64_URL: &str = "https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe";
+
+/// Verified Intel XeSS 2 DLL hashes (`tshadofr/Leila` `xess.json` & `AmericasLauncher` `runtimes.json`).
+const XESS2_VERIFIED_DLLS: &[(&str, &str)] = &[
+    ("libxess.dll", "251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7"),
+    ("libxess_fg.dll", "EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27"),
+    ("libxell.dll", "D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7"),
+];
+
+pub const fn port_upstream_repo(rt: RuntimeTarget) -> PortUpstreamRepo {
+    match rt {
+        RuntimeTarget::Larp => PortUpstreamRepo {
+            target: rt,
+            display_repo: "larpcity/larp (external)",
+            host_kind: RepoHostKind::None,
+            api_url: "",
+            html_url: "https://github.com/larpcity/larp",
+            asset_hint: "",
+        },
+        RuntimeTarget::Vodka => PortUpstreamRepo {
+            target: rt,
+            display_repo: "ClemEsBot1/vodka-continued",
+            host_kind: RepoHostKind::Forgejo,
+            // Official VODKA Continued release notes point downloads to GTAHub (Codefloe rate-limits assets with HTTP 429).
+            api_url: "https://git.gtahub.st/api/v1/repos/ClemEsBot1/vodka-continued/releases?limit=10",
+            html_url: "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases",
+            asset_hint: "vodka-continued-win64.zip",
+        },
+        RuntimeTarget::Tequila => PortUpstreamRepo {
+            target: rt,
+            display_repo: "recompdev/tequila",
+            host_kind: RepoHostKind::GitHub,
+            api_url: "https://api.github.com/repos/recompdev/tequila/releases?per_page=10",
+            html_url: "https://github.com/recompdev/tequila/releases",
+            asset_hint: "tequila-win64.zip",
+        },
+        RuntimeTarget::Bogdy => PortUpstreamRepo {
+            target: rt,
+            display_repo: "victory-bogdy/victory-bogdy",
+            host_kind: RepoHostKind::Forgejo,
+            api_url: "https://victorybogdy.xyz/git/api/v1/repos/victory-bogdy/victory-bogdy/releases?limit=10",
+            html_url: "https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases",
+            asset_hint: "victory-amd.exe",
+        },
+        RuntimeTarget::Suspect => PortUpstreamRepo {
+            target: rt,
+            display_repo: "DKSus17/Suspect",
+            host_kind: RepoHostKind::GitHub,
+            api_url: "https://api.github.com/repos/DKSus17/Suspect/releases?per_page=10",
+            html_url: "https://github.com/DKSus17/Suspect/releases",
+            asset_hint: "Suspect-Native-",
+        },
+        RuntimeTarget::Lmb => PortUpstreamRepo {
+            target: rt,
+            display_repo: "larp-more-better/larp-more-better",
+            host_kind: RepoHostKind::GitHub,
+            api_url: "https://api.github.com/repos/larp-more-better/larp-more-better/releases?per_page=10",
+            html_url: "https://github.com/larp-more-better/larp-more-better/releases",
+            asset_hint: "LarpMoreBetter-",
+        },
+        RuntimeTarget::Mandy => PortUpstreamRepo {
+            target: rt,
+            display_repo: "MandyFR/mandy",
+            host_kind: RepoHostKind::GitHub,
+            api_url: "https://api.github.com/repos/MandyFR/mandy/releases?per_page=10",
+            html_url: "https://github.com/MandyFR/mandy/releases",
+            asset_hint: "mandy-win64.zip",
+        },
+        RuntimeTarget::Leila => PortUpstreamRepo {
+            target: rt,
+            display_repo: "tshadofr/Leila",
+            host_kind: RepoHostKind::GitHub,
+            api_url: "https://api.github.com/repos/tshadofr/Leila/releases?per_page=10",
+            html_url: "https://github.com/tshadofr/Leila/releases",
+            asset_hint: "leila.exe",
+        },
+        RuntimeTarget::TrainerOnly => PortUpstreamRepo {
+            target: rt,
+            display_repo: "AntiDajjal/m0-mod-menu",
+            host_kind: RepoHostKind::None,
+            api_url: "",
+            html_url: "https://github.com/AntiDajjal/m0-mod-menu/releases",
+            asset_hint: "",
+        },
+    }
+}
+
+/// Live upstream update status for a single GTA VI PC port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortUpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        local: Option<String>,
+        latest: String,
+        html_url: String,
+    },
+    UpdateAvailable {
+        local: Option<String>,
+        latest: String,
+        download_url: String,
+        html_url: String,
+        asset_name: String,
+        asset_size: u64,
+        sha256sums_url: Option<String>,
+        notes_line: String,
+    },
+    NoAssetRelease {
+        local: Option<String>,
+        latest: String,
+        html_url: String,
+        notes_line: String,
+    },
+    Downloading {
+        asset_name: String,
+        done_bytes: u64,
+        total_bytes: u64,
+        stage: String,
+    },
+    Installed {
+        version: String,
+        summary: String,
+    },
+    NoUpstream {
+        note: String,
+    },
+    Error(String),
+}
+
+impl PortUpdateState {
+    pub fn short_status(&self) -> String {
+        match self {
+            Self::Idle => "Not checked".into(),
+            Self::Checking => "Checking...".into(),
+            Self::UpToDate { latest, .. } => format!("Up to date ({latest})"),
+            Self::UpdateAvailable { latest, .. } => format!("Update: {latest}"),
+            Self::NoAssetRelease { latest, .. } => format!("Tag {latest} (no win binary)"),
+            Self::Downloading { done_bytes, total_bytes, stage, .. } => {
+                if *total_bytes > 0 {
+                    let pct = (*done_bytes as f64 / *total_bytes as f64 * 100.0).min(100.0);
+                    format!("{stage} {pct:.0}%")
+                } else {
+                    format!("{stage}...")
+                }
+            }
+            Self::Installed { version, .. } => format!("Updated to {version}"),
+            Self::NoUpstream { note } => note.clone(),
+            Self::Error(e) => {
+                let first = e.lines().next().unwrap_or("Check failed");
+                first.chars().take(48).collect()
+            }
+        }
+    }
+
+    pub fn can_update(&self) -> bool {
+        matches!(self, Self::UpdateAvailable { .. })
+    }
+
+    pub fn html_url(&self) -> Option<&str> {
+        match self {
+            Self::UpToDate { html_url, .. }
+            | Self::UpdateAvailable { html_url, .. }
+            | Self::NoAssetRelease { html_url, .. } => Some(html_url.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Validates that `url` uses HTTPS, has no control chars, and targets `ALLOWED_PORT_HOSTS`.
+pub fn is_trusted_port_https_url(url: &str) -> Result<(&str, &str), String> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err("URL contains invalid control characters.".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("Refusing non-HTTPS URL.".into());
+    };
+    let slash = rest
+        .find('/')
+        .ok_or_else(|| "URL is missing a path component.".to_owned())?;
+    let authority = &rest[..slash];
+    if authority.contains('@') || authority.contains('\\') || authority.contains(':') {
+        return Err(format!("Refusing suspicious URL authority: {authority}"));
+    }
+    let path = &rest[slash..];
+    let host_low = authority.to_ascii_lowercase();
+    if !ALLOWED_PORT_HOSTS.contains(&host_low.as_str()) {
+        return Err(format!("Untrusted upstream host rejected: {authority}"));
+    }
+    Ok((authority, path))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedPortVersion {
+    core: (u32, u32, u32),
+    prerelease: Option<String>,
+}
+
+fn parse_port_version(raw: &str) -> Option<ParsedPortVersion> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let start = bytes.iter().position(|b| b.is_ascii_digit())?;
+    let tail = &s[start..];
+    let mut parts = [0u32; 3];
+    let mut idx = 0usize;
+    let mut pos = 0usize;
+    let tb = tail.as_bytes();
+    while idx < 3 && pos < tb.len() {
+        let dig_start = pos;
+        while pos < tb.len() && tb[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if pos == dig_start {
+            return None;
+        }
+        parts[idx] = tail[dig_start..pos].parse::<u32>().ok()?;
+        idx += 1;
+        if pos < tb.len() && tb[pos] == b'.' && idx < 3 {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if idx < 2 {
+        return None;
+    }
+    let rest = tail[pos..].trim();
+    let prerelease = rest
+        .strip_prefix('-')
+        .or_else(|| rest.strip_prefix('_'))
+        .map(|p| {
+            p.split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        })
+        .filter(|p| !p.is_empty());
+    Some(ParsedPortVersion {
+        core: (parts[0], parts[1], parts[2]),
+        prerelease,
+    })
+}
+
+fn cmp_prerelease(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(pa), Some(pb)) => {
+            if pa == pb {
+                return Ordering::Equal;
+            }
+            fn split_alpha_num(x: &str) -> (&str, u32) {
+                let npos = x
+                    .find(|c: char| c.is_ascii_digit())
+                    .unwrap_or(x.len());
+                let num = x[npos..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+                    .parse::<u32>()
+                    .unwrap_or(0);
+                (&x[..npos], num)
+            }
+            let (aa, na) = split_alpha_num(pa);
+            let (ab, nb) = split_alpha_num(pb);
+            aa.cmp(ab).then(na.cmp(&nb))
+        }
+    }
+}
+
+/// Semver + prerelease comparison (`1.0.1-rc2 > 1.0.0`, `1.0.0-rc1 < 1.0.0`).
+pub fn compare_port_versions(local: &str, latest: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (parse_port_version(local), parse_port_version(latest)) {
+        (Some(a), Some(b)) => a
+            .core
+            .cmp(&b.core)
+            .then_with(|| cmp_prerelease(a.prerelease.as_deref(), b.prerelease.as_deref())),
+        _ => {
+            if local.trim().eq_ignore_ascii_case(latest.trim()) {
+                Ordering::Equal
+            } else {
+                Ordering::Less
+            }
+        }
+    }
+}
+
+fn extract_heading_version(text: &str) -> Option<String> {
+    for line in text.lines().take(40) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("## ") {
+            let tok = rest.split_whitespace().next()?;
+            if parse_port_version(tok).is_some() {
+                return Some(tok.trim_matches(|c: char| c == ',' || c == ':').to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Detects the locally installed version string for `rt` without mutating any game files.
+pub fn detect_local_port_version(rt: RuntimeTarget, installed_dir: &Path) -> Option<String> {
+    let marker = installed_dir.join("m0-port-version.txt");
+    if let Ok(txt) = std::fs::read_to_string(&marker) {
+        let t = txt.trim();
+        if !t.is_empty() && parse_port_version(t).is_some() {
+            return Some(t.to_owned());
+        }
+    }
+    match rt {
+        RuntimeTarget::Bogdy => {
+            let (ver, _) = detect_bogdy_engine_info(installed_dir);
+            if parse_port_version(&ver).is_some() {
+                return Some(ver);
+            }
+        }
+        RuntimeTarget::Tequila => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("tequila.json"))
+                && let Some(tag) = extract_json_str_field(&txt, "tag")
+                && parse_port_version(&tag).is_some()
+            {
+                return Some(tag);
+            }
+        }
+        RuntimeTarget::Vodka => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("vodka.json"))
+                && let Some(tag) = extract_json_str_field(&txt, "tag")
+                && parse_port_version(&tag).is_some()
+            {
+                return Some(tag);
+            }
+        }
+        RuntimeTarget::Suspect => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("native").join("suspect-native.json"))
+                && let Some(v) = extract_json_str_field(&txt, "version")
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("suspect.json"))
+                && let Some(v) = extract_json_str_field(&txt, "version")
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
+        }
+        RuntimeTarget::Lmb => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("VERSION")) {
+                let t = txt.trim();
+                if parse_port_version(t).is_some() {
+                    return Some(t.to_owned());
+                }
+            }
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("release-manifest.json"))
+                && let Some(v) = extract_json_str_field(&txt, "version")
+                    .or_else(|| extract_json_str_field(&txt, "tag"))
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
+            if let Ok(rd) = std::fs::read_dir(installed_dir) {
+                for entry in rd.flatten().take(48) {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let low = name.to_ascii_lowercase();
+                    if low.starts_with("release_notes_v") && low.ends_with(".md")
+                        && parse_port_version(&name).is_some()
+                    {
+                        let ver = name
+                            .trim_start_matches("RELEASE_NOTES_")
+                            .trim_start_matches("release_notes_")
+                            .trim_end_matches(".md");
+                        return Some(ver.to_owned());
+                    }
+                }
+            }
+        }
+        RuntimeTarget::Mandy => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("mandy.json"))
+                && let Some(v) = extract_json_str_field(&txt, "tag")
+                    .or_else(|| extract_json_str_field(&txt, "version"))
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
+        }
+        RuntimeTarget::Leila => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("leila.json"))
+                && let Some(v) = extract_json_str_field(&txt, "tag")
+                    .or_else(|| extract_json_str_field(&txt, "version"))
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
+        }
+        RuntimeTarget::Larp | RuntimeTarget::TrainerOnly => {}
+    }
+    if let Ok(cl) = std::fs::read_to_string(installed_dir.join("CHANGELOG.md"))
+        && let Some(v) = extract_heading_version(&cl)
+    {
+        return Some(v);
+    }
+    None
+}
+
+#[derive(Clone, Debug)]
+struct ParsedReleaseAsset {
+    name: String,
+    size: u64,
+    url: String,
+}
+
+#[derive(Clone, Debug)]
+struct ParsedReleaseEntry {
+    tag: String,
+    name: String,
+    draft: bool,
+    prerelease: bool,
+    html_url: String,
+    body: String,
+    assets: Vec<ParsedReleaseAsset>,
+}
+
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = open_idx;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+        } else {
+            match ch {
+                b'"' => in_str = true,
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn json_obj_get_str(obj: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let b = obj.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 && obj[i..].starts_with(&needle) => {
+                let mut j = i + needle.len();
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b':') {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'"') {
+                        return parse_json_str_literal(obj, j).map(|(v, _)| v);
+                    }
+                    return None;
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_json_str_literal(s: &str, start_quote: usize) -> Option<(String, usize)> {
+    let b = s.as_bytes();
+    if b.get(start_quote) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = start_quote + 1;
+    while i < b.len() {
+        let ch = s[i..].chars().next()?;
+        i += ch.len_utf8();
+        if ch == '"' {
+            return Some((out, i));
+        }
+        if ch == '\\' {
+            let esc = s[i..].chars().next()?;
+            i += esc.len_utf8();
+            match esc {
+                '"' | '\\' | '/' => out.push(esc),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' if i + 4 <= b.len() => {
+                    if let Ok(cp) = u32::from_str_radix(&s[i..i + 4], 16)
+                        && let Some(c) = char::from_u32(cp)
+                    {
+                        out.push(c);
+                    }
+                    i += 4;
+                }
+                other => out.push(other),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn json_obj_get_bool(obj: &str, key: &str) -> bool {
+    let needle = format!("\"{key}\"");
+    let b = obj.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 && obj[i..].starts_with(&needle) => {
+                let mut j = i + needle.len();
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b':') {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    return obj[j..].starts_with("true");
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn json_obj_get_u64(obj: &str, key: &str) -> u64 {
+    let needle = format!("\"{key}\"");
+    let b = obj.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 && obj[i..].starts_with(&needle) => {
+                let mut j = i + needle.len();
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b':') {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let num_start = j;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    return obj[num_start..j].parse::<u64>().unwrap_or(0);
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    0
+}
+
+fn json_obj_get_array_slice<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let b = obj.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < b.len() {
+        let ch = b[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == b'\\' {
+                esc = true;
+            } else if ch == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 && obj[i..].starts_with(&needle) => {
+                let mut j = i + needle.len();
+                while j < b.len() && b[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b':') {
+                    j += 1;
+                    while j < b.len() && b[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if b.get(j) == Some(&b'[') {
+                        let end = find_matching_brace(obj, j)?;
+                        return Some(&obj[j..=end]);
+                    }
+                    return None;
+                }
+                in_str = true;
+                i += 1;
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn split_json_array_objects(arr: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let b = arr.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'{' {
+            if let Some(end) = find_matching_brace(arr, i) {
+                out.push(&arr[i..=end]);
+                i = end + 1;
+                continue;
+            }
+            break;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_releases_json(json: &str) -> Vec<ParsedReleaseEntry> {
+    let trimmed = json.trim();
+    let objects: Vec<&str> = if trimmed.starts_with('[') {
+        split_json_array_objects(trimmed)
+    } else if trimmed.starts_with('{') {
+        vec![trimmed]
+    } else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for obj in objects {
+        let Some(tag) = json_obj_get_str(obj, "tag_name") else {
+            continue;
+        };
+        let name = json_obj_get_str(obj, "name").unwrap_or_default();
+        let draft = json_obj_get_bool(obj, "draft");
+        let prerelease = json_obj_get_bool(obj, "prerelease");
+        let html_url = json_obj_get_str(obj, "html_url").unwrap_or_default();
+        let body = json_obj_get_str(obj, "body").unwrap_or_default();
+        let mut assets = Vec::new();
+        if let Some(arr) = json_obj_get_array_slice(obj, "assets") {
+            for aobj in split_json_array_objects(arr) {
+                if let (Some(aname), Some(aurl)) = (
+                    json_obj_get_str(aobj, "name"),
+                    json_obj_get_str(aobj, "browser_download_url"),
+                ) {
+                    let asize = json_obj_get_u64(aobj, "size");
+                    assets.push(ParsedReleaseAsset {
+                        name: aname,
+                        size: asize,
+                        url: aurl,
+                    });
+                }
+            }
+        }
+        out.push(ParsedReleaseEntry {
+            tag,
+            name,
+            draft,
+            prerelease,
+            html_url,
+            body,
+            assets,
+        });
+    }
+    out
+}
+
+fn select_port_windows_asset<'a>(
+    rt: RuntimeTarget,
+    assets: &'a [ParsedReleaseAsset],
+) -> Option<&'a ParsedReleaseAsset> {
+    let valid: Vec<&ParsedReleaseAsset> = assets
+        .iter()
+        .filter(|a| is_trusted_port_https_url(&a.url).is_ok())
+        .collect();
+    let find = |pred: &dyn Fn(&str) -> bool| -> Option<&'a ParsedReleaseAsset> {
+        valid
+            .iter()
+            .copied()
+            .find(|a| pred(&a.name.to_ascii_lowercase()))
+    };
+    match rt {
+        RuntimeTarget::Vodka => find(&|n| n.contains("win64") && n.ends_with(".zip"))
+            .or_else(|| find(&|n| n.contains("win") && n.ends_with(".zip"))),
+        RuntimeTarget::Tequila => find(&|n| n == "tequila-win64.zip")
+            .or_else(|| find(&|n| n.contains("win") && n.ends_with(".zip"))),
+        RuntimeTarget::Bogdy => find(&|n| n == "victory-amd.exe")
+            .or_else(|| find(&|n| n.ends_with(".zip") && !n.contains("source"))),
+        RuntimeTarget::Suspect => find(&|n| n.starts_with("suspect-native-") && n.ends_with(".exe"))
+            .or_else(|| find(&|n| n.starts_with("suspect-classic-") && n.ends_with(".zip"))),
+        RuntimeTarget::Lmb => find(&|n| {
+            n.starts_with("larpmorebetter-")
+                && n.ends_with(".zip")
+                && !n.contains("dropin")
+                && !n.contains("source")
+        }),
+        RuntimeTarget::Mandy => find(&|n| n == "mandy-win64.zip")
+            .or_else(|| find(&|n| n == "mandy.exe")),
+        RuntimeTarget::Leila => find(&|n| n == "leila.exe")
+            .or_else(|| find(&|n| n.starts_with("leila") && n.ends_with(".exe"))),
+        RuntimeTarget::Larp | RuntimeTarget::TrainerOnly => None,
+    }
+}
+
+fn find_sha256sums_url(assets: &[ParsedReleaseAsset]) -> Option<String> {
+    assets
+        .iter()
+        .find(|a| {
+            let n = a.name.to_ascii_lowercase();
+            (n == "sha256sums.txt" || n.ends_with("sha256sums.txt"))
+                && is_trusted_port_https_url(&a.url).is_ok()
+        })
+        .map(|a| a.url.clone())
+}
+
+fn first_notes_line(body: &str, name: &str) -> String {
+    for line in body.lines() {
+        let t = line.trim().trim_start_matches(['#', '>', '-', '*', ' ']).trim();
+        if t.len() >= 8 && !t.starts_with('[') && !t.starts_with('|') {
+            return t.chars().take(96).collect();
+        }
+    }
+    name.chars().take(96).collect()
+}
+
+/// Pure parser turning GitHub or Forgejo/Codefloe releases JSON into `PortUpdateState`.
+fn evaluate_port_releases_json(
+    rt: RuntimeTarget,
+    local_ver: Option<&str>,
+    json: &str,
+) -> PortUpdateState {
+    let repo = port_upstream_repo(rt);
+    let releases = parse_releases_json(json);
+    let candidates: Vec<&ParsedReleaseEntry> = releases
+        .iter()
+        .filter(|r| !r.draft)
+        .filter(|r| {
+            if rt == RuntimeTarget::Bogdy {
+                !r.tag.to_ascii_lowercase().starts_with("launcher-")
+            } else {
+                true
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return PortUpdateState::Error("No public releases returned by upstream API.".into());
+    }
+
+    let newest = candidates
+        .iter()
+        .copied()
+        .find(|r| !r.prerelease)
+        .unwrap_or(candidates[0]);
+    let with_asset = candidates
+        .iter()
+        .copied()
+        .filter(|r| !r.prerelease || newest.prerelease)
+        .find_map(|r| select_port_windows_asset(rt, &r.assets).map(|a| (r, a)));
+
+    if let Some((rel, asset)) = with_asset {
+        let is_newer = match local_ver {
+            Some(lv) => compare_port_versions(lv, &rel.tag) == std::cmp::Ordering::Less,
+            None => true,
+        };
+        if is_newer {
+            return PortUpdateState::UpdateAvailable {
+                local: local_ver.map(str::to_owned),
+                latest: rel.tag.clone(),
+                download_url: asset.url.clone(),
+                html_url: if rel.html_url.is_empty() {
+                    repo.html_url.to_owned()
+                } else {
+                    rel.html_url.clone()
+                },
+                asset_name: asset.name.clone(),
+                asset_size: asset.size,
+                sha256sums_url: find_sha256sums_url(&rel.assets),
+                notes_line: first_notes_line(&rel.body, &rel.name),
+            };
+        }
+        return PortUpdateState::UpToDate {
+            local: local_ver.map(str::to_owned),
+            latest: newest.tag.clone(),
+            html_url: if newest.html_url.is_empty() {
+                repo.html_url.to_owned()
+            } else {
+                newest.html_url.clone()
+            },
+        };
+    }
+
+    if let Some(lv) = local_ver
+        && compare_port_versions(lv, &newest.tag) != std::cmp::Ordering::Less
+    {
+        return PortUpdateState::UpToDate {
+            local: Some(lv.to_owned()),
+            latest: newest.tag.clone(),
+            html_url: if newest.html_url.is_empty() {
+                repo.html_url.to_owned()
+            } else {
+                newest.html_url.clone()
+            },
+        };
+    }
+    PortUpdateState::NoAssetRelease {
+        local: local_ver.map(str::to_owned),
+        latest: newest.tag.clone(),
+        html_url: if newest.html_url.is_empty() {
+            repo.html_url.to_owned()
+        } else {
+            newest.html_url.clone()
+        },
+        notes_line: first_notes_line(&newest.body, &newest.name),
+    }
+}
+
+#[cfg(windows)]
+mod port_winhttp {
+    use super::is_trusted_port_https_url;
+    use std::ffi::c_void;
+    use std::io::{BufWriter, Write};
+    use std::path::Path;
+
+    type HInternet = *mut c_void;
+    const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_LOCATION: u32 = 33;
+    const WINHTTP_QUERY_RETRY_AFTER: u32 = 46;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+    const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            agent: *const u16,
+            access_type: u32,
+            proxy: *const u16,
+            bypass: *const u16,
+            flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(h: HInternet, r: i32, c: i32, s: i32, rx: i32) -> i32;
+        fn WinHttpSetOption(h: HInternet, option: u32, buf: *const c_void, len: u32) -> i32;
+        fn WinHttpConnect(h: HInternet, server: *const u16, port: u16, res: u32) -> HInternet;
+        fn WinHttpOpenRequest(
+            h: HInternet,
+            verb: *const u16,
+            path: *const u16,
+            ver: *const u16,
+            ref_: *const u16,
+            accept: *const *const u16,
+            flags: u32,
+        ) -> HInternet;
+        fn WinHttpAddRequestHeaders(
+            h: HInternet,
+            headers: *const u16,
+            len: u32,
+            modifiers: u32,
+        ) -> i32;
+        fn WinHttpSendRequest(
+            h: HInternet,
+            hdrs: *const u16,
+            hdrs_len: u32,
+            opt: *mut c_void,
+            opt_len: u32,
+            total_len: u32,
+            ctx: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(h: HInternet, res: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            h: HInternet,
+            level: u32,
+            name: *const u16,
+            buf: *mut c_void,
+            len: *mut u32,
+            idx: *mut u32,
+        ) -> i32;
+        fn WinHttpQueryDataAvailable(h: HInternet, avail: *mut u32) -> i32;
+        fn WinHttpReadData(h: HInternet, buf: *mut c_void, want: u32, read: *mut u32) -> i32;
+        fn WinHttpCloseHandle(h: HInternet) -> i32;
+    }
+
+    struct HandleGuard(HInternet);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn w(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn query_header_string(req: HInternet, level: u32) -> Option<String> {
+        let mut buf = vec![0u16; 1024];
+        let mut bytes = (buf.len() * 2) as u32;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                level,
+                std::ptr::null(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let chars = (bytes as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars])
+            .trim_matches('\0')
+            .trim()
+            .to_owned();
+        if s.is_empty() { None } else { Some(s) }
+    }
+
+    fn open_following_redirects(
+        initial_url: &str,
+        accept: &str,
+        receive_timeout_ms: i32,
+    ) -> Result<(HandleGuard, HandleGuard, HandleGuard, u64), String> {
+        let mut cur_url = initial_url.to_owned();
+        let mut retries_429 = 0u32;
+        for _hop in 0..=8 {
+            let (host, path) = is_trusted_port_https_url(&cur_url)?;
+            let agent = w(&format!("M0-Universal-Launcher/{}", env!("CARGO_PKG_VERSION")));
+            let session = HandleGuard(unsafe {
+                WinHttpOpen(
+                    agent.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                )
+            });
+            if session.0.is_null() {
+                return Err("WinHttpOpen failed.".into());
+            }
+            unsafe {
+                let _ = WinHttpSetTimeouts(session.0, 5_000, 10_000, 10_000, receive_timeout_ms);
+            }
+            let host_w = w(host);
+            let conn = HandleGuard(unsafe {
+                WinHttpConnect(session.0, host_w.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+            });
+            if conn.0.is_null() {
+                return Err(format!("Could not connect to {host}"));
+            }
+            let verb = w("GET");
+            let path_w = w(path);
+            let req = HandleGuard(unsafe {
+                WinHttpOpenRequest(
+                    conn.0,
+                    verb.as_ptr(),
+                    path_w.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    WINHTTP_FLAG_SECURE,
+                )
+            });
+            if req.0.is_null() {
+                return Err("WinHttpOpenRequest failed.".into());
+            }
+            let policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            unsafe {
+                let _ = WinHttpSetOption(
+                    req.0,
+                    WINHTTP_OPTION_REDIRECT_POLICY,
+                    (&policy as *const u32).cast(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let hdr = w(&format!("Accept: {accept}\r\n"));
+                let _ = WinHttpAddRequestHeaders(
+                    req.0,
+                    hdr.as_ptr(),
+                    hdr.len().saturating_sub(1) as u32,
+                    WINHTTP_ADDREQ_FLAG_ADD,
+                );
+                if WinHttpSendRequest(req.0, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0) == 0
+                {
+                    return Err(format!("Failed sending HTTPS request to {host}"));
+                }
+                if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 {
+                    return Err(format!("No HTTPS response from {host}"));
+                }
+            }
+            let mut status: u32 = 0;
+            let mut status_len: u32 = 4;
+            unsafe {
+                let _ = WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                    std::ptr::null(),
+                    (&mut status as *mut u32).cast(),
+                    &mut status_len,
+                    std::ptr::null_mut(),
+                );
+            }
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let loc = query_header_string(req.0, WINHTTP_QUERY_LOCATION)
+                    .ok_or_else(|| format!("Redirect HTTP {status} missing Location header"))?;
+                cur_url = if loc.starts_with('/') {
+                    format!("https://{host}{loc}")
+                } else {
+                    loc
+                };
+                continue;
+            }
+            if status == 429 && retries_429 < 2 {
+                // Honor Retry-After (bounded 1..=3s) for transient rate limits; never bypass anti-bot gates.
+                let wait_secs = query_header_string(req.0, WINHTTP_QUERY_RETRY_AFTER)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|n| n.clamp(1, 3))
+                    .unwrap_or(if retries_429 == 0 { 1 } else { 2 });
+                retries_429 += 1;
+                std::thread::sleep(std::time::Duration::from_secs(wait_secs));
+                continue;
+            }
+            if status == 429 {
+                return Err(format!(
+                    "{host} is rate-limiting automated downloads (HTTP 429) — opening the official release page in your browser to download manually."
+                ));
+            }
+            if status != 200 {
+                return Err(format!("{host} returned HTTP {status}"));
+            }
+            let total = query_header_string(req.0, WINHTTP_QUERY_CONTENT_LENGTH)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            return Ok((session, conn, req, total));
+        }
+        Err("Too many redirects or retries (max 8).".into())
+    }
+
+    pub fn fetch_https_text(url: &str, accept: &str, max_bytes: usize) -> Result<String, String> {
+        let (_s, _c, req, _total) = open_following_redirects(url, accept, 15_000)?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 16_384];
+        loop {
+            let mut avail = 0u32;
+            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 || avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0
+                || read == 0
+            {
+                break;
+            }
+            if out.len() + read as usize > max_bytes {
+                return Err("Upstream response exceeded safety size limit.".into());
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        String::from_utf8(out).map_err(|_| "Upstream response was not valid UTF-8.".into())
+    }
+
+    pub fn download_https_file<F>(
+        url: &str,
+        dst_path: &Path,
+        max_bytes: u64,
+        mut on_progress: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut(u64, u64, &str),
+    {
+        if let Some(parent) = dst_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        }
+        on_progress(0, 0, "Connecting");
+        let (_s, _c, req, total) =
+            open_following_redirects(url, "application/octet-stream", 60_000)?;
+        if total > max_bytes {
+            return Err(format!("Remote asset too large ({total} bytes > limit {max_bytes})."));
+        }
+        let file = std::fs::File::create(dst_path)
+            .map_err(|e| format!("Failed creating {}: {e}", dst_path.display()))?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let mut buf = vec![0u8; 65_536];
+        let mut done = 0u64;
+        let mut last_report = 0u64;
+        on_progress(0, total, "Downloading");
+        loop {
+            let mut avail = 0u32;
+            if unsafe { WinHttpQueryDataAvailable(req.0, &mut avail) } == 0 {
+                return Err("Connection interrupted during download.".into());
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(buf.len()) as u32;
+            let mut read = 0u32;
+            if unsafe { WinHttpReadData(req.0, buf.as_mut_ptr().cast(), want, &mut read) } == 0 {
+                return Err("Failed reading remote stream.".into());
+            }
+            if read == 0 {
+                break;
+            }
+            done += u64::from(read);
+            if done > max_bytes {
+                return Err("Downloaded payload exceeded safety limit.".into());
+            }
+            writer
+                .write_all(&buf[..read as usize])
+                .map_err(|e| format!("Disk write failed: {e}"))?;
+            if done.saturating_sub(last_report) >= 262_144 || (total > 0 && done >= total) {
+                last_report = done;
+                on_progress(done, total, "Downloading");
+            }
+        }
+        writer.flush().map_err(|e| format!("Flush failed: {e}"))?;
+        if total > 0 && done < total {
+            return Err(format!("Incomplete download ({done} / {total} bytes)."));
+        }
+        Ok(done)
+    }
+}
+
+/// Checks upstream releases for `rt` over native WinHTTP HTTPS (blocking — call off the UI thread).
+pub fn check_port_upstream_update(
+    rt: RuntimeTarget,
+    installed_dir: Option<&Path>,
+) -> PortUpdateState {
+    let repo = port_upstream_repo(rt);
+    match repo.host_kind {
+        RepoHostKind::None => {
+            return PortUpdateState::NoUpstream {
+                note: if rt == RuntimeTarget::Larp {
+                    "External / DMCA-removed (manual build)".into()
+                } else {
+                    "Managed by M0 self-updater".into()
+                },
+            };
+        }
+        RepoHostKind::GitHub | RepoHostKind::Forgejo => {}
+    }
+    let local_ver = installed_dir.and_then(|d| detect_local_port_version(rt, d));
+    #[cfg(windows)]
+    {
+        let accept = if repo.host_kind == RepoHostKind::GitHub {
+            "application/vnd.github+json"
+        } else {
+            "application/json"
+        };
+        match port_winhttp::fetch_https_text(repo.api_url, accept, 4 * 1024 * 1024) {
+            Ok(body) => evaluate_port_releases_json(rt, local_ver.as_deref(), &body),
+            Err(e) => PortUpdateState::Error(e),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = local_ver;
+        PortUpdateState::Error("Upstream update checks run on Windows WinHTTP only.".into())
+    }
+}
+
+fn is_preserved_port_rel_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches("./");
+    const PRESERVED_DIRS: &[&str] = &[
+        "data/",
+        "saves/",
+        "m0modmenu/",
+        "mods/",
+        "plugins/",
+        "bogdy-cache/",
+        "cache/",
+    ];
+    if PRESERVED_DIRS.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    matches!(
+        base,
+        "settings.ini"
+            | "lmb.toml"
+            | "launcher-config.json"
+            | "controls.ini"
+            | "options.ini"
+            | "m0config.ini"
+            | "m0-port-version.txt"
+    )
+}
+
+fn extract_port_update_zip_safe(zip_path: &Path, dst_dir: &Path) -> Result<usize, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut f = std::fs::File::open(zip_path)
+        .map_err(|e| format!("Failed opening archive: {e}"))?;
+    let file_len = f
+        .metadata()
+        .map_err(|e| format!("Failed stating archive: {e}"))?
+        .len();
+    if file_len < 22 {
+        return Err("Archive is empty or truncated.".into());
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    f.seek(SeekFrom::Start(file_len - tail_len as u64))
+        .map_err(|e| format!("Seek EOCD failed: {e}"))?;
+    let mut tail = vec![0u8; tail_len];
+    f.read_exact(&mut tail)
+        .map_err(|e| format!("Read EOCD failed: {e}"))?;
+    let eocd_rel = (0..=tail_len.saturating_sub(22))
+        .rev()
+        .find(|&i| &tail[i..i + 4] == b"PK\x05\x06")
+        .ok_or_else(|| "Not a valid ZIP archive (missing EOCD).".to_owned())?;
+
+    let u16_le = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let u32_le = |b: &[u8], o: usize| u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+
+    let cd_entries = u16_le(&tail, eocd_rel + 10) as usize;
+    let cd_size = u32_le(&tail, eocd_rel + 12) as usize;
+    let cd_offset = u64::from(u32_le(&tail, eocd_rel + 16));
+    if cd_offset + cd_size as u64 > file_len || cd_size > 32 * 1024 * 1024 {
+        return Err("ZIP central directory bounds are invalid.".into());
+    }
+    f.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("Seek CD failed: {e}"))?;
+    let mut cd = vec![0u8; cd_size];
+    f.read_exact(&mut cd)
+        .map_err(|e| format!("Read CD failed: {e}"))?;
+
+    struct ZipEntryMeta {
+        name: String,
+        method: u16,
+        expected_crc: u32,
+        comp_size: usize,
+        uncomp_size: usize,
+        lfh_offset: u64,
+    }
+    let mut entries = Vec::with_capacity(cd_entries);
+    let mut pos = 0usize;
+    for _ in 0..cd_entries {
+        if pos + 46 > cd.len() || &cd[pos..pos + 4] != b"PK\x01\x02" {
+            return Err("Corrupt ZIP central directory entry.".into());
+        }
+        let method = u16_le(&cd, pos + 10);
+        let expected_crc = u32_le(&cd, pos + 16);
+        let comp_size = u32_le(&cd, pos + 20) as usize;
+        let uncomp_size = u32_le(&cd, pos + 24) as usize;
+        let name_len = u16_le(&cd, pos + 28) as usize;
+        let extra_len = u16_le(&cd, pos + 30) as usize;
+        let comment_len = u16_le(&cd, pos + 32) as usize;
+        let lfh_offset = u64::from(u32_le(&cd, pos + 42));
+        if pos + 46 + name_len + extra_len + comment_len > cd.len() {
+            return Err("Truncated ZIP entry metadata.".into());
+        }
+        let raw_name = String::from_utf8_lossy(&cd[pos + 46..pos + 46 + name_len]).into_owned();
+        if ops::is_unsafe_zip_entry_path(&raw_name) {
+            return Err(format!("Blocked unsafe zip-slip entry: {raw_name}"));
+        }
+        if !raw_name.ends_with('/') && !raw_name.ends_with('\\') {
+            if uncomp_size > 512 * 1024 * 1024 {
+                return Err(format!("ZIP entry too large: {raw_name}"));
+            }
+            entries.push(ZipEntryMeta {
+                name: raw_name.replace('\\', "/"),
+                method,
+                expected_crc,
+                comp_size,
+                uncomp_size,
+                lfh_offset,
+            });
+        }
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+
+    let common_prefix: Option<String> = if !entries.is_empty()
+        && entries.iter().all(|e| e.name.contains('/'))
+    {
+        let first = entries[0].name.split('/').next().unwrap_or("");
+        if !first.is_empty()
+            && entries
+                .iter()
+                .all(|e| e.name.starts_with(&format!("{first}/")))
+        {
+            Some(format!("{first}/"))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(dst_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", dst_dir.display()))?;
+    let mut extracted = 0usize;
+    for entry in entries {
+        let rel = match &common_prefix {
+            Some(p) => entry.name.strip_prefix(p).unwrap_or(&entry.name),
+            None => entry.name.as_str(),
+        };
+        if rel.is_empty() || ops::is_unsafe_zip_entry_path(rel) {
+            return Err(format!("Blocked unsafe relative path: {rel}"));
+        }
+        let target = dst_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if target.exists() && is_preserved_port_rel_path(rel) {
+            continue;
+        }
+        f.seek(SeekFrom::Start(entry.lfh_offset))
+            .map_err(|e| format!("Seek LFH failed: {e}"))?;
+        let mut lfh = [0u8; 30];
+        f.read_exact(&mut lfh)
+            .map_err(|e| format!("Read LFH failed: {e}"))?;
+        if &lfh[..4] != b"PK\x03\x04" {
+            return Err(format!("Bad ZIP local header for {rel}"));
+        }
+        let lname_len = u16_le(&lfh, 26) as u64;
+        let lextra_len = u16_le(&lfh, 28) as u64;
+        f.seek(SeekFrom::Start(entry.lfh_offset + 30 + lname_len + lextra_len))
+            .map_err(|e| format!("Seek entry data failed: {e}"))?;
+        let mut comp = vec![0u8; entry.comp_size];
+        f.read_exact(&mut comp)
+            .map_err(|e| format!("Read entry data failed for {rel}: {e}"))?;
+        let decoded = match entry.method {
+            0 => comp,
+            8 => {
+                let mut out = vec![0u8; entry.uncomp_size];
+                let (sl, rc) = zlib_rs::decompress_slice(
+                    &mut out,
+                    &comp,
+                    zlib_rs::InflateConfig { window_bits: -15 },
+                );
+                if rc != zlib_rs::ReturnCode::Ok || sl.len() != entry.uncomp_size {
+                    return Err(format!("Inflate failed for {rel} ({rc:?})"));
+                }
+                out
+            }
+            other => return Err(format!("Unsupported ZIP compression {other} for {rel}")),
+        };
+        if ops::crc32_ieee(&decoded) != entry.expected_crc {
+            return Err(format!("CRC-32 mismatch for {rel}"));
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        }
+        let tmp_file = target.with_extension("m0_upd_tmp");
+        std::fs::write(&tmp_file, &decoded)
+            .map_err(|e| format!("Failed writing {}: {e}", tmp_file.display()))?;
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&tmp_file, &target)
+            .or_else(|_| {
+                let res = std::fs::copy(&tmp_file, &target).map(|_| ());
+                let _ = std::fs::remove_file(&tmp_file);
+                res
+            })
+            .map_err(|e| format!("Failed replacing {}: {e}", target.display()))?;
+        extracted += 1;
+    }
+    Ok(extracted)
+}
+
+fn verify_file_against_sha256sums(file_path: &Path, asset_name: &str, sums_txt: &str) -> Result<bool, String> {
+    let Some(expected) = m0_mod_menu::updater::parse_sha256_for_asset(sums_txt, asset_name) else {
+        return Ok(false);
+    };
+    let actual = sha256_file(file_path).map_err(|e| format!("SHA-256 read failed: {e}"))?;
+    if !actual.eq_ignore_ascii_case(&expected) {
+        return Err(format!(
+            "SHA-256 verification FAILED for {asset_name} (expected {expected}, got {actual})."
+        ));
+    }
+    Ok(true)
+}
+
+/// Returns `true` when an error message represents an HTTP 429 / rate-limit block
+/// where opening the official release page in the user's browser is the right fallback.
+pub fn is_port_rate_limited_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("http 429") || low.contains("rate-limit") || low.contains("too many requests")
+}
+
+/// Canonical folder name for a fresh port installation.
+fn default_port_folder_name(rt: RuntimeTarget) -> &'static str {
+    match rt {
+        RuntimeTarget::Larp => "Larp",
+        RuntimeTarget::Vodka => "Vodka",
+        RuntimeTarget::Tequila => "Tequila",
+        RuntimeTarget::Bogdy => "VIctoryBogdy",
+        RuntimeTarget::Suspect => "Suspect",
+        RuntimeTarget::Lmb => "LarpMoreBetter",
+        RuntimeTarget::Mandy => "Mandy",
+        RuntimeTarget::Leila => "Leila",
+        RuntimeTarget::TrainerOnly => "M0ModMenu",
+    }
+}
+
+/// Chooses a clean default folder for downloading/installing an uninstalled port `rt`:
+/// places it beside any already-detected sibling port (e.g. `D:\GTA VI v1.0.2.1\Suspect`),
+/// falling back to `%LOCALAPPDATA%\M0Ports\<FolderName>`.
+pub fn default_port_install_dir(rt: RuntimeTarget, paths: &UniversalPaths) -> PathBuf {
+    let folder = default_port_folder_name(rt);
+    for existing in [
+        paths.larp.as_deref(),
+        paths.vodka.as_deref(),
+        paths.tequila.as_deref(),
+        paths.lmb.as_deref(),
+        paths.suspect.as_deref(),
+        paths.mandy.as_deref(),
+        paths.leila.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(parent) = existing.parent()
+            && parent.is_dir()
+        {
+            return parent.join(folder);
+        }
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+        return PathBuf::from(local).join("M0Ports").join(folder);
+    }
+    PathBuf::from(r"D:\GTA VI v1.0.2.1").join(folder)
+}
+
+/// Downloads, verifies (via `SHA256SUMS.txt` when present), and stages a port update
+/// (or fresh install into a newly created `install_dir`) while preserving existing user
+/// `data/`, saves, `M0ModMenu/`, `mods/`, `settings.ini`, `lmb.toml`, etc.
+pub fn download_and_stage_port_update<F>(
+    rt: RuntimeTarget,
+    install_dir: &Path,
+    latest: &str,
+    asset_name: &str,
+    download_url: &str,
+    sha256sums_url: Option<&str>,
+    mut on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    let _ = is_trusted_port_https_url(download_url)?;
+    if asset_name.is_empty()
+        || asset_name.contains(['/', '\\', ':', '\0'])
+        || asset_name.contains("..")
+    {
+        return Err(format!("Unsafe asset filename rejected: {asset_name}"));
+    }
+    if ops::is_larp_running() || ops::is_vodka_running() || ops::is_bogdy_running() {
+        return Err("Close the running game process before updating the port.".into());
+    }
+    #[cfg(windows)]
+    {
+        std::fs::create_dir_all(install_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", install_dir.display()))?;
+        let dl_dir = install_dir.join("M0ModMenu").join("port-updates");
+        std::fs::create_dir_all(&dl_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", dl_dir.display()))?;
+        let tmp_asset = dl_dir.join(format!("{asset_name}.part"));
+        let downloaded = port_winhttp::download_https_file(
+            download_url,
+            &tmp_asset,
+            1024 * 1024 * 1024,
+            &mut on_progress,
+        );
+        let size = match downloaded {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_asset);
+                return Err(e);
+            }
+        };
+
+        let mut logs = vec![format!(
+            "Downloaded {asset_name} ({:.2} MB) for {} {latest}.",
+            size as f64 / (1024.0 * 1024.0),
+            rt.short_label()
+        )];
+
+        if let Some(sums_url) = sha256sums_url
+            && is_trusted_port_https_url(sums_url).is_ok()
+        {
+            on_progress(size, size, "Verifying");
+            match port_winhttp::fetch_https_text(sums_url, "text/plain", 512 * 1024) {
+                Ok(sums_txt) => match verify_file_against_sha256sums(&tmp_asset, asset_name, &sums_txt) {
+                    Ok(true) => logs.push(format!("SHA-256 verified against SHA256SUMS.txt for {asset_name}.")),
+                    Ok(false) => logs.push("Note: asset hash not listed in SHA256SUMS.txt.".into()),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_asset);
+                        return Err(e);
+                    }
+                },
+                Err(e) if is_port_rate_limited_error(&e) => {
+                    logs.push("Note: host rate-limited SHA256SUMS.txt (HTTP 429) — skipped checksum fetch after asset download.".into());
+                }
+                Err(_) => {
+                    logs.push("Note: SHA256SUMS.txt could not be fetched (continuing safely).".into());
+                }
+            }
+        }
+
+        let lower_name = asset_name.to_ascii_lowercase();
+        if lower_name.ends_with(".zip") {
+            on_progress(size, size, "Extracting");
+            let count = match extract_port_update_zip_safe(&tmp_asset, install_dir) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_asset);
+                    return Err(e);
+                }
+            };
+            logs.push(format!(
+                "Extracted {count} file(s) -> {} (user data, saves, mods & configs preserved).",
+                install_dir.display()
+            ));
+        } else if lower_name.ends_with(".exe") {
+            let mut magic = [0u8; 2];
+            if let Ok(mut f) = std::fs::File::open(&tmp_asset) {
+                use std::io::Read;
+                let _ = f.read_exact(&mut magic);
+            }
+            if &magic != b"MZ" {
+                let _ = std::fs::remove_file(&tmp_asset);
+                return Err(format!("Downloaded {asset_name} is not a valid Windows executable."));
+            }
+            let target_exe = if rt == RuntimeTarget::Suspect
+                && lower_name.starts_with("suspect-native-")
+            {
+                let nd = install_dir.join("native");
+                let _ = std::fs::create_dir_all(&nd);
+                nd.join(asset_name)
+            } else {
+                install_dir.join(asset_name)
+            };
+            if target_exe.is_file() {
+                let bak = target_exe.with_extension("exe.bak");
+                let _ = std::fs::copy(&target_exe, &bak);
+                let _ = std::fs::remove_file(&target_exe);
+            }
+            std::fs::rename(&tmp_asset, &target_exe)
+                .or_else(|_| std::fs::copy(&tmp_asset, &target_exe).map(|_| ()))
+                .map_err(|e| format!("Failed placing {}: {e}", target_exe.display()))?;
+            logs.push(format!("Updated executable -> {} (backup saved as .bak).", target_exe.display()));
+        } else {
+            let _ = std::fs::remove_file(&tmp_asset);
+            return Err(format!("Unsupported release asset type: {asset_name}"));
+        }
+
+        let _ = std::fs::remove_file(&tmp_asset);
+        let _ = std::fs::write(install_dir.join("m0-port-version.txt"), format!("{latest}\n"));
+        logs.push(format!("Recorded version marker {latest} in m0-port-version.txt."));
+        Ok(logs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (latest, sha256sums_url, &mut on_progress);
+        Err("Port updates require Windows WinHTTP.".into())
+    }
+}
+
+// ============================================================================
+// RUNTIMES & GOOD-TO-HAVE FEATURES HUB (AmericasLauncher-inspired)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeatureCategory {
+    RequiredRuntime,
+    GpuUpscaler,
+    GoodToHave,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FeatureId {
+    VcRedistX64 = 0,
+    D3d12Agility = 1,
+    Dlss5Neural = 2,
+    AmdFsr4 = 3,
+    AmdNrOptiScaler = 4,
+    IntelXess2 = 5,
+    Streamline6Dll = 6,
+    MfgUnlocker = 7,
+    Sdl3Runtime = 8,
+    ViseAsiLoader = 9,
+    NvShaderHeapProfile = 10,
+    DirectXShaderCache = 11,
+}
+
+impl FeatureId {
+    pub const ALL: [FeatureId; 12] = [
+        Self::VcRedistX64,
+        Self::D3d12Agility,
+        Self::Sdl3Runtime,
+        Self::Dlss5Neural,
+        Self::AmdFsr4,
+        Self::AmdNrOptiScaler,
+        Self::IntelXess2,
+        Self::Streamline6Dll,
+        Self::MfgUnlocker,
+        Self::ViseAsiLoader,
+        Self::NvShaderHeapProfile,
+        Self::DirectXShaderCache,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeatureStatus {
+    Ready(String),
+    Missing(String),
+    UpdateAvailable(String),
+    Optional(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureSpec {
+    pub id: FeatureId,
+    pub category: FeatureCategory,
+    pub label: &'static str,
+    pub detail: &'static str,
+    pub status: FeatureStatus,
+    pub action_label: &'static str,
+    pub downloadable: bool,
+    pub external_url: Option<&'static str>,
+}
+
+#[cfg(windows)]
+fn detect_vcredist_x64() -> Option<String> {
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            rtype: *mut u32,
+            data: *mut std::ffi::c_void,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_LOCAL_MACHINE: isize = -2_147_483_646;
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    const RRF_RT_REG_SZ: u32 = 0x02;
+    let w = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let subkey = w(r"SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64");
+    let mut installed: u32 = 0;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            w("Installed").as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&mut installed as *mut u32).cast(),
+            &mut cb,
+        )
+    };
+    if rc != 0 || installed != 1 {
+        return None;
+    }
+    let mut buf = vec![0u16; 64];
+    let mut vcb = (buf.len() * 2) as u32;
+    let vrc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            subkey.as_ptr(),
+            w("Version").as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut vcb,
+        )
+    };
+    if vrc == 0 {
+        let chars = (vcb as usize / 2).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..chars])
+            .trim_matches('\0')
+            .trim()
+            .to_owned();
+        if !s.is_empty() {
+            return Some(s);
+        }
+    }
+    Some("Installed".into())
+}
+
+#[cfg(not(windows))]
+fn detect_vcredist_x64() -> Option<String> {
+    None
+}
+
+fn find_port_subdir_file(dir: &Path, sub: &str, name: &str) -> Option<PathBuf> {
+    for c in [
+        dir.join(sub).join(name),
+        dir.join("bin").join(sub).join(name),
+        dir.join(name),
+        dir.join("bin").join(name),
+    ] {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    None
+}
+
+/// Scans required OS runtimes, GPU upscalers, and good-to-have utilities for the active port.
+pub fn inspect_features_hub(
+    rt: RuntimeTarget,
+    installed_dir: Option<&Path>,
+    hw: &HardwareProfile,
+) -> Vec<FeatureSpec> {
+    let mut out = Vec::with_capacity(FeatureId::ALL.len());
+
+    let vc_status = match detect_vcredist_x64() {
+        Some(ver) => FeatureStatus::Ready(ver),
+        None => FeatureStatus::Missing("Missing x64 runtime".into()),
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::VcRedistX64,
+        category: FeatureCategory::RequiredRuntime,
+        label: "VC++ Redistributable (x64)",
+        detail: "Required C/C++ runtime (vcruntime140, msvcp140) for every port & trainer.",
+        status: vc_status,
+        action_label: "Install VC++",
+        downloadable: true,
+        external_url: Some(VCREDIST_X64_URL),
+    });
+
+    let d3d_status = installed_dir
+        .and_then(|d| find_port_subdir_file(d, "D3D12", "D3D12Core.dll"))
+        .map(|_| FeatureStatus::Ready("D3D12Core.dll present".into()))
+        .unwrap_or_else(|| FeatureStatus::Missing("No D3D12Core.dll".into()));
+    out.push(FeatureSpec {
+        id: FeatureId::D3d12Agility,
+        category: FeatureCategory::RequiredRuntime,
+        label: "Direct3D 12 Agility SDK",
+        detail: "Modern DX12 shader & ray tracing runtime shipped per port folder.",
+        status: d3d_status,
+        action_label: "Check Folder",
+        downloadable: false,
+        external_url: Some("https://devblogs.microsoft.com/directx/directx12agility/"),
+    });
+
+    let sdl_status = installed_dir
+        .and_then(|d| {
+            [d.join("SDL3.dll"), d.join("bin").join("SDL3.dll")]
+                .into_iter()
+                .find(|p| p.is_file())
+        })
+        .map(|_| FeatureStatus::Ready("SDL3.dll present".into()))
+        .unwrap_or_else(|| FeatureStatus::Optional("Optional / bundled".into()));
+    out.push(FeatureSpec {
+        id: FeatureId::Sdl3Runtime,
+        category: FeatureCategory::RequiredRuntime,
+        label: "SDL3 Controller Runtime",
+        detail: "Powers DualSense, Xbox & gyro HID input across VODKA / Tequila / LMB.",
+        status: sdl_status,
+        action_label: "Verify",
+        downloadable: false,
+        external_url: Some("https://github.com/libsdl-org/SDL/releases"),
+    });
+
+    let dlss5_status = if let Some(d) = installed_dir {
+        if ops::is_dlss5_installed(d) {
+            if ops::is_dlss5_update_required(d) {
+                FeatureStatus::UpdateAvailable("v2.7.1 ready".into())
+            } else {
+                FeatureStatus::Ready("v2.7.1 verified".into())
+            }
+        } else if hw.is_nvidia {
+            FeatureStatus::Missing("Not installed".into())
+        } else {
+            FeatureStatus::Optional("NVIDIA RTX".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::Dlss5Neural,
+        category: FeatureCategory::GpuUpscaler,
+        label: "DLSS 5 Neural (v2.7.1)",
+        detail: "SHA-256 verified NeuralScreen DLLs (perseval-BLR/NeuralScreen).",
+        status: dlss5_status,
+        action_label: "Download",
+        downloadable: installed_dir.is_some(),
+        external_url: Some("https://github.com/perseval-BLR/NeuralScreen/releases"),
+    });
+
+    let fsr_status = if let Some(d) = installed_dir {
+        if ops::is_fsr_latest_installed(d) {
+            FeatureStatus::Ready("SDK 2.4.0 / 4.1.2".into())
+        } else if ops::is_fsr_update_required(d) {
+            FeatureStatus::UpdateAvailable("Update to 4.1.2".into())
+        } else {
+            FeatureStatus::Missing("Not installed".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::AmdFsr4,
+        category: FeatureCategory::GpuUpscaler,
+        label: "AMD FSR 4.1.2 + FG 4.0.2",
+        detail: "Official MIT AMD-signed FidelityFX SDK v2.4.0 DLLs.",
+        status: fsr_status,
+        action_label: "Download",
+        downloadable: installed_dir.is_some(),
+        external_url: Some("https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/releases"),
+    });
+
+    let amdnr_status = if let Some(d) = installed_dir {
+        let b = ops::detect_amd_nr_backend(d);
+        if b.is_installed() {
+            if ops::is_amdnr_update_required(d) {
+                FeatureStatus::UpdateAvailable(b.display_name().to_owned())
+            } else {
+                FeatureStatus::Ready(b.display_name().to_owned())
+            }
+        } else {
+            FeatureStatus::Optional("Optional".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::AmdNrOptiScaler,
+        category: FeatureCategory::GpuUpscaler,
+        label: "AMDNR / OptiScaler",
+        detail: "DLSS-to-FSR/XeSS bridge & AMD Neural Rendering launcher.",
+        status: amdnr_status,
+        action_label: "Get AMDNR",
+        downloadable: installed_dir.is_some(),
+        external_url: Some("https://github.com/3zwr1/AMD-NR---OptiScaler/releases"),
+    });
+
+    let xess_status = if let Some(d) = installed_dir {
+        let mut found = 0usize;
+        let mut verified = 0usize;
+        for &(name, want_sha) in XESS2_VERIFIED_DLLS {
+            if let Some(p) = find_port_subdir_file(d, "xess", name) {
+                found += 1;
+                if sha256_file(&p).is_ok_and(|h| h.eq_ignore_ascii_case(want_sha)) {
+                    verified += 1;
+                }
+            }
+        }
+        if verified == XESS2_VERIFIED_DLLS.len() {
+            FeatureStatus::Ready("XeSS 2 (3/3 SHA)".into())
+        } else if found > 0 {
+            FeatureStatus::Ready(format!("XeSS ({found}/3 DLLs)"))
+        } else {
+            FeatureStatus::Optional("Not bundled".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::IntelXess2,
+        category: FeatureCategory::GpuUpscaler,
+        label: "Intel XeSS 2 / FG / LL",
+        detail: "Checks libxess.dll, libxess_fg.dll & libxell.dll SHA-256 (Leila/AL pins).",
+        status: xess_status,
+        action_label: "Releases",
+        downloadable: false,
+        external_url: Some("https://github.com/intel/xess/releases"),
+    });
+
+    let sl_status = if let Some(d) = installed_dir {
+        let dlls = [
+            "sl.interposer.dll",
+            "sl.common.dll",
+            "sl.dlss_g.dll",
+            "sl.pcl.dll",
+            "sl.reflex.dll",
+            "nvngx_dlssg.dll",
+        ];
+        let count = dlls
+            .iter()
+            .filter(|n| {
+                find_port_subdir_file(d, "streamline", n).is_some()
+                    || find_port_subdir_file(d, "dlss", n).is_some()
+            })
+            .count();
+        if count == dlls.len() {
+            FeatureStatus::Ready("6/6 DLLs ready".into())
+        } else if count > 0 {
+            FeatureStatus::UpdateAvailable(format!("{count}/6 DLLs"))
+        } else if hw.is_nvidia {
+            FeatureStatus::Missing("Not found".into())
+        } else {
+            FeatureStatus::Optional("NVIDIA only".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::Streamline6Dll,
+        category: FeatureCategory::GpuUpscaler,
+        label: "NVIDIA Streamline (6-DLL)",
+        detail: "Enables DLSS Frame Generation, Reflex & PCL latency pacing.",
+        status: sl_status,
+        action_label: "Releases",
+        downloadable: false,
+        external_url: Some("https://github.com/NVIDIA-RTX/Streamline/releases"),
+    });
+
+    let mfg_status = if let Some(d) = installed_dir {
+        if find_port_subdir_file(d, "mfg", "MFGUnlocker.dll").is_some() {
+            FeatureStatus::Ready("MFGUnlocker present".into())
+        } else if hw.is_nvidia {
+            FeatureStatus::Optional("Optional (2x-4x FG)".into())
+        } else {
+            FeatureStatus::Optional("NVIDIA RTX".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::MfgUnlocker,
+        category: FeatureCategory::GoodToHave,
+        label: "Universal MFG-Unlocker",
+        detail: "Multi-Frame Generation unlock plugin for RTX 20/30/40 series GPUs.",
+        status: mfg_status,
+        action_label: "Docs",
+        downloadable: false,
+        external_url: Some("https://github.com/recompdev/tequila/releases"),
+    });
+
+    let vise_status = if let Some(d) = installed_dir {
+        let has_loader = d.join("dinput8.dll").is_file()
+            || d.join("xinput1_4.dll").is_file()
+            || d.join("mods").is_dir()
+            || d.join("plugins").is_dir();
+        if has_loader {
+            FeatureStatus::Ready("Mods/ASI ready".into())
+        } else {
+            FeatureStatus::Optional("No mods/ folder".into())
+        }
+    } else {
+        FeatureStatus::Optional("Select port".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::ViseAsiLoader,
+        category: FeatureCategory::GoodToHave,
+        label: "VISE / ASI Mod Loader",
+        detail: "Shows ASI/DLL mod loader readiness across mods/ and plugins/.",
+        status: vise_status,
+        action_label: "Open Folder",
+        downloadable: false,
+        external_url: None,
+    });
+
+    let nv_status = if !hw.is_nvidia {
+        FeatureStatus::Optional("NVIDIA GPUs only".into())
+    } else if matches!(rt, RuntimeTarget::Bogdy | RuntimeTarget::Lmb) {
+        FeatureStatus::UpdateAvailable("Recommended".into())
+    } else {
+        FeatureStatus::Ready("Optional boost".into())
+    };
+    out.push(FeatureSpec {
+        id: FeatureId::NvShaderHeapProfile,
+        category: FeatureCategory::GoodToHave,
+        label: "NV Shader Heap Profile",
+        detail: "Prevents DX12 shader heap OOM stalls on Bogdy / LMB / Tequila.",
+        status: nv_status,
+        action_label: "Apply Profile",
+        downloadable: false,
+        external_url: None,
+    });
+
+    let cache_status = installed_dir
+        .map(|d| {
+            let has_cache = d.join("cache").is_dir() || d.join("bogdy-cache").is_dir();
+            if has_cache {
+                FeatureStatus::Ready("Cache active".into())
+            } else {
+                FeatureStatus::Optional("Builds on launch".into())
+            }
+        })
+        .unwrap_or_else(|| FeatureStatus::Optional("Select port".into()));
+    out.push(FeatureSpec {
+        id: FeatureId::DirectXShaderCache,
+        category: FeatureCategory::GoodToHave,
+        label: "DirectX / PSO Shader Cache",
+        detail: "Reused across port updates to eliminate first-run shader stutter.",
+        status: cache_status,
+        action_label: "Open Folder",
+        downloadable: false,
+        external_url: None,
+    });
+
+    out
+}
+
+/// Runs the 1-click install/download/open action for a Runtimes & Features Hub row.
+pub fn install_feature_action<F>(
+    id: FeatureId,
+    rt: RuntimeTarget,
+    installed_dir: Option<&Path>,
+    _hw: &HardwareProfile,
+    mut on_progress: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnMut(u64, u64, &str),
+{
+    match id {
+        FeatureId::VcRedistX64 => {
+            #[cfg(windows)]
+            {
+                let base = launcher_data_dir()
+                    .ok_or_else(|| "Could not resolve %LOCALAPPDATA%\\M0ModMenu.".to_owned())?;
+                let dst = base.join("downloads").join("VC_redist.x64.exe");
+                let sz = port_winhttp::download_https_file(
+                    VCREDIST_X64_URL,
+                    &dst,
+                    128 * 1024 * 1024,
+                    &mut on_progress,
+                )?;
+                let mut magic = [0u8; 2];
+                if let Ok(mut f) = std::fs::File::open(&dst) {
+                    use std::io::Read;
+                    let _ = f.read_exact(&mut magic);
+                }
+                if &magic != b"MZ" {
+                    let _ = std::fs::remove_file(&dst);
+                    return Err("Downloaded VC_redist.x64.exe failed PE header check.".into());
+                }
+                let _ = ops::launch_local_executable(&dst)?;
+                Ok(vec![
+                    format!(
+                        "Downloaded official Microsoft VC_redist.x64.exe ({:.1} MB).",
+                        sz as f64 / (1024.0 * 1024.0)
+                    ),
+                    "Launched Microsoft Visual C++ Redistributable installer — complete the prompt and restart if asked.".into(),
+                ])
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = &mut on_progress;
+                Err("VC++ Redistributable installer is Windows-only.".into())
+            }
+        }
+        FeatureId::Dlss5Neural => {
+            let dir = installed_dir.ok_or_else(|| "Select a port folder first.".to_owned())?;
+            ops::download_and_install_dlss5_runtime(dir, on_progress)
+        }
+        FeatureId::AmdFsr4 => {
+            let dir = installed_dir.ok_or_else(|| "Select a port folder first.".to_owned())?;
+            ops::download_and_install_fsr_runtime(dir, on_progress)
+        }
+        FeatureId::AmdNrOptiScaler => {
+            let dir = installed_dir.ok_or_else(|| "Select a port folder first.".to_owned())?;
+            ops::download_and_verify_amdnr_launcher(dir, false, on_progress)
+        }
+        FeatureId::IntelXess2
+        | FeatureId::Streamline6Dll
+        | FeatureId::MfgUnlocker
+        | FeatureId::D3d12Agility
+        | FeatureId::Sdl3Runtime => {
+            let _ = &mut on_progress;
+            let url = match id {
+                FeatureId::IntelXess2 => "https://github.com/intel/xess/releases",
+                FeatureId::Streamline6Dll => "https://github.com/NVIDIA-RTX/Streamline/releases",
+                FeatureId::MfgUnlocker => "https://github.com/recompdev/tequila/releases",
+                FeatureId::D3d12Agility => "https://devblogs.microsoft.com/directx/directx12agility/",
+                _ => "https://github.com/libsdl-org/SDL/releases",
+            };
+            let _ = ops::open_url_in_browser(url);
+            Ok(vec![format!("Opened official page: {url}")])
+        }
+        FeatureId::ViseAsiLoader | FeatureId::DirectXShaderCache => {
+            let _ = &mut on_progress;
+            let dir = installed_dir.ok_or_else(|| "Select a port folder first.".to_owned())?;
+            let sub = if id == FeatureId::ViseAsiLoader {
+                let m = dir.join("mods");
+                if m.is_dir() { m } else { dir.to_path_buf() }
+            } else {
+                let c = dir.join("cache");
+                if c.is_dir() { c } else { dir.to_path_buf() }
+            };
+            let _ = ops::open_folder_in_explorer(&sub);
+            Ok(vec![format!("Opened {} for {}.", sub.display(), rt.short_label())])
+        }
+        FeatureId::NvShaderHeapProfile => {
+            let _ = &mut on_progress;
+            if let Some(dir) = installed_dir {
+                let cmd = dir.join("Setup-Tequila-NVProfile-RunAsAdmin.cmd");
+                let fix = dir.join("Fix-NVIDIA-Profile-RunAsAdmin.cmd");
+                if cmd.is_file() {
+                    ops::launch_local_executable(&cmd)?;
+                    return Ok(vec![format!("Launched {}", cmd.display())]);
+                } else if fix.is_file() {
+                    ops::launch_local_executable(&fix)?;
+                    return Ok(vec![format!("Launched {}", fix.display())]);
+                }
+            }
+            Err("No bundled NVIDIA profile helper script found in this port folder.".into())
+        }
+    }
+}
+
+/// Returns `true` when `rt` needs M0 installed or refreshed in `dir` before launching:
+/// missing trainer DB (`M0ModMenu\trainer\rvas.json` or `names.json`), missing M0 DLL, or a stale
+/// DLL whose bytes differ from the embedded `dxgi.dll` payload. Always returns `false` for
+/// `RuntimeTarget::TrainerOnly`.
+pub fn port_m0_needs_install_or_refresh(rt: RuntimeTarget, dir: &Path) -> bool {
+    let port_dir = match rt {
+        RuntimeTarget::TrainerOnly => return false,
+        RuntimeTarget::Larp => ops::normalize_larp_dir(dir),
+        RuntimeTarget::Vodka => ops::normalize_vodka_dir(dir),
+        RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(dir),
+        RuntimeTarget::Lmb => ops::normalize_lmb_dir(dir),
+        RuntimeTarget::Tequila => ops::normalize_tequila_dir(dir),
+        RuntimeTarget::Suspect => ops::normalize_suspect_dir(dir),
+        RuntimeTarget::Mandy => ops::normalize_mandy_dir(dir),
+        RuntimeTarget::Leila => ops::normalize_leila_dir(dir),
+    }
+    .unwrap_or_else(|| dir.to_path_buf());
+
+    let trainer_dir = port_dir.join("M0ModMenu").join("trainer");
+    if !trainer_dir.join("rvas.json").is_file() || !trainer_dir.join("names.json").is_file() {
+        return true;
+    }
+
+    let mods_dll = port_dir.join("mods").join("M0ModMenu.dll");
+    let current = match rt {
+        RuntimeTarget::Larp => {
+            ops::is_embedded_m0_dll_current(&port_dir.join("bin").join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&mods_dll)
+        }
+        RuntimeTarget::Vodka => {
+            let exe_dxgi = ops::vodka_exe_dir(&port_dir).join("dxgi.dll");
+            ops::is_embedded_m0_dll_current(&exe_dxgi)
+                || ops::is_embedded_m0_dll_current(&mods_dll)
+        }
+        RuntimeTarget::Bogdy | RuntimeTarget::Tequila | RuntimeTarget::Mandy => {
+            ops::is_embedded_m0_dll_current(&port_dir.join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&mods_dll)
+        }
+        RuntimeTarget::Suspect => {
+            ops::is_embedded_m0_dll_current(&mods_dll)
+                || ops::is_embedded_m0_dll_current(&port_dir.join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&port_dir.join("classic").join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&port_dir.join("native").join("dxgi.dll"))
+        }
+        RuntimeTarget::Lmb | RuntimeTarget::Leila => ops::is_embedded_m0_dll_current(&mods_dll),
+        RuntimeTarget::TrainerOnly => true,
+    };
+    !current
 }
 
 #[cfg(test)]
@@ -5623,7 +8384,8 @@ grass_lod = 1
             .map(str::to_owned)
             .collect();
         assert_eq!(read_ini_key_value(&lines2, "water_quality").as_deref(), Some("low"));
-        assert_eq!(read_ini_key_value(&lines2, "lod_scale").as_deref(), Some("0.75"));
+        assert_eq!(read_ini_key_value(&lines2, "lod_scale").as_deref(), Some("0.5"));
+        // Synthetic template omits `0.25` from `grass_lod`, so template guard clamps to `0.5`.
         assert_eq!(read_ini_key_value(&lines2, "grass_lod").as_deref(), Some("0.5"));
 
         // 3. Simulate a manual F10 edit on `water_quality` (`low` -> `medium`).
@@ -5714,6 +8476,22 @@ grass_lod = 1
         assert!(c_max_fps.gh_rr_coat);
         assert!(!c_max_fps.vodka_ray_reconstruction);
         assert_eq!(c_max_fps.vodka_draw_scale_pct, 75);
+        assert_eq!(c_max_fps.vodka_crowd_density_pct, 75);
+        assert_eq!(c_max_fps.vodka_traffic_density_pct, 75);
+        assert_eq!(
+            c_max_fps.f10_picture_target,
+            F10PictureTarget::SeriesS1440Quality2xFg,
+            "16GB 1440p high-Hz MaxFps must preserve 1440p target instead of forcing 1080p"
+        );
+        let mut hw_60 = hw.clone();
+        hw_60.display_hz = 60;
+        let mut c_max_fps_60 = BoostConfig::for_hardware(&hw_60);
+        Top5Preset::MaxFps.apply_to_config(&mut c_max_fps_60, &hw_60);
+        assert_eq!(
+            c_max_fps_60.f10_picture_target,
+            F10PictureTarget::SeriesS1440NoFg,
+            "60 Hz MaxFps must keep Frame Gen OFF"
+        );
 
         let mut c_perf = BoostConfig::for_hardware(&hw);
         Top5Preset::Performance.apply_to_config(&mut c_perf, &hw);
@@ -5829,6 +8607,10 @@ bvh_quality = ultra
 rt_directional_shadows = ultra
 ; Values: default, low, medium, high, ultra. Takes effect at once.
 rt_local_shadows = high
+; Values: default, off, on. Takes effect at once.
+rt_dynamic_shadows = off
+; Values: default, 0, 1, 2, 3. Takes effect at once.
+directional_screen_space_shadow_quality = 1
 ; Values: default, 0.25, 0.5, 0.75, 1, 1.5, 2, 4. Takes effect at once.
 grass_lod = 1.5
 ; Values: default, 0.25, 0.5, 0.75, 1, 1.5, 2, 4. Takes effect at once.
@@ -5876,17 +8658,19 @@ vrs_enabled = off
         let m_lines: Vec<String> = after_maxfps.lines().map(str::to_owned).collect();
         assert_eq!(read_ini_key_value(&m_lines, "upscaler").as_deref(), Some("dlss"));
         assert_eq!(read_ini_key_value(&m_lines, "upscaler_mode").as_deref(), Some("performance"));
-        assert_eq!(read_ini_key_value(&m_lines, "vrs_enabled").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&m_lines, "vrs_enabled").as_deref(), Some("off"));
         assert_eq!(read_ini_key_value(&m_lines, "texture_detail").as_deref(), Some("1 level down"));
-        assert_eq!(read_ini_key_value(&m_lines, "global_illumination_quality").as_deref(), Some("low"));
+        assert_eq!(read_ini_key_value(&m_lines, "global_illumination_quality").as_deref(), Some("medium"));
         assert_eq!(read_ini_key_value(&m_lines, "reflection_quality").as_deref(), Some("low"));
         assert_eq!(read_ini_key_value(&m_lines, "bvh_quality").as_deref(), Some("low"));
         assert_eq!(read_ini_key_value(&m_lines, "rt_directional_shadows").as_deref(), Some("low"));
         assert_eq!(read_ini_key_value(&m_lines, "rt_local_shadows").as_deref(), Some("low"));
+        assert_eq!(read_ini_key_value(&m_lines, "rt_dynamic_shadows").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&m_lines, "directional_screen_space_shadow_quality").as_deref(), Some("0"));
         // BUSY keys MUST stay light on MaxFps even on 6-core Ryzen 5600X!
-        assert_eq!(read_ini_key_value(&m_lines, "object_detail_distance").as_deref(), Some("0.75"));
-        assert_eq!(read_ini_key_value(&m_lines, "grass_lod").as_deref(), Some("0.5"));
-        assert_eq!(read_ini_key_value(&m_lines, "small_cull_threshold").as_deref(), Some("2"));
+        assert_eq!(read_ini_key_value(&m_lines, "object_detail_distance").as_deref(), Some("0.5"));
+        assert_eq!(read_ini_key_value(&m_lines, "grass_lod").as_deref(), Some("0.25"));
+        assert_eq!(read_ini_key_value(&m_lines, "small_cull_threshold").as_deref(), Some("4"));
         assert_eq!(read_ini_key_value(&m_lines, "texture_upgrades_a_frame").as_deref(), Some("5"));
         assert_eq!(read_ini_key_value(&m_lines, "people_texture_limit").as_deref(), Some("medium"));
         // Zero dead legacy duplicates written into [picture]!
@@ -5916,6 +8700,11 @@ ray_reconstruction = on
 global_illumination_quality = ultra
 reflection_quality = ultra
 bvh_quality = ultra
+rt_directional_shadows = ultra
+rt_local_shadows = high
+rt_dynamic_shadows = off
+directional_screen_space_shadow_quality = 1
+max_tex_upgrades_per_frame = 20
 vrs_enabled = off
 ";
         std::fs::write(&vodka_ini_path, flat_vodka).unwrap();
@@ -5930,15 +8719,61 @@ vrs_enabled = off
         let v_lines: Vec<String> = v_text.lines().map(str::to_owned).collect();
         assert_eq!(read_ini_key_value(&v_lines, "upscaler").as_deref(), Some("dlss"));
         assert_eq!(read_ini_key_value(&v_lines, "upscaler_mode").as_deref(), Some("performance"));
-        assert_eq!(read_ini_key_value(&v_lines, "global_illumination_quality").as_deref(), Some("low"));
+        assert_eq!(read_ini_key_value(&v_lines, "global_illumination_quality").as_deref(), Some("medium"));
         assert_eq!(read_ini_key_value(&v_lines, "reflection_quality").as_deref(), Some("low"));
         assert_eq!(read_ini_key_value(&v_lines, "bvh_quality").as_deref(), Some("low"));
-        assert_eq!(read_ini_key_value(&v_lines, "vrs_enabled").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&v_lines, "vrs_enabled").as_deref(), Some("off"));
+        assert_eq!(read_ini_key_value(&v_lines, "rt_dynamic_shadows").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&v_lines, "directional_screen_space_shadow_quality").as_deref(), Some("0"));
         assert_eq!(read_ini_key_value(&v_lines, "texture_detail").as_deref(), Some("1 level down"));
         assert_eq!(read_ini_key_value(&v_lines, "ray_reconstruction").as_deref(), Some("off"));
-        assert_eq!(read_ini_key_value(&v_lines, "draw_scale").as_deref(), Some("75%"));
+        assert_eq!(read_ini_key_value(&v_lines, "draw_scale").as_deref(), Some("70%"));
         assert_eq!(read_ini_key_value(&v_lines, "crowd_density").as_deref(), Some("75%"));
         assert_eq!(read_ini_key_value(&v_lines, "traffic_density").as_deref(), Some("75%"));
+        assert_eq!(read_ini_key_value(&v_lines, "rt_directional_shadows").as_deref(), Some("low"));
+        assert_eq!(read_ini_key_value(&v_lines, "rt_local_shadows").as_deref(), Some("low"));
+        assert_eq!(read_ini_key_value(&v_lines, "max_tex_upgrades_per_frame").as_deref(), Some("5"));
+
+        // Performance must stay strictly between MaxFps (low/70%) and Balanced (default/100%).
+        apply_gh_settings_preset(RuntimeTarget::Vodka, &tmp_vodka, Top5Preset::Performance, &hw)
+            .expect("apply Performance on flat VODKA");
+        let vp_lines: Vec<String> = std::fs::read_to_string(&vodka_ini_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&vp_lines, "global_illumination_quality").as_deref(), Some("medium"));
+        assert_eq!(read_ini_key_value(&vp_lines, "draw_scale").as_deref(), Some("80%"));
+        assert_eq!(read_ini_key_value(&vp_lines, "upscaler_mode").as_deref(), Some("balanced"));
+        assert_eq!(read_ini_key_value(&vp_lines, "ray_reconstruction").as_deref(), Some("off"));
+
+        // Entry-level GPU (RTX 3060, advisor tier = Light): Balanced must NOT downgrade below Performance!
+        let mut hw_3060 = hw.clone();
+        hw_3060.gpu_name = "NVIDIA GeForce RTX 3060".into();
+        hw_3060.vram_mb = 12_288;
+        apply_gh_settings_preset(RuntimeTarget::Vodka, &tmp_vodka, Top5Preset::Balanced, &hw_3060)
+            .expect("apply Balanced on RTX 3060");
+        let vb_lines: Vec<String> = std::fs::read_to_string(&vodka_ini_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&vb_lines, "global_illumination_quality").as_deref(), Some("default"));
+        assert_eq!(read_ini_key_value(&vb_lines, "draw_scale").as_deref(), Some("default"));
+
+        // AMD RX 9000 (RDNA 4) TopNotch must keep `rt_local_shadows = low`.
+        let mut hw_rx9 = hw.clone();
+        hw_rx9.gpu_name = "AMD Radeon RX 9070 XT".into();
+        hw_rx9.is_nvidia = false;
+        hw_rx9.is_amd = true;
+        apply_gh_settings_preset(RuntimeTarget::Vodka, &tmp_vodka, Top5Preset::TopNotchVisuals, &hw_rx9)
+            .expect("apply TopNotch on RX 9070 XT");
+        let vr_lines: Vec<String> = std::fs::read_to_string(&vodka_ini_path)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&vr_lines, "rt_local_shadows").as_deref(), Some("low"));
         let _ = std::fs::remove_dir_all(&tmp_vodka);
     }
 
@@ -5981,10 +8816,16 @@ frame_generator = fsr
 ray_tracing = full
 ; Values: default, full, 1 level down, 2 levels down. Takes effect at once.
 texture_detail = full
+; Values: default, off, on. Takes effect at once.
+ray_reconstruction = on
 
 [untested]
 ; Values: default, low, medium, high, ultra. Takes effect at once.
 global_illumination_quality = ultra
+; Values: default, off, on. Takes effect at once.
+rt_dynamic_shadows = off
+; Values: default, 0, 1, 2, 3. Takes effect at once.
+directional_screen_space_shadow_quality = 1
 ; Values: default, off, on. Takes effect at once.
 vrs_enabled = off
 ";
@@ -6008,6 +8849,7 @@ vrs_enabled = off
         assert_eq!(read_ini_key_value(&l_ultra, "ray_tracing").as_deref(), Some("full"));
         assert_eq!(read_ini_key_value(&l_ultra, "upscaler").as_deref(), Some("fsr"));
         assert_eq!(read_ini_key_value(&l_ultra, "frame_generator").as_deref(), Some("fsr"));
+        assert_eq!(read_ini_key_value(&l_ultra, "ray_reconstruction").as_deref(), Some("off"));
 
         apply_gh_settings_preset(RuntimeTarget::Bogdy, &v311_dir, Top5Preset::MaxFps, &nv_hw)
             .expect("apply MaxFps on Bogdy v3.1.1");
@@ -6021,7 +8863,437 @@ vrs_enabled = off
         assert_eq!(read_ini_key_value(&l_fast, "frame_generator").as_deref(), Some("fsr"));
         assert_eq!(read_ini_key_value(&l_fast, "upscaler_mode").as_deref(), Some("performance"));
         assert_eq!(read_ini_key_value(&l_fast, "picture_mode").as_deref(), Some("series-s"));
-        assert_eq!(read_ini_key_value(&l_fast, "vrs_enabled").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&l_fast, "vrs_enabled").as_deref(), Some("off"));
+        assert_eq!(read_ini_key_value(&l_fast, "rt_dynamic_shadows").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&l_fast, "directional_screen_space_shadow_quality").as_deref(), Some("0"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reset_to_stock_zero_intervention_restores_all_ports_cleanly() {
+        let tmp = std::env::temp_dir().join(format!("m0_reset_stock_r9_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut hw = HardwareProfile::detect_basic();
+        hw.gpu_name = "NVIDIA GeForce RTX 5060 Ti".into();
+        hw.is_nvidia = true;
+        hw.is_amd = false;
+        hw.vram_mb = 16_050;
+        hw.display_w = 2560;
+        hw.display_h = 1440;
+        hw.display_hz = 165;
+
+        // 1. Larp: preset + undo + options.ini + unrelated user setting preserved
+        let larp = tmp.join("Larp");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::create_dir_all(larp.join("data").join("7952987A")).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+        let larp_ini = larp.join("data").join("7952987A").join("settings.ini");
+        std::fs::write(
+            &larp_ini,
+            "[picture]\nupscaler = dlss\nupscaler_mode = quality\nframe_generation = 2x\nlanguage = en\n[untested]\nglobal_illumination_quality = ultra\n",
+        )
+        .unwrap();
+        std::fs::write(larp.join("options.ini"), "pipeline_wait_ms = 8\nalias_share = 0\n").unwrap();
+        apply_gh_settings_preset(RuntimeTarget::Larp, &larp, Top5Preset::MaxFps, &hw).unwrap();
+        assert!(can_undo_gh_preset(RuntimeTarget::Larp, &larp));
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.trainer_vk = 0x71; // safe hotkey F2 preserved across Stock reset
+        cfg.language = m0_mod_menu::config::Language::Turkish;
+        cfg.ultra_rt_visuals = true;
+        let log = reset_to_stock_zero_intervention(RuntimeTarget::Larp, Some(&larp), &mut cfg, &hw)
+            .expect("reset Larp to stock");
+        assert!(!log.is_empty());
+        assert!(cfg.is_stock_clean());
+        assert!(!cfg.inject_enabled);
+        assert_eq!(cfg.trainer_vk, 0x71, "hotkeys must persist across Stock reset");
+        assert_eq!(cfg.language, m0_mod_menu::config::Language::Turkish);
+        assert!(!can_undo_gh_preset(RuntimeTarget::Larp, &larp));
+        let larp_after = std::fs::read_to_string(&larp_ini).unwrap();
+        assert!(larp_after.contains("language = en"), "non-graphics keys must stay untouched");
+        assert!(larp_after.contains("global_illumination_quality = default"), "{larp_after}");
+        assert!(larp_after.contains("upscaler = default"), "{larp_after}");
+        let saved_larp_cfg = BoostConfig::load(&larp.join("M0ModMenu"), &hw);
+        assert!(saved_larp_cfg.is_stock_clean());
+        let opt_after = std::fs::read_to_string(larp.join("options.ini")).unwrap();
+        assert!(opt_after.contains("pipeline_wait_ms = default"), "{opt_after}");
+
+        // 2. Bogdy: restores ENV_AMD.ps1 from ENV_AMD.ps1.orig.bak + resets settings.ini
+        let bogdy = tmp.join("Bogdy");
+        std::fs::create_dir_all(bogdy.join("scripts")).unwrap();
+        std::fs::create_dir_all(bogdy.join("data").join("7952987A")).unwrap();
+        std::fs::write(bogdy.join("victory-amd.exe"), b"MZ").unwrap();
+        std::fs::write(bogdy.join("scripts").join("ENV_AMD.ps1.orig.bak"), "# stock ENV_AMD").unwrap();
+        std::fs::write(bogdy.join("scripts").join("ENV_AMD.ps1"), "# M0 patched ENV_AMD").unwrap();
+        std::fs::write(
+            bogdy.join("data").join("7952987A").join("settings.ini"),
+            "[picture]\nupscaler = dlss\nray_tracing = full\n[untested]\nreflection_quality = ultra\n",
+        )
+        .unwrap();
+        let mut b_cfg = BoostConfig::for_hardware(&hw);
+        reset_to_stock_zero_intervention(RuntimeTarget::Bogdy, Some(&bogdy), &mut b_cfg, &hw)
+            .expect("reset Bogdy to stock");
+        assert_eq!(
+            std::fs::read_to_string(bogdy.join("scripts").join("ENV_AMD.ps1")).unwrap(),
+            "# stock ENV_AMD"
+        );
+        let b_ini_after =
+            std::fs::read_to_string(bogdy.join("data").join("7952987A").join("settings.ini"))
+                .unwrap();
+        assert!(b_ini_after.contains("ray_tracing = default"), "{b_ini_after}");
+        assert!(b_ini_after.contains("reflection_quality = default"), "{b_ini_after}");
+
+        // 3. LMB: strips [raw_block] overrides and keeps game_dir + [overrides]
+        let lmb = tmp.join("LMB");
+        std::fs::create_dir_all(lmb.join("bin")).unwrap();
+        std::fs::write(lmb.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(lmb.join("bin").join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(
+            lmb.join("lmb.toml"),
+            "[meta]\nschema_version = 1\ngame_dir = 'D:\\Games\\GTA6'\nprofile = \"high_end_pc\"\n\n[graphics]\nrt_ultra = \"crisp\"\nrr_raw = true\nfg_multiplier = \"3x\"\n\n[raw_block]\nbvh_quality = \"ultra+\"\n\n[overrides]\nUSER_KEEP = \"1\"\n",
+        )
+        .unwrap();
+        let mut lmb_cfg = BoostConfig::for_hardware(&hw);
+        reset_to_stock_zero_intervention(RuntimeTarget::Lmb, Some(&lmb), &mut lmb_cfg, &hw)
+            .expect("reset LMB to stock");
+        let lmb_after = std::fs::read_to_string(lmb.join("lmb.toml")).unwrap();
+        assert!(!lmb_after.contains("[raw_block]"), "{lmb_after}");
+        assert!(!lmb_after.contains("bvh_quality"), "{lmb_after}");
+        assert!(lmb_after.contains("USER_KEEP = \"1\""), "{lmb_after}");
+        assert!(lmb_after.contains("game_dir = 'D:\\Games\\GTA6'"), "{lmb_after}");
+        assert!(lmb_after.contains("rr_raw = false"), "{lmb_after}");
+        assert!(lmb_after.contains("fg_multiplier = \"off\""), "{lmb_after}");
+
+        // 4. Direct launch env helpers emit ZERO M0 graphics vars under StockClean
+        assert!(
+            !ops::vodka_direct_launch_env(&larp, &larp, "{\"launch\":{\"rt\":\"hardware\"}}", &hw)
+                .iter()
+                .any(|(k, _)| *k == "LARP_RT" || *k == "LARP_DISPLAY_MODE" || *k == "LARP_DLSS_PRESET")
+        );
+        assert!(
+            !ops::bogdy_nvidia_direct_launch_env(&bogdy, &hw)
+                .iter()
+                .any(|(k, _)| *k == "BOGDY_RT" || *k == "BOGDY_GPU_VENDOR" || *k == "BOGDY_STREAMLINE_DIR")
+        );
+
+        // 5. Tequila v1.0.1-rc2 `full_reflections` / `beer_rr` preset sync + reset
+        let teq = tmp.join("Tequila");
+        std::fs::create_dir_all(teq.join("data").join("7952987A")).unwrap();
+        std::fs::write(teq.join("tequila.exe"), b"MZ").unwrap();
+        let teq_ini = teq.join("data").join("7952987A").join("settings.ini");
+        std::fs::write(
+            &teq_ini,
+            "[picture]\n; Values: default, off, on\nfull_reflections = default\n; Values: default, off, on\nbeer_rr = default\n; Values: default, off, on, force on\nray_reconstruction = default\n[untested]\nrt_local_shadows = high\n",
+        )
+        .unwrap();
+        apply_gh_settings_preset(RuntimeTarget::Larp, &teq, Top5Preset::TopNotchVisuals, &hw)
+            .expect("apply TopNotch on Tequila");
+        let teq_hi: Vec<String> = std::fs::read_to_string(&teq_ini)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&teq_hi, "full_reflections").as_deref(), Some("on"));
+        assert_eq!(read_ini_key_value(&teq_hi, "beer_rr").as_deref(), Some("on"));
+        apply_gh_settings_preset(RuntimeTarget::Larp, &teq, Top5Preset::MaxFps, &hw)
+            .expect("apply MaxFps on Tequila");
+        let teq_lo: Vec<String> = std::fs::read_to_string(&teq_ini)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&teq_lo, "full_reflections").as_deref(), Some("off"));
+        assert_eq!(read_ini_key_value(&teq_lo, "beer_rr").as_deref(), Some("off"));
+        let mut teq_cfg = BoostConfig::for_hardware(&hw);
+        reset_to_stock_zero_intervention(RuntimeTarget::Larp, Some(&teq), &mut teq_cfg, &hw)
+            .expect("reset Tequila to stock");
+        let teq_reset: Vec<String> = std::fs::read_to_string(&teq_ini)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(read_ini_key_value(&teq_reset, "full_reflections").as_deref(), Some("default"));
+        assert_eq!(read_ini_key_value(&teq_reset, "beer_rr").as_deref(), Some("default"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_github_and_forgejo_release_json_handles_assets_launcher_skip_and_prerelease() {
+        let teq_json = r#"[
+          {"tag_name":"v1.0.0","name":"Tequila v1.0.0","draft":false,"prerelease":false,
+           "html_url":"https://github.com/recompdev/tequila/releases/tag/v1.0.0",
+           "body":"Flagship release\nFixes frame pacing",
+           "assets":[
+             {"name":"SHA256SUMS.txt","size":85,"browser_download_url":"https://github.com/recompdev/tequila/releases/download/v1.0.0/SHA256SUMS.txt"},
+             {"name":"tequila-win64.zip","size":75747711,"browser_download_url":"https://github.com/recompdev/tequila/releases/download/v1.0.0/tequila-win64.zip"}
+           ]}
+        ]"#;
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Tequila, Some("v1.0.1-rc2"), teq_json),
+            PortUpdateState::UpToDate { .. }
+        ));
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Tequila, Some("v0.8.2"), teq_json),
+            PortUpdateState::UpdateAvailable { latest, asset_name, .. }
+                if latest == "v1.0.0" && asset_name == "tequila-win64.zip"
+        ));
+
+        let vodka_cf_json = r#"[
+          {"tag_name":"vodka-continued-1.1.3","name":"Vodka Continued 1.1.3","draft":false,"prerelease":false,
+           "html_url":"https://codefloe.com/ClemEsBot1/vodka-continued/releases/tag/vodka-continued-1.1.3",
+           "body":"Minor source release","assets":[]},
+          {"tag_name":"vodka-continued-1.1.1","name":"Vodka Continued 1.1.1","draft":false,"prerelease":false,
+           "html_url":"https://codefloe.com/ClemEsBot1/vodka-continued/releases/tag/vodka-continued-1.1.1",
+           "body":"Windows binary build","assets":[
+             {"name":"vodka-continued-win64.zip","size":26991184,"browser_download_url":"https://codefloe.com/ClemEsBot1/vodka-continued/releases/download/vodka-continued-1.1.1/vodka-continued-win64.zip"},
+             {"name":"SHA256SUMS.txt","size":196,"browser_download_url":"https://codefloe.com/ClemEsBot1/vodka-continued/releases/download/vodka-continued-1.1.1/SHA256SUMS.txt"}
+           ]}
+        ]"#;
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Vodka, Some("0.9.2"), vodka_cf_json),
+            PortUpdateState::UpdateAvailable { latest, asset_name, sha256sums_url, .. }
+                if latest == "vodka-continued-1.1.1"
+                    && asset_name == "vodka-continued-win64.zip"
+                    && sha256sums_url.is_some()
+        ));
+
+        let bogdy_json = r#"[
+          {"tag_name":"launcher-v2.11.0","name":"Launcher 2.11.0","draft":false,"prerelease":false,
+           "html_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/tag/launcher-v2.11.0",
+           "body":"Launcher","assets":[
+             {"name":"VIctory-Bogdy-Launcher.exe","size":20774400,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/launcher-v2.11.0/VIctory-Bogdy-Launcher.exe"}
+           ]},
+          {"tag_name":"v3.4.1","name":"VIctory Bogdy V3.4.1 (AMD)","draft":false,"prerelease":false,
+           "html_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/tag/v3.4.1",
+           "body":"Fixes Radeon stability","assets":[
+             {"name":"victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001","size":50331648,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001"},
+             {"name":"victory-amd.exe","size":44835328,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-amd.exe"},
+             {"name":"SHA256SUMS.txt","size":764,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/SHA256SUMS.txt"}
+           ]}
+        ]"#;
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Bogdy, Some("v3.1.1"), bogdy_json),
+            PortUpdateState::UpdateAvailable { latest, asset_name, .. }
+                if latest == "v3.4.1" && asset_name == "victory-amd.exe"
+        ));
+
+        let evil_json = r#"[{"tag_name":"v9.9.9","draft":false,"prerelease":false,"html_url":"https://github.com/MandyFR/mandy/releases/tag/v9.9.9","body":"evil","assets":[{"name":"mandy-win64.zip","size":123,"browser_download_url":"https://evil.example.com/mandy-win64.zip"}]}]"#;
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Mandy, Some("v2.2.0"), evil_json),
+            PortUpdateState::NoAssetRelease { latest, .. } if latest == "v9.9.9"
+        ));
+    }
+
+    #[test]
+    fn port_version_compare_and_host_allowlist_enforce_safety() {
+        use std::cmp::Ordering;
+        assert_eq!(compare_port_versions("v1.0.1-rc2", "v1.0.0"), Ordering::Greater);
+        assert_eq!(compare_port_versions("v1.0.0-rc1", "v1.0.0"), Ordering::Less);
+        assert_eq!(compare_port_versions("v1.0.0-rc1", "v1.0.0-rc2"), Ordering::Less);
+        assert_eq!(compare_port_versions("0.9.2", "vodka-continued-1.1.1"), Ordering::Less);
+        assert_eq!(compare_port_versions("v3.1.1", "v3.4.1"), Ordering::Less);
+        assert_eq!(compare_port_versions("v2.5.1", "v2.5.1"), Ordering::Equal);
+
+        assert!(is_trusted_port_https_url("https://api.github.com/repos/recompdev/tequila/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://codefloe.com/api/v1/repos/ClemEsBot1/vodka-continued/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://victorybogdy.xyz/git/api/v1/repos/victory-bogdy/victory-bogdy/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://download.visualstudio.microsoft.com/download/VC_redist.x64.exe").is_ok());
+        assert!(is_trusted_port_https_url("http://github.com/recompdev/tequila/releases").is_err());
+        assert!(is_trusted_port_https_url("https://americaslauncher.org/evil.zip").is_err());
+        assert!(is_trusted_port_https_url("https://api.github.com@evil.com/x").is_err());
+        assert!(is_trusted_port_https_url("https://github.com/a\nb").is_err());
+    }
+
+    #[test]
+    fn port_zip_extraction_blocks_zip_slip_and_preserves_user_data() {
+        let make_zip = |files: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut body = Vec::new();
+            let mut cd = Vec::new();
+            for &(name, data) in files {
+                let offset = body.len() as u32;
+                let crc = ops::crc32_ieee(data);
+                let sz = data.len() as u32;
+                body.extend_from_slice(b"PK\x03\x04");
+                body.extend_from_slice(&20u16.to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes());
+                body.extend_from_slice(&0u32.to_le_bytes());
+                body.extend_from_slice(&crc.to_le_bytes());
+                body.extend_from_slice(&sz.to_le_bytes());
+                body.extend_from_slice(&sz.to_le_bytes());
+                body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes());
+                body.extend_from_slice(name.as_bytes());
+                body.extend_from_slice(data);
+
+                cd.extend_from_slice(b"PK\x01\x02");
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&sz.to_le_bytes());
+                cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&offset.to_le_bytes());
+                cd.extend_from_slice(name.as_bytes());
+            }
+            let cd_off = body.len() as u32;
+            let cd_sz = cd.len() as u32;
+            body.extend_from_slice(&cd);
+            body.extend_from_slice(b"PK\x05\x06");
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&(files.len() as u16).to_le_bytes());
+            body.extend_from_slice(&(files.len() as u16).to_le_bytes());
+            body.extend_from_slice(&cd_sz.to_le_bytes());
+            body.extend_from_slice(&cd_off.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body
+        };
+
+        let tmp = std::env::temp_dir().join(format!("m0_port_zip_r11_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dst = tmp.join("port");
+        std::fs::create_dir_all(dst.join("data")).unwrap();
+        std::fs::write(dst.join("data").join("save.dat"), b"USER_SAVE").unwrap();
+        std::fs::write(dst.join("settings.ini"), b"user=keep").unwrap();
+
+        let good_zip = tmp.join("good.zip");
+        std::fs::write(
+            &good_zip,
+            make_zip(&[
+                ("tequila-win64/tequila.exe", b"MZ_NEW"),
+                ("tequila-win64/data/save.dat", b"OVERWRITE"),
+                ("tequila-win64/settings.ini", b"user=clobber"),
+            ]),
+        )
+        .unwrap();
+        let n = extract_port_update_zip_safe(&good_zip, &dst).expect("safe extract");
+        assert_eq!(n, 1);
+        assert_eq!(std::fs::read(dst.join("tequila.exe")).unwrap(), b"MZ_NEW");
+        assert_eq!(std::fs::read(dst.join("data").join("save.dat")).unwrap(), b"USER_SAVE");
+        assert_eq!(std::fs::read(dst.join("settings.ini")).unwrap(), b"user=keep");
+
+        let slip_zip = tmp.join("slip.zip");
+        std::fs::write(&slip_zip, make_zip(&[("../evil.exe", b"BAD")])).unwrap();
+        assert!(extract_port_update_zip_safe(&slip_zip, &dst).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn features_hub_and_new_port_targets_report_clean_state() {
+        assert_eq!(RuntimeTarget::ALL.len(), 9);
+        assert_eq!(PORT_COUNT, 8);
+        assert_eq!(RuntimeTarget::Larp.port_index(), Some(0));
+        assert_eq!(RuntimeTarget::Leila.port_index(), Some(7));
+        assert_eq!(RuntimeTarget::TrainerOnly.port_index(), None);
+        assert_eq!(RuntimeTarget::from_cli("tequila"), Some(RuntimeTarget::Tequila));
+        assert_eq!(RuntimeTarget::from_cli("suspect"), Some(RuntimeTarget::Suspect));
+        assert_eq!(RuntimeTarget::from_cli("mandy"), Some(RuntimeTarget::Mandy));
+        assert_eq!(RuntimeTarget::from_cli("leila"), Some(RuntimeTarget::Leila));
+
+        let hw = HardwareProfile::detect_basic();
+        let specs = inspect_features_hub(RuntimeTarget::Tequila, None, &hw);
+        assert_eq!(specs.len(), FeatureId::ALL.len());
+        assert!(specs.iter().any(|s| s.id == FeatureId::VcRedistX64));
+        assert!(specs.iter().any(|s| s.id == FeatureId::IntelXess2));
+    }
+
+    #[test]
+    fn round13_default_install_dir_gtahub_vodka_and_429_detection() {
+        let tmp = std::env::temp_dir().join(format!("m0_r13_ports_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let larp = tmp.join("Larp");
+        std::fs::create_dir_all(&larp).unwrap();
+        let paths = UniversalPaths {
+            larp: Some(larp),
+            ..UniversalPaths::default()
+        };
+        assert_eq!(default_port_install_dir(RuntimeTarget::Suspect, &paths), tmp.join("Suspect"));
+        assert_eq!(default_port_install_dir(RuntimeTarget::Mandy, &paths), tmp.join("Mandy"));
+        assert_eq!(default_port_install_dir(RuntimeTarget::Leila, &paths), tmp.join("Leila"));
+        assert_eq!(default_port_install_dir(RuntimeTarget::Vodka, &paths), tmp.join("Vodka"));
+
+        // VODKA Continued now uses official GTAHub mirror + lucia.st CDN (avoiding Codefloe HTTP 429).
+        let v_repo = port_upstream_repo(RuntimeTarget::Vodka);
+        assert!(v_repo.api_url.contains("git.gtahub.st"));
+        assert!(is_trusted_port_https_url("https://git.gtahub.st/ClemEsBot1/vodka-continued/releases/download/vodka-continued-1.1.5/vodka-continued-win64.zip").is_ok());
+        assert!(is_trusted_port_https_url("https://lucia.st/git/ClemEsBot1/vodka-continued/vodka-continued-1.1.3/24321/vodka-continued-win64.zip").is_ok());
+
+        // HTTP 429 rate-limit helper catches both raw & friendly errors.
+        assert!(is_port_rate_limited_error("codefloe.com returned HTTP 429"));
+        assert!(is_port_rate_limited_error("codefloe.com is rate-limiting automated downloads (HTTP 429)"));
+        assert!(!is_port_rate_limited_error("api.github.com returned HTTP 404"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn round15_port_m0_needs_install_or_refresh_detects_missing_stale_and_current() {
+        let tmp = std::env::temp_dir().join(format!("m0_r15_auto_install_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let embedded = ops::embedded_dxgi_bytes();
+
+        // TrainerOnly never needs port auto-install.
+        assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::TrainerOnly, &tmp));
+
+        // Missing folder / files -> needs install.
+        let lmb = tmp.join("LarpMoreBetter");
+        std::fs::create_dir_all(lmb.join("mods")).unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &lmb));
+
+        // Current DLL present, trainer DB missing -> needs install.
+        let lmb_dll = lmb.join("mods").join("M0ModMenu.dll");
+        std::fs::write(&lmb_dll, embedded).unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &lmb));
+
+        // Trainer DB added, stale DLL -> needs refresh (same length & different length).
+        let trainer = lmb.join("M0ModMenu").join("trainer");
+        std::fs::create_dir_all(&trainer).unwrap();
+        std::fs::write(trainer.join("rvas.json"), b"{}").unwrap();
+        std::fs::write(trainer.join("names.json"), b"{}").unwrap();
+        std::fs::write(&lmb_dll, b"OLD_STALE_DLL").unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &lmb));
+        let mut flipped = embedded.to_vec();
+        flipped[0] ^= 0xFF;
+        std::fs::write(&lmb_dll, &flipped).unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &lmb));
+
+        // Current embedded DLL + trainer DB -> up to date (false).
+        std::fs::write(&lmb_dll, embedded).unwrap();
+        assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &lmb));
+
+        // Larp accepts bin\dxgi.dll (and normalizes bin\ subpath when larp.exe exists).
+        let larp = tmp.join("Larp");
+        std::fs::create_dir_all(larp.join("bin")).unwrap();
+        std::fs::create_dir_all(larp.join("M0ModMenu").join("trainer")).unwrap();
+        std::fs::write(larp.join("bin").join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(larp.join("M0ModMenu").join("trainer").join("rvas.json"), b"{}").unwrap();
+        std::fs::write(larp.join("M0ModMenu").join("trainer").join("names.json"), b"{}").unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Larp, &larp.join("bin")));
+        std::fs::write(larp.join("bin").join("dxgi.dll"), embedded).unwrap();
+        assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::Larp, &larp.join("bin")));
+
+        // Suspect accepts classic\dxgi.dll or mods\M0ModMenu.dll.
+        let suspect = tmp.join("Suspect");
+        std::fs::create_dir_all(suspect.join("classic")).unwrap();
+        std::fs::create_dir_all(suspect.join("M0ModMenu").join("trainer")).unwrap();
+        std::fs::write(suspect.join("M0ModMenu").join("trainer").join("rvas.json"), b"{}").unwrap();
+        std::fs::write(suspect.join("M0ModMenu").join("trainer").join("names.json"), b"{}").unwrap();
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Suspect, &suspect));
+        std::fs::write(suspect.join("classic").join("dxgi.dll"), embedded).unwrap();
+        assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::Suspect, &suspect));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

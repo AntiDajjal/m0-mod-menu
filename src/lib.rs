@@ -125,8 +125,11 @@ pub fn should_block_game_vk(vk: u32) -> bool {
     if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
         return vk != 0;
     }
+    // During the 300 ms post-close release latch, suppress keyboard keys so releasing
+    // Esc/Backspace/Enter/Arrows never leaks into gameplay, while leaving mouse buttons
+    // (VK_LBUTTON..=VK_XBUTTON2, 0x01..=0x06) immediately responsive for aiming & shooting.
     let latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
-    latch != 0 && mono_ms() < latch && vk != 0
+    latch != 0 && mono_ms() < latch && vk != 0 && !matches!(vk, 0x01..=0x06)
 }
 
 /// Translates standard Windows XInput `XINPUT_GAMEPAD.wButtons` bitmasks into Microsoft
@@ -200,6 +203,18 @@ pub fn sdl_gamepad_button_to_xinput_bit(sdl_button: i32) -> u16 {
         14 => 0x0008, // SDL_GAMEPAD_BUTTON_DPAD_RIGHT
         _ => 0,
     }
+}
+
+/// Lock-free filter called by our `SDL3!SDL_GetKeyboardState` hook in `proxy/src/lib.rs`.
+/// Suppresses SDL3 keyboard polling both while the menu is open and during the 300 ms
+/// post-close release latch so releasing Esc/Enter/Backspace never bleeds through.
+#[inline]
+pub fn should_block_sdl_keyboard() -> bool {
+    if MENU_OPEN_MIRROR.load(Ordering::Acquire) {
+        return true;
+    }
+    let latch = CLOSE_LATCH_UNTIL_MS.load(Ordering::Relaxed);
+    latch != 0 && mono_ms() < latch
 }
 
 /// Lock-free filter called by our `SDL3!SDL_GetGamepadButton` hook in `proxy/src/lib.rs`.
@@ -704,6 +719,11 @@ fn run_deferred_io(io: DeferredIo) {
             sync_mirrors(&rt.menu);
         }
     }
+}
+
+#[inline]
+pub fn is_rs_anti_blur_enabled() -> bool {
+    RS_ANTI_BLUR_MIRROR.load(Ordering::Relaxed)
 }
 
 /// Lock-free accumulator called from `proxy/src/lib.rs` `WndProc` (`WM_INPUT` raw mouse look)
@@ -2728,11 +2748,14 @@ mod lib_tests {
         // VK 0 (sentinel / unset) is never blocked
         assert!(!should_block_game_vk(0));
 
-        // While post-close release latch is active, all non-zero game VKs remain blocked
+        // While post-close release latch is active, keyboard VKs remain blocked while mouse buttons
+        // (VK_LBUTTON..=VK_XBUTTON2) stay immediately responsive for in-game aiming & clicking.
         MENU_OPEN_MIRROR.store(false, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(mono_ms().saturating_add(500), Ordering::Relaxed);
         assert!(should_block_game_vk(0x26));
         assert!(should_block_game_vk(0x57));
+        assert!(!should_block_game_vk(0x01));
+        assert!(!should_block_game_vk(0x02));
         assert!(!should_block_game_vk(0));
 
         // Outside open + latch, nav/gameplay/mouse keys are unblocked (configured hotkeys stay blocked)
@@ -2774,6 +2797,7 @@ mod lib_tests {
         assert!(should_block_sdl_gamepad_button(9)); // LB
         assert!(should_block_sdl_gamepad_button(10)); // RB
         assert!(!should_block_sdl_gamepad_button(2)); // X
+        assert!(should_block_sdl_keyboard()); // SDL keyboard stays suppressed during latch
 
         // Pad capture mode: suppresses ALL controller buttons (0xFFFF).
         PAD_CAPTURE_SLOT_MIRROR.store(1, Ordering::Release);
@@ -2791,6 +2815,7 @@ mod lib_tests {
         MENU_OPEN_MIRROR.store(false, Ordering::Release);
         CLOSE_LATCH_UNTIL_MS.store(0, Ordering::Relaxed);
         assert_eq!(xinput_suppress_mask(), 0);
+        assert!(!should_block_sdl_keyboard());
         for btn in [0, 1, 2, 3, 6, 9, 10, 11, 12, 13, 14] {
             assert!(!should_block_sdl_gamepad_button(btn));
         }

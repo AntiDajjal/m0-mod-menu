@@ -7,7 +7,7 @@
 //!   (https://github.com/ACDevkit/Kerosene): the carry rule (2 long guns, 2 handguns, 1 melee,
 //!   1 throwable) and the in-game-checked weapon hashes the ready-made kits below are built from.
 //!
-//! File (in `Larp\M0ModMenu\trainer\`):
+//! File (in `M0ModMenu\trainer\`):
 //! - `MyLoadouts.ini`: `loadout1=` .. `loadout3=`, six hex weapon hashes each (`0` = empty place).
 
 use std::path::PathBuf;
@@ -194,8 +194,13 @@ fn save_loadouts(l: &Lists) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    std::fs::write(&path, render_loadouts(&l.loadouts))
-        .map_err(|e| format!("Couldn't save MyLoadouts.ini: {e}"))
+    let data = render_loadouts(&l.loadouts);
+    let tmp = path.with_extension("ini.tmp");
+    if std::fs::write(&tmp, &data).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&path, data).map_err(|e| format!("Couldn't save MyLoadouts.ini: {e}"))
 }
 
 // ---- Weapon loadouts -----------------------------------------------------------------------

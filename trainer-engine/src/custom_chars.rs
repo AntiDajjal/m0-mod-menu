@@ -219,6 +219,14 @@ fn known_builtin_item_slot_cat(item_hash: u32) -> Option<(&'static str, u32)> {
         | 0x54a6_0902
         | 0x4b7b_1777 => Some(("masks", CAT_MASKS)),
         0x7c92_e429 | 0x37d1_4207 => Some(("shoes", CAT_SHOES)),
+        // Verified Iron Man suit wardrobe items (`assets/trainer/names.json`).
+        0x6518_1c04 => Some(("tshirts", CAT_TSHIRTS)),
+        0x2eb4_cf52 | 0x24f9_b9b8 => Some(("shirts", CAT_SHIRTS)),
+        0x758b_2de7 | 0x4e58_07f7 | 0xb81a_5005 => Some(("jackets", CAT_JACKETS)),
+        0x30b4_0252 | 0x1ad7_5980 | 0x56ce_cf54 => Some(("pants", CAT_PANTS)),
+        0x0284_d4c7 | 0x6fbb_b44b => Some(("shoes", CAT_BOOTS)),
+        0x7b3d_c03d => Some(("gloves", CAT_GLOVES)),
+        0x07d3_65ef | 0xf55f_a026 | 0xa89f_199b => Some(("masks", CAT_MASKS)),
         _ => None,
     }
 }
@@ -478,9 +486,13 @@ pub fn discover_custom_char_packs(stuff_dir: &Path) -> Vec<CustomCharPack> {
         }
     }
 
-    // Ensure built-in packs (Arthur Morgan + Furverts Fursuits) are always available out of the box
-    // even without external files on disk (disk packs with matching `id` take priority).
-    for builtin in [builtin_arthur_morgan_pack(), builtin_furverts_pack()] {
+    // Ensure built-in packs (Arthur Morgan + Furverts Fursuits + Iron Man) are always available
+    // out of the box even without external files on disk (disk packs with matching `id` take priority).
+    for builtin in [
+        builtin_arthur_morgan_pack(),
+        builtin_furverts_pack(),
+        builtin_iron_man_pack(),
+    ] {
         if !packs.iter().any(|p| p.id.eq_ignore_ascii_case(&builtin.id)) {
             packs.push(builtin);
         }
@@ -987,6 +999,97 @@ pub fn builtin_furverts_pack() -> CustomCharPack {
     }
 }
 
+/// Built-in original Iron Man suit pack using verified GTA VI 1.0.2.1 Player Wardrobe hashes
+/// (`assets/trainer/names.json`). Zero proprietary assets — inspired by armored flight concepts.
+pub fn builtin_iron_man_pack() -> CustomCharPack {
+    let hero_morphs: Vec<(u32, f32)> = vec![
+        (0x4fa3_7eea, 0.14), // Shoulders Width
+        (0xf499_2b1f, 0.12), // Shoulders / Delts
+        (0xacc9_e540, 0.12), // Chest / Pecs Muscle
+        (0x9ce1_3ca4, 0.10), // Back / Lats Muscle
+        (0x7f76_781d, 0.12), // Upper Arms / Biceps
+        (0x10e5_dba7, 0.14), // Forearms Muscle
+    ];
+
+    let make_outfit = |name: &str,
+                       base_outfit_hash: u32,
+                       metaped_type: u8,
+                       raw_items: Vec<(u32, u32)>,
+                       morphs: Vec<(u32, f32)>| {
+        let mut items = raw_items;
+        sort_items_for_safe_layering(&mut items, &[]);
+        let strip_cats = compute_safe_post_strip_cats(&items, &[], &[], metaped_type);
+        CustomCharOutfit {
+            name: name.into(),
+            base_outfit_hash,
+            metaped_type,
+            items,
+            strip_cats,
+            body_fat: 0.02,
+            body_muscle: 0.25,
+            body_height_cm: 185,
+            player_scale: 1.0,
+            granular_morphs: morphs,
+        }
+    };
+
+    CustomCharPack {
+        id: "iron_man".into(),
+        name: "Iron Man".into(),
+        author: "M0 Built-In (Original Rust)".into(),
+        version: "1.0.0".into(),
+        tier: 1,
+        rig_mp_type: 0xFF,
+        model_name: "player_story000_01 / _00".into(),
+        model_hash64: 0,
+        source_tag: "BUILT-IN".into(),
+        outfits: vec![
+            make_outfit(
+                "Mark Red & Gold (Jason)",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0x6518_1c04, 0), // Red Branded T-Shirt #01 (M)
+                    (0x758b_2de7, 0), // Red Bomber Jacket (M)
+                    (0x30b4_0252, 0), // Red Denim Pants (M)
+                    (0x0284_d4c7, 0), // Red Tactical Boots #03 (M)
+                    (0x7b3d_c03d, 0), // Black Tactical Gloves #01 (M)
+                    (0x07d3_65ef, 0), // Red Mask #01 (M)
+                ],
+                hero_morphs.clone(),
+            ),
+            make_outfit(
+                "Stealth Tactical (Jason)",
+                0xb955_3f0c,
+                0,
+                vec![
+                    (0x2eb4_cf52, 0), // Black Tactical Shirt #02 (M)
+                    (0x758b_2de7, 0), // Red Bomber Jacket (M)
+                    (0x1ad7_5980, 0), // Black Tactical Pants #01 (M)
+                    (0x0284_d4c7, 0), // Red Tactical Boots #03 (M)
+                    (0x7b3d_c03d, 0), // Black Tactical Gloves #01 (M)
+                    (0xf55f_a026, 0), // Black Tactical Mask #03 (M)
+                ],
+                hero_morphs,
+            ),
+            make_outfit(
+                "Rescue Suit (Lucia)",
+                0x2ecb_a5eb,
+                1,
+                vec![
+                    (0x24f9_b9b8, 0), // Black Tactical Shirt #01 (F)
+                    (0xb81a_5005, 0), // Red Blazer Jacket (F)
+                    (0x56ce_cf54, 0), // Gold Cargo Pants (F)
+                    (0x6fbb_b44b, 0), // Red Tactical Boots #01 (F)
+                    (0xd160_cba6, 0), // Black Tactical Gloves #02 (F)
+                    (0xa89f_199b, 0), // Red Mask #02 (F)
+                ],
+                Vec::new(),
+            ),
+        ],
+    }
+}
+
 fn obj_get<'a>(pairs: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
     pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
@@ -1174,7 +1277,7 @@ mod tests {
         .unwrap();
 
         let packs = discover_custom_char_packs(&stuff_dir);
-        assert_eq!(packs.len(), 2);
+        assert_eq!(packs.len(), 3);
         assert_eq!(packs[0].id, "arthur_morgan");
         assert_eq!(packs[0].source_tag, "DISK");
         assert_eq!(packs[0].version, "1.0.1");
@@ -1183,6 +1286,8 @@ mod tests {
         assert_eq!(packs[0].outfits[1].name, "Summer Gunslinger");
         assert_eq!(packs[1].id, "furverts_pack");
         assert_eq!(packs[1].source_tag, "BUILT-IN");
+        assert_eq!(packs[2].id, "iron_man");
+        assert_eq!(packs[2].source_tag, "BUILT-IN");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1239,5 +1344,49 @@ mod tests {
         assert_eq!(lucia_tac.base_outfit_hash, 0xc7ee_b79b);
         assert!(!lucia_tac.strip_cats.contains(&CAT_COSTUME));
         assert!(!lucia_tac.strip_cats.contains(&CAT_MASKS));
+    }
+
+    #[test]
+    fn builtin_iron_man_pack_has_verified_outfits_and_safe_strips() {
+        let pack = builtin_iron_man_pack();
+        assert_eq!(pack.id, "iron_man");
+        assert_eq!(pack.outfits.len(), 3);
+        assert_eq!(pack.outfits[0].name, "Mark Red & Gold (Jason)");
+        assert_eq!(pack.outfits[1].name, "Stealth Tactical (Jason)");
+        assert_eq!(pack.outfits[2].name, "Rescue Suit (Lucia)");
+
+        let mk_red = pack.build_apply_spec(0, false).expect("mark red spec");
+        assert_eq!(mk_red.required_mp_type, 0);
+        assert_eq!(mk_red.target_model_hash64, MODEL_HASH_JASON);
+        assert!(mk_red.items.iter().any(|&(h, _)| h == 0x758b_2de7));
+        assert!(mk_red.items.iter().any(|&(h, _)| h == 0x07d3_65ef));
+        assert!(!mk_red.strip_cats.contains(&CAT_TSHIRTS));
+        assert!(!mk_red.strip_cats.contains(&CAT_JACKETS));
+        assert!(!mk_red.strip_cats.contains(&CAT_PANTS));
+        assert!(!mk_red.strip_cats.contains(&CAT_BOOTS));
+        assert!(!mk_red.strip_cats.contains(&CAT_GLOVES));
+        assert!(!mk_red.strip_cats.contains(&CAT_MASKS));
+        for &prot in PROTECTED_BODY_CATS {
+            assert!(!mk_red.strip_cats.contains(&prot));
+        }
+
+        let stealth = pack.build_apply_spec(1, false).expect("stealth spec");
+        assert_eq!(stealth.required_mp_type, 0);
+        assert!(stealth.items.iter().any(|&(h, _)| h == 0xf55f_a026));
+        assert!(stealth.strip_cats.contains(&CAT_TSHIRTS));
+        assert!(!stealth.strip_cats.contains(&CAT_SHIRTS));
+        assert!(!stealth.strip_cats.contains(&CAT_JACKETS));
+
+        let rescue = pack.build_apply_spec(2, false).expect("rescue spec");
+        assert_eq!(rescue.required_mp_type, 1);
+        assert_eq!(rescue.target_model_hash64, MODEL_HASH_LUCIA);
+        assert!(rescue.strip_cats.contains(&CAT_UNDERWEAR_BRA));
+        assert!(rescue.strip_cats.contains(&CAT_BODYNIPPLES));
+        assert!(!rescue.strip_cats.contains(&CAT_SHIRTS));
+        assert!(!rescue.strip_cats.contains(&CAT_JACKETS));
+        assert!(!rescue.strip_cats.contains(&CAT_PANTS));
+        assert!(!rescue.strip_cats.contains(&CAT_BOOTS));
+        assert!(!rescue.strip_cats.contains(&CAT_GLOVES));
+        assert!(!rescue.strip_cats.contains(&CAT_MASKS));
     }
 }

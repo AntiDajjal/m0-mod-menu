@@ -4411,6 +4411,16 @@ impl BoostMenuState {
     pub fn tick_periodic(&mut self) {
         if let Some((text, ok)) = crate::trainer_ui::finish_pending_save_look(&mut self.trainer) {
             self.push_toast(text, ok);
+            if ok
+                && matches!(
+                    self.submenu,
+                    SubmenuId::TrainerOutfitsManager
+                        | SubmenuId::TrainerBodyStudio
+                        | SubmenuId::TrainerEquippedParts
+                )
+            {
+                self.rebuild_items();
+            }
             self.dirty_ui = true;
         }
         if let Some(tag) = crate::updater::take_update_applied_notice() {
@@ -4585,7 +4595,16 @@ impl BoostMenuState {
                         "Auto-tunes for your PC + Max RT Series X/S 2K & 4K + 5 slots",
                         format!(
                             "Active: {} • Detected: {}.",
-                            c.active_profile.badge(),
+                            if matches!(
+                                c.active_profile,
+                                crate::config::ActiveProfile::Template(
+                                    crate::config::SmartPreset::StockClean
+                                )
+                            ) {
+                                "STOCK (0 M0 GFX)"
+                            } else {
+                                c.active_profile.badge()
+                            },
                             hw.hardware_summary()
                         ),
                     ),
@@ -4871,11 +4890,11 @@ impl BoostMenuState {
                 }
                 preset_items.extend([
                 MenuItem::action_btn(
-                    "Stock Clean (A/B Compare)",
+                    "Stock Clean (0 M0 Gfx / A/B)",
                     ItemAction::ApplyPreset(SmartPreset::StockClean),
                     ApplyMode::Action,
-                    "Restores stock priorities and disables M0 Engine switches",
-                    "Clean baseline for comparing performance before and after tuning.",
+                    "Zero M0 graphics tweaks — keeps [F4] Trainer & [Insert] Menu",
+                    "Restores stock priorities and disables all M0 graphics/env/INI overrides.",
                 ),
                 MenuItem::divider("CUSTOM SLOTS (1-5)"),
                 MenuItem::value(

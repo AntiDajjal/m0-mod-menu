@@ -166,6 +166,8 @@ pub const LOOP_EX_LOCK_GROOMING: u64 = 1 << 59;
 pub const LOOP_EX_KEEP_CUTSCENE_MASKS: u64 = 1 << 60;
 /// Removes the aircraft altitude ceiling, downward ceiling push, lift cutoff & alarm for planes and helicopters.
 pub const LOOP_EX_NO_FLIGHT_HEIGHT_LIMIT: u64 = 1 << 61;
+/// M0 original pure-Rust Iron Man Suit Mode (suit impact shield, F11 / LB+RB flight, MMB / R3 repulsor blasts).
+pub const LOOP_EX_IRON_MAN: u64 = 1 << 62;
 
 /// Verified `ePedScriptConfigFlags` pairs `(flag_id, value_when_unflinchable)` for
 /// `No Hit Reactions (Unflinchable)` (`PCF_DisableMeleeHitReactions`, `PCF_PedIgnoresAnimInterruptEvents`,
@@ -197,7 +199,8 @@ const DPF_NOT_DAMAGED_BY_ANYTHING: u32 = 4;
 mod extras;
 pub use extras::{
     infinite_nitrous_on, keep_silencers_on, max_perf_grip, max_perf_neon, player_in_vehicle,
-    schedule_silencer_fit, set_infinite_nitrous, set_keep_silencers, set_max_perf_grip, set_max_perf_neon,
+    player_in_vehicle_sampled, schedule_silencer_fit, set_infinite_nitrous, set_keep_silencers,
+    set_max_perf_grip, set_max_perf_neon,
 };
 
 /// Engine action queued from Menyoo UI/Hotkeys and executed safely on the main simulation thread.
@@ -917,6 +920,10 @@ pub enum MainThreadCmd {
     SetWardrobePreviewTarget(crate::wardrobe::WardrobePreviewTarget),
     ConfirmWardrobePreview,
     RevertWardrobePreview,
+    /// M0 original Iron Man suit flight toggle (enables `LOOP_EX_IRON_MAN` when activating).
+    SetIronManFlight(bool),
+    /// Fires a raycast repulsor blast ahead of the camera with radial knockback.
+    IronManRepulsorBlast,
     /// M0 Custom Character / Saved Look atomic multi-stage applicator (reads staged spec cleanly).
     ApplyStagedCustomCharacter,
     /// M0 v1.7.3: Snapshots current live hairstyle, hair color & facial hair into the Hair/Beard Lock watchdog.
@@ -2204,6 +2211,8 @@ static POOL_CUR_BLACKHOLE_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_BLACKHOLE_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FORCEFIELD_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_FORCEFIELD_P: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_IRON_MAN_V: AtomicU32 = AtomicU32::new(0);
+static POOL_CUR_IRON_MAN_P: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_RAINBO_COLOR: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_RAINBO_INPLACE_V: AtomicU32 = AtomicU32::new(0);
 static POOL_CUR_RAINBO_INPLACE_P: AtomicU32 = AtomicU32::new(0);
@@ -2260,6 +2269,8 @@ fn clear_all_loop_entity_caches() {
         &POOL_CUR_BLACKHOLE_P,
         &POOL_CUR_FORCEFIELD_V,
         &POOL_CUR_FORCEFIELD_P,
+        &POOL_CUR_IRON_MAN_V,
+        &POOL_CUR_IRON_MAN_P,
         &POOL_CUR_RAINBO_COLOR,
         &POOL_CUR_RAINBO_NPC_OUTFIT,
         &POOL_CUR_CLONE_KEY,
@@ -2728,6 +2739,7 @@ static HAS_POST_EQUIP_CLEANUP: AtomicBool = AtomicBool::new(false);
 /// leaving female chests or male/female lower bodies bare by substituting modest items first.
 static NO_NUDE_GUARD_ENABLED: AtomicBool = AtomicBool::new(true);
 static NO_NUDE_LAST_WATCHDOG_MS: AtomicU64 = AtomicU64::new(0);
+static NO_NUDE_MISSING_STREAK: AtomicU32 = AtomicU32::new(0);
 static NO_NUDE_DIAG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
@@ -5879,19 +5891,22 @@ pub fn enqueue_give_weapon_list(items: &[(u32, u32, u32)]) -> bool {
     true
 }
 
-/// A weapon loadout waiting its turn: "Remove All Weapons" runs first, then (after `wait` ticks)
+/// A weapon loadout waiting its turn: "Remove All Weapons" runs first, then (after `ready_at_ms`)
 /// its weapons go through the normal give queue, then ammo is topped up.
 #[derive(Clone, Copy)]
 struct PendingLoadout {
     items: [(u32, u32, u32); 6],
     count: usize,
     gave: bool,
-    wait: u32,
+    ready_at_ms: u64,
     /// Fit silencers once the weapons are in (the silenced kit).
     silenced: bool,
 }
 
 static PENDING_LOADOUT: Mutex<Option<PendingLoadout>> = Mutex::new(None);
+
+const LOADOUT_REMOVE_SETTLE_MS: u64 = 350;
+const LOADOUT_AMMO_SETTLE_MS: u64 = 750;
 
 /// Swaps what you carry for up to 6 weapons (2 long guns, 2 handguns, 1 melee, 1 throwable).
 /// Everything you carry is removed first, so nothing is dropped or swapped out by the game.
@@ -5910,12 +5925,22 @@ pub fn enqueue_weapon_loadout(items: &[(u32, u32, u32)], silenced: bool) -> bool
     if count == 0 {
         return false;
     }
+    // Clear any stale Give-All / previous loadout weapons so only this loadout gets equipped.
+    {
+        let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.clear();
+        HAS_WEAPON_QUEUE.store(false, Ordering::Release);
+    }
+    if let Ok(mut cands) = WEAPON_EQUIP_CANDS.lock() {
+        cands.clear();
+    }
     enqueue(MainThreadCmd::RemoveAllWeapons);
+    let now_ms = mono_now_ms();
     *PENDING_LOADOUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingLoadout {
         items: arr,
         count,
         gave: false,
-        wait: 20,
+        ready_at_ms: now_ms.saturating_add(LOADOUT_REMOVE_SETTLE_MS),
         silenced,
     });
     true
@@ -5925,7 +5950,9 @@ fn loadout_pending() -> bool {
     PENDING_LOADOUT.try_lock().map(|g| g.is_some()).unwrap_or(true)
 }
 
-/// Returns true while the loadout is still waiting (the give queue then sits this tick out).
+/// Returns true only while waiting for removal to land before pushing the loadout weapons
+/// (the give queue sits those ticks out). Once pushed, returns false so the give queue drains
+/// all loadout items immediately even at high framerates.
 fn step_pending_loadout(base: u64, rvas: &RvaTable) -> bool {
     let Ok(mut g) = PENDING_LOADOUT.try_lock() else {
         return true;
@@ -5933,23 +5960,28 @@ fn step_pending_loadout(base: u64, rvas: &RvaTable) -> bool {
     let Some(job) = g.as_mut() else {
         return false;
     };
-    if job.wait > 0 {
-        job.wait -= 1;
-        return true;
-    }
+    let now_ms = mono_now_ms();
     if !job.gave {
-        // Removal has had time to land: hand the weapons to the normal give queue (it equips the
-        // first one, Long Gun 1), then wait a moment so their ammo pools exist before topping up.
+        if now_ms < job.ready_at_ms {
+            return true;
+        }
+        // Removal has had time to land: replace the give queue cleanly with this loadout (it equips
+        // the first one, Long Gun 1), then wait for their ammo pools before topping up.
         if let Ok(mut cands) = WEAPON_EQUIP_CANDS.lock() {
             cands.clear();
         }
         let mut q = WEAPON_GIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.clear();
         for &t in &job.items[..job.count] {
             q.push_back(t);
         }
+        HAS_WEAPON_QUEUE.store(!q.is_empty(), Ordering::Release);
         drop(q);
         job.gave = true;
-        job.wait = 45;
+        job.ready_at_ms = now_ms.saturating_add(LOADOUT_AMMO_SETTLE_MS);
+        return false;
+    }
+    if now_ms < job.ready_at_ms {
         return false;
     }
     let silenced = job.silenced;
@@ -8288,6 +8320,7 @@ extern "system" fn menyoo_main_tick_trampoline() {
         || PENDING_RAINBO_PLAYER_OUTFIT.load(Ordering::Relaxed)
         || HAS_CAR_LAUNCH_IMPULSE.load(Ordering::Relaxed)
         || ZOMBIE_MODE_WAS_ACTIVE.load(Ordering::Relaxed)
+        || IRON_MAN_WAS_ACTIVE.load(Ordering::Relaxed)
         || NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed)
         || ((loops & LOOP_NEVER_WANTED) != 0
             && (!NEVER_WANTED_WAS_ACTIVE.load(Ordering::Relaxed) || tick % 5 == 0))
@@ -10614,6 +10647,7 @@ fn step_extra_powers_and_photo_freeze(
     if want_no_flight_cap != FLIGHT_HEIGHT_PATCHED.load(Ordering::Relaxed) {
         apply_set_no_flight_height_limit(base, rvas, want_no_flight_cap);
     }
+    step_iron_man_mode(base, rvas, loops_ex, tick, menu_open);
     // Startup Preset Save-Load / Protagonist-Switch Ped Watcher (`< 10 ns` at 2 Hz when preset active).
     if PRESET_WATCH_PED_SWAP.load(Ordering::Relaxed) && tick % 30 == 0 {
         if let Some(live_ped) = read_local_ped(base, rvas) {
@@ -12288,6 +12322,11 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             apply_remove_weapon_attachment(base, rvas, item_hash32);
         }
         MainThreadCmd::ApplyPedOutfitHandle(handle) => {
+            if handle != 0 {
+                mark_wardrobe_target_confirmed(
+                    crate::wardrobe::WardrobePreviewTarget::Outfit { outfit_hash: handle },
+                );
+            }
             apply_ped_outfit_handle_cmd(base, rvas, handle);
         }
         MainThreadCmd::SetActiveWeaponClip(clip) => {
@@ -12470,6 +12509,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             var_hash,
             nearest_npc,
         } => {
+            mark_wardrobe_target_confirmed(crate::wardrobe::WardrobePreviewTarget::Item {
+                item_hash,
+                var_hash: 0,
+                is_tattoo: crate::names::lookup_tattoo(item_hash).is_some(),
+                nearest_npc,
+            });
             enqueue_metaped_item_on_main(base, rvas, item_hash, var_hash, nearest_npc);
         }
         MainThreadCmd::EquipMetaPedItemStacked {
@@ -12477,6 +12522,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             var_hash,
             nearest_npc,
         } => {
+            mark_wardrobe_target_confirmed(crate::wardrobe::WardrobePreviewTarget::Item {
+                item_hash,
+                var_hash: 0,
+                is_tattoo: crate::names::lookup_tattoo(item_hash).is_some(),
+                nearest_npc,
+            });
             enqueue_metaped_item_on_main_ex(base, rvas, item_hash, var_hash, nearest_npc, true);
         }
         MainThreadCmd::RemoveMetaPedCategory {
@@ -12829,6 +12880,12 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
             var_idx,
             nearest_npc,
         } => {
+            mark_wardrobe_target_confirmed(crate::wardrobe::WardrobePreviewTarget::Item {
+                item_hash,
+                var_hash: 0,
+                is_tattoo: crate::names::lookup_tattoo(item_hash).is_some(),
+                nearest_npc,
+            });
             apply_equip_metaped_item_variant(base, rvas, item_hash, var_idx, nearest_npc);
         }
         MainThreadCmd::CycleEquippedOutfitVariations {
@@ -13129,6 +13186,16 @@ fn run_cmd_on_main_thread(base: u64, rvas: &RvaTable, cmd: MainThreadCmd) {
         MainThreadCmd::RevertWardrobePreview => {
             request_wardrobe_preview_revert();
         }
+        MainThreadCmd::SetIronManFlight(enable) => {
+            if enable {
+                LOOP_MASK_EX.fetch_or(LOOP_EX_IRON_MAN, Ordering::AcqRel);
+                IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+            }
+            IRON_MAN_FLIGHT_ACTIVE.store(enable, Ordering::Release);
+        }
+        MainThreadCmd::IronManRepulsorBlast => {
+            apply_iron_man_repulsor_blast(base, rvas);
+        }
         MainThreadCmd::ApplyStagedCustomCharacter => {
             if let Some(spec) = STAGED_CUSTOM_CHAR_SPEC
                 .lock()
@@ -13253,6 +13320,242 @@ fn apply_world_z_patch_slots(slots: &[WorldZPatchSlot], enable: bool) -> usize {
 
 static FLIGHT_HEIGHT_PATCHED: AtomicBool = AtomicBool::new(false);
 static FLIGHT_HEIGHT_PATCH_LOCK: Mutex<Option<FlightHeightPatchSites>> = Mutex::new(None);
+
+static IRON_MAN_WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static IRON_MAN_FLIGHT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static IRON_MAN_FLIGHT_PREV_TOGGLE: AtomicBool = AtomicBool::new(false);
+static IRON_MAN_REPULSOR_PREV: AtomicBool = AtomicBool::new(false);
+static IRON_MAN_REPULSOR_COOLDOWN: AtomicU32 = AtomicU32::new(0);
+static IRON_MAN_FLIGHT_PREV_MS: AtomicU64 = AtomicU64::new(0);
+static IRON_MAN_DIAG_BLASTS: AtomicU32 = AtomicU32::new(0);
+static IRON_MAN_EXT_ASI: OnceLock<bool> = OnceLock::new();
+
+/// Returns whether M0's built-in Iron Man hovering/flight mode is currently engaged.
+pub fn iron_man_flight_active() -> bool {
+    IRON_MAN_FLIGHT_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// Directly toggles M0's Iron Man hovering/flight flag (resets frame delta timing when turning off).
+pub fn set_iron_man_flight(active: bool) {
+    IRON_MAN_FLIGHT_ACTIVE.store(active, Ordering::Release);
+    if !active {
+        IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Read-only detector for user-installed `plugins\VIronMan.asi` (info/compatibility display only).
+pub fn iron_man_external_asi_detected() -> bool {
+    *IRON_MAN_EXT_ASI.get_or_init(|| {
+        let exe_has = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("plugins").join("VIronMan.asi").is_file()))
+            .unwrap_or(false);
+        if exe_has {
+            return true;
+        }
+        crate::config::resolve_stuff_dir()
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .is_some_and(|root| root.join("plugins").join("VIronMan.asi").is_file())
+    })
+}
+
+/// Pure camera-relative flight displacement helper for M0's Iron Man Suit Mode.
+/// Returns `(delta_pos, moving)` where displacement is scaled by `dt_scale / 60.0`
+/// (cruise `28.0 m/s`, boost `72.0 m/s`, vertical `20.0 m/s` / boost `40.0 m/s`, hover `[0.0; 3]`).
+pub(crate) fn compute_iron_man_flight_step(
+    cam_right: [f32; 3],
+    cam_fwd: [f32; 3],
+    mx: f32,
+    my: f32,
+    up_held: bool,
+    down_held: bool,
+    boost_held: bool,
+    dt_scale: f32,
+) -> ([f32; 3], bool) {
+    let dt_sec = if dt_scale.is_finite() {
+        dt_scale.clamp(0.25, 3.0) / 60.0
+    } else {
+        1.0 / 60.0
+    };
+    let rx = if cam_right[0].is_finite() { cam_right[0] } else { 1.0 };
+    let ry = if cam_right[1].is_finite() { cam_right[1] } else { 0.0 };
+    let rlen = rx.hypot(ry);
+    let (urx, ury) = if rlen > 1e-4 { (rx / rlen, ry / rlen) } else { (1.0, 0.0) };
+
+    let fx = if cam_fwd[0].is_finite() { cam_fwd[0] } else { 0.0 };
+    let fy = if cam_fwd[1].is_finite() { cam_fwd[1] } else { 1.0 };
+    let flen = fx.hypot(fy);
+    let (ufx, ufy) = if flen > 1e-4 { (fx / flen, fy / flen) } else { (0.0, 1.0) };
+
+    let sx = if mx.is_finite() { mx.clamp(-1.0, 1.0) } else { 0.0 };
+    let sy = if my.is_finite() { my.clamp(-1.0, 1.0) } else { 0.0 };
+
+    let mut hx = urx * sx + ufx * sy;
+    let mut hy = ury * sx + ufy * sy;
+    let hmag = hx.hypot(hy);
+    if hmag > 1.0 {
+        hx /= hmag;
+        hy /= hmag;
+    }
+
+    let vz_dir = (if up_held { 1.0f32 } else { 0.0 }) - (if down_held { 1.0f32 } else { 0.0 });
+    let h_speed = if boost_held { 72.0f32 } else { 28.0f32 };
+    let v_speed = if boost_held { 40.0f32 } else { 20.0f32 };
+
+    let dx = hx * h_speed * dt_sec;
+    let dy = hy * h_speed * dt_sec;
+    let dz = vz_dir * v_speed * dt_sec;
+    let moving = dx.abs() > 1e-5 || dy.abs() > 1e-5 || dz.abs() > 1e-5;
+    if !moving {
+        ([0.0, 0.0, 0.0], false)
+    } else {
+        ([dx, dy, dz], true)
+    }
+}
+
+fn apply_iron_man_repulsor_blast(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    let Some((_, pfwd, _, ppos)) = trainer::read_entity_basis_and_pos(ped, rvas) else {
+        return;
+    };
+    let (cam_pos, cam_fwd) = trainer::read_camera_mat34(base, rvas)
+        .map(|(_, cf, _, cp)| (cp, cf))
+        .unwrap_or(([ppos[0], ppos[1], ppos[2] + 1.4], pfwd));
+    let impact = worldprobe_raycast_camera(base, rvas, ped, cam_pos, cam_fwd, 80.0)
+        .map(|(hit, _)| hit)
+        .unwrap_or([
+            cam_pos[0] + cam_fwd[0] * 32.0,
+            cam_pos[1] + cam_fwd[1] * 32.0,
+            cam_pos[2] + cam_fwd[2] * 32.0,
+        ]);
+    spawn_explosion_at(base, rvas, 1, impact);
+    IRON_MAN_DIAG_BLASTS.fetch_add(1, Ordering::Relaxed);
+
+    let mut ex_list = vec![ped];
+    if let Some(cv) = read_current_vehicle(base, rvas) {
+        ex_list.push(cv);
+    }
+    if let Ok(bgs) = BODYGUARDS.try_lock() {
+        ex_list.extend(bgs.iter().copied());
+    }
+    for (pool_rva, cursor, speed) in [
+        (rvas.ped_pool, &POOL_CUR_IRON_MAN_P, 22.0f32),
+        (rvas.vehicle_pool, &POOL_CUR_IRON_MAN_V, 18.0f32),
+    ] {
+        for (_, ent) in trainer::find_nearby_entities_in_pool_budgeted(
+            base, rvas, pool_rva, impact, 10.0, &ex_list, 8, cursor, 24,
+        ) {
+            if let Some((_, _, _, epos)) = trainer::read_entity_basis_and_pos(ent, rvas) {
+                let dx = epos[0] - impact[0];
+                let dy = epos[1] - impact[1];
+                let dz = epos[2] - impact[2];
+                let d = (dx * dx + dy * dy + dz * dz).sqrt().max(0.25);
+                set_entity_velocity_native(
+                    base,
+                    rvas,
+                    ent,
+                    [(dx / d) * speed, (dy / d) * speed, (dz / d) * speed * 0.45 + 7.5],
+                );
+            }
+        }
+    }
+}
+
+fn step_iron_man_mode(base: u64, rvas: &RvaTable, loops_ex: u64, tick: u64, menu_open: bool) {
+    let want = (loops_ex & LOOP_EX_IRON_MAN) != 0;
+    if !want {
+        if IRON_MAN_WAS_ACTIVE.swap(false, Ordering::AcqRel) {
+            IRON_MAN_FLIGHT_ACTIVE.store(false, Ordering::Release);
+            IRON_MAN_FLIGHT_PREV_TOGGLE.store(false, Ordering::Relaxed);
+            IRON_MAN_REPULSOR_PREV.store(false, Ordering::Relaxed);
+            IRON_MAN_REPULSOR_COOLDOWN.store(0, Ordering::Relaxed);
+            IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+            if (LOOP_MASK.load(Ordering::Relaxed) & LOOP_PLAYER_GOD) == 0
+                && let Some(ped) = read_local_ped(base, rvas)
+            {
+                let _ = set_single_damage_proof_flag(base, rvas, ped, DPF_COLLISIONS, false);
+            }
+        }
+        return;
+    }
+
+    let entering = !IRON_MAN_WAS_ACTIVE.swap(true, Ordering::AcqRel);
+    let Some(ped) = read_local_ped(base, rvas) else {
+        IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+        return;
+    };
+    if entering || tick % 30 == 0 {
+        let _ = set_single_damage_proof_flag(base, rvas, ped, DPF_COLLISIONS, true);
+    }
+    let cd = IRON_MAN_REPULSOR_COOLDOWN.load(Ordering::Relaxed);
+    if cd > 0 {
+        IRON_MAN_REPULSOR_COOLDOWN.store(cd - 1, Ordering::Relaxed);
+    }
+
+    // Keep Ctrl+F11 reserved for M0/larp/VISE; plain F11 or LB+RB toggles Iron Man Flight.
+    let toggle_held = (key_down(0x7A) && !key_down(0x11)) || (pad_btn(PAD_LB) && pad_btn(PAD_RB));
+    let rep_held = key_down(0x04) || pad_btn(PAD_R3);
+    if menu_open || read_current_vehicle(base, rvas).is_some() || IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+    {
+        if !menu_open {
+            IRON_MAN_FLIGHT_ACTIVE.store(false, Ordering::Release);
+        }
+        IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+        IRON_MAN_FLIGHT_PREV_TOGGLE.store(toggle_held, Ordering::Relaxed);
+        IRON_MAN_REPULSOR_PREV.store(rep_held, Ordering::Relaxed);
+        return;
+    }
+
+    let prev_toggle = IRON_MAN_FLIGHT_PREV_TOGGLE.swap(toggle_held, Ordering::Relaxed);
+    if toggle_held && !prev_toggle {
+        let next = !IRON_MAN_FLIGHT_ACTIVE.load(Ordering::Relaxed);
+        IRON_MAN_FLIGHT_ACTIVE.store(next, Ordering::Release);
+        IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+    }
+
+    let prev_rep = IRON_MAN_REPULSOR_PREV.swap(rep_held, Ordering::Relaxed);
+    if !IRON_MAN_FLIGHT_ACTIVE.load(Ordering::Relaxed) {
+        IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
+        return;
+    }
+
+    let now_ms = mono_now_ms();
+    let prev_ms = IRON_MAN_FLIGHT_PREV_MS.swap(now_ms, Ordering::Relaxed);
+    let dt_scale = if prev_ms != 0 && now_ms > prev_ms {
+        ((now_ms - prev_ms) as f32 / 16.67).clamp(0.25, 3.0)
+    } else {
+        1.0
+    };
+    if let Some((pright, pfwd, _, mut pos)) = trainer::read_entity_basis_and_pos(ped, rvas) {
+        let (cam_right, cam_fwd) = trainer::read_camera_mat34(base, rvas)
+            .map(|(cr, cf, _, _)| (cr, cf))
+            .unwrap_or((pright, pfwd));
+        let (mx, my) = read_on_foot_move_axes();
+        let up_held = key_down(0x20) || pad_btn(PAD_X);
+        let down_held = key_down(0x11) || pad_btn(PAD_B);
+        let boost_held = key_down(0x10) || pad_rt() || pad_btn(PAD_L3);
+        let (delta, moved) = compute_iron_man_flight_step(
+            cam_right, cam_fwd, mx, my, up_held, down_held, boost_held, dt_scale,
+        );
+        if moved {
+            pos[0] += delta[0];
+            pos[1] += delta[1];
+            pos[2] += delta[2];
+            let _ = teleport_entity_native(base, rvas, ped, pos, None, true);
+        }
+        // Cancel gravity every frame so hover holds rock steady in mid-air.
+        set_entity_velocity_native(base, rvas, ped, [0.0, 0.0, 0.0]);
+    }
+
+    if rep_held && !prev_rep && IRON_MAN_REPULSOR_COOLDOWN.load(Ordering::Relaxed) == 0 {
+        apply_iron_man_repulsor_blast(base, rvas);
+        IRON_MAN_REPULSOR_COOLDOWN.store(20, Ordering::Relaxed);
+    }
+}
 
 fn write_code_bytes(addr: usize, bytes: &[u8]) -> bool {
     if addr == 0 || bytes.is_empty() {
@@ -18882,6 +19185,17 @@ fn apply_player_skyfall(base: u64, rvas: &RvaTable) {
 }
 
 fn apply_randomize_player_wardrobe(base: u64, rvas: &RvaTable) {
+    // Keep a swapped character's head & body intact instead of calling a full protagonist outfit handle.
+    if let Some(ped) = read_local_ped(base, rvas)
+        && !IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
+        && ped_has_metaped(base, rvas, ped)
+    {
+        let (base_mp, _) = effective_ped_metaped_type(base, rvas, ped);
+        if crate::protag_swap::active_swap_effective_mp_type(base_mp).is_some() {
+            apply_ped_wardrobe_seed(base, rvas, (next_wave2_rng() as u32).max(1));
+            return;
+        }
+    }
     if rvas.fn_pick_random_metaped_outfit != 0 && rvas.fn_stream_and_apply_metaped_outfit != 0 {
         apply_ped_outfit_handle_cmd(base, rvas, 0);
         return;
@@ -22366,6 +22680,40 @@ fn apply_ped_replenish_all_cores(base: u64, rvas: &RvaTable) {
     }
 }
 
+/// Refills ONLY the local player's Special Ability / Focus dual cores & bar (no health/armor/stamina/stat side effects).
+fn apply_ped_replenish_focus_for_ped(base: u64, rvas: &RvaTable, ped: u64) {
+    let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
+        return;
+    };
+    if rvas.fn_ped_replenish_special_cores != 0 {
+        let rep_spec: extern "system" fn(u64) =
+            unsafe { std::mem::transmute((base + rvas.fn_ped_replenish_special_cores) as usize) };
+        rep_spec(ped);
+    }
+    if rvas.fn_get_ped_special_comp != 0 && rvas.fn_ped_refill_special_bar != 0 {
+        let get_sp: extern "system" fn(u32) -> u64 =
+            unsafe { std::mem::transmute((base + rvas.fn_get_ped_special_comp) as usize) };
+        let comp = get_sp(ent_id);
+        if comp > 0x10000 {
+            DIAG_PED_SPECIAL_COMP.store(comp, Ordering::Relaxed);
+            if let Some(slot_idx) = trainer::safe_read::<u8>((comp + 0x10) as usize)
+                && slot_idx < 16
+            {
+                let refill_bar: extern "system" fn(u8) =
+                    unsafe { std::mem::transmute((base + rvas.fn_ped_refill_special_bar) as usize) };
+                refill_bar(slot_idx);
+            }
+        }
+    }
+}
+
+fn apply_ped_replenish_focus_only(base: u64, rvas: &RvaTable) {
+    let Some(ped) = read_local_ped(base, rvas) else {
+        return;
+    };
+    apply_ped_replenish_focus_for_ped(base, rvas, ped);
+}
+
 /// Clears blood, dirt, and wound decals from the local player ped via `ped_clean_damage`.
 fn apply_ped_clean_damage(base: u64, rvas: &RvaTable) {
     if rvas.fn_ped_clean_damage == 0 {
@@ -24497,9 +24845,27 @@ fn apply_vehicle_toggle_mod_native(base: u64, rvas: &RvaTable, bit: u32) {
     apply_vehicle_extra_bitfield(base, rvas, 2, bit, true);
 }
 
+/// Returns `false` when `veh_set_fuel_rate` is unset or aliases `veh_override_nitrous_capacity`
+/// (on GTA VI 1.0.2.1 both names point to `0x4aa5b50`, verified in game as nitrous capacity — calling
+/// it with `0.0..=5.0` wipes an equipped car's nitrous tank capacity!).
+#[inline]
+pub(crate) fn should_call_fuel_rate_native(rvas: &RvaTable) -> bool {
+    if rvas.fn_veh_set_fuel_rate == 0 {
+        return false;
+    }
+    let nitrous_cap = rvas
+        .lookup_by_name("veh_override_nitrous_capacity")
+        .unwrap_or(0);
+    !(nitrous_cap != 0 && rvas.fn_veh_set_fuel_rate == nitrous_cap)
+}
+
 /// Sets hardware Fuel Consumption Rate Multiplier (`0.0x` zero-burn .. `5.0x`) on `CVehicleFuelComp + 0xa8`.
 fn apply_vehicle_fuel_rate(base: u64, rvas: &RvaTable, rate: f32) {
     let clamped = rate.clamp(0.0, 5.0);
+    if !should_call_fuel_rate_native(rvas) {
+        DIAG_VEH_FUEL_RATE_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+        return;
+    }
     let Some(veh) = active_or_last_or_nearby_vehicle(base, rvas, 12.0) else {
         return;
     };
@@ -26473,7 +26839,7 @@ fn apply_wardrobe_fursuit_fallback(
         if h12[0x0a] == 0 {
             h12[0x0a] = 0x03;
         }
-        if invoke_apply_metaped_item_ped(base, rvas, ped, &h12, idx > 0, Some(false)) {
+        if invoke_apply_metaped_item_ped(base, rvas, ped, &h12, idx > 0, Some(false), false) {
             applied_any = true;
         }
     }
@@ -26508,7 +26874,7 @@ fn apply_wardrobe_fursuit_fallback(
         };
         let remove_cats: extern "system" fn(u64, *const CatSlice16, *mut u8, u8) =
             unsafe { std::mem::transmute((base + rvas.fn_metaped_remove_categories) as usize) };
-        remove_cats(ped, &slice, std::ptr::null_mut(), 0x1d);
+        remove_cats(ped, &slice, std::ptr::null_mut(), 0u8);
     }
     applied_any
 }
@@ -28678,9 +29044,9 @@ fn step_extended_loops_v11(base: u64, rvas: &RvaTable, ex: u64, tick: u64, menu_
         }
     }
 
-    // 7. Infinite Eagle Eye / Focus Lock: keeps GTA Special Ability bar & cores topped at 100%!
-    if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 10 == 0 {
-        apply_ped_replenish_all_cores(base, rvas);
+    // 7. Infinite Focus / Special Ability Lock: refills ONLY focus bar & special cores (no health/armor/stamina side effects!).
+    if (ex & LOOP_EX_EAGLE_EYE) != 0 && tick % 4 == 0 {
+        apply_ped_replenish_focus_only(base, rvas);
     }
 
     // 8. Body Carrying Ped Loop: carries grabbed ped cleanly on player's right shoulder (pool-validated)!
@@ -32049,6 +32415,7 @@ fn apply_inspect_equipped_metaped_parts(base: u64, rvas: &RvaTable, nearest_npc:
             g.clear();
         }
         INSPECTED_PARTS_COUNT.store(0, Ordering::Relaxed);
+        INSPECTED_PARTS_SEQ.fetch_add(1, Ordering::Release);
         return;
     }
     let Some(ent_id) = trainer::safe_read::<u32>((ped + rvas.ped_entity_id) as usize) else {
@@ -32226,10 +32593,10 @@ fn apply_take_nearest_npc_outfit(base: u64, rvas: &RvaTable, strip_first: bool) 
     }
     let base_mp = read_ped_metaped_type(base, rvas, player);
     crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
-    // Clear any stale queued items so the exact NPC outfit applies cleanly without overlap.
+    // Clear any stale queued player items so the exact NPC outfit applies cleanly without wiping NPC edits.
     if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
-        q.clear();
-        METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+        q.retain(|it| it.nearest_npc);
+        METAPED_QUEUE_LEN.store(q.len(), Ordering::Relaxed);
     }
     for p in &parts {
         if p.item_hash != 0 && !is_protected_base_body_cat(rvas, p.category_hash) {
@@ -32474,6 +32841,7 @@ fn invoke_apply_metaped_item_ped(
     handle12b: &[u8; 12],
     force_stack: bool,
     use_replace_override: Option<bool>,
+    is_preview: bool,
 ) -> bool {
     let apply_rva = if rvas.fn_apply_metaped_item_direct != 0 {
         rvas.fn_apply_metaped_item_direct
@@ -32484,8 +32852,13 @@ fn invoke_apply_metaped_item_ped(
         return false;
     }
     if read_local_ped(base, rvas) == Some(ped) {
-        let base_mp = read_ped_metaped_type(base, rvas, ped);
-        crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
+        if is_preview {
+            // Hover previews must bypass `protag_swap` without permanently flagging `CUSTOM_DRESSED`.
+            crate::protag_swap::note_m0_wardrobe_activity();
+        } else {
+            let base_mp = read_ped_metaped_type(base, rvas, ped);
+            crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
+        }
     }
     #[repr(C, align(32))]
     struct Zero32([u8; 32]);
@@ -32660,7 +33033,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                     | crate::wardrobe::CAT_MASKS
                     | crate::wardrobe::CAT_COSTUME
             );
-            if is_local_pre && !act.force_stack && !is_groom_or_head_cover {
+            if is_local_pre && !act.is_preview && !act.force_stack && !is_groom_or_head_cover {
                 snapshot_pre_equip_grooming_for_ped(base, rvas, act.ped, true, 480, 1050);
             }
             // Apply the new garment FIRST so the ped is NEVER stripped nude before clothing appears;
@@ -32669,7 +33042,13 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             // evict ONLY that same grooming category right before `MERGE` apply so two haircuts
             // never stack/clip while leaving all clothing and body meshes 100% untouched.
             if !act.force_stack && crate::wardrobe::is_grooming_swap_cat(act.cat_hash) {
-                remove_metaped_categories_on_ped(base, rvas, act.ped, &[act.cat_hash]);
+                remove_metaped_categories_on_ped_ex(
+                    base,
+                    rvas,
+                    act.ped,
+                    &[act.cat_hash],
+                    !act.is_preview,
+                );
             }
             if invoke_apply_metaped_item_ped(
                 base,
@@ -32678,6 +33057,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                 &act.handle12b,
                 act.force_stack,
                 act.use_replace,
+                act.is_preview,
             ) {
                 let is_local = read_local_ped(base, rvas) == Some(act.ped);
                 if is_local && !act.is_preview {
@@ -32709,7 +33089,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                         false,
                     );
                 }
-                if act.conflict_count > 0 {
+                if !act.is_preview && act.conflict_count > 0 {
                     let n = usize::from(act.conflict_count).min(act.conflict_cats.len());
                     schedule_post_equip_cleanup(
                         act.ped,
@@ -33002,11 +33382,17 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
                     | crate::wardrobe::CAT_MASKS
                     | crate::wardrobe::CAT_COSTUME
             );
-        if is_local_player && !item.force_stack && !is_groom_or_head_cover {
+        if is_local_player && !item.is_preview && !item.force_stack && !is_groom_or_head_cover {
             snapshot_pre_equip_grooming_for_ped(base, rvas, ped, true, 480, 1050);
         }
         if !item.force_stack && crate::wardrobe::is_grooming_swap_cat(item_cat_hash) {
-            remove_metaped_categories_on_ped(base, rvas, ped, &[item_cat_hash]);
+            remove_metaped_categories_on_ped_ex(
+                base,
+                rvas,
+                ped,
+                &[item_cat_hash],
+                !item.is_preview,
+            );
         }
         if invoke_apply_metaped_item_ped(
             base,
@@ -33015,6 +33401,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             &handle12b,
             item.force_stack,
             use_replace_override,
+            item.is_preview,
         ) {
             if is_local_player && !item.is_preview {
                 crate::protag_swap::note_equipped_headgear_item(
@@ -33038,7 +33425,7 @@ fn step_metaped_item_queue(base: u64, rvas: &RvaTable, tick: u64) {
             if chest_tuck_mode != 0 {
                 apply_female_chest_anticlip_tuck(base, rvas, ped, chest_tuck_mode, false);
             }
-            if conflict_count > 0 {
+            if !item.is_preview && conflict_count > 0 {
                 schedule_post_equip_cleanup(
                     ped,
                     now_ms.saturating_add(240),
@@ -41634,7 +42021,11 @@ fn step_no_nude_guard_watchdog(base: u64, rvas: &RvaTable, tick: u64) {
         || HAS_METAPED_WORK.load(Ordering::Relaxed)
         || HAS_PENDING_OUTFIT_APPLY.load(Ordering::Relaxed)
         || HAS_POST_EQUIP_CLEANUP.load(Ordering::Relaxed)
+        || HAS_PENDING_CUSTOM_CHAR.load(Ordering::Relaxed)
+        || HAS_PENDING_CHAR_RESET.load(Ordering::Relaxed)
+        || WARDROBE_PREVIEW_ACTIVE_HASH.load(Ordering::Relaxed) != 0
     {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         return;
     }
     let now_ms = mono_now_ms();
@@ -41643,25 +42034,84 @@ fn step_no_nude_guard_watchdog(base: u64, rvas: &RvaTable, tick: u64) {
         return;
     }
     let Some(ped) = read_local_ped(base, rvas) else {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         return;
     };
     if !trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, ped)
         || !ped_has_metaped(base, rvas, ped)
     {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
+        return;
+    }
+    let (base_mp, eff_mp) = effective_ped_metaped_type(base, rvas, ped);
+    // Never overwrite swapped characters (Chase/Apex/NPCs) whose story outfits use custom categories.
+    if crate::protag_swap::active_swap_effective_mp_type(base_mp).is_some() {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         return;
     }
     let Some(equipped) = read_ped_equipped_categories(base, rvas, ped) else {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         return;
     };
     // Never fire on an unstreamed/loading ped with fewer than 4 MetaPed entries.
     if equipped.len() < 4 {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         return;
     }
-    let (_, eff_mp) = effective_ped_metaped_type(base, rvas, ped);
     let (need_top, need_bottom) = crate::wardrobe::no_nude_missing_coverage(eff_mp, &equipped, true);
     if need_top || need_bottom {
+        // Require 2 consecutive missing checks so transient mid-frame outfit swaps never trigger
+        // spurious Black Bra / Boxers equips onto story or mission outfits.
+        if NO_NUDE_MISSING_STREAK.fetch_add(1, Ordering::Relaxed) + 1 < 2 {
+            NO_NUDE_LAST_WATCHDOG_MS.store(now_ms.max(1), Ordering::Relaxed);
+            return;
+        }
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
         NO_NUDE_LAST_WATCHDOG_MS.store(now_ms.max(1), Ordering::Relaxed);
         let _ = enqueue_no_nude_fallbacks(base, rvas, ped, false, need_top, need_bottom);
+    } else {
+        NO_NUDE_MISSING_STREAK.store(0, Ordering::Relaxed);
+    }
+}
+
+fn filter_cleanup_cats_with_guard(
+    raw_cats: &[u32],
+    protected_check: impl Fn(u32) -> bool,
+    skip_grooming: bool,
+    equipped: Option<&[u32]>,
+    no_nude_guard: bool,
+    eff_mp: u8,
+) -> Vec<u32> {
+    let mut safe_cats = Vec::with_capacity(raw_cats.len().min(32));
+    for &c in raw_cats {
+        let is_grooming = matches!(
+            c,
+            crate::wardrobe::CAT_HAIR
+                | crate::wardrobe::CAT_HAIRCOLOR
+                | crate::wardrobe::CAT_BEARD
+                | crate::wardrobe::CAT_MUSTACHE
+                | crate::wardrobe::CAT_STUBBLE
+        );
+        if c != 0
+            && !protected_check(c)
+            && !(skip_grooming && is_grooming)
+            && !safe_cats.contains(&c)
+            && safe_cats.len() < 32
+        {
+            safe_cats.push(c);
+        }
+    }
+    if safe_cats.is_empty() {
+        return safe_cats;
+    }
+    let Some(eq) = equipped else {
+        return safe_cats;
+    };
+    let eq_filtered = filter_equipped_conflict_cats(&safe_cats, eq);
+    if no_nude_guard && !eq_filtered.is_empty() {
+        crate::wardrobe::plan_no_nude_removal(eff_mp, eq, &eq_filtered).safe_remove_cats
+    } else {
+        eq_filtered
     }
 }
 
@@ -41691,46 +42141,20 @@ fn step_post_equip_cleanup(base: u64, rvas: &RvaTable, _tick: u64) {
         let is_local = read_local_ped(base, rvas) == Some(job.ped);
         if !(is_local && IS_ANIMAL_PLAYER.load(Ordering::Relaxed)) {
             let n = usize::from(job.cat_count).min(job.cats.len());
-            let mut safe_cats = [0u32; 24];
-            let mut safe_n = 0usize;
-            for &c in &job.cats[..n] {
-                let is_grooming = matches!(
-                    c,
-                    crate::wardrobe::CAT_HAIR
-                        | crate::wardrobe::CAT_HAIRCOLOR
-                        | crate::wardrobe::CAT_BEARD
-                        | crate::wardrobe::CAT_MUSTACHE
-                        | crate::wardrobe::CAT_STUBBLE
-                );
-                if c != 0
-                    && !is_protected_base_body_cat(rvas, c)
-                    && !is_grooming
-                    && safe_n < safe_cats.len()
-                {
-                    safe_cats[safe_n] = c;
-                    safe_n += 1;
-                }
-            }
-            if safe_n > 0 {
-                // Only call `metaped_remove_categories` for categories ACTUALLY equipped on `job.ped`
-                // so wearing a shirt/pants/jacket never triggers a pointless second MetaPed rebuild!
-                let to_remove = if let Some(equipped) =
-                    read_ped_equipped_categories(base, rvas, job.ped)
-                {
-                    let eq_filtered = filter_equipped_conflict_cats(&safe_cats[..safe_n], &equipped);
-                    if NO_NUDE_GUARD_ENABLED.load(Ordering::Relaxed) && !eq_filtered.is_empty() {
-                        let (_, eff_mp) = effective_ped_metaped_type(base, rvas, job.ped);
-                        crate::wardrobe::plan_no_nude_removal(eff_mp, &equipped, &eq_filtered)
-                            .safe_remove_cats
-                    } else {
-                        eq_filtered
-                    }
-                } else {
-                    safe_cats[..safe_n].to_vec()
-                };
-                if !to_remove.is_empty() {
-                    remove_metaped_categories_on_ped(base, rvas, job.ped, &to_remove);
-                }
+            let equipped = read_ped_equipped_categories(base, rvas, job.ped);
+            let (_, eff_mp) = effective_ped_metaped_type(base, rvas, job.ped);
+            // Only call `metaped_remove_categories` for categories ACTUALLY equipped on `job.ped`
+            // so wearing a shirt/pants/jacket never triggers a pointless second MetaPed rebuild!
+            let to_remove = filter_cleanup_cats_with_guard(
+                &job.cats[..n],
+                |c| is_protected_base_body_cat(rvas, c),
+                true,
+                equipped.as_deref(),
+                NO_NUDE_GUARD_ENABLED.load(Ordering::Relaxed),
+                eff_mp,
+            );
+            if !to_remove.is_empty() {
+                remove_metaped_categories_on_ped(base, rvas, job.ped, &to_remove);
             }
             if job.chest_tuck_mode != 0 {
                 apply_female_chest_anticlip_tuck(base, rvas, job.ped, job.chest_tuck_mode, false);
@@ -42060,7 +42484,19 @@ fn step_pending_custom_char_apply(base: u64, rvas: &RvaTable, tick: u64) {
                     && !( !job.spec.nearest_npc && IS_ANIMAL_PLAYER.load(Ordering::Relaxed) )
                 {
                     if !job.spec.strip_cats.is_empty() {
-                        remove_metaped_categories_on_ped(base, rvas, ped, &job.spec.strip_cats);
+                        let equipped = read_ped_equipped_categories(base, rvas, ped);
+                        let (_, eff_mp) = effective_ped_metaped_type(base, rvas, ped);
+                        let safe_strip = filter_cleanup_cats_with_guard(
+                            &job.spec.strip_cats,
+                            |c| is_protected_base_body_cat(rvas, c),
+                            false,
+                            equipped.as_deref(),
+                            NO_NUDE_GUARD_ENABLED.load(Ordering::Relaxed),
+                            eff_mp,
+                        );
+                        if !safe_strip.is_empty() {
+                            remove_metaped_categories_on_ped(base, rvas, ped, &safe_strip);
+                        }
                     }
                     if !job.spec.nearest_npc {
                         let fat = f32::from_bits(BODY_FAT_BITS.load(Ordering::Relaxed));
@@ -42253,6 +42689,9 @@ fn start_clean_character_reset(
     }
     apply_stop_scripted_anim(base, rvas, false, true);
     BURKA_LAST_PLAYER_PED.store(0, Ordering::Relaxed);
+    LOOP_MASK_EX.fetch_and(!LOOP_EX_IRON_MAN, Ordering::AcqRel);
+    IRON_MAN_FLIGHT_ACTIVE.store(false, Ordering::Release);
+    IRON_MAN_FLIGHT_PREV_MS.store(0, Ordering::Relaxed);
 
     // 3. Revert Animal Morph / Permanent Skin / Custom-Character auto-rig swap back to original human.
     let need_skin_restore = IS_ANIMAL_PLAYER.load(Ordering::Relaxed)
@@ -42538,6 +42977,33 @@ fn confirm_wardrobe_preview() {
     if let Ok(mut snap) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() {
         *snap = None;
     }
+    WARDROBE_PREVIEW_ACTIVE_HASH.store(0, Ordering::Relaxed);
+    WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
+}
+
+fn mark_wardrobe_target_confirmed(target: crate::wardrobe::WardrobePreviewTarget) {
+    if target.is_none() {
+        return;
+    }
+    if let Ok(mut ctrl) = WARDROBE_PREVIEW_CTRL.try_lock() {
+        ctrl.wanted = target;
+        ctrl.applied = target;
+        ctrl.has_unconfirmed_snapshot = false;
+        ctrl.pending_revert = false;
+        HAS_WARDROBE_PREVIEW_WORK.store(ctrl.has_work(), Ordering::Release);
+    }
+    if let Ok(mut snap) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() {
+        *snap = None;
+    }
+    WARDROBE_PREVIEW_ACTIVE_HASH.store(0, Ordering::Relaxed);
+    WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
+}
+
+/// Drops only transient hover-preview entries so confirmed player equips, hair-guard restores,
+/// No-Nude Guard fallbacks, custom-character items, and NPC edits remain intact.
+fn retain_non_preview_metaped_items(q: &mut VecDeque<QueuedMetaPedItem>) -> usize {
+    q.retain(|it| !it.is_preview);
+    q.len()
 }
 
 fn request_wardrobe_preview_revert() {
@@ -42572,7 +43038,7 @@ fn capture_wardrobe_preview_snapshot(base: u64, rvas: &RvaTable, nearest_npc: bo
     }
 }
 
-fn record_preview_touched_cats(rvas: &RvaTable, target: crate::wardrobe::WardrobePreviewTarget) {
+fn record_preview_touched_cats(_rvas: &RvaTable, target: crate::wardrobe::WardrobePreviewTarget) {
     let Ok(mut g) = WARDROBE_PREVIEW_SNAPSHOT.try_lock() else {
         return;
     };
@@ -42588,36 +43054,15 @@ fn record_preview_touched_cats(rvas: &RvaTable, target: crate::wardrobe::Wardrob
             is_tattoo,
             ..
         } => {
-            if is_tattoo {
-                if let Some(t) = crate::names::lookup_tattoo(item_hash)
-                    && t.cat_hash != 0
-                    && !snap.touched_cats.contains(&t.cat_hash)
-                {
-                    snap.touched_cats.push(t.cat_hash);
-                }
-            } else if let Some(wi) = crate::names::lookup_wardrobe_item(item_hash) {
-                if wi.cat_hash != 0 && !snap.touched_cats.contains(&wi.cat_hash) {
-                    snap.touched_cats.push(wi.cat_hash);
-                }
-                let (_, jacket_layer, _) = wardrobe_fit_settings();
-                let bag_cats = [
-                    rvas.metaped_cat_bags_3d,
-                    rvas.metaped_cat_backpack,
-                    rvas.metaped_cat_duffel_bag,
-                    rvas.metaped_cat_fannypack,
-                    rvas.metaped_cat_back_gear,
-                ];
-                for c in crate::wardrobe::conflict_categories_for_item(
-                    &wi.slot,
-                    wi.cat_hash,
-                    jacket_layer,
-                    false,
-                    bag_cats,
-                ) {
-                    if c != 0 && !snap.touched_cats.contains(&c) {
-                        snap.touched_cats.push(c);
-                    }
-                }
+            // Hover previews no longer schedule post-equip conflict cleanup, so only track the
+            // hovered item's own category hash to avoid stripping unrelated worn layers on revert.
+            let cat_hash = if is_tattoo {
+                crate::names::lookup_tattoo(item_hash).map(|t| t.cat_hash).unwrap_or(0)
+            } else {
+                crate::names::lookup_wardrobe_item(item_hash).map(|wi| wi.cat_hash).unwrap_or(0)
+            };
+            if cat_hash != 0 && !snap.touched_cats.contains(&cat_hash) {
+                snap.touched_cats.push(cat_hash);
             }
         }
         crate::wardrobe::WardrobePreviewTarget::None => {}
@@ -42634,14 +43079,21 @@ fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
     let Some(snap) = snap_opt else {
         return;
     };
-    // Clear any in-flight preview queue items first so stale hover items cannot land after revert.
+    // Clear only in-flight hover-preview queue items so confirmed equips and NPC items survive revert.
+    let mut has_remaining_work = false;
     if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
-        q.clear();
-        METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+        let len = retain_non_preview_metaped_items(&mut q);
+        METAPED_QUEUE_LEN.store(len, Ordering::Relaxed);
+        has_remaining_work = len > 0;
     }
     if let Ok(mut act) = ACTIVE_METAPED_STREAM.try_lock() {
-        *act = None;
+        if act.is_some_and(|a| a.is_preview) {
+            *act = None;
+        } else if act.is_some() {
+            has_remaining_work = true;
+        }
     }
+    HAS_METAPED_WORK.store(has_remaining_work, Ordering::Release);
 
     let ped = if snap.ped > 0x10000
         && trainer::is_entity_live_in_pool(base, rvas, rvas.ped_pool, snap.ped)
@@ -42704,7 +43156,7 @@ fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
             .collect();
         // Avoid removing a grooming slot up front when we already have a baseline piece to swap in
         // (same-frame swap in `step_metaped_item_queue` prevents bald flashes during revert!).
-        let remove_now_cats: Vec<u32> = safe_cats
+        let remove_candidates: Vec<u32> = safe_cats
             .iter()
             .copied()
             .filter(|&c| {
@@ -42715,8 +43167,13 @@ fn apply_wardrobe_preview_revert(base: u64, rvas: &RvaTable) {
                         .any(|p| p.item_hash != 0 && p.category_hash == c))
             })
             .collect();
+        let remove_now_cats = if let Some(equipped) = read_ped_equipped_categories(base, rvas, ped) {
+            filter_equipped_conflict_cats(&remove_candidates, &equipped)
+        } else {
+            remove_candidates
+        };
         for chunk in remove_now_cats.chunks(16) {
-            remove_metaped_categories_on_ped(base, rvas, ped, chunk);
+            remove_metaped_categories_on_ped_ex(base, rvas, ped, chunk, false);
         }
         // Re-equip any baseline parts that belonged to those touched categories.
         for p in &snap.parts {
@@ -42773,10 +43230,11 @@ fn step_wardrobe_live_preview(base: u64, rvas: &RvaTable, menu_open: bool) {
                     is_tattoo,
                     nearest_npc,
                 } => {
-                    // Replace stale preview items in queue so rapid scrolling stays instantaneous!
+                    // Replace only stale hover-preview items in queue so rapid scrolling stays instantaneous
+                    // without wiping confirmed equips, hair-guard restores, or NPC edits!
                     if let Ok(mut q) = METAPED_ITEM_QUEUE.try_lock() {
-                        q.clear();
-                        METAPED_QUEUE_LEN.store(0, Ordering::Relaxed);
+                        let len = retain_non_preview_metaped_items(&mut q);
+                        METAPED_QUEUE_LEN.store(len, Ordering::Relaxed);
                     }
                     WARDROBE_PREVIEW_ACTIVE_HASH.store(item_hash, Ordering::Relaxed);
                     WARDROBE_PREVIEW_IS_OUTFIT.store(false, Ordering::Relaxed);
@@ -43637,6 +44095,9 @@ fn max_out_vehicle_lsc_mods(base: u64, rvas: &RvaTable) {
             remove_vehicle_lsc_item(base, rvas, cat.cat_hash, live);
         }
         let accepted = apply_vehicle_lsc_item(base, rvas, cat.cat_hash, top_item);
+        if !accepted && live != 0 {
+            let _ = apply_vehicle_lsc_item(base, rvas, cat.cat_hash, live);
+        }
         let name = extras::part_label(&cat.item_names, idx, top_item);
         // The game fits the part a moment later, so it's checked again in 1.5 s (see the
         // "Max Performance check" line); here only the game's own yes/no to the command.
@@ -44172,7 +44633,8 @@ fn apply_equip_metaped_item_variant(
         }
         vars[idx]
     } else {
-        rvas.metaped_default_var_hash
+        // Let `step_metaped_item_queue` validate/resolve the best swatch instead of forcing an unvalidated default.
+        0
     };
     enqueue_metaped_item_on_main(base, rvas, item_hash, chosen_var, nearest_npc);
 }
@@ -47963,15 +48425,29 @@ fn find_inventory_item_guid(rvas: &RvaTable, inv: u64, item_hash32: u32) -> Opti
     None
 }
 
-/// Atomically removes one or more non-zero MetaPed categories from a live `CPed*` (with rebuild
-/// flag `1u8`), falling back to per-category removal if `metaped_remove_categories` is unset.
+/// Atomically removes one or more non-zero MetaPed categories from a live `CPed*`, falling back
+/// to per-category removal if `metaped_remove_categories` is unset.
 fn remove_metaped_categories_on_ped(base: u64, rvas: &RvaTable, ped: u64, cats: &[u32]) {
+    remove_metaped_categories_on_ped_ex(base, rvas, ped, cats, true);
+}
+
+fn remove_metaped_categories_on_ped_ex(
+    base: u64,
+    rvas: &RvaTable,
+    ped: u64,
+    cats: &[u32],
+    mark_custom_dressed: bool,
+) {
     if ped <= 0x10000 || !ped_has_metaped(base, rvas, ped) {
         return;
     }
     if read_local_ped(base, rvas) == Some(ped) {
-        let base_mp = read_ped_metaped_type(base, rvas, ped);
-        crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
+        if mark_custom_dressed {
+            let base_mp = read_ped_metaped_type(base, rvas, ped);
+            crate::protag_swap::mark_active_lead_custom_dressed(base_mp);
+        } else {
+            crate::protag_swap::note_m0_wardrobe_activity();
+        }
     }
     let mut buf = [0u32; 32];
     let mut n = 0usize;
@@ -54653,6 +55129,102 @@ mod tests {
     }
 
     #[test]
+    fn retain_non_preview_preserves_confirmed_and_npc_items() {
+        let mut q = VecDeque::new();
+        q.push_back(QueuedMetaPedItem {
+            item_hash: 0x1111,
+            var_hash: 0,
+            nearest_npc: false,
+            target_ped: 0,
+            force_stack: false,
+            is_preview: false,
+        });
+        q.push_back(QueuedMetaPedItem {
+            item_hash: 0x2222,
+            var_hash: 0,
+            nearest_npc: false,
+            target_ped: 0,
+            force_stack: false,
+            is_preview: true,
+        });
+        q.push_back(QueuedMetaPedItem {
+            item_hash: 0x3333,
+            var_hash: 0,
+            nearest_npc: true,
+            target_ped: 0x40000,
+            force_stack: true,
+            is_preview: false,
+        });
+        let left = retain_non_preview_metaped_items(&mut q);
+        assert_eq!(left, 2);
+        let hashes: Vec<u32> = q.iter().map(|it| it.item_hash).collect();
+        assert_eq!(hashes, vec![0x1111, 0x3333]);
+    }
+
+    #[test]
+    fn fuel_rate_native_skips_when_aliased_to_nitrous_capacity() {
+        let mut rvas = RvaTable::default();
+        assert!(!should_call_fuel_rate_native(&rvas));
+
+        rvas.fn_veh_set_fuel_rate = 0x04AA_5B50;
+        assert!(should_call_fuel_rate_native(&rvas));
+
+        rvas.raw_rvas
+            .insert("veh_override_nitrous_capacity".to_owned(), 0x04AA_5B50);
+        assert!(!should_call_fuel_rate_native(&rvas));
+
+        rvas.raw_rvas
+            .insert("veh_override_nitrous_capacity".to_owned(), 0x04AA_9990);
+        assert!(should_call_fuel_rate_native(&rvas));
+    }
+
+    #[test]
+    fn cleanup_cats_filter_protects_body_grooming_unequipped_and_modesty() {
+        let raw = [
+            0,
+            crate::wardrobe::CAT_HAIR,
+            crate::wardrobe::CAT_TSHIRTS,
+            crate::wardrobe::CAT_PANTS,
+            crate::wardrobe::CAT_SHORTS,
+            0x3817_131d, // bodyuppers (protected)
+        ];
+        let equipped = [crate::wardrobe::CAT_TSHIRTS, crate::wardrobe::CAT_PANTS];
+        // Post-equip cleanup skips grooming, unequipped cats, protected body, and keeps modesty.
+        let res = filter_cleanup_cats_with_guard(
+            &raw,
+            |c| c == 0x3817_131d,
+            true,
+            Some(&equipped),
+            true,
+            1,
+        );
+        assert_eq!(
+            res,
+            vec![crate::wardrobe::CAT_TSHIRTS, crate::wardrobe::CAT_PANTS]
+        );
+        // Custom char cleanup keeps grooming (e.g. beard/stubble swaps) while filtering unequipped.
+        let res_cc = filter_cleanup_cats_with_guard(
+            &[crate::wardrobe::CAT_BEARD, crate::wardrobe::CAT_STUBBLE, crate::wardrobe::CAT_GLOVES],
+            |_| false,
+            false,
+            Some(&[crate::wardrobe::CAT_BEARD]),
+            true,
+            0,
+        );
+        assert_eq!(res_cc, vec![crate::wardrobe::CAT_BEARD]);
+        // Preserves bra when removing it would leave female top bare under No-Nude Guard.
+        let res_bra = filter_cleanup_cats_with_guard(
+            &[crate::wardrobe::CAT_UNDERWEAR_BRA],
+            |_| false,
+            true,
+            Some(&[crate::wardrobe::CAT_UNDERWEAR_BRA, crate::wardrobe::CAT_PANTS]),
+            true,
+            1,
+        );
+        assert!(res_bra.is_empty());
+    }
+
+    #[test]
     fn flight_height_ceiling_patch_executes_cleanly_restores_and_rejects_mismatch() {
         let page = unsafe {
             VirtualAlloc(
@@ -55012,5 +55584,109 @@ mod tests {
         assert_eq!(SET_LOCKED_CALLS.load(Ordering::Relaxed), 1);
 
         MOCK_DC_PTR.store(std::ptr::null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn iron_man_flight_step_computes_cruise_boost_vertical_and_hover() {
+        let right = [1.0f32, 0.0, 0.0];
+        let fwd = [0.0f32, 1.0, 0.0];
+        let eps = 1e-4;
+
+        let (hover, moving) = compute_iron_man_flight_step(right, fwd, 0.0, 0.0, false, false, false, 1.0);
+        assert!(!moving);
+        assert_eq!(hover, [0.0, 0.0, 0.0]);
+
+        let (cruise, moving) = compute_iron_man_flight_step(right, fwd, 0.0, 1.0, false, false, false, 1.0);
+        assert!(moving);
+        assert!((cruise[1] - 28.0 / 60.0).abs() < eps);
+        assert!(cruise[0].abs() < eps && cruise[2].abs() < eps);
+
+        let (boost, moving) = compute_iron_man_flight_step(right, fwd, 0.0, 1.0, false, false, true, 1.0);
+        assert!(moving);
+        assert!((boost[1] - 72.0 / 60.0).abs() < eps);
+
+        let (climb, moving) = compute_iron_man_flight_step(right, fwd, 0.0, 0.0, true, false, false, 1.0);
+        assert!(moving);
+        assert!((climb[2] - 20.0 / 60.0).abs() < eps);
+
+        let (dive_boost, moving) = compute_iron_man_flight_step(right, fwd, 0.0, 0.0, false, true, true, 1.0);
+        assert!(moving);
+        assert!((dive_boost[2] + 40.0 / 60.0).abs() < eps);
+
+        // Diagonal movement normalizes horizontal input so strafing+forward does not exceed cruise speed.
+        let (diag, moving) = compute_iron_man_flight_step(right, fwd, 1.0, 1.0, false, false, false, 1.0);
+        assert!(moving);
+        assert!((diag[0].hypot(diag[1]) - 28.0 / 60.0).abs() < eps);
+
+        // dt_scale clamps extreme frame drops and non-finite inputs safely.
+        let (clamped, _) = compute_iron_man_flight_step(right, fwd, 0.0, 1.0, false, false, false, 99.0);
+        assert!((clamped[1] - (28.0 / 60.0) * 3.0).abs() < eps);
+        let (nan_dt, _) = compute_iron_man_flight_step(right, fwd, 0.0, 1.0, false, false, false, f32::NAN);
+        assert!((nan_dt[1] - 28.0 / 60.0).abs() < eps);
+    }
+
+    #[test]
+    fn replenish_focus_only_touches_special_routines_without_health_or_stamina() {
+        use std::sync::atomic::{AtomicPtr, AtomicU32};
+
+        static MOCK_COMP: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+        static SPECIAL_CORE_CALLS: AtomicU32 = AtomicU32::new(0);
+        static REFILL_SLOT_SEEN: AtomicU32 = AtomicU32::new(99);
+        static REFILL_CALLS: AtomicU32 = AtomicU32::new(0);
+        static SIDE_EFFECT_CALLS: AtomicU32 = AtomicU32::new(0);
+
+        extern "system" fn mock_special_cores(_ped: u64) {
+            SPECIAL_CORE_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "system" fn mock_get_special_comp(_ent_id: u32) -> u64 {
+            MOCK_COMP.load(Ordering::Relaxed) as u64
+        }
+        extern "system" fn mock_refill_bar(slot: u8) {
+            REFILL_SLOT_SEEN.store(u32::from(slot), Ordering::Relaxed);
+            REFILL_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        extern "system" fn mock_forbidden(_arg: u64) {
+            SIDE_EFFECT_CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut ped_buf = [0u8; 0x40];
+        ped_buf[0x10..0x14].copy_from_slice(&7u32.to_le_bytes());
+        let mut comp_buf = [0u8; 0x40];
+        comp_buf[0x10] = 3; // valid slot < 16
+
+        let mut rvas = RvaTable::default();
+        rvas.ped_entity_id = 0x10;
+        rvas.fn_ped_replenish_special_cores = mock_special_cores as *const () as usize as u64;
+        rvas.fn_get_ped_special_comp = mock_get_special_comp as *const () as usize as u64;
+        rvas.fn_ped_refill_special_bar = mock_refill_bar as *const () as usize as u64;
+        rvas.fn_ped_replenish_silent = mock_forbidden as *const () as usize as u64;
+        rvas.fn_ped_replenish_armor = mock_forbidden as *const () as usize as u64;
+        rvas.fn_ped_replenish_stamina = mock_forbidden as *const () as usize as u64;
+
+        SPECIAL_CORE_CALLS.store(0, Ordering::Relaxed);
+        REFILL_CALLS.store(0, Ordering::Relaxed);
+        SIDE_EFFECT_CALLS.store(0, Ordering::Relaxed);
+        MOCK_COMP.store(comp_buf.as_mut_ptr(), Ordering::Relaxed);
+
+        let ped_ptr = ped_buf.as_mut_ptr() as u64;
+        // Call the real production focus-only helper (no health/armor/stamina calls).
+        apply_ped_replenish_focus_for_ped(0, &rvas, ped_ptr);
+        assert_eq!(SPECIAL_CORE_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(REFILL_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(REFILL_SLOT_SEEN.load(Ordering::Relaxed), 3);
+        assert_eq!(SIDE_EFFECT_CALLS.load(Ordering::Relaxed), 0);
+
+        // Out-of-bounds slot (>= 16) must not invoke refill callback.
+        comp_buf[0x10] = 16;
+        REFILL_CALLS.store(0, Ordering::Relaxed);
+        apply_ped_replenish_focus_for_ped(0, &rvas, ped_ptr);
+        assert_eq!(REFILL_CALLS.load(Ordering::Relaxed), 0);
+
+        // Null special component must safely skip bar refill.
+        MOCK_COMP.store(std::ptr::null_mut(), Ordering::Relaxed);
+        REFILL_CALLS.store(0, Ordering::Relaxed);
+        apply_ped_replenish_focus_for_ped(0, &rvas, ped_ptr);
+        assert_eq!(REFILL_CALLS.load(Ordering::Relaxed), 0);
+        assert_eq!(SIDE_EFFECT_CALLS.load(Ordering::Relaxed), 0);
     }
 }

@@ -605,8 +605,12 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "NVIDIA-only DLSS 5 NeuralScreen (disables F10 FG & tweaks)" => "Yalnızca NVIDIA DLSS 5 NeuralScreen (F10 FG ve ek ayarlar kapalı)",
         "Enables DLSS 5 Neural at 2K Series X with F10 Frame Gen, Reflex 2, and extra post-processing off." => "2K Series X üzerinde F10 Frame Gen, Reflex 2 ve ek efektler kapalıyken DLSS 5 Neural açar.",
         "Stock Clean (A/B Compare)" => "Temiz Varsayılan (A/B Karşılaştır)",
+        "Stock Clean (0 M0 Gfx / A/B)" => "Stok Temiz (0 M0 Gfx / A/B)",
+        "STOCK (0 M0 GFX)" => "STOK (0 M0 GFX)",
         "Restores stock priorities and disables M0 Engine switches" => "Varsayılan önceliklere döner ve M0 Motor anahtarlarını kapatır",
+        "Zero M0 graphics tweaks — keeps [F4] Trainer & [Insert] Menu" => "0 M0 grafik müdahalesi — [F4] Trainer ve [Insert] Menü aktif kalır",
         "Clean baseline for comparing performance before and after tuning." => "Ayar öncesi ve sonrası performans karşılaştırması için temiz taban.",
+        "Restores stock priorities and disables all M0 graphics/env/INI overrides." => "Varsayılan önceliklere döner ve tüm M0 grafik/env/INI geçersiz kılmalarını kapatır.",
         "F10 Picture Sync" => "F10 Görüntü Eşitleme",
         "Optional F10 settings.ini sync on Apply" => "Uygularken isteğe bağlı F10 settings.ini eşitlemesi",
         "Leave on Keep Current F10 to manage picture settings yourself in F10." => "Görüntüyü F10'dan kendin yönetmek için Mevcut F10'u Koru'da bırak.",
@@ -2000,6 +2004,78 @@ fn tr_exact_turkish(s: &str) -> Option<&'static str> {
         "ENTER / CLICK = APPLY INK" => "ENTER / TIKLA = DÖVME UYGULA",
         "ENTER/→ = NEXT VARIANT  •  ← = REMOVE SLOT" => "ENTER/→ = SONRAKİ RENK  •  ← = PARÇAYI ÇIKAR",
         "← = REMOVE TATTOO SLOT" => "← = DÖVMEYİ SİL",
+        // v3.1.0 Weapon Loadouts, Silencers, Nitrous, Quick Shortcuts & Max Performance
+        "Weapon Loadouts" => "Silah Setleri",
+        "KITS" => "SETLER",
+        "One press swaps what you carry for a full set of 6 weapons" => "Tek tuşla 6 silahlık tam seti kuşanır",
+        "8 ready-made kits (one silenced) + 3 loadouts you build yourself." => "8 hazır set (biri susturuculu) + 3 özel set.",
+        "READY-MADE KITS" => "HAZIR SETLER",
+        "MY LOADOUTS" => "BENİM SETLERİM",
+        "EDIT MY LOADOUT" => "SETİMİ DÜZENLE",
+        "Editing" => "Düzenlenen",
+        "Empty" => "Boş",
+        "Empty This Loadout" => "Bu Seti Boşalt",
+        "Sets all 6 places of the loadout you're editing to Empty" => "Düzenlenen setin 6 yuvasını da Boş yapar",
+        "Equip My Loadout 1" => "Özel Set 1'i Kuşan",
+        "Equip My Loadout 2" => "Özel Set 2'yi Kuşan",
+        "Equip My Loadout 3" => "Özel Set 3'ü Kuşan",
+        "Removes what you carry, then gives these 6 weapons + full ammo" => "Üzerindekileri siler ve bu 6 silahı tam mermiyle verir",
+        "Removes what you carry, then gives this loadout + full ammo" => "Üzerindekileri siler ve bu seti tam mermiyle verir",
+        "Left / Right picks which of your 3 loadouts the rows below change" => "Sol / Sağ ile aşağıdaki satırların düzenleyeceği seti seç",
+        "Left / Right to pick a weapon (only ones that fit this place)" => "Sol / Sağ ile bu yuvaya uyan silahı seç",
+        "Every change saves right away to MyLoadouts.ini." => "Her değişiklik anında MyLoadouts.ini dosyasına kaydedilir.",
+        "You carry 2 long guns, 2 handguns, 1 melee and 1 throwable." => "2 uzun namlulu, 2 tabanca, 1 yakın dövüş ve 1 fırlatmalı taşırsın.",
+        "SILENCERS" => "SUSTURUCULAR",
+        "Silencers On" => "Susturucuları Tak",
+        "Silencers Off" => "Susturucuları Çıkar",
+        "Keep Silencers On" => "Susturucuları Açık Tut",
+        "Fits each gun you carry with its own silencer (guns that take one)" => "Taşıdığın uyumlu her silaha kendi susturucusunu takar",
+        "Takes the silencers off the guns you carry" => "Taşıdığın silahlardan susturucuları çıkarır",
+        "On: re-fits silencers every 2 seconds" => "Açık: her 2 saniyede bir susturucuları yeniden takar",
+        "For when a silencer drops off after switching or picking up guns." => "Silah değiştirince veya yerden alınca düşen susturucular için.",
+        "Fill Nitrous" => "Nitroyu Doldur",
+        "Infinite Nitrous" => "Sınırsız Nitro",
+        "Gives the car you're in nitrous if it has none, then fills it" => "Aracında nitro yoksa takar, ardından tamamen doldurur",
+        "On: tops up nitrous every second while you drive" => "Açık: sürerken her saniye nitroyu doldurur",
+        "Any car you get into gets nitrous too." => "Bindiğin her araç nitro alır.",
+        "Max Performance: Race Grip" => "Maks Performans: Yarış Tutuşu",
+        "Max Performance: Random Neon" => "Maks Performans: Rastgele Neon",
+        "On: Max Performance also sets 1.35x grip" => "Açık: Maks Performans ayrıca 1.35x yol tutuşu ayarlar",
+        "Off: the car keeps its own grip. Takes effect on the next Max Performance press." => "Kapalı: araç kendi tutuşunu korur. Sonraki Maks Performans basışında geçerli olur.",
+        "On: Max Performance also turns on neon in a random colour" => "Açık: Maks Performans ayrıca rastgele renkte neon açar",
+        "Off: no neon change." => "Kapalı: neon değişmez.",
+        "Best engine, brakes, transmission & turbo, nitrous, repair (+ grip & neon if on below)" => "En iyi motor, fren, şanzıman, turbo, nitro ve tamir (+ aşağıdakiler açıksa tutuş & neon)",
+        "Quick Shortcuts" => "Hızlı Kısayollar",
+        "One press runs one action, no menu needed" => "Menü açmadan tek tuşla işlem çalıştırır",
+        "Change them in M0ModMenu\\trainer\\QuickShortcuts.ini (works within 2 s, even in game)." => "M0ModMenu\\trainer\\QuickShortcuts.ini içinden değiştir (oyunda 2 sn içinde aktif olur).",
+        // Round 10: Infinite Focus & Iron Man (Swapped)
+        "Play Custom Character Packs (Arthur Morgan + Furverts Fursuits + Iron Man + characters\\ packs!)" => "Özel Karakter Paketleri (Arthur Morgan + Furverts Kostümleri + Iron Man + characters\\ paketleri!)",
+        "Special ability & focus bar stay locked at 100%" => "Özel yetenek ve odak çubuğu %100'de sabit kalır",
+        "Refills focus cores & bar every 4 ticks with zero health, armor, or RPG stat side effects." => "Can, zırh veya RPG istatistiklerine dokunmadan her 4 tickte odak çekirdeklerini doldurur.",
+        "Infinite Focus" => "Sınırsız Odak",
+        "IRON MAN" => "IRON MAN",
+        "Iron Man Mode (Flight + Repulsors)" => "Iron Man Modu (Uçuş + İtici Işın)",
+        "Impact shield + F11 / LB+RB flight + MMB / R3 repulsor blast" => "Çarpışma kalkanı + F11 / LB+RB uçuş + Orta Tık / R3 itici ışın",
+        "100% original pure-Rust M0 suit mode inspired by armored flight concepts." => "Zırhlı uçuş konseptlerinden esinlenen %100 özgün saf-Rust M0 zırh modu.",
+        "Suit Up: Iron Man (Red & Gold)" => "Zırhı Giy: Iron Man (Kırmızı & Altın)",
+        "Equips Mark Red & Gold suit (or Rescue Suit on Lucia) + enables Iron Man Mode" => "Mark Kırmızı & Altın zırhı (Lucia'da Rescue Zırhı) giyer ve Iron Man Modunu açar",
+        "Suit Up: Iron Man (Stealth Tact)" => "Zırhı Giy: Iron Man (Gizli Taktik)",
+        "Equips Stealth Tactical suit (or Rescue Suit on Lucia) + enables Iron Man Mode" => "Gizli Taktik zırhı (Lucia'da Rescue Zırhı) giyer ve Iron Man Modunu açar",
+        "Verified GTA VI 1.0.2.1 wardrobe items with cutscene mask protection ON." => "Ara sahne maske koruması AÇIK olan doğrulanmış GTA VI 1.0.2.1 gardırop öğeleri.",
+        "Iron Man Flight (F11 / LB+RB)" => "Iron Man Uçuşu (F11 / LB+RB)",
+        "Hover in mid-air; WASD/Stick move, Space/X up, Ctrl/B down, Shift/RT/L3 boost" => "Havada asılı kal; WASD/Çubuk hareket, Space/X yukarı, Ctrl/B aşağı, Shift/RT/L3 hızlanma",
+        "Plain F11 avoids larp/VISE/M0's reserved Ctrl+F11 & F8 keys." => "Yalın F11, larp/VISE/M0'ın ayrılmış Ctrl+F11 ve F8 tuşlarıyla çakışmaz.",
+        "Fire Repulsor Blast" => "İtici Işın Ateşle",
+        "Fires a camera-aimed repulsor blast with radial knockback" => "Kamera yönünde dairesel geri itmeli itici ışın ateşler",
+        "While flying you can also tap Middle Mouse or R3 to fire." => "Uçarken ateşlemek için Orta Tık veya R3'e de basabilirsiniz.",
+        "VIronMan.asi (VISE Plugin)" => "VIronMan.asi (VISE Eklentisi)",
+        "DETECTED" => "ALGILANDI",
+        "NOT FOUND" => "BULUNAMADI",
+        "Optional closed-source plugin by ApolloVulpez (not bundled by M0)" => "ApolloVulpez tarafından yapılan isteğe bağlı eklenti (M0 içinde gelmez)",
+        "Info only: github.com/ApolloVulpez/VIronMan — M0's built-in mode is 100% original Rust." => "Yalnız bilgi: github.com/ApolloVulpez/VIronMan — M0 dahili modu %100 özgün Rust'tır.",
+        // Round 11: Leila-inspired Mod Compatibility Scanner
+        "Installed Mods Health" => "Kurulu Mod Sağlığı",
+        "Read-only conflict & dependency scan across mods/ and plugins/" => "mods/ ve plugins/ üzerinde salt okunur çakışma ve bağımlılık taraması",
         _ => return None,
     })
 }
@@ -2222,6 +2298,10 @@ mod tests {
         assert_eq!(uppercase(Language::Turkish, "Hızlı İşlemler"), "HIZLI İŞLEMLER");
         assert_eq!(tr(Language::Turkish, "NVIDIA Reflex Mode"), "NVIDIA Reflex Modu");
         assert_eq!(tr(Language::Turkish, "Reflex 1 (Low Latency)"), "Reflex 1 (Düşük Gecikme)");
+        assert_eq!(submenu_title(SubmenuId::TrainerWeaponLoadouts, Language::Turkish), "SİLAH SETLERİ");
+        assert_eq!(tr(Language::Turkish, "Fill Nitrous"), "Nitroyu Doldur");
+        assert_eq!(tr(Language::Turkish, "Silencers On"), "Susturucuları Tak");
+        assert_eq!(tr(Language::Turkish, "Quick Shortcuts"), "Hızlı Kısayollar");
     }
 
     #[test]
@@ -2272,5 +2352,9 @@ mod tests {
         );
         assert_eq!(tr(Language::Chinese, "NVIDIA Reflex Mode"), "NVIDIA Reflex 模式");
         assert_eq!(tr(Language::Chinese, "REFLEX 2 < 70 FPS"), "Reflex 2 低于 70 FPS");
+        assert_eq!(submenu_title(SubmenuId::TrainerWeaponLoadouts, Language::Chinese), "武器套装");
+        assert_eq!(tr(Language::Chinese, "Fill Nitrous"), "加满氮气加速");
+        assert_eq!(tr(Language::Chinese, "Silencers On"), "安装消音器");
+        assert_eq!(tr(Language::Chinese, "Quick Shortcuts"), "快捷热键");
     }
 }

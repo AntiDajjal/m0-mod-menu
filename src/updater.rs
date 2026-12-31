@@ -1318,6 +1318,8 @@ mod winhttp_io {
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -1355,6 +1357,12 @@ mod winhttp_io {
             lpsz_headers: *const u16,
             dw_headers_length: u32,
             dw_modifiers: u32,
+        ) -> i32;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *const c_void,
+            dw_buffer_length: u32,
         ) -> i32;
         fn WinHttpSendRequest(
             h_request: HInternet,
@@ -1447,6 +1455,16 @@ mod winhttp_io {
         });
         if req.0.is_null() {
             return Err("WinHttpOpenRequest failed".into());
+        }
+        // Explicitly disallow HTTPS -> HTTP downgrade redirects even if process defaults change.
+        let redir_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        unsafe {
+            let _ = WinHttpSetOption(
+                req.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&redir_policy as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
 
         if accept_github_json {

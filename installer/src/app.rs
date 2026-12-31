@@ -128,9 +128,34 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         );
         st.uni_paths.larp = Some(PathBuf::from(r"D:\GTA VI\Larp"));
         st.uni_paths.vodka = Some(PathBuf::from(r"D:\GTA VI\Vodka"));
+        st.uni_paths.tequila = Some(PathBuf::from(r"D:\GTA VI\Tequila"));
         st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
         st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
-        st.uni_installed = [true, true, false, false];
+        st.uni_installed = [true, true, false, false, true, false, false, false];
+        st.uni_features = universal_ops::inspect_features_hub(
+            RuntimeTarget::Larp,
+            st.uni_paths.larp.as_deref(),
+            &nv_hw,
+        );
+        if let Some(idx) = RuntimeTarget::Bogdy.port_index() {
+            st.port_updates[idx] = universal_ops::PortUpdateState::UpdateAvailable {
+                local: Some("v3.1.1".into()),
+                latest: "v3.4.1".into(),
+                download_url: "https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-amd.exe".into(),
+                html_url: "https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases".into(),
+                asset_name: "victory-amd.exe".into(),
+                asset_size: 46_000_000,
+                sha256sums_url: None,
+                notes_line: "VIctory Bogdy v3.4.1 Deluxe".into(),
+            };
+        }
+        if let Some(idx) = RuntimeTarget::Tequila.port_index() {
+            st.port_updates[idx] = universal_ops::PortUpdateState::UpToDate {
+                local: Some("v1.0.1-rc2".into()),
+                latest: "v1.0.0".into(),
+                html_url: "https://github.com/recompdev/tequila/releases".into(),
+            };
+        }
         st.already_installed = true;
         st.dlss5_ready = true;
         st.is_elevated = false;
@@ -167,7 +192,19 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         bogdy_st.uni_paths.vodka = Some(PathBuf::from(r"D:\GTA VI\Vodka"));
         bogdy_st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
         bogdy_st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
-        bogdy_st.uni_installed = [true, true, true, false];
+        bogdy_st.uni_installed = [true, true, true, false, false, false, false, false];
+        if let Some(idx) = RuntimeTarget::Bogdy.port_index() {
+            bogdy_st.port_updates[idx] = universal_ops::PortUpdateState::UpdateAvailable {
+                local: Some("v3.1.1".into()),
+                latest: "v3.4.1".into(),
+                download_url: "https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-amd.exe".into(),
+                html_url: "https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases".into(),
+                asset_name: "victory-amd.exe".into(),
+                asset_size: 46_000_000,
+                sha256sums_url: None,
+                notes_line: "VIctory Bogdy v3.4.1 Deluxe".into(),
+            };
+        }
         bogdy_st.already_installed = true;
         bogdy_st.is_elevated = false;
         bogdy_st.admin_banner_reason = Some(
@@ -201,6 +238,35 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
             ui_render::write_canvas_png(&out_dir.join(file), &renderer.pixels, renderer.w, renderer.h)
                 .map_err(|e| format!("write {file}: {e}"))?;
         }
+
+        // Uninstalled upstream port (VIctory Suspect) showing 1-click ⬇ Download button
+        st.language = m0_mod_menu::config::Language::English;
+        st.uni_cfg.language = m0_mod_menu::config::Language::English;
+        st.uni_paths.suspect = None;
+        st.uni_runtime = RuntimeTarget::Suspect;
+        st.uni_tab = UniversalTab::Home;
+        st.uni_scroll_y = 0;
+        if let Some(idx) = RuntimeTarget::Suspect.port_index() {
+            st.port_updates[idx] = universal_ops::PortUpdateState::UpdateAvailable {
+                local: None,
+                latest: "v3.2.2".into(),
+                download_url: "https://github.com/recompdev/suspect/releases/download/v3.2.2/Suspect-Native-v3.2.2.zip".into(),
+                html_url: "https://github.com/recompdev/suspect/releases".into(),
+                asset_name: "Suspect-Native-v3.2.2.zip".into(),
+                asset_size: 48_000_000,
+                sha256sums_url: None,
+                notes_line: "VIctory Suspect v3.2.2".into(),
+            };
+        }
+        st.sync_universal_runtime_status();
+        renderer.render(&mut st, true);
+        ui_render::write_canvas_png(
+            &out_dir.join("universal_09_suspect_download.png"),
+            &renderer.pixels,
+            renderer.w,
+            renderer.h,
+        )
+        .map_err(|e| format!("write universal_09_suspect_download.png: {e}"))?;
         return Ok(());
     }
 
@@ -1319,6 +1385,155 @@ pub fn run_app(edition: ui_state::AppEdition) {
     );
 }
 
+const LAUNCH_DEBOUNCE_MS: u64 = 5_000;
+
+/// Single-flight debounce guard preventing accidental double-clicks on PLAY from spawning two
+/// separate GTA VI / `Americas` instances while the first process is still initializing.
+fn check_launch_single_flight(
+    last_launch: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Result<(), u64> {
+    if let Some(prev) = last_launch {
+        let elapsed_ms = now.saturating_duration_since(prev).as_millis() as u64;
+        if elapsed_ms < LAUNCH_DEBOUNCE_MS {
+            return Err(LAUNCH_DEBOUNCE_MS - elapsed_ms);
+        }
+    }
+    Ok(())
+}
+
+/// Cross-port single-instance guard: returns `true` if ANY GTA VI PC port host (`larp.exe`,
+/// `vodka.exe`, `victory-amd.exe`, `tequila.exe`, `suspect-*.exe`, `Mandy.exe`, `leila.exe`,
+/// or `game_scarlett_master.exe`) is already running.
+fn is_any_game_port_running() -> bool {
+    ops::is_larp_running()
+        || ops::is_vodka_running()
+        || ops::is_bogdy_running()
+        || ops::is_tequila_running()
+        || ops::is_suspect_running()
+        || ops::is_mandy_running()
+        || ops::is_leila_running()
+}
+
+/// Maps `HitId::UniQuickLaunch(mode)` popover entries (`0 = Series X`, `1 = Series S`) onto
+/// `LauncherState::uni_dock_target` (`0 = Series S`, `1 = Series X`, `2 = PS5 Pro`).
+#[inline]
+const fn map_quick_launch_dock_target(mode: u8) -> u8 {
+    match mode {
+        0 => 1, // Series X • Full Pipeline
+        1 => 0, // Series S • Max FPS
+        _ => 1,
+    }
+}
+
+/// Normalizes a newly downloaded or browsed port directory for `rt`, falling back to `raw`.
+fn normalize_port_dir_for_runtime(rt: universal_ops::RuntimeTarget, raw: &Path) -> PathBuf {
+    match rt {
+        universal_ops::RuntimeTarget::Larp => ops::normalize_larp_dir(raw),
+        universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(raw),
+        universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(raw),
+        universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(raw),
+        universal_ops::RuntimeTarget::Tequila => ops::normalize_tequila_dir(raw),
+        universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(raw),
+        universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(raw),
+        universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(raw),
+        universal_ops::RuntimeTarget::TrainerOnly => Some(raw.to_path_buf()),
+    }
+    .unwrap_or_else(|| raw.to_path_buf())
+}
+
+/// Returns `true` when switching to `rt` should automatically trigger a background upstream check.
+#[inline]
+fn should_auto_check_port_on_select(
+    rt: universal_ops::RuntimeTarget,
+    state: &universal_ops::PortUpdateState,
+) -> bool {
+    matches!(state, universal_ops::PortUpdateState::Idle)
+        && universal_ops::port_upstream_repo(rt).host_kind != universal_ops::RepoHostKind::None
+}
+
+/// Resolves the official release page URL to open in the browser when a host rate-limits downloads (HTTP 429).
+fn resolve_rate_limit_fallback_url(rt: universal_ops::RuntimeTarget, html_url: &str) -> String {
+    let trimmed = html_url.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_owned()
+    } else {
+        universal_ops::port_upstream_repo(rt).html_url.to_owned()
+    }
+}
+
+/// Ensures M0 Mod Menu (embedded DLL + trainer DB) is installed and up to date in `dir` before
+/// launching `rt`. Returns `Ok(true)` if M0 was freshly installed or refreshed, `Ok(false)` if
+/// already current (zero wasted disk writes on normal Play). Preserves `StockClean` (0 M0 Gfx).
+fn ensure_active_port_m0_installed_for_play(
+    st: &mut ui_state::LauncherState,
+    rt: universal_ops::RuntimeTarget,
+    dir: &Path,
+) -> Result<bool, String> {
+    if rt == universal_ops::RuntimeTarget::TrainerOnly {
+        return Ok(false);
+    }
+    if !universal_ops::port_m0_needs_install_or_refresh(rt, dir) {
+        return Ok(false);
+    }
+    let hw = st.hw.clone();
+    let mut hk = st.current_hotkeys();
+    if rt != universal_ops::RuntimeTarget::Lmb {
+        hk.mod_menu_only = false;
+    }
+    let stock_clean = st.uni_stock_zero_intervention
+        || ui_state::LauncherState::is_stock_zero_intervention(&st.uni_cfg);
+    // Under StockClean (0 M0 Gfx) or Custom, pass KeepCurrent to `install_m0_lmb` so auto-install
+    // ONLY stages M0ModMenu.dll + trainer DB and performs ZERO edits to `lmb.toml`!
+    let lmb_preset = if stock_clean || st.uni_preset == universal_ops::Top5Preset::Custom {
+        ops::PresetChoice::KeepCurrent
+    } else {
+        st.uni_preset.to_preset_choice()
+    };
+    let res = match rt {
+        universal_ops::RuntimeTarget::Larp => ops::install_m0(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Vodka => ops::install_m0_vodka(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Bogdy => ops::install_m0_bogdy(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Lmb => ops::install_m0_lmb(dir, &hw, hk, lmb_preset),
+        universal_ops::RuntimeTarget::Tequila => ops::install_m0_tequila(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(dir, &hw, hk),
+        universal_ops::RuntimeTarget::TrainerOnly => return Ok(false),
+    };
+    match res {
+        Ok(lines) => {
+            for l in lines {
+                if l.starts_with("WARN:") {
+                    st.push_log(ui_state::LogSeverity::Warn, l);
+                } else {
+                    st.push_log(ui_state::LogSeverity::Success, l);
+                }
+            }
+            st.sync_universal_runtime_status();
+            st.push_log(
+                ui_state::LogSeverity::Success,
+                format!("Auto-installed/updated M0 for {} before launch.", rt.short_label()),
+            );
+            Ok(true)
+        }
+        Err(e) => {
+            let low = e.to_ascii_lowercase();
+            if !st.is_elevated
+                && (low.contains("access is denied")
+                    || low.contains("permission denied")
+                    || low.contains("os error 5"))
+            {
+                st.admin_banner_reason = Some(format!(
+                    "Administrator rights required to install M0 into {} ({e}).",
+                    dir.display()
+                ));
+            }
+            Err(e)
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_gui {
     use super::*;
@@ -1378,6 +1593,11 @@ mod win_gui {
     const WM_APP_DLSS5_DONE: u32 = WM_APP + 3;
     const WM_APP_SELF_UPDATE_DONE: u32 = WM_APP + 4;
     const WM_APP_BOGDY_NVPROFILE_DONE: u32 = WM_APP + 5;
+    const WM_APP_PORT_UPDATE_CHECK_DONE: u32 = WM_APP + 6;
+    const WM_APP_PORT_UPDATE_PROGRESS: u32 = WM_APP + 7;
+    const WM_APP_PORT_UPDATE_INSTALL_DONE: u32 = WM_APP + 8;
+    const WM_APP_FEATURE_PROGRESS: u32 = WM_APP + 9;
+    const WM_APP_FEATURE_DONE: u32 = WM_APP + 10;
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const SCAN_TIMER_ID: usize = 2;
@@ -1397,6 +1617,400 @@ mod win_gui {
         OnceLock::new();
     static BOGDY_NVPROFILE_RESULT: OnceLock<Mutex<Option<ops::BogdyNvProfileOutcome>>> =
         OnceLock::new();
+    #[derive(Clone, Default)]
+    struct PortInstallProgressMsg {
+        rt: Option<universal_ops::RuntimeTarget>,
+        asset_name: Option<String>,
+        done: u64,
+        total: u64,
+        stage: String,
+    }
+
+    struct PortInstallOutcome {
+        rt: universal_ops::RuntimeTarget,
+        target_dir: PathBuf,
+        is_fresh_install: bool,
+        latest: String,
+        html_url: String,
+        checked_fallback: Option<universal_ops::PortUpdateState>,
+        res: Result<Vec<String>, String>,
+    }
+
+    static PORT_CHECK_RESULTS: OnceLock<
+        Mutex<Vec<(universal_ops::RuntimeTarget, universal_ops::PortUpdateState)>>,
+    > = OnceLock::new();
+    static PORT_INSTALL_PROGRESS: OnceLock<Mutex<PortInstallProgressMsg>> = OnceLock::new();
+    static PORT_INSTALL_RESULT: OnceLock<Mutex<Option<PortInstallOutcome>>> = OnceLock::new();
+    static FEATURE_PROGRESS: OnceLock<Mutex<(Option<universal_ops::FeatureId>, Dlss5ProgressMsg)>> =
+        OnceLock::new();
+    static FEATURE_RESULT: OnceLock<
+        Mutex<Option<(universal_ops::FeatureId, Result<Vec<String>, String>)>>,
+    > = OnceLock::new();
+    fn port_check_results_lock() -> &'static Mutex<Vec<(universal_ops::RuntimeTarget, universal_ops::PortUpdateState)>> {
+        PORT_CHECK_RESULTS.get_or_init(|| Mutex::new(Vec::new()))
+    }
+    fn port_install_progress_lock() -> &'static Mutex<PortInstallProgressMsg> {
+        PORT_INSTALL_PROGRESS.get_or_init(|| Mutex::new(PortInstallProgressMsg::default()))
+    }
+    fn port_install_result_lock() -> &'static Mutex<Option<PortInstallOutcome>> {
+        PORT_INSTALL_RESULT.get_or_init(|| Mutex::new(None))
+    }
+    fn feature_progress_lock() -> &'static Mutex<(Option<universal_ops::FeatureId>, Dlss5ProgressMsg)> {
+        FEATURE_PROGRESS.get_or_init(|| Mutex::new((None, Dlss5ProgressMsg::default())))
+    }
+    fn feature_result_lock() -> &'static Mutex<Option<(universal_ops::FeatureId, Result<Vec<String>, String>)>> {
+        FEATURE_RESULT.get_or_init(|| Mutex::new(None))
+    }
+
+    fn trigger_port_upstream_checks(hwnd: HWND, only_target: Option<universal_ops::RuntimeTarget>) {
+        let targets: Vec<(universal_ops::RuntimeTarget, Option<PathBuf>)> = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            let mut out = Vec::new();
+            for rt in universal_ops::RuntimeTarget::ALL {
+                let Some(idx) = rt.port_index() else {
+                    continue;
+                };
+                if only_target.is_some_and(|only| only != rt) {
+                    continue;
+                }
+                if matches!(
+                    st.port_updates[idx],
+                    universal_ops::PortUpdateState::Checking
+                        | universal_ops::PortUpdateState::Downloading { .. }
+                ) {
+                    continue;
+                }
+                let dir = st.uni_paths.get(rt).map(PathBuf::from);
+                let is_active_upstream = rt == st.uni_runtime
+                    && universal_ops::port_upstream_repo(rt).host_kind
+                        != universal_ops::RepoHostKind::None;
+                if only_target.is_none() && dir.is_none() && !is_active_upstream {
+                    continue;
+                }
+                st.port_updates[idx] = universal_ops::PortUpdateState::Checking;
+                out.push((rt, dir));
+            }
+            out
+        })
+        .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        request_repaint(hwnd);
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            for (rt, dir) in targets {
+                let state = universal_ops::check_port_upstream_update(rt, dir.as_deref());
+                if let Ok(mut g) = port_check_results_lock().lock() {
+                    g.push((rt, state));
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_PORT_UPDATE_CHECK_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        });
+    }
+
+    fn start_port_upstream_update_download(
+        hwnd: HWND,
+        target_override: Option<universal_ops::RuntimeTarget>,
+    ) {
+        enum PortDownloadSeed {
+            Ready {
+                latest: String,
+                asset_name: String,
+                download_url: String,
+                sha256sums_url: Option<String>,
+                html_url: String,
+            },
+            CheckFirst,
+        }
+
+        let job = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            if st.uni_feature_busy.is_some() || st.download.active {
+                st.push_log(LogSeverity::Warn, "Another download/update action is already running.");
+                return None;
+            }
+            let rt = target_override.unwrap_or(st.uni_runtime);
+            let idx = rt.port_index()?;
+            let repo = universal_ops::port_upstream_repo(rt);
+            if repo.host_kind == universal_ops::RepoHostKind::None {
+                return None;
+            }
+            let existing_dir = st.uni_paths.get(rt).map(PathBuf::from);
+            let is_fresh_install = existing_dir.is_none();
+            let target_dir = existing_dir
+                .unwrap_or_else(|| universal_ops::default_port_install_dir(rt, &st.uni_paths));
+
+            let (seed, initial_asset, initial_size, initial_stage, busy_label) =
+                match &st.port_updates[idx] {
+                    universal_ops::PortUpdateState::UpdateAvailable {
+                        latest,
+                        asset_name,
+                        download_url,
+                        sha256sums_url,
+                        asset_size,
+                        html_url,
+                        ..
+                    } => (
+                        PortDownloadSeed::Ready {
+                            latest: latest.clone(),
+                            asset_name: asset_name.clone(),
+                            download_url: download_url.clone(),
+                            sha256sums_url: sha256sums_url.clone(),
+                            html_url: html_url.clone(),
+                        },
+                        asset_name.clone(),
+                        *asset_size,
+                        "Connecting".to_owned(),
+                        format!("{} {latest}", rt.short_label()),
+                    ),
+                    universal_ops::PortUpdateState::Downloading { .. }
+                    | universal_ops::PortUpdateState::Checking => return None,
+                    _ if is_fresh_install => (
+                        PortDownloadSeed::CheckFirst,
+                        format!("{} latest", rt.short_label()),
+                        0,
+                        "Checking release".to_owned(),
+                        format!("{} latest", rt.short_label()),
+                    ),
+                    _ => return None,
+                };
+
+            st.port_updates[idx] = universal_ops::PortUpdateState::Downloading {
+                asset_name: initial_asset.clone(),
+                done_bytes: 0,
+                total_bytes: initial_size,
+                stage: initial_stage.clone(),
+            };
+            st.uni_feature_busy = Some((
+                None,
+                busy_label,
+                0,
+                initial_size,
+                initial_stage,
+            ));
+            if is_fresh_install {
+                st.push_log(
+                    LogSeverity::Info,
+                    format!(
+                        "Downloading fresh {} release into {}...",
+                        rt.short_label(),
+                        target_dir.display()
+                    ),
+                );
+            } else if let PortDownloadSeed::Ready {
+                ref latest,
+                ref asset_name,
+                ..
+            } = seed
+            {
+                st.push_log(
+                    LogSeverity::Info,
+                    format!("Downloading {} update {latest} ({asset_name})...", rt.short_label()),
+                );
+            }
+            Some((rt, target_dir, is_fresh_install, seed))
+        })
+        .flatten();
+        let Some((rt, target_dir, is_fresh_install, seed)) = job else {
+            return;
+        };
+        request_repaint(hwnd);
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let post_progress = |asset_override: Option<String>, done: u64, total: u64, stage: &str| {
+                if let Ok(mut p) = port_install_progress_lock().lock() {
+                    p.rt = Some(rt);
+                    if asset_override.is_some() {
+                        p.asset_name = asset_override;
+                    }
+                    p.done = done;
+                    p.total = total;
+                    p.stage = stage.to_owned();
+                }
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_PORT_UPDATE_PROGRESS,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            };
+
+            let resolved = match seed {
+                PortDownloadSeed::Ready {
+                    latest,
+                    asset_name,
+                    download_url,
+                    sha256sums_url,
+                    html_url,
+                } => Ok((latest, asset_name, download_url, sha256sums_url, html_url)),
+                PortDownloadSeed::CheckFirst => {
+                    post_progress(None, 0, 0, "Checking latest release");
+                    match universal_ops::check_port_upstream_update(rt, None) {
+                        universal_ops::PortUpdateState::UpdateAvailable {
+                            latest,
+                            asset_name,
+                            download_url,
+                            sha256sums_url,
+                            asset_size,
+                            html_url,
+                            ..
+                        } => {
+                            post_progress(Some(asset_name.clone()), 0, asset_size, "Connecting");
+                            Ok((latest, asset_name, download_url, sha256sums_url, html_url))
+                        }
+                        other => Err(other),
+                    }
+                }
+            };
+
+            let outcome = match resolved {
+                Ok((latest, asset_name, download_url, sha256sums_url, html_url)) => {
+                    let mut last_post = Instant::now() - Duration::from_secs(1);
+                    let res = universal_ops::download_and_stage_port_update(
+                        rt,
+                        &target_dir,
+                        &latest,
+                        &asset_name,
+                        &download_url,
+                        sha256sums_url.as_deref(),
+                        |done, total, stage| {
+                            if stage != "Downloading"
+                                || last_post.elapsed() >= Duration::from_millis(80)
+                            {
+                                last_post = Instant::now();
+                                post_progress(None, done, total, stage);
+                            }
+                        },
+                    );
+                    PortInstallOutcome {
+                        rt,
+                        target_dir,
+                        is_fresh_install,
+                        latest,
+                        html_url,
+                        checked_fallback: None,
+                        res,
+                    }
+                }
+                Err(checked_state) => {
+                    let fallback_url = checked_state
+                        .html_url()
+                        .unwrap_or_else(|| universal_ops::port_upstream_repo(rt).html_url)
+                        .to_owned();
+                    let err_msg = match &checked_state {
+                        universal_ops::PortUpdateState::Error(e) => e.clone(),
+                        universal_ops::PortUpdateState::NoAssetRelease { latest, .. } => format!(
+                            "{} release {latest} has no direct Windows zip/exe asset — open Repo to download manually.",
+                            rt.short_label()
+                        ),
+                        universal_ops::PortUpdateState::NoUpstream { note } => note.clone(),
+                        _ => format!(
+                            "Could not find a downloadable release asset for {}.",
+                            rt.short_label()
+                        ),
+                    };
+                    PortInstallOutcome {
+                        rt,
+                        target_dir,
+                        is_fresh_install,
+                        latest: String::new(),
+                        html_url: fallback_url,
+                        checked_fallback: Some(checked_state),
+                        res: Err(err_msg),
+                    }
+                }
+            };
+
+            if let Ok(mut g) = port_install_result_lock().lock() {
+                *g = Some(outcome);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_PORT_UPDATE_INSTALL_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn start_feature_install(hwnd: HWND, id: universal_ops::FeatureId) {
+        let job = with_app(|ctx| {
+            let mut st = ctx.ui.borrow_mut();
+            if st.uni_feature_busy.is_some() || st.download.active {
+                st.push_log(LogSeverity::Warn, "Another download/runtime action is already running.");
+                return None;
+            }
+            let rt = st.uni_runtime;
+            let dir = st.uni_paths.get(rt).map(PathBuf::from);
+            let hw = st.hw.clone();
+            st.uni_feature_busy = Some((
+                Some(id),
+                format!("{id:?}"),
+                0,
+                0,
+                "Starting".into(),
+            ));
+            Some((rt, dir, hw))
+        })
+        .flatten();
+        let Some((rt, dir, hw)) = job else {
+            request_repaint(hwnd);
+            return;
+        };
+        request_repaint(hwnd);
+        let hwnd_raw = hwnd.0 as usize;
+        std::thread::spawn(move || {
+            let mut last_post = Instant::now() - Duration::from_secs(1);
+            let res = universal_ops::install_feature_action(
+                id,
+                rt,
+                dir.as_deref(),
+                &hw,
+                |done, total, stage| {
+                    if stage != "Downloading" || last_post.elapsed() >= Duration::from_millis(80) {
+                        last_post = Instant::now();
+                        if let Ok(mut p) = feature_progress_lock().lock() {
+                            p.0 = Some(id);
+                            p.1.done = done;
+                            p.1.total = total;
+                            p.1.stage = stage.to_owned();
+                        }
+                        unsafe {
+                            let _ = PostMessageW(
+                                Some(HWND(hwnd_raw as *mut c_void)),
+                                WM_APP_FEATURE_PROGRESS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                },
+            );
+            if let Ok(mut g) = feature_result_lock().lock() {
+                *g = Some((id, res));
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd_raw as *mut c_void)),
+                    WM_APP_FEATURE_DONE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
     fn dlss5_progress_lock() -> &'static Mutex<Dlss5ProgressMsg> {
         DLSS5_PROGRESS.get_or_init(|| Mutex::new(Dlss5ProgressMsg::default()))
     }
@@ -2385,6 +2999,18 @@ mod win_gui {
             return None;
         };
 
+        // Never overwrite port files, settings.ini, options.ini, lmb.toml, or ENV_AMD.ps1 when
+        // Stock (0 M0 Gfx Intervention) is active — only persist M0Config.ini cleanly.
+        if st.uni_stock_zero_intervention
+            || LauncherState::is_stock_zero_intervention(&st.uni_cfg)
+        {
+            if rt == RuntimeTarget::Lmb {
+                st.uni_cfg.mod_menu_only = true;
+            }
+            let _ = universal_ops::save_universal_config(rt, Some(&dir), &st.uni_cfg);
+            return Some("Stock (0 M0 Gfx) — zero launcher/INI/env overrides applied".into());
+        }
+
         // Ensure M0's booster is enabled on full ports when syncing graphics/presets (never leak
         // TrainerOnly's mod_menu_only=1 into Larp / VODKA / Bogdy!).
         if rt != RuntimeTarget::Lmb {
@@ -2400,6 +3026,13 @@ mod win_gui {
         let choice = preset.to_preset_choice();
         let mut summary: Option<String> = None;
 
+        // Persist the in-memory st.uni_cfg BEFORE calling ops::apply_preset_to_* so port sync
+        // never reads stale disk values (e.g. after UniDockTarget or Custom tuning changes).
+        if rt == RuntimeTarget::Lmb {
+            st.uni_cfg.mod_menu_only = true;
+        }
+        let _ = universal_ops::save_universal_config(rt, Some(&dir), &st.uni_cfg);
+
         // 1. Run port-native preset/file sync (options.ini, launcher-config.json, ENV_AMD.ps1,
         //    lmb.toml, OptiScaler.ini, and port-native settings.ini).
         let port_res = match rt {
@@ -2407,12 +3040,20 @@ mod win_gui {
             RuntimeTarget::Vodka => ops::apply_preset_to_vodka(&dir, &hw, hk, choice),
             RuntimeTarget::Bogdy => ops::apply_preset_to_bogdy(&dir, &hw, hk, choice),
             RuntimeTarget::Lmb => ops::apply_preset_to_lmb(&dir, &hw, hk, choice),
-            RuntimeTarget::TrainerOnly => Ok(Vec::new()),
+            RuntimeTarget::Tequila => ops::apply_preset_to_tequila(&dir, &hw, hk, choice),
+            RuntimeTarget::Suspect | RuntimeTarget::Mandy | RuntimeTarget::Leila | RuntimeTarget::TrainerOnly => {
+                Ok(Vec::new())
+            }
         };
         match port_res {
             Ok(lines) => {
                 for l in lines {
-                    st.push_log(LogSeverity::Success, l);
+                    let sev = if l.starts_with("WARN:") {
+                        LogSeverity::Warn
+                    } else {
+                        LogSeverity::Success
+                    };
+                    st.push_log(sev, l);
                 }
             }
             Err(e) => {
@@ -2424,11 +3065,14 @@ mod win_gui {
         }
 
         // 2. Apply Golden Hour template-safe 48-key settings.ini preset (with Undo support)
-        //    for Larp, VODKA, and Bogdy.
+        //    for Larp, VODKA, Bogdy, and Tequila.
         if preset != Top5Preset::Custom
             && matches!(
                 rt,
-                RuntimeTarget::Larp | RuntimeTarget::Vodka | RuntimeTarget::Bogdy
+                RuntimeTarget::Larp
+                    | RuntimeTarget::Vodka
+                    | RuntimeTarget::Bogdy
+                    | RuntimeTarget::Tequila
             )
         {
             match universal_ops::apply_gh_settings_preset(rt, &dir, preset, &hw) {
@@ -2852,10 +3496,48 @@ mod win_gui {
             }
             HitId::BtnLaunchX | HitId::BtnLaunchS => {
                 let series_s = hit == HitId::BtnLaunchS;
+                let now = Instant::now();
+                let debounce_block = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    check_launch_single_flight(st.last_game_launch_at, now).err()
+                })
+                .flatten();
+                if let Some(rem_ms) = debounce_block {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = format!(
+                            "Launch already in progress — wait {:.1}s before clicking Play again.",
+                            (rem_ms as f32 / 1000.0).max(0.5)
+                        );
+                        st.push_log(LogSeverity::Warn, msg.clone());
+                        st.status_banner = Some((
+                            format!("⏳ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(4),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                if is_any_game_port_running() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "A GTA VI game instance is already running! Close the active Americas window before launching again.";
+                        st.push_log(LogSeverity::Warn, msg);
+                        st.status_banner = Some((
+                            format!("⚠ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
                 let live_edit = with_app(|ctx| get_window_text(ctx.hwnd_edit_path))
                     .unwrap_or_default();
                 let res = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
+                    st.last_game_launch_at = Some(now);
                     st.capturing_slot = 0;
                     if !live_edit.trim().is_empty() && st.larp_path_text.trim() != live_edit.trim() {
                         st.larp_path_text = live_edit.clone();
@@ -2975,6 +3657,7 @@ mod win_gui {
                     Some(Err(err)) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
+                            st.last_game_launch_at = None;
                             st.status_banner = Some((
                                 format!("✗ Launch Error: {err}"),
                                 false,
@@ -4508,6 +5191,18 @@ mod win_gui {
                                     universal_ops::RuntimeTarget::Lmb => {
                                         ops::uninstall_m0_lmb(&dir, purge)
                                     }
+                                    universal_ops::RuntimeTarget::Tequila => {
+                                        ops::uninstall_m0_tequila(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Suspect => {
+                                        ops::uninstall_m0_suspect(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Mandy => {
+                                        ops::uninstall_m0_mandy(&dir, purge)
+                                    }
+                                    universal_ops::RuntimeTarget::Leila => {
+                                        ops::uninstall_m0_leila(&dir, purge)
+                                    }
                                     universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
                                 },
                                 None => Err(format!(
@@ -4871,14 +5566,22 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::UniRuntime(rt) => {
-                with_app(|ctx| {
+                let auto_check = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.switch_universal_runtime(rt);
                     if rt == universal_ops::RuntimeTarget::TrainerOnly {
                         st.refresh_standalone_procs();
                     }
-                });
-                request_repaint(hwnd);
+                    rt.port_index().is_some_and(|idx| {
+                        should_auto_check_port_on_select(rt, &st.port_updates[idx])
+                    })
+                })
+                .unwrap_or(false);
+                if auto_check {
+                    trigger_port_upstream_checks(hwnd, Some(rt));
+                } else {
+                    request_repaint(hwnd);
+                }
             }
             HitId::UniPreset(preset) => {
                 with_app(|ctx| {
@@ -4994,6 +5697,10 @@ mod win_gui {
                     st.close_on_play = cp;
                     st.uni_hovered_setting = id;
                     st.uni_preset = universal_ops::Top5Preset::Custom;
+                    st.uni_stock_zero_intervention = false;
+                    if st.selected_preset == ops::PresetChoice::StockClean {
+                        st.selected_preset = ops::PresetChoice::KeepCurrent;
+                    }
                     st.mod_menu_only = st.uni_cfg.mod_menu_only;
                     st.auto_check_updates = st.uni_cfg.auto_check_updates;
                     st.auto_install_updates = st.uni_cfg.auto_install_updates;
@@ -5033,10 +5740,62 @@ mod win_gui {
                     let mut st = ctx.ui.borrow_mut();
                     st.uni_cfg = st.uni_defaults.clone();
                     st.uni_preset = universal_ops::Top5Preset::Balanced;
+                    st.uni_stock_zero_intervention = false;
+                    st.selected_preset = ops::PresetChoice::SmartBalanced;
                     st.uni_show_changed = false;
                     let dir = st.uni_paths.get(st.uni_runtime);
                     let _ = universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg);
                     st.push_log(LogSeverity::Info, "Reset all graphics & tuning overrides to Balanced defaults.");
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniResetStockZeroIntervention => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let rt = st.uni_runtime;
+                    let dir = st.uni_paths.get(rt).map(PathBuf::from);
+                    let hw = st.hw.clone();
+                    let res = universal_ops::reset_to_stock_zero_intervention(
+                        rt,
+                        dir.as_deref(),
+                        &mut st.uni_cfg,
+                        &hw,
+                    );
+                    match res {
+                        Ok(lines) => {
+                            st.uni_stock_zero_intervention = true;
+                            st.uni_preset = universal_ops::Top5Preset::Custom;
+                            st.selected_preset = ops::PresetChoice::StockClean;
+                            st.uni_show_changed = false;
+                            st.mod_menu_only = st.uni_cfg.mod_menu_only;
+                            st.bogdy_streamline_shield = st.uni_cfg.bogdy_streamline_shield;
+                            st.sync_universal_runtime_status();
+                            for l in lines {
+                                let sev = if l.starts_with("WARN:") {
+                                    LogSeverity::Warn
+                                } else {
+                                    LogSeverity::Success
+                                };
+                                st.push_log(sev, l);
+                            }
+                            st.status_banner = Some((
+                                "↺ Reset to Stock (0 M0 Gfx) — game files restored & zero M0 graphics overrides!".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(
+                                LogSeverity::Error,
+                                format!("Reset to Stock failed: {e}"),
+                            );
+                            st.status_banner = Some((
+                                format!("⚠ Reset to Stock failed: {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -5122,34 +5881,119 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::UniPlayMain => {
-                let (rt, dir_opt, dock_target, close_on_play) = with_app(|ctx| {
+                let now = Instant::now();
+                let (rt, dir_opt, dock_target, close_on_play, debounce_block) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.uni_launch_popover = false;
+                    let debounce_err = if st.uni_runtime == universal_ops::RuntimeTarget::TrainerOnly {
+                        None
+                    } else {
+                        check_launch_single_flight(st.last_game_launch_at, now).err()
+                    };
                     let dir = st.uni_paths.get(st.uni_runtime).map(PathBuf::from);
-                    let preset = st.uni_preset;
-                    let _ = sync_active_universal_port_files(&mut st, preset);
-                    (st.uni_runtime, dir, st.uni_dock_target, st.close_on_play)
+                    (
+                        st.uni_runtime,
+                        dir,
+                        st.uni_dock_target,
+                        st.close_on_play,
+                        debounce_err,
+                    )
                 })
-                .unwrap_or((universal_ops::RuntimeTarget::Larp, None, 1, false));
+                .unwrap_or((universal_ops::RuntimeTarget::Larp, None, 1, false, None));
 
                 if rt == universal_ops::RuntimeTarget::TrainerOnly {
                     handle_click(hwnd, HitId::BtnInjectNow);
                     return;
                 }
-                let Some(dir) = dir_opt else {
+                if let Some(rem_ms) = debounce_block {
                     with_app(|ctx| {
                         let mut st = ctx.ui.borrow_mut();
-                        st.push_log(
-                            LogSeverity::Warn,
-                            format!(
-                                "Select your {} folder first (Home -> Browse…) before launching.",
-                                rt.short_label()
-                            ),
+                        let msg = format!(
+                            "Launch already in progress — wait {:.1}s before clicking Play again.",
+                            (rem_ms as f32 / 1000.0).max(0.5)
                         );
-                        st.uni_tab = UniversalTab::Home;
+                        st.push_log(LogSeverity::Warn, msg.clone());
+                        st.status_banner = Some((
+                            format!("⏳ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(4),
+                        ));
                     });
                     request_repaint(hwnd);
                     return;
+                }
+                if is_any_game_port_running() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "A GTA VI game instance is already running! Close the active Americas window before launching again.";
+                        st.push_log(LogSeverity::Warn, msg);
+                        st.status_banner = Some((
+                            format!("⚠ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                let Some(dir) = dir_opt else {
+                    let repo = universal_ops::port_upstream_repo(rt);
+                    if repo.host_kind != universal_ops::RepoHostKind::None {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.uni_auto_install_after_port_download = Some(rt);
+                            st.uni_tab = UniversalTab::Home;
+                            st.push_log(
+                                LogSeverity::Info,
+                                format!(
+                                    "{} is not installed yet — downloading latest release and auto-installing M0...",
+                                    rt.short_label()
+                                ),
+                            );
+                            st.status_banner = Some((
+                                format!("⬇ Downloading {} & auto-installing M0...", rt.short_label()),
+                                true,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        });
+                        start_port_upstream_update_download(hwnd, Some(rt));
+                    } else {
+                        handle_click(hwnd, HitId::UniBrowseRuntime(rt));
+                    }
+                    return;
+                };
+                // Auto-install or refresh M0 Mod Menu before launching (after running/debounce
+                // checks so we never overwrite a running game's DLL!), then sync config files.
+                let auto_install_res = with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let installed_now = ensure_active_port_m0_installed_for_play(&mut st, rt, &dir)?;
+                    // Pass Custom/KeepCurrent on Play so the user's exact st.uni_cfg (including
+                    // UniDockTarget Series S/X/PS5 Pro & manual tweaks) is synced without
+                    // overwriting it with a preset template. When StockClean is active, sync only
+                    // persists M0Config.ini and performs ZERO game/INI/env writes.
+                    let _ = sync_active_universal_port_files(&mut st, universal_ops::Top5Preset::Custom);
+                    st.last_game_launch_at = Some(now);
+                    Ok::<bool, String>(installed_now)
+                });
+                let auto_installed = match auto_install_res {
+                    Some(Ok(did_install)) => did_install,
+                    Some(Err(e)) => {
+                        with_app(|ctx| {
+                            let mut st = ctx.ui.borrow_mut();
+                            st.push_log(
+                                LogSeverity::Error,
+                                format!("Auto-install failed ({}): {e}", rt.short_label()),
+                            );
+                            st.status_banner = Some((
+                                format!("✗ Auto-install failed ({}): {e}", rt.short_label()),
+                                false,
+                                Instant::now() + Duration::from_secs(8),
+                            ));
+                        });
+                        request_repaint(hwnd);
+                        return;
+                    }
+                    None => return,
                 };
                 let series_s = dock_target == 0;
                 let res = match rt {
@@ -5161,6 +6005,10 @@ mod win_gui {
                         ops::launch_bogdy_game(&dir, false, series_s)
                     }
                     universal_ops::RuntimeTarget::Lmb => ops::launch_lmb_game(&dir, true),
+                    universal_ops::RuntimeTarget::Tequila => ops::launch_tequila_game(&dir, series_s),
+                    universal_ops::RuntimeTarget::Suspect => ops::launch_suspect_game(&dir, series_s),
+                    universal_ops::RuntimeTarget::Mandy => ops::launch_mandy_game(&dir, series_s),
+                    universal_ops::RuntimeTarget::Leila => ops::launch_leila_game(&dir, series_s),
                     universal_ops::RuntimeTarget::TrainerOnly => Ok("Injected".into()),
                 };
                 match res {
@@ -5168,8 +6016,13 @@ mod win_gui {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
                             st.push_log(LogSeverity::Success, msg.clone());
+                            let banner = if auto_installed {
+                                format!("▶ Auto-installed M0 & {msg}")
+                            } else {
+                                format!("▶ {msg}")
+                            };
                             st.status_banner = Some((
-                                format!("▶ {msg}"),
+                                banner,
                                 true,
                                 Instant::now() + Duration::from_secs(6),
                             ));
@@ -5183,6 +6036,7 @@ mod win_gui {
                     Err(e) => {
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
+                            st.last_game_launch_at = None;
                             st.push_log(LogSeverity::Error, format!("Launch failed: {e}"));
                             st.status_banner = Some((
                                 format!("⚠ {e}"),
@@ -5200,26 +6054,85 @@ mod win_gui {
                 });
                 match mode {
                     0 | 1 => {
+                        let target = map_quick_launch_dock_target(mode);
                         with_app(|ctx| {
-                            ctx.ui.borrow_mut().uni_dock_target = mode;
+                            ctx.ui.borrow_mut().uni_dock_target = target;
                         });
                         handle_click(hwnd, HitId::UniPlayMain);
                     }
                     2 => {
-                        let dir = with_app(|ctx| ctx.ui.borrow().uni_paths.vodka.clone()).flatten();
+                        let now = Instant::now();
+                        let (dir, debounce_block) = with_app(|ctx| {
+                            let st = ctx.ui.borrow();
+                            (
+                                st.uni_paths.vodka.clone(),
+                                check_launch_single_flight(st.last_game_launch_at, now).err(),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                        if debounce_block.is_some() || is_any_game_port_running() {
+                            with_app(|ctx| {
+                                ctx.ui.borrow_mut().push_log(
+                                    LogSeverity::Warn,
+                                    "A GTA VI game instance or launch is already active — close it before launching VODKA.",
+                                );
+                            });
+                            request_repaint(hwnd);
+                            return;
+                        }
                         if let Some(d) = dir {
+                            let prep = with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                ensure_active_port_m0_installed_for_play(
+                                    &mut st,
+                                    universal_ops::RuntimeTarget::Vodka,
+                                    &d,
+                                )?;
+                                st.last_game_launch_at = Some(now);
+                                Ok::<(), String>(())
+                            });
+                            if let Some(Err(e)) = prep {
+                                with_app(|ctx| {
+                                    let mut st = ctx.ui.borrow_mut();
+                                    st.push_log(
+                                        LogSeverity::Error,
+                                        format!("Auto-install failed (VODKA): {e}"),
+                                    );
+                                    st.status_banner = Some((
+                                        format!("✗ Auto-install failed (VODKA): {e}"),
+                                        false,
+                                        Instant::now() + Duration::from_secs(8),
+                                    ));
+                                });
+                                request_repaint(hwnd);
+                                return;
+                            }
                             let res = ops::launch_vodka_game(&d, None);
                             with_app(|ctx| {
                                 let mut st = ctx.ui.borrow_mut();
                                 match res {
                                     Ok(m) => st.push_log(LogSeverity::Success, m),
-                                    Err(e) => st.push_log(LogSeverity::Error, e),
+                                    Err(e) => {
+                                        st.last_game_launch_at = None;
+                                        st.push_log(LogSeverity::Error, e);
+                                    }
                                 }
                             });
                         } else {
                             with_app(|ctx| {
-                                ctx.ui.borrow_mut().push_log(LogSeverity::Warn, "VODKA folder not detected — Browse on Home tab.");
+                                let mut st = ctx.ui.borrow_mut();
+                                st.uni_auto_install_after_port_download =
+                                    Some(universal_ops::RuntimeTarget::Vodka);
+                                st.push_log(
+                                    LogSeverity::Info,
+                                    "VODKA is not installed yet — downloading latest release and auto-installing M0...",
+                                );
                             });
+                            start_port_upstream_update_download(
+                                hwnd,
+                                Some(universal_ops::RuntimeTarget::Vodka),
+                            );
+                            return;
                         }
                         request_repaint(hwnd);
                     }
@@ -5235,6 +6148,10 @@ mod win_gui {
                         universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(&chosen),
                         universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(&chosen),
                         universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(&chosen),
+                        universal_ops::RuntimeTarget::Tequila => ops::normalize_tequila_dir(&chosen),
+                        universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(&chosen),
+                        universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(&chosen),
+                        universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(&chosen),
                         universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
                     }
                     .unwrap_or(chosen);
@@ -5282,6 +6199,10 @@ mod win_gui {
                             universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(&chosen),
                             universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(&chosen),
                             universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(&chosen),
+                            universal_ops::RuntimeTarget::Tequila => ops::normalize_tequila_dir(&chosen),
+                            universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(&chosen),
+                            universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(&chosen),
+                            universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(&chosen),
                             universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
                         }
                         .unwrap_or(chosen);
@@ -5316,6 +6237,10 @@ mod win_gui {
                     universal_ops::RuntimeTarget::Vodka => ops::install_m0_vodka(&dir, &hw, hk),
                     universal_ops::RuntimeTarget::Bogdy => ops::install_m0_bogdy(&dir, &hw, hk),
                     universal_ops::RuntimeTarget::Lmb => ops::install_m0_lmb(&dir, &hw, hk, preset),
+                    universal_ops::RuntimeTarget::Tequila => ops::install_m0_tequila(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(&dir, &hw, hk),
+                    universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(&dir, &hw, hk),
                     universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
                 };
                 with_app(|ctx| {
@@ -5524,7 +6449,12 @@ mod win_gui {
                         Ok(lines) => {
                             fixed_ports.push("Bogdy");
                             for l in lines {
-                                logs.push((LogSeverity::Success, format!("[Bogdy] {l}")));
+                                let sev = if l.starts_with("WARN:") {
+                                    LogSeverity::Warn
+                                } else {
+                                    LogSeverity::Success
+                                };
+                                logs.push((sev, format!("[Bogdy] {l}")));
                             }
                         }
                         Err(e) => {
@@ -5543,6 +6473,62 @@ mod win_gui {
                     if let Some(norm_bogdy) = ops::normalize_bogdy_dir(dir) {
                         if is_elevated && hw.is_nvidia && !ops::is_bogdy_v3_amd_only(&norm_bogdy) {
                             bogdy_nvprofile_dir = Some(norm_bogdy);
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.tequila {
+                    match ops::install_m0_tequila(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Tequila");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Tequila] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            logs.push((LogSeverity::Error, format!("[Tequila] Install failed: {e}")));
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.suspect {
+                    match ops::install_m0_suspect(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Suspect");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Suspect] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            logs.push((LogSeverity::Error, format!("[Suspect] Install failed: {e}")));
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.mandy {
+                    match ops::install_m0_mandy(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Mandy");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Mandy] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            logs.push((LogSeverity::Error, format!("[Mandy] Install failed: {e}")));
+                        }
+                    }
+                }
+                if let Some(ref dir) = paths.leila {
+                    match ops::install_m0_leila(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("Leila");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[Leila] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            logs.push((LogSeverity::Error, format!("[Leila] Install failed: {e}")));
                         }
                     }
                 }
@@ -5739,18 +6725,19 @@ mod win_gui {
                     request_repaint(hwnd);
                     return;
                 };
-                let repair_preset = if preset == ops::PresetChoice::KeepCurrent {
-                    ops::PresetChoice::SmartBalanced
-                } else {
-                    preset
+                let repair_preset = match preset {
+                    ops::PresetChoice::KeepCurrent => ops::PresetChoice::SmartBalanced,
+                    other => other,
                 };
                 let mut larp_hk = hk;
                 larp_hk.mod_menu_only = false;
                 let mut combined_lines = Vec::new();
                 let res = ops::install_m0(&dir, &hw, larp_hk).and_then(|lines| {
                     combined_lines.extend(lines);
-                    let plines = ops::apply_preset_to_larp(&dir, &hw, larp_hk, repair_preset)?;
-                    combined_lines.extend(plines);
+                    if repair_preset != ops::PresetChoice::StockClean {
+                        let plines = ops::apply_preset_to_larp(&dir, &hw, larp_hk, repair_preset)?;
+                        combined_lines.extend(plines);
+                    }
                     Ok(combined_lines)
                 });
                 with_app(|ctx| {
@@ -5792,8 +6779,8 @@ mod win_gui {
             HitId::UniSaveConfig => {
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
-                    let preset = st.uni_preset;
-                    let synced = sync_active_universal_port_files(&mut st, preset);
+                    let synced =
+                        sync_active_universal_port_files(&mut st, universal_ops::Top5Preset::Custom);
                     let dir = st.uni_paths.get(st.uni_runtime);
                     match universal_ops::save_universal_config(st.uni_runtime, dir, &st.uni_cfg) {
                         Ok(p) => {
@@ -5812,6 +6799,45 @@ mod win_gui {
                     }
                 });
                 request_repaint(hwnd);
+            }
+            HitId::UniTogglePortPicker => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.uni_port_picker_open = !st.uni_port_picker_open;
+                    st.uni_launch_popover = false;
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniCheckPortUpdates => {
+                trigger_port_upstream_checks(hwnd, None);
+            }
+            HitId::UniUpdateActivePort => {
+                start_port_upstream_update_download(hwnd, None);
+            }
+            HitId::UniOpenPortRepo => {
+                let url = with_app(|ctx| {
+                    let st = ctx.ui.borrow();
+                    let rt = st.uni_runtime;
+                    let from_state = rt
+                        .port_index()
+                        .and_then(|idx| st.port_updates[idx].html_url())
+                        .map(str::to_owned);
+                    from_state.unwrap_or_else(|| universal_ops::port_upstream_repo(rt).html_url.to_owned())
+                });
+                if let Some(u) = url
+                    && !u.is_empty()
+                {
+                    let _ = ops::open_url_in_browser(&u);
+                }
+            }
+            HitId::UniFeatureTab(tab) => {
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().uni_feature_tab = tab.min(2);
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniInstallFeature(id) => {
+                start_feature_install(hwnd, id);
             }
         }
     }
@@ -6008,8 +7034,16 @@ mod win_gui {
                 })
                 .unwrap_or(HitId::None);
                 if clicked != HitId::None {
+                    if !matches!(clicked, HitId::UniTogglePortPicker | HitId::UniRuntime(_)) {
+                        with_app(|ctx| {
+                            ctx.ui.borrow_mut().uni_port_picker_open = false;
+                        });
+                    }
                     handle_click(hwnd, clicked);
                 } else {
+                    with_app(|ctx| {
+                        ctx.ui.borrow_mut().uni_port_picker_open = false;
+                    });
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -6319,6 +7353,278 @@ mod win_gui {
                     request_repaint(hwnd);
                 } else {
                     refresh_path_status(hwnd, None);
+                }
+                LRESULT(0)
+            }
+            WM_APP_PORT_UPDATE_CHECK_DONE => {
+                let items: Vec<_> = port_check_results_lock()
+                    .lock()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                if !items.is_empty() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        for (rt, state) in items {
+                            if let Some(idx) = rt.port_index() {
+                                if let universal_ops::PortUpdateState::UpdateAvailable {
+                                    ref latest,
+                                    ..
+                                } = state
+                                {
+                                    st.push_log(
+                                        LogSeverity::Info,
+                                        format!(
+                                            "[Port Update] {} -> {latest} available!",
+                                            rt.short_label()
+                                        ),
+                                    );
+                                }
+                                st.port_updates[idx] = state;
+                            }
+                        }
+                    });
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_PORT_UPDATE_PROGRESS => {
+                let p = port_install_progress_lock().lock().ok().map(|g| g.clone());
+                if let Some(p) = p {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let target_rt = p.rt.unwrap_or(st.uni_runtime);
+                        if let Some(idx) = target_rt.port_index()
+                            && let universal_ops::PortUpdateState::Downloading {
+                                asset_name,
+                                done_bytes,
+                                total_bytes,
+                                stage,
+                            } = &mut st.port_updates[idx]
+                        {
+                            if let Some(ref a) = p.asset_name {
+                                *asset_name = a.clone();
+                            }
+                            *done_bytes = p.done;
+                            *total_bytes = p.total;
+                            *stage = p.stage.clone();
+                        }
+                        if let Some((_, _, done, total, stage)) = &mut st.uni_feature_busy {
+                            *done = p.done;
+                            *total = p.total;
+                            *stage = p.stage;
+                        }
+                    });
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_PORT_UPDATE_INSTALL_DONE => {
+                let outcome = port_install_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(PortInstallOutcome {
+                    rt,
+                    target_dir,
+                    is_fresh_install,
+                    latest,
+                    html_url,
+                    checked_fallback,
+                    res,
+                }) = outcome
+                {
+                    let mut open_fallback_url: Option<String> = None;
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.uni_feature_busy = None;
+                        if let Some(idx) = rt.port_index() {
+                            match res {
+                                Ok(lines) => {
+                                    let resolved_dir =
+                                        normalize_port_dir_for_runtime(rt, &target_dir);
+                                    if is_fresh_install || st.uni_paths.get(rt).is_none() {
+                                        st.uni_paths.set(rt, Some(resolved_dir.clone()));
+                                    }
+                                    let summary = lines.last().cloned().unwrap_or_else(|| {
+                                        if is_fresh_install {
+                                            format!(
+                                                "Downloaded {} {latest} -> {}",
+                                                rt.short_label(),
+                                                resolved_dir.display()
+                                            )
+                                        } else {
+                                            format!("Updated {} to {latest}", rt.short_label())
+                                        }
+                                    });
+                                    for l in lines {
+                                        st.push_log(LogSeverity::Success, l);
+                                    }
+                                    st.port_updates[idx] =
+                                        universal_ops::PortUpdateState::Installed {
+                                            version: latest.clone(),
+                                            summary: summary.clone(),
+                                        };
+                                    st.sync_universal_runtime_status();
+                                    let auto_m0 =
+                                        st.uni_auto_install_after_port_download == Some(rt);
+                                    if auto_m0 {
+                                        st.uni_auto_install_after_port_download = None;
+                                    }
+                                    let banner = if auto_m0 {
+                                        match ensure_active_port_m0_installed_for_play(
+                                            &mut st,
+                                            rt,
+                                            &resolved_dir,
+                                        ) {
+                                            Ok(_) => format!(
+                                                "✓ Downloaded {} & installed M0 — click PLAY!",
+                                                rt.short_label()
+                                            ),
+                                            Err(e) => {
+                                                st.push_log(
+                                                    LogSeverity::Warn,
+                                                    format!(
+                                                        "Downloaded {} {latest}, but auto-install of M0 failed: {e}",
+                                                        rt.short_label()
+                                                    ),
+                                                );
+                                                format!(
+                                                    "⚠ Downloaded {} {latest}, M0 install failed: {e}",
+                                                    rt.short_label()
+                                                )
+                                            }
+                                        }
+                                    } else if is_fresh_install {
+                                        format!(
+                                            "✓ Downloaded {} {latest} -> ready to Install M0!",
+                                            rt.short_label()
+                                        )
+                                    } else {
+                                        format!("✓ Updated {} to {latest}!", rt.short_label())
+                                    };
+                                    let ok_banner = !banner.starts_with('⚠');
+                                    st.status_banner = Some((
+                                        banner,
+                                        ok_banner,
+                                        Instant::now() + Duration::from_secs(8),
+                                    ));
+                                }
+                                Err(e) => {
+                                    if st.uni_auto_install_after_port_download == Some(rt) {
+                                        st.uni_auto_install_after_port_download = None;
+                                    }
+                                    if universal_ops::is_port_rate_limited_error(&e) {
+                                        let url = resolve_rate_limit_fallback_url(rt, &html_url);
+                                        if !url.is_empty() {
+                                            open_fallback_url = Some(url);
+                                        }
+                                        st.push_log(
+                                            LogSeverity::Warn,
+                                            format!("{} download rate-limited: {e}", rt.short_label()),
+                                        );
+                                        st.port_updates[idx] =
+                                            universal_ops::PortUpdateState::Error(e.clone());
+                                        st.status_banner = Some((
+                                            format!("⚠ {e}"),
+                                            false,
+                                            Instant::now() + Duration::from_secs(10),
+                                        ));
+                                    } else {
+                                        st.push_log(
+                                            LogSeverity::Error,
+                                            format!(
+                                                "{} {} failed: {e}",
+                                                rt.short_label(),
+                                                if is_fresh_install {
+                                                    "download"
+                                                } else {
+                                                    "update"
+                                                }
+                                            ),
+                                        );
+                                        st.port_updates[idx] = checked_fallback
+                                            .unwrap_or_else(|| {
+                                                universal_ops::PortUpdateState::Error(e.clone())
+                                            });
+                                        st.status_banner = Some((
+                                            format!(
+                                                "✗ {} {} failed: {e}",
+                                                rt.short_label(),
+                                                if is_fresh_install {
+                                                    "download"
+                                                } else {
+                                                    "update"
+                                                }
+                                            ),
+                                            false,
+                                            Instant::now() + Duration::from_secs(8),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some(url) = open_fallback_url {
+                        let _ = ops::open_url_in_browser(&url);
+                    }
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FEATURE_PROGRESS => {
+                let p = feature_progress_lock().lock().ok().map(|g| g.clone());
+                if let Some((fid, prog)) = p {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.uni_feature_busy = Some((
+                            fid,
+                            fid.map_or_else(|| "Runtime".into(), |f| format!("{f:?}")),
+                            prog.done,
+                            prog.total,
+                            prog.stage,
+                        ));
+                    });
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_APP_FEATURE_DONE => {
+                let outcome = feature_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some((id, res)) = outcome {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.uni_feature_busy = None;
+                        match res {
+                            Ok(lines) => {
+                                for l in lines {
+                                    let sev = if l.starts_with("WARN:") {
+                                        LogSeverity::Warn
+                                    } else {
+                                        LogSeverity::Success
+                                    };
+                                    st.push_log(sev, l);
+                                }
+                                st.sync_universal_runtime_status();
+                                st.status_banner = Some((
+                                    format!("✓ Completed {id:?} action!"),
+                                    true,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            }
+                            Err(e) => {
+                                st.push_log(LogSeverity::Error, format!("{id:?} failed: {e}"));
+                                st.status_banner = Some((
+                                    format!("✗ {id:?} failed: {e}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(8),
+                                ));
+                            }
+                        }
+                    });
+                    request_repaint(hwnd);
                 }
                 LRESULT(0)
             }
@@ -6937,6 +8243,12 @@ mod win_gui {
             } else if initial_hk.auto_check_updates {
                 // Start non-blocking background GitHub Releases update check if enabled
                 trigger_github_update_check(hwnd);
+                if edition.is_universal() {
+                    trigger_port_upstream_checks(hwnd, None);
+                }
+            } else if edition.is_universal() {
+                // Still kick off non-blocking upstream port checks for detected builds.
+                trigger_port_upstream_checks(hwnd, None);
             }
 
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -6976,6 +8288,127 @@ mod win_gui {
                 DispatchMessageW(&msg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod app_launch_guard_tests {
+    use super::{
+        LAUNCH_DEBOUNCE_MS, check_launch_single_flight, ensure_active_port_m0_installed_for_play,
+        map_quick_launch_dock_target, resolve_rate_limit_fallback_url,
+        should_auto_check_port_on_select,
+    };
+    use crate::{
+        ops,
+        ui_state::LauncherState,
+        universal_ops::{PortUpdateState, RuntimeTarget},
+    };
+    use m0_mod_menu::config::HardwareProfile;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn launch_single_flight_debounce_blocks_rapid_double_clicks_and_allows_after_cooldown() {
+        let t0 = Instant::now();
+        assert!(check_launch_single_flight(None, t0).is_ok());
+        assert!(check_launch_single_flight(Some(t0), t0 + Duration::from_millis(250)).is_err());
+        assert!(
+            check_launch_single_flight(Some(t0), t0 + Duration::from_millis(LAUNCH_DEBOUNCE_MS - 1))
+                .is_err()
+        );
+        assert!(
+            check_launch_single_flight(Some(t0), t0 + Duration::from_millis(LAUNCH_DEBOUNCE_MS))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn quick_launch_popover_maps_series_x_and_series_s_targets_cleanly() {
+        assert_eq!(map_quick_launch_dock_target(0), 1); // Series X
+        assert_eq!(map_quick_launch_dock_target(1), 0); // Series S
+    }
+
+    #[test]
+    fn round13_auto_check_on_select_and_rate_limit_fallback_url() {
+        assert!(should_auto_check_port_on_select(
+            RuntimeTarget::Suspect,
+            &PortUpdateState::Idle
+        ));
+        assert!(should_auto_check_port_on_select(
+            RuntimeTarget::Vodka,
+            &PortUpdateState::Idle
+        ));
+        assert!(!should_auto_check_port_on_select(
+            RuntimeTarget::Suspect,
+            &PortUpdateState::Checking
+        ));
+        assert!(!should_auto_check_port_on_select(
+            RuntimeTarget::Larp,
+            &PortUpdateState::Idle
+        ));
+        assert!(!should_auto_check_port_on_select(
+            RuntimeTarget::TrainerOnly,
+            &PortUpdateState::Idle
+        ));
+
+        let custom = resolve_rate_limit_fallback_url(
+            RuntimeTarget::Vodka,
+            "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases/tag/v1.1.5",
+        );
+        assert!(custom.contains("vodka-continued/releases"));
+        let fallback = resolve_rate_limit_fallback_url(RuntimeTarget::Vodka, "   ");
+        assert!(fallback.starts_with("https://git.gtahub.st/"));
+    }
+
+    #[test]
+    fn round15_auto_install_on_play_installs_once_and_preserves_stock_clean() {
+        let tmp = std::env::temp_dir().join(format!("m0_r15_auto_play_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lmb = tmp.join("LarpMoreBetter");
+        std::fs::create_dir_all(lmb.join("bin")).unwrap();
+        std::fs::write(lmb.join("bin").join("larp.exe"), b"MZdummy").unwrap();
+        let stock_toml = "[meta]\nconsole = \"series-x\"\n[graphics]\nupscaler = \"taa\"\n";
+        std::fs::write(lmb.join("lmb.toml"), stock_toml).unwrap();
+
+        let hw = HardwareProfile::default();
+        let hk = ops::HotkeySettings::default();
+        let mut st = LauncherState::new_universal(
+            hw,
+            Some(RuntimeTarget::Lmb),
+            Some(lmb.clone()),
+            hk,
+        );
+        st.uni_paths.lmb = Some(lmb.clone());
+        st.uni_stock_zero_intervention = true;
+        st.selected_preset = ops::PresetChoice::StockClean;
+
+        // First call installs M0 into LMB cleanly without rewriting stock lmb.toml.
+        assert_eq!(
+            ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::Lmb, &lmb),
+            Ok(true)
+        );
+        assert!(lmb.join("mods").join("M0ModMenu.dll").is_file());
+        assert!(lmb.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        assert!(lmb.join("M0ModMenu").join("trainer").join("names.json").is_file());
+        assert_eq!(
+            std::fs::read_to_string(lmb.join("lmb.toml")).unwrap(),
+            stock_toml,
+            "StockClean auto-install must NOT modify lmb.toml"
+        );
+        assert!(st.uni_installed[RuntimeTarget::Lmb.port_index().unwrap()]);
+
+        // Second call sees current embedded bytes and skips disk writes completely.
+        assert_eq!(
+            ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::Lmb, &lmb),
+            Ok(false)
+        );
+
+        // TrainerOnly never installs into a folder.
+        assert_eq!(
+            ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::TrainerOnly, &lmb),
+            Ok(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 
