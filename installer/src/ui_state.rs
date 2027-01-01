@@ -23,14 +23,16 @@ pub const CONTENT_X: i32 = SIDEBAR_W;
 pub const CONTENT_W: i32 = BASE_W - SIDEBAR_W;
 pub const DRAWER_MAX_H: i32 = 220;
 
-/// M0 Universal Launcher v3.0 — 4-Zone Desktop Shell logical DIP dimensions (`1200x740`).
+/// M0 Universal Launcher — Responsive 4-Zone Desktop Shell logical DIP dimensions.
 pub const UNI_W: i32 = 1200;
 pub const UNI_H: i32 = 740;
+pub const UNI_MIN_W: i32 = 1040;
+pub const UNI_MIN_H: i32 = 640;
 pub const UNI_TOP_H: i32 = 54;
 pub const UNI_RAIL_W: i32 = 68;
 pub const UNI_INSPECT_W: i32 = 276;
 pub const UNI_DOCK_H: i32 = 64;
-/// Global setting search native EDIT box in the Universal Top Command Bar.
+/// Global setting search native EDIT box anchor in the Universal Top Command Bar.
 pub const UNI_SEARCH_X: i32 = 548;
 pub const UNI_SEARCH_Y: i32 = 14;
 pub const UNI_SEARCH_W: i32 = 216;
@@ -203,6 +205,7 @@ pub enum HitId {
     None,
     TitleDrag,
     BtnMinimize,
+    BtnMaximize,
     BtnClose,
     BtnUpdatePill,
     NavDashboard,
@@ -542,12 +545,68 @@ pub struct LauncherState {
     /// When clicking PLAY on an uninstalled upstream port, queues automatic M0 install as soon as
     /// the fresh port download completes in `WM_APP_PORT_UPDATE_INSTALL_DONE`.
     pub uni_auto_install_after_port_download: Option<RuntimeTarget>,
+    /// Live logical DIP viewport width & height for the resizable Universal window.
+    pub uni_view_w: i32,
+    pub uni_view_h: i32,
+    /// True when the Universal window is currently maximized.
+    pub is_maximized: bool,
+    /// Active clipping rect applied by `push_hit` so scrolled-away buttons cannot intercept chrome clicks.
+    pub hit_clip: Option<UiRect>,
+    /// True while a background install or 1-Click Fix All worker is executing off the UI thread.
+    pub uni_install_busy: bool,
 }
 
 impl LauncherState {
     #[inline]
     pub const fn is_universal(&self) -> bool {
         self.edition.is_universal()
+    }
+
+    #[inline]
+    pub fn uni_viewport(&self) -> (i32, i32) {
+        (
+            self.uni_view_w.max(UNI_MIN_W),
+            self.uni_view_h.max(UNI_MIN_H),
+        )
+    }
+
+    /// Computes the exact responsive DIP rect of the global setting search EDIT box
+    /// at the current viewport width, matching `draw_top_command_bar` pixel-for-pixel.
+    pub fn uni_search_rect(&self) -> UiRect {
+        let (vw, _) = self.uni_viewport();
+        let min_x = vw - 88;
+        let upd_x = min_x - 104 - 8;
+        let prof_x = upd_x - 80 - 6;
+        let hw_w = if vw >= 1440 { 180 } else { 146 };
+        let hw_x = prof_x - hw_w - 6;
+        let sx = UNI_SEARCH_X;
+        let sw = (hw_x - sx - 28).max(110);
+        UiRect::new(sx, UNI_SEARCH_Y, sw, UNI_SEARCH_H)
+    }
+
+    /// Pushes an interactive hit-rect intersected with `self.hit_clip` when active.
+    pub fn push_hit(&mut self, rc: UiRect, id: HitId) {
+        if let Some(clip) = self.hit_clip {
+            let x0 = rc.x.max(clip.x);
+            let y0 = rc.y.max(clip.y);
+            let x1 = (rc.x + rc.w).min(clip.x + clip.w);
+            let y1 = (rc.y + rc.h).min(clip.y + clip.h);
+            if x1 <= x0 || y1 <= y0 {
+                return;
+            }
+            self.hit_rects.push((UiRect::new(x0, y0, x1 - x0, y1 - y0), id));
+        } else {
+            self.hit_rects.push((rc, id));
+        }
+    }
+
+    /// Returns the topmost hit rect recorded for `target` (used for click-slop tolerance).
+    pub fn hit_rect_for(&self, target: HitId) -> Option<UiRect> {
+        self.hit_rects
+            .iter()
+            .rev()
+            .find(|&&(_, id)| id == target)
+            .map(|&(rc, _)| rc)
     }
 
     #[inline]
@@ -860,20 +919,22 @@ impl LauncherState {
                 .as_deref()
                 .is_some_and(ops::is_bogdy_env_amd_nvidia_patched);
             self.bogdy_cache_dir = ops::resolve_bogdy_cache_dir().display().to_string();
-            if !cfg!(test) && self.hw.is_nvidia {
-                self.bogdy_nvprofile_ok = dir.as_deref().and_then(ops::probe_bogdy_nvprofile_status);
+            if dir.is_none() {
+                self.bogdy_nvprofile_ok = None;
             }
         }
         if rt == RuntimeTarget::Lmb
             && let Some(d) = dir.as_deref()
         {
-            let st = ops::read_lmb_status(d, !cfg!(test) && self.hw.is_nvidia);
+            // Keep UI thread non-blocking: read lmb.toml only; nvprofile probe runs asynchronously.
+            let st = ops::read_lmb_status(d, false);
             self.lmb_profile = st.profile;
             self.lmb_rr_raw = st.rr_raw;
             self.lmb_rt_crisp = st.rt_crisp;
             self.lmb_fg_mult = st.fg_mult;
             self.lmb_cache_dir = st.cache_dir;
-            self.lmb_nvprofile_ok = st.nvprofile_ok;
+        } else if rt == RuntimeTarget::Lmb {
+            self.lmb_nvprofile_ok = None;
         }
     }
 
@@ -1182,6 +1243,11 @@ impl LauncherState {
             gh_advice: init_gh_advice,
             last_game_launch_at: None,
             uni_auto_install_after_port_download: None,
+            uni_view_w: UNI_W,
+            uni_view_h: UNI_H,
+            is_maximized: false,
+            hit_clip: None,
+            uni_install_busy: false,
         };
         st.recent_crash_note = st
             .last_loaded_dir
@@ -1362,7 +1428,8 @@ impl LauncherState {
             }
         }
         if self.is_universal() {
-            if ly < UNI_TOP_H && lx < UNI_W - 84 {
+            let (vw, _) = self.uni_viewport();
+            if ly < UNI_TOP_H && lx < vw - 96 {
                 return HitId::TitleDrag;
             }
             return HitId::None;
@@ -1462,19 +1529,32 @@ impl LauncherState {
         if self.capturing_slot != 0 || self.download.active {
             moved = true;
         }
-        if let Some(until) = self.copied_log_until
-            && Instant::now() >= until
-        {
-            self.copied_log_until = None;
-            moved = true;
-        }
-        if let Some((_, _, until)) = self.status_banner
-            && Instant::now() >= until
-        {
-            self.status_banner = None;
+        if self.expire_timed_notices() {
             moved = true;
         }
         moved
+    }
+
+    pub fn expire_timed_notices(&mut self) -> bool {
+        let now = Instant::now();
+        let mut expired = false;
+        if let Some(until) = self.copied_log_until
+            && now >= until
+        {
+            self.copied_log_until = None;
+            expired = true;
+        }
+        if let Some((_, _, until)) = self.status_banner
+            && now >= until
+        {
+            self.status_banner = None;
+            expired = true;
+        }
+        expired
+    }
+
+    pub fn needs_banner_timer(&self) -> bool {
+        self.copied_log_until.is_some() || self.status_banner.is_some()
     }
 
     pub fn needs_animation_timer(&self) -> bool {
@@ -1498,10 +1578,9 @@ impl LauncherState {
                 > 0.002
             || (self.toggle_all_procs_t - if self.show_all_procs { 1.0 } else { 0.0 }).abs() > 0.002
             || self.capturing_slot != 0
-            || self.active_tab == NavTab::Keybinds
+            || (!self.is_universal() && self.active_tab == NavTab::Keybinds)
+            || (self.is_universal() && self.uni_tab == UniversalTab::Keybinds)
             || self.download.active
-            || self.copied_log_until.is_some()
-            || self.status_banner.is_some()
     }
 }
 
@@ -1576,6 +1655,40 @@ mod tests {
         assert_eq!(st.hit_test(150, 120), HitId::ModalConfirmUninstall);
         assert_eq!(st.hit_test(250, 120), HitId::ModalBackdrop);
         assert_eq!(st.hit_test(240, 18), HitId::ModalBackdrop);
+    }
+
+    #[test]
+    fn push_hit_clips_scrolled_controls_and_search_rect_scales_responsively() {
+        let hw = HardwareProfile::default();
+        let mut st = LauncherState::new_universal(
+            hw,
+            Some(RuntimeTarget::Larp),
+            None,
+            ops::HotkeySettings::default(),
+        );
+        st.hit_rects.clear();
+        // Clip to main workspace [68..924, 54..676]
+        st.hit_clip = Some(UiRect::new(68, 54, 856, 622));
+        // Fully scrolled above top bar -> dropped completely
+        st.push_hit(UiRect::new(100, 10, 120, 30), HitId::BtnInstallPrimary);
+        assert!(st.hit_rects.is_empty());
+        // Partially peeking under bottom dock -> intersected strictly to workspace
+        st.push_hit(UiRect::new(100, 660, 120, 40), HitId::BtnInstallPrimary);
+        assert_eq!(st.hit_rects.len(), 1);
+        assert_eq!(st.hit_rects[0].0, UiRect::new(100, 660, 120, 16));
+        st.hit_clip = None;
+
+        // Search box grows smoothly with viewport width
+        st.uni_view_w = UNI_MIN_W;
+        let s_min = st.uni_search_rect();
+        st.uni_view_w = 1920;
+        let s_fhd = st.uni_search_rect();
+        st.uni_view_w = 2560;
+        let s_qhd = st.uni_search_rect();
+        assert!(s_min.w >= 110);
+        assert!(s_fhd.w > s_min.w);
+        assert!(s_qhd.w > s_fhd.w);
+        assert!(st.hit_rect_for(HitId::BtnInstallPrimary).is_some());
     }
 
     #[test]
@@ -1684,5 +1797,45 @@ mod tests {
         cfg.active_profile = ActiveProfile::Template(SmartPreset::StockClean);
         assert_eq!(LauncherState::detect_top5_preset(&cfg), Top5Preset::Custom);
         assert!(LauncherState::is_stock_zero_intervention(&cfg));
+    }
+
+    #[test]
+    fn status_banner_uses_banner_timer_not_60fps_anim_timer() {
+        let hw = HardwareProfile::default();
+        let mut st = LauncherState::new_universal(
+            hw,
+            Some(RuntimeTarget::Larp),
+            None,
+            ops::HotkeySettings::default(),
+        );
+        for _ in 0..80 {
+            st.step_animations(1.0 / 60.0);
+        }
+        assert!(!st.needs_animation_timer());
+        assert!(!st.needs_banner_timer());
+
+        st.status_banner = Some((
+            "Saved preset".into(),
+            true,
+            Instant::now() + std::time::Duration::from_secs(5),
+        ));
+        assert!(
+            !st.needs_animation_timer(),
+            "static status_banner must NOT spin the 16ms 60 FPS animation timer"
+        );
+        assert!(st.needs_banner_timer());
+
+        st.status_banner = Some((
+            "Expired banner".into(),
+            true,
+            Instant::now() - std::time::Duration::from_millis(10),
+        ));
+        assert!(st.expire_timed_notices());
+        assert!(!st.needs_banner_timer());
+        assert!(!st.expire_timed_notices());
+
+        st.copied_log_until = Some(Instant::now() + std::time::Duration::from_secs(3));
+        assert!(!st.needs_animation_timer());
+        assert!(st.needs_banner_timer());
     }
 }

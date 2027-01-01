@@ -19,8 +19,8 @@ use crate::ui_render::{
     draw_uni_nav_home, draw_uni_nav_keybinds, draw_uni_nav_settings, draw_uni_nav_tuning,
 };
 use crate::ui_state::{
-    HitId, LauncherState, LogSeverity, UNI_DOCK_H, UNI_H, UNI_INSPECT_W, UNI_RAIL_W, UNI_SEARCH_H,
-    UNI_SEARCH_W, UNI_SEARCH_X, UNI_SEARCH_Y, UNI_TOP_H, UNI_W, UiRect, UniversalTab,
+    HitId, LauncherState, LogSeverity, UNI_DOCK_H, UNI_INSPECT_W, UNI_RAIL_W, UNI_TOP_H, UiRect,
+    UniversalTab,
 };
 use crate::universal_ops::{
     self, ALL_SETTINGS, ControlKind, FeatureCategory, FeatureStatus, GraphicsSubTab,
@@ -79,8 +79,8 @@ impl UniPalette {
             accent_soft,
             accent_secondary,
             text_primary: Rgba::new(255, 255, 255, 255),
-            text_secondary: Rgba::new(212, 222, 238, 255),
-            text_muted: Rgba::new(158, 172, 194, 255),
+            text_secondary: Rgba::new(222, 232, 248, 255),
+            text_muted: Rgba::new(174, 188, 212, 255),
             text_on_accent: Rgba::new(6, 7, 10, 255),
             success: Rgba::new(34, 211, 138, 255),
             warning: Rgba::new(251, 180, 36, 255),
@@ -127,29 +127,38 @@ fn stroke_slanted_pill(
 
 pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, draw_search_text: bool) {
     state.hit_rects.clear();
+    state.hit_clip = None;
     let pal = UniPalette::for_hw(state.hw.is_amd);
+    let (vw, vh) = state.uni_viewport();
+    let inspect_w = if vw >= 1480 {
+        320
+    } else if vw >= 1320 {
+        296
+    } else {
+        UNI_INSPECT_W
+    };
 
     // 1. Base Canvas + Subtle Grid Mesh + Ambient Corner Glow
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rect(0, 0, UNI_W, UNI_H, pal.bg_base);
+        let mut c = r.canvas();
+        c.fill_rect(0, 0, vw, vh, pal.bg_base);
 
         // Subtle 36px tactical grid mesh
         let grid_col = Rgba::new(255, 255, 255, 6);
         let mut gx = UNI_RAIL_W;
-        while gx < UNI_W {
-            c.fill_rect(gx, UNI_TOP_H, 1, UNI_H - UNI_TOP_H - UNI_DOCK_H, grid_col);
+        while gx < vw {
+            c.fill_rect(gx, UNI_TOP_H, 1, vh - UNI_TOP_H - UNI_DOCK_H, grid_col);
             gx += 36;
         }
         let mut gy = UNI_TOP_H;
-        while gy < UNI_H - UNI_DOCK_H {
-            c.fill_rect(UNI_RAIL_W, gy, UNI_W - UNI_RAIL_W, 1, grid_col);
+        while gy < vh - UNI_DOCK_H {
+            c.fill_rect(UNI_RAIL_W, gy, vw - UNI_RAIL_W, 1, grid_col);
             gy += 36;
         }
 
         // Soft ambient top-right accent glow & bottom-left violet glow
-        c.fill_rounded_rect(UNI_W - 380, UNI_TOP_H - 60, 420, 220, 110, with_alpha(pal.accent, 14));
-        c.fill_rounded_rect(UNI_RAIL_W - 40, UNI_H - 260, 360, 200, 100, with_alpha(pal.accent_secondary, 12));
+        c.fill_rounded_rect(vw - 380, UNI_TOP_H - 60, 420, 220, 110, with_alpha(pal.accent, 14));
+        c.fill_rounded_rect(UNI_RAIL_W - 40, vh - 260, 360, 200, 100, with_alpha(pal.accent_secondary, 12));
     }
 
     let show_inspector = matches!(state.uni_tab, UniversalTab::Graphics | UniversalTab::Tuning);
@@ -157,13 +166,14 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
     let main_x = UNI_RAIL_W;
     let main_y = UNI_TOP_H + admin_banner_h;
     let main_w = if show_inspector {
-        UNI_W - UNI_RAIL_W - UNI_INSPECT_W
+        vw - UNI_RAIL_W - inspect_w
     } else {
-        UNI_W - UNI_RAIL_W
+        vw - UNI_RAIL_W
     };
-    let main_h = UNI_H - main_y - UNI_DOCK_H;
+    let main_h = (vh - main_y - UNI_DOCK_H).max(120);
 
-    // 2. Main Scrollable Workspace (drawn BEFORE Top Bar / Admin Banner / Dock so scrolling clips cleanly underneath!)
+    // 2. Main Scrollable Workspace (hit_clip prevents scrolled-away controls from leaking clicks!)
+    state.hit_clip = Some(UiRect::new(main_x, main_y, main_w, main_h));
     match state.uni_tab {
         UniversalTab::Home => draw_home_view(r, state, &pal, main_x, main_y, main_w, main_h),
         UniversalTab::Graphics => {
@@ -177,6 +187,7 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
             draw_settings_tab_view(r, state, &pal, main_x, main_y, main_w, main_h)
         }
     }
+    state.hit_clip = None;
 
     // 3. Right Contextual Inspector (on Graphics & Tuning tabs)
     if show_inspector {
@@ -184,16 +195,16 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
             r,
             state,
             &pal,
-            UNI_W - UNI_INSPECT_W,
+            vw - inspect_w,
             main_y,
-            UNI_INSPECT_W,
+            inspect_w,
             main_h,
         );
     }
 
     // 3b. Administrator Rights Required Banner (painted above scrolled content, below Top Bar)
     if state.admin_banner_reason.is_some() {
-        draw_admin_rights_banner(r, state, &pal, UNI_RAIL_W, UNI_TOP_H, UNI_W - UNI_RAIL_W, admin_banner_h);
+        draw_admin_rights_banner(r, state, &pal, UNI_RAIL_W, UNI_TOP_H, vw - UNI_RAIL_W, admin_banner_h);
     }
 
     // 4. Slim Left Icon Rail
@@ -229,8 +240,8 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
 
     // Outer 1px crisp window frame
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.stroke_rounded_rect(0, 0, UNI_W, UNI_H, 0, Rgba::new(255, 255, 255, 24));
+        let mut c = r.canvas();
+        c.stroke_rounded_rect(0, 0, vw, vh, 0, Rgba::new(255, 255, 255, 24));
     }
 }
 
@@ -246,6 +257,7 @@ fn draw_admin_rights_banner(
     let Some(reason) = state.admin_banner_reason.clone() else {
         return;
     };
+    state.push_hit(UiRect::new(x, y, w, h), HitId::None);
     let bx = x + 16;
     let by = y + 6;
     let bw = w - 32;
@@ -256,7 +268,7 @@ fn draw_admin_rights_banner(
     let hov_dis = state.hover_id == HitId::UniDismissAdminBanner;
 
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         // Solid backdrop behind banner so scrolled content clips cleanly underneath
         c.fill_rect(x, y, w, h, pal.bg_base);
         c.fill_rounded_rect(bx, by, bw, bh, 9, Rgba::new(42, 30, 12, 245));
@@ -353,8 +365,8 @@ fn draw_admin_rights_banner(
         pal.text_primary,
     );
 
-    state.hit_rects.push((btn_uac, HitId::UniRestartAsAdmin));
-    state.hit_rects.push((btn_dismiss, HitId::UniDismissAdminBanner));
+    state.push_hit(btn_uac, HitId::UniRestartAsAdmin);
+    state.push_hit(btn_dismiss, HitId::UniDismissAdminBanner);
 }
 
 fn is_runtime_installed(state: &LauncherState, rt: RuntimeTarget) -> bool {
@@ -374,8 +386,9 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
     let py = UNI_TOP_H + 4;
     let pw = 574;
     let ph = 248;
+    state.push_hit(UiRect::new(px, py, pw, ph), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         // Subtle drop shadow + panel frame
         c.fill_rounded_rect(px + 2, py + 4, pw, ph, 12, Rgba::new(0, 0, 0, 145));
         c.fill_rounded_rect(px, py, pw, ph, 12, Rgba::new(17, 21, 31, 252));
@@ -396,7 +409,7 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
     let chk_rc = UiRect::new(px + pw - chk_w - 12, py + 8, chk_w, 24);
     let chk_hov = state.hover_id == HitId::UniCheckPortUpdates;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             chk_rc.x,
             chk_rc.y,
@@ -417,7 +430,7 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
         chk_lbl,
         if chk_hov { pal.text_on_accent } else { pal.accent },
     );
-    state.hit_rects.push((chk_rc, HitId::UniCheckPortUpdates));
+    state.push_hit(chk_rc, HitId::UniCheckPortUpdates);
 
     let tile_w = 176;
     let tile_h = 56;
@@ -449,7 +462,7 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
             (pal.text_muted, uni_t(lang, "MISSING"), pal.text_muted)
         };
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             let bg = if active {
                 pal.accent_soft
             } else if hover {
@@ -510,7 +523,7 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
             pal.text_muted
         };
         r.draw_text_ellipsis(tx + 10, ty + 32, tx + tile_w - 8, FontRole::MonoReg, 9, &sub_line, sub_col);
-        state.hit_rects.push((rc, HitId::UniRuntime(rt)));
+        state.push_hit(rc, HitId::UniRuntime(rt));
     }
 }
 
@@ -520,10 +533,12 @@ fn draw_top_command_bar(
     pal: &UniPalette,
     draw_search_text: bool,
 ) {
+    let (vw, _) = state.uni_viewport();
+    state.push_hit(UiRect::new(0, 0, vw, UNI_TOP_H), HitId::TitleDrag);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rect(0, 0, UNI_W, UNI_TOP_H, pal.bg_topbar);
-        c.fill_rect(0, UNI_TOP_H - 1, UNI_W, 1, pal.border_subtle);
+        let mut c = r.canvas();
+        c.fill_rect(0, 0, vw, UNI_TOP_H, pal.bg_topbar);
+        c.fill_rect(0, UNI_TOP_H - 1, vw, 1, pal.border_subtle);
 
         // Soft ambient glow behind the real M0 logo
         c.fill_circle_aa(38.0, 27.0, 22.0, with_alpha(pal.accent, 26));
@@ -534,18 +549,26 @@ fn draw_top_command_bar(
     // Real embedded M0 Logo (56x30)
     r.draw_m0_logo_scaled(10, 12, 56, 30);
 
-    // Brand text (dynamically spaced so M0 UNIVERSAL and v3.1 badge never overlap)
+    // Brand text (dynamically spaced so M0 UNIVERSAL and version badge never overlap)
     let brand_lbl = "M0 UNIVERSAL";
     let brand_w = r.measure(FontRole::UiBold, 11, brand_lbl);
-    let vpill_x = (70 + brand_w + 1).min(160);
+    let short_ver = format!(
+        "v{}",
+        APP_VERSION
+            .rsplit_once('.')
+            .map(|(maj_min, _)| maj_min)
+            .unwrap_or(APP_VERSION)
+    );
+    let vpill_w = 34;
+    let vpill_x = (70 + brand_w + 2).min(190 - vpill_w);
     r.draw_text(70, 12, vpill_x - 2, FontRole::UiBold, 11, brand_lbl, pal.text_primary);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rounded_rect(vpill_x, 11, 30, 16, 4, pal.accent_soft);
-        c.stroke_rounded_rect(vpill_x, 11, 30, 16, 4, with_alpha(pal.accent, 110));
+        let mut c = r.canvas();
+        c.fill_rounded_rect(vpill_x, 11, vpill_w, 16, 4, pal.accent_soft);
+        c.stroke_rounded_rect(vpill_x, 11, vpill_w, 16, 4, with_alpha(pal.accent, 110));
     }
     let lang = state.language;
-    r.draw_text(vpill_x + 4, 13, vpill_x + 29, FontRole::MonoBold, 9, "v3.1", pal.accent);
+    r.draw_text(vpill_x + 4, 13, vpill_x + vpill_w - 2, FontRole::MonoBold, 9, &short_ver, pal.accent);
     r.draw_text_ellipsis(
         70,
         29,
@@ -556,7 +579,7 @@ fn draw_top_command_bar(
         pal.text_muted,
     );
 
-    // Compact 9-Port Active Selector + Quick Check Updates pill (fits cleanly beside UNI_SEARCH_X = 548)
+    // Compact 9-Port Active Selector + Quick Check Updates pill (fits cleanly beside search box)
     let sw_x = 198;
     let sw_y = 9;
     let sw_h = 36;
@@ -579,7 +602,7 @@ fn draw_top_command_bar(
         pal.accent
     };
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             pick_rc.x,
             pick_rc.y,
@@ -669,17 +692,18 @@ fn draw_top_command_bar(
         &chk_txt,
         chk_col,
     );
-    state.hit_rects.push((pick_rc, HitId::UniTogglePortPicker));
-    state.hit_rects.push((chk_rc, HitId::UniCheckPortUpdates));
+    state.push_hit(pick_rc, HitId::UniTogglePortPicker);
+    state.push_hit(chk_rc, HitId::UniCheckPortUpdates);
 
-    // Global Setting Search box (matches native EDIT control UNI_SEARCH_*)
+    // Responsive Global Setting Search box (matches native EDIT control `state.uni_search_rect()`)
+    let s_rc = state.uni_search_rect();
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
-            UNI_SEARCH_X - 18,
-            UNI_SEARCH_Y - 2,
-            UNI_SEARCH_W + 38,
-            UNI_SEARCH_H + 4,
+            s_rc.x - 18,
+            s_rc.y - 2,
+            s_rc.w + 38,
+            s_rc.h + 4,
             8,
             pal.bg_surface,
         );
@@ -689,22 +713,22 @@ fn draw_top_command_bar(
             pal.border_strong
         };
         c.stroke_rounded_rect(
-            UNI_SEARCH_X - 18,
-            UNI_SEARCH_Y - 2,
-            UNI_SEARCH_W + 38,
-            UNI_SEARCH_H + 4,
+            s_rc.x - 18,
+            s_rc.y - 2,
+            s_rc.w + 38,
+            s_rc.h + 4,
             8,
             border,
         );
         // Magnifier circle
-        c.stroke_rounded_rect(UNI_SEARCH_X - 12, UNI_SEARCH_Y + 6, 9, 9, 4, pal.text_muted);
+        c.stroke_rounded_rect(s_rc.x - 12, s_rc.y + 6, 9, 9, 4, pal.text_muted);
     }
     if draw_search_text {
         if state.uni_search.is_empty() {
             r.draw_text_ellipsis(
-                UNI_SEARCH_X + 2,
-                UNI_SEARCH_Y + 6,
-                UNI_SEARCH_X + UNI_SEARCH_W,
+                s_rc.x + 2,
+                s_rc.y + 5,
+                s_rc.x + s_rc.w,
                 FontRole::UiReg,
                 11,
                 uni_t(lang, "Find a setting, env, or DLL..."),
@@ -712,9 +736,9 @@ fn draw_top_command_bar(
             );
         } else {
             r.draw_text_ellipsis(
-                UNI_SEARCH_X + 2,
-                UNI_SEARCH_Y + 6,
-                UNI_SEARCH_X + UNI_SEARCH_W - 6,
+                s_rc.x + 2,
+                s_rc.y + 5,
+                s_rc.x + s_rc.w - 6,
                 FontRole::UiMed,
                 11,
                 &state.uni_search,
@@ -723,16 +747,25 @@ fn draw_top_command_bar(
         }
     }
     if !state.uni_search.is_empty() {
-        let clr_rc = UiRect::new(UNI_SEARCH_X + UNI_SEARCH_W, UNI_SEARCH_Y + 2, 18, 22);
+        let clr_rc = UiRect::new(s_rc.x + s_rc.w, s_rc.y + 2, 18, 22);
         r.draw_text(clr_rc.x + 5, clr_rc.y + 4, clr_rc.x + 18, FontRole::UiBold, 12, "×", pal.text_secondary);
-        state.hit_rects.push((clr_rc, HitId::UniSearchClear));
+        state.push_hit(clr_rc, HitId::UniSearchClear);
     }
 
+    // Right-anchored cluster (matches `state.uni_search_rect()` math exactly)
+    let min_rc = UiRect::new(vw - 88, 12, 24, 28);
+    let max_rc = UiRect::new(vw - 60, 12, 24, 28);
+    let cls_rc = UiRect::new(vw - 32, 12, 24, 28);
+    let upd_w = 104;
+    let upd_x = min_rc.x - upd_w - 8;
+    let prof_w = 80;
+    let prof_x = upd_x - prof_w - 6;
+    let hw_w = if vw >= 1440 { 180 } else { 146 };
+    let hw_x = prof_x - hw_w - 6;
+
     // Real Hardware Badge (GPU + VRAM)
-    let hw_x = 792;
-    let hw_w = 146;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(hw_x, 12, hw_w, 30, 8, pal.bg_elevated);
         c.stroke_rounded_rect(hw_x, 12, hw_w, 30, 8, pal.border_strong);
         let dot_col = if state.hw.is_amd {
@@ -747,7 +780,7 @@ fn draw_top_command_bar(
     let gpu_badge = format!("{} • {}G", state.hw.short_gpu_name(), state.hw.vram_gb_rounded());
     r.draw_text_ellipsis(
         hw_x + 22,
-        20,
+        19,
         hw_x + hw_w - 6,
         FontRole::UiBold,
         11,
@@ -756,12 +789,10 @@ fn draw_top_command_bar(
     );
 
     // Profile Selector Pill
-    let prof_x = 944;
-    let prof_w = 80;
     let prof_rc = UiRect::new(prof_x, 12, prof_w, 30);
     let prof_hover = state.hover_id == HitId::UniProfileCycle;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             prof_x,
             12,
@@ -777,13 +808,11 @@ fn draw_top_command_bar(
         2 => "Ultra RT",
         _ => uni_t(lang, "Profile 1"),
     };
-    r.draw_text_ellipsis(prof_x + 9, 20, prof_x + prof_w - 15, FontRole::UiMed, 11, prof_lbl, pal.text_primary);
+    r.draw_text_ellipsis(prof_x + 9, 19, prof_x + prof_w - 15, FontRole::UiMed, 11, prof_lbl, pal.text_primary);
     r.draw_text(prof_x + prof_w - 13, 20, prof_x + prof_w - 4, FontRole::UiBold, 10, "▾", pal.text_muted);
-    state.hit_rects.push((prof_rc, HitId::UniProfileCycle));
+    state.push_hit(prof_rc, HitId::UniProfileCycle);
 
-    // Clean Update Status Pill (Check OTA / v4.0.0 OK / Update!)
-    let upd_x = 1030;
-    let upd_w = 104;
+    // Clean Update Status Pill (Check OTA / v4.1.0 OK / Update!)
     let upd_rc = UiRect::new(upd_x, 12, upd_w, 30);
     let upd_hover = state.hover_id == HitId::BtnUpdatePill;
     let (upd_bg, upd_bd, upd_col, upd_txt) = match &state.update_state {
@@ -825,27 +854,41 @@ fn draw_top_command_bar(
         ),
     };
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(upd_x, 12, upd_w, 30, 14, upd_bg);
         c.stroke_rounded_rect(upd_x, 12, upd_w, 30, 14, upd_bd);
         c.fill_circle_aa((upd_x + 12) as f32, 27.0, 2.8, upd_col);
     }
     r.draw_text_ellipsis(upd_x + 20, 20, upd_x + upd_w - 6, FontRole::UiBold, 10, &upd_txt, upd_col);
-    state.hit_rects.push((upd_rc, HitId::BtnUpdatePill));
+    state.push_hit(upd_rc, HitId::BtnUpdatePill);
 
-    // Window Minimize & Close buttons
-    let min_rc = UiRect::new(UNI_W - 60, 12, 24, 28);
-    let cls_rc = UiRect::new(UNI_W - 32, 12, 24, 28);
+    // Window Minimize, Maximize/Restore & Close buttons
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         if state.hover_id == HitId::BtnMinimize {
             c.fill_rounded_rect(min_rc.x, min_rc.y, min_rc.w, min_rc.h, 6, Rgba::new(255, 255, 255, 26));
+        }
+        if state.hover_id == HitId::BtnMaximize {
+            c.fill_rounded_rect(max_rc.x, max_rc.y, max_rc.w, max_rc.h, 6, Rgba::new(255, 255, 255, 26));
         }
         if state.hover_id == HitId::BtnClose {
             c.fill_rounded_rect(cls_rc.x, cls_rc.y, cls_rc.w, cls_rc.h, 6, pal.danger);
         }
+        // Crisp vector maximize/restore glyph
+        let mg = if state.hover_id == HitId::BtnMaximize {
+            pal.text_primary
+        } else {
+            pal.text_secondary
+        };
+        if state.is_maximized {
+            c.stroke_rounded_rect(max_rc.x + 8, max_rc.y + 8, 9, 9, 1, mg);
+            c.fill_rect(max_rc.x + 6, max_rc.y + 10, 9, 9, if state.hover_id == HitId::BtnMaximize { Rgba::new(40, 46, 60, 255) } else { pal.bg_topbar });
+            c.stroke_rounded_rect(max_rc.x + 6, max_rc.y + 10, 9, 9, 1, mg);
+        } else {
+            c.stroke_rounded_rect(max_rc.x + 7, max_rc.y + 9, 10, 10, 1, mg);
+        }
     }
-    r.draw_text(min_rc.x + 8, min_rc.y + 5, min_rc.x + 20, FontRole::UiBold, 13, "–", pal.text_primary);
+    r.draw_text(min_rc.x + 7, min_rc.y + 5, min_rc.x + 20, FontRole::UiBold, 13, "–", pal.text_primary);
     r.draw_text(
         cls_rc.x + 7,
         cls_rc.y + 5,
@@ -855,15 +898,18 @@ fn draw_top_command_bar(
         "×",
         pal.text_primary,
     );
-    state.hit_rects.push((min_rc, HitId::BtnMinimize));
-    state.hit_rects.push((cls_rc, HitId::BtnClose));
+    state.push_hit(min_rc, HitId::BtnMinimize);
+    state.push_hit(max_rc, HitId::BtnMaximize);
+    state.push_hit(cls_rc, HitId::BtnClose);
 }
 
 fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
+    let (_, vh) = state.uni_viewport();
     let rail_y = UNI_TOP_H;
-    let rail_h = UNI_H - UNI_TOP_H - UNI_DOCK_H;
+    let rail_h = (vh - UNI_TOP_H - UNI_DOCK_H).max(300);
+    state.push_hit(UiRect::new(0, rail_y, UNI_RAIL_W, rail_h), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rect(0, rail_y, UNI_RAIL_W, rail_h, pal.bg_rail);
         c.fill_rect(UNI_RAIL_W - 1, rail_y, 1, rail_h, pal.border_subtle);
     }
@@ -886,7 +932,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         };
 
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             if active {
                 c.fill_rounded_rect(bx, by, bw, bh, 11, pal.accent_soft);
                 c.stroke_rounded_rect(bx, by, bw, bh, 11, with_alpha(pal.accent, 115));
@@ -918,13 +964,13 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
             lbl,
             col,
         );
-        state.hit_rects.push((rc, HitId::UniNav(tab)));
+        state.push_hit(rc, HitId::UniNav(tab));
     }
 
     // Bottom Quick Links: Official Discord Clyde, Official Buy Me a Coffee Cup, Language Globe + tag, Terminal
-    let foot_y = rail_y + rail_h - 186;
+    let foot_y = (rail_y + rail_h - 186).max(rail_y + 298);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rect(12, foot_y - 10, UNI_RAIL_W - 24, 1, pal.border_subtle);
     }
 
@@ -932,7 +978,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     let dc_rc = UiRect::new(13, foot_y, 42, 36);
     let dc_hov = state.hover_id == HitId::BtnJoinDiscord;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let tile_bg = if dc_hov {
             Rgba::new(46, 53, 102, 255)
         } else {
@@ -953,13 +999,13 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         );
     }
     r.draw_discord_logo_scaled(dc_rc.x + 9, dc_rc.y + 6, 24);
-    state.hit_rects.push((dc_rc, HitId::BtnJoinDiscord));
+    state.push_hit(dc_rc, HitId::BtnJoinDiscord);
 
     // 2. Official Buy Me a Coffee Logo Tile (dark warm tile so yellow/white/black cup pops)
     let bmac_rc = UiRect::new(13, foot_y + 44, 42, 36);
     let bmac_hov = state.hover_id == HitId::BtnSupportCreator;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let tile_bg = if bmac_hov {
             Rgba::new(61, 51, 27, 255)
         } else {
@@ -980,7 +1026,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         );
     }
     r.draw_bmac_logo_scaled(bmac_rc.x + 8, bmac_rc.y + 5, 26);
-    state.hit_rects.push((bmac_rc, HitId::BtnSupportCreator));
+    state.push_hit(bmac_rc, HitId::BtnSupportCreator);
 
     // 3. World Globe + Corner Language Pill Tile (EN / TR / 中)
     let lang_rc = UiRect::new(13, foot_y + 88, 42, 36);
@@ -991,7 +1037,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         Language::Chinese => "中",
     };
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let tile_bg = if lang_hov {
             Rgba::new(42, 50, 68, 255)
         } else {
@@ -1036,7 +1082,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
             if lang_hov { pal.accent } else { pal.text_primary },
         );
     }
-    state.hit_rects.push((lang_rc, HitId::UniLangCycle));
+    state.push_hit(lang_rc, HitId::UniLangCycle);
 
     // 4. Terminal Console Window + Non-Overlapping Count Badge Tile
     let log_rc = UiRect::new(13, foot_y + 132, 42, 36);
@@ -1047,7 +1093,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         Some(state.logs.len().min(99).to_string())
     };
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let tile_bg = if state.log_drawer_open {
             pal.accent_soft
         } else if log_hov {
@@ -1105,7 +1151,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
             pal.text_on_accent,
         );
     }
-    state.hit_rects.push((log_rc, HitId::BtnActivityLog));
+    state.push_hit(log_rc, HitId::BtnActivityLog);
 }
 
 fn draw_top5_preset_bar(
@@ -1128,7 +1174,7 @@ fn draw_top5_preset_bar(
         let hover = state.hover_id == HitId::UniPreset(preset);
 
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             let bg = if active {
                 pal.accent
             } else if hover {
@@ -1174,7 +1220,7 @@ fn draw_top5_preset_bar(
             uni_t(state.language, preset.subtitle()),
             sub_col,
         );
-        state.hit_rects.push((rc, HitId::UniPreset(preset)));
+        state.push_hit(rc, HitId::UniPreset(preset));
     }
 }
 
@@ -1201,7 +1247,7 @@ fn draw_home_view(
 
     // Hero Header Pill
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, 248, 22, 11, pal.accent_soft);
         c.stroke_rounded_rect(cx, cy, 248, 22, 11, with_alpha(pal.accent, 115));
         c.fill_circle_aa((cx + 12) as f32, (cy + 11) as f32, 3.0, pal.accent);
@@ -1226,7 +1272,7 @@ fn draw_home_view(
     let hov_gfx = state.hover_id == HitId::UniNav(UniversalTab::Graphics);
     let hov_fix = state.hover_id == HitId::UniOneClickFixAll;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             btn_gfx.x,
             btn_gfx.y,
@@ -1286,8 +1332,8 @@ fn draw_home_view(
         fix_lbl,
         pal.text_on_accent,
     );
-    state.hit_rects.push((btn_gfx, HitId::UniNav(UniversalTab::Graphics)));
-    state.hit_rects.push((btn_fix, HitId::UniOneClickFixAll));
+    state.push_hit(btn_gfx, HitId::UniNav(UniversalTab::Graphics));
+    state.push_hit(btn_fix, HitId::UniOneClickFixAll);
 
     cy += 26;
     let hero_title = format!("{} {}", active_rt.full_label(state.hw.is_amd), uni_t(lang, "Command Center"));
@@ -1326,7 +1372,7 @@ fn draw_home_view(
         let det = rt == RuntimeTarget::TrainerOnly || state.uni_paths.get(rt).is_some();
         let has_upd = rt.port_index().map(|idx| state.port_updates[idx].can_update()).unwrap_or(false);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             let bg = if active {
                 pal.accent
             } else if hover {
@@ -1378,7 +1424,7 @@ fn draw_home_view(
             px + 17 + ((strip_pw - 24 - lw) / 2).max(0)
         };
         r.draw_text_ellipsis(lx, cy + 8, px + strip_pw - 5, FontRole::UiBold, 10, lbl, col);
-        state.hit_rects.push((rc, HitId::UniRuntime(rt)));
+        state.push_hit(rc, HitId::UniRuntime(rt));
     }
     cy += strip_h + 10;
 
@@ -1443,7 +1489,7 @@ fn draw_home_view(
     for (i, (kicker, pill, main_val, sub_val, col)) in cards.iter().enumerate() {
         let kx = cx + (i as i32) * (card_w + card_gap);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(kx, cy, card_w, card_h, 12, pal.bg_surface);
             c.stroke_rounded_rect(
                 kx,
@@ -1479,7 +1525,7 @@ fn draw_home_view(
         // Embed Live Trainer-Only Process Scanner & Injector right here on Home!
         let inj_h = 192;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(cx, cy, cw, inj_h, 14, pal.bg_surface);
             c.stroke_rounded_rect(cx, cy, cw, inj_h, 14, with_alpha(pal.accent, 145));
         }
@@ -1505,7 +1551,7 @@ fn draw_home_view(
         ] {
             let hov = state.hover_id == hit;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     rc.x,
                     rc.y,
@@ -1539,13 +1585,13 @@ fn draw_home_view(
                 lbl,
                 if is_accent { pal.text_on_accent } else { pal.text_primary },
             );
-            state.hit_rects.push((rc, hit));
+            state.push_hit(rc, hit);
         }
 
         let proc_hits = [HitId::ProcRow0, HitId::ProcRow1, HitId::ProcRow2];
         if state.standalone_procs.is_empty() {
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(cx + 14, cy + 44, cw - 28, 98, 9, pal.bg_well);
                 c.stroke_rounded_rect(cx + 14, cy + 44, cw - 28, 98, 9, pal.border_subtle);
             }
@@ -1568,16 +1614,21 @@ fn draw_home_view(
                 pal.text_secondary,
             );
         } else {
-            for (i, proc) in state.standalone_procs.iter().take(3).enumerate() {
+            let proc_count = state.standalone_procs.len().min(3);
+            for i in 0..proc_count {
+                let (pid, exe_name, port_tag, already_injected) = {
+                    let proc = &state.standalone_procs[i];
+                    (proc.pid, proc.exe_name.clone(), proc.port_tag, proc.already_injected)
+                };
                 let py = cy + 44 + (i as i32) * 34;
                 let prc = UiRect::new(cx + 14, py, cw - 28, 28);
-                let sel = state.selected_pid == Some(proc.pid);
+                let sel = state.selected_pid == Some(pid);
                 {
-                    let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                    let mut c = r.canvas();
                     c.fill_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, if sel { pal.accent_soft } else { pal.bg_well });
                     c.stroke_rounded_rect(prc.x, prc.y, prc.w, prc.h, 7, if sel { pal.accent } else { pal.border_subtle });
                 }
-                let line = format!("{}  [PID {}]  •  {}", proc.exe_name, proc.pid, proc.port_tag);
+                let line = format!("{exe_name}  [PID {pid}]  •  {port_tag}");
                 r.draw_text_ellipsis(prc.x + 12, prc.y + 7, prc.x + prc.w - 110, FontRole::MonoBold, 11, &line, pal.text_primary);
                 r.draw_text_right(
                     prc.x + prc.w - 12,
@@ -1585,17 +1636,17 @@ fn draw_home_view(
                     prc.x + prc.w - 105,
                     FontRole::MonoBold,
                     10,
-                    if proc.already_injected { "INJECTED" } else { "READY" },
-                    if proc.already_injected { pal.success } else { pal.accent },
+                    if already_injected { "INJECTED" } else { "READY" },
+                    if already_injected { pal.success } else { pal.accent },
                 );
-                state.hit_rects.push((prc, proc_hits[i]));
+                state.push_hit(prc, proc_hits[i]);
             }
         }
 
         // Auto-Inject toggle & Custom DLL info at bottom of injector bar
         let auto_rc = UiRect::new(cx + 16, cy + inj_h - 32, 265, 24);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(
                 auto_rc.x,
                 auto_rc.y,
@@ -1634,19 +1685,19 @@ fn draw_home_view(
             },
             if state.auto_inject_standalone { pal.success } else { pal.text_secondary },
         );
-        state.hit_rects.push((auto_rc, HitId::ToggleAutoInject));
+        state.push_hit(auto_rc, HitId::ToggleAutoInject);
 
         if let Some(ref custom) = state.custom_dll_path {
             let lbl = format!("Custom DLL: {}", custom.display());
             r.draw_text_ellipsis(cx + 294, cy + inj_h - 26, cx + cw - 86, FontRole::MonoReg, 10, &lbl, pal.warning);
             let clr_dll = UiRect::new(cx + cw - 76, cy + inj_h - 32, 62, 24);
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(clr_dll.x, clr_dll.y, clr_dll.w, clr_dll.h, 6, pal.bg_elevated);
                 c.stroke_rounded_rect(clr_dll.x, clr_dll.y, clr_dll.w, clr_dll.h, 6, pal.border_strong);
             }
             r.draw_text(clr_dll.x + 14, clr_dll.y + 5, clr_dll.x + clr_dll.w - 4, FontRole::UiBold, 10, uni_t(lang, "Clear"), pal.text_primary);
-            state.hit_rects.push((clr_dll, HitId::BtnClearCustomDll));
+            state.push_hit(clr_dll, HitId::BtnClearCustomDll);
         }
 
         cy += inj_h + 14;
@@ -1658,9 +1709,9 @@ fn draw_home_view(
         let is_installed = is_runtime_installed(state, active_rt);
         let rt_name = active_rt.short_label();
         let bogdy_ver = if state.bogdy_version.is_empty() {
-            "v3.1.1"
+            "v3.1.1".to_owned()
         } else {
-            state.bogdy_version.as_str()
+            state.bogdy_version.clone()
         };
         let path_str = state
             .uni_paths
@@ -1669,7 +1720,7 @@ fn draw_home_view(
             .unwrap_or_else(|| format!("No {rt_name} folder selected — click Browse Folder to locate it."));
 
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(cx, cy, cw, bar_h, 14, pal.bg_surface);
             c.stroke_rounded_rect(
                 cx,
@@ -1716,7 +1767,7 @@ fn draw_home_view(
             let gh_x = cx + 16 + hdr_w + 10;
             let gh_w = 98;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(gh_x, cy + 9, gh_w, 20, 6, Rgba::new(251, 180, 36, 44));
                 c.stroke_rounded_rect(gh_x, cy + 9, gh_w, 20, 6, pal.warning);
             }
@@ -1746,7 +1797,7 @@ fn draw_home_view(
                 (pal.accent_soft, with_alpha(pal.accent, 140), pal.accent)
             };
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(bv_x, cy + 9, bv_w, 20, 6, bv_bg);
                 c.stroke_rounded_rect(bv_x, cy + 9, bv_w, 20, 6, bv_bd);
             }
@@ -1785,7 +1836,7 @@ fn draw_home_view(
         let path_w = (btn_browse.x - (cx + 16) - 10).max(160);
 
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(cx + 16, cy + 42, path_w, 34, 8, pal.bg_well);
             c.stroke_rounded_rect(cx + 16, cy + 42, path_w, 34, 8, pal.border_strong);
 
@@ -1877,9 +1928,9 @@ fn draw_home_view(
             pal.text_secondary,
         );
 
-        state.hit_rects.push((btn_browse, HitId::UniBrowseRuntime(active_rt)));
-        state.hit_rects.push((btn_inst, HitId::UniInstallRuntime(active_rt)));
-        state.hit_rects.push((btn_safe, HitId::BtnSafeLaunch));
+        state.push_hit(btn_browse, HitId::UniBrowseRuntime(active_rt));
+        state.push_hit(btn_inst, HitId::UniInstallRuntime(active_rt));
+        state.push_hit(btn_safe, HitId::BtnSafeLaunch);
 
         // Upstream Repo & Per-Port Auto-Update / Fresh Download Strip
         let upd_y = cy + 84;
@@ -1887,7 +1938,8 @@ fn draw_home_view(
         let repo = universal_ops::port_upstream_repo(active_rt);
         let port_dir_missing = state.uni_paths.get(active_rt).is_none();
         let has_upstream = repo.host_kind != RepoHostKind::None;
-        let port_upd = active_rt.port_index().map(|idx| &state.port_updates[idx]);
+        let port_upd = active_rt.port_index().map(|idx| state.port_updates[idx].clone());
+        let port_upd = port_upd.as_ref();
         let can_upd = port_upd.map(|u| u.can_update()).unwrap_or(false);
         let is_busy_dl = matches!(port_upd, Some(PortUpdateState::Downloading { .. }));
         let is_checking = matches!(port_upd, Some(PortUpdateState::Checking));
@@ -1929,7 +1981,7 @@ fn draw_home_view(
             .map(|rc| rc.x - 10)
             .unwrap_or(act_chk_rc.x - 10);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             let strip_bd = if can_upd {
                 with_alpha(pal.warning, 145)
             } else if show_fresh_dl {
@@ -2007,7 +2059,7 @@ fn draw_home_view(
             if has_repo_url { pal.accent } else { pal.text_muted },
         );
         if has_repo_url {
-            state.hit_rects.push((repo_rc, HitId::UniOpenPortRepo));
+            state.push_hit(repo_rc, HitId::UniOpenPortRepo);
         }
 
         let status_x = repo_rc.x + repo_w + 12;
@@ -2020,7 +2072,7 @@ fn draw_home_view(
                 };
                 let bar_w = (strip_text_max_x - status_x - 160).clamp(80, 240);
                 {
-                    let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                    let mut c = r.canvas();
                     c.fill_rounded_rect(status_x, upd_y + 11, bar_w, 8, 4, Rgba::new(255, 255, 255, 22));
                     c.fill_rounded_rect(
                         status_x,
@@ -2072,7 +2124,7 @@ fn draw_home_view(
             chk_btn_lbl,
             pal.text_primary,
         );
-        state.hit_rects.push((act_chk_rc, HitId::UniCheckPortUpdates));
+        state.push_hit(act_chk_rc, HitId::UniCheckPortUpdates);
         if let (Some(drc), Some((ref dl_lbl, is_fresh, disabled))) = (dl_upd_rc, dl_upd_lbl) {
             let dtw = r.measure(FontRole::UiBold, 10, dl_lbl);
             let dcol = if disabled {
@@ -2092,7 +2144,7 @@ fn draw_home_view(
                 dcol,
             );
             if !disabled {
-                state.hit_rects.push((drc, HitId::UniUpdateActivePort));
+                state.push_hit(drc, HitId::UniUpdateActivePort);
             }
         }
         if let Some(rrc) = repo_btn_rc {
@@ -2107,7 +2159,7 @@ fn draw_home_view(
                 rlbl,
                 pal.accent,
             );
-            state.hit_rects.push((rrc, HitId::UniOpenPortRepo));
+            state.push_hit(rrc, HitId::UniOpenPortRepo);
         }
 
         if show_bogdy_amd_warn {
@@ -2117,7 +2169,7 @@ fn draw_home_view(
                 "Bogdy {bogdy_ver} is AMD-only — use VODKA/Larp on NVIDIA (or VIctory Suspect for NVIDIA GPUs)"
             );
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(cx + 16, warn_y, cw - 32, warn_h, 7, Rgba::new(48, 34, 14, 240));
                 c.stroke_rounded_rect(cx + 16, warn_y, cw - 32, warn_h, 7, pal.warning);
                 c.fill_rounded_rect(cx + 17, warn_y + 4, 3, warn_h - 8, 2, pal.warning);
@@ -2139,7 +2191,7 @@ fn draw_home_view(
     // Top 5 Performance Presets Card
     let preset_card_h = 104;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, cw, preset_card_h, 14, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, preset_card_h, 14, pal.border_subtle);
     }
@@ -2159,7 +2211,7 @@ fn draw_home_view(
     let stock_rc = UiRect::new(open_gfx_rc.x - stock_w - 8, cy + 8, stock_w, 24);
     let stock_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let sbg = if stock_active {
             with_alpha(pal.success, if stock_hov { 56 } else { 38 })
         } else if stock_hov {
@@ -2185,14 +2237,14 @@ fn draw_home_view(
         stock_lbl,
         if stock_active || stock_hov { pal.success } else { pal.text_primary },
     );
-    state.hit_rects.push((stock_rc, HitId::UniResetStockZeroIntervention));
+    state.push_hit(stock_rc, HitId::UniResetStockZeroIntervention);
     let sub_max_x = if state.uni_can_undo_preset {
         let ulbl = uni_t(lang, "↺ Undo Preset");
         let uw = (r.measure(FontRole::UiBold, 10, ulbl) + 16).clamp(84, 128);
         let undo_rc = UiRect::new(stock_rc.x - uw - 8, cy + 8, uw, 24);
         let undo_hov = state.hover_id == HitId::UniUndoPreset;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(
                 undo_rc.x,
                 undo_rc.y,
@@ -2217,7 +2269,7 @@ fn draw_home_view(
             ulbl,
             pal.warning,
         );
-        state.hit_rects.push((undo_rc, HitId::UniUndoPreset));
+        state.push_hit(undo_rc, HitId::UniUndoPreset);
         undo_rc.x - 10
     } else {
         stock_rc.x - 10
@@ -2235,7 +2287,7 @@ fn draw_home_view(
         );
     }
     r.draw_text_right(cx + cw - 16, cy + 13, open_gfx_rc.x, FontRole::UiBold, 11, open_gfx_lbl, pal.accent);
-    state.hit_rects.push((open_gfx_rc, HitId::UniNav(UniversalTab::Graphics)));
+    state.push_hit(open_gfx_rc, HitId::UniNav(UniversalTab::Graphics));
     draw_top5_preset_bar(r, state, pal, cx + 14, cy + 40, cw - 28);
     cy += preset_card_h + 14;
 
@@ -2483,7 +2535,7 @@ fn draw_home_view(
     let busy_extra = if state.uni_feature_busy.is_some() { 28 } else { 0 };
     let panel_h = 46 + busy_extra + (rows as i32) * row_step + 10;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, cw, panel_h, 14, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, panel_h, 14, pal.border_subtle);
     }
@@ -2508,7 +2560,7 @@ fn draw_home_view(
         let act = feat_tab == tid;
         let hov = state.hover_id == HitId::UniFeatureTab(tid);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(
                 trc.x,
                 trc.y,
@@ -2542,7 +2594,7 @@ fn draw_home_view(
             tlbl,
             if act { pal.accent } else { pal.text_secondary },
         );
-        state.hit_rects.push((trc, HitId::UniFeatureTab(tid)));
+        state.push_hit(trc, HitId::UniFeatureTab(tid));
     }
 
     let mut grid_y = cy + 42;
@@ -2554,7 +2606,7 @@ fn draw_home_view(
         };
         let bw = cw - 28;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(cx + 14, grid_y, bw, 20, 6, pal.bg_well);
             c.fill_rounded_rect(
                 cx + 14,
@@ -2593,7 +2645,7 @@ fn draw_home_view(
                 _ => (pal.accent_soft, pal.accent, with_alpha(pal.accent, 110)),
             };
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     rc.x,
                     rc.y,
@@ -2630,7 +2682,7 @@ fn draw_home_view(
                 badge,
                 badge_fg,
             );
-            state.hit_rects.push((rc, *hit));
+            state.push_hit(rc, *hit);
         }
     } else if hub_feature_idxs.is_empty() {
         r.draw_text(
@@ -2675,7 +2727,7 @@ fn draw_home_view(
             let act_w = (r.measure(FontRole::MonoBold, 9, spec.action_label) + 18).clamp(84, 132);
             let act_x = rc.x + rc.w - act_w - 10;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     rc.x,
                     rc.y,
@@ -2709,7 +2761,7 @@ fn draw_home_view(
                 spec.action_label,
                 st_col,
             );
-            state.hit_rects.push((rc, hit));
+            state.push_hit(rc, hit);
         }
     }
 
@@ -2743,7 +2795,7 @@ fn draw_settings_view(
             let active = state.uni_tune_sub == sub;
             let hover = state.hover_id == HitId::UniTuneSub(sub);
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 if active {
                     c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 7, pal.accent_soft);
                     c.fill_rect(rc.x + 8, rc.y + rc.h - 2, rc.w - 16, 2, pal.accent);
@@ -2760,7 +2812,7 @@ fn draw_settings_view(
                 lbl,
                 if active { pal.text_primary } else { pal.text_muted },
             );
-            state.hit_rects.push((rc, HitId::UniTuneSub(sub)));
+            state.push_hit(rc, HitId::UniTuneSub(sub));
             sx += sw + 6;
         }
     } else {
@@ -2771,7 +2823,7 @@ fn draw_settings_view(
             let active = state.uni_gfx_sub == sub;
             let hover = state.hover_id == HitId::UniGfxSub(sub);
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 if active {
                     c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 7, pal.accent_soft);
                     c.fill_rect(rc.x + 8, rc.y + rc.h - 2, rc.w - 16, 2, pal.accent);
@@ -2788,13 +2840,13 @@ fn draw_settings_view(
                 lbl,
                 if active { pal.text_primary } else { pal.text_muted },
             );
-            state.hit_rects.push((rc, HitId::UniGfxSub(sub)));
+            state.push_hit(rc, HitId::UniGfxSub(sub));
             sx += sw + 4;
         }
     }
     cy += 34;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rect(cx, cy - 4, cw, 1, pal.border_subtle);
     }
 
@@ -2858,7 +2910,7 @@ fn draw_settings_view(
             )
         };
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(cx, cy, cw, adv_h, 8, pal.bg_surface);
             c.stroke_rounded_rect(cx, cy, cw, adv_h, 8, with_alpha(pal.accent, 115));
             c.fill_rounded_rect(cx + 6, cy + 5, adv_badge_w, 20, 5, pal.accent_soft);
@@ -2871,7 +2923,7 @@ fn draw_settings_view(
             let undo_rc = UiRect::new(right_edge - uw, cy + 3, uw, 24);
             let undo_hov = state.hover_id == HitId::UniUndoPreset;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     undo_rc.x,
                     undo_rc.y,
@@ -2896,7 +2948,7 @@ fn draw_settings_view(
                 ulbl,
                 pal.warning,
             );
-            state.hit_rects.push((undo_rc, HitId::UniUndoPreset));
+            state.push_hit(undo_rc, HitId::UniUndoPreset);
             right_edge = undo_rc.x - 6;
         }
         if state.uni_stock_zero_intervention {
@@ -2905,7 +2957,7 @@ fn draw_settings_view(
             let sp_rc = UiRect::new(right_edge - sp_w, cy + 3, sp_w, 24);
             let sp_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     sp_rc.x,
                     sp_rc.y,
@@ -2926,7 +2978,7 @@ fn draw_settings_view(
                 sp_lbl,
                 pal.success,
             );
-            state.hit_rects.push((sp_rc, HitId::UniResetStockZeroIntervention));
+            state.push_hit(sp_rc, HitId::UniResetStockZeroIntervention);
             right_edge = sp_rc.x - 6;
         }
         let adv_text_max_x = right_edge - 4;
@@ -2989,19 +3041,19 @@ fn draw_settings_view(
     if visible.is_empty() {
         let box_rc = UiRect::new(cx, cy + 8, cw, 92);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(box_rc.x, box_rc.y, box_rc.w, box_rc.h, 14, pal.bg_surface);
             c.stroke_rounded_rect(box_rc.x, box_rc.y, box_rc.w, box_rc.h, 14, pal.border_subtle);
         }
         r.draw_text(cx + 24, cy + 28, cx + cw - 24, FontRole::UiBold, 13, uni_t(lang, "No settings match your current filter."), pal.text_secondary);
         let rst = UiRect::new(cx + 24, cy + 56, 136, 28);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(rst.x, rst.y, rst.w, rst.h, 8, pal.accent_soft);
             c.stroke_rounded_rect(rst.x, rst.y, rst.w, rst.h, 8, pal.accent);
         }
         r.draw_text(rst.x + 18, rst.y + 7, rst.x + rst.w - 6, FontRole::UiBold, 11, uni_t(lang, "Reset Filters"), pal.accent);
-        state.hit_rects.push((rst, HitId::UniSearchClear));
+        state.push_hit(rst, HitId::UniSearchClear);
         state.uni_max_scroll = 0;
         return;
     }
@@ -3030,7 +3082,7 @@ fn draw_settings_view(
                 state.close_on_play,
             );
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(
                     row_rc.x,
                     row_rc.y,
@@ -3067,13 +3119,13 @@ fn draw_settings_view(
             let bw = r.measure(FontRole::MonoBold, 9, spec.badge) + 12;
             let bx = row_rc.x + cw - 216 - bw - 10;
             {
-                let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                let mut c = r.canvas();
                 c.fill_rounded_rect(bx, row_rc.y + 12, bw, 18, 5, Rgba::new(255, 255, 255, 14));
             }
             r.draw_text(bx + 6, row_rc.y + 15, bx + bw - 2, FontRole::MonoBold, 9, spec.badge, pal.text_secondary);
 
             // Register row hover inspection first (controls on top override click!)
-            state.hit_rects.push((row_rc, HitId::UniSettingRow(spec.id)));
+            state.push_hit(row_rc, HitId::UniSettingRow(spec.id));
 
             match spec.kind {
                 ControlKind::Toggle => {
@@ -3084,7 +3136,7 @@ fn draw_settings_view(
                     );
                     let tog_rc = UiRect::new(row_rc.x + cw - 58, row_rc.y + 10, 44, 22);
                     {
-                        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                        let mut c = r.canvas();
                         c.draw_toggle_switch(
                             tog_rc.x,
                             tog_rc.y,
@@ -3095,7 +3147,7 @@ fn draw_settings_view(
                             1.0,
                         );
                     }
-                    state.hit_rects.push((tog_rc, HitId::UniSettingToggle(spec.id)));
+                    state.push_hit(tog_rc, HitId::UniSettingToggle(spec.id));
                 }
                 ControlKind::Cycle => {
                     let val = universal_ops::format_setting_value(
@@ -3109,7 +3161,7 @@ fn draw_settings_view(
                     let prev_rc = UiRect::new(ctl_x, row_rc.y + 7, 26, 28);
                     let next_rc = UiRect::new(ctl_x + ctl_w - 26, row_rc.y + 7, 26, 28);
                     {
-                        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+                        let mut c = r.canvas();
                         c.fill_rounded_rect(ctl_x, row_rc.y + 7, ctl_w, 28, 7, pal.bg_well);
                         c.stroke_rounded_rect(ctl_x, row_rc.y + 7, ctl_w, 28, 7, pal.border_strong);
                     }
@@ -3118,8 +3170,8 @@ fn draw_settings_view(
                     let vw = r.measure(FontRole::UiBold, 11, &val);
                     let vx = ctl_x + 28 + ((ctl_w - 56 - vw) / 2).max(0);
                     r.draw_text_ellipsis(vx, row_rc.y + 14, ctl_x + ctl_w - 28, FontRole::UiBold, 11, &val, pal.text_primary);
-                    state.hit_rects.push((prev_rc, HitId::UniSettingPrev(spec.id)));
-                    state.hit_rects.push((next_rc, HitId::UniSettingNext(spec.id)));
+                    state.push_hit(prev_rc, HitId::UniSettingPrev(spec.id));
+                    state.push_hit(next_rc, HitId::UniSettingNext(spec.id));
                 }
             }
         }
@@ -3139,8 +3191,9 @@ fn draw_right_inspector(
     w: i32,
     h: i32,
 ) {
+    state.push_hit(UiRect::new(x, y, w, h), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rect(x, y, w, h, pal.bg_rail);
         c.fill_rect(x, y, 1, h, pal.border_subtle);
     }
@@ -3153,15 +3206,16 @@ fn draw_right_inspector(
     let est = universal_ops::estimate_vram_and_fps(&state.uni_cfg, &state.hw, state.uni_runtime);
     let vram_h = 94;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(ix, iy, iw, vram_h, 12, pal.bg_surface);
         c.stroke_rounded_rect(ix, iy, iw, vram_h, 12, pal.border_subtle);
 
-        // 24 LED dots
+        // 24 LED dots scaled cleanly across inspector width
         let dots = 24usize;
+        let led_step = ((iw - 28) as f32) / (dots as f32);
         let filled = ((est.vram_pct as usize) * dots / 100).clamp(1, dots);
         for i in 0..dots {
-            let dx = ix + 14 + (i as i32) * 9;
+            let dx = ix + 14 + ((i as f32) * led_step).round() as i32;
             let dy = iy + 48;
             let col = if i < filled {
                 if i < 15 {
@@ -3190,7 +3244,7 @@ fn draw_right_inspector(
     let spec = universal_ops::setting_spec(state.uni_hovered_setting);
     let insp_h = 256;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(ix, iy, iw, insp_h, 12, pal.bg_surface);
         c.stroke_rounded_rect(ix, iy, iw, insp_h, 12, pal.border_subtle);
         c.fill_rect(ix + 12, iy + 150, iw - 24, 1, pal.border_subtle);
@@ -3242,7 +3296,7 @@ fn draw_right_inspector(
     let reset_one = UiRect::new(ix + 12, iy + 212, iw - 24, 30);
     let hover_r1 = state.hover_id == HitId::UniResetInspected;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             reset_one.x,
             reset_one.y,
@@ -3264,7 +3318,7 @@ fn draw_right_inspector(
         rst1_lbl,
         pal.text_primary,
     );
-    state.hit_rects.push((reset_one, HitId::UniResetInspected));
+    state.push_hit(reset_one, HitId::UniResetInspected);
     iy += insp_h + 14;
 
     // 3. Show Changed (N) + Reset Section + Save Config
@@ -3277,7 +3331,7 @@ fn draw_right_inspector(
     );
     let chg_rc = UiRect::new(ix, iy, iw, 34);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             chg_rc.x,
             chg_rc.y,
@@ -3314,25 +3368,25 @@ fn draw_right_inspector(
         &cnt_str,
         if state.uni_show_changed { pal.accent } else { pal.text_secondary },
     );
-    state.hit_rects.push((chg_rc, HitId::UniToggleChangedOnly));
+    state.push_hit(chg_rc, HitId::UniToggleChangedOnly);
     iy += 42;
 
     let rst_sec = UiRect::new(ix, iy, iw, 30);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         if state.hover_id == HitId::UniResetSection {
             c.fill_rounded_rect(rst_sec.x, rst_sec.y, rst_sec.w, rst_sec.h, 8, Rgba::new(255, 255, 255, 12));
         }
     }
     r.draw_text_ellipsis(rst_sec.x + 10, rst_sec.y + 8, rst_sec.x + iw - 8, FontRole::UiMed, 11, uni_t(lang, "Reset section to Balanced defaults"), pal.text_muted);
-    state.hit_rects.push((rst_sec, HitId::UniResetSection));
+    state.push_hit(rst_sec, HitId::UniResetSection);
     iy += 38;
 
     let rst_stock_rc = UiRect::new(ix, iy, iw, 34);
     let rst_stock_hov = state.hover_id == HitId::UniResetStockZeroIntervention;
     let stock_active = state.uni_stock_zero_intervention;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         let bg = if stock_active {
             with_alpha(pal.success, if rst_stock_hov { 54 } else { 36 })
         } else if rst_stock_hov {
@@ -3363,7 +3417,7 @@ fn draw_right_inspector(
         rst_stock_lbl,
         if stock_active || rst_stock_hov { pal.success } else { pal.text_primary },
     );
-    state.hit_rects.push((rst_stock_rc, HitId::UniResetStockZeroIntervention));
+    state.push_hit(rst_stock_rc, HitId::UniResetStockZeroIntervention);
     iy += 37;
     r.draw_text_ellipsis(
         ix + 4,
@@ -3378,7 +3432,7 @@ fn draw_right_inspector(
 
     let save_rc = UiRect::new(ix, iy, iw, 34);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(save_rc.x, save_rc.y, save_rc.w, save_rc.h, 9, pal.accent_soft);
         c.stroke_rounded_rect(save_rc.x, save_rc.y, save_rc.w, save_rc.h, 9, pal.accent);
     }
@@ -3393,7 +3447,7 @@ fn draw_right_inspector(
         save_lbl,
         pal.accent,
     );
-    state.hit_rects.push((save_rc, HitId::UniSaveConfig));
+    state.push_hit(save_rc, HitId::UniSaveConfig);
 }
 
 fn draw_keybinds_view(
@@ -3414,7 +3468,7 @@ fn draw_keybinds_view(
     r.draw_text_ellipsis(cx, cy, cx + cw - 144, FontRole::Title, 20, uni_t(lang, "Unified Keybinds & Trainer Shortcuts"), pal.text_primary);
     let save_rc = UiRect::new(cx + cw - 134, cy, 134, 32);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(save_rc.x, save_rc.y, save_rc.w, save_rc.h, 9, pal.accent);
     }
     let sk_lbl = uni_t(lang, "Save Keybinds");
@@ -3428,7 +3482,7 @@ fn draw_keybinds_view(
         sk_lbl,
         pal.text_on_accent,
     );
-    state.hit_rects.push((save_rc, HitId::BtnSaveKeys));
+    state.push_hit(save_rc, HitId::BtnSaveKeys);
 
     cy += 28;
     r.draw_text(
@@ -3493,7 +3547,7 @@ fn draw_keybinds_view(
         let capturing = state.capturing_slot == slot;
         let hover = state.hover_id == hit;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 12, pal.bg_surface);
             c.stroke_rounded_rect(
                 rc.x,
@@ -3520,14 +3574,14 @@ fn draw_keybinds_view(
             &disp,
             if capturing { pal.text_on_accent } else { pal.text_primary },
         );
-        state.hit_rects.push((rc, hit));
+        state.push_hit(rc, hit);
         cy += 64;
     }
 
     // F4-Only Quick Mode card
     let f4_rc = UiRect::new(cx, cy + 4, cw, 54);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(f4_rc.x, f4_rc.y, f4_rc.w, f4_rc.h, 12, pal.bg_surface);
         c.stroke_rounded_rect(f4_rc.x, f4_rc.y, f4_rc.w, f4_rc.h, 12, pal.border_subtle);
         c.draw_toggle_switch(
@@ -3550,7 +3604,7 @@ fn draw_keybinds_view(
         "Keeps [Insert] and graphics hooks untouched — runs only [F4] Trainer + Live Picture Studio.",
         pal.text_muted,
     );
-    state.hit_rects.push((f4_rc, HitId::ToggleModMenuOnly));
+    state.push_hit(f4_rc, HitId::ToggleModMenuOnly);
 
     let content_bottom = cy + 68 + state.uni_scroll_y;
     state.uni_max_scroll = (content_bottom - (y + h) + 24).max(0);
@@ -3597,7 +3651,7 @@ fn draw_settings_tab_view(
     // -------------------------------------------------------------------------
     let card1_h = 218;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, cw, card1_h, 13, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, card1_h, 13, pal.border_subtle);
         c.fill_rect(cx + 16, cy + 36, cw - 32, 1, pal.border_subtle);
@@ -3627,7 +3681,7 @@ fn draw_settings_tab_view(
         },
     );
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             ota_rc.x,
             ota_rc.y,
@@ -3665,7 +3719,7 @@ fn draw_settings_tab_view(
             pal.text_primary
         },
     );
-    state.hit_rects.push((ota_rc, HitId::BtnUpdatePill));
+    state.push_hit(ota_rc, HitId::BtnUpdatePill);
 
     // Language selector row
     let mut ry = cy + 44;
@@ -3682,7 +3736,7 @@ fn draw_settings_tab_view(
         let act = state.language == *lang;
         let hov = state.hover_id == *hit;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(
                 lrc.x,
                 lrc.y,
@@ -3716,7 +3770,7 @@ fn draw_settings_tab_view(
             lbl,
             if act { pal.text_on_accent } else { pal.text_primary },
         );
-        state.hit_rects.push((lrc, *hit));
+        state.push_hit(lrc, *hit);
     }
     ry += 36;
 
@@ -3745,7 +3799,7 @@ fn draw_settings_tab_view(
         let row_rc = UiRect::new(cx + 14, ry, cw - 28, 40);
         let hov = state.hover_id == hit;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             c.fill_rounded_rect(
                 row_rc.x,
                 row_rc.y,
@@ -3774,7 +3828,7 @@ fn draw_settings_tab_view(
         }
         r.draw_text(row_rc.x + 12, row_rc.y + 5, row_rc.x + row_rc.w - 72, FontRole::UiBold, 11, title, pal.text_primary);
         r.draw_text_ellipsis(row_rc.x + 12, row_rc.y + 22, row_rc.x + row_rc.w - 72, FontRole::UiReg, 10, desc, pal.text_muted);
-        state.hit_rects.push((row_rc, hit));
+        state.push_hit(row_rc, hit);
         ry += 44;
     }
     cy += card1_h + 10;
@@ -3784,7 +3838,7 @@ fn draw_settings_tab_view(
     // -------------------------------------------------------------------------
     let card2_h = 84;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, cw, card2_h, 13, pal.bg_surface);
         c.stroke_rounded_rect(
             cx,
@@ -3825,7 +3879,7 @@ fn draw_settings_tab_view(
     let el_w = (r.measure(FontRole::UiBold, 10, el_txt) + 20).min(cw - 290);
     let el_x = cx + cw - 14 - el_w;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(el_x, cy + 9, el_w, 22, 6, el_bg);
         c.stroke_rounded_rect(el_x, cy + 9, el_w, 22, 6, with_alpha(el_col, 145));
     }
@@ -3837,7 +3891,7 @@ fn draw_settings_tab_view(
     let hov_uac = state.hover_id == HitId::UniRestartAsAdmin;
     let hov_safe = state.hover_id == HitId::BtnSafeLaunch;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             uac_rc.x,
             uac_rc.y,
@@ -3892,8 +3946,8 @@ fn draw_settings_tab_view(
         safe_lbl,
         pal.text_primary,
     );
-    state.hit_rects.push((uac_rc, HitId::UniRestartAsAdmin));
-    state.hit_rects.push((safe_rc, HitId::BtnSafeLaunch));
+    state.push_hit(uac_rc, HitId::UniRestartAsAdmin);
+    state.push_hit(safe_rc, HitId::BtnSafeLaunch);
     cy += card2_h + 10;
 
     // -------------------------------------------------------------------------
@@ -3901,7 +3955,7 @@ fn draw_settings_tab_view(
     // -------------------------------------------------------------------------
     let card3_h = 206;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cx, cy, cw, card3_h, 13, pal.bg_surface);
         c.stroke_rounded_rect(cx, cy, cw, card3_h, 13, with_alpha(pal.danger, 145));
         c.fill_rect(cx + 16, cy + 34, cw - 32, 1, with_alpha(pal.danger, 70));
@@ -3920,7 +3974,7 @@ fn draw_settings_tab_view(
     let purge_rc = UiRect::new(cx + 14, cy + 42, cw - 28, 42);
     let hov_p = state.hover_id == HitId::TogglePurge;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(
             purge_rc.x,
             purge_rc.y,
@@ -3965,7 +4019,7 @@ fn draw_settings_tab_view(
         uni_t(lang, "When enabled, also deletes M0 INI preferences & custom preset profiles during build uninstall."),
         pal.text_muted,
     );
-    state.hit_rects.push((purge_rc, HitId::TogglePurge));
+    state.push_hit(purge_rc, HitId::TogglePurge);
 
     // Per-build uninstall row (for currently selected runtime in top bar)
     let active_rt = state.uni_runtime;
@@ -3976,7 +4030,7 @@ fn draw_settings_tab_view(
     let can_uninst_build = !is_trainer && is_installed;
     let hov_ub = can_uninst_build && state.hover_id == HitId::UniUninstallRuntime(active_rt);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(build_row.x, build_row.y, build_row.w, build_row.h, 8, pal.bg_well);
         c.stroke_rounded_rect(build_row.x, build_row.y, build_row.w, build_row.h, 8, pal.border_subtle);
         if can_uninst_build {
@@ -4025,7 +4079,7 @@ fn draw_settings_tab_view(
         if can_uninst_build { pal.danger } else { pal.text_muted },
     );
     if can_uninst_build {
-        state.hit_rects.push((build_btn, HitId::UniUninstallRuntime(active_rt)));
+        state.push_hit(build_btn, HitId::UniUninstallRuntime(active_rt));
     }
 
     // Complete launcher removal row
@@ -4033,7 +4087,7 @@ fn draw_settings_tab_view(
     let exe_btn = UiRect::new(exe_row.x + exe_row.w - 224, exe_row.y + 8, 210, 32);
     let hov_exe = state.hover_id == HitId::UniUninstallCompleteLauncher;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(exe_row.x, exe_row.y, exe_row.w, exe_row.h, 8, Rgba::new(36, 16, 20, 235));
         c.stroke_rounded_rect(exe_row.x, exe_row.y, exe_row.w, exe_row.h, 8, with_alpha(pal.danger, 140));
         c.fill_rounded_rect(
@@ -4074,30 +4128,38 @@ fn draw_settings_tab_view(
         exe_lbl,
         pal.text_primary,
     );
-    state.hit_rects.push((exe_btn, HitId::UniUninstallCompleteLauncher));
+    state.push_hit(exe_btn, HitId::UniUninstallCompleteLauncher);
 
     let content_bottom = cy + card3_h + state.uni_scroll_y;
     state.uni_max_scroll = (content_bottom - (y + h) + 20).max(0);
 }
 
 fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
-    let dy = UNI_H - UNI_DOCK_H;
+    let (vw, vh) = state.uni_viewport();
+    let dy = vh - UNI_DOCK_H;
+    state.push_hit(UiRect::new(0, dy, vw, UNI_DOCK_H), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rect(0, dy, UNI_W, UNI_DOCK_H, pal.bg_topbar);
-        c.fill_rect(0, dy, UNI_W, 1, pal.border_strong);
+        let mut c = r.canvas();
+        c.fill_rect(0, dy, vw, UNI_DOCK_H, pal.bg_topbar);
+        c.fill_rect(0, dy, vw, 1, pal.border_strong);
     }
+
+    // Anchor right-side dock controls dynamically to viewport width
+    let split_rc = UiRect::new(vw - 52, dy + 11, 38, 42);
+    let play_rc = UiRect::new(split_rc.x - 152, dy + 11, 148, 42);
+    let pill_x = play_rc.x - 230;
+    let text_limit = pill_x - 18;
 
     // Left: Build / SHA-256 Badge -> opens Activity Log
     let ver_rc = UiRect::new(14, dy + 12, 84, 40);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(ver_rc.x, ver_rc.y, ver_rc.w, ver_rc.h, 8, pal.bg_elevated);
         c.stroke_rounded_rect(ver_rc.x, ver_rc.y, ver_rc.w, ver_rc.h, 8, pal.border_strong);
     }
     r.draw_text(ver_rc.x + 12, ver_rc.y + 6, ver_rc.x + ver_rc.w - 4, FontRole::MonoBold, 11, &format!("v{APP_VERSION}"), pal.text_primary);
     r.draw_text(ver_rc.x + 10, ver_rc.y + 22, ver_rc.x + ver_rc.w - 4, FontRole::MonoBold, 9, "SHA-256 OK", pal.success);
-    state.hit_rects.push((ver_rc, HitId::BtnActivityLog));
+    state.push_hit(ver_rc, HitId::BtnActivityLog);
 
     // Status + Runtime Chip + Live Preset Summary (chip placed dynamically after status text)
     let lang = state.language;
@@ -4128,12 +4190,12 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
     } else {
         uni_t(lang, "Ready to play")
     };
-    let status_max_w = 300;
+    let status_max_w = (text_limit - 126 - 118).max(100);
     let status_w = r.measure(FontRole::UiBold, 13, status_title).clamp(48, status_max_w);
-    let chip_x = (126 + status_w + 8).min(586);
-    let chip_w = 156.min((748 - chip_x).max(96));
+    let chip_x = (126 + status_w + 8).min((text_limit - 112).max(180));
+    let chip_w = 160.min((text_limit - chip_x).max(96));
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_circle_aa(116.0, (dy + 22) as f32, 4.0, dock_dot_col);
         c.fill_rounded_rect(chip_x, dy + 13, chip_w, 19, 5, Rgba::new(255, 255, 255, 16));
     }
@@ -4172,13 +4234,12 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
         state.hw.display_h,
         state.hw.display_hz
     );
-    r.draw_text_ellipsis(112, dy + 37, 740, FontRole::UiReg, 11, &summary, pal.text_muted);
+    r.draw_text_ellipsis(112, dy + 37, text_limit - 8, FontRole::UiReg, 11, &summary, pal.text_muted);
 
     // Quick Console Target Pills (Series S | Series X | PS5 Pro)
-    let pill_x = 766;
     let pill_y = dy + 16;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(pill_x, pill_y, 216, 32, 8, pal.bg_elevated);
         c.stroke_rounded_rect(pill_x, pill_y, 216, 32, 8, pal.border_strong);
     }
@@ -4186,7 +4247,7 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
         let rc = UiRect::new(pill_x + 3 + (idx as i32) * 70, pill_y + 3, 68, 26);
         let active = state.uni_dock_target == idx as u8;
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             if active {
                 c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 6, Rgba::new(255, 255, 255, 32));
             }
@@ -4200,14 +4261,12 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
             lbl,
             if active { pal.text_primary } else { pal.text_muted },
         );
-        state.hit_rects.push((rc, HitId::UniDockTarget(idx as u8)));
+        state.push_hit(rc, HitId::UniDockTarget(idx as u8));
     }
 
     // Slanted Primary PLAY Split Button
-    let play_rc = UiRect::new(996, dy + 11, 148, 42);
-    let split_rc = UiRect::new(1148, dy + 11, 38, 42);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         fill_slanted_pill(&mut c, play_rc.x, play_rc.y, play_rc.w - 8, play_rc.h, 8, pal.accent);
         fill_slanted_pill(
             &mut c,
@@ -4231,17 +4290,19 @@ fn draw_sticky_launch_dock(r: &mut LauncherRenderer, state: &mut LauncherState, 
         pal.text_on_accent,
     );
     r.draw_text(split_rc.x + 12, split_rc.y + 13, split_rc.x + split_rc.w - 2, FontRole::UiBold, 13, "▲", pal.text_on_accent);
-    state.hit_rects.push((play_rc, HitId::UniPlayMain));
-    state.hit_rects.push((split_rc, HitId::UniPlaySplit));
+    state.push_hit(play_rc, HitId::UniPlayMain);
+    state.push_hit(split_rc, HitId::UniPlaySplit);
 }
 
 fn draw_launch_popover(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
+    let (vw, vh) = state.uni_viewport();
     let pw = 256;
     let ph = 204;
-    let px = UNI_W - pw - 16;
-    let py = UNI_H - UNI_DOCK_H - ph - 8;
+    let px = vw - pw - 16;
+    let py = vh - UNI_DOCK_H - ph - 8;
+    state.push_hit(UiRect::new(px, py, pw, ph), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(px, py, pw, ph, 12, pal.bg_elevated);
         c.stroke_rounded_rect(px, py, pw, ph, 12, pal.border_strong);
     }
@@ -4250,7 +4311,7 @@ fn draw_launch_popover(r: &mut LauncherRenderer, state: &mut LauncherState, pal:
     let opts = [
         (0u8, uni_t(state.language, "Series X • Full Pipeline"), "series-x"),
         (1u8, uni_t(state.language, "Series S • Max FPS"), "series-s"),
-        (2u8, uni_t(state.language, "VODKA Launcher / Direct"), "vodka.exe"),
+        (2u8, uni_t(state.language, "VODKA Launcher / Direct"), "vodka-continued"),
         (3u8, uni_t(state.language, "Trainer-Only Inject (F4)"), "no-gfx"),
         (4u8, uni_t(state.language, "Safe Launch Recovery"), "safe"),
     ];
@@ -4258,27 +4319,29 @@ fn draw_launch_popover(r: &mut LauncherRenderer, state: &mut LauncherState, pal:
         let rc = UiRect::new(px + 8, py + 30 + (idx as i32) * 33, pw - 16, 30);
         let hover = state.hover_id == HitId::UniQuickLaunch(*id);
         {
-            let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+            let mut c = r.canvas();
             if hover {
                 c.fill_rounded_rect(rc.x, rc.y, rc.w, rc.h, 7, pal.accent_soft);
             }
         }
         r.draw_text(rc.x + 10, rc.y + 8, rc.x + rc.w - 64, FontRole::UiBold, 11, title, pal.text_primary);
         r.draw_text_right(rc.x + rc.w - 8, rc.y + 9, rc.x + rc.w - 64, FontRole::MonoReg, 10, tag, pal.text_muted);
-        state.hit_rects.push((rc, HitId::UniQuickLaunch(*id)));
+        state.push_hit(rc, HitId::UniQuickLaunch(*id));
     }
 }
 
 fn draw_uni_activity_drawer(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
+    let (vw, vh) = state.uni_viewport();
     let dh = (210.0 * state.drawer_t).round() as i32;
     if dh < 16 {
         return;
     }
     let dx = UNI_RAIL_W + 12;
-    let dw = UNI_W - UNI_RAIL_W - 24;
-    let dy = UNI_H - UNI_DOCK_H - dh - 8;
+    let dw = vw - UNI_RAIL_W - 24;
+    let dy = vh - UNI_DOCK_H - dh - 8;
+    state.push_hit(UiRect::new(dx, dy, dw, dh), HitId::None);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(dx, dy, dw, dh, 12, Rgba::new(11, 13, 19, 248));
         c.stroke_rounded_rect(dx, dy, dw, dh, 12, pal.border_strong);
     }
@@ -4288,7 +4351,7 @@ fn draw_uni_activity_drawer(r: &mut LauncherRenderer, state: &mut LauncherState,
     let copy_rc = UiRect::new(dx + dw - 150, dy + 7, 84, 22);
     let close_rc = UiRect::new(dx + dw - 58, dy + 7, 46, 22);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(copy_rc.x, copy_rc.y, copy_rc.w, copy_rc.h, 6, pal.bg_elevated);
         c.fill_rounded_rect(close_rc.x, close_rc.y, close_rc.w, close_rc.h, 6, pal.bg_elevated);
     }
@@ -4302,8 +4365,8 @@ fn draw_uni_activity_drawer(r: &mut LauncherRenderer, state: &mut LauncherState,
         pal.text_secondary,
     );
     r.draw_text_ellipsis(close_rc.x + 8, close_rc.y + 4, close_rc.x + close_rc.w - 4, FontRole::UiBold, 10, uni_t(lang, "Close"), pal.text_secondary);
-    state.hit_rects.push((copy_rc, HitId::DrawerCopyLog));
-    state.hit_rects.push((close_rc, HitId::DrawerClose));
+    state.push_hit(copy_rc, HitId::DrawerCopyLog);
+    state.push_hit(close_rc, HitId::DrawerClose);
 
     let max_lines = ((dh - 42) / 18).max(1) as usize;
     let start = state.logs.len().saturating_sub(max_lines + state.log_scroll);
@@ -4323,18 +4386,19 @@ fn draw_uni_activity_drawer(r: &mut LauncherRenderer, state: &mut LauncherState,
 }
 
 fn draw_uni_uninstall_modal(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &UniPalette) {
+    let (vw, vh) = state.uni_viewport();
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rect(0, 0, UNI_W, UNI_H, Rgba::new(0, 0, 0, (185.0 * state.modal_t) as u8));
+        let mut c = r.canvas();
+        c.fill_rect(0, 0, vw, vh, Rgba::new(0, 0, 0, (185.0 * state.modal_t) as u8));
     }
-    state.hit_rects.push((UiRect::new(0, 0, UNI_W, UNI_H), HitId::ModalBackdrop));
+    state.push_hit(UiRect::new(0, 0, vw, vh), HitId::ModalBackdrop);
 
     let mw = 440;
     let mh = 180;
-    let mx = (UNI_W - mw) / 2;
-    let my = (UNI_H - mh) / 2;
+    let mx = (vw - mw) / 2;
+    let my = (vh - mh) / 2;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(mx, my, mw, mh, 14, pal.bg_elevated);
         c.stroke_rounded_rect(mx, my, mw, mh, 14, pal.danger);
     }
@@ -4352,7 +4416,7 @@ fn draw_uni_uninstall_modal(r: &mut LauncherRenderer, state: &mut LauncherState,
     let cancel_rc = UiRect::new(mx + mw - 234, my + mh - 50, 100, 34);
     let confirm_rc = UiRect::new(mx + mw - 124, my + mh - 50, 104, 34);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cancel_rc.x, cancel_rc.y, cancel_rc.w, cancel_rc.h, 8, pal.bg_surface);
         c.stroke_rounded_rect(cancel_rc.x, cancel_rc.y, cancel_rc.w, cancel_rc.h, 8, pal.border_strong);
         c.fill_rounded_rect(confirm_rc.x, confirm_rc.y, confirm_rc.w, confirm_rc.h, 8, pal.danger);
@@ -4363,8 +4427,8 @@ fn draw_uni_uninstall_modal(r: &mut LauncherRenderer, state: &mut LauncherState,
     let u_lbl = uni_t(state.language, "Uninstall");
     let u_tw = r.measure(FontRole::UiBold, 11, u_lbl);
     r.draw_text(confirm_rc.x + ((confirm_rc.w - u_tw) / 2).max(4), confirm_rc.y + 10, confirm_rc.x + confirm_rc.w - 4, FontRole::UiBold, 11, u_lbl, pal.text_primary);
-    state.hit_rects.push((cancel_rc, HitId::ModalCancelUninstall));
-    state.hit_rects.push((confirm_rc, HitId::ModalConfirmUninstall));
+    state.push_hit(cancel_rc, HitId::ModalCancelUninstall);
+    state.push_hit(confirm_rc, HitId::ModalConfirmUninstall);
 }
 
 fn draw_uni_uninstall_launcher_modal(
@@ -4372,19 +4436,20 @@ fn draw_uni_uninstall_launcher_modal(
     state: &mut LauncherState,
     pal: &UniPalette,
 ) {
+    let (vw, vh) = state.uni_viewport();
     let alpha = (195.0 * state.modal_t.max(0.85)).min(220.0) as u8;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
-        c.fill_rect(0, 0, UNI_W, UNI_H, Rgba::new(0, 0, 0, alpha));
+        let mut c = r.canvas();
+        c.fill_rect(0, 0, vw, vh, Rgba::new(0, 0, 0, alpha));
     }
-    state.hit_rects.push((UiRect::new(0, 0, UNI_W, UNI_H), HitId::ModalBackdrop));
+    state.push_hit(UiRect::new(0, 0, vw, vh), HitId::ModalBackdrop);
 
     let mw = 468;
     let mh = 196;
-    let mx = (UNI_W - mw) / 2;
-    let my = (UNI_H - mh) / 2;
+    let mx = (vw - mw) / 2;
+    let my = (vh - mh) / 2;
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(mx, my, mw, mh, 14, pal.bg_elevated);
         c.stroke_rounded_rect(mx, my, mw, mh, 14, pal.danger);
     }
@@ -4420,7 +4485,7 @@ fn draw_uni_uninstall_launcher_modal(
     let cancel_rc = UiRect::new(mx + mw - 278, my + mh - 52, 104, 34);
     let confirm_rc = UiRect::new(mx + mw - 164, my + mh - 52, 142, 34);
     {
-        let mut c = CanvasBuf::new(&mut r.pixels, r.w, r.h);
+        let mut c = r.canvas();
         c.fill_rounded_rect(cancel_rc.x, cancel_rc.y, cancel_rc.w, cancel_rc.h, 8, pal.bg_surface);
         c.stroke_rounded_rect(cancel_rc.x, cancel_rc.y, cancel_rc.w, cancel_rc.h, 8, pal.border_strong);
         c.fill_rounded_rect(confirm_rc.x, confirm_rc.y, confirm_rc.w, confirm_rc.h, 8, pal.danger);
@@ -4447,6 +4512,6 @@ fn draw_uni_uninstall_launcher_modal(
         conf_lbl,
         pal.text_primary,
     );
-    state.hit_rects.push((cancel_rc, HitId::ModalCancelUninstall));
-    state.hit_rects.push((confirm_rc, HitId::ModalConfirmUninstallLauncher));
+    state.push_hit(cancel_rc, HitId::ModalCancelUninstall);
+    state.push_hit(confirm_rc, HitId::ModalConfirmUninstallLauncher);
 }

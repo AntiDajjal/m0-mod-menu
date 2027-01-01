@@ -270,11 +270,57 @@ pub(crate) enum FontRole {
 struct CachedText {
     w: usize,
     h: usize,
-    alpha: Vec<u8>,
+    /// Per-pixel ClearType RGB subpixel coverage `[r, g, b]` in `0..=255`.
+    rgb_cov: Vec<[u8; 3]>,
 }
 
-const SCRATCH_W: usize = 768;
-const SCRATCH_H: usize = 64;
+const SCRATCH_W: usize = 2048;
+const SCRATCH_H: usize = 128;
+
+/// Dark-mode gamma-boost LUT for ClearType subpixel coverage so thin text stems
+/// stay crisp, solid, and bright against dark glass cards without muddiness.
+#[cfg(windows)]
+#[inline(always)]
+fn ct_boost(v: u8) -> u8 {
+    static LUT: OnceLock<[u8; 256]> = OnceLock::new();
+    let lut = LUT.get_or_init(|| {
+        let mut t = [0u8; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            if i == 0 {
+                *slot = 0;
+            } else if i == 255 {
+                *slot = 255;
+            } else {
+                let f = i as f32 / 255.0;
+                *slot = (f.powf(0.78) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        t
+    });
+    lut[usize::from(v)]
+}
+
+#[cfg(windows)]
+#[inline(always)]
+fn blend_cleartype_rgb(dst: u32, color: Rgba, cr: u8, cg: u8, cb: u8) -> u32 {
+    if cr == 0 && cg == 0 && cb == 0 {
+        return dst;
+    }
+    let ca = u32::from(color.a);
+    let ar = (u32::from(cr) * ca + 127) / 255;
+    let ag = (u32::from(cg) * ca + 127) / 255;
+    let ab = (u32::from(cb) * ca + 127) / 255;
+    let dr = (dst >> 16) & 0xFF;
+    let dg = (dst >> 8) & 0xFF;
+    let db = dst & 0xFF;
+    let da = (dst >> 24) & 0xFF;
+    let or = ((u32::from(color.r) * ar + dr * (255 - ar) + 127) / 255).min(255);
+    let og = ((u32::from(color.g) * ag + dg * (255 - ag) + 127) / 255).min(255);
+    let ob = ((u32::from(color.b) * ab + db * (255 - ab) + 127) / 255).min(255);
+    let max_a = ar.max(ag).max(ab);
+    let oa = (da + (max_a * (255 - da) + 127) / 255).min(255);
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
 
 fn contains_cjk(s: &str) -> bool {
     s.chars().any(|ch| {
@@ -294,6 +340,7 @@ struct TextCache {
     bits: *mut u32,
     fonts: HashMap<(FontRole, i32, bool), windows::Win32::Graphics::Gdi::HFONT>,
     glyphs: HashMap<(FontRole, i32, String), CachedText>,
+    widths: HashMap<(FontRole, i32, String), usize>,
 }
 
 #[cfg(windows)]
@@ -323,9 +370,10 @@ impl Drop for TextCache {
 #[cfg(windows)]
 impl TextCache {
     fn new() -> Option<Self> {
+        use windows::Win32::Foundation::COLORREF;
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject, SetBkMode, TRANSPARENT,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, OPAQUE, SelectObject, SetBkColor, SetBkMode,
         };
         unsafe {
             let hdc = CreateCompatibleDC(None);
@@ -356,7 +404,9 @@ impl TextCache {
                 return None;
             }
             let orig_bmp = SelectObject(hdc, hbmp.into());
-            let _ = SetBkMode(hdc, TRANSPARENT);
+            // OPAQUE black background is REQUIRED for Windows GDI to emit genuine ClearType RGB subpixel AA.
+            let _ = SetBkMode(hdc, OPAQUE);
+            let _ = SetBkColor(hdc, COLORREF(0x0000_0000));
             Some(Self {
                 hdc,
                 hbmp,
@@ -365,6 +415,7 @@ impl TextCache {
                 bits: bits.cast::<u32>(),
                 fonts: HashMap::new(),
                 glyphs: HashMap::new(),
+                widths: HashMap::new(),
             })
         }
     }
@@ -376,7 +427,7 @@ impl TextCache {
         cjk: bool,
     ) -> windows::Win32::Graphics::Gdi::HFONT {
         use windows::Win32::Graphics::Gdi::{
-            ANTIALIASED_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
+            CLEARTYPE_QUALITY, CreateFontW, FONT_CHARSET, FONT_CLIP_PRECISION,
             FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_BOLD, FW_MEDIUM, FW_NORMAL, FW_SEMIBOLD,
         };
         use windows::core::PCWSTR;
@@ -392,10 +443,10 @@ impl TextCache {
             }
         } else {
             match role {
-                FontRole::Title => ("Segoe UI Variable Display", FW_BOLD.0 as i32),
-                FontRole::UiBold => ("Segoe UI Variable Text", FW_SEMIBOLD.0 as i32),
-                FontRole::UiMed => ("Segoe UI Variable Text", FW_MEDIUM.0 as i32),
-                FontRole::UiReg => ("Segoe UI Variable Text", FW_NORMAL.0 as i32),
+                FontRole::Title => ("Segoe UI", FW_BOLD.0 as i32),
+                FontRole::UiBold => ("Segoe UI", FW_SEMIBOLD.0 as i32),
+                FontRole::UiMed => ("Segoe UI", FW_MEDIUM.0 as i32),
+                FontRole::UiReg => ("Segoe UI", FW_NORMAL.0 as i32),
                 FontRole::MonoBold => ("Cascadia Mono", FW_BOLD.0 as i32),
                 FontRole::MonoReg => ("Cascadia Mono", FW_NORMAL.0 as i32),
             }
@@ -414,7 +465,7 @@ impl TextCache {
                 FONT_CHARSET(1),
                 FONT_OUTPUT_PRECISION(0),
                 FONT_CLIP_PRECISION(0),
-                FONT_QUALITY(ANTIALIASED_QUALITY.0),
+                FONT_QUALITY(CLEARTYPE_QUALITY.0),
                 0,
                 PCWSTR(wide.as_ptr()),
             )
@@ -423,13 +474,49 @@ impl TextCache {
         hfont
     }
 
+    fn measure_width(&mut self, role: FontRole, px: i32, text: &str) -> usize {
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::{GetTextExtentPoint32W, SelectObject};
+        if text.is_empty() {
+            return 0;
+        }
+        let key = (role, px, text.to_owned());
+        if let Some(g) = self.glyphs.get(&key) {
+            return g.w;
+        }
+        if let Some(&w) = self.widths.get(&key) {
+            return w;
+        }
+        if self.widths.len() > 4096 {
+            self.widths.clear();
+        }
+        let hfont = self.font_for(role, px, contains_cjk(text));
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let w = if wide.is_empty() {
+            0
+        } else {
+            unsafe {
+                let prev = SelectObject(self.hdc, hfont.into());
+                if self.orig_font.is_none() && !prev.is_invalid() {
+                    self.orig_font = Some(prev);
+                }
+                let mut sz = SIZE::default();
+                let _ = GetTextExtentPoint32W(self.hdc, &wide, &mut sz);
+                ((sz.cx.max(0) as usize) + 6).min(SCRATCH_W)
+            }
+        };
+        self.widths.insert(key, w);
+        w
+    }
+
     fn rasterize(&mut self, role: FontRole, px: i32, text: &str) -> &CachedText {
         let key = (role, px, text.to_owned());
-        if self.glyphs.len() > 768 && !self.glyphs.contains_key(&key) {
+        if self.glyphs.len() > 2048 && !self.glyphs.contains_key(&key) {
             self.glyphs.clear();
         }
         if !self.glyphs.contains_key(&key) {
             let g = self.rasterize_uncached(role, px, text);
+            self.widths.insert(key.clone(), g.w);
             self.glyphs.insert(key.clone(), g);
         }
         self.glyphs.get(&key).expect("just inserted")
@@ -447,7 +534,7 @@ impl TextCache {
             return CachedText {
                 w: 0,
                 h: px.max(1) as usize,
-                alpha: Vec::new(),
+                rgb_cov: Vec::new(),
             };
         }
         unsafe {
@@ -468,6 +555,13 @@ impl TextCache {
             let h = (sz.cy.max(calc_rc.bottom).max(0) as usize + 4)
                 .max(px.max(1) as usize)
                 .min(SCRATCH_H);
+            if w == 0 || h == 0 {
+                return CachedText {
+                    w: 0,
+                    h: px.max(1) as usize,
+                    rgb_cov: Vec::new(),
+                };
+            }
             let slice = std::slice::from_raw_parts_mut(self.bits, SCRATCH_W * h);
             for y in 0..h {
                 slice[y * SCRATCH_W..y * SCRATCH_W + w].fill(0);
@@ -486,15 +580,20 @@ impl TextCache {
                 DT_LEFT | DT_SINGLELINE | DT_NOCLIP | DT_NOPREFIX,
             );
             let _ = GdiFlush();
-            let mut alpha = vec![0u8; w * h];
+            let mut rgb_cov = vec![[0u8; 3]; w * h];
             for y in 0..h {
                 let srow = &slice[y * SCRATCH_W..y * SCRATCH_W + w];
-                let drow = &mut alpha[y * w..(y + 1) * w];
+                let drow = &mut rgb_cov[y * w..(y + 1) * w];
                 for x in 0..w {
-                    drow[x] = ((srow[x] >> 8) & 0xFF) as u8;
+                    let p = srow[x];
+                    drow[x] = [
+                        ct_boost(((p >> 16) & 0xFF) as u8),
+                        ct_boost(((p >> 8) & 0xFF) as u8),
+                        ct_boost((p & 0xFF) as u8),
+                    ];
                 }
             }
-            CachedText { w, h, alpha }
+            CachedText { w, h, rgb_cov }
         }
     }
 }
@@ -503,6 +602,9 @@ pub struct LauncherRenderer {
     pub pixels: Vec<u32>,
     pub w: usize,
     pub h: usize,
+    pub scale: f32,
+    pub(crate) readable_boost: bool,
+    scaled_icons: HashMap<(u8, usize, usize), Vec<u32>>,
     #[cfg(windows)]
     text: Option<TextCache>,
 }
@@ -515,9 +617,41 @@ impl LauncherRenderer {
             pixels: vec![0u32; w * h],
             w,
             h,
+            scale: 1.0,
+            readable_boost: false,
+            scaled_icons: HashMap::new(),
             #[cfg(windows)]
             text: TextCache::new(),
         }
+    }
+
+    pub fn clear_text_cache(&mut self) {
+        #[cfg(windows)]
+        if let Some(ref mut tc) = self.text {
+            tc.glyphs.clear();
+            tc.widths.clear();
+        }
+        self.scaled_icons.clear();
+    }
+
+    #[inline]
+    pub(crate) fn canvas(&mut self) -> CanvasBuf<'_> {
+        CanvasBuf::new_scaled(&mut self.pixels, self.w, self.h, self.scale)
+    }
+
+    #[inline]
+    fn eff_phys_px(&self, logical_px: i32) -> i32 {
+        let boosted = if self.readable_boost {
+            match logical_px {
+                ..=9 => 10.5,
+                10 => 11.2,
+                11 => 12.0,
+                v => v as f32,
+            }
+        } else {
+            logical_px as f32
+        };
+        (boosted * self.scale).round().clamp(9.0, 96.0) as i32
     }
 
     pub fn ensure_size(&mut self, w: usize, h: usize) {
@@ -528,13 +662,37 @@ impl LauncherRenderer {
         }
     }
 
+    pub fn render_scaled(
+        &mut self,
+        state: &mut LauncherState,
+        draw_path_text: bool,
+        phys_w: usize,
+        phys_h: usize,
+        dpi_scale: f32,
+    ) {
+        self.scale = dpi_scale.clamp(0.75, 3.0);
+        if state.is_universal() {
+            self.readable_boost = true;
+            self.ensure_size(phys_w.max(1), phys_h.max(1));
+            crate::universal_ui::render_universal(self, state, draw_path_text);
+            return;
+        }
+        self.readable_boost = false;
+        self.scale = 1.0;
+        self.render(state, draw_path_text);
+    }
+
     pub fn render(&mut self, state: &mut LauncherState, draw_path_text: bool) {
         if state.is_universal() {
-            let (uw, uh) = state.window_size();
+            self.scale = 1.0;
+            self.readable_boost = true;
+            let (uw, uh) = state.uni_viewport();
             self.ensure_size(uw as usize, uh as usize);
             crate::universal_ui::render_universal(self, state, draw_path_text);
             return;
         }
+        self.scale = 1.0;
+        self.readable_boost = false;
         self.ensure_size(BASE_W as usize, BASE_H as usize);
         state.hit_rects.clear();
         let pal = ThemePalette::for_theme(state.theme);
@@ -5031,15 +5189,23 @@ impl LauncherRenderer {
         if dst_w == 0 || dst_h == 0 {
             return;
         }
-        if dst_w == 56 && dst_h == 30 {
-            static PIXELS_56X30: OnceLock<Vec<u32>> = OnceLock::new();
-            let px = PIXELS_56X30.get_or_init(|| resample_badge(56, 30));
-            self.blit_premul(x, y, 56, 30, px);
-        } else if dst_w == M0_LOGO_SRC_W && dst_h == M0_LOGO_SRC_H {
-            self.blit_premul(x, y, dst_w, dst_h, m0_logo_pixels_watermark());
-        } else {
-            let px = resample_badge(dst_w, dst_h);
-            self.blit_premul(x, y, dst_w, dst_h, &px);
+        let px_x = (x as f32 * self.scale).round() as i32;
+        let px_y = (y as f32 * self.scale).round() as i32;
+        let pw = ((dst_w as f32 * self.scale).round() as usize).max(1);
+        let ph = ((dst_h as f32 * self.scale).round() as usize).max(1);
+        let key = (0u8, pw, ph);
+        if !self.scaled_icons.contains_key(&key) {
+            self.scaled_icons.insert(key, resample_badge(pw, ph));
+        }
+        let Self {
+            pixels,
+            w,
+            h,
+            scaled_icons,
+            ..
+        } = self;
+        if let Some(buf) = scaled_icons.get(&key) {
+            blit_premul_slice(pixels, *w, *h, px_x, px_y, pw, ph, buf);
         }
     }
 
@@ -5058,15 +5224,25 @@ impl LauncherRenderer {
         if size == 0 {
             return;
         }
-        if size == 24 {
-            static DC_24: OnceLock<Vec<u32>> = OnceLock::new();
-            let px = DC_24.get_or_init(|| {
-                resample_rgba_buf(DISCORD_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, 24, 24)
-            });
-            self.blit_premul(x, y, 24, 24, px);
-        } else {
-            let px = resample_rgba_buf(DISCORD_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, size, size);
-            self.blit_premul(x, y, size, size, &px);
+        let px_x = (x as f32 * self.scale).round() as i32;
+        let px_y = (y as f32 * self.scale).round() as i32;
+        let ps = ((size as f32 * self.scale).round() as usize).max(1);
+        let key = (1u8, ps, ps);
+        if !self.scaled_icons.contains_key(&key) {
+            self.scaled_icons.insert(
+                key,
+                resample_rgba_buf(DISCORD_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, ps, ps),
+            );
+        }
+        let Self {
+            pixels,
+            w,
+            h,
+            scaled_icons,
+            ..
+        } = self;
+        if let Some(buf) = scaled_icons.get(&key) {
+            blit_premul_slice(pixels, *w, *h, px_x, px_y, ps, ps, buf);
         }
     }
 
@@ -5074,47 +5250,31 @@ impl LauncherRenderer {
         if size == 0 {
             return;
         }
-        if size == 26 {
-            static BMAC_26: OnceLock<Vec<u32>> = OnceLock::new();
-            let px = BMAC_26.get_or_init(|| {
-                resample_rgba_buf(BMAC_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, 26, 26)
-            });
-            self.blit_premul(x, y, 26, 26, px);
-        } else {
-            let px = resample_rgba_buf(BMAC_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, size, size);
-            self.blit_premul(x, y, size, size, &px);
+        let px_x = (x as f32 * self.scale).round() as i32;
+        let px_y = (y as f32 * self.scale).round() as i32;
+        let ps = ((size as f32 * self.scale).round() as usize).max(1);
+        let key = (2u8, ps, ps);
+        if !self.scaled_icons.contains_key(&key) {
+            self.scaled_icons.insert(
+                key,
+                resample_rgba_buf(BMAC_LOGO_RAW, BRAND_ICON_SRC, BRAND_ICON_SRC, ps, ps),
+            );
+        }
+        let Self {
+            pixels,
+            w,
+            h,
+            scaled_icons,
+            ..
+        } = self;
+        if let Some(buf) = scaled_icons.get(&key) {
+            blit_premul_slice(pixels, *w, *h, px_x, px_y, ps, ps, buf);
         }
     }
 
+    #[allow(dead_code)]
     fn blit_premul(&mut self, dx: i32, dy: i32, iw: usize, ih: usize, src: &[u32]) {
-        for sy in 0..ih {
-            let py = dy + sy as i32;
-            if py < 0 || py >= self.h as i32 {
-                continue;
-            }
-            for sx in 0..iw {
-                let px = dx + sx as i32;
-                if px < 0 || px >= self.w as i32 {
-                    continue;
-                }
-                let sp = src[sy * iw + sx];
-                let sa = (sp >> 24) & 0xFF;
-                if sa == 0 {
-                    continue;
-                }
-                let di = py as usize * self.w + px as usize;
-                if sa == 255 {
-                    self.pixels[di] = sp;
-                } else {
-                    let inv = 255 - sa;
-                    let dp = self.pixels[di];
-                    let or = (((sp >> 16) & 0xFF) + (((dp >> 16) & 0xFF) * inv + 127) / 255).min(255);
-                    let og = (((sp >> 8) & 0xFF) + (((dp >> 8) & 0xFF) * inv + 127) / 255).min(255);
-                    let ob = ((sp & 0xFF) + ((dp & 0xFF) * inv + 127) / 255).min(255);
-                    self.pixels[di] = (0xFF << 24) | (or << 16) | (og << 8) | ob;
-                }
-            }
-        }
+        blit_premul_slice(&mut self.pixels, self.w, self.h, dx, dy, iw, ih, src);
     }
 
     fn blit_premul_alpha(
@@ -5162,11 +5322,15 @@ impl LauncherRenderer {
 
     pub(crate) fn measure(&mut self, role: FontRole, px: i32, text: &str) -> i32 {
         #[cfg(windows)]
+        let phys_px = self.eff_phys_px(px);
+        #[cfg(windows)]
         {
             if let Some(ref mut tc) = self.text {
-                return tc.rasterize(role, px, text).w as i32;
+                let pw = tc.measure_width(role, phys_px, text) as f32;
+                return (pw / self.scale.max(0.5)).ceil() as i32;
             }
         }
+        let _ = phys_px;
         (text.len() as i32) * (px / 2).max(6)
     }
 
@@ -5202,19 +5366,25 @@ impl LauncherRenderer {
         }
         let ell_w = self.measure(role, px, "…");
         let budget = (avail - ell_w).max(0);
-        let mut end = 0usize;
-        for (idx, _) in text.char_indices() {
-            if idx == 0 {
-                continue;
-            }
+        let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        bounds.push(text.len());
+        let mut lo = 0usize;
+        let mut hi = bounds.len().saturating_sub(1);
+        let mut best = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let idx = bounds[mid];
             if self.measure(role, px, &text[..idx]) <= budget {
-                end = idx;
-            } else {
+                best = idx;
+                lo = mid + 1;
+            } else if mid == 0 {
                 break;
+            } else {
+                hi = mid - 1;
             }
         }
-        let clipped = if end > 0 {
-            format!("{}…", text[..end].trim_end())
+        let clipped = if best > 0 {
+            format!("{}…", text[..best].trim_end())
         } else {
             "…".to_owned()
         };
@@ -5234,41 +5404,94 @@ impl LauncherRenderer {
         if max_x <= x || color.a == 0 {
             return;
         }
+        let phys_px = self.eff_phys_px(px);
+        let px_x0 = (x as f32 * self.scale).round() as i32;
+        let px_y0 = (y as f32 * self.scale).round() as i32;
+        let xlim = ((max_x as f32 * self.scale).round() as i32).min(self.w as i32);
         #[cfg(windows)]
         {
-            let Some(ref mut tc) = self.text else {
+            let Self {
+                pixels,
+                w,
+                h,
+                text: text_cache,
+                ..
+            } = self;
+            let Some(tc) = text_cache.as_mut() else {
                 return;
             };
-            let g = tc.rasterize(role, px, text).clone();
-            let xlim = max_x.min(self.w as i32);
+            let g = tc.rasterize(role, phys_px, text);
+            let dst_w = *w;
+            let dst_h = *h as i32;
             for gy in 0..g.h {
-                let py = y + gy as i32;
-                if py < 0 || py >= self.h as i32 {
+                let py = px_y0 + gy as i32;
+                if py < 0 || py >= dst_h {
                     continue;
                 }
-                let row_off = py as usize * self.w;
+                let row_off = py as usize * dst_w;
                 let m_off = gy * g.w;
                 for gx in 0..g.w {
-                    let px_x = x + gx as i32;
+                    let px_x = px_x0 + gx as i32;
                     if px_x < 0 {
                         continue;
                     }
                     if px_x >= xlim {
                         break;
                     }
-                    let cov = g.alpha[m_off + gx];
-                    if cov == 0 {
+                    let [cr, cg, cb] = g.rgb_cov[m_off + gx];
+                    if cr == 0 && cg == 0 && cb == 0 {
                         continue;
                     }
-                    let a = ((u32::from(cov) * u32::from(color.a) + 127) / 255) as u8;
                     let idx = row_off + px_x as usize;
-                    self.pixels[idx] = blend_premul(self.pixels[idx], color.r, color.g, color.b, a);
+                    pixels[idx] = blend_cleartype_rgb(pixels[idx], color, cr, cg, cb);
                 }
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = (x, y, max_x, role, px, text, color);
+            let _ = (phys_px, px_x0, px_y0, xlim, role, text, color);
+        }
+    }
+}
+
+fn blit_premul_slice(
+    dst: &mut [u32],
+    dw: usize,
+    dh: usize,
+    dx: i32,
+    dy: i32,
+    iw: usize,
+    ih: usize,
+    src: &[u32],
+) {
+    let dw_i = dw as i32;
+    let dh_i = dh as i32;
+    for sy in 0..ih {
+        let py = dy + sy as i32;
+        if py < 0 || py >= dh_i {
+            continue;
+        }
+        for sx in 0..iw {
+            let px = dx + sx as i32;
+            if px < 0 || px >= dw_i {
+                continue;
+            }
+            let sp = src[sy * iw + sx];
+            let sa = (sp >> 24) & 0xFF;
+            if sa == 0 {
+                continue;
+            }
+            let di = py as usize * dw + px as usize;
+            if sa == 255 {
+                dst[di] = sp;
+            } else {
+                let inv = 255 - sa;
+                let dp = dst[di];
+                let or = (((sp >> 16) & 0xFF) + (((dp >> 16) & 0xFF) * inv + 127) / 255).min(255);
+                let og = (((sp >> 8) & 0xFF) + (((dp >> 8) & 0xFF) * inv + 127) / 255).min(255);
+                let ob = ((sp & 0xFF) + ((dp & 0xFF) * inv + 127) / 255).min(255);
+                dst[di] = (0xFF << 24) | (or << 16) | (og << 8) | ob;
+            }
         }
     }
 }
@@ -5417,8 +5640,14 @@ fn fill_plush_pillow(
     }
 }
 
-/// Anti-aliased Xiaolin-Wu style thick line primitive on `CanvasBuf`.
+/// Anti-aliased Xiaolin-Wu style thick line primitive on `CanvasBuf` (DPI-scaled).
 fn draw_line_aa(c: &mut CanvasBuf<'_>, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, col: Rgba) {
+    let s = c.scale;
+    let x0 = x0 * s;
+    let y0 = y0 * s;
+    let x1 = x1 * s;
+    let y1 = y1 * s;
+    let radius = (radius * s).max(0.5);
     let dx = x1 - x0;
     let dy = y1 - y0;
     let len = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -5636,7 +5865,7 @@ fn fill_ellipse_aa(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, rx: f32, ry: f32, co
     }
 }
 
-/// Anti-aliased stroked ring/ellipse helper for crisp vector icons.
+/// Anti-aliased stroked ring/ellipse helper for crisp vector icons (DPI-scaled).
 fn stroke_ellipse_aa(
     c: &mut CanvasBuf<'_>,
     cx: f32,
@@ -5649,6 +5878,12 @@ fn stroke_ellipse_aa(
     if col.a == 0 || rx <= 0.2 || ry <= 0.2 {
         return;
     }
+    let sc = c.scale;
+    let cx = cx * sc;
+    let cy = cy * sc;
+    let rx = rx * sc;
+    let ry = ry * sc;
+    let thickness = (thickness * sc).max(0.9);
     let half = (thickness * 0.5).max(0.45);
     let x0 = (cx - rx - half - 1.5).floor() as i32;
     let x1 = (cx + rx + half + 1.5).ceil() as i32;
@@ -6973,6 +7208,89 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn universal_responsive_high_dpi_renders_all_viewports_and_scales_cleanly() {
+        let mut renderer = LauncherRenderer::new();
+        let hw = HardwareProfile::detect_basic();
+        let mut st = LauncherState::new_universal(
+            hw,
+            Some(crate::universal_ops::RuntimeTarget::Larp),
+            None,
+            crate::ops::HotkeySettings::default(),
+        );
+        for (vw, vh, scale) in [
+            (1040, 640, 1.0f32),
+            (1200, 740, 1.25f32),
+            (1280, 800, 1.5f32),
+            (1920, 1080, 1.0f32),
+            (1200, 740, 2.0f32),
+        ] {
+            st.uni_view_w = vw;
+            st.uni_view_h = vh;
+            let pw = ((vw as f32) * scale).round() as usize;
+            let ph = ((vh as f32) * scale).round() as usize;
+            for tab in crate::ui_state::UniversalTab::ALL {
+                st.uni_tab = tab;
+                renderer.render_scaled(&mut st, true, pw, ph, scale);
+                assert_eq!(renderer.w, pw);
+                assert_eq!(renderer.h, ph);
+                assert!(
+                    st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnMaximize),
+                    "BtnMaximize missing on {tab:?} at {vw}x{vh} @ {scale}x"
+                );
+                assert!(
+                    st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnMinimize),
+                    "BtnMinimize missing on {tab:?} at {vw}x{vh} @ {scale}x"
+                );
+                assert!(
+                    st.hit_rects.iter().any(|(_, h)| *h == HitId::BtnClose),
+                    "BtnClose missing on {tab:?} at {vw}x{vh} @ {scale}x"
+                );
+                for (rc, h) in &st.hit_rects {
+                    assert!(
+                        rc.x >= 0 && rc.y >= 0 && rc.x + rc.w <= vw && rc.y + rc.h <= vh,
+                        "Universal hit rect {h:?} out of viewport {vw}x{vh} @ {scale}x ({tab:?}): {rc:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn draw_text_ellipsis_binary_search_no_panic_on_unicode_and_narrow_width() {
+        let mut renderer = LauncherRenderer::new();
+        renderer.scale = 1.25;
+        renderer.readable_boost = true;
+        renderer.ensure_size(1300, 800);
+        let samples = [
+            "",
+            "…",
+            "RTX 5060 Ti · 16 GB VRAM",
+            "Türkçe şığüşöçİı ayarları — Çok uzun açıklama metni burada kesilmeli",
+            "简体中文测试：光线追踪与帧生成超级画质预设长文本截断验证",
+            "A",
+        ];
+        let col = Rgba::new(235, 240, 250, 255);
+        for &s in &samples {
+            for max_x in [0, 4, 12, 36, 90, 240, 600] {
+                renderer.draw_text_ellipsis(0, 10, max_x, FontRole::UiMed, 12, s, col);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(ref tc) = renderer.text {
+            assert!(
+                tc.glyphs.len() <= 2048,
+                "glyph cache must remain bounded: {}",
+                tc.glyphs.len()
+            );
+            assert!(
+                tc.widths.len() <= 4096,
+                "width cache must remain bounded: {}",
+                tc.widths.len()
+            );
         }
     }
 }

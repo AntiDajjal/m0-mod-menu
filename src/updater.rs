@@ -912,7 +912,8 @@ pub fn apply_staged_larp_update(
 
     // Support Larp (`<Root>\bin\dxgi.dll`), VODKA root (`<Root>\dxgi.dll`), and
     // OptiScaler/AMDNR coexistence (`<Root>\mods\M0ModMenu.dll`).
-    let is_vodka_root = larp_dir.join("vodka.exe").is_file();
+    let is_vodka_root =
+        larp_dir.join("vodka-continued.exe").is_file() || larp_dir.join("vodka.exe").is_file();
     let exe_dir = if is_vodka_root {
         larp_dir.to_path_buf()
     } else {

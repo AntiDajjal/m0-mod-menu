@@ -91,10 +91,14 @@ pub fn is_suspect_exe_name(exe_name: &str) -> bool {
     !is_launcher_exe_name(&lower) && lower.contains("suspect")
 }
 
-/// Returns `true` when the executable is Mandy's runtime (`mandy.exe`).
+/// Returns `true` when the executable is Mandy's runtime (`mandy.exe`, `leonida.exe`, `leonida-native.exe`).
 pub fn is_mandy_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
-    !is_launcher_exe_name(&lower) && (lower == "mandy.exe" || lower.starts_with("mandy-"))
+    !is_launcher_exe_name(&lower)
+        && (lower == "mandy.exe"
+            || lower.starts_with("mandy-")
+            || lower == "leonida.exe"
+            || lower.starts_with("leonida-"))
 }
 
 /// Returns `true` when the executable is Leila's standalone portable runtime (`leila.exe` / `leila.v2.3.exe`).
@@ -3961,9 +3965,14 @@ impl NvidiaDlssRuntimeStatus {
 /// Resolves the canonical Streamline staging directory for Larp (`<Larp>\bin\streamline`),
 /// VODKA (`<Vodka>\streamline`), or VIctory Bogdy (`<Bogdy>\streamline`).
 pub fn resolve_streamline_dir_for_root(root: &Path) -> PathBuf {
-    if root.join("vodka.exe").is_file()
+    if root.join("vodka-continued.exe").is_file()
+        || root.join("vodka-continued-launcher.exe").is_file()
+        || root.join("vodka.exe").is_file()
         || root.join("vodka-launcher.exe").is_file()
         || root.join("victory-amd.exe").is_file()
+        || root.join("tequila.exe").is_file()
+        || root.join("leonida.exe").is_file()
+        || root.join("Mandy.exe").is_file()
     {
         root.join("streamline")
     } else {
@@ -4176,7 +4185,12 @@ fn sync_f10_settings_ini_at_impl(
     let larp_root_opt = path
         .ancestors()
         .nth(3)
-        .filter(|r| r.join("bin").is_dir() || r.join("vodka.exe").is_file());
+        .filter(|r| {
+            r.join("bin").is_dir()
+                || r.join("vodka-continued.exe").is_file()
+                || r.join("vodka.exe").is_file()
+                || r.join("tequila.exe").is_file()
+        });
     let nv_rt = larp_root_opt.map(detect_nvidia_dlss_runtime);
     let fsr_rt = larp_root_opt.map(crate::amd_support::detect_fsr_runtime);
 
@@ -7109,7 +7123,9 @@ fn scan_optiscaler_live_markers_cached_or_scan(exe_dir: &Path) -> (bool, bool, b
 pub fn detect_optiscaler_v10(larp_root: &Path) -> OptiScalerStatus {
     let bin = larp_root.join("bin");
     let exe_dir = if !bin.is_dir()
-        && (larp_root.join("vodka.exe").is_file() || larp_root.join("OptiScaler.ini").is_file())
+        && (larp_root.join("vodka-continued.exe").is_file()
+            || larp_root.join("vodka.exe").is_file()
+            || larp_root.join("OptiScaler.ini").is_file())
     {
         larp_root.to_path_buf()
     } else {
@@ -7631,6 +7647,11 @@ pub fn sync_and_restart_larp(cfg: &BoostConfig, hw: &HardwareProfile) -> Result<
                 .find(|p| p.is_file())
             } else {
                 [
+                    root.join("vodka-continued-launcher.exe"),
+                    cur_exe
+                        .parent()
+                        .unwrap_or(&root)
+                        .join("vodka-continued-launcher.exe"),
                     root.join("vodka-launcher.exe"),
                     cur_exe
                         .parent()
@@ -9987,6 +10008,21 @@ if ($opt['hdr'] -notin 'off', 'on') {
         assert!(is_vodka_exe_name("vodka.exe"));
         assert!(is_larp_exe_name("vodka.exe"));
         assert!(is_larp_exe_name("larp.exe"));
+
+        // VODKA Continued, LarpCity launcher, and Mandy (leonida.exe)
+        assert!(is_launcher_exe_name("vodka-continued-launcher.exe"));
+        assert!(!is_vodka_exe_name("vodka-continued-launcher.exe"));
+        assert!(!is_larp_exe_name("vodka-continued-launcher.exe"));
+        assert!(is_vodka_exe_name("vodka-continued.exe"));
+        assert!(is_larp_exe_name("vodka-continued.exe"));
+        assert!(is_vodka_exe_name("vodka-native.exe"));
+        assert!(is_launcher_exe_name("larpcity-launcher.exe"));
+        assert!(!is_larp_exe_name("larpcity-launcher.exe"));
+        assert!(is_mandy_exe_name("leonida.exe"));
+        assert!(is_mandy_exe_name("leonida-native.exe"));
+        assert!(is_larp_exe_name("leonida.exe"));
+        assert!(is_launcher_exe_name("mandy-launcher.exe"));
+        assert!(!is_mandy_exe_name("mandy-launcher.exe"));
     }
 
     #[test]

@@ -277,7 +277,7 @@ impl FsrRuntimeStatus {
 }
 
 fn amd_runtime_exe_dir(larp_root: &Path) -> PathBuf {
-    if larp_root.join("vodka.exe").is_file() {
+    if larp_root.join("vodka-continued.exe").is_file() || larp_root.join("vodka.exe").is_file() {
         larp_root.to_path_buf()
     } else {
         larp_root.join("bin")
@@ -287,7 +287,8 @@ fn amd_runtime_exe_dir(larp_root: &Path) -> PathBuf {
 /// Inspects `LARP_FSR_PATH`, `<Vodka>\fsr\` / `Larp\bin\fsr\`, exe dir, and `dittosr\` for
 /// AMD FidelityFX SDK DLLs and DittoSR.
 pub fn detect_fsr_runtime(larp_root: &Path) -> FsrRuntimeStatus {
-    let is_vodka_root = larp_root.join("vodka.exe").is_file();
+    let is_vodka_root =
+        larp_root.join("vodka-continued.exe").is_file() || larp_root.join("vodka.exe").is_file();
     let bin = amd_runtime_exe_dir(larp_root);
     let mut candidates = Vec::with_capacity(5);
     if let Ok(env_p) = std::env::var("LARP_FSR_PATH") {

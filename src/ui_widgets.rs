@@ -43,16 +43,68 @@ pub fn blend_premul(dst: u32, r: u8, g: u8, b: u8, a: u8) -> u32 {
 }
 
 /// Lightweight zero-allocation view over any 32-bit premultiplied-BGRA pixel buffer.
+/// When `scale == 1.0`, all coordinates are 1:1 physical pixels; when `scale != 1.0`,
+/// public drawing methods scale logical DIP coordinates into crisp physical pixels once.
 pub struct CanvasBuf<'a> {
     pub pixels: &'a mut [u32],
     pub w: usize,
     pub h: usize,
+    pub scale: f32,
 }
 
 impl<'a> CanvasBuf<'a> {
     #[inline]
     pub fn new(pixels: &'a mut [u32], w: usize, h: usize) -> Self {
-        Self { pixels, w, h }
+        Self {
+            pixels,
+            w,
+            h,
+            scale: 1.0,
+        }
+    }
+
+    #[inline]
+    pub fn new_scaled(pixels: &'a mut [u32], w: usize, h: usize, scale: f32) -> Self {
+        Self {
+            pixels,
+            w,
+            h,
+            scale: scale.clamp(0.5, 4.0),
+        }
+    }
+
+    #[inline(always)]
+    fn is_unscaled(&self) -> bool {
+        (self.scale - 1.0).abs() < 1e-3
+    }
+
+    #[inline(always)]
+    fn sx(&self, v: i32) -> i32 {
+        if self.is_unscaled() {
+            v
+        } else {
+            (v as f32 * self.scale).round() as i32
+        }
+    }
+
+    #[inline(always)]
+    fn sd(&self, v: i32) -> i32 {
+        if v <= 0 {
+            0
+        } else if self.is_unscaled() {
+            v
+        } else {
+            ((v as f32 * self.scale).round() as i32).max(1)
+        }
+    }
+
+    #[inline(always)]
+    fn sf(&self, v: f32) -> f32 {
+        if self.is_unscaled() {
+            v
+        } else {
+            v * self.scale
+        }
     }
 
     #[inline(always)]
@@ -65,8 +117,9 @@ impl<'a> CanvasBuf<'a> {
         self.pixels[idx] = blend_premul(self.pixels[idx], c.r, c.g, c.b, a);
     }
 
-    /// Fast solid/translucent axis-aligned fill.
-    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
+    /// Unscaled physical-pixel solid/translucent axis-aligned fill.
+    #[inline]
+    fn fill_rect_raw(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
         if w <= 0 || h <= 0 || c.a == 0 {
             return;
         }
@@ -92,14 +145,45 @@ impl<'a> CanvasBuf<'a> {
         }
     }
 
+    /// Fast solid/translucent axis-aligned fill (edge-to-edge rounding avoids 1px seams).
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, c: Rgba) {
+        if w <= 0 || h <= 0 || c.a == 0 {
+            return;
+        }
+        if self.is_unscaled() {
+            self.fill_rect_raw(x, y, w, h, c);
+        } else {
+            let x0 = self.sx(x);
+            let y0 = self.sx(y);
+            let x1 = self.sx(x + w);
+            let y1 = self.sx(y + h);
+            let pw = (x1 - x0).max(1);
+            let ph = (y1 - y0).max(1);
+            self.fill_rect_raw(x0, y0, pw, ph, c);
+        }
+    }
+
     /// Anti-aliased SDF rounded rectangle fill (fast interior span + AA corner arcs).
     pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, c: Rgba) {
         if w <= 0 || h <= 0 || c.a == 0 {
             return;
         }
+        let (x, y, w, h, radius) = if self.is_unscaled() {
+            (x, y, w, h, radius)
+        } else {
+            let x0 = self.sx(x);
+            let y0 = self.sx(y);
+            let x1 = self.sx(x + w);
+            let y1 = self.sx(y + h);
+            (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1), self.sd(radius))
+        };
+        self.fill_rounded_rect_raw(x, y, w, h, radius, c);
+    }
+
+    fn fill_rounded_rect_raw(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, c: Rgba) {
         let r = radius.min(w / 2).min(h / 2).max(0);
         if r <= 1 {
-            self.fill_rect(x, y, w, h, c);
+            self.fill_rect_raw(x, y, w, h, c);
             return;
         }
         let rf = r as f32;
@@ -119,7 +203,7 @@ impl<'a> CanvasBuf<'a> {
         let mid_y0 = inner_top.max(y0);
         let mid_y1 = inner_bot.min(y1);
         if mid_y1 > mid_y0 {
-            self.fill_rect(x0, mid_y0, x1 - x0, mid_y1 - mid_y0, c);
+            self.fill_rect_raw(x0, mid_y0, x1 - x0, mid_y1 - mid_y0, c);
         }
 
         // Top and bottom corner bands
@@ -128,7 +212,7 @@ impl<'a> CanvasBuf<'a> {
             let sx0 = inner_left.max(x0);
             let sx1 = inner_right.min(x1);
             if sx1 > sx0 {
-                self.fill_rect(sx0, py, sx1 - sx0, 1, c);
+                self.fill_rect_raw(sx0, py, sx1 - sx0, 1, c);
             }
             let cy = if py < inner_top {
                 inner_top as f32 - 0.5
@@ -157,39 +241,50 @@ impl<'a> CanvasBuf<'a> {
         }
     }
 
-    /// Anti-aliased `1px` rounded rectangle border stroke.
+    /// Anti-aliased `1px` (scaled cleanly on high-DPI) rounded rectangle border stroke.
     pub fn stroke_rounded_rect(&mut self, x: i32, y: i32, w: i32, h: i32, radius: i32, c: Rgba) {
         if w <= 1 || h <= 1 || c.a == 0 {
             return;
         }
+        let (x, y, w, h, radius) = if self.is_unscaled() {
+            (x, y, w, h, radius)
+        } else {
+            let x0 = self.sx(x);
+            let y0 = self.sx(y);
+            let x1 = self.sx(x + w);
+            let y1 = self.sx(y + h);
+            (x0, y0, (x1 - x0).max(2), (y1 - y0).max(2), self.sd(radius))
+        };
+        let t = (self.scale.round() as i32).clamp(1, 2);
         let r = radius.min(w / 2).min(h / 2).max(0);
         if r <= 1 {
-            self.fill_rect(x, y, w, 1, c);
-            self.fill_rect(x, y + h - 1, w, 1, c);
-            self.fill_rect(x, y + 1, 1, (h - 2).max(0), c);
-            self.fill_rect(x + w - 1, y + 1, 1, (h - 2).max(0), c);
+            self.fill_rect_raw(x, y, w, t, c);
+            self.fill_rect_raw(x, y + h - t, w, t, c);
+            self.fill_rect_raw(x, y + t, t, (h - t * 2).max(0), c);
+            self.fill_rect_raw(x + w - t, y + t, t, (h - t * 2).max(0), c);
             return;
         }
-        let rf = r as f32 - 0.5;
+        let rf = r as f32 - 0.5 * t as f32;
+        let half_t = 0.5 * t as f32;
         let inner_left = x + r;
         let inner_right = x + w - r;
         let inner_top = y + r;
         let inner_bot = y + h - r;
 
         // Straight edges
-        self.fill_rect(inner_left, y, (inner_right - inner_left).max(0), 1, c);
-        self.fill_rect(
+        self.fill_rect_raw(inner_left, y, (inner_right - inner_left).max(0), t, c);
+        self.fill_rect_raw(
             inner_left,
-            y + h - 1,
+            y + h - t,
             (inner_right - inner_left).max(0),
-            1,
+            t,
             c,
         );
-        self.fill_rect(x, inner_top, 1, (inner_bot - inner_top).max(0), c);
-        self.fill_rect(
-            x + w - 1,
+        self.fill_rect_raw(x, inner_top, t, (inner_bot - inner_top).max(0), c);
+        self.fill_rect_raw(
+            x + w - t,
             inner_top,
-            1,
+            t,
             (inner_bot - inner_top).max(0),
             c,
         );
@@ -232,7 +327,7 @@ impl<'a> CanvasBuf<'a> {
                 for px in px0..px1 {
                     let dx = (px as f32 + 0.5) - cx;
                     let dist = ((dx * dx + dy * dy).sqrt() - rf).abs();
-                    let cov = (1.0 - dist).clamp(0.0, 1.0);
+                    let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
                     if cov > 0.0 {
                         self.blend_px(px as usize, py as usize, c, cov);
                     }
@@ -254,27 +349,38 @@ impl<'a> CanvasBuf<'a> {
         if w <= 2 || h <= 2 || c.a == 0 {
             return;
         }
+        let (x, y, w, h, radius) = if self.is_unscaled() {
+            (x, y, w, h, radius)
+        } else {
+            let x0 = self.sx(x);
+            let y0 = self.sx(y);
+            let x1 = self.sx(x + w);
+            let y1 = self.sx(y + h);
+            (x0, y0, (x1 - x0).max(2), (y1 - y0).max(2), self.sd(radius))
+        };
+        let t = (self.scale.round() as i32).clamp(1, 2);
         let r = radius.min(w / 2).min(h / 2).max(2);
-        let dash = 8i32;
-        let gap = 5i32;
+        let dash = self.sd(8);
+        let gap = self.sd(5);
         let stride = dash + gap;
 
         let mut sx = x + r;
         while sx < x + w - r {
             let seg = dash.min((x + w - r) - sx);
-            self.fill_rect(sx, y, seg, 1, c);
-            self.fill_rect(sx, y + h - 1, seg, 1, c);
+            self.fill_rect_raw(sx, y, seg, t, c);
+            self.fill_rect_raw(sx, y + h - t, seg, t, c);
             sx += stride;
         }
         let mut sy = y + r;
         while sy < y + h - r {
             let seg = dash.min((y + h - r) - sy);
-            self.fill_rect(x, sy, 1, seg, c);
-            self.fill_rect(x + w - 1, sy, 1, seg, c);
+            self.fill_rect_raw(x, sy, t, seg, c);
+            self.fill_rect_raw(x + w - t, sy, t, seg, c);
             sy += stride;
         }
         // Subtle solid rounded corners to keep geometry crisp
-        let rf = r as f32 - 0.5;
+        let rf = r as f32 - 0.5 * t as f32;
+        let half_t = 0.5 * t as f32;
         let inner_left = x + r;
         let inner_right = x + w - r;
         let inner_top = y + r;
@@ -312,7 +418,7 @@ impl<'a> CanvasBuf<'a> {
                 for px in bx0.max(0)..bx1.min(self.w as i32) {
                     let dx = (px as f32 + 0.5) - cx;
                     let dist = ((dx * dx + dy * dy).sqrt() - rf).abs();
-                    let cov = (1.0 - dist).clamp(0.0, 1.0);
+                    let cov = (half_t + 0.5 - dist).clamp(0.0, 1.0);
                     if cov > 0.0 {
                         self.blend_px(px as usize, py as usize, c, cov);
                     }
@@ -337,6 +443,15 @@ impl<'a> CanvasBuf<'a> {
         if w <= 0 || h <= 0 {
             return;
         }
+        let (x, y, w, h, radius) = if self.is_unscaled() {
+            (x, y, w, h, radius)
+        } else {
+            let x0 = self.sx(x);
+            let y0 = self.sx(y);
+            let x1 = self.sx(x + w);
+            let y1 = self.sx(y + h);
+            (x0, y0, (x1 - x0).max(1), (y1 - y0).max(1), self.sd(radius))
+        };
         let r = radius.min(w / 2).min(h / 2).max(0);
         let rf = r as f32;
         let x0 = x.max(0);
@@ -408,6 +523,9 @@ impl<'a> CanvasBuf<'a> {
         if radius <= 0.0 || c.a == 0 {
             return;
         }
+        let cx = self.sf(cx);
+        let cy = self.sf(cy);
+        let radius = self.sf(radius);
         let x0 = ((cx - radius - 1.5).floor() as i32).max(0);
         let y0 = ((cy - radius - 1.5).floor() as i32).max(0);
         let x1 = ((cx + radius + 1.5).ceil() as i32).min(self.w as i32);
@@ -622,5 +740,25 @@ mod tests {
         c.draw_step_dots(160, 78, 2, 5, theme::ACCENT_CYAN, 1.0);
         c.draw_warning_icon(24, 24, theme::SEMANTIC_WARNING);
         assert!(buf.iter().any(|&p| p != 0));
+    }
+
+    #[test]
+    fn scaled_canvas_maps_coordinates_2x_without_double_scaling() {
+        let mut buf = vec![0u32; 400 * 240];
+        let mut c = CanvasBuf::new_scaled(&mut buf, 400, 240, 2.0);
+        c.fill_rounded_rect(10, 20, 50, 30, 6, theme::ACCENT_CYAN);
+        // Logical [10..60, 20..50] -> Physical [20..120, 40..100]
+        assert_eq!(c.pixels[39 * 400 + 70], 0);
+        assert_ne!(c.pixels[45 * 400 + 70], 0);
+        assert_eq!(c.pixels[101 * 400 + 70], 0);
+        assert_eq!(c.pixels[70 * 400 + 18], 0);
+        assert_eq!(c.pixels[70 * 400 + 122], 0);
+        // Verify all widgets draw cleanly at 2x scale without panics
+        c.stroke_rounded_rect(10, 20, 50, 30, 6, theme::BORDER_SUBTLE);
+        c.stroke_rounded_rect_dashed(70, 20, 60, 30, 6, theme::ACCENT_VIOLET);
+        c.draw_toggle_switch(10, 60, 40, 20, 1.0, theme::SEMANTIC_SUCCESS, 1.0);
+        c.draw_slider_track(60, 70, 80, 0.5, theme::ACCENT_CYAN, theme::ACCENT_VIOLET, theme::ACCENT_MAGENTA, true, 1.0);
+        c.draw_glow_left_bar(4, 20, 30, theme::ACCENT_CYAN);
+        c.draw_warning_icon(160, 70, theme::SEMANTIC_WARNING);
     }
 }

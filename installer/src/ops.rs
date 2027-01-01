@@ -360,18 +360,27 @@ pub fn safe_launch_game(
     if edition.is_vodka() {
         let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
             format!(
-                "Select a valid VODKA folder first (missing vodka.exe in {}).",
+                "Select a valid VODKA folder first (missing vodka-continued.exe / vodka.exe in {}).",
                 raw_path.display()
             )
         })?;
         if is_vodka_running() {
             return Err(
-                "vodka.exe is already running! Close the active game window before Safe Launch."
+                "vodka.exe / vodka-continued.exe is already running! Close the active game window before Safe Launch."
                     .into(),
             );
         }
-        let exe_dir = vodka_exe_dir(&vodka_dir);
-        let vodka_exe = exe_dir.join("vodka.exe");
+        let _ = sync_vodka_continued_launcher_config(&vodka_dir);
+        let vodka_exe = vodka_runtime_exe(&vodka_dir).ok_or_else(|| {
+            format!(
+                "Select a valid VODKA folder first (missing vodka-continued.exe / vodka.exe in {}).",
+                vodka_dir.display()
+            )
+        })?;
+        let exe_dir = vodka_exe
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| vodka_exe_dir(&vodka_dir));
         let cfg_txt = find_vodka_launcher_config(&vodka_dir)
             .and_then(|p| std::fs::read_to_string(p).ok())
             .unwrap_or_default();
@@ -1240,7 +1249,12 @@ where
         );
     }
 
-    let dst_fsr = if larp_dir.join("vodka.exe").is_file() || larp_dir.join("victory-amd.exe").is_file() {
+    let dst_fsr = if larp_dir.join("vodka-continued.exe").is_file()
+        || larp_dir.join("vodka.exe").is_file()
+        || larp_dir.join("victory-amd.exe").is_file()
+        || larp_dir.join("tequila.exe").is_file()
+        || larp_dir.join("leonida.exe").is_file()
+    {
         larp_dir.join("fsr")
     } else {
         larp_dir.join("bin").join("fsr")
@@ -3292,7 +3306,7 @@ fn schedule_hide_and_delete_on_reboot(path: &Path) {
 }
 
 #[cfg(all(windows, not(test)))]
-fn find_running_process(names: &[&str]) -> Option<String> {
+fn find_running_process_matching<F: Fn(&str) -> bool>(pred: F) -> Option<String> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
@@ -3315,7 +3329,7 @@ fn find_running_process(names: &[&str]) -> Option<String> {
             .position(|&c| c == 0)
             .unwrap_or(pe.szExeFile.len());
         let proc_name = String::from_utf16_lossy(&pe.szExeFile[..len]);
-        if names.iter().any(|target| proc_name.eq_ignore_ascii_case(target)) {
+        if pred(&proc_name) {
             matched = Some(proc_name);
             break;
         }
@@ -3329,15 +3343,37 @@ fn find_running_process(names: &[&str]) -> Option<String> {
 }
 
 #[cfg(any(not(windows), test))]
+fn find_running_process_matching<F: Fn(&str) -> bool>(_pred: F) -> Option<String> {
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+fn find_running_process(names: &[&str]) -> Option<String> {
+    find_running_process_matching(|proc_name| {
+        names
+            .iter()
+            .any(|target| proc_name.eq_ignore_ascii_case(target))
+    })
+}
+
+#[cfg(any(not(windows), test))]
 fn find_running_process(_names: &[&str]) -> Option<String> {
     None
 }
 
 fn lock_blocker_hint() -> String {
     if let Some(proc_name) = find_running_process(&[
+        "vodka-continued-launcher.exe",
+        "vodka-continued.exe",
+        "vodka-native.exe",
         "vodka-launcher.exe",
         "vodka.exe",
+        "larpcity-launcher.exe",
         "larp.exe",
+        "tequila-launcher.exe",
+        "tequila.exe",
+        "mandy-launcher.exe",
+        "leonida.exe",
         "game_scarlett_master.exe",
         "OneDrive.exe",
     ]) {
@@ -3888,9 +3924,10 @@ pub fn normalize_port_dir_any(raw: &Path) -> Option<PathBuf> {
         .or_else(|| normalize_bogdy_dir(raw))
 }
 
-/// Normalizes a user-supplied VODKA folder path:
-/// accepts `<Vodka>\` (`vodka.exe` at root OR `bin\vodka.exe`), `<Vodka>\bin\`, or a parent
-/// folder containing `Vodka\`, `VODKA\`, or `vodka-win64\`.
+/// Normalizes a user-supplied VODKA / VODKA Continued folder path:
+/// accepts `<Vodka>\` (`vodka-continued.exe` or `vodka.exe` at root OR `bin\`),
+/// `<Vodka>\bin\`, or a parent folder containing `Vodka\`, `VODKA\`, `vodka-win64\`,
+/// or `vodka-continued*\`.
 pub fn normalize_vodka_dir(raw: &Path) -> Option<PathBuf> {
     let trimmed = raw
         .to_string_lossy()
@@ -3901,8 +3938,11 @@ pub fn normalize_vodka_dir(raw: &Path) -> Option<PathBuf> {
     if trimmed.is_empty() {
         return None;
     }
+    let has_vodka_exe = |dir: &Path| -> bool {
+        dir.join("vodka-continued.exe").is_file() || dir.join("vodka.exe").is_file()
+    };
     let p = PathBuf::from(trimmed);
-    if p.join("vodka.exe").is_file() {
+    if has_vodka_exe(&p) {
         if p.file_name()
             .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
             && let Some(parent) = p.parent()
@@ -3911,28 +3951,176 @@ pub fn normalize_vodka_dir(raw: &Path) -> Option<PathBuf> {
         }
         return Some(p);
     }
-    if p.join("bin").join("vodka.exe").is_file() {
+    if has_vodka_exe(&p.join("bin")) {
         return Some(p);
     }
-    for sub in ["Vodka", "VODKA", "vodka", "vodka-win64", "Vodka-win64"] {
+    for sub in [
+        "Vodka",
+        "VODKA",
+        "vodka",
+        "vodka-win64",
+        "Vodka-win64",
+        "vodka-continued",
+        "vodka-continued-win64",
+    ] {
         let child = p.join(sub);
-        if child.join("vodka.exe").is_file() || child.join("bin").join("vodka.exe").is_file() {
+        if has_vodka_exe(&child) || has_vodka_exe(&child.join("bin")) {
             return Some(child);
         }
     }
     None
 }
 
-/// Returns the folder holding `vodka.exe` (`<Vodka>\` for standard `vodka-win64.zip`,
-/// or `<Vodka>\bin\` for `bin\` layouts).
+/// Resolves the preferred VODKA CLI runtime executable, preferring VODKA Continued
+/// (`vodka-continued.exe`) over legacy `vodka.exe` when both are present.
+pub fn vodka_runtime_exe(vodka_dir: &Path) -> Option<PathBuf> {
+    [
+        vodka_dir.join("vodka-continued.exe"),
+        vodka_dir.join("bin").join("vodka-continued.exe"),
+        vodka_dir.join("vodka.exe"),
+        vodka_dir.join("bin").join("vodka.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Resolves the preferred VODKA desktop launcher executable, preferring VODKA Continued
+/// (`vodka-continued-launcher.exe`) over legacy `vodka-launcher.exe` when both are present.
+pub fn vodka_launcher_exe(vodka_dir: &Path) -> Option<PathBuf> {
+    [
+        vodka_dir.join("vodka-continued-launcher.exe"),
+        vodka_dir.join("bin").join("vodka-continued-launcher.exe"),
+        vodka_dir.join("vodka-launcher.exe"),
+        vodka_dir.join("bin").join("vodka-launcher.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Returns the folder holding the active VODKA runtime (`vodka-continued.exe` or `vodka.exe`).
 pub fn vodka_exe_dir(vodka_dir: &Path) -> PathBuf {
-    if vodka_dir.join("vodka.exe").is_file() {
-        vodka_dir.to_path_buf()
-    } else if vodka_dir.join("bin").join("vodka.exe").is_file() {
-        vodka_dir.join("bin")
-    } else {
-        vodka_dir.to_path_buf()
+    vodka_runtime_exe(vodka_dir)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| vodka_dir.to_path_buf())
+}
+
+/// Replaces the JSON string literal assigned to `"larpExe"` in `json` while preserving
+/// all surrounding formatting and other keys.
+fn replace_json_string_field_value(json: &str, key: &str, new_val: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i += 1;
+            let mut parsed = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    match bytes[i] {
+                        b'"' => parsed.push('"'),
+                        b'\\' => parsed.push('\\'),
+                        b'/' => parsed.push('/'),
+                        b'n' => parsed.push('\n'),
+                        b'r' => parsed.push('\r'),
+                        b't' => parsed.push('\t'),
+                        other => parsed.push(other as char),
+                    }
+                    i += 1;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    let ch = json[i..].chars().next()?;
+                    parsed.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b':' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if parsed == key && j < bytes.len() && bytes[j] == b'"' {
+                    let val_start = j;
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                            j += 2;
+                        } else if bytes[j] == b'"' {
+                            let val_end = j + 1;
+                            let escaped = new_val
+                                .replace('\\', "\\\\")
+                                .replace('"', "\\\"");
+                            let mut out = String::with_capacity(json.len() + escaped.len());
+                            out.push_str(&json[..val_start]);
+                            out.push('"');
+                            out.push_str(&escaped);
+                            out.push('"');
+                            out.push_str(&json[val_end..]);
+                            return Some(out);
+                        } else {
+                            let ch = json[j..].chars().next()?;
+                            j += ch.len_utf8();
+                        }
+                    }
+                    return None;
+                }
+            }
+        } else {
+            i += 1;
+        }
     }
+    None
+}
+
+/// When `vodka-continued.exe` is installed inside `vodka_dir`, updates `launcher-config.json`'s
+/// `"larpExe"` field if it still points at legacy `vodka.exe` inside the same VODKA folder.
+pub fn sync_vodka_continued_launcher_config(vodka_dir: &Path) -> Option<PathBuf> {
+    let runtime = vodka_runtime_exe(vodka_dir)?;
+    let rt_name = runtime.file_name()?.to_string_lossy();
+    if !rt_name.eq_ignore_ascii_case("vodka-continued.exe") {
+        return None;
+    }
+    let cfg_path = find_vodka_launcher_config(vodka_dir)?;
+    let txt = std::fs::read_to_string(&cfg_path).ok()?;
+    let cur_exe = json_extract_string_field(&txt, "larpExe")?;
+    let cur_path = PathBuf::from(cur_exe.trim());
+    let cur_is_legacy_vodka = cur_path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("vodka.exe"));
+    if !cur_is_legacy_vodka {
+        return None;
+    }
+    let exe_dir = runtime.parent().unwrap_or(vodka_dir);
+    let same_folder = cur_path.parent().is_some_and(|cp| {
+        let cps = cp.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+        let vds = vodka_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+        let eds = exe_dir.to_string_lossy().trim_end_matches(['\\', '/']).to_owned();
+        cps.eq_ignore_ascii_case(&vds)
+            || cps.eq_ignore_ascii_case(&eds)
+            || (!cur_path.is_file() && cps.to_ascii_lowercase().starts_with(&vds.to_ascii_lowercase()))
+    });
+    if !same_folder {
+        return None;
+    }
+    let new_exe_str = runtime.to_string_lossy();
+    let updated = replace_json_string_field_value(&txt, "larpExe", &new_exe_str)?;
+    let tmp = cfg_path.with_extension("json.m0_tmp");
+    if std::fs::write(&tmp, updated.as_bytes()).is_err() {
+        return None;
+    }
+    if std::fs::rename(&tmp, &cfg_path).is_err() {
+        let ok = std::fs::copy(&tmp, &cfg_path).is_ok();
+        let _ = std::fs::remove_file(&tmp);
+        if !ok {
+            return None;
+        }
+    }
+    Some(cfg_path)
 }
 
 /// Extracts a JSON string value for `key` (skipping string contents properly so nested text never collides).
@@ -4226,9 +4414,15 @@ pub fn auto_detect_vodka_dir() -> Option<PathBuf> {
     None
 }
 
-/// Returns true if `vodka.exe` or `game_scarlett_master.exe` is currently running.
+/// Returns true if `vodka-continued.exe`, `vodka-native.exe`, `vodka.exe`, or `game_scarlett_master.exe` is currently running.
 pub fn is_vodka_running() -> bool {
-    find_running_process(&["vodka.exe", "game_scarlett_master.exe"]).is_some()
+    find_running_process(&[
+        "vodka-continued.exe",
+        "vodka-native.exe",
+        "vodka.exe",
+        "game_scarlett_master.exe",
+    ])
+    .is_some()
 }
 
 /// Checks if M0 Mod Menu is already installed in `vodka_dir` (either as `<exe_dir>\dxgi.dll`
@@ -4921,42 +5115,59 @@ pub fn vodka_direct_launch_env(
     envs
 }
 
-/// Launches VODKA either via `vodka-launcher.exe` (`direct_series_s == None`) or directly via
-/// `vodka.exe run <gameDir>\game_scarlett_master.exe --execute --console <series-x|series-s>`.
+/// Launches VODKA / VODKA Continued either via `vodka-continued-launcher.exe` / `vodka-launcher.exe`
+/// (`direct_series_s == None`) or directly via `<vodka-continued.exe|vodka.exe> run <gameDir>\game_scarlett_master.exe --execute --console <series-x|series-s>`.
 #[cfg(windows)]
 pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Result<String, String> {
     let vodka_dir = normalize_vodka_dir(raw_path).ok_or_else(|| {
         format!(
-            "Select a valid VODKA folder first (missing vodka.exe in {}).",
+            "Select a valid VODKA folder first (missing vodka-continued.exe / vodka.exe in {}).",
             raw_path.display()
         )
     })?;
     if is_vodka_running() {
         return Err(
-            "vodka.exe is already running! Close the active game window before launching again."
+            "vodka.exe / vodka-continued.exe is already running! Close the active game window before launching again."
                 .into(),
         );
     }
 
-    let exe_dir = vodka_exe_dir(&vodka_dir);
-    let launcher_exe = [
-        vodka_dir.join("vodka-launcher.exe"),
-        exe_dir.join("vodka-launcher.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file());
+    let _ = sync_vodka_continued_launcher_config(&vodka_dir);
+    let launcher_exe = vodka_launcher_exe(&vodka_dir);
 
-    // Primary launcher mode: open VODKA's native Tauri desktop launcher directly
+    // Primary launcher mode: prefer VODKA Continued's desktop launcher over legacy vodka-launcher.exe
     if direct_series_s.is_none() {
         if let Some(ref l_exe) = launcher_exe {
+            let l_name = l_exe
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
             remove_zone_identifier(l_exe);
             launch_local_executable(l_exe)?;
-            return Ok(format!("Launched VODKA Launcher ({})!", l_exe.display()));
+            let label = if l_name.eq_ignore_ascii_case("vodka-continued-launcher.exe") {
+                "VODKA Continued Launcher"
+            } else {
+                "VODKA Launcher"
+            };
+            return Ok(format!("Launched {label} ({})!", l_exe.display()));
         }
     }
 
-    // Direct CLI launch via vodka.exe run <game_scarlett_master.exe> --execute --console ...
-    let vodka_exe = exe_dir.join("vodka.exe");
+    // Direct CLI launch: prefer vodka-continued.exe over legacy vodka.exe
+    let vodka_exe = vodka_runtime_exe(&vodka_dir).ok_or_else(|| {
+        format!(
+            "Select a valid VODKA folder first (missing vodka-continued.exe / vodka.exe in {}).",
+            vodka_dir.display()
+        )
+    })?;
+    let exe_dir = vodka_exe
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| vodka_exe_dir(&vodka_dir));
+    let exe_label = vodka_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "vodka.exe".into());
     let cfg_txt = find_vodka_launcher_config(&vodka_dir)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
@@ -5065,11 +5276,11 @@ pub fn launch_vodka_game(raw_path: &Path, direct_series_s: Option<bool>) -> Resu
     let label = if console == "series-s" { "Series S" } else { "Series X" };
     if logged_to_file {
         Ok(format!(
-            "Launched GTA 6 directly via VODKA ({label}) — logging to logs\\direct-play.log!"
+            "Launched GTA 6 directly via VODKA ({exe_label}, {label}) — logging to logs\\direct-play.log!"
         ))
     } else {
         Ok(format!(
-            "Launched GTA 6 directly via VODKA ({label})!"
+            "Launched GTA 6 directly via VODKA ({exe_label}, {label})!"
         ))
     }
 }
@@ -8386,6 +8597,21 @@ pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, Str
     };
 
     let larp_exe = lmb_choose_exe(&lmb_dir);
+    if !larp_exe.is_file() {
+        let launcher = lmb_dir.join("larp-launcher.exe");
+        if launcher.is_file() {
+            remove_zone_identifier(&launcher);
+            launch_local_executable(&launcher)?;
+            return Ok(format!(
+                "Opened larp-launcher.exe ({}) — runtime bin\\larp.exe is not built yet.",
+                launcher.display()
+            ));
+        }
+        return Err(format!(
+            "Neither bin\\larp.exe nor larp-launcher.exe found inside {}.",
+            lmb_dir.display()
+        ));
+    }
     remove_zone_identifier(&larp_exe);
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -8513,6 +8739,14 @@ pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
     {
         return Some("CLANCY");
     }
+    if lower_exe == "mandy.exe"
+        || lower_exe.starts_with("mandy-")
+        || lower_exe.starts_with("mandy_")
+        || lower_exe == "leonida.exe"
+        || lower_exe.starts_with("leonida-")
+    {
+        return Some("MANDY");
+    }
     if lower_exe.contains("game_scarlett")
         || lower_exe.contains("scarlett")
         || lower_exe.contains("gta6")
@@ -8562,6 +8796,7 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "powershell.exe"
             | "pwsh.exe"
             | "windowsterminal.exe"
+            | "m0-universal-launcher.exe"
             | "m0-mod-menu-larp.exe"
             | "m0-mod-menu-setup.exe"
             | "m0-vodka-booster.exe"
@@ -8569,8 +8804,13 @@ fn is_noisy_system_exe(lower_exe: &str) -> bool {
             | "victory-bogdy-nvidia-launcher.exe"
             | "victory-bogdy-launcher.exe"
             | "victory-suspect-launcher.exe"
+            | "suspect-launcher.exe"
+            | "larpcity-launcher.exe"
             | "larp-launcher.exe"
+            | "vodka-continued-launcher.exe"
             | "vodka-launcher.exe"
+            | "tequila-launcher.exe"
+            | "mandy-launcher.exe"
             | "m0-mod-menu-standalone.exe"
             | "m0-trainer-only.exe"
     )
@@ -8727,9 +8967,14 @@ pub fn resolve_config_dir_for_loaded_dll(dll_path: &Path) -> PathBuf {
         }
     }
     if bin.join("M0ModMenu").is_dir()
+        || bin.join("vodka-continued.exe").is_file()
         || bin.join("vodka.exe").is_file()
         || bin.join("larp.exe").is_file()
         || bin.join("victory-amd.exe").is_file()
+        || bin.join("tequila.exe").is_file()
+        || bin.join("leonida.exe").is_file()
+        || bin.join("Mandy.exe").is_file()
+        || bin.join("leila.exe").is_file()
     {
         return bin.join("M0ModMenu");
     }
@@ -10268,27 +10513,114 @@ pub fn uninstall_m0_tequila(raw_path: &Path, purge_config: bool) -> Result<Vec<S
     uninstall_m0_common(&teq_dir, &teq_dir, false, purge_config)
 }
 
-/// Checks whether a directory looks like a Suspect install (`classic\suspect-classic.exe` or `native\suspect-native*.exe`).
+/// Extracts a numeric `(major, minor, patch)` version tuple from an EXE filename
+/// (e.g. `Suspect-Native-3.3.0.exe` -> `(3, 3, 0)`, `Leila.V2.5.exe` -> `(2, 5, 0)`).
+fn parse_exe_version_tuple(name: &str) -> (u32, u32, u32) {
+    let lower = name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let mut nums = [0u32; 3];
+    let mut idx = 0usize;
+    let bytes = stem.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() && idx < 3 {
+        if bytes[pos].is_ascii_digit() {
+            let start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if let Ok(v) = stem[start..pos].parse::<u32>() {
+                nums[idx] = v;
+                idx += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                pos += 1;
+                continue;
+            }
+            if idx >= 1 {
+                // Keep scanning only if we haven't seen a real dot-separated version yet.
+                if idx == 1 && !stem[start..].contains('.') {
+                    idx = 0;
+                    nums = [0; 3];
+                } else {
+                    break;
+                }
+            }
+        } else {
+            pos += 1;
+        }
+    }
+    (nums[0], nums[1], nums[2])
+}
+
+/// Finds the newest versioned `Suspect-Native-*.exe` in `native\` or root, falling back
+/// to unversioned `suspect-native.exe`.
+pub fn find_latest_suspect_native_exe(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<((u32, u32, u32), PathBuf)> = Vec::new();
+    for scan_dir in [dir.join("native"), dir.to_path_buf()] {
+        let Ok(rd) = std::fs::read_dir(&scan_dir) else {
+            continue;
+        };
+        for entry in rd.flatten().take(48) {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(n) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let low = n.to_ascii_lowercase();
+            if low.starts_with("suspect-native-") && low.ends_with(".exe") {
+                candidates.push((parse_exe_version_tuple(n), p));
+            }
+        }
+    }
+    if let Some((_, best)) = candidates
+        .into_iter()
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+    {
+        return Some(best);
+    }
+    [
+        dir.join("native").join("suspect-native.exe"),
+        dir.join("suspect-native.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Picks the preferred Suspect executable: official launcher -> newest `Suspect-Native-*.exe` -> classic.
+pub fn suspect_launch_exe(dir: &Path) -> Option<PathBuf> {
+    for p in [
+        dir.join("Suspect-Launcher.exe"),
+        dir.join("VIctory-Suspect-Launcher.exe"),
+    ] {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(native) = find_latest_suspect_native_exe(dir) {
+        return Some(native);
+    }
+    [
+        dir.join("classic").join("suspect-classic.exe"),
+        dir.join("suspect-classic.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+/// Checks whether a directory looks like a Suspect install (`Suspect-Launcher.exe`, `classic\suspect-classic.exe`, or `native\suspect-native*.exe`).
 pub fn is_suspect_root(root: &Path) -> bool {
-    if root.join("classic").join("suspect-classic.exe").is_file()
+    if root.join("Suspect-Launcher.exe").is_file()
+        || root.join("VIctory-Suspect-Launcher.exe").is_file()
+        || root.join("classic").join("suspect-classic.exe").is_file()
         || root.join("native").join("suspect-native.exe").is_file()
         || root.join("suspect-classic.exe").is_file()
         || root.join("suspect-native.exe").is_file()
     {
         return true;
     }
-    let native = root.join("native");
-    if let Ok(rd) = std::fs::read_dir(&native) {
-        for entry in rd.flatten().take(32) {
-            if let Some(n) = entry.path().file_name().and_then(|s| s.to_str())
-                && injector::is_suspect_exe_name(n)
-                && n.to_ascii_lowercase().ends_with(".exe")
-            {
-                return true;
-            }
-        }
-    }
-    false
+    find_latest_suspect_native_exe(root).is_some()
 }
 
 pub fn normalize_suspect_dir(raw: &Path) -> Option<PathBuf> {
@@ -10336,9 +10668,29 @@ pub fn uninstall_m0_suspect(raw_path: &Path, purge_config: bool) -> Result<Vec<S
     uninstall_m0_common(&dir, &dir, false, purge_config)
 }
 
-/// Checks whether a directory looks like a Mandy install (`Mandy.exe` / `mandy.exe`).
+/// Checks whether a directory looks like a Mandy install (`mandy-launcher.exe`, `leonida.exe`, `Mandy.exe`, or `scripts\native\leonida-native.exe`).
 pub fn is_mandy_root(root: &Path) -> bool {
-    root.join("Mandy.exe").is_file() || root.join("mandy.exe").is_file()
+    root.join("mandy-launcher.exe").is_file()
+        || root.join("leonida.exe").is_file()
+        || root.join("Mandy.exe").is_file()
+        || root.join("mandy.exe").is_file()
+        || root
+            .join("scripts")
+            .join("native")
+            .join("leonida-native.exe")
+            .is_file()
+}
+
+/// Picks the preferred Mandy executable (`mandy-launcher.exe` -> `leonida.exe` -> `Mandy.exe` -> `mandy.exe`).
+pub fn mandy_launch_exe(dir: &Path) -> Option<PathBuf> {
+    [
+        dir.join("mandy-launcher.exe"),
+        dir.join("leonida.exe"),
+        dir.join("Mandy.exe"),
+        dir.join("mandy.exe"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 pub fn normalize_mandy_dir(raw: &Path) -> Option<PathBuf> {
@@ -10427,16 +10779,28 @@ pub fn is_tequila_running() -> bool {
 }
 
 pub fn is_suspect_running() -> bool {
-    find_running_process(&["suspect-classic.exe", "suspect-native.exe", "game_scarlett_master.exe"])
-        .is_some()
+    find_running_process_matching(|p| {
+        injector::is_suspect_exe_name(p) || p.eq_ignore_ascii_case("game_scarlett_master.exe")
+    })
+    .is_some()
 }
 
 pub fn is_mandy_running() -> bool {
-    find_running_process(&["Mandy.exe", "mandy.exe", "game_scarlett_master.exe"]).is_some()
+    find_running_process(&[
+        "leonida.exe",
+        "leonida-native.exe",
+        "Mandy.exe",
+        "mandy.exe",
+        "game_scarlett_master.exe",
+    ])
+    .is_some()
 }
 
 pub fn is_leila_running() -> bool {
-    find_running_process(&["leila.exe", "game_scarlett_master.exe"]).is_some()
+    find_running_process_matching(|p| {
+        injector::is_leila_exe_name(p) || p.eq_ignore_ascii_case("game_scarlett_master.exe")
+    })
+    .is_some()
 }
 
 fn find_tequila_game_dir(teq_dir: &Path, cfg_txt: &str) -> Option<PathBuf> {
@@ -10465,6 +10829,7 @@ fn find_leila_exe(dir: &Path) -> Option<PathBuf> {
         return Some(primary);
     }
     let rd = std::fs::read_dir(dir).ok()?;
+    let mut best: Option<((u32, u32, u32), PathBuf)> = None;
     for entry in rd.flatten().take(48) {
         let p = entry.path();
         if p.is_file()
@@ -10472,10 +10837,17 @@ fn find_leila_exe(dir: &Path) -> Option<PathBuf> {
             && injector::is_leila_exe_name(n)
             && n.to_ascii_lowercase().ends_with(".exe")
         {
-            return Some(p);
+            let ver = parse_exe_version_tuple(n);
+            let replace = match &best {
+                None => true,
+                Some((bv, bp)) => ver > *bv || (ver == *bv && p > *bp),
+            };
+            if replace {
+                best = Some((ver, p));
+            }
         }
     }
-    None
+    best.map(|(_, p)| p)
 }
 
 /// Launches Tequila cleanly as a **single** process (`tequila.exe run ... --execute`),
@@ -10569,15 +10941,8 @@ pub fn launch_suspect_game(raw_path: &Path, _series_s: bool) -> Result<String, S
     if is_suspect_running() {
         return Err("Suspect / game process is already running! Close it first.".into());
     }
-    let exe = [
-        dir.join("Suspect-Launcher.exe"),
-        dir.join("VIctory-Suspect-Launcher.exe"),
-        dir.join("native").join("suspect-native.exe"),
-        dir.join("classic").join("suspect-classic.exe"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-    .ok_or_else(|| format!("No Suspect executable found inside {}.", dir.display()))?;
+    let exe = suspect_launch_exe(&dir)
+        .ok_or_else(|| format!("No Suspect executable found inside {}.", dir.display()))?;
     remove_zone_identifier(&exe);
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&dir);
@@ -10600,10 +10965,8 @@ pub fn launch_mandy_game(raw_path: &Path, _series_s: bool) -> Result<String, Str
     if is_mandy_running() {
         return Err("Mandy / game process is already running! Close it first.".into());
     }
-    let exe = [dir.join("Mandy.exe"), dir.join("mandy.exe")]
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| format!("Mandy.exe not found inside {}.", dir.display()))?;
+    let exe = mandy_launch_exe(&dir)
+        .ok_or_else(|| format!("mandy-launcher.exe / leonida.exe / Mandy.exe not found inside {}.", dir.display()))?;
     remove_zone_identifier(&exe);
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&dir);
@@ -12691,6 +13054,99 @@ mod tests {
         assert!(find_leila_exe(&leila).is_none());
         std::fs::write(leila.join("Leila.V2.3.exe"), b"MZ").unwrap();
         assert_eq!(find_leila_exe(&leila), Some(leila.join("Leila.V2.3.exe")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn vodka_continued_takes_priority_over_legacy_vodka_and_syncs_launcher_config() {
+        let tmp = std::env::temp_dir().join(format!("m0_vodka_cont_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Fresh VODKA Continued-only folder (no legacy vodka.exe)
+        let fresh = tmp.join("vodka-continued-win64");
+        std::fs::create_dir_all(&fresh).unwrap();
+        std::fs::write(fresh.join("vodka-continued.exe"), b"MZcont").unwrap();
+        std::fs::write(fresh.join("vodka-continued-launcher.exe"), b"MZcontl").unwrap();
+        assert_eq!(normalize_vodka_dir(&fresh), Some(fresh.clone()));
+        assert_eq!(normalize_vodka_dir(&tmp), Some(fresh.clone()));
+        assert_eq!(vodka_runtime_exe(&fresh), Some(fresh.join("vodka-continued.exe")));
+        assert_eq!(
+            vodka_launcher_exe(&fresh),
+            Some(fresh.join("vodka-continued-launcher.exe"))
+        );
+
+        // 2. Mixed folder with BOTH legacy vodka.exe/vodka-launcher.exe and Continued
+        let mixed = tmp.join("Vodka");
+        std::fs::create_dir_all(&mixed).unwrap();
+        std::fs::write(mixed.join("vodka.exe"), b"MZold").unwrap();
+        std::fs::write(mixed.join("vodka-launcher.exe"), b"MZoldl").unwrap();
+        std::fs::write(mixed.join("vodka-continued.exe"), b"MZnew").unwrap();
+        std::fs::write(mixed.join("vodka-continued-launcher.exe"), b"MZnewl").unwrap();
+        let old_exe_escaped = mixed.join("vodka.exe").to_string_lossy().replace('\\', "\\\\");
+        let cfg_path = mixed.join("launcher-config.json");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "{{\n  \"paths\": {{\n    \"gameDir\": \"D:\\\\GTA6\",\n    \"larpExe\": \"{old_exe_escaped}\"\n  }},\n  \"keepMe\": true\n}}\n"
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(normalize_vodka_dir(&mixed), Some(mixed.clone()));
+        assert_eq!(vodka_runtime_exe(&mixed), Some(mixed.join("vodka-continued.exe")));
+        assert_eq!(
+            vodka_launcher_exe(&mixed),
+            Some(mixed.join("vodka-continued-launcher.exe"))
+        );
+        assert_eq!(sync_vodka_continued_launcher_config(&mixed), Some(cfg_path.clone()));
+        let updated = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(
+            json_extract_string_field(&updated, "larpExe").as_deref(),
+            Some(mixed.join("vodka-continued.exe").to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            json_extract_string_field(&updated, "gameDir").as_deref(),
+            Some(r"D:\GTA6")
+        );
+        assert!(updated.contains("\"keepMe\": true"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mandy_and_suspect_and_leila_detect_and_pick_updated_exes() {
+        let tmp = std::env::temp_dir().join(format!("m0_multiport_exe_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Mandy v2.2.7 layout: mandy-launcher.exe + leonida.exe (no Mandy.exe)
+        let mandy = tmp.join("Mandy");
+        std::fs::create_dir_all(&mandy).unwrap();
+        std::fs::write(mandy.join("mandy-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(mandy.join("leonida.exe"), b"MZ").unwrap();
+        assert!(is_mandy_root(&mandy));
+        assert_eq!(normalize_mandy_dir(&mandy), Some(mandy.clone()));
+        assert_eq!(mandy_launch_exe(&mandy), Some(mandy.join("mandy-launcher.exe")));
+        assert_eq!(classify_port_exe("leonida.exe"), Some("MANDY"));
+        assert_eq!(classify_port_exe("mandy-launcher.exe"), None);
+
+        // Suspect: picks highest versioned native\Suspect-Native-*.exe
+        let suspect = tmp.join("Suspect");
+        std::fs::create_dir_all(suspect.join("native")).unwrap();
+        std::fs::write(suspect.join("native").join("Suspect-Native-3.1.0.exe"), b"MZ").unwrap();
+        std::fs::write(suspect.join("native").join("Suspect-Native-3.3.0.exe"), b"MZ").unwrap();
+        assert!(is_suspect_root(&suspect));
+        assert_eq!(
+            suspect_launch_exe(&suspect),
+            Some(suspect.join("native").join("Suspect-Native-3.3.0.exe"))
+        );
+
+        // Leila: picks highest versioned Leila.V*.exe when unversioned leila.exe is absent
+        let leila = tmp.join("Leila");
+        std::fs::create_dir_all(&leila).unwrap();
+        std::fs::write(leila.join("Leila.V2.3.exe"), b"MZ").unwrap();
+        std::fs::write(leila.join("Leila.V2.5.1.exe"), b"MZ").unwrap();
+        assert_eq!(find_leila_exe(&leila), Some(leila.join("Leila.V2.5.1.exe")));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -1534,12 +1534,48 @@ fn ensure_active_port_m0_installed_for_play(
     }
 }
 
+fn is_interactive_hit(hit: ui_state::HitId) -> bool {
+    !matches!(
+        hit,
+        ui_state::HitId::None | ui_state::HitId::TitleDrag | ui_state::HitId::ModalBackdrop
+    )
+}
+
+fn resolve_mouse_up_click(
+    hit: ui_state::HitId,
+    was_pressed: ui_state::HitId,
+    lx: i32,
+    ly: i32,
+    press_pos: (i32, i32),
+    pressed_rect: Option<ui_state::UiRect>,
+) -> ui_state::HitId {
+    if hit == was_pressed && hit != ui_state::HitId::None {
+        hit
+    } else if was_pressed != ui_state::HitId::None && is_interactive_hit(was_pressed) {
+        let within_slop = (lx - press_pos.0).abs() <= 6 && (ly - press_pos.1).abs() <= 6;
+        let within_rect = pressed_rect.is_some_and(|rc| {
+            lx >= rc.x - 4
+                && lx < rc.x + rc.w + 4
+                && ly >= rc.y - 4
+                && ly < rc.y + rc.h + 4
+        });
+        if within_slop || within_rect {
+            was_pressed
+        } else {
+            ui_state::HitId::None
+        }
+    } else {
+        ui_state::HitId::None
+    }
+}
+
 #[cfg(windows)]
 mod win_gui {
     use super::*;
     use std::cell::{Cell, OnceCell, RefCell};
     use std::ffi::c_void;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use m0_mod_menu::theme;
@@ -1561,7 +1597,8 @@ mod win_gui {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+        GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+        TrackMouseEvent,
     };
     use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
     use windows::Win32::UI::Shell::{
@@ -1574,8 +1611,7 @@ mod win_gui {
     use crate::ui_render::LauncherRenderer;
     use crate::ui_state::{
         BASE_H, BASE_W, HitId, LauncherState, LogSeverity, NavTab, PATH_EDIT_H, PATH_EDIT_W,
-        PATH_EDIT_X, PATH_EDIT_Y, UNI_SEARCH_H, UNI_SEARCH_W, UNI_SEARCH_X, UNI_SEARCH_Y,
-        UniversalTab,
+        PATH_EDIT_X, PATH_EDIT_Y, UNI_MIN_H, UNI_MIN_W, UniversalTab,
     };
 
     #[link(name = "dwmapi")]
@@ -1598,10 +1634,36 @@ mod win_gui {
     const WM_APP_PORT_UPDATE_INSTALL_DONE: u32 = WM_APP + 8;
     const WM_APP_FEATURE_PROGRESS: u32 = WM_APP + 9;
     const WM_APP_FEATURE_DONE: u32 = WM_APP + 10;
+    const WM_APP_BG_INSTALL_DONE: u32 = WM_APP + 11;
+    const WM_APP_NVPROFILE_PROBE_DONE: u32 = WM_APP + 13;
+
+    static NVPROFILE_PROBE_INFLIGHT: AtomicBool = AtomicBool::new(false);
+    static NVPROFILE_PROBE_RESULT: OnceLock<
+        Mutex<Option<(universal_ops::RuntimeTarget, Option<bool>)>>,
+    > = OnceLock::new();
+    fn nvprofile_probe_result_lock()
+        -> &'static Mutex<Option<(universal_ops::RuntimeTarget, Option<bool>)>>
+    {
+        NVPROFILE_PROBE_RESULT.get_or_init(|| Mutex::new(None))
+    }
+
+    struct BgInstallOutcome {
+        logs: Vec<(LogSeverity, String)>,
+        banner: String,
+        banner_ok: bool,
+        perm_err_reason: Option<String>,
+        bogdy_nvprofile_dir: Option<PathBuf>,
+        trigger_gpu_dl: bool,
+    }
+    static BG_INSTALL_RESULT: OnceLock<Mutex<Option<BgInstallOutcome>>> = OnceLock::new();
+    fn bg_install_result_lock() -> &'static Mutex<Option<BgInstallOutcome>> {
+        BG_INSTALL_RESULT.get_or_init(|| Mutex::new(None))
+    }
     const ID_EDIT_PATH: i32 = 101;
     const ANIM_TIMER_ID: usize = 1;
     const SCAN_TIMER_ID: usize = 2;
     const CLOSE_ON_PLAY_TIMER_ID: usize = 3;
+    const BANNER_TIMER_ID: usize = 4;
     const CF_UNICODETEXT_FMT: u32 = 13;
 
     #[derive(Clone, Default)]
@@ -1663,8 +1725,12 @@ mod win_gui {
     }
 
     fn trigger_port_upstream_checks(hwnd: HWND, only_target: Option<universal_ops::RuntimeTarget>) {
-        let targets: Vec<(universal_ops::RuntimeTarget, Option<PathBuf>)> = with_app(|ctx| {
+        let (targets, gpu_vendor): (
+            Vec<(universal_ops::RuntimeTarget, Option<PathBuf>)>,
+            universal_ops::PortGpuVendor,
+        ) = with_app(|ctx| {
             let mut st = ctx.ui.borrow_mut();
+            let vendor = universal_ops::PortGpuVendor::from_hw(&st.hw);
             let mut out = Vec::new();
             for rt in universal_ops::RuntimeTarget::ALL {
                 let Some(idx) = rt.port_index() else {
@@ -1690,9 +1756,9 @@ mod win_gui {
                 st.port_updates[idx] = universal_ops::PortUpdateState::Checking;
                 out.push((rt, dir));
             }
-            out
+            (out, vendor)
         })
-        .unwrap_or_default();
+        .unwrap_or((Vec::new(), universal_ops::PortGpuVendor::Nvidia));
         if targets.is_empty() {
             return;
         }
@@ -1700,7 +1766,11 @@ mod win_gui {
         let hwnd_raw = hwnd.0 as usize;
         std::thread::spawn(move || {
             for (rt, dir) in targets {
-                let state = universal_ops::check_port_upstream_update(rt, dir.as_deref());
+                let state = universal_ops::check_port_upstream_update_for_vendor(
+                    rt,
+                    dir.as_deref(),
+                    gpu_vendor,
+                );
                 if let Ok(mut g) = port_check_results_lock().lock() {
                     g.push((rt, state));
                 }
@@ -1816,10 +1886,11 @@ mod win_gui {
                     format!("Downloading {} update {latest} ({asset_name})...", rt.short_label()),
                 );
             }
-            Some((rt, target_dir, is_fresh_install, seed))
+            let gpu_vendor = universal_ops::PortGpuVendor::from_hw(&st.hw);
+            Some((rt, target_dir, is_fresh_install, seed, gpu_vendor))
         })
         .flatten();
-        let Some((rt, target_dir, is_fresh_install, seed)) = job else {
+        let Some((rt, target_dir, is_fresh_install, seed, gpu_vendor)) = job else {
             return;
         };
         request_repaint(hwnd);
@@ -1855,7 +1926,7 @@ mod win_gui {
                 } => Ok((latest, asset_name, download_url, sha256sums_url, html_url)),
                 PortDownloadSeed::CheckFirst => {
                     post_progress(None, 0, 0, "Checking latest release");
-                    match universal_ops::check_port_upstream_update(rt, None) {
+                    match universal_ops::check_port_upstream_update_for_vendor(rt, None, gpu_vendor) {
                         universal_ops::PortUpdateState::UpdateAvailable {
                             latest,
                             asset_name,
@@ -2037,7 +2108,11 @@ mod win_gui {
         dpi_scale: Cell<f32>,
         updating_path: Cell<bool>,
         tracking_mouse: Cell<bool>,
+        mouse_captured: Cell<bool>,
+        press_pos: Cell<(i32, i32)>,
+        last_edit_geom: Cell<Option<(i32, i32, i32, i32, bool)>>,
         timer_active: Cell<bool>,
+        banner_timer_active: Cell<bool>,
         scan_timer_active: Cell<bool>,
         ui: RefCell<LauncherState>,
         renderer: RefCell<LauncherRenderer>,
@@ -2137,10 +2212,25 @@ mod win_gui {
         }
         let cw = (rc.right - rc.left).max(1) as f32;
         let ch = (rc.bottom - rc.top).max(1) as f32;
-        let (bw, bh) = with_app(|ctx| ctx.ui.borrow().window_size()).unwrap_or((BASE_W, BASE_H));
-        let lx = ((px as f32) * (bw as f32) / cw) as i32;
-        let ly = ((py as f32) * (bh as f32) / ch) as i32;
-        (lx, ly)
+        let info = with_app(|ctx| {
+            let st = ctx.ui.try_borrow().ok()?;
+            Some((st.is_universal(), ctx.dpi_scale.get(), st.window_size()))
+        })
+        .flatten();
+        match info {
+            Some((true, scale, _)) => {
+                let s = scale.max(0.5);
+                (((px as f32) / s).round() as i32, ((py as f32) / s).round() as i32)
+            }
+            Some((false, _, (bw, bh))) => (
+                ((px as f32) * (bw as f32) / cw) as i32,
+                ((py as f32) * (bh as f32) / ch) as i32,
+            ),
+            None => (
+                ((px as f32) * (BASE_W as f32) / cw) as i32,
+                ((py as f32) * (BASE_H as f32) / ch) as i32,
+            ),
+        }
     }
 
     fn should_show_path_edit(st: &LauncherState) -> bool {
@@ -2158,38 +2248,45 @@ mod win_gui {
     }
 
     fn sync_path_edit_visibility(hwnd: HWND) {
-        let params = with_app(|ctx| {
-            let st = ctx.ui.borrow();
+        let _ = hwnd;
+        let update = with_app(|ctx| {
+            let st = ctx.ui.try_borrow().ok()?;
             let visible = should_show_path_edit(&st);
             let scale = ctx.dpi_scale.get();
-            let is_uni = st.is_universal();
-            (ctx.hwnd_edit_path, visible, scale, is_uni)
-        });
-        if let Some((edit, visible, scale, is_uni)) = params {
+            let rect = if st.is_universal() {
+                st.uni_search_rect()
+            } else {
+                ui_state::UiRect::new(PATH_EDIT_X, PATH_EDIT_Y, PATH_EDIT_W, PATH_EDIT_H)
+            };
+            let x = (rect.x as f32 * scale).round() as i32;
+            let y = (rect.y as f32 * scale).round() as i32;
+            let w = (rect.w as f32 * scale).round() as i32;
+            let h = (rect.h as f32 * scale).round() as i32;
+            let geom = (x, y, w, h, visible);
+            if ctx.last_edit_geom.get() == Some(geom) {
+                return None;
+            }
+            ctx.last_edit_geom.set(Some(geom));
+            Some((ctx.hwnd_edit_path, x, y, w, h, visible))
+        })
+        .flatten();
+        if let Some((edit, x, y, w, h, visible)) = update {
             unsafe {
-                let (ex, ey, ew, eh) = if is_uni {
-                    (UNI_SEARCH_X, UNI_SEARCH_Y, UNI_SEARCH_W, UNI_SEARCH_H)
-                } else {
-                    (PATH_EDIT_X, PATH_EDIT_Y, PATH_EDIT_W, PATH_EDIT_H)
-                };
-                let x = (ex as f32 * scale).round() as i32;
-                let y = (ey as f32 * scale).round() as i32;
-                let w = (ew as f32 * scale).round() as i32;
-                let h = (eh as f32 * scale).round() as i32;
-                let _ = MoveWindow(edit, x, y, w, h, true);
+                let _ = MoveWindow(edit, x, y, w, h, visible);
                 let _ = ShowWindow(edit, if visible { SW_SHOW } else { SW_HIDE });
-                let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
     }
 
     fn sync_animation_timer(hwnd: HWND) {
         let action = with_app(|ctx| {
-            let want = ctx.ui.borrow().needs_animation_timer();
+            let want = ctx.ui.try_borrow().ok()?.needs_animation_timer();
             let cur = ctx.timer_active.get();
             if want && !cur {
                 ctx.timer_active.set(true);
-                ctx.ui.borrow_mut().last_tick = Instant::now();
+                if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                    st.last_tick = Instant::now();
+                }
                 Some(true)
             } else if !want && cur {
                 ctx.timer_active.set(false);
@@ -2211,9 +2308,36 @@ mod win_gui {
         }
     }
 
+    fn sync_banner_timer(hwnd: HWND) {
+        let action = with_app(|ctx| {
+            let want = ctx.ui.try_borrow().ok()?.needs_banner_timer();
+            let cur = ctx.banner_timer_active.get();
+            if want && !cur {
+                ctx.banner_timer_active.set(true);
+                Some(true)
+            } else if !want && cur {
+                ctx.banner_timer_active.set(false);
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .flatten();
+
+        match action {
+            Some(true) => unsafe {
+                let _ = SetTimer(Some(hwnd), BANNER_TIMER_ID, 250, None);
+            },
+            Some(false) => unsafe {
+                let _ = KillTimer(Some(hwnd), BANNER_TIMER_ID);
+            },
+            None => {}
+        }
+    }
+
     fn sync_scan_timer(hwnd: HWND) {
         let action = with_app(|ctx| {
-            let st = ctx.ui.borrow();
+            let st = ctx.ui.try_borrow().ok()?;
             let uni_trainer_active = st.is_universal()
                 && st.uni_tab == UniversalTab::Home
                 && st.uni_runtime == universal_ops::RuntimeTarget::TrainerOnly;
@@ -2330,14 +2454,52 @@ mod win_gui {
     fn request_repaint(hwnd: HWND) {
         sync_path_edit_visibility(hwnd);
         sync_animation_timer(hwnd);
+        sync_banner_timer(hwnd);
         sync_scan_timer(hwnd);
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
     }
 
-    fn is_interactive_hit(hit: HitId) -> bool {
-        !matches!(hit, HitId::None | HitId::TitleDrag | HitId::ModalBackdrop)
+    fn spawn_async_nvprofile_probe(
+        hwnd: HWND,
+        rt: universal_ops::RuntimeTarget,
+        dir: PathBuf,
+    ) {
+        if !matches!(
+            rt,
+            universal_ops::RuntimeTarget::Bogdy | universal_ops::RuntimeTarget::Lmb
+        ) {
+            return;
+        }
+        if NVPROFILE_PROBE_INFLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let hwnd_raw = hwnd.0 as isize;
+        let _ = std::thread::Builder::new()
+            .name("m0-nvprofile-probe".into())
+            .spawn(move || {
+                let status = match rt {
+                    universal_ops::RuntimeTarget::Bogdy => ops::probe_bogdy_nvprofile_status(&dir),
+                    universal_ops::RuntimeTarget::Lmb => ops::probe_lmb_nvprofile_status(&dir),
+                    _ => None,
+                };
+                if let Ok(mut g) = nvprofile_probe_result_lock().lock() {
+                    *g = Some((rt, status));
+                }
+                NVPROFILE_PROBE_INFLIGHT.store(false, Ordering::Release);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_NVPROFILE_PROBE_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            });
     }
 
     fn trigger_github_update_check(hwnd: HWND) {
@@ -3113,6 +3275,14 @@ mod win_gui {
             HitId::BtnMinimize => unsafe {
                 let _ = ShowWindow(hwnd, SW_MINIMIZE);
             },
+            HitId::BtnMaximize => unsafe {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+                request_repaint(hwnd);
+            },
             HitId::BtnClose => unsafe {
                 let _ = DestroyWindow(hwnd);
             },
@@ -3299,7 +3469,7 @@ mod win_gui {
                 } else if is_bogdy {
                     "Select your VIctory Bogdy folder (containing victory-amd.exe or v3.1.1)"
                 } else if is_vodka {
-                    "Select your VODKA folder (containing vodka.exe)"
+                    "Select your VODKA folder (containing vodka-continued.exe or vodka.exe)"
                 } else {
                     "Select your Larp folder (containing bin\\larp.exe)"
                 };
@@ -5566,18 +5736,35 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::UniRuntime(rt) => {
-                let auto_check = with_app(|ctx| {
+                let follow_up = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     st.switch_universal_runtime(rt);
                     if rt == universal_ops::RuntimeTarget::TrainerOnly {
                         st.refresh_standalone_procs();
                     }
-                    rt.port_index().is_some_and(|idx| {
+                    let auto_check = rt.port_index().is_some_and(|idx| {
                         should_auto_check_port_on_select(rt, &st.port_updates[idx])
-                    })
+                    });
+                    let nv_probe = if st.hw.is_nvidia {
+                        match rt {
+                            universal_ops::RuntimeTarget::Bogdy if st.bogdy_nvprofile_ok.is_none() => {
+                                st.uni_paths.bogdy.clone().map(|d| (rt, d))
+                            }
+                            universal_ops::RuntimeTarget::Lmb if st.lmb_nvprofile_ok.is_none() => {
+                                st.uni_paths.lmb.clone().map(|d| (rt, d))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (auto_check, nv_probe)
                 })
-                .unwrap_or(false);
-                if auto_check {
+                .unwrap_or((false, None));
+                if let Some((prt, pdir)) = follow_up.1 {
+                    spawn_async_nvprofile_probe(hwnd, prt, pdir);
+                }
+                if follow_up.0 {
                     trigger_port_upstream_checks(hwnd, Some(rt));
                 } else {
                     request_repaint(hwnd);
@@ -6221,63 +6408,95 @@ mod win_gui {
 
                 let Some((hw, mut hk, preset)) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
+                    if st.uni_install_busy {
+                        st.status_banner = Some((
+                            "⏳ Another install/fix operation is still finishing...".into(),
+                            true,
+                            Instant::now() + Duration::from_secs(4),
+                        ));
+                        return None;
+                    }
                     if st.uni_runtime != rt {
                         st.switch_universal_runtime(rt);
                     }
-                    (st.hw.clone(), st.current_hotkeys(), st.selected_preset)
-                }) else {
+                    st.uni_install_busy = true;
+                    st.status_banner = Some((
+                        format!("⏳ Installing M0 into {}...", rt.short_label()),
+                        true,
+                        Instant::now() + Duration::from_secs(30),
+                    ));
+                    Some((st.hw.clone(), st.current_hotkeys(), st.selected_preset))
+                }).flatten() else {
+                    request_repaint(hwnd);
                     return;
                 };
                 if rt != universal_ops::RuntimeTarget::Lmb {
                     hk.mod_menu_only = false;
                 }
+                request_repaint(hwnd);
 
-                let res = match rt {
-                    universal_ops::RuntimeTarget::Larp => ops::install_m0(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Vodka => ops::install_m0_vodka(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Bogdy => ops::install_m0_bogdy(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Lmb => ops::install_m0_lmb(&dir, &hw, hk, preset),
-                    universal_ops::RuntimeTarget::Tequila => ops::install_m0_tequila(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(&dir, &hw, hk),
-                    universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
-                };
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    match res {
+                let hwnd_raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
+                    let res = match rt {
+                        universal_ops::RuntimeTarget::Larp => ops::install_m0(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Vodka => ops::install_m0_vodka(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Bogdy => ops::install_m0_bogdy(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Lmb => ops::install_m0_lmb(&dir, &hw, hk, preset),
+                        universal_ops::RuntimeTarget::Tequila => ops::install_m0_tequila(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
+                    };
+                    let outcome = match res {
                         Ok(lines) => {
                             let mut warn_msg: Option<String> = None;
+                            let mut out_logs = Vec::with_capacity(lines.len());
                             for l in lines {
                                 if l.starts_with("WARN:") {
                                     warn_msg = Some(l.clone());
-                                    st.push_log(LogSeverity::Warn, l);
+                                    out_logs.push((LogSeverity::Warn, l));
                                 } else {
-                                    st.push_log(LogSeverity::Success, l);
+                                    out_logs.push((LogSeverity::Success, l));
                                 }
                             }
-                            st.sync_universal_runtime_status();
-                            let banner_txt = match warn_msg {
+                            let banner = match warn_msg {
                                 Some(w) => format!("✓ Installed into {} — {w}", rt.short_label()),
                                 None => format!("✓ Installed M0 Universal into {}!", rt.short_label()),
                             };
-                            st.status_banner = Some((
-                                banner_txt,
-                                true,
-                                Instant::now() + Duration::from_secs(7),
-                            ));
+                            BgInstallOutcome {
+                                logs: out_logs,
+                                banner,
+                                banner_ok: true,
+                                perm_err_reason: None,
+                                bogdy_nvprofile_dir: None,
+                                trigger_gpu_dl: false,
+                            }
                         }
-                        Err(e) => {
-                            st.push_log(LogSeverity::Error, format!("Install failed ({}): {e}", rt.short_label()));
-                            st.status_banner = Some((
-                                format!("✗ Install failed ({}): {e}", rt.short_label()),
-                                false,
-                                Instant::now() + Duration::from_secs(8),
-                            ));
-                        }
+                        Err(e) => BgInstallOutcome {
+                            logs: vec![(
+                                LogSeverity::Error,
+                                format!("Install failed ({}): {e}", rt.short_label()),
+                            )],
+                            banner: format!("✗ Install failed ({}): {e}", rt.short_label()),
+                            banner_ok: false,
+                            perm_err_reason: None,
+                            bogdy_nvprofile_dir: None,
+                            trigger_gpu_dl: false,
+                        },
+                    };
+                    if let Ok(mut g) = bg_install_result_lock().lock() {
+                        *g = Some(outcome);
+                    }
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(hwnd_raw as *mut c_void)),
+                            WM_APP_BG_INSTALL_DONE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
                     }
                 });
-                request_repaint(hwnd);
             }
             HitId::UniUninstallRuntime(rt) => {
                 if rt == universal_ops::RuntimeTarget::TrainerOnly {
@@ -6328,7 +6547,21 @@ mod win_gui {
             HitId::UniOneClickFixAll => {
                 let snap = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
+                    if st.uni_install_busy {
+                        st.status_banner = Some((
+                            "⏳ 1-Click Fix & Install All is already running...".into(),
+                            true,
+                            Instant::now() + Duration::from_secs(4),
+                        ));
+                        return None;
+                    }
+                    st.uni_install_busy = true;
                     st.capturing_slot = 0;
+                    st.status_banner = Some((
+                        "⏳ Running 1-Click Fix & Install All Runtimes...".into(),
+                        true,
+                        Instant::now() + Duration::from_secs(60),
+                    ));
                     let admin_reason = universal_ops::admin_requirement_reason(
                         &st.uni_paths,
                         &st.hw,
@@ -6361,7 +6594,7 @@ mod win_gui {
                                 && st.uni_runtime != RuntimeTarget::TrainerOnly
                                 && st.uni_runtime != RuntimeTarget::Lmb
                                 && !st.fsr_latest_ready));
-                    (
+                    Some((
                         st.uni_paths.clone(),
                         st.hw.clone(),
                         st.current_hotkeys(),
@@ -6369,8 +6602,8 @@ mod win_gui {
                         st.is_elevated,
                         admin_reason.is_some(),
                         will_trigger_gpu_dl,
-                    )
-                });
+                    ))
+                }).flatten();
                 let Some((
                     paths,
                     hw,
@@ -6381,9 +6614,13 @@ mod win_gui {
                     will_trigger_gpu_dl,
                 )) = snap
                 else {
+                    request_repaint(hwnd);
                     return;
                 };
+                request_repaint(hwnd);
 
+                let hwnd_raw = hwnd.0 as isize;
+                std::thread::spawn(move || {
                 let mut fixed_ports: Vec<&'static str> = Vec::new();
                 let mut logs: Vec<(LogSeverity, String)> = Vec::new();
                 let mut had_err = false;
@@ -6568,91 +6805,49 @@ mod win_gui {
                     }
                 }
 
-                let trigger_gpu_dl = with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
-                    for (sev, msg) in logs {
-                        st.push_log(sev, msg);
-                    }
-                    if !st.is_elevated && st.admin_banner_reason.is_none() {
-                        if let Some(reason) = perm_err_reason {
-                            st.admin_banner_reason = Some(reason);
-                        }
-                    }
-                    st.sync_universal_runtime_status();
-
-                    use universal_ops::RuntimeTarget;
-                    let dl_hit = if !st.download.active && st.uni_paths.get(st.uni_runtime).is_some()
-                    {
-                        if st.hw.is_nvidia
-                            && (matches!(st.uni_runtime, RuntimeTarget::Larp | RuntimeTarget::Vodka)
-                                || (st.uni_runtime == RuntimeTarget::Bogdy
-                                    && !st.bogdy_amd_only_engine))
-                            && !st.dlss5_ready
-                        {
-                            Some(HitId::BtnDlss5)
-                        } else if st.hw.is_amd
-                            && st.uni_runtime != RuntimeTarget::TrainerOnly
-                            && st.uni_runtime != RuntimeTarget::Lmb
-                            && !st.fsr_latest_ready
-                        {
-                            Some(HitId::BtnInstallFsr)
-                        } else {
-                            None
-                        }
+                let (banner, ok) = if fixed_ports.is_empty() && !had_err {
+                    (
+                        "⚠ No detected game folders yet — click Browse Folder on Home first."
+                            .to_owned(),
+                        false,
+                    )
+                } else if fixed_ports.is_empty() {
+                    (
+                        "✗ 1-Click Fix hit errors — click Restart as Admin (UAC) or check Log."
+                            .to_owned(),
+                        false,
+                    )
+                } else {
+                    let list = fixed_ports.join(", ");
+                    let suffix = if will_trigger_gpu_dl {
+                        " + downloading GPU runtime..."
+                    } else if admin_needed && !is_elevated {
+                        " (click Restart as Admin for driver fix)"
                     } else {
-                        None
+                        ""
                     };
-
-                    let (banner, ok) = if fixed_ports.is_empty() && !had_err {
-                        (
-                            "⚠ No detected game folders yet — click Browse Folder on Home first."
-                                .to_owned(),
-                            false,
-                        )
-                    } else if fixed_ports.is_empty() {
-                        (
-                            "✗ 1-Click Fix hit errors — click Restart as Admin (UAC) or check Log."
-                                .to_owned(),
-                            false,
-                        )
-                    } else {
-                        let list = fixed_ports.join(", ");
-                        let suffix = if dl_hit.is_some() {
-                            " + downloading GPU runtime..."
-                        } else if admin_needed && !is_elevated {
-                            " (click Restart as Admin for driver fix)"
-                        } else {
-                            ""
-                        };
-                        (format!("✓ 1-Click Fixed & Installed: {list}{suffix}"), !had_err)
-                    };
-                    st.status_banner = Some((banner, ok, Instant::now() + Duration::from_secs(8)));
-                    dl_hit
-                })
-                .flatten();
-
-                if let Some(bdir) = bogdy_nvprofile_dir {
-                    let hwnd_raw = hwnd.0 as isize;
-                    std::thread::spawn(move || {
-                        let outcome = ops::run_bogdy_nvprofile_fix_elevated_and_wait(&bdir);
-                        if let Ok(mut g) = bogdy_nvprofile_result_lock().lock() {
-                            *g = Some(outcome);
-                        }
-                        unsafe {
-                            let _ = PostMessageW(
-                                Some(HWND(hwnd_raw as *mut c_void)),
-                                WM_APP_BOGDY_NVPROFILE_DONE,
-                                WPARAM(0),
-                                LPARAM(0),
-                            );
-                        }
+                    (format!("✓ 1-Click Fixed & Installed: {list}{suffix}"), !had_err)
+                };
+                if let Ok(mut g) = bg_install_result_lock().lock() {
+                    *g = Some(BgInstallOutcome {
+                        logs,
+                        banner,
+                        banner_ok: ok,
+                        perm_err_reason,
+                        bogdy_nvprofile_dir,
+                        trigger_gpu_dl: will_trigger_gpu_dl,
                     });
                 }
-                if let Some(dl_hit) = trigger_gpu_dl {
-                    handle_click(hwnd, dl_hit);
-                } else {
-                    request_repaint(hwnd);
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd_raw as *mut c_void)),
+                        WM_APP_BG_INSTALL_DONE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
                 }
+                });
+                return;
             }
             HitId::UniRestartAsAdmin => {
                 let rt = with_app(|ctx| ctx.ui.borrow().uni_runtime)
@@ -6851,10 +7046,19 @@ mod win_gui {
         let ch = (rc.bottom - rc.top).max(1);
 
         with_app(|ctx| {
-            let mut st = ctx.ui.borrow_mut();
+            let (Ok(mut st), Ok(mut rend)) =
+                (ctx.ui.try_borrow_mut(), ctx.renderer.try_borrow_mut())
+            else {
+                return;
+            };
             let draw_path_text = !should_show_path_edit(&st);
-            let mut rend = ctx.renderer.borrow_mut();
-            rend.render(&mut st, draw_path_text);
+            let scale = ctx.dpi_scale.get().max(0.75);
+            if st.is_universal() {
+                st.uni_view_w = ((cw as f32) / scale).round().max(UNI_MIN_W as f32) as i32;
+                st.uni_view_h = ((ch as f32) / scale).round().max(UNI_MIN_H as f32) as i32;
+                st.is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+            }
+            rend.render_scaled(&mut st, draw_path_text, cw as usize, ch as usize, scale);
 
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -6869,6 +7073,7 @@ mod win_gui {
                 ..Default::default()
             };
             unsafe {
+                // Only use HALFTONE on legacy non-Universal fixed-size windows; Universal renders 1:1 physical pixels!
                 if cw != rend.w as i32 || ch != rend.h as i32 {
                     let _ = SetStretchBltMode(hdc, HALFTONE);
                 }
@@ -6891,7 +7096,42 @@ mod win_gui {
         });
     }
 
+    fn log_caught_wndproc_panic(msg: u32, payload: Box<dyn std::any::Any + Send>) {
+        let text = payload
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic payload".to_owned());
+        let line = format!("[M0 Universal Launcher v{APP_VERSION}] wnd_proc panic on msg=0x{msg:04X}: {text}\r\n");
+        let log_path = std::env::temp_dir().join("m0-launcher-panic.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            wnd_proc_inner(hwnd, msg, wparam, lparam)
+        })) {
+            Ok(res) => res,
+            Err(payload) => {
+                log_caught_wndproc_panic(msg, payload);
+                LRESULT(0)
+            }
+        }
+    }
+
+    unsafe fn wnd_proc_inner(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -6906,15 +7146,140 @@ mod win_gui {
                 let _ = unsafe { EndPaint(hwnd, &ps) };
                 LRESULT(0)
             }
+            WM_NCCALCSIZE => {
+                let is_uni = with_app(|ctx| ctx.ui.try_borrow().ok().map(|st| st.is_universal()))
+                    .flatten()
+                    .unwrap_or(false);
+                if is_uni && wparam.0 != 0 {
+                    // Keep frameless aesthetics while clamping maximized window flush to monitor work area.
+                    unsafe {
+                        if IsZoomed(hwnd).as_bool() {
+                            let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                            let mut mi = MONITORINFO {
+                                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                                ..Default::default()
+                            };
+                            if GetMonitorInfoW(
+                                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                                &mut mi,
+                            )
+                            .as_bool()
+                            {
+                                params.rgrc[0] = mi.rcWork;
+                            }
+                        }
+                    }
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let info = with_app(|ctx| {
+                    let st = ctx.ui.try_borrow().ok()?;
+                    Some((st.is_universal(), ctx.dpi_scale.get()))
+                })
+                .flatten();
+                if let Some((true, scale)) = info {
+                    unsafe {
+                        let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                        mmi.ptMinTrackSize.x = (UNI_MIN_W as f32 * scale).round() as i32;
+                        mmi.ptMinTrackSize.y = (UNI_MIN_H as f32 * scale).round() as i32;
+                        let mut mi = MONITORINFO {
+                            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                            ..Default::default()
+                        };
+                        if GetMonitorInfoW(
+                            MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+                            &mut mi,
+                        )
+                        .as_bool()
+                        {
+                            mmi.ptMaxPosition.x = mi.rcWork.left - mi.rcMonitor.left;
+                            mmi.ptMaxPosition.y = mi.rcWork.top - mi.rcMonitor.top;
+                            mmi.ptMaxSize.x = mi.rcWork.right - mi.rcWork.left;
+                            mmi.ptMaxSize.y = mi.rcWork.bottom - mi.rcWork.top;
+                        }
+                    }
+                    LRESULT(0)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            WM_SIZE => {
+                let cw = (lparam.0 & 0xFFFF) as i32;
+                let ch = ((lparam.0 >> 16) & 0xFFFF) as i32;
+                let is_uni = with_app(|ctx| {
+                    let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                        return false;
+                    };
+                    if st.is_universal() && cw > 0 && ch > 0 {
+                        let scale = ctx.dpi_scale.get().max(0.75);
+                        st.uni_view_w = ((cw as f32) / scale).round().max(UNI_MIN_W as f32) as i32;
+                        st.uni_view_h = ((ch as f32) / scale).round().max(UNI_MIN_H as f32) as i32;
+                        st.is_maximized = unsafe { IsZoomed(hwnd).as_bool() };
+                        if st.uni_scroll_y > st.uni_max_scroll {
+                            st.uni_scroll_y = st.uni_max_scroll.max(0);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+                if is_uni {
+                    sync_path_edit_visibility(hwnd);
+                    unsafe {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_NCHITTEST => {
                 let sx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut pt = POINT { x: sx, y: sy };
+                let mut rc = RECT::default();
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut pt);
+                    let _ = GetClientRect(hwnd, &mut rc);
+                }
+                let uni_scale = with_app(|ctx| {
+                    let st = ctx.ui.try_borrow().ok()?;
+                    if st.is_universal() {
+                        Some(ctx.dpi_scale.get())
+                    } else {
+                        None
+                    }
+                })
+                .flatten();
+                if let Some(scale) = uni_scale
+                    && !unsafe { IsZoomed(hwnd).as_bool() }
+                {
+                    let b = (8.0 * scale).round().max(6.0) as i32;
+                    let on_l = pt.x < b;
+                    let on_r = pt.x >= rc.right - b;
+                    let on_t = pt.y < b;
+                    let on_b = pt.y >= rc.bottom - b;
+                    let edge = match (on_l, on_r, on_t, on_b) {
+                        (true, _, true, _) => Some(HTTOPLEFT),
+                        (_, true, true, _) => Some(HTTOPRIGHT),
+                        (true, _, _, true) => Some(HTBOTTOMLEFT),
+                        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+                        (true, _, _, _) => Some(HTLEFT),
+                        (_, true, _, _) => Some(HTRIGHT),
+                        (_, _, true, _) => Some(HTTOP),
+                        (_, _, _, true) => Some(HTBOTTOM),
+                        _ => None,
+                    };
+                    if let Some(ht) = edge {
+                        return LRESULT(ht as isize);
+                    }
                 }
                 let (lx, ly) = client_to_logical(hwnd, pt.x, pt.y);
-                let hit = with_app(|ctx| ctx.ui.borrow().hit_test(lx, ly)).unwrap_or(HitId::None);
+                let hit = with_app(|ctx| ctx.ui.try_borrow().ok().map(|st| st.hit_test(lx, ly)))
+                    .flatten()
+                    .unwrap_or(HitId::None);
                 if hit == HitId::TitleDrag {
                     LRESULT(HTCAPTION as isize)
                 } else {
@@ -6924,8 +7289,9 @@ mod win_gui {
             WM_SETCURSOR => {
                 let hit_code = (lparam.0 & 0xFFFF) as u32;
                 if hit_code == HTCLIENT {
-                    let hovered =
-                        with_app(|ctx| ctx.ui.borrow().hover_id).unwrap_or(HitId::None);
+                    let hovered = with_app(|ctx| ctx.ui.try_borrow().ok().map(|st| st.hover_id))
+                        .flatten()
+                        .unwrap_or(HitId::None);
                     let cur_id = if is_interactive_hit(hovered) {
                         IDC_HAND
                     } else {
@@ -6967,7 +7333,9 @@ mod win_gui {
                 }
 
                 let changed = with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
+                    let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                        return false;
+                    };
                     let next = st.hit_test(lx, ly);
                     let mut dirty = false;
                     if let HitId::UniSettingRow(id)
@@ -6996,25 +7364,39 @@ mod win_gui {
             WM_MOUSELEAVE => {
                 with_app(|ctx| {
                     ctx.tracking_mouse.set(false);
-                    let mut st = ctx.ui.borrow_mut();
-                    st.hover_id = HitId::None;
-                    st.pressed_id = HitId::None;
+                    if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                        st.hover_id = HitId::None;
+                        if !ctx.mouse_captured.get() {
+                            st.pressed_id = HitId::None;
+                        }
+                    }
                 });
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (lx, ly) = client_to_logical(hwnd, px, py);
-                with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
+                let should_capture = with_app(|ctx| {
+                    let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                        return false;
+                    };
+                    ctx.press_pos.set((lx, ly));
                     let hit = st.hit_test(lx, ly);
                     st.hover_id = hit;
                     st.pressed_id = hit;
-                });
+                    hit != HitId::None && is_interactive_hit(hit)
+                })
+                .unwrap_or(false);
+                if should_capture {
+                    with_app(|ctx| ctx.mouse_captured.set(true));
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 }
@@ -7024,25 +7406,43 @@ mod win_gui {
                 let px = (lparam.0 & 0xFFFF) as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let (lx, ly) = client_to_logical(hwnd, px, py);
-                let clicked = with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
+                // Read & clear pressed_id AND mouse_captured BEFORE calling ReleaseCapture(),
+                // because ReleaseCapture() synchronously dispatches WM_CAPTURECHANGED.
+                let (clicked, was_captured) = with_app(|ctx| {
+                    let was_captured = ctx.mouse_captured.replace(false);
+                    let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                        return (HitId::None, was_captured);
+                    };
+                    let press_pos = ctx.press_pos.get();
                     let hit = st.hit_test(lx, ly);
                     let was = st.pressed_id;
                     st.pressed_id = HitId::None;
                     st.hover_id = hit;
-                    if hit == was { hit } else { HitId::None }
+                    let pressed_rect = st.hit_rect_for(was);
+                    let resolved =
+                        resolve_mouse_up_click(hit, was, lx, ly, press_pos, pressed_rect);
+                    (resolved, was_captured)
                 })
-                .unwrap_or(HitId::None);
+                .unwrap_or((HitId::None, false));
+                if was_captured {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
                 if clicked != HitId::None {
                     if !matches!(clicked, HitId::UniTogglePortPicker | HitId::UniRuntime(_)) {
                         with_app(|ctx| {
-                            ctx.ui.borrow_mut().uni_port_picker_open = false;
+                            if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                                st.uni_port_picker_open = false;
+                            }
                         });
                     }
                     handle_click(hwnd, clicked);
                 } else {
                     with_app(|ctx| {
-                        ctx.ui.borrow_mut().uni_port_picker_open = false;
+                        if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                            st.uni_port_picker_open = false;
+                        }
                     });
                     unsafe {
                         let _ = InvalidateRect(Some(hwnd), None, false);
@@ -7050,10 +7450,40 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                with_app(|ctx| {
+                    ctx.mouse_captured.set(false);
+                    if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                        st.pressed_id = HitId::None;
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_CANCELMODE => {
+                let was_captured = with_app(|ctx| {
+                    let was_captured = ctx.mouse_captured.replace(false);
+                    if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                        st.pressed_id = HitId::None;
+                    }
+                    was_captured
+                })
+                .unwrap_or(false);
+                if was_captured {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                }
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
                 let changed = with_app(|ctx| {
-                    let mut st = ctx.ui.borrow_mut();
+                    let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                        return false;
+                    };
                     if st.log_drawer_open && st.drawer_t > 0.25 {
                         if delta > 0 {
                             st.log_scroll = st.log_scroll.saturating_add(2);
@@ -7085,11 +7515,14 @@ mod win_gui {
             WM_TIMER => {
                 if wparam.0 == ANIM_TIMER_ID {
                     let poll_pad = with_app(|ctx| {
-                        let st = ctx.ui.borrow();
-                        st.active_tab == NavTab::Keybinds
-                            || (st.is_universal() && st.uni_tab == UniversalTab::Keybinds)
-                            || st.capturing_slot != 0
+                        let st = ctx.ui.try_borrow().ok()?;
+                        Some(
+                            st.active_tab == NavTab::Keybinds
+                                || (st.is_universal() && st.uni_tab == UniversalTab::Keybinds)
+                                || st.capturing_slot != 0,
+                        )
                     })
+                    .flatten()
                     .unwrap_or(false);
                     let pad_moved = if poll_pad {
                         poll_gui_gamepad_tick(hwnd)
@@ -7097,16 +7530,35 @@ mod win_gui {
                         false
                     };
                     let moved = with_app(|ctx| {
-                        let mut st = ctx.ui.borrow_mut();
+                        let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                            return false;
+                        };
                         let now = Instant::now();
                         let dt = now.duration_since(st.last_tick).as_secs_f32();
                         st.last_tick = now;
                         st.step_animations(dt)
                     })
                     .unwrap_or(false);
-                    sync_path_edit_visibility(hwnd);
+                    if moved {
+                        sync_path_edit_visibility(hwnd);
+                    }
                     sync_animation_timer(hwnd);
+                    sync_banner_timer(hwnd);
                     if moved || pad_moved {
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                } else if wparam.0 == BANNER_TIMER_ID {
+                    let expired = with_app(|ctx| {
+                        let Ok(mut st) = ctx.ui.try_borrow_mut() else {
+                            return false;
+                        };
+                        st.expire_timed_notices()
+                    })
+                    .unwrap_or(false);
+                    sync_banner_timer(hwnd);
+                    if expired {
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
@@ -7139,6 +7591,7 @@ mod win_gui {
                     compute_clamped_setup_window_size(hwnd, raw_scale, base_w, base_h);
                 let old_font = with_app(|ctx| {
                     ctx.dpi_scale.set(new_scale);
+                    ctx.renderer.borrow_mut().clear_text_cache();
                     let f = make_mono_font(new_scale);
                     let prev = ctx.font_mono.replace(f);
                     (ctx.hwnd_edit_path, f, prev)
@@ -7163,6 +7616,7 @@ mod win_gui {
                         );
                     }
                 }
+                sync_path_edit_visibility(hwnd);
                 request_repaint(hwnd);
                 LRESULT(0)
             }
@@ -7628,6 +8082,81 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
+            WM_APP_BG_INSTALL_DONE => {
+                let outcome = bg_install_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some(BgInstallOutcome {
+                    logs,
+                    banner,
+                    banner_ok,
+                    perm_err_reason,
+                    bogdy_nvprofile_dir,
+                    trigger_gpu_dl,
+                }) = outcome
+                {
+                    let dl_hit = with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        st.uni_install_busy = false;
+                        for (sev, msg) in logs {
+                            st.push_log(sev, msg);
+                        }
+                        if !st.is_elevated && st.admin_banner_reason.is_none()
+                            && let Some(reason) = perm_err_reason
+                        {
+                            st.admin_banner_reason = Some(reason);
+                        }
+                        st.sync_universal_runtime_status();
+                        st.status_banner =
+                            Some((banner, banner_ok, Instant::now() + Duration::from_secs(8)));
+                        if trigger_gpu_dl && !st.download.active && st.uni_paths.get(st.uni_runtime).is_some() {
+                            use universal_ops::RuntimeTarget;
+                            if st.hw.is_nvidia
+                                && (matches!(st.uni_runtime, RuntimeTarget::Larp | RuntimeTarget::Vodka)
+                                    || (st.uni_runtime == RuntimeTarget::Bogdy && !st.bogdy_amd_only_engine))
+                                && !st.dlss5_ready
+                            {
+                                Some(HitId::BtnDlss5)
+                            } else if st.hw.is_amd
+                                && st.uni_runtime != RuntimeTarget::TrainerOnly
+                                && st.uni_runtime != RuntimeTarget::Lmb
+                                && !st.fsr_latest_ready
+                            {
+                                Some(HitId::BtnInstallFsr)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten();
+                    if let Some(bdir) = bogdy_nvprofile_dir {
+                        let hwnd_raw = hwnd.0 as isize;
+                        std::thread::spawn(move || {
+                            let outcome = ops::run_bogdy_nvprofile_fix_elevated_and_wait(&bdir);
+                            if let Ok(mut g) = bogdy_nvprofile_result_lock().lock() {
+                                *g = Some(outcome);
+                            }
+                            unsafe {
+                                let _ = PostMessageW(
+                                    Some(HWND(hwnd_raw as *mut c_void)),
+                                    WM_APP_BOGDY_NVPROFILE_DONE,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        });
+                    }
+                    if let Some(hit) = dl_hit {
+                        handle_click(hwnd, hit);
+                    } else {
+                        request_repaint(hwnd);
+                    }
+                }
+                LRESULT(0)
+            }
             WM_APP_BOGDY_NVPROFILE_DONE => {
                 let outcome = bogdy_nvprofile_result_lock()
                     .lock()
@@ -7663,10 +8192,37 @@ mod win_gui {
                 }
                 LRESULT(0)
             }
+            WM_APP_NVPROFILE_PROBE_DONE => {
+                let outcome = nvprofile_probe_result_lock()
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take());
+                if let Some((rt, status)) = outcome {
+                    with_app(|ctx| {
+                        if let Ok(mut st) = ctx.ui.try_borrow_mut() {
+                            match rt {
+                                universal_ops::RuntimeTarget::Bogdy => {
+                                    st.bogdy_nvprofile_ok = status;
+                                }
+                                universal_ops::RuntimeTarget::Lmb => {
+                                    st.lmb_nvprofile_ok = status;
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
+                    request_repaint(hwnd);
+                }
+                LRESULT(0)
+            }
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 with_app(|ctx| unsafe {
-                    let cur_theme = ctx.ui.borrow().theme;
+                    let cur_theme = ctx
+                        .ui
+                        .try_borrow()
+                        .map(|st| st.theme)
+                        .unwrap_or_default();
                     let well_col = crate::ui_render::theme_well_color(cur_theme);
                     let brush = match cur_theme {
                         crate::ui_state::LauncherTheme::ObsidianBlue => ctx.brush_well_obsidian,
@@ -7795,6 +8351,7 @@ mod win_gui {
             WM_DESTROY => {
                 with_app(|ctx| unsafe {
                     let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                    let _ = KillTimer(Some(hwnd), BANNER_TIMER_ID);
                     let _ = KillTimer(Some(hwnd), SCAN_TIMER_ID);
                     let _ = KillTimer(Some(hwnd), CLOSE_ON_PLAY_TIMER_ID);
                     let _ = DeleteObject(ctx.brush_well_obsidian.into());
@@ -7955,7 +8512,7 @@ mod win_gui {
             };
             let app_icon = LoadIconW(Some(hinst), PCWSTR(1 as *const u16)).unwrap_or_default();
             let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(wnd_proc),
                 hInstance: hinst,
                 hIcon: app_icon,
@@ -7965,8 +8522,13 @@ mod win_gui {
             };
             RegisterClassW(&wc);
 
-            // Frameless modern companion window with native Windows 11 rounded corners + shadow
-            let style = WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN;
+            // Frameless modern companion window: Universal edition supports native edge resize,
+            // Aero Snap, and Maximize/Restore while keeping zero OS titlebar chrome via WM_NCCALCSIZE.
+            let style = if edition.is_universal() {
+                WS_POPUP | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN
+            } else {
+                WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN
+            };
             let sx = (GetSystemMetrics(SM_CXSCREEN) - win_base_w) / 2;
             let sy = (GetSystemMetrics(SM_CYSCREEN) - win_base_h) / 2;
 
@@ -8114,7 +8676,11 @@ mod win_gui {
                     dpi_scale: Cell::new(dpi_scale),
                     updating_path: Cell::new(false),
                     tracking_mouse: Cell::new(false),
+                    mouse_captured: Cell::new(false),
+                    press_pos: Cell::new((0, 0)),
+                    last_edit_geom: Cell::new(None),
                     timer_active: Cell::new(false),
+                    banner_timer_active: Cell::new(false),
                     scan_timer_active: Cell::new(false),
                     ui: RefCell::new(ui_state),
                     renderer: RefCell::new(renderer),
@@ -8250,6 +8816,27 @@ mod win_gui {
                 // Still kick off non-blocking upstream port checks for detected builds.
                 trigger_port_upstream_checks(hwnd, None);
             }
+            if edition.is_universal() {
+                let init_probe = with_app(|ctx| {
+                    let st = ctx.ui.try_borrow().ok()?;
+                    if !st.hw.is_nvidia {
+                        return None;
+                    }
+                    match st.uni_runtime {
+                        universal_ops::RuntimeTarget::Bogdy if st.bogdy_nvprofile_ok.is_none() => {
+                            st.uni_paths.bogdy.clone().map(|d| (st.uni_runtime, d))
+                        }
+                        universal_ops::RuntimeTarget::Lmb if st.lmb_nvprofile_ok.is_none() => {
+                            st.uni_paths.lmb.clone().map(|d| (st.uni_runtime, d))
+                        }
+                        _ => None,
+                    }
+                })
+                .flatten();
+                if let Some((rt, dir)) = init_probe {
+                    spawn_async_nvprofile_probe(hwnd, rt, dir);
+                }
+            }
 
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
@@ -8341,7 +8928,7 @@ mod app_launch_guard_tests {
             RuntimeTarget::Suspect,
             &PortUpdateState::Checking
         ));
-        assert!(!should_auto_check_port_on_select(
+        assert!(should_auto_check_port_on_select(
             RuntimeTarget::Larp,
             &PortUpdateState::Idle
         ));
@@ -8409,6 +8996,51 @@ mod app_launch_guard_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multiclick_capture_release_does_not_drop_click() {
+        use super::resolve_mouse_up_click;
+        use crate::ui_state::{HitId, UiRect, UniversalTab};
+
+        let nav_rc = UiRect::new(10, 80, 56, 48);
+        let nav_hit = HitId::UniNav(UniversalTab::Graphics);
+
+        // Normal single click on exact hit
+        assert_eq!(
+            resolve_mouse_up_click(nav_hit, nav_hit, 30, 100, (30, 100), Some(nav_rc)),
+            nav_hit
+        );
+
+        // Rapid double/triple click with small hand jitter (<= 6px slop)
+        assert_eq!(
+            resolve_mouse_up_click(HitId::None, nav_hit, 35, 105, (30, 100), Some(nav_rc)),
+            nav_hit
+        );
+
+        // Slight overshoot still within +4px expanded hit rect
+        assert_eq!(
+            resolve_mouse_up_click(HitId::None, nav_hit, 69, 100, (30, 100), Some(nav_rc)),
+            nav_hit
+        );
+
+        // Dragged completely outside both slop and rect -> cancelled cleanly
+        assert_eq!(
+            resolve_mouse_up_click(HitId::None, nav_hit, 200, 300, (30, 100), Some(nav_rc)),
+            HitId::None
+        );
+
+        // External capture loss cleared pressed_id -> never misfires
+        assert_eq!(
+            resolve_mouse_up_click(nav_hit, HitId::None, 30, 100, (30, 100), Some(nav_rc)),
+            HitId::None
+        );
+
+        // Non-interactive hit (TitleDrag / ModalBackdrop) never triggers slop fallback
+        assert_eq!(
+            resolve_mouse_up_click(HitId::None, HitId::TitleDrag, 30, 100, (30, 100), None),
+            HitId::None
+        );
     }
 }
 

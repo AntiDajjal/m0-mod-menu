@@ -5794,10 +5794,31 @@ pub const ALLOWED_PORT_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
     "codefloe.com",
     "git.gtahub.st",
+    "git.larpcity.xyz",
     "lucia.st",
     "victorybogdy.xyz",
     "download.visualstudio.microsoft.com",
 ];
+
+/// GPU vendor selector for vendor-specific upstream port builds (e.g. LarpCity NVIDIA/AMD/Intel Arc).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PortGpuVendor {
+    Nvidia,
+    Amd,
+    Intel,
+}
+
+impl PortGpuVendor {
+    pub fn from_hw(hw: &HardwareProfile) -> Self {
+        if hw.is_amd {
+            Self::Amd
+        } else if hw.is_intel {
+            Self::Intel
+        } else {
+            Self::Nvidia
+        }
+    }
+}
 
 const VCREDIST_X64_URL: &str = "https://download.visualstudio.microsoft.com/download/pr/ced55bd0-7b56-4221-832d-ba87f2f40e8c/CC0FF0EB1DC3F5188AE6300FAEF32BF5BEEBA4BDD6E8E445A9184072096B713B/VC_redist.x64.exe";
 
@@ -5812,11 +5833,11 @@ pub const fn port_upstream_repo(rt: RuntimeTarget) -> PortUpstreamRepo {
     match rt {
         RuntimeTarget::Larp => PortUpstreamRepo {
             target: rt,
-            display_repo: "larpcity/larp (external)",
-            host_kind: RepoHostKind::None,
-            api_url: "",
-            html_url: "https://github.com/larpcity/larp",
-            asset_hint: "",
+            display_repo: "larpcity/larp",
+            host_kind: RepoHostKind::Forgejo,
+            api_url: "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=10",
+            html_url: "https://git.larpcity.xyz/larpcity/larp/releases",
+            asset_hint: "windows-FULL.zip",
         },
         RuntimeTarget::Vodka => PortUpstreamRepo {
             target: rt,
@@ -6198,7 +6219,19 @@ pub fn detect_local_port_version(rt: RuntimeTarget, installed_dir: &Path) -> Opt
                 return Some(v);
             }
         }
-        RuntimeTarget::Larp | RuntimeTarget::TrainerOnly => {}
+        RuntimeTarget::Larp => {
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("BUILD.txt"))
+                && let Some(first_line) = txt.lines().map(str::trim).find(|l| !l.is_empty())
+            {
+                for tok in first_line.split_whitespace() {
+                    let clean = tok.trim_matches(|c: char| matches!(c, ',' | ':' | ')' | '('));
+                    if parse_port_version(clean).is_some() {
+                        return Some(clean.to_owned());
+                    }
+                }
+            }
+        }
+        RuntimeTarget::TrainerOnly => {}
     }
     if let Ok(cl) = std::fs::read_to_string(installed_dir.join("CHANGELOG.md"))
         && let Some(v) = extract_heading_version(&cl)
@@ -6594,6 +6627,7 @@ fn parse_releases_json(json: &str) -> Vec<ParsedReleaseEntry> {
 fn select_port_windows_asset<'a>(
     rt: RuntimeTarget,
     assets: &'a [ParsedReleaseAsset],
+    vendor: PortGpuVendor,
 ) -> Option<&'a ParsedReleaseAsset> {
     let valid: Vec<&ParsedReleaseAsset> = assets
         .iter()
@@ -6606,6 +6640,42 @@ fn select_port_windows_asset<'a>(
             .find(|a| pred(&a.name.to_ascii_lowercase()))
     };
     match rt {
+        RuntimeTarget::Larp => match vendor {
+            PortGpuVendor::Amd => find(&|n| n.contains("windows-amd") && n.ends_with(".zip"))
+                .or_else(|| {
+                    find(&|n| {
+                        n.contains("amd")
+                            && n.contains("windows")
+                            && !n.contains("linux")
+                            && n.ends_with(".zip")
+                    })
+                }),
+            PortGpuVendor::Intel => find(&|n| n.contains("windows-arc") && n.ends_with(".zip"))
+                .or_else(|| {
+                    find(&|n| {
+                        n.contains("arc")
+                            && n.contains("windows")
+                            && !n.contains("linux")
+                            && n.ends_with(".zip")
+                    })
+                }),
+            PortGpuVendor::Nvidia => find(&|n| {
+                n.contains("windows-full")
+                    && !n.contains("amd")
+                    && !n.contains("arc")
+                    && !n.contains("linux")
+                    && n.ends_with(".zip")
+            })
+            .or_else(|| {
+                find(&|n| {
+                    n.contains("windows")
+                        && !n.contains("amd")
+                        && !n.contains("arc")
+                        && !n.contains("linux")
+                        && n.ends_with(".zip")
+                })
+            }),
+        },
         RuntimeTarget::Vodka => find(&|n| n.contains("win64") && n.ends_with(".zip"))
             .or_else(|| find(&|n| n.contains("win") && n.ends_with(".zip"))),
         RuntimeTarget::Tequila => find(&|n| n == "tequila-win64.zip")
@@ -6624,7 +6694,7 @@ fn select_port_windows_asset<'a>(
             .or_else(|| find(&|n| n == "mandy.exe")),
         RuntimeTarget::Leila => find(&|n| n == "leila.exe")
             .or_else(|| find(&|n| n.starts_with("leila") && n.ends_with(".exe"))),
-        RuntimeTarget::Larp | RuntimeTarget::TrainerOnly => None,
+        RuntimeTarget::TrainerOnly => None,
     }
 }
 
@@ -6649,11 +6719,13 @@ fn first_notes_line(body: &str, name: &str) -> String {
     name.chars().take(96).collect()
 }
 
-/// Pure parser turning GitHub or Forgejo/Codefloe releases JSON into `PortUpdateState`.
-fn evaluate_port_releases_json(
+/// Pure parser turning GitHub or Forgejo/Codefloe releases JSON into `PortUpdateState`
+/// using GPU-vendor-aware asset selection (NVIDIA / AMD / Intel Arc).
+fn evaluate_port_releases_json_for_vendor(
     rt: RuntimeTarget,
     local_ver: Option<&str>,
     json: &str,
+    vendor: PortGpuVendor,
 ) -> PortUpdateState {
     let repo = port_upstream_repo(rt);
     let releases = parse_releases_json(json);
@@ -6681,7 +6753,7 @@ fn evaluate_port_releases_json(
         .iter()
         .copied()
         .filter(|r| !r.prerelease || newest.prerelease)
-        .find_map(|r| select_port_windows_asset(rt, &r.assets).map(|a| (r, a)));
+        .find_map(|r| select_port_windows_asset(rt, &r.assets, vendor).map(|a| (r, a)));
 
     if let Some((rel, asset)) = with_asset {
         let is_newer = match local_ver {
@@ -6738,6 +6810,15 @@ fn evaluate_port_releases_json(
         },
         notes_line: first_notes_line(&newest.body, &newest.name),
     }
+}
+
+#[cfg(test)]
+fn evaluate_port_releases_json(
+    rt: RuntimeTarget,
+    local_ver: Option<&str>,
+    json: &str,
+) -> PortUpdateState {
+    evaluate_port_releases_json_for_vendor(rt, local_ver, json, PortGpuVendor::Nvidia)
 }
 
 #[cfg(windows)]
@@ -7055,19 +7136,25 @@ mod port_winhttp {
 }
 
 /// Checks upstream releases for `rt` over native WinHTTP HTTPS (blocking — call off the UI thread).
+#[allow(dead_code)]
 pub fn check_port_upstream_update(
     rt: RuntimeTarget,
     installed_dir: Option<&Path>,
+) -> PortUpdateState {
+    check_port_upstream_update_for_vendor(rt, installed_dir, PortGpuVendor::Nvidia)
+}
+
+/// Checks upstream releases for `rt` using `vendor` for vendor-specific builds (e.g. LarpCity).
+pub fn check_port_upstream_update_for_vendor(
+    rt: RuntimeTarget,
+    installed_dir: Option<&Path>,
+    vendor: PortGpuVendor,
 ) -> PortUpdateState {
     let repo = port_upstream_repo(rt);
     match repo.host_kind {
         RepoHostKind::None => {
             return PortUpdateState::NoUpstream {
-                note: if rt == RuntimeTarget::Larp {
-                    "External / DMCA-removed (manual build)".into()
-                } else {
-                    "Managed by M0 self-updater".into()
-                },
+                note: "Managed by M0 self-updater".into(),
             };
         }
         RepoHostKind::GitHub | RepoHostKind::Forgejo => {}
@@ -7081,13 +7168,15 @@ pub fn check_port_upstream_update(
             "application/json"
         };
         match port_winhttp::fetch_https_text(repo.api_url, accept, 4 * 1024 * 1024) {
-            Ok(body) => evaluate_port_releases_json(rt, local_ver.as_deref(), &body),
+            Ok(body) => {
+                evaluate_port_releases_json_for_vendor(rt, local_ver.as_deref(), &body, vendor)
+            }
             Err(e) => PortUpdateState::Error(e),
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = local_ver;
+        let _ = (local_ver, vendor);
         PortUpdateState::Error("Upstream update checks run on Windows WinHTTP only.".into())
     }
 }
@@ -7377,7 +7466,15 @@ where
     {
         return Err(format!("Unsafe asset filename rejected: {asset_name}"));
     }
-    if ops::is_larp_running() || ops::is_vodka_running() || ops::is_bogdy_running() {
+    if ops::is_larp_running()
+        || ops::is_vodka_running()
+        || ops::is_bogdy_running()
+        || ops::is_lmb_running()
+        || ops::is_tequila_running()
+        || ops::is_suspect_running()
+        || ops::is_mandy_running()
+        || ops::is_leila_running()
+    {
         return Err("Close the running game process before updating the port.".into());
     }
     #[cfg(windows)]
@@ -7444,6 +7541,14 @@ where
                 "Extracted {count} file(s) -> {} (user data, saves, mods & configs preserved).",
                 install_dir.display()
             ));
+            if rt == RuntimeTarget::Vodka
+                && let Some(cfg_p) = ops::sync_vodka_continued_launcher_config(install_dir)
+            {
+                logs.push(format!(
+                    "Switched VODKA launcher-config.json larpExe -> vodka-continued.exe ({}).",
+                    cfg_p.display()
+                ));
+            }
         } else if lower_name.ends_with(".exe") {
             let mut magic = [0u8; 2];
             if let Ok(mut f) = std::fs::File::open(&tmp_asset) {
@@ -9295,6 +9400,69 @@ vrs_enabled = off
         std::fs::write(suspect.join("classic").join("dxgi.dll"), embedded).unwrap();
         assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::Suspect, &suspect));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn larpcity_forgejo_updater_selects_vendor_zip_and_reads_build_txt() {
+        let repo = port_upstream_repo(RuntimeTarget::Larp);
+        assert_eq!(repo.host_kind, RepoHostKind::Forgejo);
+        assert_eq!(
+            repo.api_url,
+            "https://git.larpcity.xyz/api/v1/repos/larpcity/larp/releases?limit=10"
+        );
+        assert_eq!(
+            repo.html_url,
+            "https://git.larpcity.xyz/larpcity/larp/releases"
+        );
+        assert!(is_trusted_port_https_url(repo.api_url).is_ok());
+        assert!(is_trusted_port_https_url(
+            "https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-windows-FULL.zip"
+        ).is_ok());
+
+        let larp_json = r#"[
+          {"tag_name":"v1.4.3","name":"LarpCity v1.4.3 - NVIDIA, AMD, Intel Arc and Linux","draft":false,"prerelease":false,
+           "html_url":"https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4.3",
+           "body":"Multi-vendor release",
+           "assets":[
+             {"name":"SHA256SUMS.txt","size":420,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/SHA256SUMS.txt"},
+             {"name":"larp-v1.4.3-linux-linux-FULL.zip","size":200000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-linux-linux-FULL.zip"},
+             {"name":"larp-v1.4.3-amd-windows-amd-FULL.zip","size":230000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-amd-windows-amd-FULL.zip"},
+             {"name":"larp-v1.4.3-arc-windows-arc-FULL.zip","size":225000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-arc-windows-arc-FULL.zip"},
+             {"name":"larp-v1.4.3-windows-FULL.zip","size":240062261,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-windows-FULL.zip"}
+           ]}
+        ]"#;
+
+        assert!(matches!(
+            evaluate_port_releases_json_for_vendor(RuntimeTarget::Larp, Some("v1.4-rc.1"), larp_json, PortGpuVendor::Nvidia),
+            PortUpdateState::UpdateAvailable { latest, asset_name, sha256sums_url, .. }
+                if latest == "v1.4.3" && asset_name == "larp-v1.4.3-windows-FULL.zip" && sha256sums_url.is_some()
+        ));
+        assert!(matches!(
+            evaluate_port_releases_json_for_vendor(RuntimeTarget::Larp, Some("v1.4-rc.1"), larp_json, PortGpuVendor::Amd),
+            PortUpdateState::UpdateAvailable { latest, asset_name, .. }
+                if latest == "v1.4.3" && asset_name == "larp-v1.4.3-amd-windows-amd-FULL.zip"
+        ));
+        assert!(matches!(
+            evaluate_port_releases_json_for_vendor(RuntimeTarget::Larp, Some("v1.4-rc.1"), larp_json, PortGpuVendor::Intel),
+            PortUpdateState::UpdateAvailable { latest, asset_name, .. }
+                if latest == "v1.4.3" && asset_name == "larp-v1.4.3-arc-windows-arc-FULL.zip"
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("m0_larpcity_ver_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("BUILD.txt"),
+            "LarpCity v1.4-rc.1 - Windows NVIDIA (UPDATE) [Test]\n",
+        )
+        .unwrap();
+        let local_ver = detect_local_port_version(RuntimeTarget::Larp, &tmp);
+        assert_eq!(local_ver.as_deref(), Some("v1.4-rc.1"));
+        assert_eq!(
+            compare_port_versions(local_ver.as_deref().unwrap(), "v1.4.3"),
+            std::cmp::Ordering::Less
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

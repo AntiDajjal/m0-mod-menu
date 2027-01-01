@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v4.0.0</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>M0-Universal-Launcher.exe</code> • <code>VIctory-Bogdy-nvidia-Launcher.exe</code> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
+  Created by <a href="https://buymeacoffee.com/m012"><strong>Moiz Chouhan</strong></a> • <code>v4.1.0</code> • <a href="https://discord.gg/Uk9EzeqYr"><strong>Discord (Issues &amp; Custom Requests)</strong></a> • <code>M0-Universal-Launcher.exe</code> • <code>VIctory-Bogdy-nvidia-Launcher.exe</code> • <code>M0-Vodka-Booster.exe</code> • <code>Live Picture &amp; Visual Settings Studio</code> • <code>简体中文 / Türkçe / English</code>
 </p>
 
 > [!TIP]
