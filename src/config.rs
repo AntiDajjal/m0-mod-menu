@@ -3610,6 +3610,8 @@ pub struct BoostConfig {
 
     // --- Built-In Headless DLSS 5 Neural Rendering & FG Engine (v3.1.0) ---
     pub dlss5_enabled: bool,
+    /// When `true`, explicitly disables `neural_rendering` / DLSS 5 even when using Top-Notch Visuals.
+    pub dlss5_neural_opt_out: bool,
     pub dlss5_capture_mode: Dlss5CaptureMode, // DDA1 10-bit FP16 (default, fastest) vs WGCW
     pub dlss5_input_cap: u32,                 // 0 = Game-Synced/Uncapped (default), 30/45/60/90/120
     pub dlss5_profile: Dlss5Profile,
@@ -4156,6 +4158,7 @@ impl BoostConfig {
             larp_perf_overlay_boot: false,
 
             dlss5_enabled: false,
+            dlss5_neural_opt_out: false,
             dlss5_capture_mode: Dlss5CaptureMode::DdaDisplay,
             dlss5_input_cap: 0,
             dlss5_profile: Dlss5Profile::Natural,
@@ -4460,6 +4463,7 @@ impl BoostConfig {
         let keep_dsp_reverb = self.dsp_reverb_bypass;
         let keep_amd_shield = self.amd_crash_shield;
         let keep_dlss5_enabled = self.dlss5_enabled;
+        let keep_dlss5_opt_out = self.dlss5_neural_opt_out;
         let keep_dlss5_cap_mode = self.dlss5_capture_mode;
         let keep_dlss5_input_cap = self.dlss5_input_cap;
         let keep_dlss5_profile = self.dlss5_profile;
@@ -4558,6 +4562,7 @@ impl BoostConfig {
         self.dsp_reverb_bypass = keep_dsp_reverb;
         self.amd_crash_shield = keep_amd_shield;
         self.dlss5_enabled = keep_dlss5_enabled;
+        self.dlss5_neural_opt_out = keep_dlss5_opt_out;
         self.dlss5_capture_mode = keep_dlss5_cap_mode;
         self.dlss5_input_cap = keep_dlss5_input_cap;
         self.dlss5_profile = keep_dlss5_profile;
@@ -4919,6 +4924,7 @@ impl BoostConfig {
                     F10PictureTarget::SeriesX1440Dlss5NoFg
                 };
                 self.dlss5_enabled = true;
+                self.dlss5_neural_opt_out = false;
                 self.dlss5_capture_mode = Dlss5CaptureMode::DdaDisplay;
                 self.dlss5_fg_mult = if hw.supports_dlss_fg() && (hw.vram_mb == 0 || hw.vram_mb >= 12_000) {
                     2
@@ -5446,6 +5452,7 @@ impl BoostConfig {
         cfg.larp_perf_overlay_boot = get_bool("larp_perf_overlay_boot", cfg.larp_perf_overlay_boot);
 
         cfg.dlss5_enabled = get_bool("dlss5_enabled", cfg.dlss5_enabled);
+        cfg.dlss5_neural_opt_out = get_bool("dlss5_neural_opt_out", cfg.dlss5_neural_opt_out);
         if let Some(v) = map.get("dlss5_capture_mode") {
             cfg.dlss5_capture_mode = Dlss5CaptureMode::from_str(v);
         }
@@ -5722,6 +5729,7 @@ impl BoostConfig {
              \r\n\
              [Dlss5NeuralEngine]\r\n\
              dlss5_enabled={}\r\n\
+             dlss5_neural_opt_out={}\r\n\
              dlss5_capture_mode={}\r\n\
              dlss5_input_cap={}\r\n\
              dlss5_profile={}\r\n\
@@ -5896,6 +5904,7 @@ impl BoostConfig {
             b_u8(self.auto_launch_zrox),
             b_u8(self.larp_perf_overlay_boot),
             b_u8(self.dlss5_enabled),
+            b_u8(self.dlss5_neural_opt_out),
             self.dlss5_capture_mode.ini_val(),
             self.dlss5_input_cap,
             self.dlss5_profile.name(),
@@ -7570,5 +7579,36 @@ mod tests {
         assert_eq!(c.f10_picture_target, F10PictureTarget::SeriesS1440NoFg);
         assert_eq!(c.vodka_crowd_density_pct, 75);
         assert_eq!(c.vodka_traffic_density_pct, 75);
+    }
+
+    #[test]
+    fn dlss5_neural_opt_out_persists_and_survives_max_visuals_preset() {
+        let mut hw = HardwareProfile::default();
+        hw.is_nvidia = true;
+        hw.is_amd = false;
+        hw.vram_mb = 16_384;
+        hw.display_w = 2560;
+        hw.display_h = 1440;
+        hw.display_hz = 240;
+
+        let mut cfg = BoostConfig::for_hardware(&hw);
+        cfg.dlss5_neural_opt_out = true;
+        cfg.apply_preset(SmartPreset::MaxVisualsRt, &hw);
+        assert!(cfg.ultra_rt_visuals);
+        assert!(cfg.dlss5_neural_opt_out);
+
+        let tmp = std::env::temp_dir().join(format!("m0_dlss5_optout_cfg_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        cfg.save(&tmp).unwrap();
+        let reloaded = BoostConfig::load(&tmp, &hw);
+        assert!(reloaded.dlss5_neural_opt_out);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Explicitly picking the Dlss5Neural preset clears the opt-out flag.
+        let mut c2 = reloaded;
+        c2.apply_preset(SmartPreset::Dlss5Neural, &hw);
+        assert!(c2.dlss5_enabled);
+        assert!(!c2.dlss5_neural_opt_out);
     }
 }

@@ -7378,8 +7378,111 @@ impl Default for LmbStatus {
     }
 }
 
+/// Returns `true` when `lmb_dir` uses the LMB v0.9+ ("Moonshot" / native runtime) layout
+/// (or any future LMB root that omits legacy `bin\larp.exe` / `bin\larp-znver5.exe`).
+pub fn is_lmb_moonshot(lmb_dir: &Path) -> bool {
+    if lmb_dir.join("tools").join("larp_runtime.dll").is_file()
+        || lmb_dir
+            .join("tools")
+            .join("larp_runtime_znver5.dll")
+            .is_file()
+        || lmb_dir.join("tools").join("larp_hal.dll").is_file()
+    {
+        return true;
+    }
+    let manifest_path = lmb_dir.join("release-manifest.json");
+    if let Ok(meta) = std::fs::metadata(&manifest_path)
+        && meta.is_file()
+        && meta.len() <= 256 * 1024
+        && let Ok(txt) = std::fs::read_to_string(&manifest_path)
+    {
+        let low = txt.to_ascii_lowercase();
+        if low.contains("moonshot") || low.contains("larp_runtime") || low.contains("larp-abi-") {
+            return true;
+        }
+    }
+    m0_mod_menu::injector::is_lmb_root(lmb_dir)
+        && !lmb_dir.join("bin").join("larp.exe").is_file()
+        && !lmb_dir.join("bin").join("larp-znver5.exe").is_file()
+}
+
+/// Returns `true` only for legacy LMB v0.8.x installs that still ship `bin\larp.exe nv-profile`.
+/// In-place v0.8->v0.9 upgraded folders with `tools\larp_runtime.dll` return `false`.
+pub fn lmb_supports_legacy_nvprofile(lmb_dir: &Path) -> bool {
+    !is_lmb_moonshot(lmb_dir) && lmb_dir.join("bin").join("larp.exe").is_file()
+}
+
+fn cache_dir_sort_key(name: &str) -> (u32, String) {
+    let low = name.to_ascii_lowercase();
+    let suffix = low.strip_prefix("cache-").unwrap_or(&low);
+    let mut num = 0u32;
+    let mut cur = 0u32;
+    let mut in_digits = false;
+    for ch in suffix.chars() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = cur.saturating_mul(10).saturating_add(d);
+            in_digits = true;
+        } else if in_digits {
+            num = cur;
+            break;
+        }
+    }
+    if in_digits && num == 0 {
+        num = cur;
+    }
+    (num, low)
+}
+
+/// Dynamically resolves the active LMB shader cache directory (`[meta] cache_dir`, newest
+/// `cache-*` dir like `cache-v09`/`cache-v10`/`cache-v08`, `cache`, or Moonshot `packs`).
+pub fn resolve_lmb_cache_dir(lmb_dir: &Path, toml_txt: &str) -> PathBuf {
+    if let Some(val) = read_lmb_toml_val(toml_txt, "meta", "cache_dir") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(lmb_dir) {
+        let mut best: Option<((u32, String), PathBuf)> = None;
+        for entry in rd.flatten().take(64) {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.to_ascii_lowercase().starts_with("cache-") {
+                let key = cache_dir_sort_key(name);
+                if best.as_ref().is_none_or(|(bk, _)| key > *bk) {
+                    best = Some((key, p));
+                }
+            }
+        }
+        if let Some((_, best_dir)) = best {
+            return best_dir;
+        }
+    }
+    let plain_cache = lmb_dir.join("cache");
+    if plain_cache.is_dir() {
+        return plain_cache;
+    }
+    let moonshot = is_lmb_moonshot(lmb_dir);
+    let packs = lmb_dir.join("packs");
+    if moonshot && packs.is_dir() {
+        return packs;
+    }
+    if moonshot {
+        plain_cache
+    } else {
+        lmb_dir.join("cache-v08")
+    }
+}
+
 /// Validates and normalizes a `larp-more-better` (LMB) folder path.
-/// Accepts `<LMB>\`, `<LMB>\bin\`, `<LMB>\mods\`, or a parent folder containing `LarpMoreBetter\`.
+/// Accepts legacy v0.8 (`bin\larp*.exe`), v0.9+ Moonshot (`larp-launcher.exe`, `tools\larp_runtime.dll`,
+/// root `larp.exe`), subdirs (`bin\`, `bin\streamline\`, `tools\`, `mods\`), or a parent folder
+/// containing `LarpMoreBetter\`, `larp-more-better\`, or `LMB\`.
 pub fn normalize_lmb_dir(raw: &Path) -> Option<PathBuf> {
     let trimmed = raw
         .to_string_lossy()
@@ -7394,14 +7497,45 @@ pub fn normalize_lmb_dir(raw: &Path) -> Option<PathBuf> {
     let mut cands = vec![p.clone()];
     if let Some(parent) = p.parent() {
         cands.push(parent.to_path_buf());
+        if let Some(grandparent) = parent.parent() {
+            cands.push(grandparent.to_path_buf());
+        }
     }
     cands.push(p.join("LarpMoreBetter"));
     cands.push(p.join("larp-more-better"));
+    cands.push(p.join("LMB"));
     for cand in cands {
-        let has_exe = cand.join("bin").join("larp.exe").is_file()
-            || cand.join("bin").join("larp-znver5.exe").is_file();
-        if has_exe && m0_mod_menu::injector::is_lmb_root(&cand) {
+        let has_marker = cand.join("bin").join("larp.exe").is_file()
+            || cand.join("bin").join("larp-znver5.exe").is_file()
+            || cand.join("larp.exe").is_file()
+            || cand.join("larp-launcher.exe").is_file()
+            || is_lmb_moonshot(&cand);
+        if has_marker && m0_mod_menu::injector::is_lmb_root(&cand) {
             return Some(cand);
+        }
+    }
+    // Handle double-extracted release ZIP wrapper folders (e.g. Desktop\larp-more-better\LarpMoreBetter-v0.9.1\).
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(32) {
+            let child = entry.path();
+            if !child.is_dir() {
+                continue;
+            }
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if low.contains("larpmorebetter")
+                || low.contains("larp-more-better")
+                || low.contains("lmb")
+                || low.contains("larp")
+            {
+                let has_marker = child.join("bin").join("larp.exe").is_file()
+                    || child.join("bin").join("larp-znver5.exe").is_file()
+                    || child.join("larp.exe").is_file()
+                    || child.join("larp-launcher.exe").is_file()
+                    || is_lmb_moonshot(&child);
+                if has_marker && m0_mod_menu::injector::is_lmb_root(&child) {
+                    return Some(child);
+                }
+            }
         }
     }
     None
@@ -7421,22 +7555,43 @@ pub fn auto_detect_lmb_dir() -> Option<PathBuf> {
     if let Ok(cwd) = std::env::current_dir() {
         cands.push(cwd.clone());
         cands.push(cwd.join("LarpMoreBetter"));
+        cands.push(cwd.join("larp-more-better"));
     }
     cands.push(PathBuf::from(r"D:\GTA VI v1.0.2.1\LarpMoreBetter"));
     if let Some(vd) = auto_detect_vodka_dir()
         && let Some(parent) = vd.parent()
     {
         cands.push(parent.join("LarpMoreBetter"));
+        cands.push(parent.join("larp-more-better"));
     }
     if let Some(ld) = auto_detect_larp_dir()
         && let Some(parent) = ld.parent()
     {
         cands.push(parent.join("LarpMoreBetter"));
+        cands.push(parent.join("larp-more-better"));
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let up = PathBuf::from(profile);
-        cands.push(up.join("Desktop").join("LarpMoreBetter"));
-        cands.push(up.join("Downloads").join("LarpMoreBetter"));
+        for base in [up.join("Desktop"), up.join("Downloads")] {
+            cands.push(base.join("LarpMoreBetter"));
+            cands.push(base.join("larp-more-better"));
+            cands.push(base.join("LMB"));
+            if let Ok(entries) = std::fs::read_dir(&base) {
+                for entry in entries.flatten().take(48) {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if low.contains("larpmorebetter")
+                        || low.contains("larp-more-better")
+                        || low.starts_with("lmb")
+                    {
+                        cands.push(p);
+                    }
+                }
+            }
+        }
     }
     for c in cands {
         if let Some(found) = normalize_lmb_dir(&c) {
@@ -7458,7 +7613,8 @@ pub fn auto_detect_lmb_dir() -> Option<PathBuf> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_ascii_lowercase();
-            if name.contains("larpmorebetter") || name.contains("larp-more-better") {
+            if name.contains("larpmorebetter") || name.contains("larp-more-better") || name == "lmb"
+            {
                 if let Some(found) = normalize_lmb_dir(&p) {
                     return Some(found);
                 }
@@ -7474,7 +7630,9 @@ pub fn auto_detect_lmb_dir() -> Option<PathBuf> {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_ascii_lowercase();
-                    if (sname.contains("larpmorebetter") || sname.contains("larp-more-better"))
+                    if (sname.contains("larpmorebetter")
+                        || sname.contains("larp-more-better")
+                        || sname == "lmb")
                         && let Some(found) = normalize_lmb_dir(&sp)
                     {
                         return Some(found);
@@ -7654,13 +7812,19 @@ fn toml_single_quoted_path(p: &Path) -> String {
 }
 
 fn lmb_choose_exe(lmb_dir: &Path) -> PathBuf {
+    let root_exe = lmb_dir.join("larp.exe");
+    if is_lmb_moonshot(lmb_dir) && root_exe.is_file() {
+        return root_exe;
+    }
     let default_exe = lmb_dir.join("bin").join("larp.exe");
     let zen5_exe = lmb_dir.join("bin").join("larp-znver5.exe");
     if !zen5_exe.is_file() || !default_exe.is_file() {
         return if default_exe.is_file() {
             default_exe
-        } else {
+        } else if zen5_exe.is_file() {
             zen5_exe
+        } else {
+            root_exe
         };
     }
     #[cfg(windows)]
@@ -7683,7 +7847,11 @@ fn lmb_choose_exe(lmb_dir: &Path) -> PathBuf {
 }
 
 /// Probes `bin\larp.exe nv-profile` (read-only, hidden window) for NVIDIA shader heap size.
+/// Returns `None` on LMB v0.9+ (Moonshot/Native) where the launcher owns NVIDIA cache setup.
 pub fn probe_lmb_nvprofile_status(lmb_dir: &Path) -> Option<bool> {
+    if !lmb_supports_legacy_nvprofile(lmb_dir) {
+        return None;
+    }
     let exe = lmb_dir.join("bin").join("larp.exe");
     if !exe.is_file() {
         return None;
@@ -7733,9 +7901,9 @@ pub fn read_lmb_status(lmb_dir: &Path, check_nv: bool) -> LmbStatus {
         .is_some_and(|v| v.eq_ignore_ascii_case("crisp"));
     let fg_mult =
         read_lmb_toml_val(&txt, "graphics", "fg_multiplier").unwrap_or_else(|| "off".into());
-    let cache_dir = read_lmb_toml_val(&txt, "meta", "cache_dir")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| lmb_dir.join("cache-v08").display().to_string());
+    let cache_dir = resolve_lmb_cache_dir(lmb_dir, &txt)
+        .display()
+        .to_string();
     let nvprofile_ok = if check_nv {
         probe_lmb_nvprofile_status(lmb_dir)
     } else {
@@ -8297,11 +8465,14 @@ pub fn apply_preset_to_lmb(
     {
         updates.push(("meta", "game_dir", toml_single_quoted_path(parent)));
     }
-    if read_lmb_toml_val(&existing, "meta", "cache_dir").is_none_or(|s| s.trim().is_empty()) {
+    if !is_lmb_moonshot(&lmb_dir)
+        && read_lmb_toml_val(&existing, "meta", "cache_dir").is_none_or(|s| s.trim().is_empty())
+    {
+        let resolved_cache = resolve_lmb_cache_dir(&lmb_dir, &existing);
         updates.push((
             "meta",
             "cache_dir",
-            toml_single_quoted_path(&lmb_dir.join("cache-v08")),
+            toml_single_quoted_path(&resolved_cache),
         ));
     }
     for &(k, v) in raw_table {
@@ -8377,7 +8548,8 @@ pub fn save_hotkeys_to_lmb(
 }
 
 /// Installs LMB-native M0 Mod Menu (`mods\M0ModMenu.dll` + `M0ModMenu\trainer\`) without touching
-/// `bin\dxgi.dll` or creating `options.ini`, then optionally syncs `lmb.toml` for the chosen preset.
+/// `bin\dxgi.dll`, root `dxgi.dll`, or creating `options.ini`, then optionally syncs `lmb.toml` for the chosen preset.
+/// Self-contained so fresh LMB v0.9+ (Moonshot) and future layouts without `bin\larp.exe` install cleanly.
 pub fn install_m0_lmb(
     raw_path: &Path,
     hw: &HardwareProfile,
@@ -8386,7 +8558,7 @@ pub fn install_m0_lmb(
 ) -> Result<Vec<String>, String> {
     let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
         format!(
-            "Could not find a valid larp-more-better install inside:\r\n{}",
+            "Could not find a valid larp-more-better install inside:\r\n{}\r\n(expected larp-launcher.exe, tools\\larp_runtime.dll, larp.exe, or bin\\larp.exe)",
             raw_path.display()
         )
     })?;
@@ -8396,8 +8568,57 @@ pub fn install_m0_lmb(
                 .into(),
         );
     }
+
+    let moonshot = is_lmb_moonshot(&lmb_dir);
+    let mut log = vec![if moonshot {
+        "larp-more-better (LMB Moonshot/Native v0.9+) detected — installing crash-free mods\\M0ModMenu.dll in [F4] Trainer + Live Picture Studio mode!".into()
+    } else {
+        "larp-more-better (LMB) detected — installing crash-free mods\\M0ModMenu.dll in [F4] Trainer + Live Picture Studio mode!".into()
+    }];
+
+    // Clean any conflicting M0 proxy dxgi.dll left in bin\ or root (restoring dxgi_chain.dll if present).
+    for (label, dir) in [("bin\\", lmb_dir.join("bin")), ("", lmb_dir.clone())] {
+        let dst_dll = dir.join("dxgi.dll");
+        let chain_dll = dir.join("dxgi_chain.dll");
+        if dst_dll.is_file() && is_m0_proxy_dll(&dst_dll) {
+            if chain_dll.is_file() {
+                let _ = remove_or_retire_locked_file(&dst_dll, &format!("conflicting M0 {label}dxgi.dll"));
+                let _ = std::fs::rename(&chain_dll, &dst_dll);
+                log.push(format!("Restored {label}dxgi_chain.dll -> {label}dxgi.dll"));
+            } else {
+                let _ = remove_or_retire_locked_file(&dst_dll, &format!("conflicting M0 {label}dxgi.dll"))?;
+                log.push(format!(
+                    "Removed conflicting M0 {label}dxgi.dll (LMB owns dxgi.dll + mods\\ loader)"
+                ));
+            }
+        }
+        let _ = m0_mod_menu::updater::cleanup_stale_old_files(&dir, "dxgi.dll");
+    }
+
     hk.mod_menu_only = true;
-    let mut log = install_m0(&lmb_dir, hw, hk)?;
+    log.extend(install_m0_mods_only_port(&lmb_dir, "LMB", hw, hk, true)?);
+
+    // Migrate standalone protagonist-swap.ini and disable duplicate standalone DLL (already merged into M0!).
+    let mods_dir = lmb_dir.join("mods");
+    let trainer_dir = lmb_dir.join("M0ModMenu").join("trainer");
+    let old_ps_ini = mods_dir.join("protagonist-swap.ini");
+    let new_ps_ini = trainer_dir.join("protagonist-swap.ini");
+    if old_ps_ini.is_file() && !new_ps_ini.is_file() {
+        let _ = std::fs::copy(&old_ps_ini, &new_ps_ini);
+        log.push(
+            "Migrated mods\\protagonist-swap.ini -> M0ModMenu\\trainer\\protagonist-swap.ini"
+                .into(),
+        );
+    }
+    let old_ps_dll = mods_dir.join("protagonist-swap.dll");
+    let disabled_ps_dll = mods_dir.join("protagonist-swap.dll.disabled-by-m0");
+    if old_ps_dll.is_file() {
+        let _ = std::fs::rename(&old_ps_dll, &disabled_ps_dll);
+        log.push(
+            "Disabled standalone mods\\protagonist-swap.dll (merged natively into M0)".into(),
+        );
+    }
+
     if preset != PresetChoice::KeepCurrent {
         log.extend(apply_preset_to_lmb(&lmb_dir, hw, hk, preset)?);
     }
@@ -8419,8 +8640,20 @@ pub fn uninstall_m0_lmb(raw_path: &Path, purge_config: bool) -> Result<Vec<Strin
         );
     }
     let mut log = uninstall_m0_common(&lmb_dir, &lmb_dir.join("bin"), false, purge_config)?;
+    let root_dxgi = lmb_dir.join("dxgi.dll");
+    let root_chain = lmb_dir.join("dxgi_chain.dll");
+    if root_dxgi.is_file() && is_m0_proxy_dll(&root_dxgi) {
+        if root_chain.is_file() {
+            let _ = remove_or_retire_locked_file(&root_dxgi, "root M0 dxgi.dll");
+            let _ = std::fs::rename(&root_chain, &root_dxgi);
+            log.push("Restored root dxgi_chain.dll -> dxgi.dll".into());
+        } else {
+            let _ = remove_or_retire_locked_file(&root_dxgi, "root M0 dxgi.dll")?;
+            log.push("Removed root M0 dxgi.dll".into());
+        }
+    }
     if let Some(last) = log.last_mut() {
-        *last = "LMB M0 uninstall complete (lmb.toml, saves & cache-v08 untouched).".into();
+        *last = "LMB M0 uninstall complete (lmb.toml, saves & shader cache untouched).".into();
     }
     Ok(log)
 }
@@ -8477,10 +8710,17 @@ pub fn cycle_lmb_fg_mult(raw_path: &Path) -> Result<(String, String), String> {
     ))
 }
 
-/// Launches `bin\larp.exe nv-profile --mb <2048|1024>` elevated via UAC.
+/// Launches `bin\larp.exe nv-profile --mb <2048|1024>` elevated via UAC on legacy LMB v0.8.x.
+/// On LMB v0.9+ (Moonshot/Native), returns a clean informational `Ok(...)` since the launcher manages it.
 pub fn run_lmb_nv_profile_fix(raw_path: &Path, hw: &HardwareProfile) -> Result<String, String> {
     let lmb_dir = normalize_lmb_dir(raw_path)
         .ok_or_else(|| "Select a valid LarpMoreBetter folder on Dashboard first.".to_owned())?;
+    if !lmb_supports_legacy_nvprofile(&lmb_dir) {
+        return Ok(
+            "LMB v0.9+ (Moonshot/Native) manages NVIDIA shader cache natively via larp-launcher.exe — legacy bin\\larp.exe nv-profile is no longer required."
+                .into(),
+        );
+    }
     let exe = lmb_dir.join("bin").join("larp.exe");
     if !exe.is_file() {
         return Err(format!("Missing {}", exe.display()));
@@ -8529,13 +8769,13 @@ pub fn open_lmb_cache_dir(raw_path: &Path) -> Result<String, String> {
     launch_local_executable(&dir)
 }
 
-/// Launches `larp-more-better v0.8.1` either via Direct Play (`bin\larp.exe run ... --execute --config lmb.toml`)
-/// or via the official `larp-launcher.exe`.
+/// Launches `larp-more-better` (v0.9+ Moonshot via `larp-launcher.exe --play` / root `larp.exe`,
+/// or legacy v0.8.x via `bin\larp.exe run ... --execute --config lmb.toml`) or opens `larp-launcher.exe`.
 #[cfg(windows)]
 pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, String> {
     let lmb_dir = normalize_lmb_dir(raw_path).ok_or_else(|| {
         format!(
-            "Select a valid LarpMoreBetter folder first (missing bin\\larp.exe in {}).",
+            "Select a valid LarpMoreBetter folder first (expected larp-launcher.exe, tools\\larp_runtime.dll, larp.exe, or bin\\larp.exe in {}).",
             raw_path.display()
         )
     })?;
@@ -8561,6 +8801,58 @@ pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, Str
         ));
     }
 
+    if is_lmb_moonshot(&lmb_dir) {
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        let launcher = lmb_dir.join("larp-launcher.exe");
+        let root_exe = lmb_dir.join("larp.exe");
+        if launcher.is_file() && root_exe.is_file() {
+            remove_zone_identifier(&launcher);
+            remove_zone_identifier(&root_exe);
+            let mut cmd = std::process::Command::new(&launcher);
+            cmd.arg("--play")
+                .current_dir(&lmb_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            scrub_larp_env(&mut cmd);
+            cmd.spawn()
+                .map_err(|e| format!("Failed to launch {}: {e}", launcher.display()))?;
+            return Ok(
+                "Launched larp-more-better Moonshot Direct Play (larp-launcher.exe --play)!".into(),
+            );
+        } else if root_exe.is_file() {
+            remove_zone_identifier(&root_exe);
+            let mut cmd = std::process::Command::new(&root_exe);
+            cmd.current_dir(&lmb_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NEW_PROCESS_GROUP);
+            scrub_larp_env(&mut cmd);
+            cmd.spawn()
+                .map_err(|e| format!("Failed to launch {}: {e}", root_exe.display()))?;
+            return Ok(format!(
+                "Launched larp-more-better Moonshot runtime ({})!",
+                root_exe.display()
+            ));
+        } else if launcher.is_file() {
+            remove_zone_identifier(&launcher);
+            launch_local_executable(&launcher)?;
+            return Ok(
+                "Opened larp-launcher.exe — run Native Setup once to build larp.exe, then press Play!"
+                    .into(),
+            );
+        }
+        return Err(format!(
+            "Neither larp-launcher.exe nor larp.exe found inside {}.",
+            lmb_dir.display()
+        ));
+    }
+
     let toml_path = lmb_dir.join("lmb.toml");
     let txt = std::fs::read_to_string(&toml_path).unwrap_or_default();
     let game_dir = read_lmb_toml_val(&txt, "meta", "game_dir")
@@ -8580,10 +8872,7 @@ pub fn launch_lmb_game(raw_path: &Path, direct_play: bool) -> Result<String, Str
     if !game_exe.is_file() {
         return Err(format!("game_scarlett_master.exe not found in {}", game_dir.display()));
     }
-    let cache_dir = read_lmb_toml_val(&txt, "meta", "cache_dir")
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| lmb_dir.join("cache-v08"));
+    let cache_dir = resolve_lmb_cache_dir(&lmb_dir, &txt);
     let data_dir = lmb_dir.join("data");
     let _ = std::fs::create_dir_all(&cache_dir);
     let _ = std::fs::create_dir_all(&data_dir);
@@ -8746,6 +9035,9 @@ pub fn classify_port_exe(lower_exe: &str) -> Option<&'static str> {
         || lower_exe.starts_with("leonida-")
     {
         return Some("MANDY");
+    }
+    if lower_exe == "cnf.exe" || lower_exe.starts_with("cnf-") || lower_exe.starts_with("cnf_") {
+        return Some("CNF");
     }
     if lower_exe.contains("game_scarlett")
         || lower_exe.contains("scarlett")
@@ -10411,10 +10703,30 @@ pub fn normalize_tequila_dir(raw: &Path) -> Option<PathBuf> {
     if injector::is_tequila_root(&p) {
         return Some(p);
     }
+    if let Some(parent) = p.parent()
+        && injector::is_tequila_root(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
     for sub in ["Tequila", "tequila", "tequila-n", "tequila-win64"] {
         let c = p.join(sub);
         if injector::is_tequila_root(&c) {
             return Some(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(32) {
+            let child = entry.path();
+            if child.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("tequila")
+                && injector::is_tequila_root(&child)
+            {
+                return Some(child);
+            }
         }
     }
     None
@@ -10628,10 +10940,30 @@ pub fn normalize_suspect_dir(raw: &Path) -> Option<PathBuf> {
     if is_suspect_root(&p) {
         return Some(p);
     }
+    if let Some(parent) = p.parent()
+        && is_suspect_root(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
     for sub in ["Suspect", "suspect", "VIctory-Suspect"] {
         let c = p.join(sub);
         if is_suspect_root(&c) {
             return Some(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(32) {
+            let child = entry.path();
+            if child.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("suspect")
+                && is_suspect_root(&child)
+            {
+                return Some(child);
+            }
         }
     }
     None
@@ -10698,10 +11030,35 @@ pub fn normalize_mandy_dir(raw: &Path) -> Option<PathBuf> {
     if is_mandy_root(&p) {
         return Some(p);
     }
+    if let Some(parent) = p.parent() {
+        if is_mandy_root(parent) {
+            return Some(parent.to_path_buf());
+        }
+        if let Some(grandparent) = parent.parent()
+            && is_mandy_root(grandparent)
+        {
+            return Some(grandparent.to_path_buf());
+        }
+    }
     for sub in ["Mandy", "mandy", "mandy-win64"] {
         let c = p.join(sub);
         if is_mandy_root(&c) {
             return Some(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(32) {
+            let child = entry.path();
+            if child.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("mandy")
+                && is_mandy_root(&child)
+            {
+                return Some(child);
+            }
         }
     }
     None
@@ -10737,10 +11094,30 @@ pub fn normalize_leila_dir(raw: &Path) -> Option<PathBuf> {
     if injector::is_leila_root(&p) {
         return Some(p);
     }
+    if let Some(parent) = p.parent()
+        && injector::is_leila_root(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
     for sub in ["Leila", "leila"] {
         let c = p.join(sub);
         if injector::is_leila_root(&c) {
             return Some(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(32) {
+            let child = entry.path();
+            if child.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .contains("leila")
+                && injector::is_leila_root(&child)
+            {
+                return Some(child);
+            }
         }
     }
     None
@@ -10801,6 +11178,383 @@ pub fn is_leila_running() -> bool {
         injector::is_leila_exe_name(p) || p.eq_ignore_ascii_case("game_scarlett_master.exe")
     })
     .is_some()
+}
+
+/// Returns the executable path for `recklessfish/cnf-v2` (`bin\cnf.exe` or root `cnf.exe`).
+pub fn cnf_exe_path(dir: &Path) -> Option<PathBuf> {
+    let in_bin = dir.join("bin").join("cnf.exe");
+    if in_bin.is_file() {
+        return Some(in_bin);
+    }
+    let at_root = dir.join("cnf.exe");
+    if at_root.is_file() {
+        return Some(at_root);
+    }
+    None
+}
+
+/// Returns `%LOCALAPPDATA%\cnf`, where CNF v2 stores `game.txt`, `settings.ini`, `texture_cache`, and `zlib_cache`.
+pub fn cnf_local_appdata_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|l| PathBuf::from(l).join("cnf"))
+}
+
+/// Normalizes a CNF v2 install folder (`bin\cnf.exe` or root `cnf.exe`, including extracted `cnf-<hash>\` wrappers).
+pub fn normalize_cnf_dir(raw: &Path) -> Option<PathBuf> {
+    let p = clean_dir_input(raw)?;
+    if p.file_name()
+        .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"))
+        && let Some(parent) = p.parent()
+        && parent.join("bin").join("cnf.exe").is_file()
+    {
+        return Some(parent.to_path_buf());
+    }
+    if injector::is_cnf_root(&p) {
+        return Some(p);
+    }
+    if let Some(parent) = p.parent() {
+        if injector::is_cnf_root(parent) {
+            return Some(parent.to_path_buf());
+        }
+        if let Some(grandparent) = parent.parent()
+            && injector::is_cnf_root(grandparent)
+        {
+            return Some(grandparent.to_path_buf());
+        }
+    }
+    for sub in ["cnf", "CNF", "cnf-v2", "CNF-v2"] {
+        let c = p.join(sub);
+        if injector::is_cnf_root(&c) {
+            return Some(c);
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        for entry in rd.flatten().take(48) {
+            let child = entry.path();
+            if child.is_dir()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("cnf")
+                && injector::is_cnf_root(&child)
+            {
+                return Some(child);
+            }
+        }
+    }
+    None
+}
+
+/// Auto-detects an installed CNF v2 folder (including commit-named folders like `cnf-ee424ca0e9`).
+pub fn auto_detect_cnf_dir() -> Option<PathBuf> {
+    if let Some(found) = auto_detect_named_port(
+        &["CNF", "cnf-v2", "cnf"],
+        &["cnf", "cnf-v2"],
+        normalize_cnf_dir,
+    ) {
+        return Some(found);
+    }
+    let mut bases = vec![
+        PathBuf::from(r"D:\GTA VI v1.0.2.1"),
+        PathBuf::from(r"D:\GTA VI"),
+    ];
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let up = PathBuf::from(profile);
+        bases.push(up.join("Desktop"));
+        bases.push(up.join("Downloads"));
+    }
+    for base in bases {
+        let Ok(rd) = std::fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in rd.flatten().take(48) {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if low.starts_with("cnf")
+                && let Some(found) = normalize_cnf_dir(&p)
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+pub fn is_cnf_running() -> bool {
+    find_running_process(&["cnf.exe", "game_scarlett_master.exe"]).is_some()
+}
+
+pub fn is_m0_installed_cnf(dir: &Path) -> bool {
+    is_m0_proxy_dll(&dir.join("bin").join("dxgi.dll"))
+        || is_m0_proxy_dll(&dir.join("dxgi.dll"))
+        || dir.join("mods").join("M0ModMenu.dll").is_file()
+}
+
+/// Ensures `%LOCALAPPDATA%\cnf\game.txt` points to an existing `game_scarlett_master.exe`.
+/// Returns `Ok(Some(exe_path))` when already valid or auto-linked, `Ok(None)` if not found.
+pub fn ensure_cnf_game_txt(
+    cnf_dir: &Path,
+    fallback_game_dirs: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    let Some(data_dir) = cnf_local_appdata_dir() else {
+        return Ok(None);
+    };
+    let game_txt = data_dir.join("game.txt");
+    if let Ok(existing) = std::fs::read_to_string(&game_txt) {
+        let trimmed = existing.trim().trim_matches('"');
+        if !trimmed.is_empty() {
+            let ep = PathBuf::from(trimmed);
+            if ep.is_file() {
+                return Ok(Some(ep));
+            }
+        }
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = cnf_dir.parent() {
+        cands.push(parent.join("game_scarlett_master.exe"));
+    }
+    for d in fallback_game_dirs {
+        cands.push(d.join("game_scarlett_master.exe"));
+        if let Some(parent) = d.parent() {
+            cands.push(parent.join("game_scarlett_master.exe"));
+        }
+    }
+    cands.push(PathBuf::from(r"D:\GTA VI v1.0.2.1\game_scarlett_master.exe"));
+    cands.push(PathBuf::from(r"D:\GTA VI\game_scarlett_master.exe"));
+    if let Some(found) = cands.into_iter().find(|p| p.is_file()) {
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| format!("Failed creating {}: {e}", data_dir.display()))?;
+        let text = format!("{}\n", found.display());
+        m0_mod_menu::config::atomic_write_text(&game_txt, &text)
+            .map_err(|e| format!("Failed writing {}: {e}", game_txt.display()))?;
+        return Ok(Some(found));
+    }
+    Ok(None)
+}
+
+/// Installs M0 Mod Menu as a safe `dxgi.dll` proxy beside `cnf.exe` (chaining any existing
+/// third-party `dxgi.dll` -> `dxgi_chain.dll`) without touching signed `sl.*.dll` or `options.ini`.
+pub fn install_m0_cnf(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+) -> Result<Vec<String>, String> {
+    let cnf_dir = normalize_cnf_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Could not find bin\\cnf.exe or cnf.exe inside:\r\n{}",
+            raw_path.display()
+        )
+    })?;
+    if is_cnf_running() {
+        return Err("CNF / game_scarlett_master.exe is running! Close the game first.".into());
+    }
+    let exe_path = cnf_exe_path(&cnf_dir)
+        .ok_or_else(|| format!("Missing cnf.exe inside {}", cnf_dir.display()))?;
+    let exe_dir = exe_path.parent().unwrap_or(&cnf_dir).to_path_buf();
+    let m0_dir = cnf_dir.join("M0ModMenu");
+    let trainer_dir = m0_dir.join("trainer");
+
+    let dxgi_bytes = verify_payload(PAYLOAD_DXGI, meta::DXGI_RAW_LEN, "dxgi.dll")?;
+    let rvas_bytes = verify_payload(PAYLOAD_RVAS, meta::RVAS_RAW_LEN, "rvas.json")?;
+    let names_bytes = verify_payload(PAYLOAD_NAMES, meta::NAMES_RAW_LEN, "names.json")?;
+
+    std::fs::create_dir_all(&trainer_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", trainer_dir.display()))?;
+
+    let mut log = Vec::new();
+    let dst_dll = exe_dir.join("dxgi.dll");
+    let chain_dll = exe_dir.join("dxgi_chain.dll");
+    if dst_dll.is_file() && !is_m0_proxy_dll(&dst_dll) {
+        if chain_dll.is_file() {
+            let _ = remove_or_retire_locked_file(&chain_dll, "old dxgi_chain.dll");
+        }
+        std::fs::rename(&dst_dll, &chain_dll)
+            .map_err(|e| format!("Failed chaining existing dxgi.dll -> dxgi_chain.dll: {e}"))?;
+        log.push("Chained existing third-party dxgi.dll -> dxgi_chain.dll.".into());
+    }
+    write_file_replacing_locked(&dst_dll, &dxgi_bytes, "dxgi.dll")
+        .map_err(|e| format!("{e} (close CNF before installing)"))?;
+    write_file_replacing_locked(&trainer_dir.join("rvas.json"), &rvas_bytes, "rvas.json")?;
+    write_file_replacing_locked(&trainer_dir.join("names.json"), &names_bytes, "names.json")?;
+
+    hk.mod_menu_only = true;
+    let mut cfg = if m0_dir.join("M0Config.ini").is_file() {
+        BoostConfig::load(&m0_dir, hw)
+    } else {
+        BoostConfig::for_hardware(hw)
+    };
+    cfg.open_vk = hk.open_vk;
+    cfg.trainer_vk = hk.trainer_vk;
+    cfg.waypoint_vk = hk.waypoint_vk;
+    cfg.open_pad = hk.open_pad;
+    cfg.trainer_pad = hk.trainer_pad;
+    cfg.waypoint_pad = hk.waypoint_pad;
+    cfg.auto_check_updates = hk.auto_check_updates;
+    cfg.auto_install_updates = hk.auto_install_updates;
+    cfg.mod_menu_only = true;
+    cfg.disable_eco_qos = true;
+    cfg.high_res_timer_1ms = true;
+    cfg.keep_awake = true;
+    cfg.language = hk.language;
+    cfg.sanitize_guardrails();
+    let saved_cfg = cfg
+        .save(&m0_dir)
+        .map_err(|e| format!("Failed saving M0Config.ini: {e}"))?;
+
+    log.push(format!("Installed CNF v2 M0 DXGI proxy -> {}", dst_dll.display()));
+    log.push(format!("Deployed trainer RVAs & names -> {}", trainer_dir.display()));
+    log.push(format!(
+        "Saved CNF config (Picture Studio + F4 Trainer + OS Governor, zero LARP_* leakage) -> {}",
+        saved_cfg.display()
+    ));
+    if let Ok(Some(game_exe)) = ensure_cnf_game_txt(&cnf_dir, &[]) {
+        log.push(format!("CNF game.txt linked -> {}", game_exe.display()));
+    }
+    log.push("Signed Streamline DLLs (sl.*.dll) & CNF caches left untouched.".into());
+    Ok(log)
+}
+
+pub fn uninstall_m0_cnf(raw_path: &Path, purge_config: bool) -> Result<Vec<String>, String> {
+    let cnf_dir = normalize_cnf_dir(raw_path)
+        .ok_or_else(|| format!("Invalid CNF folder: {}", raw_path.display()))?;
+    if is_cnf_running() {
+        return Err("CNF / game_scarlett_master.exe is running! Close the game first.".into());
+    }
+    let exe_dir = cnf_exe_path(&cnf_dir)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| cnf_dir.clone());
+    let mut log = uninstall_m0_common(&cnf_dir, &exe_dir, true, purge_config)?;
+    if let Some(last) = log.last_mut() {
+        *last = "CNF v2 M0 uninstall complete (%LOCALAPPDATA%\\cnf caches & signed Streamline DLLs untouched).".into();
+    }
+    Ok(log)
+}
+
+pub fn apply_preset_to_cnf(
+    raw_path: &Path,
+    hw: &HardwareProfile,
+    mut hk: HotkeySettings,
+    preset: PresetChoice,
+) -> Result<Vec<String>, String> {
+    let cnf_dir = normalize_cnf_dir(raw_path)
+        .ok_or_else(|| format!("Invalid CNF folder: {}", raw_path.display()))?;
+    let m0_dir = cnf_dir.join("M0ModMenu");
+    std::fs::create_dir_all(&m0_dir)
+        .map_err(|e| format!("Failed creating {}: {e}", m0_dir.display()))?;
+    let mut cfg = if m0_dir.join("M0Config.ini").is_file() {
+        BoostConfig::load(&m0_dir, hw)
+    } else {
+        BoostConfig::for_hardware(hw)
+    };
+    hk.mod_menu_only = true;
+    cfg.mod_menu_only = true;
+    cfg.language = hk.language;
+    cfg.disable_eco_qos = true;
+    cfg.high_res_timer_1ms = true;
+    cfg.keep_awake = true;
+    if preset == PresetChoice::StockClean {
+        cfg.apply_preset(SmartPreset::StockClean, hw);
+        cfg.mod_menu_only = true;
+    } else if preset != PresetChoice::KeepCurrent {
+        let sp = match preset {
+            PresetChoice::MaxFpsSeriesS | PresetChoice::LowVramSafe => SmartPreset::MaxFpsSeriesS,
+            PresetChoice::SeriesXBalanced => SmartPreset::SeriesXBalanced,
+            PresetChoice::SmartBalanced => SmartPreset::SmartBalanced,
+            PresetChoice::Ps5ProQuality => SmartPreset::Ps5ProQuality,
+            _ => SmartPreset::MaxVisualsRt,
+        };
+        cfg.apply_preset(sp, hw);
+        cfg.mod_menu_only = true;
+    }
+    cfg.sanitize_guardrails();
+    cfg.save(&m0_dir)
+        .map_err(|e| format!("Failed saving M0Config.ini: {e}"))?;
+    Ok(vec![format!(
+        "Saved CNF v2 preset {:?} (OS Governor + Picture Studio, zero options.ini/LARP_* writes) -> {}",
+        preset,
+        m0_dir.join("M0Config.ini").display()
+    )])
+}
+
+#[cfg(windows)]
+pub fn launch_cnf_game(raw_path: &Path, safe_launch: bool) -> Result<String, String> {
+    let cnf_dir = normalize_cnf_dir(raw_path).ok_or_else(|| {
+        format!(
+            "Select a valid CNF v2 folder first (expected bin\\cnf.exe or cnf.exe in {}).",
+            raw_path.display()
+        )
+    })?;
+    if is_cnf_running() {
+        return Err("CNF / game_scarlett_master.exe is already running!".into());
+    }
+    let game_exe = ensure_cnf_game_txt(&cnf_dir, &[])?;
+    let exe_path = cnf_exe_path(&cnf_dir)
+        .ok_or_else(|| format!("Missing cnf.exe inside {}", cnf_dir.display()))?;
+    let exe_dir = exe_path.parent().unwrap_or(&cnf_dir);
+    remove_zone_identifier(&exe_path);
+    remove_zone_identifier(&exe_dir.join("dxgi.dll"));
+    if let Ok(rd) = std::fs::read_dir(exe_dir) {
+        for entry in rd.flatten().take(96) {
+            let n = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.starts_with("sl.") && n.ends_with(".dll") {
+                remove_zone_identifier(&entry.path());
+            }
+        }
+    }
+    let launch_cmd = cnf_dir.join("launch.cmd");
+    if (safe_launch || game_exe.is_none()) && launch_cmd.is_file() {
+        remove_zone_identifier(&launch_cmd);
+        use std::os::windows::process::CommandExt;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let mut cmd = std::process::Command::new("cmd.exe");
+        cmd.args(["/c", &launch_cmd.display().to_string()])
+            .current_dir(&cnf_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
+        scrub_larp_env(&mut cmd);
+        cmd.env("CNF_LOG_DIR", cnf_dir.join("logs"))
+            .env_remove("CNF_NO_TEXTURE_CACHE")
+            .env_remove("CNF_NO_ZLIB_CACHE");
+        cmd.spawn()
+            .map_err(|e| format!("Failed launching {}: {e}", launch_cmd.display()))?;
+        return Ok("Launched CNF v2 via launch.cmd (texture & zlib caches enabled)!".into());
+    }
+    let game_exe = game_exe.ok_or_else(|| {
+        "CNF game.txt is not configured and game_scarlett_master.exe was not found. Click LINK GAME or run configure.cmd first.".to_owned()
+    })?;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    let mut cmd = std::process::Command::new(&exe_path);
+    cmd.arg(&game_exe)
+        .current_dir(&cnf_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(ABOVE_NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP);
+    scrub_larp_env(&mut cmd);
+    cmd.env("CNF_LOG_DIR", cnf_dir.join("logs"))
+        .env_remove("CNF_NO_TEXTURE_CACHE")
+        .env_remove("CNF_NO_ZLIB_CACHE");
+    cmd.spawn()
+        .map_err(|e| format!("Failed launching {}: {e}", exe_path.display()))?;
+    Ok(format!(
+        "Launched CNF v2 Direct Play ({} -> {}) with Above-Normal priority & caches ON!",
+        exe_path.display(),
+        game_exe.display()
+    ))
+}
+
+#[cfg(not(windows))]
+pub fn launch_cnf_game(_raw_path: &Path, _safe_launch: bool) -> Result<String, String> {
+    Err("Direct CNF launch is supported on Windows only.".into())
 }
 
 fn find_tequila_game_dir(teq_dir: &Path, cfg_txt: &str) -> Option<PathBuf> {
@@ -13146,6 +13900,143 @@ mod tests {
         std::fs::write(leila.join("Leila.V2.3.exe"), b"MZ").unwrap();
         std::fs::write(leila.join("Leila.V2.5.1.exe"), b"MZ").unwrap();
         assert_eq!(find_leila_exe(&leila), Some(leila.join("Leila.V2.5.1.exe")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lmb_moonshot_v09_fresh_install_preset_nvprofile_and_uninstall_without_bin_larp_exe() {
+        let tmp = std::env::temp_dir().join(format!("m0_lmb_moonshot_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lmb = tmp.join("LarpMoreBetter");
+        std::fs::create_dir_all(lmb.join("tools")).unwrap();
+        std::fs::write(lmb.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(
+            lmb.join("release-manifest.json"),
+            r#"{"package_format":"moonshot-v1","version":"0.9.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(lmb.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+
+        // Normalize accepts root, tools\, and parent dir containing LarpMoreBetter.
+        assert_eq!(normalize_lmb_dir(&lmb), Some(lmb.clone()));
+        assert_eq!(normalize_lmb_dir(&lmb.join("tools")), Some(lmb.clone()));
+        assert_eq!(normalize_lmb_dir(&tmp), Some(lmb.clone()));
+
+        assert!(is_lmb_moonshot(&lmb));
+        assert!(!lmb_supports_legacy_nvprofile(&lmb));
+        assert_eq!(probe_lmb_nvprofile_status(&lmb), None);
+
+        let hw = HardwareProfile::detect_basic();
+        let nv_msg = run_lmb_nv_profile_fix(&lmb, &hw).expect("moonshot nvprofile ok");
+        assert!(nv_msg.contains("Moonshot"), "{nv_msg}");
+
+        // Fresh install without bin\larp.exe or lmb.toml.
+        let hk = HotkeySettings::default();
+        install_m0_lmb(&lmb, &hw, hk, PresetChoice::KeepCurrent).expect("moonshot install ok");
+        assert!(lmb.join("mods").join("M0ModMenu.dll").is_file());
+        assert!(lmb.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        assert!(lmb.join("M0ModMenu").join("trainer").join("names.json").is_file());
+        assert!(!lmb.join("options.ini").exists());
+        assert!(!lmb.join("bin").join("dxgi.dll").exists());
+        assert!(!lmb.join("lmb.toml").exists());
+        let cfg = BoostConfig::load(&lmb.join("M0ModMenu"), &hw);
+        assert!(cfg.mod_menu_only);
+
+        // Applying a preset writes lmb.toml without injecting stale cache-v08 on Moonshot.
+        apply_preset_to_lmb(&lmb, &hw, hk, PresetChoice::Ps5ProQuality).expect("preset ok");
+        let toml_txt = std::fs::read_to_string(lmb.join("lmb.toml")).unwrap();
+        assert!(toml_txt.contains("profile = \"ps5_pro\""), "{toml_txt}");
+        assert!(!toml_txt.contains("cache-v08"), "{toml_txt}");
+
+        // Cache dir resolution prefers cache-v10 > cache-v09 > cache-v08, and packs on Moonshot.
+        std::fs::create_dir_all(lmb.join("packs")).unwrap();
+        assert_eq!(resolve_lmb_cache_dir(&lmb, ""), lmb.join("packs"));
+        std::fs::create_dir_all(lmb.join("cache-v08")).unwrap();
+        std::fs::create_dir_all(lmb.join("cache-v09")).unwrap();
+        std::fs::create_dir_all(lmb.join("cache-v10")).unwrap();
+        assert_eq!(resolve_lmb_cache_dir(&lmb, ""), lmb.join("cache-v10"));
+
+        // Clean uninstall removes mods\M0ModMenu.dll.
+        uninstall_m0_lmb(&lmb, true).expect("moonshot uninstall ok");
+        assert!(!lmb.join("mods").join("M0ModMenu.dll").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lmb_upgraded_v08_to_v09_hybrid_treats_as_moonshot_and_prefers_root_larp_exe() {
+        let tmp = std::env::temp_dir().join(format!("m0_lmb_hybrid_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("tools")).unwrap();
+        std::fs::write(tmp.join("bin").join("larp.exe"), b"MZold").unwrap();
+        std::fs::write(tmp.join("tools").join("larp_runtime.dll"), b"MZnew").unwrap();
+        std::fs::write(tmp.join("larp.exe"), b"MZroot").unwrap();
+
+        assert!(is_lmb_moonshot(&tmp));
+        assert!(!lmb_supports_legacy_nvprofile(&tmp));
+        assert_eq!(lmb_choose_exe(&tmp), tmp.join("larp.exe"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lmb_normalize_handles_hyphenated_and_nested_zip_wrapper_dirs() {
+        let tmp = std::env::temp_dir().join(format!("m0_lmb_nested_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let direct_hyphen = tmp.join("larp-more-better");
+        std::fs::create_dir_all(direct_hyphen.join("tools")).unwrap();
+        std::fs::write(direct_hyphen.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(direct_hyphen.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+        assert_eq!(normalize_lmb_dir(&direct_hyphen), Some(direct_hyphen.clone()));
+        assert_eq!(normalize_lmb_dir(&tmp), Some(direct_hyphen));
+
+        let wrapper = tmp.join("wrapper");
+        let nested = wrapper.join("LarpMoreBetter-v0.9.1");
+        std::fs::create_dir_all(nested.join("tools")).unwrap();
+        std::fs::write(nested.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(nested.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+        assert_eq!(normalize_lmb_dir(&wrapper), Some(nested));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cnf_v2_detect_install_game_txt_and_uninstall_roundtrip() {
+        let tmp = std::env::temp_dir().join(format!("m0_cnf_ops_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let wrapper = tmp.join("downloads");
+        let cnf = wrapper.join("cnf-ee424ca0e9");
+        std::fs::create_dir_all(cnf.join("bin")).unwrap();
+        std::fs::write(cnf.join("bin").join("cnf.exe"), b"MZcnf").unwrap();
+        std::fs::write(cnf.join("bin").join("sl.interposer.dll"), b"MZsigned").unwrap();
+        assert_eq!(normalize_cnf_dir(&cnf), Some(cnf.clone()));
+        assert_eq!(normalize_cnf_dir(&cnf.join("bin")), Some(cnf.clone()));
+        assert_eq!(normalize_cnf_dir(&wrapper), Some(cnf.clone()));
+        assert_eq!(classify_port_exe("cnf.exe"), Some("CNF"));
+
+        let hw = HardwareProfile::detect_basic();
+        let hk = HotkeySettings::default();
+        install_m0_cnf(&cnf, &hw, hk).expect("install_m0_cnf ok");
+        assert!(cnf.join("bin").join("dxgi.dll").is_file());
+        assert!(cnf.join("M0ModMenu").join("trainer").join("rvas.json").is_file());
+        assert!(!cnf.join("options.ini").exists());
+        assert_eq!(
+            std::fs::read(cnf.join("bin").join("sl.interposer.dll")).unwrap(),
+            b"MZsigned"
+        );
+        let cfg = BoostConfig::load(&cnf.join("M0ModMenu"), &hw);
+        assert!(cfg.mod_menu_only);
+        assert!(cfg.disable_eco_qos && cfg.high_res_timer_1ms && cfg.keep_awake);
+
+        uninstall_m0_cnf(&cnf, true).expect("uninstall_m0_cnf ok");
+        assert!(!cnf.join("bin").join("dxgi.dll").exists());
+        assert_eq!(
+            std::fs::read(cnf.join("bin").join("sl.interposer.dll")).unwrap(),
+            b"MZsigned"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -131,7 +131,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         st.uni_paths.tequila = Some(PathBuf::from(r"D:\GTA VI\Tequila"));
         st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
         st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
-        st.uni_installed = [true, true, false, false, true, false, false, false];
+        st.uni_installed = [true, true, false, false, true, false, false, false, false];
         st.uni_features = universal_ops::inspect_features_hub(
             RuntimeTarget::Larp,
             st.uni_paths.larp.as_deref(),
@@ -173,6 +173,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
             ("universal_03_tuning.png", UniversalTab::Tuning),
             ("universal_04_keybinds.png", UniversalTab::Keybinds),
             ("universal_05_settings.png", UniversalTab::Settings),
+            ("universal_06_saves.png", UniversalTab::Saves),
         ] {
             st.uni_tab = tab;
             st.uni_scroll_y = 0;
@@ -192,7 +193,7 @@ fn export_gui_snapshots(out_dir: &Path, edition: ui_state::AppEdition) -> Result
         bogdy_st.uni_paths.vodka = Some(PathBuf::from(r"D:\GTA VI\Vodka"));
         bogdy_st.uni_paths.bogdy = Some(PathBuf::from(r"D:\GTA VI\VIctoryBogdy\v3.1.1"));
         bogdy_st.uni_paths.lmb = Some(PathBuf::from(r"D:\GTA VI\LarpMoreBetter"));
-        bogdy_st.uni_installed = [true, true, true, false, false, false, false, false];
+        bogdy_st.uni_installed = [true, true, true, false, false, false, false, false, false];
         if let Some(idx) = RuntimeTarget::Bogdy.port_index() {
             bogdy_st.port_updates[idx] = universal_ops::PortUpdateState::UpdateAvailable {
                 local: Some("v3.1.1".into()),
@@ -1437,6 +1438,7 @@ fn normalize_port_dir_for_runtime(rt: universal_ops::RuntimeTarget, raw: &Path) 
         universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(raw),
         universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(raw),
         universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(raw),
+        universal_ops::RuntimeTarget::Cnf => ops::normalize_cnf_dir(raw),
         universal_ops::RuntimeTarget::TrainerOnly => Some(raw.to_path_buf()),
     }
     .unwrap_or_else(|| raw.to_path_buf())
@@ -1478,7 +1480,14 @@ fn ensure_active_port_m0_installed_for_play(
     }
     let hw = st.hw.clone();
     let mut hk = st.current_hotkeys();
-    if rt != universal_ops::RuntimeTarget::Lmb {
+    if matches!(
+        rt,
+        universal_ops::RuntimeTarget::Lmb
+            | universal_ops::RuntimeTarget::Cnf
+            | universal_ops::RuntimeTarget::Leila
+    ) {
+        hk.mod_menu_only = true;
+    } else {
         hk.mod_menu_only = false;
     }
     let stock_clean = st.uni_stock_zero_intervention
@@ -1499,6 +1508,7 @@ fn ensure_active_port_m0_installed_for_play(
         universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(dir, &hw, hk),
         universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(dir, &hw, hk),
         universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(dir, &hw, hk),
+        universal_ops::RuntimeTarget::Cnf => ops::install_m0_cnf(dir, &hw, hk),
         universal_ops::RuntimeTarget::TrainerOnly => return Ok(false),
     };
     match res {
@@ -3175,14 +3185,28 @@ mod win_gui {
 
         // Ensure M0's booster is enabled on full ports when syncing graphics/presets (never leak
         // TrainerOnly's mod_menu_only=1 into Larp / VODKA / Bogdy!).
-        if rt != RuntimeTarget::Lmb {
+        if matches!(
+        rt,
+        universal_ops::RuntimeTarget::Lmb
+            | universal_ops::RuntimeTarget::Cnf
+            | universal_ops::RuntimeTarget::Leila
+    ) {
+            st.uni_cfg.mod_menu_only = true;
+        } else {
             st.uni_cfg.mod_menu_only = false;
             st.mod_menu_only = false;
         }
 
         let hw = st.hw.clone();
         let mut hk = st.current_hotkeys();
-        if rt != RuntimeTarget::Lmb {
+        if matches!(
+        rt,
+        universal_ops::RuntimeTarget::Lmb
+            | universal_ops::RuntimeTarget::Cnf
+            | universal_ops::RuntimeTarget::Leila
+    ) {
+            hk.mod_menu_only = true;
+        } else {
             hk.mod_menu_only = false;
         }
         let choice = preset.to_preset_choice();
@@ -3190,9 +3214,6 @@ mod win_gui {
 
         // Persist the in-memory st.uni_cfg BEFORE calling ops::apply_preset_to_* so port sync
         // never reads stale disk values (e.g. after UniDockTarget or Custom tuning changes).
-        if rt == RuntimeTarget::Lmb {
-            st.uni_cfg.mod_menu_only = true;
-        }
         let _ = universal_ops::save_universal_config(rt, Some(&dir), &st.uni_cfg);
 
         // 1. Run port-native preset/file sync (options.ini, launcher-config.json, ENV_AMD.ps1,
@@ -3202,6 +3223,7 @@ mod win_gui {
             RuntimeTarget::Vodka => ops::apply_preset_to_vodka(&dir, &hw, hk, choice),
             RuntimeTarget::Bogdy => ops::apply_preset_to_bogdy(&dir, &hw, hk, choice),
             RuntimeTarget::Lmb => ops::apply_preset_to_lmb(&dir, &hw, hk, choice),
+            RuntimeTarget::Cnf => ops::apply_preset_to_cnf(&dir, &hw, hk, choice),
             RuntimeTarget::Tequila => ops::apply_preset_to_tequila(&dir, &hw, hk, choice),
             RuntimeTarget::Suspect | RuntimeTarget::Mandy | RuntimeTarget::Leila | RuntimeTarget::TrainerOnly => {
                 Ok(Vec::new())
@@ -4662,7 +4684,7 @@ mod win_gui {
                 request_repaint(hwnd);
             }
             HitId::BtnLmbNvProfile => {
-                let res = with_app(|ctx| {
+                let (legacy_nv, res) = with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     let p = if st.is_universal() {
                         st.uni_paths
@@ -4673,18 +4695,35 @@ mod win_gui {
                     } else {
                         PathBuf::from(st.larp_path_text.trim())
                     };
-                    if st.is_universal() && !st.is_elevated {
+                    let legacy_nv = ops::lmb_supports_legacy_nvprofile(&p);
+                    if legacy_nv && st.is_universal() && !st.is_elevated {
                         st.admin_banner_reason = Some(
                             "Administrator rights required for LMB NVIDIA Driver Shader Heap (nvprofile) fix."
                                 .into(),
                         );
                     }
-                    ops::run_lmb_nv_profile_fix(&p, &st.hw)
-                });
+                    (legacy_nv, ops::run_lmb_nv_profile_fix(&p, &st.hw))
+                })
+                .unwrap_or((false, Err("UI context unavailable.".into())));
                 with_app(|ctx| {
                     let mut st = ctx.ui.borrow_mut();
                     match res {
-                        Some(Ok(msg)) => {
+                        Ok(msg) if !legacy_nv => {
+                            if st
+                                .admin_banner_reason
+                                .as_deref()
+                                .is_some_and(|r| r.contains("nvprofile"))
+                            {
+                                st.admin_banner_reason = None;
+                            }
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((
+                                format!("✓ {msg}"),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Ok(msg) => {
                             st.push_log(LogSeverity::Info, msg.clone());
                             st.status_banner = Some((
                                 "Accept UAC to apply LMB NVIDIA Shader Heap fix...".into(),
@@ -4692,8 +4731,8 @@ mod win_gui {
                                 Instant::now() + Duration::from_secs(7),
                             ));
                         }
-                        Some(Err(err)) => {
-                            if st.is_universal() && !st.is_elevated {
+                        Err(err) => {
+                            if legacy_nv && st.is_universal() && !st.is_elevated {
                                 st.admin_banner_reason = Some(
                                     "Administrator rights required for LMB NVIDIA Driver Shader Heap (nvprofile) fix."
                                         .into(),
@@ -4703,7 +4742,6 @@ mod win_gui {
                             st.status_banner =
                                 Some((format!("⚠ {err}"), false, Instant::now() + Duration::from_secs(6)));
                         }
-                        None => {}
                     }
                 });
                 request_repaint(hwnd);
@@ -5373,6 +5411,9 @@ mod win_gui {
                                     universal_ops::RuntimeTarget::Leila => {
                                         ops::uninstall_m0_leila(&dir, purge)
                                     }
+                                    universal_ops::RuntimeTarget::Cnf => {
+                                        ops::uninstall_m0_cnf(&dir, purge)
+                                    }
                                     universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
                                 },
                                 None => Err(format!(
@@ -5732,6 +5773,9 @@ mod win_gui {
                     {
                         st.refresh_standalone_procs();
                     }
+                    if tab == UniversalTab::Saves {
+                        st.refresh_save_manager_snapshot();
+                    }
                 });
                 request_repaint(hwnd);
             }
@@ -5871,6 +5915,108 @@ mod win_gui {
                 });
                 request_repaint(hwnd);
             }
+            HitId::UniToggleBuildDlss5 => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let rt = st.uni_runtime;
+                    let hw = st.hw.clone();
+                    let dlss_st = universal_ops::build_dlss5_status(
+                        rt,
+                        &st.uni_cfg,
+                        &hw,
+                        st.bogdy_amd_only_engine,
+                    );
+                    match dlss_st {
+                        universal_ops::BuildDlss5Status::NonNvidiaGpu => {
+                            st.push_log(
+                                LogSeverity::Info,
+                                "DLSS 5 is NVIDIA RTX only — AMD/Intel uses FSR 4 / XeSS.",
+                            );
+                        }
+                        universal_ops::BuildDlss5Status::UnsupportedBuild => {
+                            let msg = format!(
+                                "DLSS 5 neural_rendering is not used on {} (uses native Streamline DLSS or F4-only mode).",
+                                rt.short_label()
+                            );
+                            st.push_log(LogSeverity::Info, msg.clone());
+                            st.status_banner = Some((msg, true, Instant::now() + Duration::from_secs(5)));
+                        }
+                        universal_ops::BuildDlss5Status::Enabled => {
+                            st.uni_cfg.dlss5_enabled = false;
+                            st.uni_cfg.dlss5_fg_mult = 0;
+                            st.uni_cfg.dlss5_neural_opt_out = true;
+                            let preset = st.uni_preset;
+                            let _ = sync_active_universal_port_files(&mut st, preset);
+                            let msg = format!(
+                                "✓ DLSS 5 turned OFF for {} ({} preset kept active!).",
+                                rt.short_label(),
+                                preset.name()
+                            );
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((msg, true, Instant::now() + Duration::from_secs(5)));
+                        }
+                        universal_ops::BuildDlss5Status::Disabled => {
+                            st.uni_cfg.dlss5_enabled = true;
+                            st.uni_cfg.dlss5_neural_opt_out = false;
+                            let preset = st.uni_preset;
+                            let _ = sync_active_universal_port_files(&mut st, preset);
+                            let msg = format!(
+                                "✓ DLSS 5 turned ON for {} ({} preset).",
+                                rt.short_label(),
+                                preset.name()
+                            );
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((msg, true, Instant::now() + Duration::from_secs(5)));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnCnfOpenData => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    if let Some(d) = ops::cnf_local_appdata_dir() {
+                        let _ = std::fs::create_dir_all(&d);
+                        let _ = ops::open_folder_in_explorer(&d);
+                        st.push_log(LogSeverity::Info, format!("Opened CNF data folder: {}", d.display()));
+                    } else {
+                        st.push_log(LogSeverity::Warn, "Could not resolve %LOCALAPPDATA%\\cnf.");
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::BtnCnfAutoLinkGame => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let Some(cnf_dir) = st.uni_paths.cnf.clone() else {
+                        st.push_log(LogSeverity::Warn, "Select a CNF v2 folder first.");
+                        return;
+                    };
+                    let fallbacks: Vec<PathBuf> = [
+                        st.uni_paths.larp.clone(),
+                        st.uni_paths.vodka.clone(),
+                        st.uni_paths.tequila.clone(),
+                        st.uni_paths.lmb.clone(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                    match ops::ensure_cnf_game_txt(&cnf_dir, &fallbacks) {
+                        Ok(Some(exe)) => {
+                            let msg = format!("✓ Linked CNF game.txt -> {}", exe.display());
+                            st.push_log(LogSeverity::Success, msg.clone());
+                            st.status_banner = Some((msg, true, Instant::now() + Duration::from_secs(6)));
+                        }
+                        Ok(None) => {
+                            st.push_log(LogSeverity::Warn, "Could not find game_scarlett_master.exe automatically — run configure.cmd once.");
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Error, format!("CNF game.txt link failed: {e}"));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
             HitId::UniSettingPrev(id) | HitId::UniSettingNext(id) | HitId::UniSettingToggle(id) => {
                 let delta = match hit {
                     HitId::UniSettingPrev(_) => -1,
@@ -5883,7 +6029,12 @@ mod win_gui {
                     universal_ops::step_setting(id, delta, &mut st.uni_cfg, &hw, &mut cp);
                     st.close_on_play = cp;
                     st.uni_hovered_setting = id;
-                    st.uni_preset = universal_ops::Top5Preset::Custom;
+                    if id == universal_ops::SettingId::Dlss5Neural {
+                        let preset = st.uni_preset;
+                        let _ = sync_active_universal_port_files(&mut st, preset);
+                    } else {
+                        st.uni_preset = universal_ops::Top5Preset::Custom;
+                    }
                     st.uni_stock_zero_intervention = false;
                     if st.selected_preset == ops::PresetChoice::StockClean {
                         st.selected_preset = ops::PresetChoice::KeepCurrent;
@@ -6159,6 +6310,16 @@ mod win_gui {
                     // overwriting it with a preset template. When StockClean is active, sync only
                     // persists M0Config.ini and performs ZERO game/INI/env writes.
                     let _ = sync_active_universal_port_files(&mut st, universal_ops::Top5Preset::Custom);
+                    match crate::save_manager::sync_before_play(rt, &st.uni_paths, &st.save_prefs) {
+                        Ok(lines) => {
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, format!("[Save Sync] {l}"));
+                            }
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("[Save Sync] {e}"));
+                        }
+                    }
                     st.last_game_launch_at = Some(now);
                     Ok::<bool, String>(installed_now)
                 });
@@ -6196,6 +6357,7 @@ mod win_gui {
                     universal_ops::RuntimeTarget::Suspect => ops::launch_suspect_game(&dir, series_s),
                     universal_ops::RuntimeTarget::Mandy => ops::launch_mandy_game(&dir, series_s),
                     universal_ops::RuntimeTarget::Leila => ops::launch_leila_game(&dir, series_s),
+                    universal_ops::RuntimeTarget::Cnf => ops::launch_cnf_game(&dir, false),
                     universal_ops::RuntimeTarget::TrainerOnly => Ok("Injected".into()),
                 };
                 match res {
@@ -6339,17 +6501,36 @@ mod win_gui {
                         universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(&chosen),
                         universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(&chosen),
                         universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(&chosen),
+                        universal_ops::RuntimeTarget::Cnf => ops::normalize_cnf_dir(&chosen),
                         universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
-                    }
-                    .unwrap_or(chosen);
+                    };
                     with_app(|ctx| {
                         let mut st = ctx.ui.borrow_mut();
-                        st.uni_paths.set(rt, Some(norm.clone()));
-                        st.switch_universal_runtime(rt);
-                        st.push_log(
-                            LogSeverity::Success,
-                            format!("Verified {} folder: {}", rt.short_label(), norm.display()),
-                        );
+                        match norm {
+                            Some(valid) => {
+                                st.uni_paths.set(rt, Some(valid.clone()));
+                                st.switch_universal_runtime(rt);
+                                st.push_log(
+                                    LogSeverity::Success,
+                                    format!("Verified {} folder: {}", rt.short_label(), valid.display()),
+                                );
+                            }
+                            None => {
+                                let hint = expected_port_files_hint(rt);
+                                let msg = format!(
+                                    "Not a valid {} folder ({}) — expected {}.",
+                                    rt.short_label(),
+                                    chosen.display(),
+                                    hint
+                                );
+                                st.push_log(LogSeverity::Warn, msg.clone());
+                                st.status_banner = Some((
+                                    format!("⚠ {msg}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            }
+                        }
                     });
                     request_repaint(hwnd);
                 }
@@ -6374,35 +6555,78 @@ mod win_gui {
                 })
                 .flatten();
 
+                let normalize_rt = |p: &Path| match rt {
+                    universal_ops::RuntimeTarget::Larp => ops::normalize_larp_dir(p),
+                    universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(p),
+                    universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(p),
+                    universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(p),
+                    universal_ops::RuntimeTarget::Tequila => ops::normalize_tequila_dir(p),
+                    universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(p),
+                    universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(p),
+                    universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(p),
+                    universal_ops::RuntimeTarget::Cnf => ops::normalize_cnf_dir(p),
+                    universal_ops::RuntimeTarget::TrainerOnly => Some(p.to_path_buf()),
+                };
+
                 let dir = match existing_dir {
-                    Some(d) => d,
+                    Some(d) => match normalize_rt(&d) {
+                        Some(valid) => valid,
+                        None => {
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                let hint = expected_port_files_hint(rt);
+                                let msg = format!(
+                                    "Saved {} folder is invalid ({}) — expected {}. Please click Browse to re-select.",
+                                    rt.short_label(),
+                                    d.display(),
+                                    hint
+                                );
+                                st.push_log(LogSeverity::Warn, msg.clone());
+                                st.status_banner = Some((
+                                    format!("⚠ {msg}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            });
+                            request_repaint(hwnd);
+                            return;
+                        }
+                    },
                     None => {
                         let title = format!("Select {} GTA VI Folder to Install M0", rt.full_label(false));
                         let Some(chosen) = pick_folder_dialog(hwnd, &title) else {
                             return;
                         };
-                        let norm = match rt {
-                            universal_ops::RuntimeTarget::Larp => ops::normalize_larp_dir(&chosen),
-                            universal_ops::RuntimeTarget::Vodka => ops::normalize_vodka_dir(&chosen),
-                            universal_ops::RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(&chosen),
-                            universal_ops::RuntimeTarget::Lmb => ops::normalize_lmb_dir(&chosen),
-                            universal_ops::RuntimeTarget::Tequila => ops::normalize_tequila_dir(&chosen),
-                            universal_ops::RuntimeTarget::Suspect => ops::normalize_suspect_dir(&chosen),
-                            universal_ops::RuntimeTarget::Mandy => ops::normalize_mandy_dir(&chosen),
-                            universal_ops::RuntimeTarget::Leila => ops::normalize_leila_dir(&chosen),
-                            universal_ops::RuntimeTarget::TrainerOnly => Some(chosen.clone()),
-                        }
-                        .unwrap_or(chosen);
+                        let Some(valid) = normalize_rt(&chosen) else {
+                            with_app(|ctx| {
+                                let mut st = ctx.ui.borrow_mut();
+                                let hint = expected_port_files_hint(rt);
+                                let msg = format!(
+                                    "Not a valid {} folder ({}) — expected {}.",
+                                    rt.short_label(),
+                                    chosen.display(),
+                                    hint
+                                );
+                                st.push_log(LogSeverity::Warn, msg.clone());
+                                st.status_banner = Some((
+                                    format!("⚠ {msg}"),
+                                    false,
+                                    Instant::now() + Duration::from_secs(7),
+                                ));
+                            });
+                            request_repaint(hwnd);
+                            return;
+                        };
                         with_app(|ctx| {
                             let mut st = ctx.ui.borrow_mut();
-                            st.uni_paths.set(rt, Some(norm.clone()));
+                            st.uni_paths.set(rt, Some(valid.clone()));
                             st.switch_universal_runtime(rt);
                             st.push_log(
                                 LogSeverity::Info,
-                                format!("Selected {} folder: {}", rt.short_label(), norm.display()),
+                                format!("Selected {} folder: {}", rt.short_label(), valid.display()),
                             );
                         });
-                        norm
+                        valid
                     }
                 };
 
@@ -6446,6 +6670,7 @@ mod win_gui {
                         universal_ops::RuntimeTarget::Suspect => ops::install_m0_suspect(&dir, &hw, hk),
                         universal_ops::RuntimeTarget::Mandy => ops::install_m0_mandy(&dir, &hw, hk),
                         universal_ops::RuntimeTarget::Leila => ops::install_m0_leila(&dir, &hw, hk),
+                        universal_ops::RuntimeTarget::Cnf => ops::install_m0_cnf(&dir, &hw, hk),
                         universal_ops::RuntimeTarget::TrainerOnly => unreachable!(),
                     };
                     let outcome = match res {
@@ -6769,6 +6994,20 @@ mod win_gui {
                         }
                     }
                 }
+                if let Some(ref dir) = paths.cnf {
+                    match ops::install_m0_cnf(dir, &hw, full_port_hk) {
+                        Ok(lines) => {
+                            fixed_ports.push("CNF");
+                            for l in lines {
+                                logs.push((LogSeverity::Success, format!("[CNF] {l}")));
+                            }
+                        }
+                        Err(e) => {
+                            had_err = true;
+                            logs.push((LogSeverity::Error, format!("[CNF] Install failed: {e}")));
+                        }
+                    }
+                }
                 if let Some(ref dir) = paths.lmb {
                     match ops::install_m0_lmb(dir, &hw, hk, preset) {
                         Ok(lines) => {
@@ -7033,6 +7272,296 @@ mod win_gui {
             }
             HitId::UniInstallFeature(id) => {
                 start_feature_install(hwnd, id);
+            }
+            // --- Universal Save Manager Click Handlers ---
+            HitId::UniSaveRefresh => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.refresh_save_manager_snapshot();
+                    let n = st.save_snapshot.vault_slots.len();
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("Refreshed Universal Save Manager — {n} slot(s) in Vault."),
+                    );
+                    st.status_banner = Some((
+                        format!("↻ Scanned saves ({n} slot(s) in Universal Vault)"),
+                        true,
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveOpenVault => {
+                let dir = crate::save_manager::universal_saves_root();
+                let _ = std::fs::create_dir_all(dir.join("vault"));
+                let _ = ops::open_folder_in_explorer(&dir);
+                with_app(|ctx| {
+                    ctx.ui.borrow_mut().push_log(
+                        LogSeverity::Info,
+                        format!("Opened Universal Save Vault: {}", dir.display()),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveToggleMaster => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.save_prefs.universal_sync_enabled = !st.save_prefs.universal_sync_enabled;
+                    let on = st.save_prefs.universal_sync_enabled;
+                    let _ = st.save_prefs.save();
+                    st.push_log(
+                        if on { LogSeverity::Success } else { LogSeverity::Info },
+                        format!(
+                            "Universal Save Sync (Master Permission): {}",
+                            if on { "ENABLED" } else { "OFF" }
+                        ),
+                    );
+                    st.status_banner = Some((
+                        format!(
+                            "Universal Save Sync permission: {}",
+                            if on { "ON" } else { "OFF" }
+                        ),
+                        true,
+                        Instant::now() + Duration::from_secs(4),
+                    ));
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveToggleAutoPlay => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.save_prefs.auto_sync_on_play = !st.save_prefs.auto_sync_on_play;
+                    let on = st.save_prefs.auto_sync_on_play;
+                    let _ = st.save_prefs.save();
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("Auto-Sync Before Play: {}", if on { "ON" } else { "OFF" }),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveToggleBackup => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.save_prefs.auto_backup = !st.save_prefs.auto_backup;
+                    let on = st.save_prefs.auto_backup;
+                    let _ = st.save_prefs.save();
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Auto-Backup Before Overwrite: {}",
+                            if on { "ON" } else { "OFF" }
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveToggleProfile => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    st.save_prefs.include_profile_settings = !st.save_prefs.include_profile_settings;
+                    let on = st.save_prefs.include_profile_settings;
+                    let _ = st.save_prefs.save();
+                    st.refresh_save_manager_snapshot();
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!(
+                            "Include SettingsProfileSettings: {}",
+                            if on { "ON" } else { "OFF" }
+                        ),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveCycleMasterSource => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let paths = st.uni_paths.clone();
+                    st.save_prefs.cycle_master_source(&paths);
+                    let _ = st.save_prefs.save();
+                    let lbl = st
+                        .save_prefs
+                        .master_source
+                        .map_or("Auto (Newest Wins)", |rt| rt.short_label());
+                    st.push_log(LogSeverity::Info, format!("Save Master Source -> {lbl}"));
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveCyclePortPerm(rt) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    let next = st.save_prefs.permission(rt).cycle();
+                    st.save_prefs.set_permission(rt, next);
+                    let _ = st.save_prefs.save();
+                    st.push_log(
+                        LogSeverity::Info,
+                        format!("Save permission for {} -> {}", rt.short_label(), next.short_label()),
+                    );
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSavePullFromPort(rt) => {
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match crate::save_manager::pull_port_to_vault(rt, &st.uni_paths, &st.save_prefs)
+                    {
+                        Ok(lines) => {
+                            let summary = lines.last().cloned().unwrap_or_default();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, format!("[Save Mgr] {l}"));
+                            }
+                            st.refresh_save_manager_snapshot();
+                            st.status_banner = Some((
+                                format!("✓ {summary}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("[Save Mgr] {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSavePushToPort(rt) => {
+                if is_any_game_port_running() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "Close the running GTA VI game before pushing saves.";
+                        st.push_log(LogSeverity::Warn, format!("[Save Mgr] {msg}"));
+                        st.status_banner = Some((
+                            format!("⚠ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match crate::save_manager::push_vault_to_port(rt, &st.uni_paths, &st.save_prefs)
+                    {
+                        Ok(lines) => {
+                            let summary = lines.last().cloned().unwrap_or_default();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, format!("[Save Mgr] {l}"));
+                            }
+                            st.refresh_save_manager_snapshot();
+                            st.status_banner = Some((
+                                format!("✓ {summary}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("[Save Mgr] {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveSyncAll => {
+                if is_any_game_port_running() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "Close the running GTA VI game before syncing saves across builds.";
+                        st.push_log(LogSeverity::Warn, format!("[Save Mgr] {msg}"));
+                        st.status_banner = Some((
+                            format!("⚠ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match crate::save_manager::sync_all_permitted_ports(
+                        &st.uni_paths,
+                        &st.save_prefs,
+                    ) {
+                        Ok(lines) => {
+                            let summary = lines.last().cloned().unwrap_or_default();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, format!("[Save Mgr] {l}"));
+                            }
+                            st.refresh_save_manager_snapshot();
+                            st.status_banner = Some((
+                                format!("✓ {summary}"),
+                                true,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("[Save Mgr] {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(7),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
+            }
+            HitId::UniSaveRestorePort(rt) => {
+                if is_any_game_port_running() {
+                    with_app(|ctx| {
+                        let mut st = ctx.ui.borrow_mut();
+                        let msg = "Close the running GTA VI game before restoring a save backup.";
+                        st.push_log(LogSeverity::Warn, format!("[Save Mgr] {msg}"));
+                        st.status_banner = Some((
+                            format!("⚠ {msg}"),
+                            false,
+                            Instant::now() + Duration::from_secs(6),
+                        ));
+                    });
+                    request_repaint(hwnd);
+                    return;
+                }
+                with_app(|ctx| {
+                    let mut st = ctx.ui.borrow_mut();
+                    match crate::save_manager::restore_latest_port_backup(
+                        rt,
+                        &st.uni_paths,
+                        &st.save_prefs,
+                    ) {
+                        Ok(lines) => {
+                            let summary = lines.last().cloned().unwrap_or_default();
+                            for l in lines {
+                                st.push_log(LogSeverity::Success, format!("[Save Mgr] {l}"));
+                            }
+                            st.refresh_save_manager_snapshot();
+                            st.status_banner = Some((
+                                format!("↺ {summary}"),
+                                true,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                        Err(e) => {
+                            st.push_log(LogSeverity::Warn, format!("[Save Mgr] {e}"));
+                            st.status_banner = Some((
+                                format!("⚠ {e}"),
+                                false,
+                                Instant::now() + Duration::from_secs(6),
+                            ));
+                        }
+                    }
+                });
+                request_repaint(hwnd);
             }
         }
     }
@@ -8878,6 +9407,25 @@ mod win_gui {
     }
 }
 
+fn expected_port_files_hint(rt: universal_ops::RuntimeTarget) -> &'static str {
+    match rt {
+        universal_ops::RuntimeTarget::Larp => "bin\\larp.exe or larp.exe",
+        universal_ops::RuntimeTarget::Vodka => "vodka.exe or vodka-continued.exe",
+        universal_ops::RuntimeTarget::Bogdy => "victory-amd.exe or victory-bogdy.exe",
+        universal_ops::RuntimeTarget::Lmb => {
+            "larp-launcher.exe, tools\\larp_runtime.dll, larp.exe, or bin\\larp.exe"
+        }
+        universal_ops::RuntimeTarget::Tequila => "tequila.exe or native\\tequila-native.exe",
+        universal_ops::RuntimeTarget::Suspect => {
+            "Suspect-Launcher.exe, native\\Suspect-Native-*.exe, or classic\\suspect-classic.exe"
+        }
+        universal_ops::RuntimeTarget::Mandy => "mandy-launcher.exe, leonida.exe, or Mandy.exe",
+        universal_ops::RuntimeTarget::Leila => "leila.exe or Leila.V*.exe",
+        universal_ops::RuntimeTarget::Cnf => "bin\\cnf.exe or cnf.exe",
+        universal_ops::RuntimeTarget::TrainerOnly => "no folder required",
+    }
+}
+
 #[cfg(test)]
 mod app_launch_guard_tests {
     use super::{
@@ -8930,6 +9478,14 @@ mod app_launch_guard_tests {
         ));
         assert!(should_auto_check_port_on_select(
             RuntimeTarget::Larp,
+            &PortUpdateState::Idle
+        ));
+        assert!(should_auto_check_port_on_select(
+            RuntimeTarget::Cnf,
+            &PortUpdateState::Idle
+        ));
+        assert!(should_auto_check_port_on_select(
+            RuntimeTarget::Lmb,
             &PortUpdateState::Idle
         ));
         assert!(!should_auto_check_port_on_select(
@@ -8992,6 +9548,51 @@ mod app_launch_guard_tests {
         // TrainerOnly never installs into a folder.
         assert_eq!(
             ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::TrainerOnly, &lmb),
+            Ok(false)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moonshot_auto_install_on_play_works_without_bin_larp_exe_and_preserves_toml() {
+        let tmp = std::env::temp_dir().join(format!("m0_moonshot_play_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let lmb = tmp.join("LarpMoreBetter");
+        std::fs::create_dir_all(lmb.join("tools")).unwrap();
+        std::fs::write(lmb.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(
+            lmb.join("release-manifest.json"),
+            r#"{"package_format":"moonshot-v1","version":"0.9.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(lmb.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+        let stock_toml = "[meta]\nconsole = \"series-x\"\n[graphics]\nupscaler = \"taa\"\n";
+        std::fs::write(lmb.join("lmb.toml"), stock_toml).unwrap();
+
+        let hw = HardwareProfile::default();
+        let hk = ops::HotkeySettings::default();
+        let mut st = LauncherState::new_universal(
+            hw,
+            Some(RuntimeTarget::Lmb),
+            Some(lmb.clone()),
+            hk,
+        );
+        st.uni_paths.lmb = Some(lmb.clone());
+        st.uni_stock_zero_intervention = true;
+        st.selected_preset = ops::PresetChoice::StockClean;
+        assert_eq!(
+            ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::Lmb, &lmb),
+            Ok(true)
+        );
+        assert!(lmb.join("mods").join("M0ModMenu.dll").is_file());
+        assert_eq!(
+            std::fs::read_to_string(lmb.join("lmb.toml")).unwrap(),
+            stock_toml
+        );
+        assert!(!lmb.join("options.ini").exists());
+        assert_eq!(
+            ensure_active_port_m0_installed_for_play(&mut st, RuntimeTarget::Lmb, &lmb),
             Ok(false)
         );
 

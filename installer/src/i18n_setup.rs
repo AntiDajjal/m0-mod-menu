@@ -45,6 +45,7 @@ fn uni_tr_turkish(key: &str) -> Option<&'static str> {
         "Home" => "Ana",
         "Graphics" => "Grafik",
         "Tuning" => "İnce",
+        "Saves" => "Kayıt",
         "Binds" => "Tuşlar",
         "Settings" => "Ayarlar",
         "Unified Mod Platform" => "Birleşik Mod Platformu",
@@ -289,6 +290,43 @@ fn uni_tr_turkish(key: &str) -> Option<&'static str> {
         "Your GTA VI game installations and save files will NOT be modified or deleted." => {
             "GTA VI oyun kurulumlarınız ve kayıt dosyalarınız DEĞİŞTİRİLMEYECEK veya silinmeyecektir."
         }
+        // Universal Save Manager
+        "Universal Save Manager" => "Evrensel Kayıt Yöneticisi",
+        "Single Universal Save Vault across all 9 builds with lossless Larp ↔ CNF v2 conversion & rollback backups." => {
+            "Tüm 9 sürüm arasında kayıpsız Larp ↔ CNF v2 dönüşümü ve geri alma yedekleriyle tek Evrensel Kayıt Kasası."
+        }
+        "⇄ Sync Permitted Builds" => "⇄ İzinli Sürümleri Eşitle",
+        "📂 Open Vault" => "📂 Kasayı Aç",
+        "User Choice & Permissions" => "Kullanıcı Tercihi ve İzinler",
+        "Universal Save Sync (Master Permission)" => "Evrensel Kayıt Eşitleme (Ana İzin)",
+        "Master opt-in switch required before multi-build sync or Auto-Sync Before Play can write any saves." => {
+            "Çoklu sürüm eşitleme veya Oyundan Önce Oto-Eşitleme için gerekli ana onay anahtarı."
+        }
+        "Auto-Sync Before Play" => "Oyundan Önce Oto-Eşitle",
+        "When Master Permission is ON, syncs the active Read+Write build with the Universal Vault right before launch." => {
+            "Ana izin AÇIKKEN, oyunu başlatmadan hemen önce aktif Okuma+Yazma sürümünü kasayla eşitler."
+        }
+        "Auto-Backup Before Overwrite" => "Üzerine Yazmadan Önce Yedekle",
+        "Snapshots existing saves before any write (keeps newest 10 rollback backups per build)." => {
+            "Herhangi bir yazma öncesinde mevcut kayıtları yedekler (sürüm başına en yeni 10 yedek tutulur)."
+        }
+        "Include Profile Settings" => "Profil Ayarlarını Dahil Et",
+        "Includes SettingsProfileSettings when pulling into or pushing from the Universal Vault." => {
+            "Kasaya çekerken veya gönderirken SettingsProfileSettings dosyasını dahil eder."
+        }
+        "Master Source:" => "Ana Kaynak:",
+        "Auto (Newest Wins)" => "Oto (En Yeni Kazanır)",
+        "Per-Build Save Permissions & Transfer (9 Builds)" => "Sürüm Bazlı Kayıt İzinleri ve Aktarım (9 Sürüm)",
+        "✓ Read + Write" => "✓ Oku + Yaz",
+        "↓ Pull Only" => "↓ Sadece Çek",
+        "✕ Isolated" => "✕ Yalıtılmış",
+        "↓ Pull" => "↓ Çek",
+        "↑ Push" => "↑ Gönder",
+        "↺ Undo" => "↺ Geri Al",
+        "Universal Vault Slots" => "Evrensel Kasa Yuvaları",
+        "Vault is empty — click ↓ Pull on any build with saves to populate it." => {
+            "Kasa boş — doldurmak için kaydı olan herhangi bir sürümde ↓ Çek'e tıklayın."
+        }
         _ => return None,
     })
 }
@@ -299,6 +337,7 @@ fn uni_tr_chinese(key: &str) -> Option<&'static str> {
         "Home" => "主页",
         "Graphics" => "画质",
         "Tuning" => "调优",
+        "Saves" => "存档",
         "Binds" => "按键",
         "Settings" => "设置",
         "Unified Mod Platform" => "一体化模组平台",
@@ -542,6 +581,43 @@ fn uni_tr_chinese(key: &str) -> Option<&'static str> {
         }
         "Your GTA VI game installations and save files will NOT be modified or deleted." => {
             "您的 GTA VI 游戏本体与存档文件不会被修改或删除。"
+        }
+        // Universal Save Manager
+        "Universal Save Manager" => "通用存档管理器",
+        "Single Universal Save Vault across all 9 builds with lossless Larp ↔ CNF v2 conversion & rollback backups." => {
+            "跨全部 9 个版本的通用存档保险库，支持无损 Larp ↔ CNF v2 双向转换与回滚备份。"
+        }
+        "⇄ Sync Permitted Builds" => "⇄ 同步已授权版本",
+        "📂 Open Vault" => "📂 打开保险库",
+        "User Choice & Permissions" => "用户选择与权限",
+        "Universal Save Sync (Master Permission)" => "通用存档同步（总权限开关）",
+        "Master opt-in switch required before multi-build sync or Auto-Sync Before Play can write any saves." => {
+            "多版本同步或启动前自动同步写入任何存档前，必须开启此总授权开关。"
+        }
+        "Auto-Sync Before Play" => "启动前自动同步",
+        "When Master Permission is ON, syncs the active Read+Write build with the Universal Vault right before launch." => {
+            "总权限开启时，在启动游戏前自动将已授权可读写的当前版本与保险库同步。"
+        }
+        "Auto-Backup Before Overwrite" => "覆盖前自动备份",
+        "Snapshots existing saves before any write (keeps newest 10 rollback backups per build)." => {
+            "在任何写入前自动快照现有存档（每个版本最多保留最新 10 份回滚备份）。"
+        }
+        "Include Profile Settings" => "包含个人配置设置",
+        "Includes SettingsProfileSettings when pulling into or pushing from the Universal Vault." => {
+            "提取或写入通用存档保险库时包含 SettingsProfileSettings。"
+        }
+        "Master Source:" => "主存档源:",
+        "Auto (Newest Wins)" => "自动（最新优先）",
+        "Per-Build Save Permissions & Transfer (9 Builds)" => "各版本存档权限与互传（9 个版本）",
+        "✓ Read + Write" => "✓ 可读可写",
+        "↓ Pull Only" => "↓ 仅提取",
+        "✕ Isolated" => "✕ 已隔离",
+        "↓ Pull" => "↓ 提取",
+        "↑ Push" => "↑ 写入",
+        "↺ Undo" => "↺ 还原",
+        "Universal Vault Slots" => "通用保险库存档槽位",
+        "Vault is empty — click ↓ Pull on any build with saves to populate it." => {
+            "保险库为空 — 请在任意有存档的版本上点击 ↓ 提取 以导入。"
         }
         _ => return None,
     })

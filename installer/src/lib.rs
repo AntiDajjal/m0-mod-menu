@@ -6,6 +6,7 @@
 pub mod app;
 pub mod i18n_setup;
 pub mod ops;
+pub mod save_manager;
 pub mod ui_render;
 pub mod ui_state;
 pub mod universal_ops;

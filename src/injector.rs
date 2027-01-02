@@ -136,6 +136,27 @@ pub fn is_leila_root(root: &Path) -> bool {
     false
 }
 
+/// Returns `true` when the executable is `recklessfish/cnf-v2`'s D3D12 runtime (`cnf.exe`).
+/// CNF v2 uses its own `settings.ini` + signed NVIDIA Streamline DLLs and must stay isolated from `LARP_*`.
+pub fn is_cnf_exe_name(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    !is_launcher_exe_name(&lower)
+        && (lower == "cnf.exe" || lower.starts_with("cnf-") || lower.starts_with("cnf_"))
+}
+
+/// Returns `true` when the current process is `cnf.exe`.
+pub fn is_cnf_process() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .is_some_and(|n| is_cnf_exe_name(&n))
+}
+
+/// Returns `true` when `root` looks like a CNF v2 install (`bin\cnf.exe` or root `cnf.exe`).
+pub fn is_cnf_root(root: &Path) -> bool {
+    root.join("bin").join("cnf.exe").is_file() || root.join("cnf.exe").is_file()
+}
+
 /// Returns `true` when the executable is VIctory Bogdy's runtime (`victory-amd.exe`, etc.).
 pub fn is_bogdy_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
@@ -145,13 +166,37 @@ pub fn is_bogdy_exe_name(exe_name: &str) -> bool {
             || lower.contains("bogdy"))
 }
 
+fn release_manifest_is_lmb(root: &Path) -> bool {
+    let path = root.join("release-manifest.json");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 256 * 1024 {
+        return false;
+    }
+    let Ok(txt) = std::fs::read_to_string(&path) else {
+        return false;
+    };
+    let lower = txt.to_ascii_lowercase();
+    lower.contains("moonshot")
+        || lower.contains("larp_runtime")
+        || lower.contains("larp-abi-")
+        || lower.contains("larp-more-better")
+        || lower.contains("larpmorebetter")
+}
+
 pub fn is_lmb_root(root: &Path) -> bool {
     root.join("lmb.toml").is_file()
         || root.join("larp-launcher.exe").is_file()
         || root.join("bin").join("larp-znver5.exe").is_file()
+        || root.join("tools").join("larp_runtime.dll").is_file()
+        || root.join("tools").join("larp_runtime_znver5.dll").is_file()
+        || root.join("tools").join("larp_hal.dll").is_file()
+        || release_manifest_is_lmb(root)
         || (root.join("env.ini").is_file()
             && (root.join("bin").join("larp.exe").is_file()
-                || root.join("bin").join("larp-znver5.exe").is_file()))
+                || root.join("bin").join("larp-znver5.exe").is_file()
+                || root.join("larp.exe").is_file()))
 }
 
 pub fn is_lmb_process() -> bool {
@@ -182,6 +227,7 @@ pub fn is_larp_exe_name(exe_name: &str) -> bool {
     let lower = exe_name.to_ascii_lowercase();
     !is_launcher_exe_name(&lower)
         && !is_leila_exe_name(&lower)
+        && !is_cnf_exe_name(&lower)
         && (lower.contains("larp")
             || lower == "lmb.exe"
             || lower.starts_with("lmb-")
@@ -217,7 +263,7 @@ pub fn is_bogdy_process() -> bool {
 }
 
 pub fn is_larp_process() -> bool {
-    if is_launcher_process() || is_leila_process() {
+    if is_launcher_process() || is_leila_process() || is_cnf_process() {
         return false;
     }
     if is_bogdy_process() {
@@ -1477,7 +1523,12 @@ fn resolve_stuff_dir_for_dll_dir(dll_dir: Option<&Path>) -> Option<PathBuf> {
 /// and display boot switches take effect on a fresh build's 1st launch.
 /// Uses ONLY `kernel32` file I/O + env APIs (never touches `OnceLock`, `Mutex`, DXGI, or CCD).
 pub fn apply_phase_a_loader_safe_in_dll_attach(dll_dir: Option<&Path>) {
-    if is_launcher_process() || !is_larp_process() || is_lmb_process() || is_leila_process() {
+    if is_launcher_process()
+        || !is_larp_process()
+        || is_lmb_process()
+        || is_leila_process()
+        || is_cnf_process()
+    {
         return;
     }
     let flags = resolve_stuff_dir_for_dll_dir(dll_dir)
@@ -1504,7 +1555,7 @@ pub fn apply_phase_a_early(cfg: &BoostConfig, _hw: &HardwareProfile) {
     let mut rep = report_lock().lock().unwrap_or_else(|e| e.into_inner());
     rep.phase_a_ran = true;
     rep.is_larp_host = larp;
-    if !larp || lmb || is_leila_process() {
+    if !larp || lmb || is_leila_process() || is_cnf_process() {
         return;
     }
     // Always protect larp.exe from accidental `=0` D3D12 debug layer activation!
@@ -1538,8 +1589,8 @@ pub fn maybe_apply_phase_b_pre_device(cfg: &BoostConfig, hw: &HardwareProfile) {
     rep.phase_b_ran = true;
     rep.is_larp_host = larp;
 
-    if !larp || lmb || is_leila_process() || cfg.is_stock_clean() {
-        if larp && !lmb && !is_leila_process() && cfg.is_stock_clean() {
+    if !larp || lmb || is_leila_process() || is_cnf_process() || cfg.is_stock_clean() {
+        if larp && !lmb && !is_leila_process() && !is_cnf_process() && cfg.is_stock_clean() {
             cleanup_golden_hour_env(cfg, hw);
         }
         return;
@@ -4464,6 +4515,9 @@ fn sync_f10_settings_ini_at_impl(
         upsert_ini_key(&mut lines, Some("untested"), "texture_level_bias", "-0.5");
         upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "off");
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
+        if hw.is_nvidia && cfg.dlss5_neural_opt_out {
+            upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "off");
+        }
     } else if cfg.ps5_pro_quality && !for_vodka {
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
@@ -5621,7 +5675,12 @@ pub fn sync_bogdy_settings_ini_at(
 
     if cfg.ultra_rt_visuals {
         if hw.is_nvidia {
-            upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+            upsert_ini_key(
+                &mut lines,
+                Some("picture"),
+                "neural_rendering",
+                if cfg.dlss5_neural_opt_out { "off" } else { "on" },
+            );
         }
         upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         upsert_ini_key(&mut lines, Some("picture"), "anisotropy", "16x");
@@ -6231,7 +6290,12 @@ pub fn sync_vodka_settings_ini_at(
             upsert_ini_key(&mut lines, Some("picture"), "vrs_enabled", "off");
             upsert_ini_key(&mut lines, Some("picture"), "upscaler_mode", "quality");
             if hw.is_nvidia {
-                upsert_ini_key(&mut lines, Some("picture"), "neural_rendering", "on");
+                upsert_ini_key(
+                    &mut lines,
+                    Some("picture"),
+                    "neural_rendering",
+                    if cfg.dlss5_neural_opt_out { "off" } else { "on" },
+                );
             }
             upsert_ini_key(&mut lines, Some("picture"), "texture_detail", "full");
         } else if cfg.ps5_pro_quality {
@@ -11214,6 +11278,98 @@ fur_display_quality = high
         assert!(!is_leila_root(&tmp));
         std::fs::write(tmp.join("leila.exe"), b"MZ").unwrap();
         assert!(is_leila_root(&tmp));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn is_lmb_root_recognizes_moonshot_and_rejects_plain_larpcity() {
+        let tmp = std::env::temp_dir().join(format!("m0_lmb_root_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Fresh LMB v0.9.x Moonshot folder (no bin\larp.exe, no lmb.toml).
+        let fresh = tmp.join("fresh_moonshot");
+        std::fs::create_dir_all(fresh.join("tools")).unwrap();
+        std::fs::write(fresh.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(
+            fresh.join("release-manifest.json"),
+            r#"{"package_format":"moonshot-v1","version":"0.9.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(fresh.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+        assert!(is_lmb_root(&fresh));
+
+        // Post-setup Moonshot folder (root larp.exe + tools\larp_runtime.dll, no bin\larp.exe).
+        let post = tmp.join("post_moonshot");
+        std::fs::create_dir_all(post.join("tools")).unwrap();
+        std::fs::write(post.join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(post.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+        assert!(is_lmb_root(&post));
+
+        // Future LMB folder identified only by release-manifest.json containing "larp-abi-1".
+        let future = tmp.join("future_lmb");
+        std::fs::create_dir_all(&future).unwrap();
+        std::fs::write(
+            future.join("release-manifest.json"),
+            r#"{"abi":"larp-abi-1","version":"1.2.0"}"#,
+        )
+        .unwrap();
+        assert!(is_lmb_root(&future));
+
+        // Non-LMB LarpCity folder with an unrelated release-manifest.json must NOT match.
+        let larpcity = tmp.join("larpcity");
+        std::fs::create_dir_all(larpcity.join("bin")).unwrap();
+        std::fs::write(larpcity.join("bin").join("larp.exe"), b"MZ").unwrap();
+        std::fs::write(larpcity.join("options.ini"), b"preset=default\n").unwrap();
+        std::fs::write(
+            larpcity.join("release-manifest.json"),
+            r#"{"version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert!(!is_lmb_root(&larpcity));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cnf_v2_detection_isolation_and_top_notch_dlss5_opt_out() {
+        assert!(is_cnf_exe_name("cnf.exe"));
+        assert!(is_cnf_exe_name("cnf-ee424ca0e9.exe"));
+        assert!(!is_cnf_exe_name("cnf-launcher.exe"));
+        assert!(!is_larp_exe_name("cnf.exe"));
+
+        let tmp = std::env::temp_dir().join(format!("m0_cnf_inj_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("bin")).unwrap();
+        assert!(!is_cnf_root(&tmp));
+        std::fs::write(tmp.join("bin").join("cnf.exe"), b"MZ").unwrap();
+        assert!(is_cnf_root(&tmp));
+
+        // Top-Notch with dlss5_neural_opt_out writes neural_rendering = off while keeping Ultra RT/Textures.
+        let mut hw = HardwareProfile::default();
+        hw.is_nvidia = true;
+        hw.is_amd = false;
+        hw.vram_mb = 16_384;
+        let mut cfg = crate::config::BoostConfig::for_hardware(&hw);
+        cfg.ultra_rt_visuals = true;
+        cfg.dlss5_neural_opt_out = true;
+        cfg.mark_vodka_sync(crate::config::VodkaSyncMask::ALL);
+
+        let v_ini = tmp.join("vodka_settings.ini");
+        std::fs::write(&v_ini, "[picture]\nneural_rendering = on\n").unwrap();
+        sync_vodka_settings_ini_at(&v_ini, &cfg, &hw).unwrap();
+        let v_txt = std::fs::read_to_string(&v_ini).unwrap();
+        assert!(v_txt.contains("neural_rendering = off"), "{v_txt}");
+        assert!(v_txt.contains("global_illumination_quality = ultra"), "{v_txt}");
+        assert!(v_txt.contains("reflection_quality = ultra"), "{v_txt}");
+        assert!(v_txt.contains("texture_detail = full"), "{v_txt}");
+
+        let b_ini = tmp.join("bogdy_settings.ini");
+        std::fs::write(&b_ini, "[picture]\nneural_rendering = on\n[untested]\n").unwrap();
+        sync_bogdy_settings_ini_at(&b_ini, &cfg, &hw).unwrap();
+        let b_txt = std::fs::read_to_string(&b_ini).unwrap();
+        assert!(b_txt.contains("neural_rendering = off"), "{b_txt}");
+        assert!(b_txt.contains("texture_detail = full"), "{b_txt}");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

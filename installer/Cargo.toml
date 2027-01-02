@@ -1,10 +1,10 @@
 [package]
 name = "m0-setup"
-version = "4.1.0"
+version = "4.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"
-description = "M0 Universal Launcher v4.1 — Unified native Windows desktop launcher, booster, trainer injector & DXGI proxy manager for all GTA VI PC ports (Larp, VODKA, Victory/Bogdy AMD & NVIDIA, LarpMoreBetter, Darner, Foxhunter, Clancy)."
+description = "M0 Universal Launcher v4.2 — Unified native Windows desktop launcher, booster, trainer injector & DXGI proxy manager for all GTA VI PC ports (Larp, VODKA, Victory/Bogdy AMD & NVIDIA, LarpMoreBetter, Darner, Foxhunter, Clancy)."
 build = "build.rs"
 
 [lib]

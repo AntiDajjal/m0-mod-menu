@@ -29,19 +29,21 @@ pub enum RuntimeTarget {
     Suspect = 6,
     Mandy = 7,
     Leila = 8,
+    Cnf = 9,
 }
 
 /// Number of concrete game ports (all `RuntimeTarget` variants except `TrainerOnly`).
-pub const PORT_COUNT: usize = 8;
+pub const PORT_COUNT: usize = 9;
 
 impl RuntimeTarget {
-    pub const ALL: [RuntimeTarget; 9] = [
+    pub const ALL: [RuntimeTarget; 10] = [
         RuntimeTarget::Larp,
         RuntimeTarget::Vodka,
         RuntimeTarget::Tequila,
         RuntimeTarget::Bogdy,
         RuntimeTarget::Suspect,
         RuntimeTarget::Lmb,
+        RuntimeTarget::Cnf,
         RuntimeTarget::Mandy,
         RuntimeTarget::Leila,
         RuntimeTarget::TrainerOnly,
@@ -59,6 +61,7 @@ impl RuntimeTarget {
             Self::Suspect => Some(5),
             Self::Mandy => Some(6),
             Self::Leila => Some(7),
+            Self::Cnf => Some(8),
             Self::TrainerOnly => None,
         }
     }
@@ -71,6 +74,7 @@ impl RuntimeTarget {
             Self::Bogdy => "Bogdy",
             Self::Suspect => "Suspect",
             Self::Lmb => "LMB",
+            Self::Cnf => "CNF",
             Self::Mandy => "Mandy",
             Self::Leila => "Leila",
             Self::TrainerOnly => "Trainer",
@@ -91,6 +95,7 @@ impl RuntimeTarget {
             }
             Self::Suspect => "VIctory Suspect",
             Self::Lmb => "LarpMoreBetter (LMB)",
+            Self::Cnf => "CNF v2 (D3D12)",
             Self::Mandy => "Mandy PC Port",
             Self::Leila => "Leila Portable",
             Self::TrainerOnly => "Trainer Only (F4)",
@@ -111,6 +116,7 @@ impl RuntimeTarget {
             }
             Self::Suspect => "Suspect/mods/M0",
             Self::Lmb => "LMB mods\\M0ModMenu.dll",
+            Self::Cnf => "CNF/bin/dxgi.dll",
             Self::Mandy => "Mandy/mods/M0",
             Self::Leila => "Leila/mods/M0 (Isolated)",
             Self::TrainerOnly => "Trainer Only (F4)",
@@ -125,6 +131,7 @@ impl RuntimeTarget {
             Self::Bogdy => "bogdy",
             Self::Suspect => "suspect",
             Self::Lmb => "lmb",
+            Self::Cnf => "cnf",
             Self::Mandy => "mandy",
             Self::Leila => "leila",
             Self::TrainerOnly => "trainer",
@@ -133,7 +140,9 @@ impl RuntimeTarget {
 
     pub const fn to_legacy_edition(self) -> AppEdition {
         match self {
-            Self::Larp | Self::Tequila | Self::Suspect | Self::Mandy => AppEdition::LarpSetup,
+            Self::Larp | Self::Tequila | Self::Suspect | Self::Mandy | Self::Cnf => {
+                AppEdition::LarpSetup
+            }
             Self::Vodka => AppEdition::VodkaBooster,
             Self::Bogdy => AppEdition::VictoryBogdyNvidia,
             Self::Lmb => AppEdition::LarpMoreBetter,
@@ -159,6 +168,7 @@ impl RuntimeTarget {
             "bogdy" | "victory" | "brodgy" => Some(Self::Bogdy),
             "suspect" | "victory-suspect" => Some(Self::Suspect),
             "lmb" | "larpmorebetter" | "larp-more-better" => Some(Self::Lmb),
+            "cnf" | "cnf-v2" | "cnfv2" => Some(Self::Cnf),
             "mandy" => Some(Self::Mandy),
             "leila" => Some(Self::Leila),
             "trainer" | "trainer-only" | "f4" | "standalone" => Some(Self::TrainerOnly),
@@ -176,6 +186,7 @@ pub struct UniversalPaths {
     pub bogdy: Option<PathBuf>,
     pub suspect: Option<PathBuf>,
     pub lmb: Option<PathBuf>,
+    pub cnf: Option<PathBuf>,
     pub mandy: Option<PathBuf>,
     pub leila: Option<PathBuf>,
 }
@@ -189,6 +200,7 @@ impl UniversalPaths {
             bogdy: ops::auto_detect_bogdy_dir(),
             suspect: ops::auto_detect_suspect_dir(),
             lmb: ops::auto_detect_lmb_dir(),
+            cnf: ops::auto_detect_cnf_dir(),
             mandy: ops::auto_detect_mandy_dir(),
             leila: ops::auto_detect_leila_dir(),
         }
@@ -202,6 +214,7 @@ impl UniversalPaths {
             RuntimeTarget::Bogdy => self.bogdy.as_deref(),
             RuntimeTarget::Suspect => self.suspect.as_deref(),
             RuntimeTarget::Lmb => self.lmb.as_deref(),
+            RuntimeTarget::Cnf => self.cnf.as_deref(),
             RuntimeTarget::Mandy => self.mandy.as_deref(),
             RuntimeTarget::Leila => self.leila.as_deref(),
             RuntimeTarget::TrainerOnly => None,
@@ -216,6 +229,7 @@ impl UniversalPaths {
             RuntimeTarget::Bogdy => self.bogdy = path,
             RuntimeTarget::Suspect => self.suspect = path,
             RuntimeTarget::Lmb => self.lmb = path,
+            RuntimeTarget::Cnf => self.cnf = path,
             RuntimeTarget::Mandy => self.mandy = path,
             RuntimeTarget::Leila => self.leila = path,
             RuntimeTarget::TrainerOnly => {}
@@ -235,6 +249,8 @@ impl UniversalPaths {
             RuntimeTarget::Suspect
         } else if self.lmb.is_some() {
             RuntimeTarget::Lmb
+        } else if self.cnf.is_some() {
+            RuntimeTarget::Cnf
         } else if self.mandy.is_some() {
             RuntimeTarget::Mandy
         } else if self.leila.is_some() {
@@ -252,12 +268,46 @@ impl UniversalPaths {
             &self.bogdy,
             &self.suspect,
             &self.lmb,
+            &self.cnf,
             &self.mandy,
             &self.leila,
         ]
         .iter()
         .filter(|p| p.is_some())
         .count()
+    }
+}
+
+/// Effective DLSS 5 (`neural_rendering` + NeuralScreen) status for a specific build & GPU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildDlss5Status {
+    Enabled,
+    Disabled,
+    UnsupportedBuild,
+    NonNvidiaGpu,
+}
+
+/// Computes whether DLSS 5 is active, disabled, or unsupported for the given port & hardware.
+pub fn build_dlss5_status(
+    rt: RuntimeTarget,
+    cfg: &BoostConfig,
+    hw: &HardwareProfile,
+    bogdy_amd_only: bool,
+) -> BuildDlss5Status {
+    if !hw.is_nvidia {
+        return BuildDlss5Status::NonNvidiaGpu;
+    }
+    if matches!(
+        rt,
+        RuntimeTarget::Cnf | RuntimeTarget::Lmb | RuntimeTarget::Leila
+    ) || (rt == RuntimeTarget::Bogdy && bogdy_amd_only)
+    {
+        return BuildDlss5Status::UnsupportedBuild;
+    }
+    if cfg.dlss5_enabled || (cfg.ultra_rt_visuals && !cfg.dlss5_neural_opt_out) {
+        BuildDlss5Status::Enabled
+    } else {
+        BuildDlss5Status::Disabled
     }
 }
 
@@ -509,7 +559,7 @@ pub fn estimate_vram_and_fps(
     if cfg.gh_rr_raw && (cfg.vodka_ray_reconstruction || cfg.ultra_rt_visuals) {
         vram += 0.15;
     }
-    if cfg.dlss5_enabled && hw.is_nvidia {
+    if build_dlss5_status(rt, cfg, hw, false) == BuildDlss5Status::Enabled {
         vram += 0.9;
     }
 
@@ -2653,7 +2703,15 @@ pub fn format_setting_value(
             }
         }
         SettingId::DlssPreset => cfg.dlss_preset.name().into(),
-        SettingId::Dlss5Neural => bool_label(cfg.dlss5_enabled),
+        SettingId::Dlss5Neural => {
+            if cfg.dlss5_enabled {
+                "ON (Neural)".into()
+            } else if cfg.ultra_rt_visuals && !cfg.dlss5_neural_opt_out {
+                "ON (Top-Notch)".into()
+            } else {
+                "OFF".into()
+            }
+        }
         SettingId::Dlss5Profile => cfg.dlss5_profile.name().into(),
         SettingId::Dlss5Style => cfg.dlss5_style.name().into(),
         SettingId::Dlss5Intensity => format!("{}%", cfg.dlss5_intensity_pct),
@@ -2899,7 +2957,9 @@ fn bool_label(v: bool) -> String {
 
 pub fn setting_is_on(id: SettingId, cfg: &BoostConfig, close_on_play: bool) -> bool {
     match id {
-        SettingId::Dlss5Neural => cfg.dlss5_enabled,
+        SettingId::Dlss5Neural => {
+            cfg.dlss5_enabled || (cfg.ultra_rt_visuals && !cfg.dlss5_neural_opt_out)
+        }
         SettingId::Dlss5Stabilizer => cfg.dlss5_stabilizer,
         SettingId::Dlss5SkinProtect => cfg.dlss5_skin_protection,
         SettingId::UltraRtVisuals => cfg.ultra_rt_visuals,
@@ -3245,7 +3305,16 @@ pub fn step_setting(
         }
         SettingId::Dlss5Neural => {
             if hw.is_nvidia {
-                cfg.dlss5_enabled = !cfg.dlss5_enabled;
+                let effective_on =
+                    cfg.dlss5_enabled || (cfg.ultra_rt_visuals && !cfg.dlss5_neural_opt_out);
+                if effective_on {
+                    cfg.dlss5_enabled = false;
+                    cfg.dlss5_fg_mult = 0;
+                    cfg.dlss5_neural_opt_out = true;
+                } else {
+                    cfg.dlss5_enabled = true;
+                    cfg.dlss5_neural_opt_out = false;
+                }
             }
         }
         SettingId::Dlss5Profile => {
@@ -4361,6 +4430,7 @@ fn admin_requirement_reason_unprivileged(
         ("Bogdy", &paths.bogdy),
         ("Suspect", &paths.suspect),
         ("LMB", &paths.lmb),
+        ("CNF", &paths.cnf),
         ("Mandy", &paths.mandy),
         ("Leila", &paths.leila),
     ] {
@@ -4371,7 +4441,12 @@ fn admin_requirement_reason_unprivileged(
         }
     }
 
-    let needs_nvprofile = hw.is_nvidia && matches!(rt, RuntimeTarget::Bogdy | RuntimeTarget::Lmb);
+    let lmb_needs_nv = rt == RuntimeTarget::Lmb
+        && paths
+            .lmb
+            .as_deref()
+            .map_or(true, ops::lmb_supports_legacy_nvprofile);
+    let needs_nvprofile = hw.is_nvidia && (rt == RuntimeTarget::Bogdy || lmb_needs_nv);
 
     match (needs_nvprofile, protected_ports.is_empty()) {
         (true, false) => Some(format!(
@@ -5526,6 +5601,7 @@ pub fn reset_to_stock_zero_intervention(
         RuntimeTarget::Bogdy => ops::normalize_bogdy_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
         RuntimeTarget::Suspect => ops::normalize_suspect_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
         RuntimeTarget::Lmb => ops::normalize_lmb_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
+        RuntimeTarget::Cnf => ops::normalize_cnf_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
         RuntimeTarget::Mandy => ops::normalize_mandy_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
         RuntimeTarget::Leila => ops::normalize_leila_dir(raw_dir).unwrap_or_else(|| raw_dir.to_path_buf()),
         RuntimeTarget::TrainerOnly => raw_dir.to_path_buf(),
@@ -5572,6 +5648,9 @@ pub fn reset_to_stock_zero_intervention(
         }
         RuntimeTarget::Leila => {
             log.push("Leila isolation preserved: zero LARP_* or options.ini changes made.".into());
+        }
+        RuntimeTarget::Cnf => {
+            log.push("CNF v2 isolation preserved: zero LARP_*, options.ini, or Streamline DLL changes made.".into());
         }
         RuntimeTarget::Lmb => {
             let hk = ops::HotkeySettings {
@@ -5794,6 +5873,7 @@ pub const ALLOWED_PORT_HOSTS: &[&str] = &[
     "release-assets.githubusercontent.com",
     "codefloe.com",
     "git.gtahub.st",
+    "git.gtahub.pk",
     "git.larpcity.xyz",
     "lucia.st",
     "victorybogdy.xyz",
@@ -5879,6 +5959,14 @@ pub const fn port_upstream_repo(rt: RuntimeTarget) -> PortUpstreamRepo {
             api_url: "https://api.github.com/repos/larp-more-better/larp-more-better/releases?per_page=10",
             html_url: "https://github.com/larp-more-better/larp-more-better/releases",
             asset_hint: "LarpMoreBetter-",
+        },
+        RuntimeTarget::Cnf => PortUpstreamRepo {
+            target: rt,
+            display_repo: "recklessfish/cnf-v2",
+            host_kind: RepoHostKind::Forgejo,
+            api_url: "https://git.gtahub.pk/api/v1/repos/recklessfish/cnf-v2/releases?limit=10",
+            html_url: "https://git.gtahub.pk/recklessfish/cnf-v2/releases",
+            asset_hint: "cnf-*.7z",
         },
         RuntimeTarget::Mandy => PortUpstreamRepo {
             target: rt,
@@ -6013,7 +6101,7 @@ pub fn is_trusted_port_https_url(url: &str) -> Result<(&str, &str), String> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ParsedPortVersion {
-    core: (u32, u32, u32),
+    core: [u32; 5],
     prerelease: Option<String>,
 }
 
@@ -6025,11 +6113,11 @@ fn parse_port_version(raw: &str) -> Option<ParsedPortVersion> {
     let bytes = s.as_bytes();
     let start = bytes.iter().position(|b| b.is_ascii_digit())?;
     let tail = &s[start..];
-    let mut parts = [0u32; 3];
+    let mut parts = [0u32; 5];
     let mut idx = 0usize;
     let mut pos = 0usize;
     let tb = tail.as_bytes();
-    while idx < 3 && pos < tb.len() {
+    while idx < 5 && pos < tb.len() {
         let dig_start = pos;
         while pos < tb.len() && tb[pos].is_ascii_digit() {
             pos += 1;
@@ -6039,7 +6127,7 @@ fn parse_port_version(raw: &str) -> Option<ParsedPortVersion> {
         }
         parts[idx] = tail[dig_start..pos].parse::<u32>().ok()?;
         idx += 1;
-        if pos < tb.len() && tb[pos] == b'.' && idx < 3 {
+        if pos < tb.len() && tb[pos] == b'.' && idx < 5 {
             pos += 1;
         } else {
             break;
@@ -6060,7 +6148,7 @@ fn parse_port_version(raw: &str) -> Option<ParsedPortVersion> {
         })
         .filter(|p| !p.is_empty());
     Some(ParsedPortVersion {
-        core: (parts[0], parts[1], parts[2]),
+        core: parts,
         prerelease,
     })
 }
@@ -6200,6 +6288,12 @@ pub fn detect_local_port_version(rt: RuntimeTarget, installed_dir: &Path) -> Opt
                     }
                 }
             }
+            if let Ok(txt) = std::fs::read_to_string(installed_dir.join("lmb.toml"))
+                && let Some(v) = ops::read_lmb_toml_val(&txt, "meta", "last_version")
+                && parse_port_version(&v).is_some()
+            {
+                return Some(v);
+            }
         }
         RuntimeTarget::Mandy => {
             if let Ok(txt) = std::fs::read_to_string(installed_dir.join("mandy.json"))
@@ -6231,7 +6325,21 @@ pub fn detect_local_port_version(rt: RuntimeTarget, installed_dir: &Path) -> Opt
                 }
             }
         }
+        RuntimeTarget::Cnf => {
+            if let Some(fname) = installed_dir.file_name().and_then(|s| s.to_str())
+                && parse_port_version(fname).is_some()
+            {
+                return Some(fname.to_owned());
+            }
+        }
         RuntimeTarget::TrainerOnly => {}
+    }
+    if let Ok(txt) = std::fs::read_to_string(installed_dir.join("release-manifest.json"))
+        && let Some(v) = extract_json_str_field(&txt, "version")
+            .or_else(|| extract_json_str_field(&txt, "tag"))
+        && parse_port_version(&v).is_some()
+    {
+        return Some(v);
     }
     if let Ok(cl) = std::fs::read_to_string(installed_dir.join("CHANGELOG.md"))
         && let Some(v) = extract_heading_version(&cl)
@@ -6689,7 +6797,20 @@ fn select_port_windows_asset<'a>(
                 && n.ends_with(".zip")
                 && !n.contains("dropin")
                 && !n.contains("source")
+        })
+        .or_else(|| {
+            find(&|n| {
+                (n.starts_with("lmb-") || n.starts_with("larp-more-better-"))
+                    && n.ends_with(".zip")
+                    && !n.contains("dropin")
+                    && !n.contains("source")
+                    && !n.contains("linux")
+            })
         }),
+        RuntimeTarget::Cnf => find(&|n| {
+            n.starts_with("cnf") && n.ends_with(".7z") && !n.contains("source")
+        })
+        .or_else(|| find(&|n| n.starts_with("cnf") && n.ends_with(".zip") && !n.contains("source"))),
         RuntimeTarget::Mandy => find(&|n| n == "mandy-win64.zip")
             .or_else(|| find(&|n| n == "mandy.exe")),
         RuntimeTarget::Leila => find(&|n| n == "leila.exe")
@@ -7191,9 +7312,19 @@ fn is_preserved_port_rel_path(rel_path: &str) -> bool {
         "mods/",
         "plugins/",
         "bogdy-cache/",
+        "suspect-cache/",
         "cache/",
+        "packs/",
+        "screenshots/",
+        "settings-backup/",
+        "reports/",
+        "artwork/",
+        "save-backups/",
     ];
     if PRESERVED_DIRS.iter().any(|p| trimmed.starts_with(p)) {
+        return true;
+    }
+    if trimmed.starts_with("cache-") && trimmed.contains('/') {
         return true;
     }
     let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
@@ -7201,6 +7332,7 @@ fn is_preserved_port_rel_path(rel_path: &str) -> bool {
         base,
         "settings.ini"
             | "lmb.toml"
+            | "env.ini"
             | "launcher-config.json"
             | "controls.ini"
             | "options.ini"
@@ -7380,6 +7512,128 @@ fn extract_port_update_zip_safe(zip_path: &Path, dst_dir: &Path) -> Result<usize
     Ok(extracted)
 }
 
+fn copy_staged_dir_preserving_user_paths(
+    stage_root: &Path,
+    cur_dir: &Path,
+    dst_dir: &Path,
+    extracted: &mut usize,
+) -> Result<(), String> {
+    let rd = std::fs::read_dir(cur_dir)
+        .map_err(|e| format!("Failed reading staged dir {}: {e}", cur_dir.display()))?;
+    for entry in rd {
+        let entry = entry.map_err(|e| format!("Failed reading staged entry: {e}"))?;
+        let p = entry.path();
+        let meta = std::fs::symlink_metadata(&p)
+            .map_err(|e| format!("Failed stating {}: {e}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_staged_dir_preserving_user_paths(stage_root, &p, dst_dir, extracted)?;
+            continue;
+        }
+        let Ok(rel_path) = p.strip_prefix(stage_root) else {
+            continue;
+        };
+        let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+        if rel_str.is_empty()
+            || rel_str.contains("..")
+            || rel_str.starts_with('/')
+            || is_preserved_port_rel_path(&rel_str)
+        {
+            continue;
+        }
+        let target = dst_dir.join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating {}: {e}", parent.display()))?;
+        }
+        let tmp_file = target.with_extension("m0_upd_tmp");
+        std::fs::copy(&p, &tmp_file)
+            .map_err(|e| format!("Failed staging {}: {e}", tmp_file.display()))?;
+        if target.exists() {
+            let _ = std::fs::remove_file(&target);
+        }
+        std::fs::rename(&tmp_file, &target)
+            .or_else(|_| {
+                let res = std::fs::copy(&tmp_file, &target).map(|_| ());
+                let _ = std::fs::remove_file(&tmp_file);
+                res
+            })
+            .map_err(|e| format!("Failed replacing {}: {e}", target.display()))?;
+        *extracted += 1;
+    }
+    Ok(())
+}
+
+/// Safely extracts a `.7z` port update archive via `7z.exe` or built-in Windows `tar.exe`,
+/// stripping a single top-level wrapper folder and preserving user configs/saves/mods/caches.
+fn extract_port_update_7z_safe(archive_path: &Path, dst_dir: &Path) -> Result<usize, String> {
+    let stage_dir = dst_dir.join("M0ModMenu").join("port-updates").join("_stage_7z");
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    std::fs::create_dir_all(&stage_dir)
+        .map_err(|e| format!("Failed creating 7z stage dir: {e}"))?;
+
+    #[cfg(windows)]
+    let ok = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let seven_zip = [
+            PathBuf::from(r"C:\Program Files\7-Zip\7z.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file());
+        if let Some(sz) = seven_zip {
+            std::process::Command::new(sz)
+                .arg("x")
+                .arg("-y")
+                .arg(format!("-o{}", stage_dir.display()))
+                .arg(archive_path)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        } else {
+            std::process::Command::new("tar.exe")
+                .args(["-xf"])
+                .arg(archive_path)
+                .args(["-C"])
+                .arg(&stage_dir)
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+    };
+    #[cfg(not(windows))]
+    let ok = {
+        let _ = archive_path;
+        false
+    };
+    if !ok {
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        return Err(
+            "Could not extract .7z archive (install 7-Zip or use Windows 11 tar.exe with 7z support)."
+                .into(),
+        );
+    }
+
+    // Strip a single top-level wrapper folder (e.g. `cnf-ee424ca0e9\`).
+    let mut copy_root = stage_dir.clone();
+    if let Ok(rd) = std::fs::read_dir(&stage_dir) {
+        let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        if entries.len() == 1 && entries[0].is_dir() {
+            copy_root = entries[0].clone();
+        }
+    }
+    let mut extracted = 0usize;
+    let res = copy_staged_dir_preserving_user_paths(&copy_root, &copy_root, dst_dir, &mut extracted);
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    res?;
+    Ok(extracted)
+}
+
 fn verify_file_against_sha256sums(file_path: &Path, asset_name: &str, sums_txt: &str) -> Result<bool, String> {
     let Some(expected) = m0_mod_menu::updater::parse_sha256_for_asset(sums_txt, asset_name) else {
         return Ok(false);
@@ -7409,6 +7663,7 @@ fn default_port_folder_name(rt: RuntimeTarget) -> &'static str {
         RuntimeTarget::Bogdy => "VIctoryBogdy",
         RuntimeTarget::Suspect => "Suspect",
         RuntimeTarget::Lmb => "LarpMoreBetter",
+        RuntimeTarget::Cnf => "CNF",
         RuntimeTarget::Mandy => "Mandy",
         RuntimeTarget::Leila => "Leila",
         RuntimeTarget::TrainerOnly => "M0ModMenu",
@@ -7474,6 +7729,7 @@ where
         || ops::is_suspect_running()
         || ops::is_mandy_running()
         || ops::is_leila_running()
+        || ops::is_cnf_running()
     {
         return Err("Close the running game process before updating the port.".into());
     }
@@ -7548,6 +7804,24 @@ where
                     "Switched VODKA launcher-config.json larpExe -> vodka-continued.exe ({}).",
                     cfg_p.display()
                 ));
+            }
+        } else if lower_name.ends_with(".7z") {
+            on_progress(size, size, "Extracting");
+            let count = match extract_port_update_7z_safe(&tmp_asset, install_dir) {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp_asset);
+                    return Err(e);
+                }
+            };
+            logs.push(format!(
+                "Extracted {count} file(s) from 7z -> {} (user data, saves, mods & configs preserved).",
+                install_dir.display()
+            ));
+            if rt == RuntimeTarget::Cnf
+                && let Ok(Some(gexe)) = ops::ensure_cnf_game_txt(install_dir, &[])
+            {
+                logs.push(format!("CNF game.txt linked -> {}", gexe.display()));
             }
         } else if lower_name.ends_with(".exe") {
             let mut magic = [0u8; 2];
@@ -7987,6 +8261,8 @@ pub fn inspect_features_hub(
 
     let nv_status = if !hw.is_nvidia {
         FeatureStatus::Optional("NVIDIA GPUs only".into())
+    } else if rt == RuntimeTarget::Lmb && installed_dir.is_some_and(ops::is_lmb_moonshot) {
+        FeatureStatus::Ready("Managed by launcher".into())
     } else if matches!(rt, RuntimeTarget::Bogdy | RuntimeTarget::Lmb) {
         FeatureStatus::UpdateAvailable("Recommended".into())
     } else {
@@ -8003,16 +8279,39 @@ pub fn inspect_features_hub(
         external_url: None,
     });
 
-    let cache_status = installed_dir
-        .map(|d| {
-            let has_cache = d.join("cache").is_dir() || d.join("bogdy-cache").is_dir();
-            if has_cache {
-                FeatureStatus::Ready("Cache active".into())
-            } else {
-                FeatureStatus::Optional("Builds on launch".into())
-            }
-        })
-        .unwrap_or_else(|| FeatureStatus::Optional("Select port".into()));
+    let cache_status = if rt == RuntimeTarget::Cnf {
+        if ops::cnf_local_appdata_dir().is_some_and(|d| {
+            d.join("texture_cache").is_dir() || d.join("zlib_cache").is_dir()
+        }) || installed_dir.is_some_and(|d| d.join("bin").join("pipelines.cache").is_file())
+        {
+            FeatureStatus::Ready("CNF cache active".into())
+        } else {
+            FeatureStatus::Optional("Builds on launch".into())
+        }
+    } else {
+        installed_dir
+            .map(|d| {
+                let has_named_cache = d.join("cache").is_dir()
+                    || d.join("bogdy-cache").is_dir()
+                    || d.join("suspect-cache").is_dir()
+                    || d.join("packs").is_dir();
+                let has_versioned_cache = std::fs::read_dir(d).ok().is_some_and(|rd| {
+                    rd.flatten().take(64).any(|e| {
+                        e.path().is_dir()
+                            && e.file_name()
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .starts_with("cache-")
+                    })
+                });
+                if has_named_cache || has_versioned_cache {
+                    FeatureStatus::Ready("Cache active".into())
+                } else {
+                    FeatureStatus::Optional("Builds on launch".into())
+                }
+            })
+            .unwrap_or_else(|| FeatureStatus::Optional("Select port".into()))
+    };
     out.push(FeatureSpec {
         id: FeatureId::DirectXShaderCache,
         category: FeatureCategory::GoodToHave,
@@ -8032,7 +8331,7 @@ pub fn install_feature_action<F>(
     id: FeatureId,
     rt: RuntimeTarget,
     installed_dir: Option<&Path>,
-    _hw: &HardwareProfile,
+    hw: &HardwareProfile,
     mut on_progress: F,
 ) -> Result<Vec<String>, String>
 where
@@ -8109,9 +8408,44 @@ where
             let sub = if id == FeatureId::ViseAsiLoader {
                 let m = dir.join("mods");
                 if m.is_dir() { m } else { dir.to_path_buf() }
+            } else if rt == RuntimeTarget::Cnf {
+                ops::cnf_local_appdata_dir()
+                    .filter(|d| d.is_dir())
+                    .unwrap_or_else(|| dir.to_path_buf())
+            } else if rt == RuntimeTarget::Lmb {
+                let toml_txt = std::fs::read_to_string(dir.join("lmb.toml")).unwrap_or_default();
+                let resolved = ops::resolve_lmb_cache_dir(dir, &toml_txt);
+                if resolved.is_dir() {
+                    resolved
+                } else {
+                    dir.to_path_buf()
+                }
             } else {
-                let c = dir.join("cache");
-                if c.is_dir() { c } else { dir.to_path_buf() }
+                let named = [
+                    dir.join("cache"),
+                    dir.join("bogdy-cache"),
+                    dir.join("suspect-cache"),
+                    dir.join("packs"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir());
+                named
+                    .or_else(|| {
+                        std::fs::read_dir(dir).ok().and_then(|rd| {
+                            rd.flatten()
+                                .take(64)
+                                .map(|e| e.path())
+                                .find(|p| {
+                                    p.is_dir()
+                                        && p.file_name()
+                                            .and_then(|n| n.to_str())
+                                            .is_some_and(|n| {
+                                                n.to_ascii_lowercase().starts_with("cache-")
+                                            })
+                                })
+                        })
+                    })
+                    .unwrap_or_else(|| dir.to_path_buf())
             };
             let _ = ops::open_folder_in_explorer(&sub);
             Ok(vec![format!("Opened {} for {}.", sub.display(), rt.short_label())])
@@ -8119,6 +8453,9 @@ where
         FeatureId::NvShaderHeapProfile => {
             let _ = &mut on_progress;
             if let Some(dir) = installed_dir {
+                if rt == RuntimeTarget::Lmb {
+                    return ops::run_lmb_nv_profile_fix(dir, hw).map(|m| vec![m]);
+                }
                 let cmd = dir.join("Setup-Tequila-NVProfile-RunAsAdmin.cmd");
                 let fix = dir.join("Fix-NVIDIA-Profile-RunAsAdmin.cmd");
                 if cmd.is_file() {
@@ -8149,6 +8486,7 @@ pub fn port_m0_needs_install_or_refresh(rt: RuntimeTarget, dir: &Path) -> bool {
         RuntimeTarget::Suspect => ops::normalize_suspect_dir(dir),
         RuntimeTarget::Mandy => ops::normalize_mandy_dir(dir),
         RuntimeTarget::Leila => ops::normalize_leila_dir(dir),
+        RuntimeTarget::Cnf => ops::normalize_cnf_dir(dir),
     }
     .unwrap_or_else(|| dir.to_path_buf());
 
@@ -8179,6 +8517,11 @@ pub fn port_m0_needs_install_or_refresh(rt: RuntimeTarget, dir: &Path) -> bool {
                 || ops::is_embedded_m0_dll_current(&port_dir.join("native").join("dxgi.dll"))
         }
         RuntimeTarget::Lmb | RuntimeTarget::Leila => ops::is_embedded_m0_dll_current(&mods_dll),
+        RuntimeTarget::Cnf => {
+            ops::is_embedded_m0_dll_current(&port_dir.join("bin").join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&port_dir.join("dxgi.dll"))
+                || ops::is_embedded_m0_dll_current(&mods_dll)
+        }
         RuntimeTarget::TrainerOnly => true,
     };
     !current
@@ -9167,16 +9510,16 @@ vrs_enabled = off
 
         let bogdy_json = r#"[
           {"tag_name":"launcher-v2.11.0","name":"Launcher 2.11.0","draft":false,"prerelease":false,
-           "html_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/tag/launcher-v2.11.0",
+           "html_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/tag/launcher-v2.11.0",
            "body":"Launcher","assets":[
-             {"name":"VIctory-Bogdy-Launcher.exe","size":20774400,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/launcher-v2.11.0/VIctory-Bogdy-Launcher.exe"}
+             {"name":"VIctory-Bogdy-Launcher.exe","size":20774400,"browser_download_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/download/launcher-v2.11.0/VIctory-Bogdy-Launcher.exe"}
            ]},
           {"tag_name":"v3.4.1","name":"VIctory Bogdy V3.4.1 (AMD)","draft":false,"prerelease":false,
-           "html_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/tag/v3.4.1",
+           "html_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/tag/v3.4.1",
            "body":"Fixes Radeon stability","assets":[
-             {"name":"victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001","size":50331648,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001"},
-             {"name":"victory-amd.exe","size":44835328,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-amd.exe"},
-             {"name":"SHA256SUMS.txt","size":764,"browser_download_url":"https://victorybogdy.xyz/git/victory-bogdy/victory-bogdy/releases/download/v3.4.1/SHA256SUMS.txt"}
+             {"name":"victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001","size":50331648,"browser_download_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-bogdy-v3.4.1-windows-x64-x86-64-v3.zip.001"},
+             {"name":"victory-amd.exe","size":44835328,"browser_download_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/download/v3.4.1/victory-amd.exe"},
+             {"name":"SHA256SUMS.txt","size":764,"browser_download_url":"https://git.gtahub.st/victory-bogdy/victory-bogdy/releases/download/v3.4.1/SHA256SUMS.txt"}
            ]}
         ]"#;
         assert!(matches!(
@@ -9204,7 +9547,10 @@ vrs_enabled = off
 
         assert!(is_trusted_port_https_url("https://api.github.com/repos/recompdev/tequila/releases").is_ok());
         assert!(is_trusted_port_https_url("https://codefloe.com/api/v1/repos/ClemEsBot1/vodka-continued/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://git.gtahub.st/api/v1/repos/ClemEsBot1/vodka-continued/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://git.gtahub.pk/api/v1/repos/recklessfish/cnf-v2/releases").is_ok());
         assert!(is_trusted_port_https_url("https://victorybogdy.xyz/git/api/v1/repos/victory-bogdy/victory-bogdy/releases").is_ok());
+        assert!(is_trusted_port_https_url("https://git.larpcity.xyz/larpcity/larp/releases").is_ok());
         assert!(is_trusted_port_https_url("https://download.visualstudio.microsoft.com/download/VC_redist.x64.exe").is_ok());
         assert!(is_trusted_port_https_url("http://github.com/recompdev/tequila/releases").is_err());
         assert!(is_trusted_port_https_url("https://americaslauncher.org/evil.zip").is_err());
@@ -9298,15 +9644,18 @@ vrs_enabled = off
 
     #[test]
     fn features_hub_and_new_port_targets_report_clean_state() {
-        assert_eq!(RuntimeTarget::ALL.len(), 9);
-        assert_eq!(PORT_COUNT, 8);
+        assert_eq!(RuntimeTarget::ALL.len(), 10);
+        assert_eq!(PORT_COUNT, 9);
         assert_eq!(RuntimeTarget::Larp.port_index(), Some(0));
         assert_eq!(RuntimeTarget::Leila.port_index(), Some(7));
+        assert_eq!(RuntimeTarget::Cnf.port_index(), Some(8));
         assert_eq!(RuntimeTarget::TrainerOnly.port_index(), None);
         assert_eq!(RuntimeTarget::from_cli("tequila"), Some(RuntimeTarget::Tequila));
         assert_eq!(RuntimeTarget::from_cli("suspect"), Some(RuntimeTarget::Suspect));
         assert_eq!(RuntimeTarget::from_cli("mandy"), Some(RuntimeTarget::Mandy));
         assert_eq!(RuntimeTarget::from_cli("leila"), Some(RuntimeTarget::Leila));
+        assert_eq!(RuntimeTarget::from_cli("cnf"), Some(RuntimeTarget::Cnf));
+        assert_eq!(RuntimeTarget::from_cli("cnf-v2"), Some(RuntimeTarget::Cnf));
 
         let hw = HardwareProfile::detect_basic();
         let specs = inspect_features_hub(RuntimeTarget::Tequila, None, &hw);
@@ -9422,14 +9771,14 @@ vrs_enabled = off
 
         let larp_json = r#"[
           {"tag_name":"v1.4.3","name":"LarpCity v1.4.3 - NVIDIA, AMD, Intel Arc and Linux","draft":false,"prerelease":false,
-           "html_url":"https://git.larpcity.xyz/larpcity/larp/releases/tag/v1.4.3",
+           "html_url":"https://git.gtahub.st/larpcity/larp/releases/tag/v1.4.3",
            "body":"Multi-vendor release",
            "assets":[
-             {"name":"SHA256SUMS.txt","size":420,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/SHA256SUMS.txt"},
-             {"name":"larp-v1.4.3-linux-linux-FULL.zip","size":200000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-linux-linux-FULL.zip"},
-             {"name":"larp-v1.4.3-amd-windows-amd-FULL.zip","size":230000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-amd-windows-amd-FULL.zip"},
-             {"name":"larp-v1.4.3-arc-windows-arc-FULL.zip","size":225000000,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-arc-windows-arc-FULL.zip"},
-             {"name":"larp-v1.4.3-windows-FULL.zip","size":240062261,"browser_download_url":"https://git.larpcity.xyz/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-windows-FULL.zip"}
+             {"name":"SHA256SUMS.txt","size":420,"browser_download_url":"https://git.gtahub.st/larpcity/larp/releases/download/v1.4.3/SHA256SUMS.txt"},
+             {"name":"larp-v1.4.3-linux-linux-FULL.zip","size":200000000,"browser_download_url":"https://git.gtahub.st/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-linux-linux-FULL.zip"},
+             {"name":"larp-v1.4.3-amd-windows-amd-FULL.zip","size":230000000,"browser_download_url":"https://git.gtahub.st/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-amd-windows-amd-FULL.zip"},
+             {"name":"larp-v1.4.3-arc-windows-arc-FULL.zip","size":225000000,"browser_download_url":"https://git.gtahub.st/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-arc-windows-arc-FULL.zip"},
+             {"name":"larp-v1.4.3-windows-FULL.zip","size":240062261,"browser_download_url":"https://git.gtahub.st/larpcity/larp/releases/download/v1.4.3/larp-v1.4.3-windows-FULL.zip"}
            ]}
         ]"#;
 
@@ -9464,5 +9813,167 @@ vrs_enabled = off
             std::cmp::Ordering::Less
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn preserved_paths_and_moonshot_admin_and_refresh_future_proofing() {
+        // User data & versioned shader caches must always be preserved during port updates.
+        assert!(is_preserved_port_rel_path("packs/game.pak"));
+        assert!(is_preserved_port_rel_path("cache-v08/pso.bin"));
+        assert!(is_preserved_port_rel_path("cache-v09/pso.bin"));
+        assert!(is_preserved_port_rel_path("cache-v10/pso.bin"));
+        assert!(is_preserved_port_rel_path("screenshots/shot.png"));
+        assert!(is_preserved_port_rel_path("suspect-cache/pso.bin"));
+        assert!(is_preserved_port_rel_path("env.ini"));
+        assert!(is_preserved_port_rel_path("lmb.toml"));
+        // Runtime binaries & manifests must still update cleanly.
+        assert!(!is_preserved_port_rel_path("tools/larp_runtime.dll"));
+        assert!(!is_preserved_port_rel_path("larp-launcher.exe"));
+        assert!(!is_preserved_port_rel_path("release-manifest.json"));
+
+        let tmp = std::env::temp_dir().join(format!("m0_lmb_uni_fp_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let moon = tmp.join("moonshot");
+        std::fs::create_dir_all(moon.join("tools")).unwrap();
+        std::fs::write(moon.join("larp-launcher.exe"), b"MZ").unwrap();
+        std::fs::write(
+            moon.join("release-manifest.json"),
+            r#"{"package_format":"moonshot-v1","version":"0.9.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(moon.join("tools").join("larp_runtime.dll"), b"MZ").unwrap();
+
+        let legacy = tmp.join("legacy");
+        std::fs::create_dir_all(legacy.join("bin")).unwrap();
+        std::fs::write(legacy.join("lmb.toml"), "[meta]\nprofile = \"ps5_pro\"\n").unwrap();
+        std::fs::write(legacy.join("bin").join("larp.exe"), b"MZ").unwrap();
+
+        let mut nv_hw = HardwareProfile::detect_basic();
+        nv_hw.is_nvidia = true;
+
+        let moon_paths = UniversalPaths {
+            lmb: Some(moon.clone()),
+            ..UniversalPaths::default()
+        };
+        assert!(
+            admin_requirement_reason_unprivileged(&moon_paths, &nv_hw, RuntimeTarget::Lmb)
+                .is_none()
+        );
+        let legacy_paths = UniversalPaths {
+            lmb: Some(legacy.clone()),
+            ..UniversalPaths::default()
+        };
+        assert!(
+            admin_requirement_reason_unprivileged(&legacy_paths, &nv_hw, RuntimeTarget::Lmb)
+                .is_some()
+        );
+        let empty_paths = UniversalPaths::default();
+        assert!(
+            admin_requirement_reason_unprivileged(&empty_paths, &nv_hw, RuntimeTarget::Lmb)
+                .is_some()
+        );
+
+        // Fresh Moonshot dir needs install before install_m0_lmb, and does NOT need it after.
+        assert!(port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &moon));
+        ops::install_m0_lmb(
+            &moon,
+            &nv_hw,
+            ops::HotkeySettings::default(),
+            ops::PresetChoice::KeepCurrent,
+        )
+        .expect("install_m0_lmb moonshot");
+        assert!(!port_m0_needs_install_or_refresh(RuntimeTarget::Lmb, &moon));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cnf_v2_forgejo_release_calver_and_7z_asset_selection() {
+        let repo = port_upstream_repo(RuntimeTarget::Cnf);
+        assert_eq!(repo.host_kind, RepoHostKind::Forgejo);
+        assert_eq!(
+            repo.api_url,
+            "https://git.gtahub.pk/api/v1/repos/recklessfish/cnf-v2/releases?limit=10"
+        );
+        assert!(is_trusted_port_https_url(repo.api_url).is_ok());
+
+        let cnf_json = r#"[
+          {"tag_name":"v2027.01.01.10.14","name":"v2027.01.01.10.14","draft":false,"prerelease":false,
+           "html_url":"https://git.gtahub.pk/recklessfish/cnf-v2/releases/tag/v2027.01.01.10.14",
+           "body":"cnf D3D12 release",
+           "assets":[
+             {"name":"cnf-ee424ca0e9.7z","size":226021277,"browser_download_url":"https://git.gtahub.st/recklessfish/cnf-v2/releases/download/v2027.01.01.10.14/cnf-ee424ca0e9.7z"}
+           ]}
+        ]"#;
+        assert_eq!(
+            compare_port_versions("v2027.01.01.09.59", "v2027.01.01.10.14"),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_port_versions("v2027.01.01.10.14", "v2027.01.01.10.14"),
+            std::cmp::Ordering::Equal
+        );
+        assert!(matches!(
+            evaluate_port_releases_json(RuntimeTarget::Cnf, Some("v2026.12.31.23.00"), cnf_json),
+            PortUpdateState::UpdateAvailable { latest, asset_name, .. }
+                if latest == "v2027.01.01.10.14" && asset_name == "cnf-ee424ca0e9.7z"
+        ));
+    }
+
+    #[test]
+    fn dlss5_build_status_and_top_notch_opt_out_work_across_ports() {
+        let mut nv = HardwareProfile::detect_basic();
+        nv.is_nvidia = true;
+        nv.is_amd = false;
+        nv.is_intel = false;
+        nv.vram_mb = 16_384;
+
+        let mut cfg = BoostConfig::for_hardware(&nv);
+        Top5Preset::TopNotchVisuals.apply_to_config(&mut cfg, &nv);
+        assert!(cfg.ultra_rt_visuals);
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Vodka, &cfg, &nv, false),
+            BuildDlss5Status::Enabled
+        );
+        let vram_on = estimate_vram_and_fps(&cfg, &nv, RuntimeTarget::Vodka).vram_high_gb;
+
+        // Turning DLSS 5 OFF while on Top-Notch keeps Ultra RT ON and lowers VRAM.
+        let mut cp = false;
+        step_setting(SettingId::Dlss5Neural, 1, &mut cfg, &nv, &mut cp);
+        assert!(cfg.ultra_rt_visuals);
+        assert!(cfg.dlss5_neural_opt_out);
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Vodka, &cfg, &nv, false),
+            BuildDlss5Status::Disabled
+        );
+        let vram_off = estimate_vram_and_fps(&cfg, &nv, RuntimeTarget::Vodka).vram_high_gb;
+        assert!(vram_off < vram_on, "{vram_off} should be < {vram_on}");
+
+        // Re-applying Top-Notch preserves the opt-out flag.
+        Top5Preset::TopNotchVisuals.apply_to_config(&mut cfg, &nv);
+        assert!(cfg.dlss5_neural_opt_out);
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Vodka, &cfg, &nv, false),
+            BuildDlss5Status::Disabled
+        );
+
+        // Ports without M0/Larp neural_rendering report UnsupportedBuild.
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Cnf, &cfg, &nv, false),
+            BuildDlss5Status::UnsupportedBuild
+        );
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Lmb, &cfg, &nv, false),
+            BuildDlss5Status::UnsupportedBuild
+        );
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Leila, &cfg, &nv, false),
+            BuildDlss5Status::UnsupportedBuild
+        );
+        assert_eq!(
+            build_dlss5_status(RuntimeTarget::Bogdy, &cfg, &nv, true),
+            BuildDlss5Status::UnsupportedBuild
+        );
     }
 }

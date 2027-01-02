@@ -16,8 +16,10 @@ use m0_mod_menu::updater::UpdateState;
 use crate::i18n_setup::uni_t;
 use crate::ui_render::{
     FontRole, LauncherRenderer, draw_uni_logo_globe, draw_uni_logo_terminal, draw_uni_nav_graphics,
-    draw_uni_nav_home, draw_uni_nav_keybinds, draw_uni_nav_settings, draw_uni_nav_tuning,
+    draw_uni_nav_home, draw_uni_nav_keybinds, draw_uni_nav_saves, draw_uni_nav_settings,
+    draw_uni_nav_tuning,
 };
+use crate::save_manager::{PortSavePermission, format_unix_timestamp};
 use crate::ui_state::{
     HitId, LauncherState, LogSeverity, UNI_DOCK_H, UNI_INSPECT_W, UNI_RAIL_W, UNI_TOP_H, UiRect,
     UniversalTab,
@@ -182,6 +184,7 @@ pub fn render_universal(r: &mut LauncherRenderer, state: &mut LauncherState, dra
         UniversalTab::Tuning => {
             draw_settings_view(r, state, &pal, main_x, main_y, main_w, main_h, true)
         }
+        UniversalTab::Saves => draw_saves_view(r, state, &pal, main_x, main_y, main_w, main_h),
         UniversalTab::Keybinds => draw_keybinds_view(r, state, &pal, main_x, main_y, main_w, main_h),
         UniversalTab::Settings => {
             draw_settings_tab_view(r, state, &pal, main_x, main_y, main_w, main_h)
@@ -385,7 +388,8 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
     let px = 198;
     let py = UNI_TOP_H + 4;
     let pw = 574;
-    let ph = 248;
+    let rows = ((RuntimeTarget::ALL.len() + 2) / 3) as i32;
+    let ph = 58 + rows * 65;
     state.push_hit(UiRect::new(px, py, pw, ph), HitId::None);
     {
         let mut c = r.canvas();
@@ -395,13 +399,14 @@ fn draw_port_picker_popover(r: &mut LauncherRenderer, state: &mut LauncherState,
         c.stroke_rounded_rect(px, py, pw, ph, 12, pal.border_strong);
         c.fill_rect(px + 12, py + 40, pw - 24, 1, pal.border_subtle);
     }
+    let picker_title = format!("Select GTA VI Port / Build ({})", RuntimeTarget::ALL.len());
     r.draw_text_ellipsis(
         px + 14,
         py + 12,
         px + pw - 160,
         FontRole::UiBold,
         13,
-        uni_t(lang, "Select GTA VI Port / Build (9)"),
+        &picker_title,
         pal.text_primary,
     );
     let chk_lbl = uni_t(lang, "↻ Check All Repos");
@@ -551,7 +556,7 @@ fn draw_top_command_bar(
 
     // Brand text (dynamically spaced so M0 UNIVERSAL and version badge never overlap)
     let brand_lbl = "M0 UNIVERSAL";
-    let brand_w = r.measure(FontRole::UiBold, 11, brand_lbl);
+    let brand_w = r.measure(FontRole::UiBold, 10, brand_lbl);
     let short_ver = format!(
         "v{}",
         APP_VERSION
@@ -559,16 +564,25 @@ fn draw_top_command_bar(
             .map(|(maj_min, _)| maj_min)
             .unwrap_or(APP_VERSION)
     );
-    let vpill_w = 34;
-    let vpill_x = (70 + brand_w + 2).min(190 - vpill_w);
-    r.draw_text(70, 12, vpill_x - 2, FontRole::UiBold, 11, brand_lbl, pal.text_primary);
+    let vpill_w = (r.measure(FontRole::MonoBold, 9, &short_ver) + 10).clamp(32, 44);
+    let vpill_x = (70 + brand_w + 4).min(190 - vpill_w).max(146);
+    r.draw_text_ellipsis(70, 12, vpill_x - 4, FontRole::UiBold, 10, brand_lbl, pal.text_primary);
     {
         let mut c = r.canvas();
         c.fill_rounded_rect(vpill_x, 11, vpill_w, 16, 4, pal.accent_soft);
         c.stroke_rounded_rect(vpill_x, 11, vpill_w, 16, 4, with_alpha(pal.accent, 110));
     }
     let lang = state.language;
-    r.draw_text(vpill_x + 4, 13, vpill_x + vpill_w - 2, FontRole::MonoBold, 9, &short_ver, pal.accent);
+    let vp_tw = r.measure(FontRole::MonoBold, 9, &short_ver);
+    r.draw_text(
+        vpill_x + ((vpill_w - vp_tw) / 2).max(2),
+        13,
+        vpill_x + vpill_w - 2,
+        FontRole::MonoBold,
+        9,
+        &short_ver,
+        pal.accent,
+    );
     r.draw_text_ellipsis(
         70,
         29,
@@ -916,9 +930,9 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
 
     for (idx, &tab) in UniversalTab::ALL.iter().enumerate() {
         let bx = 4;
-        let by = rail_y + 12 + (idx as i32) * 56;
+        let by = rail_y + 8 + (idx as i32) * 48;
         let bw = UNI_RAIL_W - 8;
-        let bh = 48;
+        let bh = 42;
         let rc = UiRect::new(bx, by, bw, bh);
         let active = state.uni_tab == tab;
         let hover = state.hover_id == HitId::UniNav(tab);
@@ -936,31 +950,31 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
             if active {
                 c.fill_rounded_rect(bx, by, bw, bh, 11, pal.accent_soft);
                 c.stroke_rounded_rect(bx, by, bw, bh, 11, with_alpha(pal.accent, 115));
-                c.draw_glow_left_bar(0, by + 8, bh - 16, pal.accent);
+                c.draw_glow_left_bar(0, by + 7, bh - 14, pal.accent);
             } else if hover {
                 c.fill_rounded_rect(bx, by, bw, bh, 11, Rgba::new(255, 255, 255, 18));
             }
             let icx = (bx + bw / 2) as f32;
-            let icy = (by + 16) as f32;
+            let icy = (by + 15) as f32;
             match tab {
                 UniversalTab::Home => draw_uni_nav_home(&mut c, icx, icy, col),
                 UniversalTab::Graphics => draw_uni_nav_graphics(&mut c, icx, icy, col),
                 UniversalTab::Tuning => draw_uni_nav_tuning(&mut c, icx, icy, col),
+                UniversalTab::Saves => draw_uni_nav_saves(&mut c, icx, icy, col),
                 UniversalTab::Keybinds => draw_uni_nav_keybinds(&mut c, icx, icy, col),
                 UniversalTab::Settings => draw_uni_nav_settings(&mut c, icx, icy, col),
             }
         }
 
         let lbl = uni_t(state.language, tab.short_label());
-        // Subtract TextCache's 6px padding when centering so labels sit optically centered without premature ellipsis.
-        let lw_ink = (r.measure(FontRole::UiBold, 9, lbl) - 6).max(0);
-        let lx = bx + ((bw - lw_ink) / 2).max(1);
-        r.draw_text(
+        let lw_ink = (r.measure(FontRole::UiBold, 8, lbl) - 4).max(0);
+        let lx = bx + ((bw - lw_ink) / 2).max(2);
+        r.draw_text_ellipsis(
             lx,
-            by + 30,
-            bx + bw,
+            by + 27,
+            bx + bw - 1,
             FontRole::UiBold,
-            9,
+            8,
             lbl,
             col,
         );
@@ -968,7 +982,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     }
 
     // Bottom Quick Links: Official Discord Clyde, Official Buy Me a Coffee Cup, Language Globe + tag, Terminal
-    let foot_y = (rail_y + rail_h - 186).max(rail_y + 298);
+    let foot_y = (rail_y + rail_h - 196).max(rail_y + 296);
     {
         let mut c = r.canvas();
         c.fill_rect(12, foot_y - 10, UNI_RAIL_W - 24, 1, pal.border_subtle);
@@ -1002,7 +1016,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     state.push_hit(dc_rc, HitId::BtnJoinDiscord);
 
     // 2. Official Buy Me a Coffee Logo Tile (dark warm tile so yellow/white/black cup pops)
-    let bmac_rc = UiRect::new(13, foot_y + 44, 42, 36);
+    let bmac_rc = UiRect::new(13, foot_y + 46, 42, 36);
     let bmac_hov = state.hover_id == HitId::BtnSupportCreator;
     {
         let mut c = r.canvas();
@@ -1029,7 +1043,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     state.push_hit(bmac_rc, HitId::BtnSupportCreator);
 
     // 3. World Globe + Corner Language Pill Tile (EN / TR / 中)
-    let lang_rc = UiRect::new(13, foot_y + 88, 42, 36);
+    let lang_rc = UiRect::new(13, foot_y + 92, 42, 36);
     let lang_hov = state.hover_id == HitId::UniLangCycle;
     let lang_tag = match state.language {
         Language::English => "EN",
@@ -1062,14 +1076,14 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         );
         // Crisp corner language pill in bottom-right of tile
         let pill_w = if state.language == Language::Chinese { 16 } else { 20 };
-        let px = lang_rc.x + lang_rc.w - pill_w + 3;
+        let px = lang_rc.x + lang_rc.w - pill_w + 1;
         let py = lang_rc.y + lang_rc.h - 13;
         c.fill_rounded_rect(px, py, pill_w, 13, 4, pal.bg_rail);
         c.stroke_rounded_rect(px, py, pill_w, 13, 4, if lang_hov { pal.accent } else { pal.border_strong });
     }
     {
         let pill_w = if state.language == Language::Chinese { 16 } else { 20 };
-        let px = lang_rc.x + lang_rc.w - pill_w + 3;
+        let px = lang_rc.x + lang_rc.w - pill_w + 1;
         let py = lang_rc.y + lang_rc.h - 13;
         let tw = r.measure(FontRole::MonoBold, 8, lang_tag);
         r.draw_text(
@@ -1085,7 +1099,7 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
     state.push_hit(lang_rc, HitId::UniLangCycle);
 
     // 4. Terminal Console Window + Non-Overlapping Count Badge Tile
-    let log_rc = UiRect::new(13, foot_y + 132, 42, 36);
+    let log_rc = UiRect::new(13, foot_y + 142, 42, 36);
     let log_hov = state.hover_id == HitId::BtnActivityLog;
     let log_cnt_str = if state.logs.is_empty() {
         None
@@ -1130,16 +1144,16 @@ fn draw_left_rail(r: &mut LauncherRenderer, state: &mut LauncherState, pal: &Uni
         );
         if let Some(ref cnt) = log_cnt_str {
             let bw = if cnt.len() >= 2 { 20 } else { 15 };
-            let bx = log_rc.x + log_rc.w - bw + 5;
-            let by = log_rc.y - 5;
+            let bx = log_rc.x + log_rc.w - bw + 3;
+            let by = log_rc.y - 3;
             c.fill_rounded_rect(bx - 1, by - 1, bw + 2, 16, 8, pal.bg_rail);
             c.fill_rounded_rect(bx, by, bw, 14, 7, pal.accent);
         }
     }
     if let Some(ref cnt) = log_cnt_str {
         let bw = if cnt.len() >= 2 { 20 } else { 15 };
-        let bx = log_rc.x + log_rc.w - bw + 5;
-        let by = log_rc.y - 5;
+        let bx = log_rc.x + log_rc.w - bw + 3;
+        let by = log_rc.y - 3;
         let tw = r.measure(FontRole::MonoBold, 9, cnt);
         r.draw_text(
             bx + ((bw - tw) / 2).max(1),
@@ -1267,8 +1281,12 @@ fn draw_home_view(
     r.draw_text_ellipsis(cx + 22, cy + 4, cx + 242, FontRole::MonoBold, 10, &arch_tag, pal.accent);
 
     // Top-right prominent actions: "Fine-Tune Graphics" + "⚡ Fix & Install All Runtimes"
-    let btn_fix = UiRect::new(cx + cw - 242, cy + 10, 242, 34);
-    let btn_gfx = UiRect::new(btn_fix.x - 156, cy + 10, 146, 34);
+    let gfx_lbl = uni_t(lang, "◈ Fine-Tune Graphics");
+    let fix_lbl = uni_t(lang, "⚡ Fix & Install All Runtimes");
+    let fix_w = (r.measure(FontRole::UiBold, 11, fix_lbl) + 24).clamp(228, 276);
+    let gfx_w = (r.measure(FontRole::UiBold, 11, gfx_lbl) + 24).clamp(162, 214);
+    let btn_fix = UiRect::new(cx + cw - fix_w, cy + 10, fix_w, 34);
+    let btn_gfx = UiRect::new(btn_fix.x - gfx_w - 10, cy + 10, gfx_w, 34);
     let hov_gfx = state.hover_id == HitId::UniNav(UniversalTab::Graphics);
     let hov_fix = state.hover_id == HitId::UniOneClickFixAll;
     {
@@ -1310,7 +1328,6 @@ fn draw_home_view(
             Rgba::new(255, 255, 255, 135),
         );
     }
-    let gfx_lbl = uni_t(lang, "◈ Fine-Tune Graphics");
     let gfx_tw = r.measure(FontRole::UiBold, 11, gfx_lbl);
     r.draw_text_ellipsis(
         btn_gfx.x + ((btn_gfx.w - gfx_tw) / 2).max(4),
@@ -1321,7 +1338,6 @@ fn draw_home_view(
         gfx_lbl,
         pal.text_primary,
     );
-    let fix_lbl = uni_t(lang, "⚡ Fix & Install All Runtimes");
     let fix_tw = r.measure(FontRole::UiBold, 11, fix_lbl);
     r.draw_text_ellipsis(
         btn_fix.x + ((btn_fix.w - fix_tw) / 2).max(4),
@@ -1358,11 +1374,12 @@ fn draw_home_view(
     );
     cy += 22;
 
-    // 9-Port Quick Switcher Strip (all 9 targets immediately visible in 1 click on Home)
+    // Port Quick Switcher Strip (all targets immediately visible in 1 click on Home)
     let strip_gap = 6;
-    let strip_pw = (cw - strip_gap * 8) / 9;
+    let n_rt = RuntimeTarget::ALL.len() as i32;
+    let strip_pw = (cw - strip_gap * (n_rt - 1)) / n_rt;
     let strip_h = 30;
-    let strip_x0 = cx + (cw - (strip_pw * 9 + strip_gap * 8)) / 2;
+    let strip_x0 = cx + (cw - (strip_pw * n_rt + strip_gap * (n_rt - 1))) / 2;
     for (i, &rt) in RuntimeTarget::ALL.iter().enumerate() {
         let px = strip_x0 + (i as i32) * (strip_pw + strip_gap);
         let rc = UiRect::new(px, cy, strip_pw, strip_h);
@@ -1432,16 +1449,28 @@ fn draw_home_view(
     let card_gap = 12;
     let card_w = (cw - card_gap * 3) / 4;
     let card_h = 70;
+    let dlss5_st = universal_ops::build_dlss5_status(
+        active_rt,
+        &state.uni_cfg,
+        &state.hw,
+        state.bogdy_amd_only_engine,
+    );
+    let gpu_pill = match dlss5_st {
+        universal_ops::BuildDlss5Status::Enabled => "DLSS 5 ON",
+        universal_ops::BuildDlss5Status::Disabled => "DLSS 5 OFF",
+        universal_ops::BuildDlss5Status::UnsupportedBuild => "DLSS 5 N/A",
+        universal_ops::BuildDlss5Status::NonNvidiaGpu => {
+            if state.hw.is_amd {
+                "AMD FSR 4"
+            } else {
+                "XeSS"
+            }
+        }
+    };
     let cards = [
         (
             uni_t(lang, "GPU PIPELINE"),
-            if state.hw.is_amd {
-                "AMD FSR 4"
-            } else if state.hw.is_intel {
-                "XeSS"
-            } else {
-                "DLSS 5"
-            },
+            gpu_pill,
             format!("{} • {}GB", state.hw.short_gpu_name(), state.hw.vram_gb_rounded()),
             format!("{}: {:.1}–{:.1} GB", uni_t(lang, "Est. VRAM"), est.vram_low_gb, est.vram_high_gb),
             pal.accent,
@@ -1488,6 +1517,18 @@ fn draw_home_view(
 
     for (i, (kicker, pill, main_val, sub_val, col)) in cards.iter().enumerate() {
         let kx = cx + (i as i32) * (card_w + card_gap);
+        let pill_w = (r.measure(FontRole::MonoBold, 9, pill) + 12).clamp(48, 92);
+        let pill_x = kx + card_w - pill_w - 10;
+        let is_dlss_pill = i == 0 && state.hw.is_nvidia;
+        let (pill_bg, pill_fg) = if is_dlss_pill {
+            match dlss5_st {
+                universal_ops::BuildDlss5Status::Enabled => (Rgba::new(34, 211, 138, 40), pal.success),
+                universal_ops::BuildDlss5Status::Disabled => (Rgba::new(251, 180, 36, 36), pal.warning),
+                _ => (Rgba::new(255, 255, 255, 16), pal.text_muted),
+            }
+        } else {
+            (Rgba::new(255, 255, 255, 18), pal.text_primary)
+        };
         {
             let mut c = r.canvas();
             c.fill_rounded_rect(kx, cy, card_w, card_h, 12, pal.bg_surface);
@@ -1503,18 +1544,31 @@ fn draw_home_view(
                     pal.border_subtle
                 },
             );
-            c.fill_rounded_rect(kx + card_w - 72, cy + 7, 62, 17, 5, Rgba::new(255, 255, 255, 18));
+            c.fill_rounded_rect(pill_x, cy + 7, pill_w, 17, 5, pill_bg);
+            if is_dlss_pill {
+                c.stroke_rounded_rect(pill_x, cy + 7, pill_w, 17, 5, with_alpha(pill_fg, 140));
+            }
         }
-        r.draw_text(kx + 12, cy + 9, kx + card_w - 76, FontRole::UiBold, 10, kicker, *col);
+        r.draw_text_ellipsis(kx + 12, cy + 9, pill_x - 4, FontRole::UiBold, 10, kicker, *col);
+        let pill_tw = r.measure(FontRole::MonoBold, 9, pill);
         r.draw_text_ellipsis(
-            kx + card_w - 68,
+            pill_x + ((pill_w - pill_tw) / 2).max(4),
             cy + 9,
-            kx + card_w - 12,
+            pill_x + pill_w - 2,
             FontRole::MonoBold,
             9,
             pill,
-            pal.text_primary,
+            pill_fg,
         );
+        if is_dlss_pill
+            && matches!(
+                dlss5_st,
+                universal_ops::BuildDlss5Status::Enabled
+                    | universal_ops::BuildDlss5Status::Disabled
+            )
+        {
+            state.push_hit(UiRect::new(pill_x, cy + 7, pill_w, 17), HitId::UniToggleBuildDlss5);
+        }
         r.draw_text_ellipsis(kx + 12, cy + 29, kx + card_w - 10, FontRole::UiBold, 13, main_val, pal.text_primary);
         r.draw_text_ellipsis(kx + 12, cy + 48, kx + card_w - 10, FontRole::MonoReg, 10, sub_val, pal.text_secondary);
     }
@@ -2274,7 +2328,59 @@ fn draw_home_view(
     } else {
         stock_rc.x - 10
     };
-    let sub_x = cx + 16 + ph_w + 10;
+    let mut sub_x = cx + 16 + ph_w + 10;
+    // Per-build DLSS 5 indicator & independent toggle pill (works even with Top-Notch active!)
+    if state.hw.is_nvidia {
+        let (d_lbl, d_col, d_bg, d_clickable) = match dlss5_st {
+            universal_ops::BuildDlss5Status::Enabled => (
+                "● DLSS 5: ON",
+                pal.success,
+                Rgba::new(34, 211, 138, 36),
+                true,
+            ),
+            universal_ops::BuildDlss5Status::Disabled => (
+                "○ DLSS 5: OFF",
+                pal.warning,
+                Rgba::new(251, 180, 36, 30),
+                true,
+            ),
+            _ => (
+                "○ DLSS 5: N/A",
+                pal.text_muted,
+                Rgba::new(255, 255, 255, 14),
+                false,
+            ),
+        };
+        let d_w = (r.measure(FontRole::MonoBold, 10, d_lbl) + 18).clamp(96, 128);
+        if sub_x + d_w <= sub_max_x {
+            let d_rc = UiRect::new(sub_x, cy + 8, d_w, 24);
+            let d_hov = d_clickable && state.hover_id == HitId::UniToggleBuildDlss5;
+            {
+                let mut c = r.canvas();
+                c.fill_rounded_rect(
+                    d_rc.x,
+                    d_rc.y,
+                    d_rc.w,
+                    d_rc.h,
+                    7,
+                    if d_hov { with_alpha(d_col, 62) } else { d_bg },
+                );
+                c.stroke_rounded_rect(d_rc.x, d_rc.y, d_rc.w, d_rc.h, 7, with_alpha(d_col, 150));
+            }
+            let d_tw = r.measure(FontRole::MonoBold, 10, d_lbl);
+            r.draw_text_ellipsis(
+                d_rc.x + ((d_rc.w - d_tw) / 2).max(4),
+                d_rc.y + 6,
+                d_rc.x + d_rc.w - 4,
+                FontRole::MonoBold,
+                10,
+                d_lbl,
+                d_col,
+            );
+            state.push_hit(d_rc, HitId::UniToggleBuildDlss5);
+            sub_x = d_rc.x + d_rc.w + 10;
+        }
+    }
     if sub_max_x > sub_x + 60 {
         r.draw_text_ellipsis(
             sub_x,
@@ -2425,17 +2531,31 @@ fn draw_home_view(
         }
         RuntimeTarget::Lmb => {
             if state.hw.is_nvidia {
-                action_items.push((
-                    uni_t(lang, "LMB NVIDIA Shader Heap Fix (nvprofile)").into(),
-                    if state.lmb_nvprofile_ok == Some(true) {
-                        "1024M+ OK"
-                    } else {
-                        uni_t(lang, "RUN FIX")
-                    }
-                    .into(),
-                    HitId::BtnLmbNvProfile,
-                    u8::from(state.lmb_nvprofile_ok == Some(true)),
-                ));
+                let moonshot = state
+                    .uni_paths
+                    .lmb
+                    .as_deref()
+                    .is_some_and(crate::ops::is_lmb_moonshot);
+                if moonshot {
+                    action_items.push((
+                        uni_t(lang, "LMB v0.9+ NVIDIA Cache").into(),
+                        "LAUNCHER AUTO".into(),
+                        HitId::BtnLmbNvProfile,
+                        1,
+                    ));
+                } else {
+                    action_items.push((
+                        uni_t(lang, "LMB NVIDIA Shader Heap Fix (nvprofile)").into(),
+                        if state.lmb_nvprofile_ok == Some(true) {
+                            "1024M+ OK"
+                        } else {
+                            uni_t(lang, "RUN FIX")
+                        }
+                        .into(),
+                        HitId::BtnLmbNvProfile,
+                        u8::from(state.lmb_nvprofile_ok == Some(true)),
+                    ));
+                }
             }
             action_items.push((
                 uni_t(lang, "Toggle Beer RR Raw").into(),
@@ -2453,6 +2573,26 @@ fn draw_home_view(
                 uni_t(lang, "Open LMB Cache").into(),
                 uni_t(lang, "OPEN DIR").into(),
                 HitId::BtnLmbOpenCache,
+                0,
+            ));
+        }
+        RuntimeTarget::Cnf => {
+            action_items.push((
+                uni_t(lang, "CNF Texture + Zlib Caches").into(),
+                uni_t(lang, "OPEN DATA").into(),
+                HitId::BtnCnfOpenData,
+                1,
+            ));
+            action_items.push((
+                uni_t(lang, "Auto-Link GTA VI Path (game.txt)").into(),
+                uni_t(lang, "LINK GAME").into(),
+                HitId::BtnCnfAutoLinkGame,
+                0,
+            ));
+            action_items.push((
+                uni_t(lang, "Launch CNF via launch.cmd").into(),
+                uni_t(lang, "SAFE RUN").into(),
+                HitId::BtnSafeLaunch,
                 0,
             ));
         }
@@ -4348,23 +4488,35 @@ fn draw_uni_activity_drawer(r: &mut LauncherRenderer, state: &mut LauncherState,
     let lang = state.language;
     r.draw_text(dx + 14, dy + 10, dx + 320, FontRole::MonoBold, 11, uni_t(lang, ">_ M0 UNIVERSAL ACTIVITY LOG"), pal.accent);
 
-    let copy_rc = UiRect::new(dx + dw - 150, dy + 7, 84, 22);
-    let close_rc = UiRect::new(dx + dw - 58, dy + 7, 46, 22);
+    let close_rc = UiRect::new(dx + dw - 76, dy + 7, 64, 22);
+    let copy_rc = UiRect::new(close_rc.x - 94, dy + 7, 86, 22);
     {
         let mut c = r.canvas();
         c.fill_rounded_rect(copy_rc.x, copy_rc.y, copy_rc.w, copy_rc.h, 6, pal.bg_elevated);
         c.fill_rounded_rect(close_rc.x, close_rc.y, close_rc.w, close_rc.h, 6, pal.bg_elevated);
     }
+    let copy_lbl = if state.copied_log_until.is_some() { uni_t(lang, "Copied!") } else { uni_t(lang, "Copy Log") };
+    let copy_tw = r.measure(FontRole::UiBold, 10, copy_lbl);
     r.draw_text_ellipsis(
-        copy_rc.x + 10,
+        copy_rc.x + ((copy_rc.w - copy_tw) / 2).max(4),
         copy_rc.y + 4,
         copy_rc.x + copy_rc.w - 4,
         FontRole::UiBold,
         10,
-        if state.copied_log_until.is_some() { uni_t(lang, "Copied!") } else { uni_t(lang, "Copy Log") },
+        copy_lbl,
         pal.text_secondary,
     );
-    r.draw_text_ellipsis(close_rc.x + 8, close_rc.y + 4, close_rc.x + close_rc.w - 4, FontRole::UiBold, 10, uni_t(lang, "Close"), pal.text_secondary);
+    let close_lbl = uni_t(lang, "Close");
+    let close_tw = r.measure(FontRole::UiBold, 10, close_lbl);
+    r.draw_text_ellipsis(
+        close_rc.x + ((close_rc.w - close_tw) / 2).max(4),
+        close_rc.y + 4,
+        close_rc.x + close_rc.w - 4,
+        FontRole::UiBold,
+        10,
+        close_lbl,
+        pal.text_secondary,
+    );
     state.push_hit(copy_rc, HitId::DrawerCopyLog);
     state.push_hit(close_rc, HitId::DrawerClose);
 
@@ -4514,4 +4666,597 @@ fn draw_uni_uninstall_launcher_modal(
     );
     state.push_hit(cancel_rc, HitId::ModalCancelUninstall);
     state.push_hit(confirm_rc, HitId::ModalConfirmUninstallLauncher);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_saves_view(
+    r: &mut LauncherRenderer,
+    state: &mut LauncherState,
+    pal: &UniPalette,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) {
+    let lang = state.language;
+    let cx = x + 22;
+    let cw = (w - 44).max(600);
+
+    // Pre-compute sorted ports (detected/with-saves first) and dynamic total height
+    let mut port_order: Vec<usize> = (0..state.save_snapshot.ports.len()).collect();
+    port_order.sort_by_key(|&i| {
+        let p = &state.save_snapshot.ports[i];
+        let has_saves = p.container_count > 0;
+        let has_root = p.save_root.is_some();
+        (!has_saves, !has_root, i)
+    });
+
+    let card1_h = 92;
+    let card2_h = 266;
+    let port_row_h = 46;
+    let card3_h = 46 + (port_order.len() as i32) * port_row_h + 8;
+    let slot_count = state.save_snapshot.vault_slots.len();
+    let slot_row_h = 34;
+    let card4_h = 46 + if slot_count == 0 { 44 } else { (slot_count as i32) * slot_row_h } + 10;
+    let total_h = 18 + card1_h + 12 + card2_h + 12 + card3_h + 12 + card4_h + 22;
+    state.uni_max_scroll = (total_h - h).max(0);
+    state.uni_scroll_y = state.uni_scroll_y.clamp(0, state.uni_max_scroll);
+
+    let mut cy = y + 16 - state.uni_scroll_y;
+
+    // -------------------------------------------------------------------------
+    // Card 1 — Universal Save Vault Banner & Quick Actions
+    // -------------------------------------------------------------------------
+    let sync_master_on = state.save_prefs.universal_sync_enabled;
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(cx, cy, cw, card1_h, 13, pal.bg_surface);
+        c.stroke_rounded_rect(
+            cx,
+            cy,
+            cw,
+            card1_h,
+            13,
+            if sync_master_on {
+                with_alpha(pal.accent, 150)
+            } else {
+                pal.border_strong
+            },
+        );
+        c.fill_rounded_rect(cx + 1, cy + 12, 4, card1_h - 24, 2, pal.accent);
+    }
+    r.draw_text_ellipsis(
+        cx + 18,
+        cy + 14,
+        cx + cw - 420,
+        FontRole::Title,
+        17,
+        uni_t(lang, "Universal Save Manager"),
+        pal.text_primary,
+    );
+    r.draw_text_ellipsis(
+        cx + 18,
+        cy + 39,
+        cx + cw - 420,
+        FontRole::UiReg,
+        11,
+        uni_t(
+            lang,
+            "Single Universal Save Vault across all 9 builds with lossless Larp ↔ CNF v2 conversion & rollback backups.",
+        ),
+        pal.text_secondary,
+    );
+    let latest_str = match &state.save_snapshot.vault_latest_title {
+        Some(t) => format!(
+            "Vault: {} slot(s)  ·  Latest: {} ({})  ·  {} rollback backup(s)",
+            slot_count,
+            t,
+            format_unix_timestamp(state.save_snapshot.vault_latest_mtime),
+            state.save_snapshot.total_backups
+        ),
+        None => format!(
+            "Vault: Empty  ·  {} rollback backup(s)  ·  Pull from any build below",
+            state.save_snapshot.total_backups
+        ),
+    };
+    r.draw_text_ellipsis(
+        cx + 18,
+        cy + 61,
+        cx + cw - 420,
+        FontRole::MonoReg,
+        10,
+        &latest_str,
+        pal.accent,
+    );
+
+    let open_rc = UiRect::new(cx + cw - 118, cy + 29, 102, 34);
+    let sync_rc = UiRect::new(open_rc.x - 196, cy + 29, 186, 34);
+    let scan_rc = UiRect::new(sync_rc.x - 84, cy + 29, 76, 34);
+    let hov_open = state.hover_id == HitId::UniSaveOpenVault;
+    let hov_sync = state.hover_id == HitId::UniSaveSyncAll;
+    let hov_scan = state.hover_id == HitId::UniSaveRefresh;
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(
+            scan_rc.x,
+            scan_rc.y,
+            scan_rc.w,
+            scan_rc.h,
+            8,
+            if hov_scan { Rgba::new(40, 48, 68, 255) } else { pal.bg_elevated },
+        );
+        c.stroke_rounded_rect(scan_rc.x, scan_rc.y, scan_rc.w, scan_rc.h, 8, pal.border_strong);
+
+        let sync_bg = if sync_master_on {
+            if hov_sync { Rgba::new(72, 240, 255, 255) } else { pal.accent }
+        } else if hov_sync {
+            Rgba::new(42, 48, 64, 255)
+        } else {
+            pal.bg_elevated
+        };
+        c.fill_rounded_rect(sync_rc.x, sync_rc.y, sync_rc.w, sync_rc.h, 8, sync_bg);
+        c.stroke_rounded_rect(
+            sync_rc.x,
+            sync_rc.y,
+            sync_rc.w,
+            sync_rc.h,
+            8,
+            if sync_master_on { pal.accent } else { pal.border_strong },
+        );
+
+        c.fill_rounded_rect(
+            open_rc.x,
+            open_rc.y,
+            open_rc.w,
+            open_rc.h,
+            8,
+            if hov_open { Rgba::new(40, 48, 68, 255) } else { pal.bg_elevated },
+        );
+        c.stroke_rounded_rect(open_rc.x, open_rc.y, open_rc.w, open_rc.h, 8, pal.border_strong);
+    }
+    for (rc, key, fg) in [
+        (scan_rc, "↻ Scan", pal.text_primary),
+        (
+            sync_rc,
+            "⇄ Sync Permitted Builds",
+            if sync_master_on { pal.text_on_accent } else { pal.text_secondary },
+        ),
+        (open_rc, "📂 Open Vault", pal.text_primary),
+    ] {
+        let lbl = uni_t(lang, key);
+        let tw = r.measure(FontRole::UiBold, 10, lbl);
+        r.draw_text_ellipsis(
+            rc.x + ((rc.w - tw) / 2).max(4),
+            rc.y + 10,
+            rc.x + rc.w - 4,
+            FontRole::UiBold,
+            10,
+            lbl,
+            fg,
+        );
+    }
+    state.push_hit(scan_rc, HitId::UniSaveRefresh);
+    state.push_hit(sync_rc, HitId::UniSaveSyncAll);
+    state.push_hit(open_rc, HitId::UniSaveOpenVault);
+    cy += card1_h + 12;
+
+    // -------------------------------------------------------------------------
+    // Card 2 — User Choice & Permissions
+    // -------------------------------------------------------------------------
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(cx, cy, cw, card2_h, 13, pal.bg_surface);
+        c.stroke_rounded_rect(cx, cy, cw, card2_h, 13, pal.border_subtle);
+    }
+    r.draw_text(
+        cx + 16,
+        cy + 12,
+        cx + cw - 20,
+        FontRole::UiBold,
+        13,
+        uni_t(lang, "User Choice & Permissions"),
+        pal.text_primary,
+    );
+    let toggles: [(&str, &str, bool, HitId); 4] = [
+        (
+            "Universal Save Sync (Master Permission)",
+            "Master opt-in switch required before multi-build sync or Auto-Sync Before Play can write any saves.",
+            state.save_prefs.universal_sync_enabled,
+            HitId::UniSaveToggleMaster,
+        ),
+        (
+            "Auto-Sync Before Play",
+            "When Master Permission is ON, syncs the active Read+Write build with the Universal Vault right before launch.",
+            state.save_prefs.auto_sync_on_play,
+            HitId::UniSaveToggleAutoPlay,
+        ),
+        (
+            "Auto-Backup Before Overwrite",
+            "Snapshots existing saves before any write (keeps newest 10 rollback backups per build).",
+            state.save_prefs.auto_backup,
+            HitId::UniSaveToggleBackup,
+        ),
+        (
+            "Include Profile Settings",
+            "Includes SettingsProfileSettings when pulling into or pushing from the Universal Vault.",
+            state.save_prefs.include_profile_settings,
+            HitId::UniSaveToggleProfile,
+        ),
+    ];
+    let mut ry = cy + 38;
+    for (title_k, desc_k, is_on, hit) in toggles {
+        let row_rc = UiRect::new(cx + 14, ry, cw - 28, 40);
+        let hov = state.hover_id == hit;
+        {
+            let mut c = r.canvas();
+            c.fill_rounded_rect(
+                row_rc.x,
+                row_rc.y,
+                row_rc.w,
+                row_rc.h,
+                8,
+                if hov { pal.bg_elevated } else { pal.bg_well },
+            );
+            c.stroke_rounded_rect(
+                row_rc.x,
+                row_rc.y,
+                row_rc.w,
+                row_rc.h,
+                8,
+                if hov { pal.border_strong } else { pal.border_subtle },
+            );
+            c.draw_toggle_switch(
+                row_rc.x + row_rc.w - 56,
+                row_rc.y + 9,
+                44,
+                22,
+                if is_on { 1.0 } else { 0.0 },
+                pal.accent,
+                1.0,
+            );
+        }
+        r.draw_text(
+            row_rc.x + 12,
+            row_rc.y + 5,
+            row_rc.x + row_rc.w - 72,
+            FontRole::UiBold,
+            11,
+            uni_t(lang, title_k),
+            pal.text_primary,
+        );
+        r.draw_text_ellipsis(
+            row_rc.x + 12,
+            row_rc.y + 22,
+            row_rc.x + row_rc.w - 72,
+            FontRole::UiReg,
+            10,
+            uni_t(lang, desc_k),
+            pal.text_muted,
+        );
+        state.push_hit(row_rc, hit);
+        ry += 44;
+    }
+
+    // Master Source Selector Row
+    let mrow = UiRect::new(cx + 14, ry + 4, cw - 28, 36);
+    let mpill = UiRect::new(mrow.x + mrow.w - 208, mrow.y + 5, 198, 26);
+    let mhov = state.hover_id == HitId::UniSaveCycleMasterSource;
+    let mlabel = match state.save_prefs.master_source {
+        None => uni_t(lang, "Auto (Newest Wins)").to_owned(),
+        Some(rt) => format!("{} ({})", rt.short_label(), rt.full_label(state.hw.is_amd)),
+    };
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(mrow.x, mrow.y, mrow.w, mrow.h, 8, pal.bg_well);
+        c.stroke_rounded_rect(mrow.x, mrow.y, mrow.w, mrow.h, 8, pal.border_subtle);
+        c.fill_rounded_rect(
+            mpill.x,
+            mpill.y,
+            mpill.w,
+            mpill.h,
+            6,
+            if mhov { pal.accent_soft } else { pal.bg_elevated },
+        );
+        c.stroke_rounded_rect(
+            mpill.x,
+            mpill.y,
+            mpill.w,
+            mpill.h,
+            6,
+            if mhov { pal.accent } else { pal.border_strong },
+        );
+    }
+    r.draw_text(
+        mrow.x + 12,
+        mrow.y + 10,
+        mpill.x - 10,
+        FontRole::UiBold,
+        11,
+        uni_t(lang, "Master Source:"),
+        pal.text_secondary,
+    );
+    let mtw = r.measure(FontRole::UiBold, 10, &mlabel);
+    r.draw_text_ellipsis(
+        mpill.x + ((mpill.w - mtw) / 2).max(6),
+        mpill.y + 6,
+        mpill.x + mpill.w - 6,
+        FontRole::UiBold,
+        10,
+        &mlabel,
+        pal.accent,
+    );
+    state.push_hit(mpill, HitId::UniSaveCycleMasterSource);
+    cy += card2_h + 12;
+
+    // -------------------------------------------------------------------------
+    // Card 3 — Per-Build Save Permissions & Transfer (All 9 Builds)
+    // -------------------------------------------------------------------------
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(cx, cy, cw, card3_h, 13, pal.bg_surface);
+        c.stroke_rounded_rect(cx, cy, cw, card3_h, 13, pal.border_subtle);
+    }
+    r.draw_text(
+        cx + 16,
+        cy + 13,
+        cx + cw - 20,
+        FontRole::UiBold,
+        13,
+        uni_t(lang, "Per-Build Save Permissions & Transfer (9 Builds)"),
+        pal.text_primary,
+    );
+    let mut py = cy + 42;
+    for &idx in &port_order {
+        let p = state.save_snapshot.ports[idx].clone();
+        let perm = state.save_prefs.permission(p.target);
+        let row_rc = UiRect::new(cx + 14, py, cw - 28, port_row_h - 6);
+        let undo_rc = UiRect::new(row_rc.x + row_rc.w - 72, row_rc.y + 7, 64, 26);
+        let push_rc = UiRect::new(undo_rc.x - 72, row_rc.y + 7, 66, 26);
+        let pull_rc = UiRect::new(push_rc.x - 72, row_rc.y + 7, 66, 26);
+        let perm_rc = UiRect::new(pull_rc.x - 122, row_rc.y + 7, 114, 26);
+
+        let (perm_col, perm_bg) = match perm {
+            PortSavePermission::FullSync => (pal.success, Rgba::new(34, 211, 138, 28)),
+            PortSavePermission::ReadOnly => (pal.warning, Rgba::new(251, 180, 36, 26)),
+            PortSavePermission::Isolated => (pal.danger, Rgba::new(248, 86, 86, 26)),
+        };
+        let can_pull = perm.can_read() && p.container_count > 0;
+        let can_push = perm.can_write() && p.save_root.is_some() && slot_count > 0;
+        let can_undo = perm.can_write() && p.backup_count > 0;
+        let status_dot = if p.in_sync_with_vault && slot_count > 0 {
+            pal.success
+        } else if p.container_count > 0 {
+            pal.accent
+        } else {
+            pal.text_muted
+        };
+
+        {
+            let mut c = r.canvas();
+            c.fill_rounded_rect(row_rc.x, row_rc.y, row_rc.w, row_rc.h, 8, pal.bg_well);
+            c.stroke_rounded_rect(row_rc.x, row_rc.y, row_rc.w, row_rc.h, 8, pal.border_subtle);
+            c.fill_circle_aa((row_rc.x + 14) as f32, (row_rc.y + 20) as f32, 3.6, status_dot);
+
+            // Dialect pill
+            let dcol = if p.dialect == crate::save_manager::SaveDialect::Cnf {
+                pal.accent_secondary
+            } else {
+                pal.accent
+            };
+            c.fill_rounded_rect(row_rc.x + 104, row_rc.y + 11, 52, 18, 4, with_alpha(dcol, 32));
+            c.stroke_rounded_rect(row_rc.x + 104, row_rc.y + 11, 52, 18, 4, with_alpha(dcol, 110));
+
+            // Permission pill
+            let perm_hov = state.hover_id == HitId::UniSaveCyclePortPerm(p.target);
+            c.fill_rounded_rect(perm_rc.x, perm_rc.y, perm_rc.w, perm_rc.h, 6, perm_bg);
+            c.stroke_rounded_rect(
+                perm_rc.x,
+                perm_rc.y,
+                perm_rc.w,
+                perm_rc.h,
+                6,
+                if perm_hov { pal.text_primary } else { with_alpha(perm_col, 145) },
+            );
+
+            // Pull / Push / Undo buttons
+            for (brc, active, bhit) in [
+                (pull_rc, can_pull, HitId::UniSavePullFromPort(p.target)),
+                (push_rc, can_push, HitId::UniSavePushToPort(p.target)),
+                (undo_rc, can_undo, HitId::UniSaveRestorePort(p.target)),
+            ] {
+                let bhov = active && state.hover_id == bhit;
+                c.fill_rounded_rect(
+                    brc.x,
+                    brc.y,
+                    brc.w,
+                    brc.h,
+                    6,
+                    if bhov {
+                        pal.accent_soft
+                    } else if active {
+                        pal.bg_elevated
+                    } else {
+                        Rgba::new(255, 255, 255, 6)
+                    },
+                );
+                c.stroke_rounded_rect(
+                    brc.x,
+                    brc.y,
+                    brc.w,
+                    brc.h,
+                    6,
+                    if bhov {
+                        pal.accent
+                    } else if active {
+                        pal.border_strong
+                    } else {
+                        pal.border_subtle
+                    },
+                );
+            }
+        }
+
+        r.draw_text(
+            row_rc.x + 26,
+            row_rc.y + 12,
+            row_rc.x + 100,
+            FontRole::UiBold,
+            11,
+            p.target.short_label(),
+            pal.text_primary,
+        );
+        let d_lbl = p.dialect.label();
+        let d_tw = r.measure(FontRole::MonoBold, 9, d_lbl);
+        r.draw_text(
+            row_rc.x + 104 + ((52 - d_tw) / 2).max(2),
+            row_rc.y + 13,
+            row_rc.x + 154,
+            FontRole::MonoBold,
+            9,
+            d_lbl,
+            if p.dialect == crate::save_manager::SaveDialect::Cnf {
+                pal.accent_secondary
+            } else {
+                pal.accent
+            },
+        );
+        let info = if p.container_count > 0 {
+            let sync_tag = if p.in_sync_with_vault && slot_count > 0 {
+                " · SYNCED"
+            } else {
+                ""
+            };
+            format!(
+                "{} save(s) · {}{}",
+                p.container_count,
+                p.latest_title.as_deref().unwrap_or("OK"),
+                sync_tag
+            )
+        } else if p.save_root.is_some() {
+            "Ready — no saves yet".to_owned()
+        } else {
+            "Folder not set on Home".to_owned()
+        };
+        r.draw_text_ellipsis(
+            row_rc.x + 166,
+            row_rc.y + 12,
+            perm_rc.x - 10,
+            FontRole::UiReg,
+            10,
+            &info,
+            if p.container_count > 0 { pal.text_secondary } else { pal.text_muted },
+        );
+
+        let perm_lbl = uni_t(lang, perm.short_label());
+        let ptw = r.measure(FontRole::UiBold, 10, perm_lbl);
+        r.draw_text_ellipsis(
+            perm_rc.x + ((perm_rc.w - ptw) / 2).max(3),
+            perm_rc.y + 6,
+            perm_rc.x + perm_rc.w - 3,
+            FontRole::UiBold,
+            10,
+            perm_lbl,
+            perm_col,
+        );
+
+        for (brc, key, active) in [
+            (pull_rc, "↓ Pull", can_pull),
+            (push_rc, "↑ Push", can_push),
+            (undo_rc, "↺ Undo", can_undo),
+        ] {
+            let lbl = uni_t(lang, key);
+            let tw = r.measure(FontRole::UiBold, 10, lbl);
+            r.draw_text_ellipsis(
+                brc.x + ((brc.w - tw) / 2).max(2),
+                brc.y + 6,
+                brc.x + brc.w - 2,
+                FontRole::UiBold,
+                10,
+                lbl,
+                if active { pal.text_primary } else { pal.text_muted },
+            );
+        }
+
+        state.push_hit(perm_rc, HitId::UniSaveCyclePortPerm(p.target));
+        state.push_hit(pull_rc, HitId::UniSavePullFromPort(p.target));
+        state.push_hit(push_rc, HitId::UniSavePushToPort(p.target));
+        state.push_hit(undo_rc, HitId::UniSaveRestorePort(p.target));
+        py += port_row_h;
+    }
+    cy += card3_h + 12;
+
+    // -------------------------------------------------------------------------
+    // Card 4 — Universal Vault Slots
+    // -------------------------------------------------------------------------
+    {
+        let mut c = r.canvas();
+        c.fill_rounded_rect(cx, cy, cw, card4_h, 13, pal.bg_surface);
+        c.stroke_rounded_rect(cx, cy, cw, card4_h, 13, pal.border_subtle);
+    }
+    r.draw_text(
+        cx + 16,
+        cy + 13,
+        cx + cw - 20,
+        FontRole::UiBold,
+        13,
+        uni_t(lang, "Universal Vault Slots"),
+        pal.text_primary,
+    );
+    let mut sy = cy + 42;
+    if state.save_snapshot.vault_slots.is_empty() {
+        r.draw_text_ellipsis(
+            cx + 16,
+            sy + 8,
+            cx + cw - 16,
+            FontRole::UiReg,
+            11,
+            uni_t(
+                lang,
+                "Vault is empty — click ↓ Pull on any build with saves to populate it.",
+            ),
+            pal.text_muted,
+        );
+    } else {
+        for slot in state.save_snapshot.vault_slots.clone() {
+            let src = UiRect::new(cx + 14, sy, cw - 28, slot_row_h - 4);
+            {
+                let mut c = r.canvas();
+                c.fill_rounded_rect(src.x, src.y, src.w, src.h, 7, pal.bg_well);
+                c.stroke_rounded_rect(src.x, src.y, src.w, src.h, 7, pal.border_subtle);
+            }
+            r.draw_text(
+                src.x + 12,
+                src.y + 8,
+                src.x + 185,
+                FontRole::MonoBold,
+                10,
+                &slot.name,
+                if slot.is_profile_settings { pal.warning } else { pal.accent },
+            );
+            r.draw_text_ellipsis(
+                src.x + 190,
+                src.y + 8,
+                src.x + src.w - 200,
+                FontRole::UiMed,
+                10,
+                &slot.title,
+                pal.text_primary,
+            );
+            let meta = format!(
+                "{} KB  ·  {}",
+                (slot.size_bytes + 1023) / 1024,
+                format_unix_timestamp(slot.mtime_unix)
+            );
+            r.draw_text_right(
+                src.x + src.w - 12,
+                src.y + 8,
+                src.x + src.w - 196,
+                FontRole::MonoReg,
+                10,
+                &meta,
+                pal.text_muted,
+            );
+            sy += slot_row_h;
+        }
+    }
 }

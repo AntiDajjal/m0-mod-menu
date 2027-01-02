@@ -6124,6 +6124,18 @@ pub(crate) fn draw_uni_nav_keybinds(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col
     c.fill_rect(x + 4, y + 7, 8, 2, with_alpha(col, 225));
 }
 
+/// Crisp vector nav icon: Saves (vault / save diskette) centered at `(cx, cy)`.
+pub(crate) fn draw_uni_nav_saves(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
+    let x = (cx - 6.5).round() as i32;
+    let y = (cy - 6.5).round() as i32;
+    // Outer diskette shell
+    c.stroke_rounded_rect(x, y, 13, 13, 2, col);
+    // Top metal shutter slot
+    c.stroke_rounded_rect(x + 3, y, 7, 5, 1, col);
+    // Bottom save label box
+    c.fill_rounded_rect(x + 3, y + 8, 7, 4, 1, with_alpha(col, 175));
+}
+
 /// Crisp vector nav icon: Settings (8-tooth precision gear) centered at `(cx, cy)`.
 pub(crate) fn draw_uni_nav_settings(c: &mut CanvasBuf<'_>, cx: f32, cy: f32, col: Rgba) {
     // Gear outer ring & inner hub

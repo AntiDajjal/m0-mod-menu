@@ -136,21 +136,23 @@ pub enum NavTab {
     Settings = 4,
 }
 
-/// 5-item Slim Left Icon Rail navigation for M0 Universal Launcher v3.0.
+/// 6-item Slim Left Icon Rail navigation for M0 Universal Launcher v4.2.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UniversalTab {
     Home = 0,
     Graphics = 1,
     Tuning = 2,
-    Keybinds = 3,
-    Settings = 4,
+    Saves = 3,
+    Keybinds = 4,
+    Settings = 5,
 }
 
 impl UniversalTab {
-    pub const ALL: [UniversalTab; 5] = [
+    pub const ALL: [UniversalTab; 6] = [
         Self::Home,
         Self::Graphics,
         Self::Tuning,
+        Self::Saves,
         Self::Keybinds,
         Self::Settings,
     ];
@@ -160,6 +162,7 @@ impl UniversalTab {
             Self::Home => "Home",
             Self::Graphics => "Graphics",
             Self::Tuning => "Tuning",
+            Self::Saves => "Saves",
             Self::Keybinds => "Binds",
             Self::Settings => "Settings",
         }
@@ -316,6 +319,9 @@ pub enum HitId {
     UniRepairLarpIni,
     UniUndoPreset,
     UniToggleGhViseGuard,
+    UniToggleBuildDlss5,
+    BtnCnfOpenData,
+    BtnCnfAutoLinkGame,
     UniSaveConfig,
     // --- Universal Launcher Round 11: 9-Port Picker, Upstream Updater & Features Hub ---
     UniTogglePortPicker,
@@ -324,6 +330,19 @@ pub enum HitId {
     UniOpenPortRepo,
     UniFeatureTab(u8),
     UniInstallFeature(universal_ops::FeatureId),
+    // --- Universal Save Manager Hit IDs ---
+    UniSaveRefresh,
+    UniSaveSyncAll,
+    UniSaveOpenVault,
+    UniSaveToggleMaster,
+    UniSaveToggleAutoPlay,
+    UniSaveToggleBackup,
+    UniSaveToggleProfile,
+    UniSaveCycleMasterSource,
+    UniSaveCyclePortPerm(RuntimeTarget),
+    UniSavePullFromPort(RuntimeTarget),
+    UniSavePushToPort(RuntimeTarget),
+    UniSaveRestorePort(RuntimeTarget),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -554,6 +573,10 @@ pub struct LauncherState {
     pub hit_clip: Option<UiRect>,
     /// True while a background install or 1-Click Fix All worker is executing off the UI thread.
     pub uni_install_busy: bool,
+    /// Universal Save Manager user preferences and per-build permission matrix.
+    pub save_prefs: crate::save_manager::SaveManagerPrefs,
+    /// Cached Universal Save Vault + all 9 builds' save slot & backup summaries.
+    pub save_snapshot: crate::save_manager::SaveManagerSnapshot,
 }
 
 impl LauncherState {
@@ -715,6 +738,7 @@ impl LauncherState {
                 RuntimeTarget::Suspect => ops::normalize_suspect_dir(d),
                 RuntimeTarget::Mandy => ops::normalize_mandy_dir(d),
                 RuntimeTarget::Leila => ops::normalize_leila_dir(d),
+                RuntimeTarget::Cnf => ops::normalize_cnf_dir(d),
                 RuntimeTarget::TrainerOnly => None,
             };
             if let Some(norm) = valid {
@@ -751,6 +775,9 @@ impl LauncherState {
         st.sync_universal_runtime_status();
         if !cfg!(test) {
             st.uni_legacy_artifacts = universal_ops::scan_legacy_artifacts(&st.uni_paths);
+            st.save_prefs = crate::save_manager::SaveManagerPrefs::load();
+            st.save_snapshot =
+                crate::save_manager::inspect_all_saves(&st.uni_paths, &st.save_prefs);
         }
         let pending_legacy = st
             .uni_legacy_artifacts
@@ -863,6 +890,7 @@ impl LauncherState {
             self.uni_paths.suspect.as_deref().is_some_and(ops::is_m0_installed_suspect),
             self.uni_paths.mandy.as_deref().is_some_and(ops::is_m0_installed_mandy),
             self.uni_paths.leila.as_deref().is_some_and(ops::is_m0_installed_leila),
+            self.uni_paths.cnf.as_deref().is_some_and(ops::is_m0_installed_cnf),
         ];
         self.already_installed = rt
             .port_index()
@@ -1248,6 +1276,8 @@ impl LauncherState {
             is_maximized: false,
             hit_clip: None,
             uni_install_busy: false,
+            save_prefs: crate::save_manager::SaveManagerPrefs::default(),
+            save_snapshot: crate::save_manager::SaveManagerSnapshot::default(),
         };
         st.recent_crash_note = st
             .last_loaded_dir
@@ -1328,6 +1358,11 @@ impl LauncherState {
             );
         }
         st
+    }
+
+    pub fn refresh_save_manager_snapshot(&mut self) {
+        self.save_snapshot =
+            crate::save_manager::inspect_all_saves(&self.uni_paths, &self.save_prefs);
     }
 
     pub fn nav_slot_target(&self) -> f32 {

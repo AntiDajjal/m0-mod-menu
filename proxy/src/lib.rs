@@ -2206,6 +2206,13 @@ fn composite_on_swapchain_inner(sc_raw: *mut c_void) {
         });
     }
 
+    if !DELAY_IAT_ALL_DONE.load(Ordering::Relaxed) || !SDL3_IAT_PATCHED.load(Ordering::Relaxed) {
+        let count = LATE_IAT_POLL_FRAMES.fetch_add(1, Ordering::Relaxed);
+        if count % 60 == 0 {
+            try_patch_late_input_modules();
+        }
+    }
+
     if !m0_mod_menu::has_overlay_to_draw() {
         return;
     }
@@ -3193,6 +3200,8 @@ static ORIG_SDL_GET_GAMEPAD_BUTTON: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_GET_GAMEPAD_AXIS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_SDL_GET_KEYBOARD_STATE: AtomicUsize = AtomicUsize::new(0);
 static SDL3_IAT_PATCHED: AtomicBool = AtomicBool::new(false);
+static DELAY_IAT_ALL_DONE: AtomicBool = AtomicBool::new(false);
+static LATE_IAT_POLL_FRAMES: AtomicU64 = AtomicU64::new(0);
 static ZERO_SDL_KEYS: [u8; 1024] = [0u8; 1024];
 static ORIG_CREATE_FILE_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_READ_FILE: AtomicUsize = AtomicUsize::new(0);
@@ -3638,7 +3647,10 @@ unsafe extern "system" fn hook_get_proc_address(
         return res;
     }
     if (lp_proc_name as usize) <= 0xFFFF {
-        if lp_proc_name as usize == 100 && !h_module.is_null() {
+        let ord = lp_proc_name as u16;
+        if let Some(kind) = classify_xinput_import(None, Some(ord))
+            && !h_module.is_null()
+        {
             const XINPUT14_W: &[u16] = &[
                 b'x' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16,
                 b'1' as u16, b'_' as u16, b'4' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
@@ -3649,19 +3661,42 @@ unsafe extern "system" fn hook_get_proc_address(
                 b'1' as u16, b'_' as u16, b'3' as u16, b'.' as u16, b'd' as u16, b'l' as u16,
                 b'l' as u16, 0,
             ];
+            const XINPUT910_W: &[u16] = &[
+                b'x' as u16, b'i' as u16, b'n' as u16, b'p' as u16, b'u' as u16, b't' as u16,
+                b'9' as u16, b'_' as u16, b'1' as u16, b'_' as u16, b'0' as u16, b'.' as u16,
+                b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
             let h14 = unsafe { GetModuleHandleW(XINPUT14_W.as_ptr()) };
             let h13 = unsafe { GetModuleHandleW(XINPUT13_W.as_ptr()) };
-            if (!h14.is_null() && h14 == h_module) || (!h13.is_null() && h13 == h_module) {
-                let hook_addr = hook_xinput_get_state_ex as *const () as usize;
-                if (res as usize) != hook_addr {
-                    let _ = ORIG_XINPUT_GET_STATE_EX.compare_exchange(
-                        0,
-                        res as usize,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                    return hook_addr as *const c_void;
+            let h910 = unsafe { GetModuleHandleW(XINPUT910_W.as_ptr()) };
+            let is_14_or_13 = (!h14.is_null() && h14 == h_module) || (!h13.is_null() && h13 == h_module);
+            let is_any_xinput = is_14_or_13 || (!h910.is_null() && h910 == h_module);
+            match kind {
+                XInputImportKind::GetState if is_any_xinput => {
+                    let hook_addr = hook_xinput_get_state as *const () as usize;
+                    if (res as usize) != hook_addr {
+                        let _ = ORIG_XINPUT_GET_STATE.compare_exchange(
+                            0,
+                            res as usize,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return hook_addr as *const c_void;
+                    }
                 }
+                XInputImportKind::GetStateEx if is_14_or_13 => {
+                    let hook_addr = hook_xinput_get_state_ex as *const () as usize;
+                    if (res as usize) != hook_addr {
+                        let _ = ORIG_XINPUT_GET_STATE_EX.compare_exchange(
+                            0,
+                            res as usize,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        return hook_addr as *const c_void;
+                    }
+                }
+                _ => {}
             }
         }
         return res;
@@ -3909,6 +3944,93 @@ struct ImageImportDescriptor {
     first_thunk: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ImageDelayloadDescriptor {
+    attributes: u32,
+    dll_name_rva: u32,
+    module_handle_rva: u32,
+    import_address_table_rva: u32,
+    import_name_table_rva: u32,
+    bound_import_address_table_rva: u32,
+    unload_information_table_rva: u32,
+    time_date_stamp: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XInputImportKind {
+    GetState,
+    GetStateEx,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SdlInputImportKind {
+    GetGamepadButton,
+    GetGamepadAxis,
+    GetKeyboardState,
+}
+
+#[inline]
+fn is_xinput_dll_name(lower_dll: &str) -> bool {
+    matches!(
+        lower_dll,
+        "xinput1_4.dll" | "xinput1_3.dll" | "xinput9_1_0.dll"
+    )
+}
+
+#[inline]
+fn classify_xinput_import(name: Option<&str>, ordinal: Option<u16>) -> Option<XInputImportKind> {
+    match (name, ordinal) {
+        (Some("XInputGetState"), _) | (_, Some(2)) => Some(XInputImportKind::GetState),
+        (Some("XInputGetStateEx"), _) | (_, Some(100)) => Some(XInputImportKind::GetStateEx),
+        _ => None,
+    }
+}
+
+#[inline]
+fn classify_sdl_input_import(name: &str) -> Option<SdlInputImportKind> {
+    match name {
+        "SDL_GetGamepadButton" => Some(SdlInputImportKind::GetGamepadButton),
+        "SDL_GetGamepadAxis" => Some(SdlInputImportKind::GetGamepadAxis),
+        "SDL_GetKeyboardState" => Some(SdlInputImportKind::GetKeyboardState),
+        _ => None,
+    }
+}
+
+unsafe fn patch_iat_slot_with_orig(
+    slot: *mut usize,
+    orig_store: &AtomicUsize,
+    real_orig: usize,
+    replacement: usize,
+) -> bool {
+    if real_orig == 0 || real_orig == replacement {
+        return false;
+    }
+    let _ = orig_store.compare_exchange(0, real_orig, Ordering::AcqRel, Ordering::Acquire);
+    let cur = unsafe { *slot };
+    if cur == replacement {
+        return true;
+    }
+    let mut old_prot = 0u32;
+    if unsafe {
+        VirtualProtect(
+            slot.cast(),
+            std::mem::size_of::<usize>(),
+            PAGE_READWRITE,
+            &mut old_prot,
+        )
+    } == 0
+    {
+        return false;
+    }
+    unsafe {
+        std::ptr::write_volatile(slot, replacement);
+        let mut tmp = 0u32;
+        let _ = VirtualProtect(slot.cast(), std::mem::size_of::<usize>(), old_prot, &mut tmp);
+    }
+    true
+}
+
 unsafe fn read_cstr_ascii(ptr: *const u8) -> String {
     if ptr.is_null() {
         return String::new();
@@ -4010,9 +4132,7 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
             let dll = read_cstr_ascii((hmod + (*desc).name as usize) as *const u8)
                 .to_ascii_lowercase();
             let is_user32 = dll == "user32.dll" && should_patch_user32_iat_for_module(is_main_exe);
-            let is_xinput = dll == "xinput1_4.dll"
-                || dll == "xinput1_3.dll"
-                || dll == "xinput9_1_0.dll";
+            let is_xinput = is_xinput_dll_name(&dll);
             let is_sdl3 = dll == "sdl3.dll";
             let is_kernel32 = dll == "kernel32.dll"
                 || dll.starts_with("api-ms-win-core-libraryloader-")
@@ -4080,40 +4200,52 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
                                 }
                                 _ => {}
                             }
-                        } else if is_xinput && fn_name == "XInputGetState" {
-                            hooked_xinput |= patch_iat_slot(
-                                iat_thunk,
-                                &ORIG_XINPUT_GET_STATE,
-                                hook_xinput_get_state as *const () as usize,
-                            );
+                        } else if is_xinput {
+                            match classify_xinput_import(Some(fn_name.as_str()), None) {
+                                Some(XInputImportKind::GetState) => {
+                                    hooked_xinput |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_XINPUT_GET_STATE,
+                                        hook_xinput_get_state as *const () as usize,
+                                    );
+                                }
+                                Some(XInputImportKind::GetStateEx) => {
+                                    hooked_xinput_ex |= patch_iat_slot(
+                                        iat_thunk,
+                                        &ORIG_XINPUT_GET_STATE_EX,
+                                        hook_xinput_get_state_ex as *const () as usize,
+                                    );
+                                }
+                                None => {}
+                            }
                         } else if is_sdl3 {
-                            match fn_name.as_str() {
-                                "SDL_GetGamepadButton" => {
+                            match classify_sdl_input_import(fn_name.as_str()) {
+                                Some(SdlInputImportKind::GetGamepadButton) => {
                                     hooked_sdl_btn |= patch_iat_slot(
                                         iat_thunk,
                                         &ORIG_SDL_GET_GAMEPAD_BUTTON,
                                         hook_sdl_get_gamepad_button as *const () as usize,
                                     );
                                 }
-                                "SDL_GetGamepadAxis" => {
+                                Some(SdlInputImportKind::GetGamepadAxis) => {
                                     hooked_sdl_axis |= patch_iat_slot(
                                         iat_thunk,
                                         &ORIG_SDL_GET_GAMEPAD_AXIS,
                                         hook_sdl_get_gamepad_axis as *const () as usize,
                                     );
                                 }
-                                "SDL_GetKeyboardState" => {
+                                Some(SdlInputImportKind::GetKeyboardState) => {
                                     hooked_sdl_keys |= patch_iat_slot(
                                         iat_thunk,
                                         &ORIG_SDL_GET_KEYBOARD_STATE,
                                         hook_sdl_get_keyboard_state as *const () as usize,
                                     );
                                 }
-                                _ => {}
+                                None => {}
                             }
                         } else if is_kernel32 {
                             match fn_name.as_str() {
-                                "GetProcAddress" if is_main_exe => {
+                                "GetProcAddress" => {
                                     hooked_gpa |= patch_iat_slot(
                                         iat_thunk,
                                         &ORIG_GET_PROC_ADDRESS,
@@ -4158,12 +4290,25 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
                                 _ => {}
                             }
                         }
-                    } else if is_xinput && (*orig_thunk & 0xFFFF) == 100 {
-                        hooked_xinput_ex |= patch_iat_slot(
-                            iat_thunk,
-                            &ORIG_XINPUT_GET_STATE_EX,
-                            hook_xinput_get_state_ex as *const () as usize,
-                        );
+                    } else if is_xinput {
+                        let ord = (*orig_thunk & 0xFFFF) as u16;
+                        match classify_xinput_import(None, Some(ord)) {
+                            Some(XInputImportKind::GetState) => {
+                                hooked_xinput |= patch_iat_slot(
+                                    iat_thunk,
+                                    &ORIG_XINPUT_GET_STATE,
+                                    hook_xinput_get_state as *const () as usize,
+                                );
+                            }
+                            Some(XInputImportKind::GetStateEx) => {
+                                hooked_xinput_ex |= patch_iat_slot(
+                                    iat_thunk,
+                                    &ORIG_XINPUT_GET_STATE_EX,
+                                    hook_xinput_get_state_ex as *const () as usize,
+                                );
+                            }
+                            None => {}
+                        }
                     }
                     orig_thunk = orig_thunk.add(1);
                     iat_thunk = iat_thunk.add(1);
@@ -4196,17 +4341,214 @@ fn patch_module_input_iat(hmod: usize, is_main_exe: bool) {
     }
 }
 
+/// Walks PE32+ Delay-Load Import Table (`DataDirectory[13]`, `opt + 216`) for `SDL3.dll` and
+/// `xinput*.dll`. Never saves the unresolved delay-load IAT thunk into `ORIG_*` (calling
+/// `__delayLoadHelper2` would overwrite our hook back to the real DLL export!); instead resolves
+/// the real export directly via our own unhooked `GetProcAddress` once the DLL is loaded.
+///
+/// Returns `true` if any matching delay-load DLL is not yet loaded and should be retried later.
+fn patch_module_delay_load_iat(hmod: usize) -> bool {
+    if hmod == 0 {
+        return false;
+    }
+    unsafe {
+        if *(hmod as *const u16) != 0x5A4D {
+            return false;
+        }
+        let e_lfanew = *((hmod + 0x3C) as *const i32);
+        if e_lfanew <= 0 || e_lfanew > 0x10_0000 {
+            return false;
+        }
+        let nt = hmod + e_lfanew as usize;
+        if *(nt as *const u32) != 0x0000_4550 {
+            return false;
+        }
+        let opt = nt + 24;
+        if *(opt as *const u16) != 0x020B {
+            return false;
+        }
+        let num_rva = *((opt + 108) as *const u32);
+        if num_rva <= 13 {
+            return false;
+        }
+        let delay_rva = *((opt + 216) as *const u32) as usize;
+        let delay_size = *((opt + 220) as *const u32) as usize;
+        let desc_size = std::mem::size_of::<ImageDelayloadDescriptor>();
+        if delay_rva == 0 || delay_size < desc_size {
+            return false;
+        }
+
+        let mut pending_unloaded = false;
+        let mut newly_patched = false;
+        let mut hooked_xinput = false;
+        let mut hooked_xinput_ex = false;
+        let mut hooked_sdl_btn = false;
+        let mut hooked_sdl_axis = false;
+        let mut hooked_sdl_keys = false;
+
+        let mut desc = (hmod + delay_rva) as *const ImageDelayloadDescriptor;
+        let mut off = 0usize;
+        while off + desc_size <= delay_size && (*desc).dll_name_rva != 0 {
+            let d = *desc;
+            desc = desc.add(1);
+            off += desc_size;
+
+            // Standard MSVC x64 delay-load descriptors set `dlattrRva` (bit 0).
+            if (d.attributes & 1) == 0
+                || d.import_address_table_rva == 0
+                || d.import_name_table_rva == 0
+            {
+                continue;
+            }
+            let dll_name_ptr = (hmod + d.dll_name_rva as usize) as *const u8;
+            let dll = read_cstr_ascii(dll_name_ptr).to_ascii_lowercase();
+            let is_sdl3 = dll == "sdl3.dll";
+            let is_xinput = is_xinput_dll_name(&dll);
+            if !is_sdl3 && !is_xinput {
+                continue;
+            }
+            let target_hmod = GetModuleHandleA(dll_name_ptr);
+            if target_hmod.is_null() {
+                pending_unloaded = true;
+                continue;
+            }
+
+            let mut int_thunk = (hmod + d.import_name_table_rva as usize) as *const u64;
+            let mut iat_thunk = (hmod + d.import_address_table_rva as usize) as *mut usize;
+            while *int_thunk != 0 && *iat_thunk != 0 {
+                if (*int_thunk & (1u64 << 63)) == 0 {
+                    let name_ptr = (hmod + (*int_thunk as usize) + 2) as *const u8;
+                    let fn_name = read_cstr_ascii(name_ptr);
+                    if is_sdl3 {
+                        let target = match classify_sdl_input_import(fn_name.as_str()) {
+                            Some(SdlInputImportKind::GetGamepadButton) => Some((
+                                &ORIG_SDL_GET_GAMEPAD_BUTTON,
+                                hook_sdl_get_gamepad_button as *const () as usize,
+                                &mut hooked_sdl_btn,
+                            )),
+                            Some(SdlInputImportKind::GetGamepadAxis) => Some((
+                                &ORIG_SDL_GET_GAMEPAD_AXIS,
+                                hook_sdl_get_gamepad_axis as *const () as usize,
+                                &mut hooked_sdl_axis,
+                            )),
+                            Some(SdlInputImportKind::GetKeyboardState) => Some((
+                                &ORIG_SDL_GET_KEYBOARD_STATE,
+                                hook_sdl_get_keyboard_state as *const () as usize,
+                                &mut hooked_sdl_keys,
+                            )),
+                            None => None,
+                        };
+                        if let Some((orig_store, replacement, flag)) = target {
+                            let real_orig = GetProcAddress(target_hmod, name_ptr)
+                                .map_or(0, |f| f as usize);
+                            if *iat_thunk != replacement
+                                && patch_iat_slot_with_orig(
+                                    iat_thunk,
+                                    orig_store,
+                                    real_orig,
+                                    replacement,
+                                )
+                            {
+                                *flag = true;
+                                newly_patched = true;
+                            }
+                        }
+                    } else if is_xinput {
+                        let target = match classify_xinput_import(Some(fn_name.as_str()), None) {
+                            Some(XInputImportKind::GetState) => Some((
+                                &ORIG_XINPUT_GET_STATE,
+                                hook_xinput_get_state as *const () as usize,
+                                &mut hooked_xinput,
+                            )),
+                            Some(XInputImportKind::GetStateEx) => Some((
+                                &ORIG_XINPUT_GET_STATE_EX,
+                                hook_xinput_get_state_ex as *const () as usize,
+                                &mut hooked_xinput_ex,
+                            )),
+                            None => None,
+                        };
+                        if let Some((orig_store, replacement, flag)) = target {
+                            let real_orig = GetProcAddress(target_hmod, name_ptr)
+                                .map_or(0, |f| f as usize);
+                            if *iat_thunk != replacement
+                                && patch_iat_slot_with_orig(
+                                    iat_thunk,
+                                    orig_store,
+                                    real_orig,
+                                    replacement,
+                                )
+                            {
+                                *flag = true;
+                                newly_patched = true;
+                            }
+                        }
+                    }
+                } else if is_xinput {
+                    let ord = (*int_thunk & 0xFFFF) as u16;
+                    let target = match classify_xinput_import(None, Some(ord)) {
+                        Some(XInputImportKind::GetState) => Some((
+                            &ORIG_XINPUT_GET_STATE,
+                            hook_xinput_get_state as *const () as usize,
+                            &mut hooked_xinput,
+                        )),
+                        Some(XInputImportKind::GetStateEx) => Some((
+                            &ORIG_XINPUT_GET_STATE_EX,
+                            hook_xinput_get_state_ex as *const () as usize,
+                            &mut hooked_xinput_ex,
+                        )),
+                        None => None,
+                    };
+                    if let Some((orig_store, replacement, flag)) = target {
+                        let real_orig =
+                            GetProcAddress(target_hmod, (ord as usize) as *const u8)
+                                .map_or(0, |f| f as usize);
+                        if *iat_thunk != replacement
+                            && patch_iat_slot_with_orig(
+                                iat_thunk,
+                                orig_store,
+                                real_orig,
+                                replacement,
+                            )
+                        {
+                            *flag = true;
+                            newly_patched = true;
+                        }
+                    }
+                }
+                int_thunk = int_thunk.add(1);
+                iat_thunk = iat_thunk.add(1);
+            }
+        }
+
+        if newly_patched {
+            proxy_log(&format!(
+                "[M0 Mod Menu] Input isolation Delay-Load IAT hooks (exe): XInputGetState={} XInputGetStateEx={} SDL_Btn={} SDL_Axis={} SDL_Keys={}",
+                hooked_xinput, hooked_xinput_ex, hooked_sdl_btn, hooked_sdl_axis, hooked_sdl_keys
+            ));
+        }
+        pending_unloaded
+    }
+}
+
 fn try_patch_late_input_modules() {
-    if !m0_mod_menu::input_hooks_enabled() || SDL3_IAT_PATCHED.load(Ordering::Acquire) {
+    if !m0_mod_menu::input_hooks_enabled() {
         return;
     }
-    const SDL3_W: &[u16] = &[
-        b'S' as u16, b'D' as u16, b'L' as u16, b'3' as u16, b'.' as u16, b'd' as u16,
-        b'l' as u16, b'l' as u16, 0,
-    ];
-    let sdl3 = unsafe { GetModuleHandleW(SDL3_W.as_ptr()) } as usize;
-    if sdl3 != 0 && !SDL3_IAT_PATCHED.swap(true, Ordering::AcqRel) {
-        patch_module_input_iat(sdl3, false);
+    if !SDL3_IAT_PATCHED.load(Ordering::Acquire) {
+        const SDL3_W: &[u16] = &[
+            b'S' as u16, b'D' as u16, b'L' as u16, b'3' as u16, b'.' as u16, b'd' as u16,
+            b'l' as u16, b'l' as u16, 0,
+        ];
+        let sdl3 = unsafe { GetModuleHandleW(SDL3_W.as_ptr()) } as usize;
+        if sdl3 != 0 && !SDL3_IAT_PATCHED.swap(true, Ordering::AcqRel) {
+            patch_module_input_iat(sdl3, false);
+        }
+    }
+    if !DELAY_IAT_ALL_DONE.load(Ordering::Acquire) {
+        let main_hmod = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
+        if !patch_module_delay_load_iat(main_hmod) {
+            DELAY_IAT_ALL_DONE.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -4226,7 +4568,8 @@ fn install_input_iat_hooks() {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_monotonic_deadline_ns, is_viable_game_swapchain_dims,
+        SdlInputImportKind, XInputImportKind, classify_sdl_input_import, classify_xinput_import,
+        compute_monotonic_deadline_ns, is_viable_game_swapchain_dims, is_xinput_dll_name,
         should_patch_user32_iat_for_module, should_restore_game_cursor_clip,
     };
 
@@ -4290,5 +4633,46 @@ mod tests {
                 && !code_before_tests.contains("SendMessageA("),
             "proxy/src/lib.rs must never call synchronous cross-thread GetWindowText/SendMessage APIs!"
         );
+    }
+
+    #[test]
+    fn xinput_and_sdl_import_classification_matches_ordinals_and_names() {
+        assert_eq!(
+            classify_xinput_import(Some("XInputGetState"), None),
+            Some(XInputImportKind::GetState)
+        );
+        assert_eq!(
+            classify_xinput_import(None, Some(2)),
+            Some(XInputImportKind::GetState)
+        );
+        assert_eq!(
+            classify_xinput_import(Some("XInputGetStateEx"), None),
+            Some(XInputImportKind::GetStateEx)
+        );
+        assert_eq!(
+            classify_xinput_import(None, Some(100)),
+            Some(XInputImportKind::GetStateEx)
+        );
+        assert_eq!(classify_xinput_import(None, Some(3)), None);
+        assert_eq!(classify_xinput_import(None, Some(4)), None);
+
+        assert_eq!(
+            classify_sdl_input_import("SDL_GetGamepadButton"),
+            Some(SdlInputImportKind::GetGamepadButton)
+        );
+        assert_eq!(
+            classify_sdl_input_import("SDL_GetGamepadAxis"),
+            Some(SdlInputImportKind::GetGamepadAxis)
+        );
+        assert_eq!(
+            classify_sdl_input_import("SDL_GetKeyboardState"),
+            Some(SdlInputImportKind::GetKeyboardState)
+        );
+        assert_eq!(classify_sdl_input_import("SDL_UpdateGamepads"), None);
+
+        assert!(is_xinput_dll_name("xinput1_4.dll"));
+        assert!(is_xinput_dll_name("xinput1_3.dll"));
+        assert!(is_xinput_dll_name("xinput9_1_0.dll"));
+        assert!(!is_xinput_dll_name("user32.dll"));
     }
 }

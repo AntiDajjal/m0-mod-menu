@@ -109,6 +109,9 @@ impl<'a> CanvasBuf<'a> {
 
     #[inline(always)]
     fn blend_px(&mut self, x: usize, y: usize, c: Rgba, cov: f32) {
+        if x >= self.w || y >= self.h {
+            return;
+        }
         let a = (f32::from(c.a) * cov.clamp(0.0, 1.0) + 0.5) as u8;
         if a == 0 {
             return;
@@ -200,8 +203,8 @@ impl<'a> CanvasBuf<'a> {
         let inner_bot = y + h - r;
 
         // Fast middle band (full width, zero SDF math!)
-        let mid_y0 = inner_top.max(y0);
-        let mid_y1 = inner_bot.min(y1);
+        let mid_y0 = inner_top.clamp(y0, y1);
+        let mid_y1 = inner_bot.clamp(mid_y0, y1);
         if mid_y1 > mid_y0 {
             self.fill_rect_raw(x0, mid_y0, x1 - x0, mid_y1 - mid_y0, c);
         }
